@@ -730,8 +730,39 @@ pub fn transfer_child(
         .map(|i| (i != source).then_some(i - usize::from(i > source)))
         .collect();
     validate_child_edit(manifest, owner, host, chain, is_midi, &map)?;
-    validate_child_edit(manifest, owner, host, destination.0, is_midi, &[])?;
+    let unchanged: Vec<_> = (0..destination.1).map(Some).collect();
+    validate_child_edit(manifest, owner, host, destination.0, is_midi, &unchanged)?;
+    let bus = get_bus(manifest, owner)?;
+    let addresses = if is_midi {
+        nested_cc_routes(bus)?
+            .into_iter()
+            .map(|route| (route.host, route.chain, route.index))
+            .collect::<Vec<_>>()
+    } else {
+        nested_sidechains(bus)?
+            .into_iter()
+            .filter_map(|route| Some((route.host, route.chain, usize::try_from(route.slot).ok()?)))
+            .collect()
+    };
+    let mut slots = BTreeSet::new();
+    for (route_host, route_chain, slot) in addresses {
+        if route_host == host
+            && (route_chain == chain || route_chain == destination.0)
+            && !slots.insert((route_chain, slot))
+        {
+            return Err(RackError::Invalid("ambiguous rack child route"));
+        }
+    }
     let mut next = manifest.clone();
+    remap_children_in_place(
+        &mut next,
+        owner,
+        host,
+        destination.0,
+        is_midi,
+        &unchanged,
+        None,
+    )?;
     remap_children_in_place(
         &mut next,
         owner,

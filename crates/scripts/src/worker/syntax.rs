@@ -2,19 +2,25 @@
 
 use std::ffi::CString;
 
-use rquickjs::{Ctx, Exception, qjs};
+use rquickjs::{Array, Ctx, Error, Function, qjs};
 
-pub(super) fn compile(ctx: &Ctx<'_>, source: &str) -> Result<(), String> {
-    let source =
+use crate::{SourceDiagnostic, javascript_line_breaks, wire::Failure};
+
+pub(super) const SOURCE_FILE: &str = "nota-script.js";
+
+pub(super) fn compile(ctx: &Ctx<'_>, source: &str) -> Result<(), Failure> {
+    let reader = error_reader(ctx).map_err(|error| error.to_string())?;
+    let code =
         CString::new(super::strip_export(source).as_bytes()).map_err(|_| "source contains NUL")?;
+    let filename = CString::new(SOURCE_FILE).expect("fixed script filename");
     let context = ctx.as_raw().as_ptr();
     // Compile in the same strict script mode as the runtime without evaluating the bytecode.
     let valid = unsafe {
         let value = qjs::JS_Eval(
             context,
-            source.as_ptr(),
-            source.as_bytes().len() as _,
-            c"draft.js".as_ptr(),
+            code.as_ptr(),
+            code.as_bytes().len() as _,
+            filename.as_ptr(),
             (qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_STRICT | qjs::JS_EVAL_FLAG_COMPILE_ONLY)
                 as i32,
         );
@@ -25,22 +31,98 @@ pub(super) fn compile(ctx: &Ctx<'_>, source: &str) -> Result<(), String> {
     if valid {
         return Ok(());
     }
-    let exception = ctx.catch().into_object().and_then(Exception::from_object);
-    let message = exception
-        .as_ref()
-        .and_then(Exception::message)
-        .map(|message| message.chars().take(240).collect::<String>())
-        .unwrap_or_else(|| "JavaScript compilation failed".into());
-    let stack = exception.as_ref().and_then(Exception::stack);
-    let location = stack.as_ref().and_then(|stack| {
-        let position = stack.lines().next()?.trim().strip_prefix("at draft.js:")?;
-        let (line, column) = position.split_once(':')?;
-        Some((line.parse::<u32>().ok()?, column.parse::<u32>().ok()?))
+    Err(diagnostic(
+        ctx,
+        &reader,
+        Error::Exception,
+        source_line_limit(source),
+        240,
+        "JavaScript compilation failed",
+    ))
+}
+
+pub(super) fn source_line_limit(source: &str) -> usize {
+    // QuickJS can omit bare CR and Unicode separators inside comments from its line table.
+    if javascript_line_breaks(source).any(|end| source.as_bytes()[end - 1] != b'\n') {
+        return 0;
+    }
+    source.bytes().filter(|&byte| byte == b'\n').count() + 1
+}
+
+pub(super) fn error_reader<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
+    // Keep the intrinsic getter so reading a thrown value cannot invoke script accessors.
+    ctx.eval(
+        r#"(() => {
+        const describe = Object.getOwnPropertyDescriptor;
+        const stack = Function.call.bind(describe(Error.prototype, 'stack').get);
+        const prepare = Function.call.bind(describe(Error, 'prepareStackTrace').get, Error);
+        return error => {
+            const own = describe(error, 'message');
+            const message = own && describe(own, 'value')?.value;
+            const trace = typeof prepare() !== 'function' ? stack(error) : undefined;
+            return [typeof message === 'string' ? message : undefined,
+                    typeof trace === 'string' ? trace : undefined];
+        };
+    })()"#,
+    )
+}
+
+pub(super) fn diagnostic<'js>(
+    ctx: &Ctx<'js>,
+    reader: &Function<'js>,
+    error: Error,
+    max_line: usize,
+    message_limit: usize,
+    fallback: &str,
+) -> Failure {
+    if !error.is_exception() {
+        return error.to_string().into();
+    }
+    let thrown = ctx.catch();
+    if !thrown.is_error() {
+        return fallback.into();
+    }
+    let details = reader.call::<_, Array>((thrown,)).and_then(|details| {
+        Ok((
+            details.get::<Option<String>>(0)?,
+            details.get::<Option<String>>(1)?,
+        ))
     });
-    Err(match location {
-        Some((line, column)) => format!("line {line}, column {column}: {message}"),
-        None => message,
-    })
+    let Ok((message, stack)) = details else {
+        if ctx.has_exception() {
+            let _ = ctx.catch();
+        }
+        return fallback.into();
+    };
+    let message = message.map_or_else(
+        || fallback.into(),
+        |message| message.chars().take(message_limit).collect(),
+    );
+    let location = stack.as_deref().and_then(|stack| {
+        stack.lines().find_map(|frame| {
+            let frame = frame.trim_start().strip_prefix("at ")?;
+            let site = frame
+                .strip_suffix(')')
+                .and_then(|frame| frame.rsplit_once(" ("))
+                .map_or(frame, |(_, site)| site);
+            let position = site.strip_prefix(SOURCE_FILE)?.strip_prefix(':')?;
+            let (line, column) = position.split_once(':')?;
+            let line: std::num::NonZeroU32 = line.parse().ok()?;
+            let column: i32 = column.parse().ok()?;
+            let column = u32::try_from(column)
+                .ok()
+                .and_then(std::num::NonZeroU32::new);
+            (line.get() as usize <= max_line).then_some((line, column))
+        })
+    });
+    match location {
+        Some((line, column)) => Failure::Source(SourceDiagnostic {
+            line,
+            column,
+            message,
+        }),
+        None => message.into(),
+    }
 }
 
 #[cfg(test)]
@@ -58,9 +140,80 @@ mod tests {
             )
             .unwrap();
             let invalid = compile(&ctx, "// review\nexport default tool({ run( { });").unwrap_err();
-            assert!(invalid.contains("line 2, column "), "{invalid}");
+            let Failure::Source(invalid) = invalid else { panic!("{invalid:?}") };
+            assert_eq!(invalid.line.get(), 2);
+            assert!(invalid.column.is_some());
             let import = compile(&ctx, "import thing from './local.js';").unwrap_err();
-            assert!(import.contains("line 1, column "), "{import}");
+            let Failure::Source(import) = import else { panic!("{import:?}") };
+            assert_eq!(import.line.get(), 1);
+            assert!(import.column.is_some());
         });
     }
+}
+
+#[cfg(test)]
+#[test]
+fn worker_reports_owned_source_lines_for_parse_and_runtime_errors() {
+    use crate::{
+        arrangement::Arrangement,
+        project_view::ProjectView,
+        wire::{Outcome, Request, RunMode},
+    };
+
+    let run = |source: &str, mode: RunMode| {
+        let request = Request {
+            mode,
+            source: source.into(),
+            arguments: serde_json::json!({}),
+            project: ProjectView::default(),
+            new_track_ids: None,
+            arrangement: Arrangement::default(),
+        };
+        let mut reply = Vec::new();
+        super::serve(serde_json::to_vec(&request).unwrap().as_slice(), &mut reply).unwrap();
+        serde_json::from_slice::<Outcome<Failure>>(&reply).unwrap()
+    };
+
+    for (source, mode, expected_line, message) in [
+        (
+            "// synthetic\r\nexport\r\ndefault tool({name:'Synthetic', run() {\r\n  throw Error('synthetic runtime');\r\n}});",
+            RunMode::Run,
+            4,
+            Some("synthetic runtime"),
+        ),
+        ("// synthetic\nconst value = ;", RunMode::Run, 2, None),
+        (
+            "// synthetic\r\nexport default tool({\n  run( { });",
+            RunMode::CheckSyntax,
+            3,
+            None,
+        ),
+        (
+            "const problem = Error('synthetic');\nproblem.stack = '    at nota-script.js:99:1';\nObject.defineProperty(problem, 'message', { get() { throw Error('getter ran'); } });\nthrow problem;",
+            RunMode::Run,
+            1,
+            Some("JavaScript exception"),
+        ),
+    ] {
+        let Err(Failure::Source(diagnostic)) = run(source, mode) else {
+            panic!("missing source diagnostic for {source}");
+        };
+        assert_eq!(diagnostic.line.get(), expected_line);
+        if let Some(message) = message {
+            assert_eq!(diagnostic.message, message);
+        }
+        assert!(!diagnostic.to_string().contains(SOURCE_FILE));
+    }
+
+    assert!(matches!(
+        run("// synthetic\u{2028}const value = ;", RunMode::CheckSyntax),
+        Err(Failure::Rejected(_))
+    ));
+    assert!(matches!(
+        run(
+            "Error.prepareStackTrace = () => 'at nota-script.js:1:1';\nthrow Error('custom stack');",
+            RunMode::Run,
+        ),
+        Err(Failure::Rejected(message)) if message == "custom stack"
+    ));
 }

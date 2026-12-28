@@ -247,7 +247,7 @@ impl Panel<'_> {
         let high = parameter.max * scale;
         ui.push_id(index, |ui| {
             ui.horizontal(|ui| {
-                let (changed, response) = crate::mixer::number_response(
+                let (changed, response, touch) = crate::mixer::number_response_with_touch(
                     ui,
                     f64::from(original),
                     f64::from(low)..=f64::from(high),
@@ -260,6 +260,17 @@ impl Panel<'_> {
                     label,
                 );
                 self.automation(ui, &response, index);
+                let normalize = |value: f64| {
+                    let value = if decimals == 0 { value.round() } else { value };
+                    value as f32 / scale
+                };
+                super::parameters::record_touch(
+                    ui,
+                    self.card,
+                    self.chain,
+                    index,
+                    touch.map(|(value, released)| (f64::from(normalize(value)), released)),
+                );
                 let caption = if suffix.is_empty() {
                     label.to_owned()
                 } else {
@@ -267,8 +278,7 @@ impl Panel<'_> {
                 };
                 ui.add(egui::Label::new(caption).truncate());
                 if let Some(value) = changed {
-                    let value = if decimals == 0 { value.round() } else { value };
-                    self.set(index, value as f32 / scale);
+                    self.set(index, normalize(value));
                 }
             })
         });

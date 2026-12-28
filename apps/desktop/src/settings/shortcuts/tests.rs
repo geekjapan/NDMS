@@ -471,3 +471,30 @@ fn tool_keyboard_shortcuts_persist_by_id_and_refuse_conflicts() {
             .is_none()
     );
 }
+
+#[test]
+fn f0120_pause_binding_can_be_remapped_and_round_tripped_independently() {
+    let mut prefs = Preferences::default();
+    let mut editor = Editor::default();
+    let shift_space = KeyboardShortcut::new(Modifiers::SHIFT, Key::Space);
+    let space = KeyboardShortcut::new(Modifiers::NONE, Key::Space);
+    let replacement = KeyboardShortcut::new(Modifiers::SHIFT, Key::F8);
+    assert!(prefs.consume(&mut input(shift_space), PlayPause));
+    assert!(!prefs.consume(&mut input(shift_space), Play));
+    propose(
+        &mut editor,
+        &mut prefs,
+        PlayPause,
+        Slot::Primary,
+        replacement,
+    );
+    editor.confirm(&mut prefs);
+
+    let mut storage = super::super::tests::Store::default();
+    eframe::set_value(&mut storage, "preferences", &prefs);
+    let loaded = Preferences::load(Some(&storage));
+    assert!(loaded.consume(&mut input(replacement), PlayPause));
+    assert!(!loaded.consume(&mut input(shift_space), PlayPause));
+    assert!(loaded.consume(&mut input(space), Play));
+    assert!(loaded.consume(&mut input(command(Key::Q)), Quit));
+}

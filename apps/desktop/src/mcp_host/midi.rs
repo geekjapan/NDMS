@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use eframe::egui;
 use ndms_io::MidiPortInfo;
-use ndms_mcp::{McpServer, MidiRouteView, SelectedMidiInput, SelectedMidiOutput};
+use ndms_mcp::{McpServer, MidiRouteView, ScriptMidiAccess, SelectedMidiInput, SelectedMidiOutput};
 
 use crate::record::midi_source_uid;
 
@@ -29,6 +29,7 @@ struct OutputGrant {
     selected: Option<(i32, u64)>,
     edit: bool,
     send: bool,
+    scripts: ScriptMidiAccess,
     error: Option<String>,
 }
 
@@ -38,6 +39,7 @@ impl OutputGrant {
             self.selected = id.map(|id| (id, NEXT_HANDLE.fetch_add(1, Ordering::Relaxed)));
             self.edit = false;
             self.send = false;
+            self.scripts = ScriptMidiAccess::None;
         }
     }
 
@@ -53,7 +55,7 @@ impl OutputGrant {
             .collect();
     }
 
-    fn show(&mut self, ui: &mut egui::Ui) {
+    fn show(&mut self, ui: &mut egui::Ui, scripting: bool) {
         if ui.button("Refresh MIDI outputs").clicked() {
             match ndms_io::inventory() {
                 Ok(devices) => {
@@ -96,6 +98,27 @@ impl OutputGrant {
                 &mut self.edit,
                 "Allow MCP to edit routes to this MIDI output",
             );
+            if scripting {
+                let mut list = self.scripts != ScriptMidiAccess::None;
+                ui.checkbox(&mut list, "Share this output with approved local scripts");
+                let mut edit = self.scripts == ScriptMidiAccess::Edit && self.edit && list;
+                if list {
+                    ui.add_enabled(
+                        self.edit,
+                        egui::Checkbox::new(
+                            &mut edit,
+                            "Allow local scripts to route to this output while stopped",
+                        ),
+                    );
+                }
+                self.scripts = if edit {
+                    ScriptMidiAccess::Edit
+                } else if list {
+                    ScriptMidiAccess::List
+                } else {
+                    ScriptMidiAccess::None
+                };
+            }
             ui.add_enabled(
                 !self.playing || self.send,
                 egui::Checkbox::new(
@@ -124,7 +147,7 @@ impl Grants {
                 &mut self.editing_roles,
                 "Allow MIDI output role edits while stopped",
             );
-            self.output.show(ui);
+            self.output.show(ui, server.has_toolset("scripting"));
             if self.editing_roles {
                 ui.checkbox(
                     &mut self.deleting_roles,
@@ -139,6 +162,14 @@ impl Grants {
             self.editing_roles = false;
             self.deleting_roles = false;
             self.output.select(None);
+        }
+    }
+
+    pub fn script_access(&self, idle: bool) -> ScriptMidiAccess {
+        if (self.output.playing || !idle) && self.output.scripts == ScriptMidiAccess::Edit {
+            ScriptMidiAccess::Suspended
+        } else {
+            self.output.scripts
         }
     }
 
@@ -220,6 +251,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn f2315_script_dispatch_and_commit_observe_same_frame_output_withdrawal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = crate::mcp_host::appearance::http_tests::start(
+            &egui::Context::default(),
+            dir.path(),
+            "scripting,arrangement",
+            ndms_project::ProjectDocument::new(),
+        );
+        app.sync_mcp_grants().unwrap();
+        let grant = &mut app.mcp.host.midi;
+        grant.sharing = true;
+        grant.output.select(Some(17));
+        grant.output.edit = true;
+        grant.output.scripts = ScriptMidiAccess::Edit;
+        app.sync_script_views();
+        let publication = |app: &crate::Desktop| {
+            let workspace = app.workspace.as_ref().unwrap();
+            app.mcp
+                .server
+                .as_ref()
+                .unwrap()
+                .script_live_publication(&workspace.session)
+        };
+        let old = publication(&app).unwrap();
+        assert!(old.editable_midi_output().is_some());
+        app.mcp.host.midi.output.scripts = ScriptMidiAccess::None;
+        app.sync_script_views();
+        assert!(publication(&app).is_none() && !old.is_current());
+        app.mcp.host.midi.output.scripts = ScriptMidiAccess::Edit;
+        app.sync_script_views();
+        let old = publication(&app).unwrap();
+        app.mcp.host.midi.output.refresh(Vec::new());
+        app.sync_script_views();
+        assert!(publication(&app).is_none() && old.editable_midi_output().is_none());
+        app.stop_mcp();
+    }
+
+    #[test]
     fn mcp_external_midi_owner_selection_is_unique_scoped_and_revocable() {
         let mut grants = Grants {
             sharing: true,
@@ -250,12 +319,19 @@ mod tests {
             .unwrap()
             .handle;
         assert_eq!(grants.output_permission(1, true, false, false), None);
+        assert_eq!(grants.script_access(true), ScriptMidiAccess::None);
+        grants.output.scripts = ScriptMidiAccess::Edit;
+        assert_eq!(grants.output_permission(1, true, true, false), None);
+        assert_eq!(grants.script_access(true), ScriptMidiAccess::Suspended);
         grants.output.send = true;
         assert_eq!(
             grants.output_permission(1, true, false, false),
             Some((1, 20))
         );
+        assert_eq!(grants.script_access(true), ScriptMidiAccess::Edit);
+        assert_eq!(grants.script_access(false), ScriptMidiAccess::Suspended);
         assert_eq!(grants.output_permission(2, true, false, false), None);
+        assert_eq!(grants.script_access(true), ScriptMidiAccess::None);
         assert!(
             grants
                 .view(2, None, true)

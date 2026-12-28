@@ -139,12 +139,43 @@ pub enum ScriptError {
     Input(&'static str),
     #[error("script rejected: {0}")]
     Rejected(String),
+    #[error("script rejected: {0}")]
+    Source(SourceDiagnostic),
     #[error("script host failed: {0}")]
     Host(#[from] std::io::Error),
     #[error("script host protocol error: {0}")]
     Protocol(#[from] serde_json::Error),
     #[error(transparent)]
     Session(#[from] SessionError),
+}
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceDiagnostic {
+    pub line: std::num::NonZeroU32,
+    pub column: Option<std::num::NonZeroU32>,
+    pub message: String,
+}
+
+impl std::fmt::Display for SourceDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "line {}", self.line)?;
+        if let Some(column) = self.column {
+            write!(f, ", column {column}")?;
+        }
+        write!(f, ": {}", self.message)
+    }
+}
+
+/// Byte offsets just after each ECMAScript line terminator.
+pub fn javascript_line_breaks(source: &str) -> impl Iterator<Item = usize> + '_ {
+    source
+        .char_indices()
+        .filter_map(|(offset, character)| match character {
+            '\r' if source.as_bytes().get(offset + 1) == Some(&b'\n') => None,
+            '\r' | '\n' | '\u{2028}' | '\u{2029}' => Some(offset + character.len_utf8()),
+            _ => None,
+        })
 }
 
 #[derive(Debug, Default)]
@@ -217,7 +248,12 @@ impl ScriptHost {
                 Ok(())
             }
         })?;
-        let output = result.map_err(ScriptError::Rejected)?;
+        let output = result.map_err(|failure| {
+            match failure.into_error(javascript_line_breaks(&request.source).count() + 1) {
+                ScriptError::Source(diagnostic) => ScriptError::Rejected(diagnostic.to_string()),
+                error => error,
+            }
+        })?;
         if !output.result.is_null()
             || !output.edits.is_empty()
             || !output.log.is_empty()
@@ -666,7 +702,16 @@ impl ScriptHost {
     }
 
     /// Evaluate away from the UI and audio threads. The session is never shared with the worker.
-    pub fn execute(
+    pub fn execute(&self, run: ScriptRun, cancel: &Cancellation) -> Result<StagedRun, ScriptError> {
+        self.execute_with_source_diagnostics(run, cancel)
+            .map_err(|error| match error {
+                ScriptError::Source(diagnostic) => ScriptError::Rejected(diagnostic.message),
+                error => error,
+            })
+    }
+
+    /// Evaluate with a source location for local editors that can display it.
+    pub fn execute_with_source_diagnostics(
         &self,
         mut run: ScriptRun,
         cancel: &Cancellation,
@@ -677,7 +722,7 @@ impl ScriptHost {
             }
             project_history::check(run.version_publication.as_deref())?;
             theme::check(run.appearance_publication.as_deref())?;
-            live::check(run.live_publication.as_deref())?;
+            live::check(run.live_publication.as_deref(), false)?;
             source_reads::check(run.source_publication.as_deref())?;
             sample_info::publication::check(run.sample_publication.as_deref())?;
             check_approval(
@@ -698,7 +743,9 @@ impl ScriptHost {
         };
         check()?;
         let outcome = process::evaluate(&self.executable, &run.request, check)?;
-        let output = outcome.map_err(ScriptError::Rejected)?;
+        let output = outcome.map_err(|failure| {
+            failure.into_error(javascript_line_breaks(&run.request.source).count() + 1)
+        })?;
         if output.edits.len() > MAX_EDITS {
             return Err(ScriptError::Input("too many staged edits"));
         }
@@ -738,10 +785,17 @@ impl ScriptHost {
         let mut loaded_mosaic_preset = false;
         let mut sample_frames = 0;
         for mut edit in output.edits {
+            if matches!(edit, wire::Edit::RebindMidiOutputRole { preview: true, .. }) {
+                return Err(ScriptError::Input("MIDI previews cannot make changes"));
+            }
             project.sidechains.observe_edit(&edit);
             if let Some((edit, _)) = project
                 .midi_roles
-                .stage(&project.tracks, &edit)
+                .stage(
+                    &project.tracks,
+                    &edit,
+                    matches!(run.request.mode, RunMode::Run) && !project.transport.playing,
+                )
                 .map_err(ScriptError::Input)?
             {
                 commands.push(Command::EditMidiOutputRole { edit });
@@ -1312,12 +1366,23 @@ impl ScriptHost {
         self.verify_staged(&staged, cancel)?;
         let mut staged = staged;
         project_history::check(staged.version_publication.as_deref())?;
-        if transport.is_none_or(|live| live.playing)
-            && staged
+        let needs_port = staged.commands.iter().any(|command| {
+            matches!(
+                command,
+                Command::SetExternalMidi {
+                    destination: ndms_session::ExternalMidiDestination::Port { .. },
+                    ..
+                } | Command::EditMidiOutputRole {
+                    edit: ndms_session::MidiOutputRoleEdit::Rebind { .. }
+                }
+            )
+        });
+        let edits_route = needs_port
+            || staged
                 .commands
                 .iter()
-                .any(|command| matches!(command, Command::SetExternalMidi { .. }))
-        {
+                .any(|command| matches!(command, Command::SetExternalMidi { .. }));
+        if edits_route && transport.is_none_or(|live| live.playing) {
             return Err(ScriptError::Input(
                 "MIDI output routing edits require a current stopped transport state",
             ));
@@ -1336,7 +1401,7 @@ impl ScriptHost {
         let approvals = self.approvals.lock().unwrap();
         check_approval(&approvals, staged.fingerprint, &staged.approval)?;
         theme::check(staged.appearance_publication.as_deref())?;
-        live::check(staged.live_publication.as_deref())?;
+        live::check(staged.live_publication.as_deref(), needs_port)?;
         source_reads::check(staged.source_publication.as_deref())?;
         sample_info::publication::check(staged.sample_publication.as_deref())?;
         let tempo = staged
@@ -1432,7 +1497,7 @@ pub struct ScriptRun {
     event_permit: Option<EventPermit>,
     version_publication: Option<project_history::PublicationCheck>,
     appearance_publication: Option<theme::PublicationCheck>,
-    live_publication: Option<Box<dyn Fn() -> bool + Send>>,
+    live_publication: Option<Box<live::PublicationCheck>>,
     sample_publication: Option<sample_info::publication::PublicationCheck>,
     source_publication: Option<source_reads::PublicationCheck>,
 }
@@ -1490,7 +1555,7 @@ pub struct StagedRun {
     event_permit: Option<EventPermit>,
     version_publication: Option<project_history::PublicationCheck>,
     appearance_publication: Option<theme::PublicationCheck>,
-    live_publication: Option<Box<dyn Fn() -> bool + Send>>,
+    live_publication: Option<Box<live::PublicationCheck>>,
     sample_publication: Option<sample_info::publication::PublicationCheck>,
     source_publication: Option<source_reads::PublicationCheck>,
     review: Option<BundleScript>,

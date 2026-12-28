@@ -46,12 +46,15 @@ impl Oscillator {
         phase_wrap(self.start + index as f64 * 0.13)
     }
 
-    fn sample(&self, phase: &mut f64, step: f64) -> f64 {
-        let ph = *phase;
-        *phase = phase_wrap(ph + step);
+    fn sample<const N: usize>(&self, mut phases: [&mut f64; N], steps: [f64; N]) -> [f64; N] {
+        let phases = std::array::from_fn(|i| {
+            let previous = *phases[i];
+            *phases[i] = phase_wrap(previous + steps[i]);
+            previous
+        });
         let shape = self.shape;
         if shape == 0.0 {
-            return self.wave(self.wave, ph, step);
+            return self.wave(self.wave, phases, steps);
         }
 
         const POSITION: [f64; 4] = [2.0, 3.0, 1.0, 0.0];
@@ -59,20 +62,23 @@ impl Oscillator {
         let position = (POSITION[self.wave] + shape).min(3.0);
         let current = (position as usize).min(2);
         let weight = position - current as f64;
-        self.wave(WAVE[current], ph, step) * (1.0 - weight)
-            + self.wave(WAVE[current + 1], ph, step) * weight
+        let left = self.wave(WAVE[current], phases, steps);
+        let right = self.wave(WAVE[current + 1], phases, steps);
+        std::array::from_fn(|i| left[i] * (1.0 - weight) + right[i] * weight)
     }
 
-    fn wave(&self, mode: usize, phase: f64, step: f64) -> f64 {
+    fn wave<const N: usize>(&self, mode: usize, phases: [f64; N], steps: [f64; N]) -> [f64; N] {
         match mode {
-            1 => {
+            1 => std::array::from_fn(|i| {
+                let phase = phases[i];
+                let step = steps[i];
                 let raw = if phase < self.pulse { 1.0 } else { -1.0 };
                 raw + poly_blep(phase, step)
                     - poly_blep(phase_wrap(phase + (1.0 - self.pulse)), step)
-            }
-            2 => 4.0 * (phase - 0.5).abs() - 1.0,
-            3 => sin_phase_fast(phase as f32).into(),
-            _ => 2.0 * phase - 1.0 - poly_blep(phase, step),
+            }),
+            2 => phases.map(|phase| 4.0 * (phase - 0.5).abs() - 1.0),
+            3 => phases.map(|phase| sin_phase_fast(phase as f32).into()),
+            _ => std::array::from_fn(|i| 2.0 * phases[i] - 1.0 - poly_blep(phases[i], steps[i])),
         }
     }
 }
@@ -88,18 +94,30 @@ struct Filter {
 }
 
 impl Filter {
-    fn coefficients(&self, sample_rate: f64, octaves: f64, resonance: f64) -> FilterCoefficients {
-        let cutoff = (self.cutoff * f64::from(exp2_fast(octaves as f32))).max(20.0);
-        let k = (2.0 - 1.9 * (self.resonance + resonance).clamp(0.0, 1.0)).clamp(0.05, 2.0);
-        FilterCoefficients::new(cutoff, sample_rate, k)
-    }
-
     fn tick(&self, coeffs: FilterCoefficients, states: &mut [FilterState; 2], input: f64) -> f64 {
         let low = coeffs.tick(&mut states[0], input, self.mode);
         if self.slope24 {
             coeffs.tick(&mut states[1], low, self.mode)
         } else {
             low
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct VoiceFilterCoefficients {
+    inputs: Option<(f64, f64)>,
+    coefficients: FilterCoefficients,
+}
+
+impl VoiceFilterCoefficients {
+    fn update(&mut self, filter: &Filter, sample_rate: f64, octaves: f64, resonance: f64) {
+        let cutoff = (filter.cutoff * f64::from(exp2_fast(octaves as f32))).max(20.0);
+        let k = (2.0 - 1.9 * (filter.resonance + resonance).clamp(0.0, 1.0)).clamp(0.05, 2.0);
+        let inputs = (cutoff, k);
+        if self.inputs != Some(inputs) {
+            self.coefficients = FilterCoefficients::new(cutoff, sample_rate, k);
+            self.inputs = Some(inputs);
         }
     }
 }
@@ -238,7 +256,7 @@ struct Voice {
     phases: [[f64; STACK]; OSCILLATORS],
     partner_phases: [f64; OSCILLATORS],
     filter_states: [[[FilterState; 2]; 2]; 2],
-    filter_coefficients: [FilterCoefficients; 2],
+    filter_coefficients: [VoiceFilterCoefficients; 2],
     fade: [f32; 2],
     bend_at: f64,
     bend_ratio: f64,
@@ -803,11 +821,11 @@ impl VoiceEngine for Volt {
             self.beat += output.len() as f64 / self.samples_per_beat;
         }
         let color_coefficient = (0.02 + 0.9 * self.noise_color) as f32;
-        if self
+        let last_active = self
             .voices
             .iter()
-            .all(|voice| voice.amp.stage == Stage::Off)
-        {
+            .rposition(|voice| voice.amp.stage != Stage::Off);
+        let Some(last_active) = last_active else {
             // Routing, vibrato depth and noise level change only when a new Volt is prepared.
             if self.lfo_routed {
                 for _ in 0..output.len() {
@@ -826,7 +844,7 @@ impl VoiceEngine for Volt {
                 }
             }
             return;
-        }
+        };
         let vibrato_depth = if self.vibrato_wheel {
             self.vibrato_depth * f64::from(self.mod_wheel)
         } else {
@@ -857,7 +875,7 @@ impl VoiceEngine for Volt {
                 * self.noise_level;
 
             let mut mixed = [0.0_f32; 2];
-            for voice in &mut self.voices {
+            for voice in &mut self.voices[..=last_active] {
                 if voice.amp.stage == Stage::Off {
                     continue;
                 }
@@ -909,10 +927,12 @@ impl VoiceEngine for Volt {
                 {
                     let advance = base * ratio[index];
                     if self.stack_size == 1 {
-                        let main = oscillator.sample(&mut voice.phases[index][0], advance);
-                        let detuned = oscillator.sample(
-                            &mut voice.partner_phases[index],
-                            advance * self.partner_ratio,
+                        let [main, detuned] = oscillator.sample(
+                            [
+                                &mut voice.phases[index][0],
+                                &mut voice.partner_phases[index],
+                            ],
+                            [advance, advance * self.partner_ratio],
                         );
                         signal[0] =
                             (main + detuned * self.partner_level) * oscillator_levels[index];
@@ -922,7 +942,7 @@ impl VoiceEngine for Volt {
                             .iter_mut()
                             .zip(&self.stack[..self.stack_size])
                         {
-                            let sample = oscillator.sample(phase, advance * copy.detune);
+                            let [sample] = oscillator.sample([phase], [advance * copy.detune]);
                             signal[0] += sample * copy.pan[0];
                             signal[1] += sample * copy.pan[1];
                         }
@@ -946,8 +966,12 @@ impl VoiceEngine for Volt {
                             + filter.key * voice.key_octave
                             + (filter.lfo * 2.0 + wheel_lfo) * lfo[index]
                             + cutoff;
-                        voice.filter_coefficients[index] =
-                            filter.coefficients(self.rate, octaves, destinations[3]);
+                        voice.filter_coefficients[index].update(
+                            filter,
+                            self.rate,
+                            octaves,
+                            destinations[3],
+                        );
                     }
                 }
                 voice.control_count -= 1;
@@ -967,10 +991,13 @@ impl VoiceEngine for Volt {
                         signal[0][channel] * r1 + signal[1][channel] * r2 + f64::from(noise) * rn,
                     );
                     let states = &mut voice.filter_states[channel];
-                    filtered[0] =
-                        self.filters[0].tick(voice.filter_coefficients[0], &mut states[0], input_1);
+                    filtered[0] = self.filters[0].tick(
+                        voice.filter_coefficients[0].coefficients,
+                        &mut states[0],
+                        input_1,
+                    );
                     filtered[1] = self.filters[1].tick(
-                        voice.filter_coefficients[1],
+                        voice.filter_coefficients[1].coefficients,
                         &mut states[1],
                         input_2 + filtered[0] * self.to_filter_two,
                     );

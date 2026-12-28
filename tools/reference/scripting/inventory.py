@@ -98,9 +98,10 @@ def ndms_api(root):
             "let local_run = state.borrow().local_run;", "let local_kits = if local_run", "crate::factory_kits::OPERATIONS",
             "let imports = if samples_shared && state.borrow().project.sample_import.is_some()",
             "crate::sample_info::import::OPERATIONS",
-            "let edits: Vec<_> = EDIT_OPERATIONS .iter() .chain(local_kits) "
+            "let edits: Vec<_> = EDIT_OPERATIONS .iter() .filter(|(name, _)| available(name)) .chain(local_kits) "
             ".chain(local_run.then_some(&crate::mosaic::LOAD_OPERATION)) .chain(imports) .collect()",
-            "!local_run && name == crate::mosaic::LOAD_OPERATION.0",
+            'midi_output_edit || !matches!(name, "set_external_midi" | "rebind_midi_output_role")',
+            "!available(&name) || (!local_run && name == crate::mosaic::LOAD_OPERATION.0)",
             "serialize(&(edits, reads, DESTROY_OPERATIONS))", "ctx.json_parse(operations)?",
             "crate::theme::READ_OPERATIONS", '"list_themes" => theme_list_available',
             '"get_theme" => theme_file_available')
@@ -149,7 +150,7 @@ def ndms_api(root):
     controllers = {"list_midi_devices", "list_controllers", "list_controller_profiles", "get_midi_mappings", "get_midi_activity", "get_controller_focus"}
     catalogs = {"list_user_presets", "list_ai_models", "list_system_fonts", "list_plugins", "find_plugin", "list_downloads"}
     if (computed != unique([*samples, *themes, *live, *shared, "find_similar_samples"])
-            or live != catalogs | controllers | {"get_track_meter", "get_master_meter", "get_engine_info", "get_cpu_load", "list_audio_inputs"}
+            or live != catalogs | controllers | {"get_track_meter", "get_master_meter", "get_engine_info", "get_cpu_load", "list_audio_inputs", "list_midi_outputs"}
             or shared != {"list_user_tools", "read_user_tool", "read_custom_device"}
             or themes != {"list_themes", "get_theme"} or "get_session_selection" not in reads):
         raise ValueError("Unrecognized conditional read table")
@@ -185,6 +186,9 @@ def ndms_api(root):
         else:
             requirement = "local run with a current owner-shared live snapshot"
         entries[name]["requires"] = requirement
+    entries["list_midi_outputs"]["requires"] = "local run with explicit sharing of the owner-selected MIDI output"
+    for name in ("set_external_midi", "rebind_midi_output_role"):
+        entries[name]["requires"] = "stopped local run with permission to edit the owner-selected MIDI output"
     entries["list_themes"]["requires"] = "local run with shared built-in appearance"
     entries["get_theme"]["requires"] = "local run with shared built-in theme templates"
     entries["load_mosaic_preset"].update(source="crates/scripts/src/mosaic.rs",

@@ -701,3 +701,153 @@ fn routing_batches_require_stopped_transport_evidence_at_commit() {
     session.undo(edited).unwrap();
     assert_eq!(session.document().manifest(), &before);
 }
+
+#[test]
+fn unbound_role_assignment_needs_stopped_transport_but_no_selected_port() {
+    let host = host();
+    let mut session = session();
+    let before = session.document().manifest().clone();
+    let cancel = Cancellation::default();
+    let source = r#"tool({can:'change',run() {
+        nota.set_external_midi_role({trackId:nota.get_overview().tracks[0].id,role:'Spare'});
+    }});"#;
+    host.approve(Fingerprint::of(source).unwrap());
+    let run = host
+        .prepare(&session, source, json!({}))
+        .unwrap()
+        .with_shared_live("{}".into(), |needs_port| !needs_port)
+        .unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    let stamp = host
+        .commit_with_transport(&mut session, staged, &cancel, ScriptTransport::default())
+        .unwrap()
+        .stamp;
+    assert_ne!(session.document().manifest(), &before);
+    session.undo(stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+}
+
+fn selected_output(
+    host: &ScriptHost,
+    session: &ProjectSession,
+    source: &str,
+    cancel: &Cancellation,
+    edit: bool,
+    current: impl Fn() -> bool + Send + 'static,
+) -> Result<StagedRun, ScriptError> {
+    host.approve(Fingerprint::of(source).unwrap());
+    let view = json!({"outputs":[{"uid":"midi-output-77","name":"Selected MIDI output"}]});
+    let run = host
+        .prepare(session, source, json!({}))?
+        .with_shared_live(view.to_string(), move |_| current())?
+        .with_midi_output(edit.then(|| ("midi-output-77".into(), "native-hidden-output".into())))?;
+    host.execute(run, cancel)
+}
+
+#[test]
+fn selected_output_is_read_only_by_default_and_previews_do_not_edit() {
+    let host = host();
+    let mut session = session();
+    let cancel = Cancellation::default();
+    let stamp = session.stamp();
+    let read = r#"tool({can:"read",run(){
+        const names=["set_external_midi","rebind_midi_output_role"];
+        return [nota.list_midi_outputs(),names.map(n=>{try{nota.describe(n);return false;}catch {return typeof nota[n]==="undefined" && !nota.list().some(t=>t.name===n);}})];
+    }});"#;
+    let staged = selected_output(&host, &session, read, &cancel, false, || true).unwrap();
+    let result = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(
+        result.result,
+        json!([[{"uid":"midi-output-77","name":"Selected MIDI output"}],[true,true]])
+    );
+    let preview = r#"tool({can:"change",run(){
+        return nota.rebind_midi_output_role({role:"Stage synth",outputUid:nota.list_midi_outputs()[0].uid,preview:true});
+    }});"#;
+    let staged = selected_output(&host, &session, preview, &cancel, true, || true).unwrap();
+    let result = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(result.result, json!(["Follower"]));
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn selected_output_rebinds_followers_and_supports_mpe_as_one_undoable_edit() {
+    let host = host();
+    let mut session = session();
+    let before = session.document().manifest().clone();
+    let cancel = Cancellation::default();
+    let source = r#"tool({can:"change",run(){
+        const outputUid=nota.list_midi_outputs()[0].uid, trackId=nota.get_overview().tracks[0].id;
+        const moved=nota.rebind_midi_output_role({role:"STAGE",outputUid});
+        const after=nota.get_external_midi({trackId});
+        nota.set_external_midi({trackId,outputUid,channel:"keep"});
+        return {moved,after,direct:nota.get_external_midi({trackId}),roles:nota.list_midi_output_roles()};
+    }});"#;
+    let staged = selected_output(&host, &session, source, &cancel, true, || true).unwrap();
+    let result = host
+        .commit_with_transport(&mut session, staged, &cancel, ScriptTransport::default())
+        .unwrap();
+    let data = result.result;
+    assert_eq!(data["moved"], json!(["Follower"]));
+    assert_eq!(data["after"]["channel"], "4");
+    assert_eq!(data["after"]["role"], "Stage synth");
+    assert_eq!(data["direct"]["channel"], "keep");
+    assert_eq!(data["direct"]["role"], json!(null));
+    assert_eq!(data["roles"][0]["usedBy"], json!([]));
+    assert!(!data.to_string().contains("native-hidden-output"));
+    let manifest = session.document().manifest();
+    assert_eq!(
+        manifest["midiOutputRoles"][0]["outputUid"],
+        "native-hidden-output"
+    );
+    let direct = &manifest["tracks"][0]["instrument"]["externalMidi"];
+    assert_eq!(direct["outputUid"], "native-hidden-output");
+    assert_eq!(direct["channel"], 0);
+    assert_eq!(direct["roleId"], "");
+    session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn selected_output_requires_current_handle_permission_and_stopped_transport_at_commit() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let host = host();
+    let mut session = session();
+    let stamp = session.stamp();
+    let cancel = Cancellation::default();
+    let source = r#"tool({can:"change",run(){nota.rebind_midi_output_role({role:"stage",outputUid:"midi-output-77"});}});"#;
+    let current = Arc::new(AtomicBool::new(true));
+    let lease = current.clone();
+    let staged = selected_output(&host, &session, source, &cancel, true, move || {
+        lease.load(Ordering::Acquire)
+    })
+    .unwrap();
+    current.store(false, Ordering::Release);
+    assert!(matches!(
+        host.commit_with_transport(&mut session, staged, &cancel, ScriptTransport::default()),
+        Err(ScriptError::Input("live engine data is no longer shared"))
+    ));
+    let staged = selected_output(&host, &session, source, &cancel, true, || true).unwrap();
+    assert!(matches!(
+        host.commit_with_transport(
+            &mut session,
+            staged,
+            &cancel,
+            ScriptTransport {
+                playing: true,
+                ..Default::default()
+            }
+        ),
+        Err(ScriptError::Input(_))
+    ));
+    for bad in [source.replace("77","78"),source.replace("change","read"),
+        r#"tool({can:"change",run(){nota.set_external_midi({trackId:nota.get_overview().tracks[0].id,outputUid:"midi-output-77",channel:"17"});}});"#.to_string()] {
+        assert!(selected_output(&host,&session,&bad,&cancel,true,||true).is_err());
+    }
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
+}

@@ -361,6 +361,17 @@ fn cross_chain_transfer_keeps_audio_and_midi_routes_attached() {
             .is_err()
     );
     assert_eq!(manifest, before);
+
+    manifest["tracks"][0]["nestedSidechains"] = json!([
+        {"host":-1,"chain":1,"slot":2,"source":1},
+        {"host":-1,"chain":1,"slot":2,"source":1,"tapPre":true}
+    ]);
+    let ambiguous = manifest.clone();
+    assert!(
+        ndms_racks::links::transfer_child(&mut manifest, owner, -1, 1, false, 2, 3, (0, 1))
+            .is_err()
+    );
+    assert_eq!(manifest, ambiguous);
 }
 
 #[test]

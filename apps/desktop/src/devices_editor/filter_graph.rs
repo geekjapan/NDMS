@@ -7,7 +7,10 @@ use eframe::egui::{
 };
 use ndms_session::{Command, DeviceKind, Stamp};
 
-use super::{Card, kind, parameters::Parameter};
+use super::{
+    Card, Chain, kind,
+    parameters::{Parameter, instrument_control},
+};
 use crate::theme::{AMBER, GRID, INK, LINE, MUTED, SOLO, WELL};
 
 mod response;
@@ -31,6 +34,38 @@ pub(super) fn show(
     commands: &mut Vec<Command>,
     spectrum: Option<(f64, &[f32])>,
 ) {
+    show_inner(ui, card, stamp, parameters, commands, spectrum, None);
+}
+
+pub(super) fn show_volt(
+    ui: &mut Ui,
+    card: Card<'_>,
+    chain: Chain<'_>,
+    parameters: &[Parameter],
+    commands: &mut Vec<Command>,
+    spectrum: Option<(f64, &[f32])>,
+    (selected, height): (usize, f32),
+) {
+    show_inner(
+        ui,
+        card,
+        chain.session.stamp(),
+        parameters,
+        commands,
+        spectrum,
+        Some((chain, selected, height)),
+    );
+}
+
+fn show_inner(
+    ui: &mut Ui,
+    card: Card<'_>,
+    stamp: Stamp,
+    parameters: &[Parameter],
+    commands: &mut Vec<Command>,
+    spectrum: Option<(f64, &[f32])>,
+    target: Option<(Chain<'_>, usize, f32)>,
+) {
     if card.stage != DeviceKind::Instrument {
         return;
     }
@@ -48,7 +83,9 @@ pub(super) fn show(
     ui.push_id(("filter-graph", card.id), |ui| {
         let selection = ui.id().with("filter");
         let mut selected = ui.data(|data| data.get_temp::<usize>(selection).unwrap_or_default());
-        if choices.len() > 1 {
+        if let Some((_, index, _)) = target {
+            selected = index;
+        } else if choices.len() > 1 {
             ui.horizontal_wrapped(|ui| {
                 for (index, title) in choices.iter().enumerate() {
                     ui.selectable_value(&mut selected, index, *title);
@@ -57,7 +94,9 @@ pub(super) fn show(
         } else {
             ui.label("Filter");
         }
-        ui.data_mut(|data| data.insert_temp(selection, selected));
+        if target.is_none() {
+            ui.data_mut(|data| data.insert_temp(selection, selected));
+        }
         let parameter = |id: &str| {
             let index = registration.parameters.iter().position(|p| p.id == id)?;
             parameters.get(index)?.snapshot()
@@ -66,18 +105,25 @@ pub(super) fn show(
             return;
         };
         ui.push_id(selected, |ui| {
-            let (_, outer) = ui.allocate_space(egui::vec2(ui.available_width(), HEIGHT + AXIS));
+            let height = target.map_or(HEIGHT, |(_, _, height)| height);
+            let (_, outer) = ui.allocate_space(egui::vec2(ui.available_width(), height + AXIS));
             let plot =
                 Rect::from_min_max(outer.min, egui::pos2(outer.right(), outer.bottom() - AXIS));
             let response = ui.interact(plot, ui.id().with("plot"), Sense::click_and_drag());
             if !ui.is_rect_visible(outer) || plot.width() < 16.0 {
                 return;
             }
+            if let Some((chain, _, _)) = target {
+                instrument_control(ui, &response, card, chain, filter.cutoff.0);
+            }
             let capture = response.id.with("stamp");
             if (response.is_pointer_button_down_on() || response.clicked())
                 && ui.input(|input| input.pointer.primary_pressed())
             {
                 ui.data_mut(|data| data.insert_temp(capture, stamp));
+            }
+            if ui.input(|input| !input.focused || input.key_pressed(egui::Key::Escape)) {
+                ui.data_mut(|data| data.remove::<Stamp>(capture));
             }
             let stored = ui.data(|data| data.get_temp::<Stamp>(capture));
             let primary = egui::PointerButton::Primary;

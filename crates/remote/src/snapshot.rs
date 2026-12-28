@@ -575,6 +575,7 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
                             &core.controls,
                             track,
                             stamp.generation,
+                            peer.control_gesture.as_ref(),
                         ));
                     }
                 }

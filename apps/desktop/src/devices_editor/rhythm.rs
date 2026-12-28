@@ -139,12 +139,21 @@ pub(super) fn show(
                     ("volume", "Volume"),
                     ("glue", "Glue"),
                 ] {
-                    if let Some((index, value)) = parameter(id)
-                        && let Some(value) = normalized_number(ui, stamp, label, value)
-                    {
-                        edit(RhythmEdit::SetParameters {
-                            values: vec![(index, value as f32)],
-                        });
+                    if let Some((index, value)) = parameter(id) {
+                        let (changed, touch) =
+                            normalized_number_with_touch(ui, stamp, label, value);
+                        super::parameters::record_touch(
+                            ui,
+                            card,
+                            chain,
+                            index,
+                            touch.map(|(value, released)| (f64::from(value as f32), released)),
+                        );
+                        if let Some(value) = changed {
+                            edit(RhythmEdit::SetParameters {
+                                values: vec![(index, value as f32)],
+                            });
+                        }
                     }
                 }
             });
@@ -220,15 +229,24 @@ fn scope_index(index: f32, count: usize) -> Option<usize> {
 }
 
 fn normalized_number(ui: &mut Ui, stamp: Stamp, label: &str, value: f64) -> Option<f64> {
+    normalized_number_with_touch(ui, stamp, label, value).0
+}
+
+fn normalized_number_with_touch(
+    ui: &mut Ui,
+    stamp: Stamp,
+    label: &str,
+    value: f64,
+) -> (Option<f64>, Option<(f64, bool)>) {
     ui.horizontal_wrapped(|ui| {
-        let result = ui
+        let (changed, _, touch) = ui
             .push_id(stamp.revision, |ui| {
-                mixer::number(ui, value, 0.0..=1.0, 0.004, 3, label)
+                mixer::number_response_with_touch(ui, value, 0.0..=1.0, 0.004, 3, label)
             })
             .inner;
         ui.add(egui::Label::new(theme::secondary(label)).truncate())
             .on_hover_text(label);
-        result
+        (changed, touch)
     })
     .inner
 }

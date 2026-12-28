@@ -197,6 +197,7 @@ pub(super) fn scope_frame(
             egui::CentralPanel::default().show(ctx, |ui| {
                 commands.clear();
                 let mut panel = Panel {
+                    ctx: ui.ctx().clone(),
                     card,
                     stamp: song.stamp(),
                     params: &params,
@@ -245,4 +246,104 @@ pub(super) fn click_scope(
         button(at, false),
     ]);
     (commands, request)
+}
+
+#[test]
+fn f1022_utility_field_records_intermediate_values_and_return_to_baseline() {
+    use crate::{Action, Desktop, Workspace};
+
+    let ctx = editor::test_context();
+    let song = session(4);
+    let before = song.document().manifest().clone();
+    let mut app = Desktop::empty(None, vec![]);
+    app.workspace = Some(Workspace::new(song.document().clone(), &ctx, false));
+    app.dispatch(Action::ToggleTempoRecording, &ctx);
+    app.playback.playing = true;
+
+    let gesture_frame = |app: &mut Desktop, beat, events| {
+        app.playback.beat = beat;
+        let song = &app.workspace.as_ref().unwrap().session;
+        let stamp = song.stamp();
+        app.publish_graph_recording(&ctx);
+        let (output, commands) = frame(&ctx, song, events);
+        app.record_parameter_drags(&ctx);
+        if !commands.is_empty() {
+            app.dispatch(Action::PanelCommands(stamp, commands), &ctx);
+        }
+        app.finish_parameter_pointer(&ctx);
+        output
+    };
+
+    let rect = plot(&gesture_frame(&mut app, 1.0, vec![]));
+    let center = rect.center();
+    let moved = center + egui::vec2(rect.width() / 4.0, rect.height() / 4.0);
+    let width_home = egui::pos2(moved.x, center.y);
+    gesture_frame(
+        &mut app,
+        2.0,
+        vec![Event::PointerMoved(center), button(center, true)],
+    );
+    gesture_frame(&mut app, 2.0, vec![Event::PointerMoved(moved)]);
+    gesture_frame(&mut app, 3.0, vec![Event::PointerMoved(width_home)]);
+    assert_eq!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest(),
+        &before
+    );
+    gesture_frame(&mut app, 5.0, vec![button(width_home, false)]);
+
+    let song = &app.workspace.as_ref().unwrap().session;
+    let lanes = song.document().manifest()["tracks"][0]["automation"]
+        .as_array()
+        .unwrap();
+    assert_eq!(lanes.len(), 2);
+    let points = |param| {
+        lanes
+            .iter()
+            .find(|lane| lane["paramIndex"] == param)
+            .unwrap()["points"]
+            .as_array()
+            .unwrap()
+    };
+    let width = points(2);
+    assert_eq!(width.len(), 4);
+    assert_eq!(width[0], serde_json::json!({"beat":2.0, "value":100.0}));
+    assert_eq!(width[1]["beat"], 2.0);
+    assert!((width[1]["value"].as_f64().unwrap() - 70.0).abs() < 1e-5);
+    assert_eq!(width[2], serde_json::json!({"beat":3.0, "value":100.0}));
+    assert_eq!(width[3], serde_json::json!({"beat":5.0, "value":100.0}));
+    let balance = points(1);
+    assert_eq!(balance[2]["beat"], 5.0);
+    assert!((balance[2]["value"].as_f64().unwrap() - 0.3).abs() < 1e-5);
+    app.dispatch(Action::Undo, &ctx);
+    let song = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(song.document().manifest(), &before);
+    assert!(!song.can_undo());
+
+    gesture_frame(
+        &mut app,
+        6.0,
+        vec![Event::PointerMoved(center), button(center, true)],
+    );
+    gesture_frame(&mut app, 6.0, vec![Event::PointerMoved(width_home)]);
+    gesture_frame(
+        &mut app,
+        7.0,
+        vec![Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    gesture_frame(&mut app, 8.0, vec![Event::PointerMoved(moved)]);
+    gesture_frame(&mut app, 9.0, vec![button(moved, false)]);
+    let song = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(song.document().manifest(), &before);
+    assert!(!song.can_undo());
 }

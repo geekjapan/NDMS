@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod audition;
+pub(crate) mod device_drop;
 #[cfg(test)]
 mod device_tests;
 mod devices;
@@ -168,6 +169,7 @@ enum Request {
     Refresh,
     StopAudition,
     DeviceAudition(u64, audition::DevicePreview),
+    SavedDevice(devices::SavedAction),
     Folder(folders::Action),
     RevealFile(PathBuf),
     Prepare {
@@ -276,6 +278,7 @@ pub(crate) struct BrowserState {
     presets: PresetState,
     factory_kits: crate::devices_editor::factory_kits::Jobs,
     devices: devices::State,
+    pub(crate) saved_devices: crate::custom_devices::library::Library,
     track_inspector: track::State,
     projects: projects::Projects,
 }
@@ -303,6 +306,9 @@ impl BrowserState {
     }
 
     pub(crate) fn configure(&mut self, state_root: Option<PathBuf>) {
+        if let Err(error) = self.saved_devices.configure(state_root.as_deref()) {
+            self.notice = Some(Err(error));
+        }
         self.state_root = state_root.map(|root| root.join("browser"));
         if let Some(path) = self.settings_path() {
             match Preferences::load(&path) {
@@ -372,6 +378,11 @@ impl BrowserState {
         }
         self.dirty = false;
         Ok(true)
+    }
+
+    pub(crate) fn request_device_import(&mut self) {
+        self.requests
+            .push(Request::SavedDevice(devices::SavedAction::Import));
     }
 
     pub(crate) fn request_import(&mut self) {
@@ -600,6 +611,7 @@ impl BrowserState {
                 Request::ChooseFile
                     | Request::Relink
                     | Request::ChooseProjectsFolder
+                    | Request::SavedDevice(_)
                     | Request::Prepare { .. }
             )
         });
@@ -770,12 +782,16 @@ impl BrowserState {
                                 Tab::AudioEffects => DeviceKind::Audio,
                                 _ => DeviceKind::Midi,
                             };
-                            let (changed, edits, preview) = self.devices.show(
+                            let (changed, edits, preview, saved) = self.devices.show(
                                 ui,
                                 stage,
                                 &target,
                                 &mut self.preferences.devices,
+                                &self.saved_devices,
                             );
+                            if let Some(saved) = saved {
+                                self.requests.push(Request::SavedDevice(saved));
+                            }
                             self.dirty |= changed;
                             if !edits.is_empty() {
                                 self.dismiss_device_audition();
@@ -1923,6 +1939,43 @@ impl BrowserState {
                     })
                 }
                 Request::DeviceAudition(..) => Ok(()),
+                Request::SavedDevice(action) => {
+                    let message = match action {
+                        devices::SavedAction::Import => rfd::FileDialog::new()
+                            .set_title("Import custom device")
+                            .add_filter("Custom device", &["notadevice"])
+                            .pick_file()
+                            .map(|path| {
+                                self.saved_devices
+                                    .import(&path)
+                                    .map(|()| "Custom device imported.")
+                            }),
+                        devices::SavedAction::Export(entry) => crate::files::choose_destination(
+                            "Export saved device",
+                            "Custom device",
+                            "notadevice",
+                            None,
+                        )
+                        .map(|path| {
+                            self.saved_devices
+                                .export(&path, &entry)
+                                .map(|()| "Saved device exported.")
+                        }),
+                        devices::SavedAction::Refresh => Some(
+                            self.saved_devices
+                                .refresh()
+                                .map(|()| "Device library refreshed."),
+                        ),
+                    };
+                    match message {
+                        Some(Ok(status)) => {
+                            self.notice = Some(Ok(status.into()));
+                            Ok(())
+                        }
+                        Some(Err(error)) => Err(error),
+                        None => Ok(()),
+                    }
+                }
                 Request::Refresh => {
                     self.notice = None;
                     self.check_existing_folders();

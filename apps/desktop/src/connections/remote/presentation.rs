@@ -10,8 +10,8 @@ use std::{
 use eframe::egui::Color32;
 use ndms_effects::ParameterInfo;
 use ndms_remote::{
-    ClipContent, ClipPreview, ControlBinding, ControlDevice, ControlKnob, ControlPage, RemoteHub,
-    TrackControls,
+    ClipContent, ClipPreview, ControlBinding, ControlDevice, ControlKnob, ControlPage,
+    DisplayDevice, DisplayReadback, RemoteHub, TrackControls,
 };
 use ndms_session::{DeviceId, DeviceKind, ProjectSession, SessionTakeKind, Stamp, TrackId};
 use serde_json::{Value, json};
@@ -20,7 +20,7 @@ use crate::{
     Workspace,
     playback::Playback,
     record::RemoteSlotTake,
-    settings::SessionGridOrientation,
+    settings::{SessionGridOrientation, Settings},
     song::{Assets, track_palette_index},
     studio::SessionSelection,
     theme,
@@ -80,9 +80,60 @@ const THEME_COLORS: [(&str, Color32, [&str; 2]); 22] = [
     ("Mute", theme::MUTED, ["#E0A030", "#837010"]),
 ];
 
-#[derive(PartialEq, Eq)]
+const RADIUS_STEPS: [(&str, f64); 7] = [
+    ("card", 9.0),
+    ("group", 7.0),
+    ("field", 6.0),
+    ("cell", 5.0),
+    ("valueBar", 4.0),
+    ("switch", 3.0),
+    ("fine", 2.0),
+];
+
+#[derive(PartialEq)]
+struct UserTheme {
+    colors: [Option<Color32>; THEME_COLORS.len()],
+    radii: [f64; RADIUS_STEPS.len()],
+    font: Option<String>,
+}
+
+impl UserTheme {
+    fn from_draft(draft: &ndms_mcp::ThemeDraft) -> Self {
+        let data = draft.data();
+        let scale = data["radius"]["scale"].as_f64().unwrap_or(1.0);
+        Self {
+            colors: THEME_COLORS.map(|(token, ..)| {
+                let digits = data["colors"][token].as_str()?.strip_prefix('#')?;
+                let value = u32::from_str_radix(digits, 16).ok()?;
+                let alpha = if digits.len() == 8 {
+                    (value >> 24) as u8
+                } else {
+                    255
+                };
+                Some(Color32::from_rgba_unmultiplied(
+                    (value >> 16) as u8,
+                    (value >> 8) as u8,
+                    value as u8,
+                    alpha,
+                ))
+            }),
+            radii: RADIUS_STEPS.map(|(key, base)| {
+                data["radius"]["steps"][key]
+                    .as_f64()
+                    .unwrap_or_else(|| (base * scale).round())
+            }),
+            font: data["font"]["family"].as_str().map(str::to_owned),
+        }
+    }
+}
+
+#[derive(PartialEq)]
 struct Appearance {
     classic: bool,
+    light: bool,
+    dark_pick: Option<theme::Palette>,
+    light_pick: Option<theme::Palette>,
+    user: [Option<UserTheme>; 2],
     skin: Option<([Color32; THEME_COLORS.len()], [u8; 2])>,
     track_colors: [Color32; theme::track_palette::SIZE + 2],
 }
@@ -91,6 +142,10 @@ impl Appearance {
     fn new(classic: bool, skin_radii: Option<[u8; 2]>) -> Self {
         Self {
             classic,
+            light: false,
+            dark_pick: None,
+            light_pick: None,
+            user: [None, None],
             skin: skin_radii.map(|radii| {
                 (
                     THEME_COLORS.map(|(_, stock, _)| theme::worn_surface(stock, classic)),
@@ -100,6 +155,27 @@ impl Appearance {
             track_colors: std::array::from_fn(theme::track_color),
         }
     }
+
+    fn from_settings(settings: &Settings, ctx: &eframe::egui::Context) -> Self {
+        let prefs = settings.preview();
+        let preview = settings.mcp_preview_id().map(|_| {
+            let style = ctx.style();
+            [
+                style.visuals.window_corner_radius.nw,
+                style.visuals.widgets.inactive.corner_radius.nw,
+            ]
+        });
+        let mut appearance = Self::new(prefs.classic, preview);
+        appearance.dark_pick = prefs.appearance.dark;
+        appearance.light_pick = Some(prefs.appearance.light);
+        appearance.light = prefs
+            .appearance
+            .active(ctx.system_theme())
+            .is_some_and(theme::Palette::is_light);
+        appearance.user =
+            [false, true].map(|light| settings.user_theme(light).map(UserTheme::from_draft));
+        appearance
+    }
 }
 
 impl Presentation {
@@ -108,8 +184,8 @@ impl Presentation {
         hub: &RemoteHub,
         workspace: &Workspace,
         playback: &Playback,
-        classic: bool,
-        skin_radii: Option<[u8; 2]>,
+        settings: &Settings,
+        ctx: &eframe::egui::Context,
         RemoteSessionPresentation {
             selection,
             orientation,
@@ -119,10 +195,12 @@ impl Presentation {
         let session = &workspace.session;
         let stamp = session.stamp();
         if self.controls != Some(stamp) {
-            hub.set_controls(stamp, device_controls(session));
+            let (tracks, displays) = device_controls(session);
+            hub.set_controls_with_displays(stamp, tracks, displays);
             self.controls = Some(stamp);
         }
-        let appearance = Appearance::new(classic, skin_radii);
+        hub.set_display_readbacks(stamp, display_readbacks(hub, session, playback));
+        let appearance = Appearance::from_settings(settings, ctx);
         let appearance_changed = self
             .packets
             .as_ref()
@@ -251,18 +329,67 @@ fn theme_packet(appearance: &Appearance) -> Value {
         "ndms-classic":stock_dark("NDMS Classic", true)
     });
     let classic = appearance.classic;
-    let (dark, light, light_name) = if classic {
-        ("ndms-classic", "ndms-classic-light", "NDMS Classic Light")
-    } else {
-        ("ndms-studio", "ndms-studio-light", "NDMS Studio Light")
-    };
-    let light_colors =
-        THEME_COLORS.map(|(_, _, variants)| variants[usize::from(classic)].to_owned());
     let (card, field) = theme::corner_radii(classic);
-    themes[light] = theme_entry(light_name, false, classic, light_colors, [card, field]);
+    let [dark, light] = [false, true].map(|light| {
+        let (built_in, name) = match (classic, light) {
+            (false, false) => ("ndms-studio", "NDMS Studio"),
+            (true, false) => ("ndms-classic", "NDMS Classic"),
+            (false, true) => ("ndms-studio-light", "NDMS Studio Light"),
+            (true, true) => ("ndms-classic-light", "NDMS Classic Light"),
+        };
+        let fallback = THEME_COLORS.map(|(_, stock, variants)| {
+            if light {
+                variants[usize::from(classic)].to_owned()
+            } else {
+                css(theme::surface(stock, classic))
+            }
+        });
+        let pick = if light {
+            appearance.light_pick
+        } else {
+            appearance.dark_pick
+        };
+        let colors = std::array::from_fn(|index| {
+            let token = THEME_COLORS[index].0;
+            let alternate = pick.and_then(|pick| pick.data(classic)["colors"][token].as_str());
+            alternate.unwrap_or(&fallback[index]).to_owned()
+        });
+        let entry = theme_entry(name, !light, classic, colors, [card, field]);
+        if let Some(user) = &appearance.user[usize::from(light)] {
+            let id = if light {
+                "ndms-skin-light"
+            } else {
+                "ndms-skin-dark"
+            };
+            let mut entry = entry;
+            entry["name"] = json!("NDMS skin");
+            for ((token, ..), color) in THEME_COLORS.iter().zip(user.colors) {
+                if let Some(color) = color {
+                    entry["c"][token] = json!(css(color));
+                }
+            }
+            entry["r"] = json!(
+                RADIUS_STEPS
+                    .iter()
+                    .zip(user.radii)
+                    .map(|((key, _), value)| (*key, value))
+                    .collect::<BTreeMap<_, _>>()
+            );
+            if let Some(font) = &user.font {
+                entry["font"] = json!(font);
+            }
+            themes[id] = entry;
+            id
+        } else {
+            themes[built_in] = entry;
+            built_in
+        }
+    });
     let active = if let Some((colors, radii)) = appearance.skin {
         themes["ndms-skin"] = theme_entry("NDMS skin", true, classic, colors.map(css), radii);
         "ndms-skin"
+    } else if appearance.light {
+        light
     } else {
         dark
     };
@@ -710,8 +837,84 @@ fn rack(session: &ProjectSession, id: DeviceId, name: String) -> Option<ControlD
     })
 }
 
-fn device_controls(session: &ProjectSession) -> Vec<TrackControls> {
-    array(&session.document().manifest()["tracks"])
+fn display_readbacks(
+    hub: &RemoteHub,
+    session: &ProjectSession,
+    playback: &Playback,
+) -> BTreeMap<DeviceId, DisplayReadback> {
+    let watched = hub.watched_displays(session.stamp());
+    if watched.is_empty() {
+        return BTreeMap::new();
+    }
+    let Some(meters) = playback.device_meters(session) else {
+        return BTreeMap::new();
+    };
+    watched
+        .into_iter()
+        .filter_map(|(track, device, display)| {
+            let slot =
+                |kind| (0..32).find(|&index| session.device_id(track, kind, index) == Some(device));
+            let reading = match display {
+                DisplayDevice::Audio("compressor") => {
+                    let (_, observer) = meters.effect(session, track, slot(DeviceKind::Audio)?)?;
+                    let reduction = observer.gain_reduction_db();
+                    if reduction <= 0.0 || !reduction.is_finite() {
+                        return None;
+                    }
+                    DisplayReadback::GainReduction(reduction.round() as u8)
+                }
+                DisplayDevice::Audio("reverb") => {
+                    let (_, observer) = meters.effect(session, track, slot(DeviceKind::Audio)?)?;
+                    const WET_END: usize = 11 + 2 * 1536;
+                    let mut scope = [0.0; WET_END];
+                    let count = observer.read_scope(&mut scope);
+                    DisplayReadback::ReverbTail(measured_tail(&scope[..count])?)
+                }
+                DisplayDevice::Midi(_) => {
+                    let observer = meters.midi_effect(session, track, slot(DeviceKind::Midi)?)?;
+                    let midi = |pitch| u8::try_from(pitch).ok().filter(|pitch| *pitch <= 127);
+                    let (input, output) = (midi(observer.last_in()), midi(observer.last_out()));
+                    if input.is_none() && output.is_none() {
+                        return None;
+                    }
+                    DisplayReadback::MidiNotes { input, output }
+                }
+                _ => return None,
+            };
+            Some((device, reading))
+        })
+        .collect()
+}
+
+fn measured_tail(scope: &[f32]) -> Option<[Option<u8>; 64]> {
+    // Reverb scope history follows the desktop graph: 11 header values, 1536 input and wet levels.
+    let input = scope.get(11..11 + 1536)?;
+    let wet = scope.get(11 + 1536..11 + 2 * 1536)?;
+    let onset = (3..input.len())
+        .rev()
+        .find(|&i| input[i] > -50.0 && input[i] - input[i - 3] > 9.0 && input[i] >= input[i - 1])?;
+    let reference = input[onset];
+    Some(std::array::from_fn(|index| {
+        let start = onset + index * 24;
+        let bucket = wet.get(start..wet.len().min(start + 24))?;
+        let peak = bucket
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .reduce(f32::max)?;
+        Some(
+            ((peak - reference + 72.0) / 72.0 * 37.0)
+                .clamp(0.0, 37.0)
+                .round() as u8,
+        )
+    }))
+}
+
+fn device_controls(
+    session: &ProjectSession,
+) -> (Vec<TrackControls>, BTreeMap<DeviceId, DisplayDevice>) {
+    let mut displays = BTreeMap::new();
+    let tracks = array(&session.document().manifest()["tracks"])
         .iter()
         .take(MAX_TRACKS)
         .enumerate()
@@ -722,6 +925,57 @@ fn device_controls(session: &ProjectSession) -> Vec<TrackControls> {
             let track = session.track_id(track_index)?;
             let mut devices = Vec::new();
             let mut xy = None;
+            for (index, effect) in array(&row["midiEffects"]).iter().take(32).enumerate() {
+                let Some(id) = session.device_id(track, DeviceKind::Midi, index) else {
+                    continue;
+                };
+                let Some(kind) = effect["kind"].as_u64() else {
+                    continue;
+                };
+                if kind == 6 {
+                    if let Some(device) = rack(session, id, "MIDI Effect Rack".into()) {
+                        devices.push(device);
+                    }
+                    continue;
+                }
+                let Some(kind) = ndms_midi_effects::MidiEffectKind::ALL
+                    .get(kind as usize)
+                    .copied()
+                else {
+                    continue;
+                };
+                let Ok(values) = ndms_midi_effects::parameter_values(effect) else {
+                    continue;
+                };
+                let knobs = values
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(parameter, value)| {
+                        let info = kind.param(parameter)?;
+                        if info.min >= info.max || matches!(info.name.as_ref(), "View" | "Learn") {
+                            return None;
+                        }
+                        Some(knob(
+                            id,
+                            parameter,
+                            info.name.into_owned(),
+                            f64::from(value),
+                            f64::from(info.min),
+                            f64::from(info.max),
+                            false,
+                        ))
+                    })
+                    .collect();
+                displays.insert(id, DisplayDevice::Midi(kind.slug()));
+                let name = effect["name"]
+                    .as_str()
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or(kind.slug());
+                devices.push(ControlDevice {
+                    name: name.chars().take(80).collect(),
+                    pages: pages(knobs),
+                });
+            }
             let instrument = &row["instrument"];
             if let Some(id) = session.device_id(track, DeviceKind::Instrument, 0) {
                 if let Some(device) = rack(session, id, "Instrument Rack".into()) {
@@ -763,6 +1017,7 @@ fn device_controls(session: &ProjectSession) -> Vec<TrackControls> {
                             xy = Some(("Nota Flux".into(), [x, y]));
                         }
                     }
+                    displays.insert(id, DisplayDevice::Instrument(registration.slug));
                     devices.push(ControlDevice {
                         name: registration.slug.into(),
                         pages: pages(knobs),
@@ -829,6 +1084,9 @@ fn device_controls(session: &ProjectSession) -> Vec<TrackControls> {
                     }
                 }
                 if !knobs.is_empty() {
+                    if let Some(kind) = ndms_effects::builtin_id(kind) {
+                        displays.insert(id, DisplayDevice::Audio(kind));
+                    }
                     devices.push(ControlDevice {
                         name,
                         pages: pages(knobs),
@@ -837,7 +1095,8 @@ fn device_controls(session: &ProjectSession) -> Vec<TrackControls> {
             }
             Some(TrackControls { track, devices, xy })
         })
-        .collect()
+        .collect();
+    (tracks, displays)
 }
 
 #[cfg(test)]
@@ -995,7 +1254,11 @@ mod tests {
         let session = project();
         let track = session.track_id(1).unwrap();
         let id = session.device_id(track, DeviceKind::Audio, 0).unwrap();
-        let grids = device_controls(&session);
+        let (grids, displays) = device_controls(&session);
+        assert_eq!(
+            displays.get(&id),
+            Some(&DisplayDevice::Audio("auto-filter"))
+        );
         let grid = grids.iter().find(|grid| grid.track == track).unwrap();
         let (name, xy) = grid.xy.as_ref().unwrap();
         assert_eq!(name, "auto-filter");
@@ -1030,7 +1293,7 @@ mod tests {
         );
         let track = session.track_id(0).unwrap();
         let instrument = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
-        let controls = device_controls(&session);
+        let (controls, _) = device_controls(&session);
         let (name, axes) = controls[0].xy.as_ref().unwrap();
         assert_eq!(name, "Nota Flux");
         assert_eq!(
@@ -1077,6 +1340,95 @@ mod tests {
             assert_eq!(packet["th"][light_id]["dark"], false);
             assert_eq!(packet["th"][light_id]["c"]["BgApp"], light_bg);
         }
+    }
+
+    #[test]
+    fn f0808_measured_tail_uses_the_observed_wet_signal_relative_to_input() {
+        let mut scope = vec![-120.0; 11 + 2 * 1536];
+        assert!(measured_tail(&scope).is_none());
+        let onset = 64;
+        scope[11 + onset] = -10.0;
+        scope[11 + 1536 + onset + 5] = -10.0;
+        scope[11 + 1536 + onset + 24] = -46.0;
+        let measured = measured_tail(&scope).unwrap();
+        assert_eq!(&measured[..3], &[Some(37), Some(19), Some(0)]);
+        assert_eq!(measured[63], None);
+        assert!(measured_tail(&scope[..11 + 1536]).is_none());
+    }
+
+    #[test]
+    fn f0787_remote_user_skin_geometry_tracks_settings_and_system_theme() {
+        use eframe::egui::{Context, RawInput, Theme};
+        use std::fs;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let directory = root.join("Themes");
+        fs::create_dir(&directory).unwrap();
+        for (light, id, family, base) in [
+            (
+                true,
+                "synthetic-day",
+                "Day Family",
+                theme::Palette::StudioLight,
+            ),
+            (
+                false,
+                "synthetic-night",
+                "Night Family",
+                theme::Palette::StudioDark,
+            ),
+        ] {
+            let mut file = base.data(false).clone();
+            file["id"] = json!(id);
+            file["formatVersion"] = json!(3);
+            file["font"] = json!({"family":family,"values":"Private Values"});
+            file["radius"] = json!({"scale":0.5,"steps":{"cell":0,"switch":2.5}});
+            file["kind"] = json!(if light { "light" } else { "dark" });
+            fs::write(directory.join(format!("{id}.json")), file.to_string()).unwrap();
+        }
+        let catalog = theme::user::UserThemes::scan(&directory);
+        assert!(catalog.problems.is_empty(), "{:?}", catalog.problems);
+        let mut settings = Settings::with_state_root(Some(&root));
+        settings.current = serde_json::from_value(json!({
+            "appearance":{"color_mode":"System"},
+            "user_dark_theme":"synthetic-night",
+            "user_light_theme":"synthetic-day",
+        }))
+        .unwrap();
+        let ctx = Context::default();
+        let packet = |settings: &mut Settings, system_theme| {
+            let mut packet = Value::Null;
+            let _ = ctx.run(
+                RawInput {
+                    system_theme: Some(system_theme),
+                    ..Default::default()
+                },
+                |ctx| {
+                    settings.apply_stored_appearance(ctx);
+                    packet = theme_packet(&Appearance::from_settings(settings, ctx));
+                },
+            );
+            packet
+        };
+        let dark = packet(&mut settings, Theme::Dark);
+        assert_eq!(dark["on"], dark["dark"]);
+        let light = packet(&mut settings, Theme::Light);
+        assert_eq!(light["on"], light["light"]);
+        assert_eq!(light["th"], dark["th"]);
+        for (key, expected) in [("dark", "Night Family"), ("light", "Day Family")] {
+            let theme = &light["th"][light[key].as_str().unwrap()];
+            assert_eq!(theme["font"], expected);
+            assert_eq!(
+                theme["r"],
+                json!({"card":5.0,"group":4.0,"field":3.0,"cell":0.0,
+                "valueBar":2.0,"switch":2.5,"fine":1.0})
+            );
+        }
+        let wire = light.to_string();
+        assert!(!wire.contains("Private Values"));
+        assert!(!wire.contains("synthetic-day"));
+        assert!(!wire.contains("synthetic-night"));
     }
 
     #[test]

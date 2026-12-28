@@ -1144,3 +1144,106 @@ fn f1684_browser_filters_hidden_plugins_and_ignores_a_stale_insertion() {
     assert_eq!(devices[1]["pluginId"], shown.to_string());
     assert_eq!(devices[1]["bypassed"], true);
 }
+
+#[test]
+fn f2402_patch_rows_add_with_double_click_and_drop_on_matching_chain() {
+    let ctx = context();
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let path = root.join("Fixture.notadevice");
+    let source = "export default device({name:'Saved Fixture',process(l,r){return [l,r];}});";
+    std::fs::write(
+        &path,
+        json!({
+            "format":"nota.device", "formatVersion":1, "id":"cb188481-6179-457a-a53b-cd1c824961c0",
+            "kind":"audioEffect", "name":"Saved Fixture", "source":source,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut browser = BrowserState {
+        tab: Tab::AudioEffects,
+        ..BrowserState::default()
+    };
+    browser.saved_devices.configure(Some(&root)).unwrap();
+    browser.saved_devices.import(&path).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    session
+        .apply(
+            session.stamp(),
+            &[Command::CreateTrack {
+                kind: TrackKind::Audio,
+                name: "Receiver".into(),
+            }],
+        )
+        .unwrap();
+    let track = session.track_id(0).unwrap();
+    let mut editor = crate::devices_editor::DeviceEditor::default();
+    let stage = DeviceKind::Audio;
+    let mut draw = |events| {
+        let mut edits = Vec::new();
+        let output = ctx.run(input(events, 900.0), |ctx| {
+            egui::SidePanel::left("f2402 saved browser")
+                .exact_width(270.0)
+                .show(ctx, |ui| {
+                    edits.extend(browser.show_with_target(
+                        ui,
+                        BrowserTarget {
+                            session: &session,
+                            selected_track: Some(track),
+                            plugins: &[],
+                            plugin_visibility: &Default::default(),
+                            master_selected: false,
+                            blocked: false,
+                        },
+                        0.0,
+                    ));
+                });
+            egui::CentralPanel::default().show(ctx, |ui| {
+                editor.show(ui, &session, Some(track), &mut edits);
+            });
+        });
+        (output, edits)
+    };
+    let (output, _) = draw(vec![]);
+    let search = text_position(&output, "Search devices").unwrap();
+    draw(pointer(search, egui::PointerButton::Primary, true));
+    draw(pointer(search, egui::PointerButton::Primary, false));
+    let (mut output, _) = draw(vec![Event::Text("Saved".into())]);
+    assert!(text_position(&output, "Patch (1)").is_some());
+    let row = text_position(&output, "Saved Fixture").unwrap();
+    output
+        .shapes
+        .retain(|shape| shape.clip_rect.left() >= 270.0);
+    let destination = text_position(&output, "Audio Effects").unwrap();
+    let primary = egui::PointerButton::Primary;
+    assert!(draw(pointer(row, primary, true)).1.is_empty());
+    assert!(draw(pointer(row, primary, false)).1.is_empty());
+    assert!(draw(pointer(row, primary, true)).1.is_empty());
+    let (_, double_clicked) = draw(pointer(row, primary, false));
+    assert!(
+        matches!(&double_clicked[..], [Command::InsertCustomDevice { source: actual, .. }] if actual == source)
+    );
+    assert!(draw(pointer(row, primary, true)).1.is_empty());
+    assert!(draw(vec![Event::PointerMoved(destination)]).1.is_empty());
+    let (_, dropped) = draw(pointer(destination, primary, false));
+    assert!(
+        matches!(&dropped[..], [Command::InsertCustomDevice { track: Some(target), kind, source: actual, .. }]
+        if *target == track && *kind == stage && actual == source)
+    );
+    session.apply_manual(session.stamp(), &dropped).unwrap();
+    let inserted = crate::custom_devices::Device {
+        track,
+        id: session.device_id(track, stage, 0).unwrap(),
+        stage,
+    };
+    assert_eq!(
+        crate::custom_devices::Review::read(&session, inserted)
+            .unwrap()
+            .source,
+        source
+    );
+}
+
+#[path = "device_drop_tests.rs"]
+mod device_drop_tests;

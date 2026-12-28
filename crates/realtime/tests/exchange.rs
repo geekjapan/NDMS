@@ -23,6 +23,9 @@ mod count_in;
 #[path = "exchange/device_actions.rs"]
 mod device_actions;
 
+#[path = "exchange/effect_preview.rs"]
+mod effect_preview;
+
 #[path = "exchange/group_slots.rs"]
 mod group_slots;
 
@@ -1282,6 +1285,33 @@ fn master_pan_preview_and_readback_follow_the_automation_until_canceled() {
 
     control.clear_mix_previews();
     assert_eq!(process(&mut control), (right, [1.0, 1.0]));
+}
+
+#[test]
+fn f1022_master_gain_preview_applies_at_threefold_without_widening_track_gain() {
+    let track = MixTarget::Volume(NodeId::Track(0));
+    let master = MixTarget::Volume(NodeId::Master);
+    let renderer = Renderer::prepare(&impulse(), RATE).unwrap();
+    let (mut control, mut output) = connect(renderer, FIRST);
+    let mut frames = [[0.0; 2]; 576];
+    control.play();
+    let mut process = |control: &mut ndms_realtime::Control| {
+        control.seek(0);
+        assert_eq!(memory_operations(|| output.process(&mut frames)), (0, 0));
+        [frames[257][0], frames[513][1]]
+    };
+    let original = process(&mut control);
+    assert!(original[0] > 0.0 && original[1] < 0.0);
+
+    assert!(control.preview_mix(FIRST, &[(track, 0.25), (master, 3.0)]));
+    let louder = original.map(|sample| 1.5 * sample);
+    assert_eq!(process(&mut control), louder);
+    assert_eq!(control.snapshot().master_controls[1], 3.0);
+    assert!(!control.preview_mix(FIRST, &[(track, 3.0), (master, 1.0)]));
+    assert!(!control.preview_mix(FIRST, &[(track, 0.0), (master, 4.01)]));
+    assert_eq!(process(&mut control), louder);
+    assert!(control.preview_mix(FIRST, &[]));
+    assert_eq!(process(&mut control), original);
 }
 
 #[test]

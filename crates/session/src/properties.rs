@@ -53,7 +53,12 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             accents,
         } => set_click_pattern(manifest, *bar, *count, *accents)?,
         SetMasterVolume { volume } => {
-            validate_number(*volume, 0.0, 4.0, "master volume must be between 0 and 4")?;
+            validate_number(
+                *volume,
+                0.0,
+                ndms_engine::MAX_MASTER_VOLUME,
+                "master volume must be between 0 and 4",
+            )?;
             set_number(&mut manifest["transport"], "masterVolume", *volume, 1.0)?;
         }
         SetMasterPan { pan } => {

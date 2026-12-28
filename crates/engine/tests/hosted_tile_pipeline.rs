@@ -1,0 +1,378 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+#![cfg(any(target_os = "macos", target_os = "linux"))]
+
+use std::{
+    collections::VecDeque,
+    f32::consts::FRAC_1_SQRT_2,
+    fs::{self, File, Permissions},
+    os::{fd::FromRawFd, unix::fs::PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+
+use ndms_engine::{
+    HostedNode, HostedOfflineRenderer, PreparedHostedInsert, PreparedOfflineHostedInsert, Renderer,
+};
+use ndms_media::Audio;
+use ndms_plugins::{
+    BLOCK_FRAMES, ParameterTiming, PlaybackConfig, PluginCommand, PluginControl, PluginDescriptor,
+    PluginError, PluginEvent, PluginHost, PluginId, PluginInfo, PluginState,
+    start_playback_for_callback,
+    wire::{self, Reply, Request},
+};
+use ndms_project::ProjectDocument;
+use serde_json::json;
+
+const ID: PluginId = PluginId::AppleLowPass;
+const RATE: u32 = 48_000;
+const IMPULSE: usize = 253;
+const INTRINSIC: usize = 17;
+const OFFLINE_MODE_DELAY: usize = 7;
+const TIMEOUT: Duration = Duration::from_secs(5);
+const MOCK_WORKER: &str = "NDMS_TILE_PIPELINE_MOCK_WORKER";
+
+fn quote_shell(path: &Path) -> String {
+    format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''"))
+}
+
+fn fixture(root: &Path) -> (PathBuf, ProjectDocument) {
+    let worker = root.join("worker");
+    let exe = quote_shell(&std::env::current_exe().unwrap());
+    let gate = quote_shell(&root.join("run-dsp"));
+    fs::write(
+        &worker,
+        format!(
+            "#!/bin/sh\n{MOCK_WORKER}={gate} exec {exe} --exact offline_impulse_and_parallel_path_stay_aligned_across_partitions \\
+                3<&0 4>&1 </dev/null >/dev/null\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&worker, Permissions::from_mode(0o700)).unwrap();
+
+    for (name, impulse) in [("hosted", [0.5, 0.0]), ("direct", [0.0, 0.25])] {
+        let mut frames = vec![[0.0; 2]; 2_048];
+        frames[IMPULSE] = impulse;
+        Audio {
+            sample_rate: RATE,
+            frames,
+        }
+        .write_wav(&root.join(format!("{name}.wav")))
+        .unwrap();
+    }
+    fs::write(
+        root.join("project.json"),
+        json!({
+            "formatVersion": 39,
+            "tracks": [
+                {
+                    "type": 0, "volume": 1.0,
+                    "audioClips": [{"sample": "hosted.wav", "startBeat": 0}],
+                    "devices": [{"builtinKind": -1, "pluginId": ID.to_string()}]
+                },
+                {
+                    "type": 0, "volume": 1.0,
+                    "audioClips": [{"sample": "direct.wav", "startBeat": 0}]
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    (worker, ProjectDocument::open(root).unwrap())
+}
+
+fn synthetic_worker(gate: &Path) {
+    // The fixture inherits the protocol sockets on fd 3/4 to keep libtest output off the wire.
+    let stream = |socket| {
+        // SAFETY: dup either fails or gives us a new descriptor owned solely by this File.
+        let fd = unsafe { libc::dup(socket) };
+        assert!(fd >= 0, "missing worker channel");
+        unsafe { File::from_raw_fd(fd) }
+    };
+    let (mut input, mut output) = (stream(3), stream(4));
+    let mut info = PluginInfo {
+        descriptor: PluginDescriptor {
+            id: ID,
+            name: "Synthetic delay".into(),
+            vendor: None,
+            category: None,
+            version: 1,
+            instrument: false,
+        },
+        sample_rate: f64::from(RATE),
+        latency_frames: INTRINSIC as u32,
+        parameter_timing: ParameterTiming::SampleOffset,
+        supports_offline_info: gate.with_file_name("report-latency").is_file(),
+        instrument: false,
+        parameters: vec![],
+    };
+    let mut offline_mode = false;
+    let mut intrinsic = INTRINSIC;
+    let mut delay = VecDeque::from(vec![[0.0; 2]; intrinsic]);
+    while let Some(request) = wire::read(&mut input).unwrap() {
+        let reply = match request {
+            Request::Open { id, sample_rate } => {
+                assert_eq!((id, sample_rate), (ID, f64::from(RATE)));
+                Reply::Info(info.clone())
+            }
+            Request::Process { input, .. } => {
+                let deadline = Instant::now() + TIMEOUT;
+                while !gate.is_file() {
+                    assert!(Instant::now() < deadline, "synthetic DSP gate timed out");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert_eq!(input.len(), 64);
+                Reply::Audio(
+                    input
+                        .into_iter()
+                        .map(|frame| {
+                            delay.push_back(frame.map(|sample| sample * 0.5));
+                            delay.pop_front().unwrap()
+                        })
+                        .collect(),
+                )
+            }
+            Request::RestoreState(state) => {
+                intrinsic = usize::from(state.as_bytes()[0]);
+                let latency = intrinsic + usize::from(offline_mode) * OFFLINE_MODE_DELAY;
+                delay = VecDeque::from(vec![[0.0; 2]; latency]);
+                info.latency_frames = latency as u32;
+                Reply::Done
+            }
+            Request::Reset => {
+                delay = VecDeque::from(vec![[0.0; 2]; info.latency_frames as usize]);
+                Reply::Done
+            }
+            Request::SetOffline {
+                offline,
+                return_info,
+            } => {
+                assert_eq!(return_info, info.supports_offline_info);
+                if offline != offline_mode && info.supports_offline_info {
+                    offline_mode = offline;
+                    let latency = intrinsic + usize::from(offline_mode) * OFFLINE_MODE_DELAY;
+                    delay = VecDeque::from(vec![[0.0; 2]; latency]);
+                    info.latency_frames = latency as u32;
+                }
+                if return_info {
+                    Reply::Info(info.clone())
+                } else {
+                    Reply::Done
+                }
+            }
+            Request::Close => {
+                wire::write(&mut output, &Reply::Done).unwrap();
+                return;
+            }
+            _ => panic!("unexpected synthetic worker request"),
+        };
+        wire::write(&mut output, &reply).unwrap();
+    }
+}
+
+fn impulses(frames: &[[f32; 2]]) -> Vec<(usize, [f32; 2])> {
+    frames
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, frame)| frame != [0.0; 2])
+        .collect()
+}
+
+#[test]
+fn offline_impulse_and_parallel_path_stay_aligned_across_partitions() {
+    if let Some(gate) = std::env::var_os(MOCK_WORKER) {
+        synthetic_worker(Path::new(&gate));
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (worker, document) = fixture(root.path());
+    fs::write(root.path().join("run-dsp"), []).unwrap();
+    let host = PluginHost::open(&worker, ID, RATE, TIMEOUT).unwrap();
+    let insert = PreparedOfflineHostedInsert::new(HostedNode::Track(0), 0, host).unwrap();
+    let mut renderer = HostedOfflineRenderer::prepare(&document, RATE, vec![insert]).unwrap();
+
+    for partition in [17, 64, 127, 512] {
+        renderer.seek(0).unwrap();
+        let rendered = renderer.render(512, partition).unwrap();
+        assert_eq!(
+            impulses(&rendered.frames),
+            [(
+                IMPULSE + 64 + INTRINSIC,
+                [0.25, 0.25].map(|sample| sample * FRAC_1_SQRT_2)
+            )]
+        );
+    }
+}
+
+#[test]
+fn realtime_impulse_stays_aligned_when_callback_has_to_use_dry_fallback() {
+    const CALLBACK: usize = 512;
+    let root = tempfile::tempdir().unwrap();
+    let (worker, document) = fixture(root.path());
+    let (mut control, endpoint) = start_playback_for_callback(
+        PlaybackConfig {
+            worker,
+            id: ID,
+            sample_rate: RATE,
+            initial_state: None,
+            timeout: TIMEOUT,
+        },
+        CALLBACK,
+    )
+    .unwrap();
+    let event = next_event(&mut control);
+    assert!(matches!(event, PluginEvent::Ready(_)), "{event:?}");
+    let insert = PreparedHostedInsert::new(
+        HostedNode::Track(0),
+        0,
+        endpoint,
+        Arc::new(Mutex::new(control)),
+    )
+    .unwrap();
+    let mut renderer =
+        Renderer::prepare_with_hosted_inserts(&document, RATE, vec![insert]).unwrap();
+    let latency = CALLBACK + INTRINSIC;
+    assert_eq!(renderer.main_latency(), latency);
+    let mut rendered = [[0.0; 2]; 3 * CALLBACK];
+    let (first, rest) = rendered.split_at_mut(CALLBACK);
+    let (second, third) = rest.split_at_mut(CALLBACK);
+    renderer.process(first);
+    renderer.process(second);
+    assert_eq!(
+        renderer.hosted_telemetry().underruns,
+        (CALLBACK / BLOCK_FRAMES) as u64
+    );
+
+    fs::write(root.path().join("run-dsp"), []).unwrap();
+    renderer
+        .wait_for_pending_hosted_insert_wet(Instant::now() + TIMEOUT)
+        .unwrap();
+    renderer.process(third);
+    let telemetry = renderer.hosted_telemetry();
+    assert_eq!(telemetry.underruns, (CALLBACK / BLOCK_FRAMES) as u64);
+    assert_eq!(telemetry.late_blocks, (CALLBACK / BLOCK_FRAMES) as u64);
+    assert_eq!(
+        impulses(&rendered),
+        [(
+            IMPULSE + latency,
+            [0.5, 0.25].map(|sample| sample * FRAC_1_SQRT_2)
+        )]
+    );
+}
+
+fn next_event(control: &mut PluginControl) -> PluginEvent {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(event) = control.poll_event() {
+            return event;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn state_restore_updates_native_latency_in_the_selected_processing_mode() {
+    const RESTORED: u8 = 29;
+    let root = tempfile::tempdir().unwrap();
+    let (worker, document) = fixture(root.path());
+    fs::write(root.path().join("report-latency"), []).unwrap();
+    fs::write(root.path().join("run-dsp"), []).unwrap();
+
+    let mut host = PluginHost::open(&worker, ID, RATE, TIMEOUT).unwrap();
+    host.set_offline(true).unwrap();
+    assert_eq!(
+        host.info().latency_frames as usize,
+        INTRINSIC + OFFLINE_MODE_DELAY
+    );
+    host.restore_state(&PluginState::from_bytes(ID, vec![RESTORED]).unwrap())
+        .unwrap();
+    let native_latency = usize::from(RESTORED) + OFFLINE_MODE_DELAY;
+    assert_eq!(host.info().latency_frames as usize, native_latency);
+    let insert = PreparedOfflineHostedInsert::new(HostedNode::Track(0), 0, host).unwrap();
+    let mut renderer = HostedOfflineRenderer::prepare(&document, RATE, vec![insert]).unwrap();
+    assert_eq!(
+        renderer.prepare_track_capture(0).unwrap(),
+        64 + native_latency
+    );
+
+    let rendered = renderer.render(512, 127).unwrap();
+    assert_eq!(
+        impulses(&rendered.frames),
+        [(
+            IMPULSE + 64 + native_latency,
+            [0.25, 0.25].map(|sample| sample * FRAC_1_SQRT_2),
+        )]
+    );
+}
+
+#[test]
+fn changed_live_latency_requires_preparation_and_keeps_fallback_aligned() {
+    const CALLBACK: usize = 512;
+    const INITIAL: u8 = 29;
+    let root = tempfile::tempdir().unwrap();
+    let (worker, document) = fixture(root.path());
+    fs::write(root.path().join("report-latency"), []).unwrap();
+    fs::write(root.path().join("run-dsp"), []).unwrap();
+    let (mut control, endpoint) = start_playback_for_callback(
+        PlaybackConfig {
+            worker,
+            id: ID,
+            sample_rate: RATE,
+            initial_state: Some(PluginState::from_bytes(ID, vec![INITIAL]).unwrap()),
+            timeout: TIMEOUT,
+        },
+        CALLBACK,
+    )
+    .unwrap();
+    let PluginEvent::Ready(info) = next_event(&mut control) else {
+        panic!("expected ready after startup state restore");
+    };
+    assert_eq!(info.latency_frames, u32::from(INITIAL));
+
+    let latency = CALLBACK + usize::from(INITIAL);
+    assert_eq!(endpoint.latency_frames() as usize, latency);
+    let control = Arc::new(Mutex::new(control));
+    let insert =
+        PreparedHostedInsert::new(HostedNode::Track(0), 0, endpoint, control.clone()).unwrap();
+    let mut renderer =
+        Renderer::prepare_with_hosted_inserts(&document, RATE, vec![insert]).unwrap();
+    let mut control = control.lock().unwrap();
+    control
+        .try_command(PluginCommand::RestoreState(
+            PluginState::from_bytes(ID, vec![INITIAL]).unwrap(),
+        ))
+        .unwrap();
+    let event = next_event(&mut control);
+    assert!(matches!(event, PluginEvent::StateRestored), "{event:?}");
+
+    control
+        .try_command(PluginCommand::RestoreState(
+            PluginState::from_bytes(ID, vec![INITIAL + 2]).unwrap(),
+        ))
+        .unwrap();
+    let event = next_event(&mut control);
+    assert!(
+        matches!(event, PluginEvent::Failed(PluginError::Protocol(_))),
+        "{event:?}"
+    );
+    drop(control);
+
+    assert_eq!(renderer.main_latency(), latency);
+    assert_eq!(renderer.hosted_telemetry().unavailable, 1);
+    let mut rendered = [[0.0; 2]; 2 * CALLBACK];
+    for callback in rendered.chunks_exact_mut(CALLBACK) {
+        renderer.process(callback);
+    }
+    assert_eq!(
+        impulses(&rendered),
+        [(
+            IMPULSE + latency,
+            [0.5, 0.25].map(|sample| sample * FRAC_1_SQRT_2),
+        )]
+    );
+}

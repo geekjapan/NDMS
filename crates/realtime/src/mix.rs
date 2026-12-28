@@ -47,7 +47,11 @@ impl Writer {
         let tracks = (self.next.len() - 2) / 2;
         for &(target, value) in values {
             let index = match target {
-                MixTarget::Volume(NodeId::Master) if (0.0..=1.5).contains(&value) => 0,
+                MixTarget::Volume(NodeId::Master)
+                    if (0.0..=ndms_engine::MAX_MASTER_VOLUME).contains(&f64::from(value)) =>
+                {
+                    0
+                }
                 MixTarget::Pan(NodeId::Master) if (-1.0..=1.0).contains(&value) => 1,
                 MixTarget::Volume(NodeId::Track(i))
                     if i < tracks && (0.0..=1.5).contains(&value) =>

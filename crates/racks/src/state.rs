@@ -961,6 +961,42 @@ impl RackState {
         Ok(remap)
     }
 
+    /// Moves an insert and its macro targets to the end of a sibling chain.
+    /// Returns the old source length and the new destination slot for project routes.
+    pub fn move_child_to_chain(
+        &mut self,
+        source: usize,
+        is_midi: bool,
+        slot: usize,
+        destination: usize,
+    ) -> Result<(usize, usize), RackError> {
+        if source == destination {
+            return Err(RackError::Invalid("rack child needs another chain"));
+        }
+        let count = self.child_list(source, is_midi)?.len();
+        let at = self.child_list(destination, is_midi)?.len();
+        if slot >= count || at >= MAX_DEVICES {
+            return Err(RackError::Invalid("rack child transfer index or capacity"));
+        }
+        self.require_unmapped_landing(destination, is_midi, at)?;
+        let child = self.child_list(source, is_midi)?.remove(slot);
+        self.child_list(destination, is_midi)?.push(child);
+        for mapping in &mut self.mappings {
+            if mapping.chain == source as i32
+                && let Some(old) = mapping_slot(mapping.device, is_midi)
+                && old < count
+            {
+                if old == slot {
+                    mapping.chain = destination as i32;
+                    mapping.device = mapping_device(at, is_midi);
+                } else if old > slot {
+                    mapping.device = mapping_device(old - 1, is_midi);
+                }
+            }
+        }
+        Ok((count, at))
+    }
+
     /// Inserts an independent copy of a chain insert and its macro mappings.
     pub fn duplicate_child(
         &mut self,
@@ -1003,7 +1039,56 @@ impl RackState {
         Ok(())
     }
 
+    /// Inserts copied device state while keeping existing macro mappings on their children.
+    pub fn insert_child(
+        &mut self,
+        chain: usize,
+        is_midi: bool,
+        index: usize,
+        child: Child,
+    ) -> Result<usize, RackError> {
+        let children = self.child_list(chain, is_midi)?;
+        let count = children.len();
+        if index > count || count >= MAX_DEVICES {
+            return Err(RackError::Invalid("rack child insert index or capacity"));
+        }
+        self.require_unmapped_landing(chain, is_midi, count)?;
+        self.child_list(chain, is_midi)?.insert(index, child);
+        for mapping in &mut self.mappings {
+            if mapping.chain == chain as i32
+                && let Some(slot) = mapping_slot(mapping.device, is_midi)
+                && (index..count).contains(&slot)
+            {
+                mapping.device = mapping_device(slot + 1, is_midi);
+            }
+        }
+        Ok(count)
+    }
+
+    fn require_unmapped_landing(
+        &self,
+        chain: usize,
+        is_midi: bool,
+        index: usize,
+    ) -> Result<(), RackError> {
+        if self.mappings.iter().any(|mapping| {
+            mapping.chain == chain as i32 && mapping_slot(mapping.device, is_midi) == Some(index)
+        }) {
+            return Err(RackError::Invalid(
+                "rack child landing has a dangling macro target",
+            ));
+        }
+        Ok(())
+    }
+
     fn child_list(&mut self, chain: usize, is_midi: bool) -> Result<&mut Vec<Child>, RackError> {
+        if (is_midi
+            && (!matches!(self.kind, RackKind::Instrument | RackKind::Midi)
+                || chain >= MAX_MIDI_CHAINS))
+            || (!is_midi && self.kind == RackKind::Midi)
+        {
+            return Err(RackError::Invalid("rack child placement"));
+        }
         let chain = self
             .chains
             .get_mut(chain)

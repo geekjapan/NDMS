@@ -10,6 +10,7 @@ pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
     ("get_engine_info", &[]),
     ("get_cpu_load", &[]),
     ("list_audio_inputs", &[]),
+    ("list_midi_outputs", &[]),
     ("list_system_fonts", &[]),
     ("list_user_presets", &[]),
     ("list_ai_models", &[]),
@@ -24,26 +25,45 @@ pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
     ("get_controller_focus", &["portUid"]),
 ];
 
-pub(crate) fn check(current: Option<&(dyn Fn() -> bool + Send)>) -> Result<(), ScriptError> {
-    if current.is_some_and(|check| !check()) {
+pub(crate) type PublicationCheck = dyn Fn(bool) -> bool + Send;
+
+pub(crate) fn check(
+    current: Option<&PublicationCheck>,
+    edits_output: bool,
+) -> Result<(), ScriptError> {
+    if current.is_some_and(|check| !check(edits_output)) {
         return Err(ScriptError::Input("live engine data is no longer shared"));
     }
     Ok(())
 }
 
 impl ScriptRun {
-    /// Attach the owner's live mixer and engine snapshot for this approved local run only.
+    /// Supply the host binding only for the lifetime of the attached live snapshot.
+    pub fn with_midi_output(
+        mut self,
+        output: Option<(String, String)>,
+    ) -> Result<Self, ScriptError> {
+        if let Some((handle, uid)) = output {
+            if self.live_publication.is_none() || handle.is_empty() || uid.is_empty() {
+                return Err(ScriptError::Input("no current MIDI output permission"));
+            }
+            self.request.project.midi_roles.share_output(handle, uid);
+        }
+        Ok(self)
+    }
+
+    /// Attach the owner's snapshot. The predicate receives true only when a change uses the selected MIDI port.
     pub fn with_shared_live(
         mut self,
         snapshot: String,
-        is_current: impl Fn() -> bool + Send + 'static,
+        is_current: impl Fn(bool) -> bool + Send + 'static,
     ) -> Result<Self, ScriptError> {
         if !matches!(self.request.mode, RunMode::Run) || snapshot.len() > MAX_BYTES {
             return Err(ScriptError::Input(
                 "live engine data is unavailable for this run",
             ));
         }
-        check(Some(&is_current))?;
+        check(Some(&is_current), false)?;
         self.request.project.shared_live = Some(snapshot);
         self.live_publication = Some(Box::new(is_current));
         Ok(self)
@@ -62,7 +82,7 @@ mod tests {
 
     fn run(mode: RunMode, snapshot: Option<String>) -> Outcome {
         let source = r#"tool({ can: "read", run() {
-            const names = ["get_master_meter", "get_track_meter", "get_engine_info", "get_cpu_load", "list_audio_inputs",
+            const names = ["get_master_meter", "get_track_meter", "get_engine_info", "get_cpu_load", "list_audio_inputs", "list_midi_outputs",
                 "list_system_fonts", "list_user_presets", "list_plugins", "find_plugin", "list_downloads", "list_ai_models",
                 "list_midi_devices", "list_controllers", "list_controller_profiles", "get_midi_mappings", "get_midi_activity", "get_controller_focus"];
             return names.map(name => {

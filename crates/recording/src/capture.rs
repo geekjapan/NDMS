@@ -372,7 +372,7 @@ pub struct Recorder {
     directory: PathBuf,
     shared: Arc<Shared>,
     worker: Option<JoinHandle<Result<(), RecordingError>>>,
-    preview: Option<Arc<Mutex<TakePreview>>>,
+    previews: Option<Arc<Mutex<Vec<TakePreview>>>>,
 }
 
 impl Recorder {
@@ -386,7 +386,11 @@ impl Recorder {
     }
 
     pub fn take_preview(&self) -> Option<TakePreview> {
-        Some(self.preview.as_ref()?.try_lock().ok()?.clone())
+        self.previews.as_ref()?.try_lock().ok()?.first().cloned()
+    }
+
+    pub fn take_previews(&self) -> Option<Vec<TakePreview>> {
+        Some(self.previews.as_ref()?.try_lock().ok()?.clone())
     }
 
     /// Persist callback acknowledgement so recovery can retain lead-in MIDI even if no
@@ -486,7 +490,7 @@ pub fn open_with_manual_tempo(
     config: RecordingConfig,
     manual_bpm: Option<f64>,
 ) -> Result<(CaptureStream, Recorder), RecordingError> {
-    open_with_span(recovery_parent, config, manual_bpm, None, None)
+    open_with_span(recovery_parent, config, manual_bpm, None, Vec::new())
 }
 
 /// Gate the journal on callback placement while its sources can queue the first samples.
@@ -497,22 +501,30 @@ pub fn open_rolling(
     manual_bpm: Option<f64>,
     resolve: impl Fn() -> Option<Result<RecordingSpan, RecordingError>> + Send + 'static,
 ) -> Result<(CaptureStream, Recorder), RecordingError> {
-    if config.session_slots
-        || config.start_frame != 0
-        || config.punch_in.is_some()
-        || config.punch_out.is_some()
-        || config.loop_frames.is_some()
-        || config.project_loop.is_some()
-    {
-        return Err(RecordingError::Config);
-    }
     open_with_span(
         recovery_parent,
         config,
         manual_bpm,
         Some(Box::new(resolve)),
-        None,
+        Vec::new(),
     )
+}
+
+/// Open an Arrangement take with a MIDI preview for each recorded track.
+/// A rolling take resolves its placement before the writer admits input.
+pub fn open_arrangement_with_midi_previews(
+    recovery_parent: &Path,
+    config: RecordingConfig,
+    manual_bpm: Option<f64>,
+    resolve: Option<Box<ResolveSpan>>,
+) -> Result<(CaptureStream, Recorder), RecordingError> {
+    let mut previews = config
+        .midi
+        .iter()
+        .map(|route| TakePreview::new(route.track, config.begin(), None))
+        .collect::<Vec<_>>();
+    previews.sort_unstable_by_key(TakePreview::track);
+    open_with_span(recovery_parent, config, manual_bpm, resolve, previews)
 }
 
 /// Open a single-track linear take with a live, in-memory preview.
@@ -539,7 +551,7 @@ pub fn open_with_take_preview(
         config.begin(),
         config.audio.first().map(|route| route.channels),
     );
-    open_with_span(recovery_parent, config, manual_bpm, None, Some(preview))
+    open_with_span(recovery_parent, config, manual_bpm, None, vec![preview])
 }
 
 fn open_with_span(
@@ -547,8 +559,18 @@ fn open_with_span(
     mut config: RecordingConfig,
     manual_bpm: Option<f64>,
     mut resolve: Option<Box<ResolveSpan>>,
-    mut preview: Option<TakePreview>,
+    mut previews: Vec<TakePreview>,
 ) -> Result<(CaptureStream, Recorder), RecordingError> {
+    if resolve.is_some()
+        && (config.session_slots
+            || config.start_frame != 0
+            || config.punch_in.is_some()
+            || config.punch_out.is_some()
+            || config.loop_frames.is_some()
+            || config.project_loop.is_some())
+    {
+        return Err(RecordingError::Config);
+    }
     config.validate()?;
     let mut spool = Spool::open(recovery_parent, &config, manual_bpm)?;
     let directory = spool.directory().to_owned();
@@ -598,7 +620,8 @@ fn open_with_span(
         .map(|_| config.midi_passes());
     let (control_events, mut control_consumer) = RingBuffer::new(64);
     let writer_state = shared.clone();
-    let preview_state = preview.clone().map(|preview| Arc::new(Mutex::new(preview)));
+    let preview_state = (!previews.is_empty()).then(|| Arc::new(Mutex::new(previews.clone())));
+    let refresh_preview = Duration::from_millis(if config.midi.is_empty() { 250 } else { 16 });
     let writer_preview = preview_state.clone();
     let worker = thread::Builder::new()
         .name("ndms-recording".into())
@@ -654,15 +677,15 @@ fn open_with_span(
                             .rolling
                             .get()
                             .map(|rolling| rolling.begin..rolling.end),
-                        preview.as_mut(),
+                        &mut previews,
                     )?;
                     preview_dirty |= preview_changed;
                     if preview_dirty
-                        && preview_at.elapsed() >= Duration::from_millis(250)
-                        && let Some((local, shared)) = preview.as_ref().zip(writer_preview.as_ref())
+                        && preview_at.elapsed() >= refresh_preview
+                        && let Some(shared) = &writer_preview
                         && let Ok(mut shared) = shared.try_lock()
                     {
-                        shared.clone_from(local);
+                        shared.clone_from(&previews);
                         preview_dirty = false;
                         preview_at = Instant::now();
                     }
@@ -690,7 +713,7 @@ fn open_with_span(
         directory,
         shared,
         worker: Some(worker),
-        preview: preview_state,
+        previews: preview_state,
     };
     Ok((stream, recorder))
 }

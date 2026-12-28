@@ -556,6 +556,7 @@ impl Desktop {
             .as_ref()
             .filter(|w| {
                 !w.session.is_dirty()
+                    && !self.parameter_recording_pending()
                     && !self.recording.busy()
                     && self.export.is_none()
                     && self.after_export.is_none()

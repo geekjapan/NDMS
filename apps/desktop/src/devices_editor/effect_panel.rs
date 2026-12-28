@@ -94,6 +94,7 @@ pub(super) fn show(
     let stamp = session.stamp();
     let mut panel = Panel {
         card,
+        ctx: ui.ctx().clone(),
         session,
         stamp,
         params,
@@ -158,6 +159,7 @@ fn live_actions(ui: &mut Ui, kind: u32, panel: &mut Panel<'_>) {
 
 struct Panel<'a> {
     card: Card<'a>,
+    ctx: egui::Context,
     stamp: Stamp,
     session: &'a ndms_session::ProjectSession,
     params: &'a [Parameter],
@@ -181,6 +183,7 @@ struct Gesture {
     at: Pos2,
     commit: bool,
     reset: bool,
+    recording: Option<(egui::Id, bool)>,
 }
 
 impl Panel<'_> {
@@ -251,7 +254,6 @@ impl Panel<'_> {
         }
     }
 
-    // Keep the preview local during a drag. All released values share one undo step.
     fn edit(&mut self, gesture: Gesture, index: usize, next: f64) -> f64 {
         let Some(info) = self.info.get(index) else {
             return self.value(index);
@@ -263,6 +265,33 @@ impl Panel<'_> {
         } else {
             return self.value(index);
         };
+        if let Some((id, released)) = gesture.recording {
+            let command = Command::SetDeviceParameter {
+                device: self.card.id,
+                index,
+                value,
+            };
+            let already_recorded = self.ctx.data(|data| {
+                data.get_temp::<Vec<usize>>(id)
+                    .is_some_and(|indices| indices.contains(&index))
+            });
+            if already_recorded {
+                if !gesture.commit || released {
+                    crate::record::parameters::touch(&self.ctx, self.stamp, command, released);
+                }
+                return value;
+            }
+            if !gesture.commit
+                && value as f32 != self.value(index) as f32
+                && crate::record::parameters::graph_recording(&self.ctx, self.stamp)
+                && self.session.recordable_parameter(&command).is_some()
+            {
+                self.ctx
+                    .data_mut(|data| data.get_temp_mut_or_default::<Vec<usize>>(id).push(index));
+                crate::record::parameters::touch(&self.ctx, self.stamp, command, false);
+                return value;
+            }
+        }
         if gesture.commit {
             self.set(index, value);
         }
@@ -276,6 +305,7 @@ impl Panel<'_> {
             egui::WidgetInfo::labeled(egui::WidgetType::Other, ui.is_enabled(), label)
         });
         let capture = response.id.with("capture");
+        let recorded = response.id.with("recorded");
         let primary = egui::PointerButton::Primary;
         if (response.is_pointer_button_down_on() || response.clicked_by(primary))
             && let Some(at) = ui.input(|i| {
@@ -290,17 +320,35 @@ impl Panel<'_> {
                 })
             })
         {
-            ui.data_mut(|d| d.insert_temp(capture, (self.stamp, at)));
+            ui.data_mut(|d| {
+                d.insert_temp(capture, (self.stamp, at));
+                d.remove::<Vec<usize>>(recorded);
+            });
         }
-        let commit = response.drag_stopped_by(primary) || response.clicked_by(primary);
+        if ui.input(|input| {
+            !input.focused
+                || input.key_pressed(egui::Key::Escape)
+                || input.pointer.button_pressed(egui::PointerButton::Secondary)
+        }) {
+            ui.data_mut(|data| data.remove::<(Stamp, Pos2)>(capture));
+        }
+        let dragged = response.dragged_by(primary);
+        let released = response.drag_stopped_by(primary);
+        let commit = released || response.clicked_by(primary);
         let gesture = ui
             .data(|d| d.get_temp::<(Stamp, Pos2)>(capture))
-            .filter(|(stamp, _)| *stamp == self.stamp && (response.dragged_by(primary) || commit))
+            .filter(|(stamp, _)| *stamp == self.stamp && (dragged || commit))
             .and_then(|(_, start)| {
                 Some(Gesture {
                     start,
                     at: response.interact_pointer_pos()?,
                     commit,
+                    recording: (dragged || released).then(|| {
+                        (
+                            recorded,
+                            released && ui.input(|input| input.pointer.primary_released()),
+                        )
+                    }),
                     reset: response.double_clicked_by(primary)
                         || (response.clicked_by(primary) && ui.input(|i| i.modifiers.alt)),
                 })

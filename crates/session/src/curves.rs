@@ -3,6 +3,7 @@
 pub(crate) mod builtin;
 pub(crate) mod mapping;
 pub(crate) mod overrides;
+mod recording;
 
 use serde_json::{Value, json};
 
@@ -229,7 +230,7 @@ pub(crate) fn automation(
 ) -> Result<(), SessionError> {
     validate_position(beat)?;
     if target == AutomationTarget::MasterVolume {
-        validate_point(value, 0.0, 2.0)?;
+        validate_point(value, 0.0, ndms_engine::MAX_MASTER_VOLUME)?;
         return update_points(&mut edit.manifest, "masterVolumeAutomation", beat, value);
     }
     let address = LaneAddress::read(edit, target)?;

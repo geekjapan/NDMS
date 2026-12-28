@@ -69,6 +69,10 @@ impl Default for LearnPicker {
 }
 
 impl Controller {
+    pub(super) fn advance_cutoff(&mut self) {
+        self.cutoff = midi_host_time();
+    }
+
     pub(super) fn input_connected(&self) -> bool {
         self.input.is_some()
     }
@@ -151,7 +155,7 @@ impl Controller {
                 match Subscription::open(port.id) {
                     Ok(input) => {
                         self.input = Some(input);
-                        self.cutoff = midi_host_time();
+                        self.advance_cutoff();
                         self.error = None;
                     }
                     Err(error) => self.error = Some(error.to_string()),
@@ -716,6 +720,7 @@ impl Controller {
         self.was_enabled = listening;
         let auto_mixer = self.profile.auto_mixer(self.preferences.auto_mixer);
         let mut edits = Edits::default();
+        edits.read_latches(ctx, session);
         if let Some(routing) = launch_routing {
             if let Some((stamp, command)) = self.mapping_edit.take()
                 && enabled
@@ -909,7 +914,7 @@ impl Controller {
         let hosted: Vec<_> = std::mem::take(&mut edits.hosted).into_values().collect();
         let launches = std::mem::take(&mut edits.launches);
         let tools = std::mem::take(&mut edits.tools);
-        let commands = edits.commands();
+        let commands = edits.commands_for(session);
         let idle = !disconnected
             && commands.is_empty()
             && hosted.is_empty()
@@ -1226,6 +1231,69 @@ mod tests {
             &mut edits,
         );
         assert_eq!(edits.commands(), [Command::SetMute { track, value: true }]);
+    }
+
+    #[test]
+    fn f1022_controller_packet_precedes_stop_and_stale_packets_cannot_override_the_take() {
+        use crate::{Action, Desktop, Workspace};
+
+        let root = tempfile::tempdir().unwrap();
+        let doc = session(&root.path().join("input.nota"), "Test")
+            .document()
+            .clone();
+        let ctx = Context::default();
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(doc, &ctx, false));
+        app.show_welcome = false;
+        let session = &app.workspace.as_ref().unwrap().session;
+        let track = session.track_id(0).unwrap();
+        let controller = &mut app.midi_monitor.controller;
+        controller.sync_project(Some(session));
+        controller.test = Some(TestPort::default());
+        controller.preferences.source = Some(source());
+        controller
+            .preferences
+            .bind(
+                source(),
+                decode(&[0x20B2_097F]).control,
+                LearnTarget::Fixed(track, Parameter::Gain),
+                session,
+                None,
+            )
+            .unwrap();
+        app.dispatch(Action::ToggleTempoRecording, &ctx);
+        app.playback.playing = true;
+        app.playback.beat = 2.0;
+        app.poll_midi_controller(&ctx);
+        let stamp = app.workspace.as_ref().unwrap().session.stamp();
+        let delayed = app.midi_monitor.controller.cutoff;
+        app.midi_monitor
+            .controller
+            .test
+            .as_mut()
+            .unwrap()
+            .queued
+            .push_back([0xb2, 9, 127]);
+        let _ = ctx.run(Default::default(), |ctx| {
+            app.finish_frame_input(ctx, false);
+            assert!(app.parameter_recording_pending());
+            app.dispatch(Action::Stop, ctx);
+        });
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.stamp().revision, stamp.revision + 1);
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["automation"][0]["points"][1],
+            serde_json::json!({"beat":2.0,"value":1.5})
+        );
+        let port = app.midi_monitor.controller.test.as_mut().unwrap();
+        port.timestamp = Some(delayed);
+        port.queued.push_back([0xb2, 9, 0]);
+        app.poll_midi_controller(&ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.stamp().revision, stamp.revision + 1);
+        assert!(!session.has_automation_overrides());
+        app.dispatch(Action::Undo, &ctx);
+        assert!(!app.workspace.as_ref().unwrap().session.can_undo());
     }
 
     #[test]

@@ -195,6 +195,80 @@ fn synth_unison_spread_preserves_mono_and_stereo_filtering() {
 }
 
 #[test]
+fn synth_expression_and_glide_are_sample_exact_across_render_boundaries() {
+    let document = ProjectDocument::new();
+    let mut state = SYNTH_STATE.to_vec();
+    for (id, value) in [
+        ("filtype", 0.0),
+        ("wave", 1.0 / 3.0),
+        ("release", 0.2),
+        ("glide", 0.2),
+        ("voicemode", 1.0),
+    ] {
+        let index = REGISTRATIONS[0]
+            .parameters
+            .iter()
+            .position(|parameter| parameter.id == id)
+            .unwrap();
+        state = ndms_instruments::with_parameter_value(0, Some(&state), index, value).unwrap();
+    }
+    let events = [
+        note_on(17, 1, 57, 91),
+        event(301, MidiEventKind::PitchBend { value: 9543 }),
+        note_on(577, 2, 69, 118),
+        event(
+            911,
+            MidiEventKind::Expression {
+                note_id: 2,
+                pitch: 69,
+                dimension: ExpressionDimension::Pressure,
+                value: 0.72,
+            },
+        ),
+        note_off(2279, 2, 69),
+        event(4052, MidiEventKind::PitchBend { value: 8192 }),
+        note_off(6191, 1, 57),
+    ];
+    let capture = |block: usize| {
+        let mut synth =
+            Instrument::prepare_with_state(&document, &json!({"kind": 0}), Some(&state), RATE)
+                .unwrap();
+        let mut output = vec![[0.0; 2]; 16_000];
+        let mut cursor = 0;
+        for chunk in output.chunks_mut(block) {
+            let end = cursor + chunk.len() as u32;
+            let block_events: Vec<_> = events
+                .iter()
+                .filter(|event| (cursor..end).contains(&event.frame_offset))
+                .map(|event| MidiEvent {
+                    frame_offset: event.frame_offset - cursor,
+                    ..*event
+                })
+                .collect();
+            COUNTS.with(|counts| counts.set(Some((0, 0))));
+            synth.process(chunk, &block_events);
+            assert_eq!(COUNTS.with(|counts| counts.replace(None)), Some((0, 0)));
+            cursor = end;
+        }
+        output
+    };
+    let reference = capture(16_000);
+    assert_eq!(
+        reference.iter().position(|frame| *frame != [0.0; 2]),
+        Some(17)
+    );
+    assert!(reference[6191..6800].iter().any(|frame| *frame != [0.0; 2]));
+    assert!(reference[12_000..].iter().all(|frame| *frame == [0.0; 2]));
+    for (index, (block, expected)) in capture(27).into_iter().zip(reference).enumerate() {
+        assert_eq!(
+            block.map(f32::to_bits),
+            expected.map(f32::to_bits),
+            "frame {index}"
+        );
+    }
+}
+
+#[test]
 fn pinned_sampler_trim_and_legacy_params_without_state() {
     let temp = tempfile::tempdir().unwrap();
     for (version, instrument) in [

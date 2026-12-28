@@ -31,7 +31,7 @@ pub(super) struct Job {
 enum Completed {
     Edit {
         expected: Stamp,
-        applied_to: Option<crate::playback::DeviceMeters>,
+        applied_to: Option<(crate::playback::DeviceMeters, ndms_engine::EffectId)>,
         label: &'static str,
         edit: Box<EditPreview>,
     },
@@ -333,14 +333,24 @@ impl Desktop {
                     );
                     return;
                 }
-                let change = if applied_to.is_some_and(|previous| {
+                let live_tempo_changed = workspace.session.document().manifest()["transport"]["bpm"]
+                    != edit.document().manifest()["transport"]["bpm"];
+                let retained_strata = applied_to.filter(|(previous, _)| {
                     self.playback
                         .device_meters(&workspace.session)
-                        .is_some_and(|active| active.same_processors(&previous))
-                }) {
-                    crate::GraphChange::PreserveRender
-                } else {
-                    crate::GraphChange::Replace
+                        .is_some_and(|active| active.same_processors(previous))
+                });
+                let change = match (live_tempo_changed, retained_strata) {
+                    (true, Some((_, effect))) => crate::GraphChange::StrataTempo {
+                        source: ndms_realtime::GraphStamp {
+                            generation: expected.generation,
+                            revision: expected.revision,
+                        },
+                        effect,
+                    },
+                    (true, None) => crate::GraphChange::Tempo,
+                    (false, Some(_)) => crate::GraphChange::PreserveRender,
+                    (false, None) => crate::GraphChange::Replace,
                 };
                 match workspace.session.commit_preview(*edit) {
                     Ok(after) => {

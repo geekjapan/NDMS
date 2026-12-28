@@ -20,6 +20,7 @@ use serde_json::Value;
 use crate::theme;
 
 mod authoring;
+mod code_editor;
 mod event_watch;
 mod library;
 mod midi_runs;
@@ -176,11 +177,17 @@ enum Intent {
     StopWatch,
 }
 
+struct SourceErrorMark {
+    line: usize,
+    first_frame: Option<u64>,
+}
+
 struct Review {
     bundle: BundleScript,
     validation_error: Option<String>,
     library_checked: Option<std::time::Instant>,
     page: usize,
+    source_error: Option<SourceErrorMark>,
     arguments: String,
     approval: Option<ScriptHost>,
     inspection: Option<ScriptInspection>,
@@ -265,6 +272,7 @@ impl Pending {
         let worker_cancel = cancel.clone();
         let (sender, result) = mpsc::channel();
         let wake = ctx.clone();
+        let source_diagnostics = matches!(purpose, Purpose::Run | Purpose::Inspect);
         std::thread::Builder::new()
             .name("ndms-script-control".into())
             .spawn(move || {
@@ -280,7 +288,15 @@ impl Pending {
                             let snapshot = publication.snapshot().map_err(|_| {
                                 ScriptError::Input("live engine data is no longer shared")
                             })?;
-                            run.with_shared_live(snapshot, move || publication.is_current())
+                            let output = publication.editable_midi_output();
+                            run.with_shared_live(snapshot, move |edits_output| {
+                                if edits_output {
+                                    publication.editable_midi_output().is_some()
+                                } else {
+                                    publication.is_current()
+                                }
+                            })?
+                            .with_midi_output(output)
                         }
                         None => Ok(run),
                     })
@@ -294,7 +310,13 @@ impl Pending {
                         None => Ok(run),
                     });
                 let result = result
-                    .and_then(|run| host.execute(run, &worker_cancel))
+                    .and_then(|run| {
+                        if source_diagnostics {
+                            host.execute_with_source_diagnostics(run, &worker_cancel)
+                        } else {
+                            host.execute(run, &worker_cancel)
+                        }
+                    })
                     .and_then(|staged| {
                         if let Some(expected) = &inputs.expected_tool
                             && staged.declaration() != Some(expected)
@@ -381,6 +403,7 @@ impl Review {
             validation_error,
             library_checked: None,
             page: 0,
+            source_error: None,
             arguments: "{}".into(),
             approval: None,
             inspection: None,
@@ -390,6 +413,27 @@ impl Review {
             share_samples: None,
             sample_import: None,
         }
+    }
+
+    fn mark_source_error(&mut self, line: usize) -> bool {
+        let source = self.bundle.source();
+        let offset = if line == 1 {
+            0
+        } else if let Some(offset) = ndms_scripts::javascript_line_breaks(source).nth(line - 2) {
+            offset
+        } else {
+            return false;
+        };
+        let mut page = offset.min(source.len().saturating_sub(1)) / PAGE_BYTES;
+        if code_page_start(source, page) > offset {
+            page = page.saturating_sub(1);
+        }
+        self.page = page;
+        self.source_error = Some(SourceErrorMark {
+            line,
+            first_frame: None,
+        });
+        true
     }
 
     fn shareable_declaration(&self) -> Option<&ToolDeclaration> {
@@ -465,6 +509,15 @@ pub(crate) fn installed_worker() -> Result<PathBuf, String> {
         return Err("Install ndms-script-host alongside the desktop executable.".into());
     }
     Ok(executable)
+}
+
+fn code_page_start(source: &str, page: usize) -> usize {
+    let boundary = source.ceil_char_boundary((page * PAGE_BYTES).min(source.len()));
+    if boundary > 0 && source.as_bytes().get(boundary - 1..boundary + 1) == Some(b"\r\n") {
+        boundary + 1
+    } else {
+        boundary
+    }
 }
 
 fn display_source(source: &str) -> String {
@@ -543,7 +596,7 @@ impl ScriptPanel {
     }
 
     pub(crate) fn palette_tools(&self, session: &ProjectSession) -> Vec<PaletteTool> {
-        if self.busy() || self.draft.is_some() {
+        if self.busy() || self.has_manual_editor() {
             return Vec::new();
         }
         let reviewed = self.palette_tool(session);
@@ -808,8 +861,10 @@ impl ScriptPanel {
                 });
             }
         }
+        let mut intent = None;
+        self.show_mcp_draft(ui, session, &mut intent);
         if let Some(draft) = &mut self.draft {
-            let intent = draft.show(ui, self.library.available());
+            let intent = draft.show(ui, self.library.available()).or(intent);
             if let Some(Err(error)) = &self.feedback {
                 ui.colored_label(theme::DANGER, display_source(error));
             }
@@ -821,10 +876,8 @@ impl ScriptPanel {
                 intent,
             });
         }
-        let mut intent = None;
         let busy = self.busy();
         let scripts = entries(session.document());
-        self.show_mcp_draft(ui, session, &mut intent);
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(!busy, theme::quiet_button("New script or tool"))
@@ -939,21 +992,31 @@ impl ScriptPanel {
                     review.page += 1;
                 }
             });
-            let start = source.ceil_char_boundary(review.page * PAGE_BYTES);
-            let end = source.ceil_char_boundary(((review.page + 1) * PAGE_BYTES).min(source.len()));
+            let start = code_page_start(source, review.page);
+            let end = code_page_start(source, review.page + 1);
+            let first_line = ndms_scripts::javascript_line_breaks(&source[..start]).count() + 1;
+            let frame = ui.ctx().cumulative_frame_nr();
+            let (error_line, reveal) =
+                review.source_error.as_mut().map_or((None, false), |error| {
+                    (
+                        Some(error.line),
+                        *error.first_frame.get_or_insert(frame) == frame,
+                    )
+                });
             theme::panel(theme::WELL, 8, 6).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ScrollArea::vertical()
                     .id_salt((review.bundle.fingerprint().to_string(), review.page))
+                    .animated(!reveal)
                     .max_height(152.0)
                     .show(ui, |ui| {
                         ui.set_min_height(92.0);
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(display_source(&source[start..end]))
-                                    .monospace(),
-                            )
-                            .wrap(),
+                        code_editor::review(
+                            ui,
+                            &source[start..end],
+                            first_line,
+                            error_line,
+                            reveal,
                         );
                     });
             });
@@ -1529,7 +1592,7 @@ impl ScriptPanel {
                 Ok(host)
             })?,
             Intent::RunKeptPalette { tool, arguments } => {
-                if self.busy() || self.draft.is_some() {
+                if self.busy() || self.has_manual_editor() {
                     return Err("Finish the current script operation first.".into());
                 }
                 let (publication, bundle) = self.kept_palette_publication(&tool, session)?;
@@ -1570,6 +1633,9 @@ impl ScriptPanel {
                     return Err("Script approval, execution, or event watch is in progress.".into());
                 }
                 let inspect = matches!(intent, Intent::Inspect);
+                if let Some(review) = &mut self.review {
+                    review.source_error = None;
+                }
                 let share = matches!(intent, Intent::RunWithSources(_));
                 let require_device = matches!(intent, Intent::RunWithSources(Some(_)));
                 let has_draft = share
@@ -1835,7 +1901,22 @@ impl ScriptPanel {
             _ => None,
         };
         let outcome = result
-            .map_err(|error| error.to_string())
+            .map_err(|error| {
+                let ScriptError::Source(diagnostic) = error else {
+                    return error.to_string();
+                };
+                if pending.cancel.is_cancelled() {
+                    return "Script run cancelled.".into();
+                }
+                if matches!(pending.purpose, Purpose::Run | Purpose::Inspect)
+                    && let Ok(review) = self.verified_review(session)
+                    && review.bundle.kind() == BundleScriptKind::JavaScript
+                    && review.mark_source_error(diagnostic.line.get() as usize)
+                {
+                    return ScriptError::Source(diagnostic).to_string();
+                }
+                ScriptError::Rejected(diagnostic.message).to_string()
+            })
             .and_then(|staged| {
                 if pending.cancel.is_cancelled() {
                     return Err("Script run cancelled.".into());

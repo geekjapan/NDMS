@@ -1154,3 +1154,241 @@ fn one_macro_drives_each_target_to_its_own_range_endpoints() {
     apply(&mut reopened, reopened_rack, vec![move_macro(0.0)]);
     assert_eq!(read_targets(&reopened, reopened_rack), low);
 }
+
+#[test]
+fn moving_rack_children_carries_the_device_and_links_in_one_undo_step() {
+    let mut state = RackState::empty(RackKind::Instrument);
+    let mut drum = RackState::empty(RackKind::Drum);
+    drum.chains.extend([
+        Chain {
+            trigger: 36,
+            effects: vec![Child {
+                kind: 1,
+                bypassed: true,
+                ..Child::default()
+            }],
+            ..Chain::default()
+        },
+        Chain {
+            trigger: 37,
+            ..Chain::default()
+        },
+    ]);
+    drum.mappings.push(macro_mapping(0, 0, 0));
+    state.chains.extend([
+        Chain {
+            instrument: Child {
+                kind: 4,
+                payload: Payload::Rack(Box::new(drum)),
+                ..Child::default()
+            },
+            effects: vec![
+                Child {
+                    kind: 1,
+                    bypassed: true,
+                    params: vec![0.42],
+                    ..Child::default()
+                },
+                Child {
+                    kind: 4,
+                    ..Child::default()
+                },
+            ],
+            midi: vec![Child {
+                kind: 3,
+                ..Child::default()
+            }],
+            ..Chain::default()
+        },
+        Chain {
+            effects: vec![Child {
+                kind: 1,
+                ..Child::default()
+            }],
+            ..Chain::default()
+        },
+    ]);
+    state.chains.resize(17, Chain::default());
+    state.mappings.extend([
+        macro_mapping(0, 0, 0),
+        macro_mapping(0, 1, 0),
+        macro_mapping(0, -1000, 0),
+    ]);
+    let (mut session, rack) = rack_session(state, |reference| {
+        json!([
+            {
+                "type":1, "instrument":{"kind":3,"state":reference},
+                "nestedSidechains":[{"host":-1,"chain":0,"slot":0,"source":1,"tapPre":true},
+                    {"host":-100000,"chain":0,"slot":0,"source":1}],
+                "nestedCcRoutes":[{"host":-1,"chain":0,"index":0,"destDevice":-1,"destChain":0,"destSlot":0,"param":0}]
+            },
+            {"type":0}
+        ])
+    });
+    let original = session.rack_state(rack).unwrap();
+    let before = session.document().manifest().clone();
+    let stamp = session.stamp();
+    let audio_move = Command::EditRack {
+        rack,
+        edit: RackEdit::MoveChildToChain {
+            chain: 0,
+            kind: DeviceKind::Audio,
+            slot: 0,
+            destination: 1,
+        },
+    };
+    session
+        .apply(stamp, std::slice::from_ref(&audio_move))
+        .unwrap();
+    assert!(session.apply(stamp, &[audio_move]).is_err());
+    let moved = session.rack_state(rack).unwrap();
+    assert_eq!(moved.chains[0].effects, original.chains[0].effects[1..]);
+    assert_eq!(moved.chains[1].effects[0], original.chains[1].effects[0]);
+    assert_eq!(moved.chains[1].effects[1], original.chains[0].effects[0]);
+    assert_eq!(moved.chains[0].instrument, original.chains[0].instrument);
+    assert_eq!(moved.mappings[0], macro_mapping(1, 1, 0));
+    assert_eq!(moved.mappings[1], macro_mapping(0, 0, 0));
+    let track = &session.document().manifest()["tracks"][0];
+    assert_eq!(
+        track["nestedSidechains"][0],
+        json!({"host":-1,"chain":1,"slot":1,"source":1,"tapPre":true})
+    );
+    assert_eq!(track["nestedCcRoutes"][0]["destChain"], 1);
+    assert_eq!(track["nestedCcRoutes"][0]["destSlot"], 1);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert_eq!(session.rack_state(rack).unwrap(), original);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), moved);
+
+    let nested_move = Command::EditNestedDrumRack {
+        rack,
+        outer_chain: 0,
+        edit: RackEdit::MoveChildToChain {
+            chain: 0,
+            kind: DeviceKind::Audio,
+            slot: 0,
+            destination: 1,
+        },
+    };
+    session.apply(session.stamp(), &[nested_move]).unwrap();
+    let moved = session.rack_state(rack).unwrap();
+    let nested = moved.chains[0].instrument.payload.rack().unwrap();
+    assert!(nested.chains[0].effects.is_empty());
+    assert!(nested.chains[1].effects[0].bypassed);
+    assert_eq!(nested.mappings[0], macro_mapping(1, 0, 0));
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["nestedSidechains"][1],
+        json!({"host":-100000,"chain":1,"slot":0,"source":1})
+    );
+
+    let stamp = session.stamp();
+    let invalid = commands(
+        rack,
+        vec![RackEdit::MoveChildToChain {
+            chain: 0,
+            kind: DeviceKind::Midi,
+            slot: 0,
+            destination: 16,
+        }],
+    );
+    assert!(session.apply(stamp, &invalid).is_err());
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.rack_state(rack).unwrap(), moved);
+
+    apply(
+        &mut session,
+        rack,
+        vec![RackEdit::MoveChildToChain {
+            chain: 0,
+            kind: DeviceKind::Midi,
+            slot: 0,
+            destination: 1,
+        }],
+    );
+    let midi = session.rack_state(rack).unwrap();
+    assert_eq!(midi.mappings[2], macro_mapping(1, -1000, 0));
+    assert_eq!(midi.chains[1].midi, original.chains[0].midi);
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["nestedCcRoutes"][0]["chain"],
+        1
+    );
+}
+
+#[test]
+fn device_clipboard_roundtrips_track_and_rack_state_and_shifts_surviving_links() {
+    use ndms_session::{
+        DeviceClipboardDestination as Destination, DeviceClipboardSource as Source,
+    };
+    let mut state = RackState::empty(RackKind::Audio);
+    state.chains.push(Chain {
+        effects: vec![Child {
+            kind: 1,
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    state.mappings.push(macro_mapping(0, 0, 0));
+    let (mut session, top) = rack_session(state, |reference| {
+        json!([
+            {
+                "type":0, "devices":[{"builtinKind":1,"params":[0.4],"bypassed":true,
+                    "sidechainSource":1,"sidechainTapPre":true},{"builtinKind":5,"state":reference}],
+                "nestedSidechains":[{"host":1,"chain":0,"slot":0,"source":1}]
+            },
+            {"type":0}
+        ])
+    });
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Audio, 1).unwrap();
+    let snapshot = session.snapshot_device(Source::Track(top)).unwrap();
+    assert!(snapshot.has_external_key());
+    let before = session.stamp();
+    session
+        .apply(
+            before,
+            &[Command::PasteDeviceClipboard {
+                destination: Destination::Rack {
+                    rack,
+                    outer_chain: None,
+                    chain: 0,
+                    index: 0,
+                },
+                snapshot,
+            }],
+        )
+        .unwrap();
+    let state = session.rack_state(rack).unwrap();
+    assert_eq!(state.chains[0].effects[0].params, vec![0.4]);
+    assert!(state.chains[0].effects[0].bypassed);
+    assert_eq!(state.mappings[0], macro_mapping(0, 1, 0));
+    let row = &session.document().manifest()["tracks"][0];
+    assert_eq!(row["nestedSidechains"].as_array().unwrap().len(), 1);
+    assert_eq!(row["nestedSidechains"][0]["slot"], 1);
+    assert_eq!(row["devices"][0]["sidechainSource"], 1);
+
+    let snapshot = session
+        .snapshot_device(Source::Rack {
+            rack,
+            outer_chain: None,
+            chain: 0,
+            kind: DeviceKind::Audio,
+            slot: 1,
+        })
+        .unwrap();
+    let paste = Command::PasteDeviceClipboard {
+        destination: Destination::Track { track, index: 1 },
+        snapshot,
+    };
+    session.apply(session.stamp(), &[paste]).unwrap();
+    let row = &session.document().manifest()["tracks"][0];
+    assert_eq!(row["devices"][1]["builtinKind"], 1);
+    assert_eq!(row["devices"][1]["sidechainSource"], 1);
+    assert_eq!(row["nestedSidechains"][0]["host"], 2);
+    assert_eq!(session.device_id(track, DeviceKind::Audio, 2), Some(rack));
+    assert_ne!(session.device_id(track, DeviceKind::Audio, 1), Some(top));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.device_id(track, DeviceKind::Audio, 1), Some(rack));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap().chains[0].effects.len(), 1);
+}

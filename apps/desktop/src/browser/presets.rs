@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::sync::Arc;
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ndms_instruments::aurora_authoring::{self, KIND as AURORA, PresetTables};
 
 use eframe::egui::{self, Ui};
-use ndms_session::preset::{self, PresetPatch, PresetTarget};
+use ndms_session::preset::{self, PresetPatch, PresetTarget, RackPreset};
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -47,6 +49,62 @@ pub(super) struct Preset {
     params: Vec<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     aurora: Option<PortableAuroraTables>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rack: Option<PortableRack>,
+}
+
+#[derive(Clone)]
+struct PortableRack(Arc<RackPreset>);
+
+#[derive(Serialize, Deserialize)]
+struct RackFile {
+    state: String,
+    samples: Vec<String>,
+    bypassed: bool,
+}
+
+impl Serialize for PortableRack {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        RackFile {
+            state: STANDARD.encode(&self.0.state),
+            samples: self
+                .0
+                .samples
+                .iter()
+                .map(|sample| STANDARD.encode(sample))
+                .collect(),
+            bypassed: self.0.bypassed,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for PortableRack {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let file = RackFile::deserialize(deserializer)?;
+        let mut remaining = ndms_project::MAX_STATE_BYTES;
+        let mut decode = |text: &str| {
+            if text.len() > remaining.div_ceil(3) * 4 {
+                return Err(serde::de::Error::custom(
+                    "Rack preset exceeds its size limit",
+                ));
+            }
+            let bytes = STANDARD.decode(text).map_err(serde::de::Error::custom)?;
+            remaining = remaining
+                .checked_sub(bytes.len())
+                .ok_or_else(|| serde::de::Error::custom("Rack preset exceeds its size limit"))?;
+            Ok(bytes)
+        };
+        Ok(Self(Arc::new(RackPreset {
+            state: decode(&file.state)?,
+            samples: file
+                .samples
+                .iter()
+                .map(|sample| decode(sample))
+                .collect::<Result<_, _>>()?,
+            bypassed: file.bypassed,
+        })))
+    }
 }
 
 #[derive(Clone)]
@@ -75,7 +133,9 @@ impl<'de> Deserialize<'de> for PortableAuroraTables {
 
 impl Preset {
     pub(super) fn mcp_publication(&self) -> Option<ndms_mcp::UserPreset> {
-        if self.family == Family::Instrument && self.kind == i64::from(AURORA) {
+        if self.rack.is_some()
+            || (self.family == Family::Instrument && self.kind == i64::from(AURORA))
+        {
             return None;
         }
         ndms_mcp::UserPreset::new(
@@ -103,6 +163,7 @@ impl Preset {
             kind: i64::from(kind),
             params: values.into_iter().map(f64::from).collect(),
             aurora: None,
+            rack: None,
         };
         preset.mcp_publication()?;
         Some(preset)
@@ -112,7 +173,32 @@ impl Preset {
         &self.name
     }
 
+    fn label(&self) -> &'static str {
+        self.rack
+            .as_ref()
+            .and_then(|_| self.rack_kind())
+            .unwrap_or(self.family.label())
+    }
+
+    fn rack_kind(&self) -> Option<&'static str> {
+        preset::rack_preset_label(self.family.kind(), i32::try_from(self.kind).ok()?)
+    }
+
+    fn rack_command(&self, target: PresetTarget) -> Option<Command> {
+        let preset = self.rack.as_ref()?.0.clone();
+        self.rack_kind()?;
+        Some(Command::ApplyRackPreset {
+            target,
+            kind: self.family.kind(),
+            builtin_kind: i32::try_from(self.kind).ok()?,
+            preset,
+        })
+    }
+
     pub(super) fn palette_patch(&self) -> Option<PresetPatch> {
+        if self.rack.is_some() {
+            return None;
+        }
         preset::valid_preset_name(&self.name).then_some(())?;
         let builtin = i32::try_from(self.kind).ok()?;
         PresetPatch::from_values(self.family.kind(), builtin, &self.params)
@@ -124,7 +210,19 @@ impl Preset {
         if kind == DeviceKind::Instrument && builtin == 1 {
             return None;
         }
-        let patch = PresetPatch::from_values(kind, builtin, &self.params)?;
+        self.load_patch()
+    }
+
+    fn load_patch(&self) -> Option<PresetPatch> {
+        if self.rack.is_some() {
+            return None;
+        }
+        preset::valid_preset_name(&self.name).then_some(())?;
+        let patch = PresetPatch::from_values(
+            self.family.kind(),
+            i32::try_from(self.kind).ok()?,
+            &self.params,
+        )?;
         match &self.aurora {
             Some(tables) => patch.with_aurora_tables(tables.0.clone()),
             None => Some(patch),
@@ -156,7 +254,26 @@ struct Device<'a> {
 }
 
 impl Device<'_> {
+    fn rack_label(&self) -> Option<&'static str> {
+        preset::rack_preset_label(self.family.kind(), self.kind)
+    }
+
     fn capture(&self, session: &ProjectSession, name: String) -> Result<Preset, String> {
+        if self.rack_label().is_some() {
+            if !preset::valid_preset_name(&name) {
+                return Err("Invalid preset name.".into());
+            }
+            let rack = preset::capture_rack(session, self.track, self.family.kind(), self.index)
+                .map_err(|error| format!("Could not save rack preset: {error}"))?;
+            return Ok(Preset {
+                name,
+                family: self.family,
+                kind: i64::from(self.kind),
+                params: Vec::new(),
+                aurora: None,
+                rack: Some(PortableRack(Arc::new(rack))),
+            });
+        }
         let params = if self.shared_count.is_some() {
             preset::capture(session, self.track, self.family.kind(), self.index)
                 .map_err(|error| error.to_string())?
@@ -191,12 +308,19 @@ impl Device<'_> {
             kind: i64::from(self.kind),
             params,
             aurora,
+            rack: None,
         })
     }
 
     fn commands(&self, preset: &Preset) -> Option<Vec<Command>> {
         if self.family != preset.family || i64::from(self.kind) != preset.kind {
             return None;
+        }
+        if preset.rack.is_some() {
+            return Some(vec![preset.rack_command(PresetTarget::InPlace {
+                track: self.track,
+                index: self.index,
+            })?]);
         }
         if self.shared_count == Some(preset.params.len()) {
             let patch = preset.audition_patch()?;
@@ -267,7 +391,7 @@ impl PresetState {
         results::controls(ui, "preset-capture-controls", |ui| {
             if available.is_empty() {
                 ui.label(theme::secondary(
-                    "Select a track with a built-in effect or sampler and saved parameters.",
+                    "Select a track with a built-in effect, instrument or rack.",
                 ));
             } else {
                 egui::ComboBox::from_id_salt("preset-target")
@@ -279,7 +403,7 @@ impl PresetState {
                                 "{}  {} · {}",
                                 index + 1,
                                 device.name,
-                                device.family.label()
+                                device.rack_label().unwrap_or_else(|| device.family.label())
                             );
                             ui.selectable_value(&mut self.target, Some(device.id), label);
                         }
@@ -325,7 +449,7 @@ impl PresetState {
             .filter(|(_, preset)| {
                 query.is_empty()
                     || normalize(&preset.name).contains(query)
-                    || normalize(preset.family.label()).contains(query)
+                    || normalize(preset.label()).contains(query)
             })
             .collect();
         results::count(ui, count_rect, rows.len(), "Matching presets");
@@ -352,11 +476,19 @@ impl PresetState {
                 results::empty(ui, viewport.height(), message);
             }
             for (index, preset) in rows {
-                let label = format!("{}  ·  {}", preset.name, preset.family.label());
-                if ui
-                    .add(egui::Button::selectable(self.active == Some(index), label).truncate())
-                    .clicked()
+                let label = format!("{}  ·  {}", preset.name, preset.label());
+                let row = ui.add(
+                    egui::Button::selectable(self.active == Some(index), label)
+                        .sense(egui::Sense::click_and_drag())
+                        .truncate(),
+                );
+                if row.drag_started_by(egui::PointerButton::Primary)
+                    && let Some(patch) = preset.load_patch()
                 {
+                    super::device_drop::Source::User(patch, preset.name.clone())
+                        .start(&row, session.stamp());
+                }
+                if row.clicked() {
                     self.active = Some(index);
                 }
                 if self.active != Some(index) {
@@ -372,6 +504,33 @@ impl PresetState {
                             && let Some(commands) = commands
                         {
                             self.apply = Some((session.stamp(), commands));
+                        }
+                        if preset.rack.is_some() {
+                            let placement = match preset.family {
+                                Family::Instrument => {
+                                    Some(("Create rack track", PresetTarget::NewTrack))
+                                }
+                                Family::Audio => track.map(|track| {
+                                    ("Add rack to track", PresetTarget::Append(track))
+                                }),
+                                Family::Midi => track
+                                    .filter(|track| {
+                                        session.track_index(*track).is_some_and(|index| {
+                                            session.document().manifest()["tracks"][index]["type"]
+                                                == 1
+                                        })
+                                    })
+                                    .map(|track| {
+                                        ("Add rack to track", PresetTarget::Append(track))
+                                    }),
+                                Family::Sampler => None,
+                            };
+                            if let Some((label, placement)) = placement
+                                && ui.add(theme::quiet_button(label)).clicked()
+                                && let Some(command) = preset.rack_command(placement)
+                            {
+                                self.apply = Some((session.stamp(), vec![command]));
+                            }
                         }
                         if let Some(patch) = preset.audition_patch()
                             && ui
@@ -419,8 +578,9 @@ impl PresetState {
                 .iter()
                 .find(|current| current.id == device)
                 .ok_or("The selected device is no longer available.")?;
+            let preset = device.capture(session, name)?;
             self.active = Some(presets.len());
-            presets.push(device.capture(session, name)?);
+            presets.push(preset);
             self.name.clear();
             saved = true;
         }
@@ -464,6 +624,8 @@ fn devices(session: &ProjectSession, track: TrackId) -> Vec<Device<'_>> {
                         .map(|kind| kind.slug()),
                     _ => None,
                 };
+                let registered_name =
+                    preset::rack_preset_label(family.kind(), kind).or(registered_name);
                 let Some(registered_name) = registered_name else {
                     continue;
                 };
@@ -478,7 +640,25 @@ fn devices(session: &ProjectSession, track: TrackId) -> Vec<Device<'_>> {
     }
     let instrument = &value["instrument"];
     let kind = instrument["kind"].as_i64();
-    if kind == Some(1) && instrument["state"].is_null() {
+    if let Some((kind, name)) = kind
+        .and_then(|kind| i32::try_from(kind).ok())
+        .and_then(|kind| {
+            preset::rack_preset_label(DeviceKind::Instrument, kind).map(|name| (kind, name))
+        })
+        && instrument["pluginId"].is_null()
+    {
+        if let Some(device) = device(
+            session,
+            track,
+            0,
+            Family::Instrument,
+            kind,
+            name,
+            &Value::Null,
+        ) {
+            devices.push(device);
+        }
+    } else if kind == Some(1) && instrument["state"].is_null() {
         if let Some(device) = device(
             session,
             track,
@@ -528,7 +708,10 @@ fn device<'a>(
     let shared_count = preset::capture_target(session, track, family.kind(), index)
         .ok()
         .map(|(_, count)| count);
-    if inline.is_none() && shared_count.is_none() {
+    if preset::rack_preset_label(family.kind(), kind).is_none()
+        && inline.is_none()
+        && shared_count.is_none()
+    {
         return None;
     }
     Some(Device {
@@ -836,3 +1019,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod rack_tests;

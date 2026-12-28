@@ -460,14 +460,23 @@ impl Renderer {
     /// Keep MIDI processors and routed ownership after rebinding a Session. Track order,
     /// instruments and MIDI routing must match. A routing edit also keeps native voices.
     pub fn continue_session_wires(&mut self, previous: &mut Self, keep_native_voices: bool) {
-        use crate::rack::TrackInstrument;
-
         if self.sample_rate != previous.sample_rate
             || self.position != previous.position
             || self.tracks.len() != previous.tracks.len()
         {
             return;
         }
+        self.continue_session_wires_at_beat(previous, keep_native_voices, false);
+    }
+
+    fn continue_session_wires_at_beat(
+        &mut self,
+        previous: &mut Self,
+        keep_native_voices: bool,
+        chase_replacement_voices: bool,
+    ) {
+        use crate::rack::TrackInstrument;
+
         for (track, (next, old)) in self.tracks.iter_mut().zip(&mut previous.tracks).enumerate() {
             let (TrackSource::Instrument(next), TrackSource::Instrument(old)) = (next, old) else {
                 continue;
@@ -482,19 +491,21 @@ impl Renderer {
                 _ => false,
             };
             let native_chain = next.chain.is_native() && old.chain.is_native();
-            if native_chain {
-                next.chain.continue_grouped(&mut old.chain, 0, 0, 0, None);
-            }
-            if same_external_route
+            let continued_voice = same_external_route
                 || keep_native_voices
                     && native_chain
-                    && next.instrument.continue_unchanged(&mut old.instrument)
-            {
+                    && next.instrument.continue_unchanged(&mut old.instrument);
+            if native_chain && (continued_voice || !chase_replacement_voices) {
+                next.chain.continue_midi_routing_from(&mut old.chain);
+            }
+            if continued_voice {
                 // A later cable change chases already-sounding notes from the source wire.
                 std::mem::swap(&mut next.wire, &mut old.wire);
                 if let (Some(midi), Some(previous_midi)) = (&mut self.midi, &mut previous.midi) {
                     midi.continue_track_notes(previous_midi, track);
                 }
+            } else if chase_replacement_voices && let Some(midi) = &mut self.midi {
+                midi.player.chase_track(track);
             }
         }
     }
@@ -583,6 +594,31 @@ impl Renderer {
             self.continue_playhead_from(previous);
         }
         self.continue_live_preview(previous);
+        true
+    }
+
+    /// Keep Session sources and Strata playback while the Arrangement adopts a new tempo map.
+    pub fn continue_strata_tempo_from(
+        &mut self,
+        previous: &mut Self,
+        effect: crate::EffectId,
+    ) -> bool {
+        if self.sample_rate != previous.sample_rate
+            || !self.has_strata(effect)
+            || !previous.has_strata(effect)
+        {
+            return false;
+        }
+
+        let position = self.strata_tempo_position(previous);
+        self.seek_for_graph_install_with_phase(position);
+        if let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi)
+            && midi.continue_session_tempo(old, position)
+        {
+            self.arrangement_running = previous.arrangement_running;
+            self.continue_session_wires_at_beat(previous, true, true);
+        }
+        self.effects.continue_all_strata(&mut previous.effects);
         true
     }
 

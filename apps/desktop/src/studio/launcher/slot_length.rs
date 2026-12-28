@@ -124,7 +124,7 @@ pub(super) fn show(
         let response = ui
             .add_enabled(
                 enabled,
-                egui::Button::new(egui::RichText::new(text.clone()).monospace())
+                egui::Button::new(egui::RichText::new(text.clone()).font(crate::theme::numeric(12.0)))
                     .min_size(egui::vec2(width, 0.))
                     .sense(egui::Sense::click_and_drag()),
             )

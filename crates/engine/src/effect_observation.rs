@@ -11,6 +11,25 @@ pub struct EffectReadback {
 }
 
 impl Renderer {
+    /// Return the prepared built-in insert controls that can be touched during playback.
+    pub fn effect_parameter_previews(
+        &self,
+    ) -> impl Iterator<Item = (EffectId, u32, std::ops::RangeInclusive<f32>)> + '_ {
+        self.effects
+            .parameter_previews()
+            .iter()
+            .map(|entry| (entry.effect, entry.parameter, entry.range.clone()))
+    }
+
+    /// Replace a touch by index in the prepared preview controls. None restores playback.
+    pub fn set_effect_parameter_preview(&mut self, index: usize, value: Option<f32>) {
+        self.effects.set_parameter_preview(index, value);
+    }
+
+    pub fn clear_effect_parameter_previews(&mut self) {
+        self.effects.clear_parameter_previews();
+    }
+
     pub fn observe_effects(&mut self) -> Vec<EffectReadback> {
         let mut observers = Vec::new();
         self.effects

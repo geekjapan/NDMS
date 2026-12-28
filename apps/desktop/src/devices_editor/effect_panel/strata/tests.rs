@@ -7,7 +7,7 @@ use ndms_session::{Command, DeviceKind, ProjectSession};
 use super::*;
 use crate::devices_editor::{
     effect_panel::{Card, Request, tests::session},
-    parameters::parameters,
+    parameters::{parameter_groups, parameters},
     tests::{test_context, text_position},
 };
 
@@ -58,6 +58,7 @@ fn frame(
             egui::CentralPanel::default().show(ctx, |ui| {
                 let mut commands = Vec::new();
                 let mut panel = Panel {
+                    ctx: ui.ctx().clone(),
                     card: Card {
                         id,
                         stage,
@@ -94,6 +95,52 @@ fn click(pos: Pos2, button: PointerButton) -> Vec<Event> {
         modifiers: Modifiers::NONE,
     }));
     events
+}
+
+#[test]
+fn strata_card_switch_sets_and_clears_tempo_from_the_loop() {
+    let ctx = test_context();
+    let mut song = session(15);
+    let device = song
+        .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    let frame = |song: &ProjectSession, events| {
+        let node = &song.document().manifest()["tracks"][0]["devices"][0];
+        let params = parameters(DeviceKind::Audio, node, None).unwrap();
+        let mut commands = Vec::new();
+        let view = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(175.0, 440.0))),
+                time: Some(ctx.input(|input| input.time) + 0.1),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    parameter_groups(ui, &params, None, |index, value| {
+                        commands.push(Command::SetDeviceParameter {
+                            device,
+                            index,
+                            value,
+                        });
+                    });
+                    assert!(ui.min_rect().right() <= ui.max_rect().right() + 1.0);
+                });
+            },
+        );
+        (view, commands)
+    };
+    let (view, commands) = frame(&song, Vec::new());
+    assert!(commands.is_empty());
+    let switch = text_position(&view.shapes, "Set tempo from loop");
+    for expected in [1.0, 0.0] {
+        let (_, commands) = frame(&song, click(switch, PointerButton::Primary));
+        song.apply(song.stamp(), &commands).unwrap();
+        assert_eq!(
+            song.document().manifest()["tracks"][0]["devices"][0]["params"][5],
+            expected
+        );
+    }
 }
 
 #[test]

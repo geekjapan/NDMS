@@ -86,6 +86,14 @@ pub(super) fn slider(
     let rail = project_focus(ui, rail);
     let field = project_focus(ui, field);
     let response = rail.union(field);
+    if let Some((value, released)) = pointer_touch(ui, &response, value, original) {
+        crate::record::parameters::touch(
+            ui.ctx(),
+            stamp,
+            target.command(track.id, value),
+            released,
+        );
+    }
     if let Some(value) = edited(
         ui,
         key,
@@ -277,6 +285,14 @@ pub(super) fn compact_gain(
     let response = response.on_hover_text(format!(
         "Drag to set gain. Double-click to reset.\n{readings}"
     ));
+    if let Some((value, released)) = pointer_touch(ui, &response, value, track.volume) {
+        crate::record::parameters::touch(
+            ui.ctx(),
+            stamp,
+            target.command(track.id, value),
+            released,
+        );
+    }
     let pointer_edit = response.interact_pointer_pos().is_some();
     if let Some(value) = edited(
         ui,
@@ -295,7 +311,7 @@ pub(super) fn compact_gain(
         ui.spacing_mut().item_spacing.x = 2.0;
         ui.spacing_mut().interact_size.x = 24.0;
         ui.style_mut().drag_value_text_style = egui::TextStyle::Small;
-        let (changed, response) = number_response(
+        let (changed, response, touch) = number_response_with_touch(
             ui,
             track.volume,
             0.0..=1.5,
@@ -304,6 +320,14 @@ pub(super) fn compact_gain(
             &format!("{name} value"),
         );
         target.automation(session, track.id).show(ui, &response);
+        if let Some((value, released)) = touch {
+            crate::record::parameters::touch(
+                ui.ctx(),
+                stamp,
+                target.command(track.id, value),
+                released,
+            );
+        }
         if let Some(value) = changed {
             input.commands.push(target.command(track.id, value));
         }

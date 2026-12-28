@@ -37,8 +37,9 @@ pub use aurora::{aurora_table_hash, authoring as aurora_authoring};
 pub use grain::GRAIN_SCOPE_VALUES;
 pub use mosaic::sfz as mosaic_sfz;
 pub use mosaic::{
-    MOSAIC_SAMPLE_PREFIX, MosaicReadback, MosaicSourceKey, MosaicZoneAsset, mosaic_program_summary,
-    mosaic_program_text, read_mosaic_program, with_mosaic_program,
+    MOSAIC_SAMPLE_PREFIX, MosaicActivity, MosaicReadback, MosaicSourceKey, MosaicZoneAsset,
+    MosaicZoneLayout, mosaic_program_summary, mosaic_program_text, mosaic_zone_layout,
+    read_mosaic_program, with_mosaic_program,
 };
 pub use pendulum::{
     PENDULUM_RESET_PHASE, PENDULUM_SCOPE_VALUES, PendulumBall, PendulumSnapshot, PendulumWall,

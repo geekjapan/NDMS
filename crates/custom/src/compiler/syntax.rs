@@ -250,6 +250,41 @@ pub(super) fn parse(source: &str) -> Result<Module, Diagnostic> {
     .module()
 }
 
+pub(super) fn rename_device(source: &str, name: &str) -> Result<String, Diagnostic> {
+    let mut parser = Parser {
+        tokens: lex(source)?,
+        index: 0,
+    };
+    let module = parser.module()?;
+    super::lower::module_name(&module)?;
+    let Expression::Object(properties) = module.device.kind else {
+        return Err(module.device.at.error("expected a device object"));
+    };
+    let offset = |position| {
+        parser
+            .tokens
+            .iter()
+            .find(|token| token.at == position)
+            .map(|token| token.offset)
+            .ok_or_else(|| position.error("could not locate the device name"))
+    };
+    let literal = format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""));
+    let mut renamed = source.to_owned();
+    if let Some(value) = properties.iter().find_map(|property| match property {
+        Property::Field(_, key, value) if key == "name" => Some(value),
+        _ => None,
+    }) {
+        let start = offset(value.at)?;
+        let (_, end) = string(source, start, value.at)?;
+        renamed.replace_range(start..end, &literal);
+    } else {
+        let start = offset(module.device.at)? + 1;
+        let comma = if properties.is_empty() { "" } else { "," };
+        renamed.insert_str(start, &format!(" name: {literal}{comma} "));
+    }
+    Ok(renamed)
+}
+
 struct Parser {
     tokens: Vec<Located>,
     index: usize,

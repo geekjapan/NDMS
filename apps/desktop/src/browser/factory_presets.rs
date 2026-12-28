@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use eframe::egui::{self, Ui, collapsing_header::CollapsingState};
 use ndms_instruments::factory_kits::{Kit, factory_kits};
 use ndms_session::preset::{FactoryPreset, factory_catalog};
-use ndms_session::{DeviceKind, ProjectSession, TrackId};
+use ndms_session::{DeviceKind, ProjectSession, Stamp, TrackId};
 
 use super::{audition::DevicePreview, library::normalize};
 use crate::{devices_editor::factory_kits::BrowserKit, theme, workspace_ui::project_focus};
@@ -162,11 +162,11 @@ impl DevicePresets {
         ui: &mut Ui,
         terms: &[&str],
         enabled: bool,
-        preview_enabled: bool,
+        stamp: Option<Stamp>,
         preview: &mut Option<DevicePreview>,
-        mut select: impl FnMut(&FactoryPreset),
+        mut select: impl FnMut(&Ui, &'static FactoryPreset),
     ) -> usize {
-        let mut show_leaf = |ui: &mut Ui, preset: &FactoryPreset| {
+        let mut show_leaf = |ui: &mut Ui, preset: &'static FactoryPreset| {
             ui.horizontal(|ui| {
                 let can_preview = DevicePreview::supports(preset.kind, preset.builtin_kind);
                 let width = if can_preview {
@@ -175,16 +175,27 @@ impl DevicePresets {
                     ui.available_width()
                 };
                 let response = ui
-                    .add_enabled_ui(enabled, |ui| {
+                    .add_enabled_ui(stamp.is_some(), |ui| {
                         ui.add_sized(
                             [width.max(0.0), 28.0],
-                            theme::quiet_button(preset.name()).truncate(),
+                            theme::quiet_button(preset.name())
+                                .sense(egui::Sense::click_and_drag())
+                                .truncate(),
                         )
                     })
                     .inner
-                    .on_disabled_hover_text("Select a track where you can add this device.");
-                if project_focus(ui, response).clicked() {
-                    select(preset);
+                    .on_hover_text(if enabled {
+                        "Click to apply or drag to a track or device chain."
+                    } else {
+                        "Drag to a compatible track or device chain."
+                    });
+                if let Some(stamp) = stamp
+                    && response.drag_started_by(egui::PointerButton::Primary)
+                {
+                    super::device_drop::Source::Factory(preset).start(&response, stamp);
+                }
+                if project_focus(ui, response).clicked() && enabled {
+                    select(ui, preset);
                 }
                 if can_preview {
                     let checked_patch =
@@ -194,7 +205,7 @@ impl DevicePresets {
                     let reason = checked_patch
                         .as_ref()
                         .and_then(DevicePreview::unavailable_reason);
-                    if DevicePreview::button(ui, preset.name(), preview_enabled, reason)
+                    if DevicePreview::button(ui, preset.name(), stamp.is_some(), reason)
                         && let Some(patch) = checked_patch.or_else(|| preset.patch(false))
                     {
                         *preview = Some(DevicePreview {

@@ -22,7 +22,7 @@ struct NotePerformance {
 impl NotePerformance {
     fn new(note: &Value) -> Self {
         Self {
-            pitch: note["pitch"].as_i64(),
+            pitch: note["pitch"].as_number().and_then(read_integer_pitch),
             velocity: read_beat(&note["velocity"]),
         }
     }
@@ -211,7 +211,7 @@ fn decode_note(note: &Value) -> (MidiNoteGeometry, NotePerformance) {
         }
     }
     let pitch = pitch.and_then(Value::as_number);
-    let integer_pitch = pitch.and_then(Number::as_i64);
+    let integer_pitch = pitch.and_then(read_integer_pitch);
     let geometry = MidiNoteGeometry {
         start: MidiNoteGeometry::start(start),
         length: length.and_then(read_beat),
@@ -226,6 +226,18 @@ fn decode_note(note: &Value) -> (MidiNoteGeometry, NotePerformance) {
         velocity: velocity.and_then(read_beat),
     };
     (geometry, performance)
+}
+
+#[inline]
+fn read_integer_pitch(number: &Number) -> Option<i64> {
+    if let [tens, units] = number.as_str().as_bytes() {
+        let tens = tens.wrapping_sub(b'0');
+        let units = units.wrapping_sub(b'0');
+        if tens < 10 && units < 10 {
+            return Some(i64::from(tens * 10 + units));
+        }
+    }
+    number.as_i64()
 }
 
 #[inline]
@@ -381,6 +393,10 @@ mod tests {
                 {"pitcH":13,"start":0.25,"length":0.3,"velocity":0.98},
                 {"pitch":14,"starT":1.2,"length":0.6,"velocity":0.97},
                 {"pitch":15,"start":0.5,"length":0.9,"velocitY":0.96},
+                {"pitch":99,"start":0.5,"length":0.9,"velocity":0.96},
+                {"pitch":100,"start":0.5,"length":0.9,"velocity":0.96},
+                {"pitch":9,"start":0.5,"length":0.9,"velocity":0.96},
+                {"pitch":9e0,"start":0.5,"length":0.9,"velocity":0.96},
                 {}, ["opaque"], null, 2026]"#,
         )
         .unwrap();

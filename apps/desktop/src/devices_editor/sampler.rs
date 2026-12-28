@@ -529,7 +529,7 @@ fn sample_page(
         }
         3 => {
             slice_editor(ui, sample, program, next, tempo);
-            slice_midi(ui, chain, commands, sample, program, next);
+            slice_export(ui, chain, commands, sample, program, next);
         }
         _ => warp_editor(ui, program, n, sample.rate(), tempo),
     }
@@ -649,7 +649,7 @@ fn slice_editor(
     });
 }
 
-fn slice_midi(
+fn slice_export(
     ui: &mut Ui,
     chain: Chain<'_>,
     commands: &mut Vec<Command>,
@@ -667,20 +667,26 @@ fn slice_midi(
         .data(|data| data.get_temp::<f64>(id))
         .unwrap_or(default_beat);
     number(ui, "Export at beat", &mut beat, 0.0..=100_000.0, "");
-    if ui.button("Create MIDI clip").clicked()
+    let (midi, rack) = ui
+        .horizontal_wrapped(|ui| {
+            (
+                ui.button("Create MIDI clip").clicked(),
+                ui.button("Slice to Drum Rack").clicked(),
+            )
+        })
+        .inner;
+    if rack && let Some(sample) = chain.node["instrument"]["sampler"]["sample"].as_str() {
+        commands.push(Command::SamplerSlicesToDrumRack {
+            track: chain.track,
+            sample: sample.to_owned(),
+            start_beat: beat,
+        });
+    }
+    if midi
         && let Ok(tempo) =
             ndms_transport::TempoMap::from_manifest(chain.session.document().manifest())
     {
         let [a, b, _, _] = bounds.0;
-        let mut edges = vec![a];
-        edges.extend(
-            program
-                .cuts()
-                .iter()
-                .map(|cut| cut.unsigned_abs() as usize)
-                .filter(|&cut| a < cut && cut < b),
-        );
-        edges.push(b);
         let source_bpm = program.source_bpm;
         let seconds = tempo.seconds_at(beat);
         let offset = |frame| {
@@ -691,16 +697,14 @@ fn slice_midi(
                 tempo.beat_at_seconds(seconds + elapsed) - beat
             }
         };
-        let first = usize::from(program.first_note).min(129 - edges.len());
-        let notes = edges
-            .windows(2)
-            .enumerate()
-            .map(|(i, frames)| {
-                let start = offset(frames[0]);
+        let notes = program
+            .slice_regions(a..b)
+            .map(|(pitch, frames)| {
+                let start = offset(frames.start);
                 SessionNote {
-                    pitch: (first + i) as u8,
+                    pitch,
                     start,
-                    length: offset(frames[1]) - start,
+                    length: offset(frames.end) - start,
                     velocity: 1.0,
                     articulation: 0,
                 }

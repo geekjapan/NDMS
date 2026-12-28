@@ -878,6 +878,136 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn f0694_live_session_midi_starts_at_count_in_boundary_and_stays_in_its_slot() {
+        use crate::record::live_midi::{
+            MidiTake,
+            tests::{TRACK_MENU, await_take, event, frame, setup},
+        };
+        use crate::studio::{SessionSelection, StudioLaunch, StudioRuntime, StudioSlots};
+        use crate::theme;
+
+        let ctx = Context::default();
+        let mut desktop = setup(&ctx);
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = desktop.workspace.as_ref().unwrap();
+        let session = &workspace.session;
+        let stamp = session.stamp();
+        let track = session.track_id(0).unwrap();
+        let other = session.track_id(1).unwrap();
+        let color = theme::track_color(workspace.song.track(track).unwrap().color);
+        let plan = SessionTakePlan::from_stop(session, track, 1, 48_000, 96_000, 48_000).unwrap();
+        let opening = plan.start_frame + plan.count_in_frames;
+        let span = ndms_recording::RecordingSpan {
+            start: plan.capture_frame,
+            punch_in: Some(opening),
+            punch_out: None,
+            loop_frames: None,
+            project_loop: None,
+        };
+        let (mut capture, mut input) =
+            Capture::synthetic_midi_preview(temp.path(), session, span, &[0], false);
+        assert_eq!(
+            input.push(stamp.generation, opening - 1, &[event(0, false)]),
+            0
+        );
+        assert_eq!(
+            input.push(
+                stamp.generation,
+                opening,
+                &[event(0, false), event(1, false)]
+            ),
+            1
+        );
+        capture.preview_test_clock(opening - 1);
+        desktop.recording.active_slot = Some(Active {
+            plan,
+            cancelled: false,
+            boundary_stamp: None,
+            retry_boundary: None,
+            count_in_clock: None,
+            suppress_landing: false,
+            frame: plan.capture_frame,
+        });
+        desktop.recording.phase = Phase::Capturing(Box::new(capture));
+
+        let paint = |desktop: &mut Desktop, takes: Vec<MidiTake>| {
+            let workspace = desktop.workspace.as_mut().unwrap();
+            let runtime = StudioRuntime {
+                launch: Ok(StudioLaunch {
+                    slots: Some(StudioSlots::default()),
+                    recording_slots: desktop.recording.slot_indicators().collect(),
+                    recording_midi: takes,
+                    ..StudioLaunch::default()
+                }),
+                session_recording: true,
+                connectable: false,
+            };
+            frame(&ctx, color, |ui| {
+                desktop.studio.show_session_with_layout(
+                    ui,
+                    &workspace.session,
+                    &runtime,
+                    TRACK_MENU,
+                    Default::default(),
+                    &crate::mixer::CueOutput::Disabled,
+                );
+            })
+        };
+        let pending = desktop
+            .recording
+            .midi_takes(&desktop.workspace.as_ref().unwrap().session);
+        assert!(pending.is_empty());
+        let headers = paint(&mut desktop, pending);
+        let paint_notes = |desktop: &mut Desktop, takes| {
+            let mut visible = paint(desktop, takes);
+            visible.retain(|rect| !headers.contains(rect));
+            visible
+        };
+
+        let Phase::Capturing(capture) = &mut desktop.recording.phase else {
+            panic!()
+        };
+        capture.preview_test_clock(opening + 12_000);
+        let takes = await_take(&desktop, |takes| {
+            takes.len() == 1 && takes[0].has_midi_notes()
+        });
+        assert_eq!(takes[0].start, 0.0);
+        assert_eq!(takes[0].now, 0.5);
+        let selected = SessionSelection::Slot { track, scene: 1 };
+        assert!(MidiTake::editor_target(&takes, Some(selected), None).is_some());
+        for (track, scene) in [(track, 0), (other, 1)] {
+            assert!(
+                MidiTake::editor_target(
+                    &takes,
+                    Some(SessionSelection::Slot { track, scene }),
+                    None
+                )
+                .is_none()
+            );
+        }
+        let small = paint_notes(&mut desktop, takes);
+        assert_eq!(small.len(), 1, "{small:?}");
+        let small = small[0];
+        let Phase::Capturing(capture) = &mut desktop.recording.phase else {
+            panic!()
+        };
+        capture.preview_test_clock(opening + 24_000);
+        let takes = desktop
+            .recording
+            .midi_takes(&desktop.workspace.as_ref().unwrap().session);
+        let wide = paint_notes(&mut desktop, takes);
+        assert_eq!(wide.len(), 1, "{wide:?}");
+        assert_eq!(wide[0].min, small.min);
+        assert!(wide[0].width() > small.width());
+        desktop.recording.active_slot.as_mut().unwrap().cancelled = true;
+        let cancelled = desktop
+            .recording
+            .midi_takes(&desktop.workspace.as_ref().unwrap().session);
+        assert!(cancelled.is_empty());
+        assert!(paint_notes(&mut desktop, cancelled).is_empty());
+    }
+
+    #[test]
     fn f0885_targeted_stop_keeps_other_slots_live_and_toolbar_lands_them_in_one_undo() {
         verify_take(false);
     }

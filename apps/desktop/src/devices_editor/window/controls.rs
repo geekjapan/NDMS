@@ -121,7 +121,10 @@ pub(super) fn child_bypass(
     response.changed().then_some(bypassed)
 }
 
-pub(super) fn instrument_view(builtin: i32, values: Option<&[f32]>) -> Option<(usize, bool)> {
+pub(in crate::devices_editor) fn instrument_view(
+    builtin: i32,
+    values: Option<&[f32]>,
+) -> Option<(usize, bool)> {
     let index = ndms_instruments::REGISTRATIONS
         .iter()
         .find(|entry| entry.kind == builtin)?

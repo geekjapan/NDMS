@@ -1021,6 +1021,28 @@ impl MidiRender {
         self.dispatched_stops = previous.dispatched_stops;
     }
 
+    pub(crate) fn continue_session_tempo(
+        &mut self,
+        previous: &mut Self,
+        position: (u64, f64),
+    ) -> bool {
+        if previous.mode != Schedule::Session
+            || !previous.player.rebind_session_tempo(
+                &previous.timeline,
+                &self.timeline,
+                &mut self.player,
+                position,
+            )
+        {
+            return false;
+        }
+        std::mem::swap(&mut self.player, &mut previous.player);
+        self.mode = Schedule::Session;
+        self.dispatched_stops = previous.dispatched_stops;
+        self.release_at_seam = previous.release_at_seam;
+        true
+    }
+
     pub(crate) fn continue_session_from(&mut self, previous: &mut Self) -> bool {
         self.continue_session_rows(previous, None)
     }

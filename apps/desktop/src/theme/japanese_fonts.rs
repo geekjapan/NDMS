@@ -13,7 +13,7 @@ use eframe::egui::{
 const FALLBACK: &str = "system-japanese";
 const SAMPLE: &str = "日本語設定ひらがなカタカナ、。";
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(not(test), any(target_os = "linux", target_os = "windows")))]
 pub(super) fn add_installed(fonts: &mut FontDefinitions) {
     static INSTALLED: std::sync::OnceLock<Option<Arc<FontData>>> = std::sync::OnceLock::new();
     if let Some(data) = INSTALLED.get_or_init(|| select(installed_candidates())) {
@@ -39,8 +39,19 @@ fn add_fallback(fonts: &mut FontDefinitions, data: Arc<FontData>) {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(windows, not(test)))]
 fn installed_candidates() -> Vec<PathBuf> {
+    windows_font_directory()
+        .into_iter()
+        .flat_map(|root| {
+            ["YuGothR.ttc", "meiryo.ttc", "msgothic.ttc", "msmincho.ttc"]
+                .map(|name| root.join(name))
+        })
+        .collect()
+}
+
+#[cfg(all(windows, not(test)))]
+pub(super) fn windows_font_directory() -> Option<PathBuf> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
 
@@ -53,18 +64,16 @@ fn installed_candidates() -> Vec<PathBuf> {
     // The Win32 call writes at most the supplied number of UTF-16 code units.
     let length = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
     if length == 0 || length as usize >= buffer.len() {
-        return Vec::new();
+        return None;
     }
     let root = PathBuf::from(OsString::from_wide(&buffer[..length as usize])).join("Fonts");
     if !fs::symlink_metadata(&root).is_ok_and(|metadata| metadata.is_dir()) {
-        return Vec::new();
+        return None;
     }
-    ["YuGothR.ttc", "meiryo.ttc", "msgothic.ttc", "msmincho.ttc"]
-        .map(|name| root.join(name))
-        .into()
+    Some(root)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(test)))]
 fn installed_candidates() -> Vec<PathBuf> {
     linux_candidates(["/usr/share/fonts", "/usr/local/share/fonts"].map(PathBuf::from))
 }

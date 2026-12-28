@@ -439,7 +439,7 @@ pub(super) fn show(
             .iter()
             .map(|envelope| envelope.total())
             .fold(MIN_SPAN, f64::max);
-        for envelope in envelopes {
+        let mut panel = |ui: &mut Ui, envelope: Envelope| {
             ui.push_id((selection, envelope.spec.title), |ui| {
                 draw(ui, envelope, span, stamp, scope, |index, value| {
                     commands.push(Command::SetDeviceParameter {
@@ -449,6 +449,17 @@ pub(super) fn show(
                     });
                 });
             });
+        };
+        if kind == 6 && envelopes.len() == 2 && ui.available_width() >= 340.0 {
+            ui.columns(2, |columns| {
+                for (column, envelope) in columns.iter_mut().zip(envelopes) {
+                    panel(column, envelope);
+                }
+            });
+        } else {
+            for envelope in envelopes {
+                panel(ui, envelope);
+            }
         }
     });
 }

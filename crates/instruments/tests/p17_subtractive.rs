@@ -435,3 +435,83 @@ fn eight_voice_subtractive_timing() {
         }
     }
 }
+
+#[test]
+fn volt_polyphonic_pcm_is_independent_of_block_partition() {
+    let document = ProjectDocument::new();
+    let registration = REGISTRATIONS.iter().find(|entry| entry.kind == 6).unwrap();
+    let cutoff = registration
+        .parameters
+        .iter()
+        .position(|parameter| parameter.id == "fil1freq")
+        .unwrap();
+    for state in [
+        include_bytes!("reference/volt.bin").as_slice(),
+        include_bytes!("reference/volt_modulated.bin").as_slice(),
+    ] {
+        let prepare = || {
+            let mut volt =
+                Instrument::prepare_with_state(&document, &json!({"kind": 6}), Some(state), RATE)
+                    .unwrap();
+            volt.set_samples_per_beat(24000.0);
+            volt
+        };
+        let mut full = prepare();
+        let mut split = prepare();
+        for (block, cutoff_value) in [0.55, 0.13, 0.81].into_iter().enumerate() {
+            full.set_automated_parameter(cutoff, cutoff_value);
+            split.set_automated_parameter(cutoff, cutoff_value);
+            let mut whole = [[0.0; 2]; 1024];
+            let mut pieces = whole;
+            let events: Vec<_> = (0..4_u8)
+                .map(|index| {
+                    let note_id = u64::from(index);
+                    let pitch = 48 + 5 * index;
+                    if block == 0 {
+                        event(
+                            u32::from(index) * 29,
+                            MidiEventKind::NoteOn {
+                                note_id,
+                                pitch,
+                                velocity: 0.74,
+                            },
+                        )
+                    } else {
+                        event(
+                            u32::from(index) * 29,
+                            MidiEventKind::NoteOff {
+                                note_id,
+                                pitch,
+                                velocity: 0,
+                            },
+                        )
+                    }
+                })
+                .collect();
+            let events = if block == 1 { &[][..] } else { &events };
+            full.process(&mut whole, events);
+            let mut start = 0;
+            for end in [31, 63, 130, 511, 514, 1024] {
+                let local_events: Vec<_> = events
+                    .iter()
+                    .filter(|event| (start..end).contains(&(event.frame_offset as usize)))
+                    .map(|event| MidiEvent {
+                        frame_offset: event.frame_offset - start as u32,
+                        ..*event
+                    })
+                    .collect();
+                split.process(&mut pieces[start..end], &local_events);
+                start = end;
+            }
+            assert!(whole.iter().flatten().any(|&sample| sample != 0.0));
+            for (index, (whole, piece)) in whole.into_iter().zip(pieces).enumerate() {
+                assert_eq!(
+                    whole.map(f32::to_bits),
+                    piece.map(f32::to_bits),
+                    "block {block}, frame {index}"
+                );
+            }
+            assert_eq!(full.active_voices(), split.active_voices());
+        }
+    }
+}

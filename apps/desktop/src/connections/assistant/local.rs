@@ -90,6 +90,7 @@ impl LocalPanel {
         context: Option<Context<'_>>,
         recording: bool,
         chat_full: bool,
+        script_context: Option<&str>,
     ) -> Option<Reply> {
         let target = context.as_ref().map(|context| context.target);
         if let Some(pending) = &self.pending
@@ -119,7 +120,7 @@ impl LocalPanel {
                         }
                     });
                     if self.enabled {
-                        self.request_ui(ui, mode, context, recording, chat_full);
+                        self.request_ui(ui, mode, context, recording, chat_full, script_context);
                     }
                 }
                 if mode == Mode::Ask
@@ -195,6 +196,7 @@ impl LocalPanel {
         context: Option<Context<'_>>,
         recording: bool,
         chat_full: bool,
+        script_context: Option<&str>,
     ) {
         if self.pending.is_some() {
             ui.horizontal(|ui| {
@@ -224,7 +226,7 @@ impl LocalPanel {
         );
         let request = self.question.trim();
         let submission = match (mode, context) {
-            (Mode::Ask, _) => Some((None, request.to_owned())),
+            (Mode::Ask, _) => Some((None, ask_prompt(request, script_context))),
             (Mode::Act, Some(context)) if !recording => {
                 act_prompt(request, context.session, context.target.track)
                     .map(|prompt| (Some(context.target), prompt))
@@ -270,19 +272,19 @@ impl LocalPanel {
             .clicked()
             && let Some((target, prompt)) = submission
         {
-            self.send(target, prompt);
+            let ask = target.is_none().then(|| request.to_owned());
+            self.send(target, prompt, ask);
             ui.ctx().request_repaint();
         }
     }
 
-    fn send(&mut self, target: Option<Target>, prompt: String) {
+    fn send(&mut self, target: Option<Target>, prompt: String, ask: Option<String>) {
         let Some(model) = self.model.clone() else {
             return;
         };
         let (send, response) = mpsc::channel();
         let cancellation = Cancellation::default();
         let request = cancellation.clone();
-        let ask = target.is_none().then(|| prompt.clone());
         self.answer = None;
         self.status = None;
         if std::thread::Builder::new()
@@ -344,6 +346,13 @@ impl LocalPanel {
                 None
             }
         }
+    }
+}
+
+fn ask_prompt(request: &str, script_context: Option<&str>) -> String {
+    match script_context {
+        Some(context) => format!("{context}\n\n{request}"),
+        None => request.to_owned(),
     }
 }
 

@@ -9,7 +9,10 @@ use ndms_custom::{Kind, ProgramDigest};
 use ndms_engine::custom::CustomTelemetry;
 use ndms_session::{Command, ProjectSession, Stamp};
 
-use crate::custom_devices::{Action, Device, Notice, Review, Target};
+use crate::custom_devices::{
+    Action, Device, Notice, Review, Target,
+    library::{Card, CardLibrary},
+};
 use crate::theme::{self, WARNING};
 
 mod faceplate;
@@ -36,8 +39,11 @@ struct Selection {
     stamp: Stamp,
     device: Device,
     review: Option<Arc<Review>>,
+    inspected: bool,
     telemetry: Option<Arc<CustomTelemetry>>,
     remembered: bool,
+    library: CardLibrary,
+    save_name: Option<String>,
     feedback: Option<Result<&'static str, String>>,
     draft: Option<Draft>,
     knobs: BTreeMap<u32, f64>,
@@ -200,6 +206,7 @@ impl Inspector {
                 review,
                 telemetry,
                 remembered,
+                library,
             })) if Target::Track(current.device) == review.target => {
                 let saved = current
                     .draft
@@ -214,6 +221,8 @@ impl Inspector {
                     current.feedback = None;
                 }
                 current.review = Some(review);
+                current.inspected = true;
+                current.library = library;
                 current.telemetry = telemetry;
                 current.remembered = remembered;
             }
@@ -235,6 +244,16 @@ impl Inspector {
                 current.remembered = false;
                 current.feedback = Some(Ok(
                     "Approval revoked. Live and prepared renders lose access to this program.",
+                ));
+            }
+            Ok(Some(Notice::LibrarySaved(device, library))) if current.device == device => {
+                current.library = library;
+                current.save_name = None;
+                current.feedback = Some(Ok("Custom device saved to the library."));
+            }
+            Ok(Some(Notice::LibraryUsed(device))) if current.device == device => {
+                current.feedback = Some(Ok(
+                    "Saved version copied to the project. Review it before playback.",
                 ));
             }
             Ok(Some(Notice::Exported(device))) if current.device == device => {
@@ -280,8 +299,11 @@ impl Inspector {
                 stamp,
                 device,
                 review: None,
+                inspected: false,
                 telemetry: None,
                 remembered: false,
+                library: CardLibrary::default(),
+                save_name: None,
                 feedback: None,
                 draft: None,
                 knobs: BTreeMap::new(),
@@ -291,17 +313,20 @@ impl Inspector {
         let selection = self.current.as_mut().expect("device selection");
         if selection.stamp != stamp {
             selection.stamp = stamp;
-            let reviewed = selection.review.take().is_some();
+            selection.review = None;
             let submitted = selection
                 .draft
                 .as_ref()
                 .is_some_and(|draft| draft.submitted);
-            if saved && (reviewed || submitted) {
+            if saved && (selection.inspected || submitted) {
                 self.request = Some(Action::Inspect {
                     stamp,
                     device: device.into(),
                 });
+                ui.ctx().request_repaint();
             }
+            selection.library = CardLibrary::default();
+            selection.save_name = None;
             selection.telemetry = None;
             selection.remembered = false;
             selection.feedback = None;
@@ -356,6 +381,68 @@ impl Inspector {
                 self.request = Some(Action::Revoke { stamp, device: device.into() });
             }
         });
+        if selection.draft.is_none()
+            && selection.library.available
+            && let Some(review) = &selection.review
+        {
+            ui.label(theme::strong(&selection.library.name, 13.0));
+            let mut intent = None;
+            let mut focus_name = false;
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(selection.library.can_save, egui::Button::new("Save"))
+                    .on_hover_text("Save this project version in the device library.")
+                    .on_disabled_hover_text("Several saved copies share this name. Use Save as.")
+                    .clicked()
+                {
+                    intent = Some(Card::Save);
+                }
+                if selection.save_name.is_none() && ui.button("Save as…").clicked() {
+                    selection.save_name = Some(String::new());
+                    focus_name = true;
+                }
+                if selection.library.differs && ui.button("Use the saved version").clicked() {
+                    intent = Some(Card::UseSaved);
+                }
+            });
+            if let Some(name) = &mut selection.save_name {
+                let cancel = ui
+                    .horizontal_wrapped(|ui| {
+                        let label = ui.label("New device name");
+                        let field = ui
+                            .add(
+                                egui::TextEdit::singleline(name)
+                                    .desired_width(140.0)
+                                    .char_limit(64),
+                            )
+                            .labelled_by(label.id);
+                        if focus_name {
+                            field.request_focus();
+                        }
+                        let enter = field.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                        let valid = !name.trim().is_empty();
+                        let save = ui.add_enabled(valid, egui::Button::new("Save copy"));
+                        if valid && (enter || save.clicked()) {
+                            intent = Some(Card::SaveAs(name.clone()));
+                        }
+                        ui.button("Cancel").clicked()
+                    })
+                    .inner;
+                if cancel {
+                    selection.save_name = None;
+                }
+            }
+            if let Some(intent) = intent {
+                self.request = Some(Action::Library {
+                    stamp,
+                    device,
+                    review: Arc::clone(review),
+                    expected: selection.library.matching.clone(),
+                    intent,
+                });
+            }
+        }
         if let Some((_, _, request)) = self
             .mcp_draft
             .as_ref()

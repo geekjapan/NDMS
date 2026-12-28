@@ -61,6 +61,7 @@ fn custom_frame(
                     Scope::Partial(samples) => show(
                         ui,
                         &mut Panel {
+                            ctx: ui.ctx().clone(),
                             card,
                             stamp: song.stamp(),
                             session: song,
@@ -322,4 +323,250 @@ fn dynamic_eq_label_uses_a_typed_edit_and_updates_the_graph() {
     assert_eq!(*song.document().manifest(), original);
     let (undone, _) = frame(&ctx, &song, vec![]);
     assert!(editor::find_text_position(&undone.shapes, "2 Rumble").is_none());
+}
+
+#[test]
+fn spectrum_grab_reads_a_rendered_tone_and_undoes_the_new_band() {
+    let ctx = editor::test_context();
+    let mut song = session(0);
+    let old = song.document().manifest().clone();
+    let mut effect = Effect::prepare(&old["tracks"][0]["devices"][0], 48_000, 128).unwrap();
+    let observer = effect.enable_observation().unwrap();
+    for start in (0..8192).step_by(128) {
+        let mut tone = std::array::from_fn::<_, 128, _>(|i| {
+            let phase = std::f32::consts::TAU * ((start + i) % 32) as f32 / 32.0;
+            [0.5 * phase.sin(); 2]
+        });
+        effect.process(
+            &mut tone,
+            ProcessContext {
+                start_frame: start as u64,
+                beat: 0.0,
+                bpm: 120.0,
+                playing: true,
+                beats_per_bar: 4.0,
+                sidechain: None,
+            },
+        );
+    }
+    let mut scope = [0.0; 1040];
+    assert_eq!(observer.read_desktop_scope(&mut scope), scope.len());
+    assert_eq!(scope[5], 1.0);
+    let db = scope[272..528]
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!((-8.0..-4.0).contains(&db), "1500 Hz peak was {db} dBFS");
+    let (initial, _) = custom_frame(
+        &ctx,
+        &song,
+        330.0,
+        vec![],
+        Modifiers::NONE,
+        Scope::Observer(&observer),
+    );
+    let at = node(&initial, 1_650.0) - egui::vec2(0.0, 28.0);
+    let (_, edits) = custom_frame(
+        &ctx,
+        &song,
+        330.0,
+        click(at),
+        Modifiers::NONE,
+        Scope::Observer(&observer),
+    );
+    assert_eq!(changed(&edits, 0), 1.0);
+    assert_eq!(changed(&edits, 1), 2.0);
+    assert!((changed(&edits, 2) - 1_500.0).abs() < 45.0);
+    assert_eq!(changed(&edits, 4), 3.5);
+
+    song.apply(song.stamp(), &edits).unwrap();
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(*song.document().manifest(), old);
+}
+
+fn two_peak_scope() -> [f32; 1040] {
+    let mut data = [-150.0; 1040];
+    data[..16].fill(0.0);
+    data[5] = 1.0;
+    data[8] = 1.0;
+    data[16 + 166] = -12.0;
+    data[272 + 170] = -18.0;
+    data[272 + 167] = -26.0;
+    data[272 + 185] = -3.0;
+    data[784 + 169] = 0.0;
+    data
+}
+
+#[test]
+fn spectrum_grab_uses_the_active_layer_and_can_be_triggered_with_the_keyboard() {
+    for (mode, expected) in [(0.0, 1_795.0), (1.0, 2_000.0)] {
+        let ctx = editor::test_context();
+        let mut song = session(0);
+        let device = song
+            .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+            .unwrap();
+        song.apply(
+            song.stamp(),
+            &[Command::SetDeviceParameter {
+                device,
+                index: EQ.analyzer[0],
+                value: mode,
+            }],
+        )
+        .unwrap();
+        let scope = two_peak_scope();
+        let drive = |events| {
+            custom_frame(
+                &ctx,
+                &song,
+                330.0,
+                events,
+                Modifiers::NONE,
+                Scope::Partial(&scope),
+            )
+        };
+        let (initial, _) = drive(vec![]);
+        let at = node(&initial, 1_900.0) - egui::vec2(0.0, 28.0);
+        let (hover, edits) = drive(vec![Event::PointerMoved(at)]);
+        assert!(edits.is_empty());
+        let caption = if mode == 0.0 { "1.79 kHz" } else { "2.00 kHz" };
+        editor::text_position(&hover.shapes, caption);
+
+        let band = node(&initial, 2_000.0);
+        assert!(drive(click(band)).1.is_empty());
+        let (hover, edits) = drive(vec![Event::PointerGone]);
+        assert!(edits.is_empty());
+        editor::text_position(&hover.shapes, caption);
+        let key = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let (searched, edits) = drive(vec![key(egui::Key::ArrowLeft)]);
+        assert!(edits.is_empty());
+        editor::text_position(&searched.shapes, caption);
+        let (_, edits) = drive(vec![key(egui::Key::Enter)]);
+        assert_eq!(changed(&edits, 0), 1.0);
+        assert!((changed(&edits, 2) - expected).abs() < 1.0);
+    }
+}
+
+#[test]
+fn spectrum_grab_rejects_incomplete_invalid_or_changed_peak_data_and_keeps_double_click() {
+    let ctx = editor::test_context();
+    let mut song = session(0);
+    let device = song
+        .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    song.apply(
+        song.stamp(),
+        &[Command::SetDeviceParameter {
+            device,
+            index: 4,
+            value: 2.0,
+        }],
+    )
+    .unwrap();
+    let scope = two_peak_scope();
+    let drive = |events, scope| {
+        custom_frame(
+            &ctx,
+            &song,
+            330.0,
+            events,
+            Modifiers::NONE,
+            Scope::Partial(scope),
+        )
+    };
+    let (initial, _) = drive(vec![], &scope);
+    let at = node(&initial, 1_900.0) - egui::vec2(0.0, 28.0);
+    let mut missing = scope;
+    missing[5] = 0.0;
+    let mut malformed = scope;
+    malformed[272 + 169] = f32::NAN;
+    let mut replaced = scope;
+    replaced[272 + 170] = -150.0;
+    for unusable in [&scope[..528], &missing, &malformed, &replaced] {
+        for _ in 0..5 {
+            drive(vec![], &scope);
+        }
+        assert!(
+            drive(vec![Event::PointerMoved(at), button(at, true)], &scope)
+                .1
+                .is_empty()
+        );
+        assert!(drive(vec![button(at, false)], unusable).1.is_empty());
+    }
+    for _ in 0..10 {
+        drive(vec![], &scope);
+    }
+    let outside = node(&initial, 400.0) - egui::vec2(0.0, 28.0);
+    assert!(drive(click(outside), &scope).1.is_empty());
+    let (_, edits) = drive(click(outside), &scope);
+    assert_eq!(changed(&edits, 0), 1.0);
+    assert!((changed(&edits, 2) - 400.0).abs() < 0.001);
+    assert!((changed(&edits, 4) - 0.71).abs() < 0.001);
+}
+
+#[test]
+fn spectrum_grab_drag_clamps_gain_and_respects_band_capacity() {
+    let ctx = editor::test_context();
+    let mut song = session(0);
+    let device = song
+        .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    song.apply(
+        song.stamp(),
+        &[Command::SetDeviceParameter {
+            device,
+            index: EQ.graph_range,
+            value: 4.0,
+        }],
+    )
+    .unwrap();
+    let original = song.document().manifest().clone();
+    let scope = two_peak_scope();
+    let drive = |song: &ProjectSession, events| {
+        custom_frame(
+            &ctx,
+            song,
+            167.0,
+            events,
+            Modifiers::NONE,
+            Scope::Partial(&scope),
+        )
+    };
+    let (initial, _) = drive(&song, vec![]);
+    let r = axis(&initial);
+    let start = egui::pos2(node(&initial, 1_900.0).x, r.bottom() - 3.0);
+    let end = egui::pos2(start.x, r.top() - 3.0);
+    assert!(
+        drive(&song, vec![Event::PointerMoved(start), button(start, true)])
+            .1
+            .is_empty()
+    );
+    assert!(drive(&song, vec![Event::PointerMoved(end)]).1.is_empty());
+    let (_, edits) = drive(&song, vec![button(end, false)]);
+    assert_eq!(changed(&edits, 0), 1.0);
+    assert!((changed(&edits, 2) - 2_000.0).abs() < 0.01);
+    assert_eq!(changed(&edits, 3), 30.0);
+    assert_eq!(changed(&edits, 4), 3.5);
+    song.apply(song.stamp(), &edits).unwrap();
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(*song.document().manifest(), original);
+
+    let fill: Vec<_> = (0..8)
+        .map(|band| Command::SetDeviceParameter {
+            device,
+            index: band * EQ.stride,
+            value: 1.0,
+        })
+        .collect();
+    song.apply(song.stamp(), &fill).unwrap();
+    let (output, edits) = drive(&song, vec![Event::PointerMoved(start)]);
+    assert!(edits.is_empty());
+    assert!(editor::find_text_position(&output.shapes, "2.00 kHz").is_none());
+    assert!(drive(&song, click(start)).1.is_empty());
 }

@@ -1,0 +1,724 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Device drop placement follows Nota DeviceChainView.Drop.cs and DeviceInsertService.cs at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use eframe::egui::{self, Context, Rect, Response, Ui};
+use ndms_plugins::PluginId;
+use ndms_racks::RackKind;
+use ndms_session::preset::{FactoryPreset, PresetPatch, PresetTarget};
+use ndms_session::{
+    Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stamp, TrackId, TrackKind,
+};
+use serde_json::Value;
+
+use crate::devices_editor::{pristine_instrument, stage_values};
+
+const REQUEST: &str = "browser-device-drop";
+
+type TaggedPatch = (PresetPatch, (String, String));
+
+#[derive(Clone)]
+pub(crate) enum Source {
+    Builtin(DeviceKind, i32),
+    Plugin(DeviceKind, PluginId, String),
+    Factory(&'static FactoryPreset),
+    User(PresetPatch, String),
+}
+
+impl Source {
+    pub(super) fn start(self, response: &Response, stamp: Stamp) {
+        response.dnd_set_drag_payload(Drag {
+            stamp,
+            source: self,
+        });
+    }
+
+    pub(super) fn queue(self, ctx: &Context, stamp: Stamp, target: Target) {
+        Request {
+            stamp,
+            source: self,
+            target,
+        }
+        .queue(ctx);
+    }
+
+    pub(crate) fn stage(&self) -> DeviceKind {
+        match self {
+            Self::Builtin(stage, _) | Self::Plugin(stage, _, _) => *stage,
+            Self::Factory(preset) => preset.kind,
+            Self::User(patch, _) => patch.kind,
+        }
+    }
+
+    pub(crate) fn plugin(&self) -> Option<PluginId> {
+        match self {
+            Self::Plugin(_, id, _) => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn builtin(&self) -> Option<i32> {
+        match self {
+            Self::Builtin(_, kind) => Some(*kind),
+            Self::Factory(preset) => Some(preset.builtin_kind),
+            Self::User(patch, _) => Some(patch.builtin_kind),
+            Self::Plugin(..) => None,
+        }
+    }
+
+    fn patch(&self) -> Result<Option<TaggedPatch>, String> {
+        let preset = match self {
+            Self::Factory(preset) => (
+                preset
+                    .patch(false)
+                    .ok_or("Factory preset is unavailable.")?,
+                (preset.id.clone(), preset.name().into()),
+            ),
+            Self::User(patch, name) => (patch.clone(), (String::new(), name.clone())),
+            _ => return Ok(None),
+        };
+        Ok(Some(preset))
+    }
+
+    fn insert(&self, track: TrackId, index: usize) -> Command {
+        match self {
+            Self::Plugin(stage, plugin_id, name) => Command::InsertNamedHostedPlugin {
+                track,
+                index: (*stage == DeviceKind::Audio).then_some(index),
+                plugin_id: *plugin_id,
+                name: name.clone(),
+            },
+            _ => Command::InsertDevice {
+                track,
+                kind: self.stage(),
+                builtin_kind: self.builtin().expect("built-in or preset"),
+                index,
+            },
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Drag {
+    stamp: Stamp,
+    source: Source,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Placement {
+    End,
+    Insert(usize),
+    Replace(usize),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Target {
+    Track {
+        track: TrackId,
+        scene: usize,
+        placement: Placement,
+    },
+    Rack {
+        track: TrackId,
+        rack: RackTarget,
+    },
+    Master,
+    NewTrack {
+        beat: f64,
+        after: Option<TrackId>,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RackTarget {
+    pub(crate) device: DeviceId,
+    pub(crate) outer_chain: Option<usize>,
+    pub(crate) kind: RackKind,
+    pub(crate) placement: RackPlacement,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RackPlacement {
+    Chain(usize),
+    NewChain { pad: Option<u8> },
+}
+
+impl Target {
+    pub(crate) fn track(track: TrackId) -> Self {
+        Self::Track {
+            track,
+            scene: 0,
+            placement: Placement::End,
+        }
+    }
+
+    fn accepts(self, session: &ProjectSession, source: &Source) -> bool {
+        let stage = source.stage();
+        match self {
+            Self::Track { track, .. } => track_node(session, track).is_some_and(|node| {
+                (stage == DeviceKind::Audio || node["type"] == 1)
+                    && (node["frozenState"].is_null() || node["frozenState"] == "")
+            }),
+            Self::Rack { track, rack } => {
+                track_node(session, track)
+                    .is_some_and(|node| node["frozenState"].is_null() || node["frozenState"] == "")
+                    && rack.accepts(source)
+            }
+            Self::Master => {
+                stage == DeviceKind::Audio && source.builtin().is_some_and(|kind| kind != 28)
+            }
+            Self::NewTrack { .. } => stage == DeviceKind::Instrument,
+        }
+    }
+}
+
+fn track_node(session: &ProjectSession, track: TrackId) -> Option<&Value> {
+    let index = session.track_index(track)?;
+    session.document().manifest()["tracks"].get(index)
+}
+
+fn hosted(node: &Value) -> bool {
+    node["pluginId"].as_str().is_some_and(|id| !id.is_empty())
+}
+
+#[derive(Clone)]
+pub(crate) struct Request {
+    stamp: Stamp,
+    source: Source,
+    target: Target,
+}
+
+pub(crate) struct Plan {
+    pub(crate) stamp: Stamp,
+    pub(crate) commands: Vec<Command>,
+    pub(crate) target: Target,
+    pub(crate) confirmation: Option<&'static str>,
+    pub(crate) created_track: Option<TrackId>,
+}
+
+impl Request {
+    fn queue(self, ctx: &Context) {
+        ctx.data_mut(|data| data.insert_temp(REQUEST.into(), Some(self)));
+    }
+
+    pub(crate) fn take(ctx: &Context) -> Option<Self> {
+        ctx.data_mut(|data| data.remove_temp::<Option<Self>>(REQUEST.into()).flatten())
+    }
+
+    pub(crate) fn plugin(&self) -> Option<PluginId> {
+        self.source.plugin()
+    }
+
+    pub(crate) fn plan(&self, session: &ProjectSession) -> Result<Plan, String> {
+        if self.stamp != session.stamp() {
+            return Err("The project changed before the device was dropped.".into());
+        }
+        if !self.target.accepts(session, &self.source) {
+            return Err("This target cannot take the dropped device.".into());
+        }
+        let mut commands = Vec::new();
+        let mut confirmation = None;
+        let mut created_track = None;
+        match self.target {
+            Target::NewTrack { beat, after } => {
+                let reservation = session.reserve_track();
+                let track = reservation.id();
+                let name = match &self.source {
+                    Source::Plugin(_, _, name) => name.clone(),
+                    _ => TrackKind::DEFAULT_INSTRUMENT_NAME.to_owned(),
+                };
+                commands.push(Command::CreateReservedTrack {
+                    reservation,
+                    kind: TrackKind::Instrument,
+                    name,
+                });
+                commands.push(self.source.insert(track, 0));
+                self.apply_preset(track, 0, &mut commands)?;
+                commands.push(Command::CreateMidiClip {
+                    track,
+                    start_beat: beat,
+                    length_beats: 4.0,
+                });
+                if let Some(after) = after {
+                    let index = session
+                        .track_index(after)
+                        .ok_or("The drop column no longer exists.")?;
+                    commands.push(Command::PlaceReservedTrack {
+                        reservation,
+                        index: index + 1,
+                    });
+                }
+                created_track = Some(track);
+            }
+            Target::Master => {
+                let kind = self.source.builtin().expect("built-in Master effect");
+                commands.push(Command::AppendMasterBuiltinEffect {
+                    kind,
+                    preset: self.source.patch()?,
+                });
+            }
+            Target::Rack { rack, .. } => {
+                self.place_in_rack(session, rack, &mut commands, &mut confirmation)?;
+            }
+            Target::Track {
+                track, placement, ..
+            } => {
+                let stage = self.source.stage();
+                let node = track_node(session, track).expect("accepted track");
+                if stage == DeviceKind::Instrument {
+                    self.instrument(session, track, node, &mut commands, &mut confirmation)?;
+                } else {
+                    let values = stage_values(node, stage);
+                    let index = match placement {
+                        Placement::End => values.len(),
+                        Placement::Insert(index) => index,
+                        Placement::Replace(index) => {
+                            let current =
+                                values.get(index).ok_or("The device no longer exists.")?;
+                            if hosted(current)
+                                || matches!(
+                                    (
+                                        stage,
+                                        current["builtinKind"].as_i64(),
+                                        current["kind"].as_i64()
+                                    ),
+                                    (DeviceKind::Audio, Some(5 | 28), _)
+                                        | (DeviceKind::Midi, _, Some(6 | 7))
+                                )
+                            {
+                                return Err(
+                                    "Use an insertion gap next to a rack, hosted or Custom device."
+                                        .into(),
+                                );
+                            }
+                            let device = session
+                                .device_id(track, stage, index)
+                                .ok_or("The device no longer exists.")?;
+                            commands.push(Command::RemoveDevice { device });
+                            confirmation = Some("Replace the device at the drop position?");
+                            index
+                        }
+                    };
+                    commands.push(self.source.insert(track, index));
+                    self.apply_preset(track, index, &mut commands)?;
+                }
+            }
+        }
+        Ok(Plan {
+            stamp: self.stamp,
+            commands,
+            target: self.target,
+            confirmation,
+            created_track,
+        })
+    }
+
+    fn instrument(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+        node: &Value,
+        commands: &mut Vec<Command>,
+        confirmation: &mut Option<&'static str>,
+    ) -> Result<(), String> {
+        let current = &node["instrument"];
+        if hosted(current) || current["kind"] == 20 {
+            return Err("Drop onto an empty instrument track to keep the current hosted or Custom instrument.".into());
+        }
+        if matches!(current["kind"].as_i64(), Some(3 | 4)) {
+            let device = session
+                .device_id(track, DeviceKind::Instrument, 0)
+                .ok_or("The instrument rack no longer exists.")?;
+            return self.place_in_rack(
+                session,
+                RackTarget {
+                    device,
+                    outer_chain: None,
+                    kind: if current["kind"] == 4 {
+                        RackKind::Drum
+                    } else {
+                        RackKind::Instrument
+                    },
+                    placement: RackPlacement::NewChain { pad: None },
+                },
+                commands,
+                confirmation,
+            );
+        }
+        let empty = current.is_null() || current["kind"] == -2;
+        let same_preset_kind = matches!(&self.source, Source::Factory(_) | Source::User(..))
+            && current["kind"].as_i64() == self.source.builtin().map(i64::from);
+        if !empty && !pristine_instrument(current) {
+            *confirmation = Some("Replace the current instrument sound?");
+        }
+        if !same_preset_kind {
+            match self.source.builtin() {
+                Some(kind) if !empty && kind != 20 => {
+                    commands.push(Command::ReplaceBuiltinInstrument {
+                        track,
+                        kind: kind as u32,
+                    });
+                }
+                Some(_) => commands.push(self.source.insert(track, 0)),
+                None => {
+                    if !empty && !pristine_instrument(current) {
+                        let device = session
+                            .device_id(track, DeviceKind::Instrument, 0)
+                            .ok_or("The instrument no longer exists.")?;
+                        commands.push(Command::RemoveDevice { device });
+                    }
+                    commands.push(self.source.insert(track, 0));
+                }
+            }
+        }
+        self.apply_preset(track, 0, commands)
+    }
+
+    fn apply_preset(
+        &self,
+        track: TrackId,
+        index: usize,
+        commands: &mut Vec<Command>,
+    ) -> Result<(), String> {
+        if let Some((patch, tag)) = self.source.patch()? {
+            commands.push(Command::ApplyDevicePreset {
+                target: PresetTarget::InPlace { track, index },
+                patch,
+                tag: Some(tag),
+            });
+        }
+        Ok(())
+    }
+
+    fn place_in_rack(
+        &self,
+        session: &ProjectSession,
+        target: RackTarget,
+        commands: &mut Vec<Command>,
+        confirmation: &mut Option<&'static str>,
+    ) -> Result<(), String> {
+        if !target.accepts(&self.source) {
+            return Err("This device cannot be inserted into the rack chain.".into());
+        }
+        let state = session
+            .rack_state(target.device)
+            .map_err(|error| error.to_string())?;
+        let rack = if let Some(outer) = target.outer_chain {
+            state
+                .chains
+                .get(outer)
+                .and_then(|chain| chain.instrument.payload.rack())
+                .ok_or("The nested rack no longer exists.")?
+        } else {
+            &state
+        };
+        if rack.kind != target.kind {
+            return Err("The drop target no longer contains the same kind of rack.".into());
+        }
+
+        let stage = self.source.stage();
+        let builtin = self
+            .source
+            .builtin()
+            .expect("accepted built-in rack device");
+        let instrument = stage == DeviceKind::Instrument;
+        let mut push = |edit| commands.push(target.command(edit));
+        let (chain, slot) = match target.placement {
+            RackPlacement::NewChain { pad } => {
+                let chain = rack.chains.len();
+                push(RackEdit::AddChain {
+                    instrument_kind: instrument.then_some(builtin),
+                });
+                if target.kind == RackKind::Drum {
+                    let free = |note| {
+                        rack.chains
+                            .iter()
+                            .all(|chain| chain.trigger != i32::from(note))
+                    };
+                    let note = match pad {
+                        Some(note) => free(note).then_some(note),
+                        None => (36..100).find(|note| free(*note)),
+                    }
+                    .ok_or("No free drum pad is available at the drop position.")?;
+                    push(RackEdit::SetChainTrigger { chain, note });
+                }
+                (chain, 0)
+            }
+            RackPlacement::Chain(chain) => {
+                let current = rack
+                    .chains
+                    .get(chain)
+                    .ok_or("The rack chain no longer exists.")?;
+                if instrument {
+                    if !current.instrument.plugin_id.is_empty()
+                        || current.instrument.kind == 20
+                        || current.instrument.payload.rack().is_some()
+                    {
+                        return Err("Use a new chain to keep the current rack, hosted or Custom instrument.".into());
+                    }
+                    if current.instrument.kind >= 0 || current.sampler.is_some() {
+                        *confirmation = Some("Replace the instrument on this rack chain?");
+                    }
+                    let same_preset_kind =
+                        matches!(self.source, Source::Factory(_) | Source::User(..))
+                            && current.instrument.kind == builtin;
+                    if !same_preset_kind {
+                        push(RackEdit::SetChainInstrument {
+                            chain,
+                            instrument_kind: builtin,
+                        });
+                    }
+                }
+                let slot = match stage {
+                    DeviceKind::Instrument => 0,
+                    DeviceKind::Audio => current.effects.len(),
+                    DeviceKind::Midi => current.midi.len(),
+                };
+                (chain, slot)
+            }
+        };
+        if !instrument {
+            push(RackEdit::AddChild {
+                chain,
+                kind: stage,
+                builtin_kind: builtin,
+            });
+        }
+        if let Some((patch, _)) = self.source.patch()? {
+            let values = patch
+                .rack_parameters()
+                .ok_or("This preset needs instrument state that rack chains cannot load.")?;
+            push(RackEdit::SetDeviceParameters {
+                chain,
+                kind: stage,
+                slot,
+                values,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl RackTarget {
+    fn accepts(self, source: &Source) -> bool {
+        let Some(kind) = source.builtin() else {
+            return false;
+        };
+        match (self.kind, source.stage()) {
+            (RackKind::Instrument | RackKind::Drum, DeviceKind::Instrument) => {
+                !matches!(kind, 3 | 19 | 20) && (kind != 4 || self.kind == RackKind::Instrument)
+            }
+            (RackKind::Audio | RackKind::Instrument | RackKind::Drum, DeviceKind::Audio) => {
+                !matches!(kind, 5 | 28)
+                    && (self.kind != RackKind::Drum
+                        || matches!(self.placement, RackPlacement::Chain(_)))
+            }
+            (RackKind::Midi, DeviceKind::Midi) => (0..=5).contains(&kind),
+            (RackKind::Instrument, DeviceKind::Midi) => {
+                (0..=5).contains(&kind)
+                    && !matches!(self.placement, RackPlacement::Chain(chain) if chain >= 16)
+            }
+            _ => false,
+        }
+    }
+
+    fn command(self, edit: RackEdit) -> Command {
+        match self.outer_chain {
+            Some(outer_chain) => Command::EditNestedDrumRack {
+                rack: self.device,
+                outer_chain,
+                edit,
+            },
+            None => Command::EditRack {
+                rack: self.device,
+                edit,
+            },
+        }
+    }
+}
+
+fn hovered(ui: &Ui, rect: Rect, stamp: Stamp) -> Option<std::sync::Arc<Drag>> {
+    if !ui.is_enabled() || !rect.is_positive() || !ui.rect_contains_pointer(rect) {
+        return None;
+    }
+    egui::DragAndDrop::payload::<Drag>(ui.ctx()).filter(|drag| drag.stamp == stamp)
+}
+
+fn is_release(ui: &Ui) -> bool {
+    ui.input(|input| input.pointer.button_released(egui::PointerButton::Primary))
+}
+
+pub(crate) fn drop_on(
+    ui: &Ui,
+    rect: Rect,
+    session: &ProjectSession,
+    target: Target,
+    stage: Option<DeviceKind>,
+    insert_at: Option<f32>,
+) -> bool {
+    let Some(drag) = hovered(ui, rect, session.stamp()) else {
+        return false;
+    };
+    if stage.is_some_and(|stage| stage != drag.source.stage())
+        || !target.accepts(session, &drag.source)
+    {
+        return false;
+    }
+    highlight(ui, rect, insert_at);
+    if is_release(ui) {
+        egui::DragAndDrop::clear_payload(ui.ctx());
+        drag.source.clone().queue(ui.ctx(), drag.stamp, target);
+    }
+    true
+}
+
+pub(crate) fn timeline_drop(
+    ui: &Ui,
+    rect: Rect,
+    session: &ProjectSession,
+    track: TrackId,
+    scene: usize,
+    beat: f64,
+    place_after: bool,
+) -> bool {
+    let Some(drag) = hovered(ui, rect, session.stamp()) else {
+        return false;
+    };
+    let target = if drag.source.stage() == DeviceKind::Instrument
+        && track_node(session, track).is_some_and(|node| node["type"] != 1)
+    {
+        Target::NewTrack {
+            beat,
+            after: place_after.then_some(track),
+        }
+    } else {
+        Target::Track {
+            track,
+            scene,
+            placement: Placement::End,
+        }
+    };
+    drop_on(ui, rect, session, target, None, None)
+}
+
+pub(crate) fn card_drop(
+    ui: &Ui,
+    rect: Rect,
+    session: &ProjectSession,
+    track: TrackId,
+    stage: DeviceKind,
+    slot: usize,
+) {
+    let first = rect.top() + rect.height() * 0.25;
+    let last = rect.bottom() - rect.height() * 0.25;
+    for (top, bottom, placement, line) in [
+        (rect.top(), first, Placement::Insert(slot), Some(rect.top())),
+        (first, last, Placement::Replace(slot), None),
+        (
+            last,
+            rect.bottom(),
+            Placement::Insert(slot + 1),
+            Some(rect.bottom()),
+        ),
+    ] {
+        let zone = Rect::from_min_max(
+            egui::pos2(rect.left(), top),
+            egui::pos2(rect.right(), bottom),
+        );
+        if drop_on(
+            ui,
+            zone,
+            session,
+            Target::Track {
+                track,
+                scene: 0,
+                placement,
+            },
+            Some(stage),
+            line,
+        ) {
+            break;
+        }
+    }
+}
+
+pub(crate) fn highlight(ui: &Ui, rect: Rect, insert_at: Option<f32>) {
+    let stroke = egui::Stroke::new(2.0, crate::theme::color(crate::theme::AMBER));
+    if let Some(y) = insert_at {
+        ui.painter().hline(rect.x_range(), y, stroke);
+    } else {
+        ui.painter()
+            .rect_stroke(rect, 2.0, stroke, egui::StrokeKind::Inside);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ndms_project::ProjectDocument;
+
+    use super::*;
+
+    #[test]
+    fn f1799_rack_chain_preset_is_applied_once_without_replacing_the_rack() {
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        session
+            .apply_manual(
+                session.stamp(),
+                &[Command::CreateInstrumentTrack { kind: 3 }],
+            )
+            .unwrap();
+        let track = session.track_id(0).unwrap();
+        let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+
+        let instrument = Request {
+            stamp: session.stamp(),
+            source: Source::Builtin(DeviceKind::Instrument, 6),
+            target: Target::track(track),
+        }
+        .plan(&session)
+        .unwrap();
+        session
+            .apply_manual(instrument.stamp, &instrument.commands)
+            .unwrap();
+        let initial = session.rack_state(rack).unwrap();
+        let chain = initial.chains.len() - 1;
+        assert_eq!(initial.chains[chain].instrument.kind, 6);
+
+        let preset = ndms_session::preset::factory_catalog()
+            .iter()
+            .find(|preset| preset.id == "eq/Master Tilt")
+            .unwrap();
+        let expected = preset.patch(false).unwrap().values;
+        let plan = Request {
+            stamp: session.stamp(),
+            source: Source::Factory(preset),
+            target: Target::Rack {
+                track,
+                rack: RackTarget {
+                    device: rack,
+                    outer_chain: None,
+                    kind: RackKind::Instrument,
+                    placement: RackPlacement::Chain(chain),
+                },
+            },
+        }
+        .plan(&session)
+        .unwrap();
+        session.apply_manual(plan.stamp, &plan.commands).unwrap();
+        assert_eq!(
+            session.device_id(track, DeviceKind::Instrument, 0),
+            Some(rack)
+        );
+        let edited = session.rack_state(rack).unwrap();
+        let effects = &edited.chains[chain].effects;
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].kind, 0);
+        for (actual, expected) in effects[0].params.iter().zip(expected) {
+            if let Some(expected) = expected {
+                assert_eq!(*actual, expected);
+            }
+        }
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.rack_state(rack).unwrap(), initial);
+    }
+}

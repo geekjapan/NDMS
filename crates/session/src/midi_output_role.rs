@@ -40,6 +40,21 @@ pub enum ExternalMidiDestination {
     },
 }
 
+impl ExternalMidiDestination {
+    pub const SELECTED_OUTPUT: &'static str = "Selected MIDI output";
+
+    pub fn parse_channel(raw: &str) -> Result<u8, &'static str> {
+        let raw = raw.trim();
+        if raw.eq_ignore_ascii_case("keep") {
+            return Ok(0);
+        }
+        raw.parse::<u8>()
+            .ok()
+            .filter(|channel| (1..=16).contains(channel))
+            .ok_or("MIDI channel must be 1 through 16 or keep")
+    }
+}
+
 pub fn external_midi_role<'a>(manifest: &'a Value, settings: &Value) -> Option<&'a Value> {
     let id = settings["roleId"].as_str().filter(|id| !id.is_empty())?;
     let mut matches = rows(manifest)

@@ -14,7 +14,7 @@ use crate::arrangement::Arrangement;
 use crate::controller::{ControllerPoint, replacement};
 use crate::project_view::ProjectView;
 use crate::sections::SectionInput;
-use crate::{ListenerSpec, ScriptError, StopMode, ToolDeclaration};
+use crate::{ListenerSpec, ScriptError, SourceDiagnostic, StopMode, ToolDeclaration};
 
 pub(crate) const MAX_SOURCE: usize = 256 * 1024;
 pub(crate) const MAX_ARGUMENTS: usize = 16 * 1024;
@@ -61,7 +61,38 @@ pub(crate) struct Request {
     pub arrangement: Arrangement,
 }
 
-pub(crate) type Outcome = Result<Output, String>;
+pub(crate) type Outcome<E = String> = Result<Output, E>;
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub(crate) enum Failure {
+    Rejected(String),
+    Source(SourceDiagnostic),
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self::Rejected(message)
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+impl Failure {
+    pub(crate) fn into_error(self, max_line: usize) -> ScriptError {
+        match self {
+            Self::Rejected(message) => ScriptError::Rejected(message),
+            Self::Source(diagnostic) if diagnostic.line.get() as usize <= max_line => {
+                ScriptError::Source(diagnostic)
+            }
+            Self::Source(diagnostic) => ScriptError::Rejected(diagnostic.message),
+        }
+    }
+}
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -94,6 +125,10 @@ impl DeviceAddress {
             _rack: None,
         }
     }
+}
+
+fn default_midi_channel() -> String {
+    "1".into()
 }
 
 #[derive(Deserialize, Serialize)]
@@ -132,6 +167,18 @@ pub(crate) enum Edit {
     },
     DeleteMidiOutputRole {
         role: String,
+    },
+    SetExternalMidi {
+        track_id: u32,
+        output_uid: String,
+        #[serde(default = "default_midi_channel")]
+        channel: String,
+    },
+    RebindMidiOutputRole {
+        role: String,
+        output_uid: String,
+        #[serde(default)]
+        preview: bool,
     },
     SetExternalMidiRole {
         track_id: u32,
@@ -1042,6 +1089,8 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ("create_midi_output_role", &["name"]),
     ("rename_midi_output_role", &["role", "name"]),
     ("set_external_midi_role", &["trackId", "role"]),
+    ("set_external_midi", &["trackId", "outputUid", "channel"]),
+    ("rebind_midi_output_role", &["role", "outputUid", "preview"]),
     (
         "set_mosaic_group",
         &[
@@ -1687,6 +1736,8 @@ impl Edit {
                 | Self::CreateMidiOutputRole { .. }
                 | Self::RenameMidiOutputRole { .. }
                 | Self::SetExternalMidiRole { .. }
+                | Self::SetExternalMidi { .. }
+                | Self::RebindMidiOutputRole { .. }
                 | Self::SetDeviceSidechain { .. }
                 | Self::SetInstrumentSidechain { .. }
                 | Self::SetTrackInstrument { .. }
@@ -1939,7 +1990,9 @@ impl Edit {
             Self::CreateMidiOutputRole { .. }
             | Self::RenameMidiOutputRole { .. }
             | Self::DeleteMidiOutputRole { .. } => unreachable!("handled MIDI output role edit"),
-            Self::SetExternalMidiRole { .. } => {
+            Self::RebindMidiOutputRole { .. }
+            | Self::SetExternalMidi { .. }
+            | Self::SetExternalMidiRole { .. } => {
                 unreachable!("handled External MIDI role assignment")
             }
             Self::AddSamplerTrack(_)

@@ -10,6 +10,7 @@ mod builtin;
 mod japanese_fonts;
 mod preview;
 pub(crate) mod track_palette;
+mod typography;
 pub(crate) mod user;
 pub(crate) use builtin::{
     Accent, Appearance, ClipStyle, ColorMode, Palette, SCALES, TEXT_STEPS, WaveformStyle,
@@ -114,14 +115,18 @@ fn builtin_fonts() -> FontDefinitions {
 }
 
 pub(crate) fn install_offscreen(ctx: &egui::Context, classic: bool) {
-    ctx.set_fonts(builtin_fonts());
     apply(ctx, classic);
 }
 
 pub fn install(ctx: &egui::Context) {
+    apply(ctx, false);
+}
+
+fn platform_fonts() -> FontDefinitions {
+    #[allow(unused_mut)]
     let mut fonts = builtin_fonts();
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(not(test), target_os = "macos"))]
     {
         use eframe::egui::FontData;
         use std::sync::Arc;
@@ -184,11 +189,10 @@ pub fn install(ctx: &egui::Context) {
         }
     }
 
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[cfg(all(not(test), any(target_os = "windows", target_os = "linux")))]
     japanese_fonts::add_installed(&mut fonts);
 
-    ctx.set_fonts(fonts);
-    apply(ctx, false);
+    fonts
 }
 
 // Classic Ember Graphite palette from Nota, © 2026 Nota DAW Team and contributors.
@@ -233,6 +237,7 @@ pub(crate) fn apply_appearance(ctx: &egui::Context, classic: bool, appearance: A
     let palette = appearance.active(ctx.system_theme());
     let light = palette.is_some_and(Palette::is_light);
     builtin::wear(classic, appearance, palette);
+    typography::wear(ctx, typography::Typography::stock(classic));
     ctx.set_theme(if light {
         egui::Theme::Light
     } else {
@@ -260,9 +265,10 @@ fn appearance_style(
     style.text_styles.insert(TextStyle::Body, readable(13.0));
     style.text_styles.insert(TextStyle::Button, readable(13.0));
     style.text_styles.insert(TextStyle::Heading, display(20.0));
-    style
-        .text_styles
-        .insert(TextStyle::Monospace, numeric(12.0));
+    style.text_styles.insert(
+        TextStyle::Monospace,
+        FontId::new(12.0 + builtin::text_step(), typography::code_family()),
+    );
     style.text_styles.insert(TextStyle::Small, readable(11.0));
     style.spacing.item_spacing = Vec2::new(8.0, 8.0);
     style.spacing.button_padding = Vec2::new(9.0, 4.0);

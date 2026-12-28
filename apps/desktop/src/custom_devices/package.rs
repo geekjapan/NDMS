@@ -7,7 +7,7 @@ use std::path::Path;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ndms_custom::{Kind, ProgramDigest};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::{Review, bundle};
 use bundle::{SAMPLE_BYTES, SOURCE_LIMIT, WAV_HEADER, open_regular, pcm, read_bounded};
@@ -15,7 +15,7 @@ use bundle::{SAMPLE_BYTES, SOURCE_LIMIT, WAV_HEADER, open_regular, pcm, read_bou
 const FORMAT: &str = "nota.device";
 const FORMAT_VERSION: u32 = 1;
 const SLOTS: usize = 8;
-const PACKAGE_LIMIT: usize =
+pub(super) const PACKAGE_LIMIT: usize =
     SOURCE_LIMIT * 6 + (SAMPLE_BYTES + SLOTS * WAV_HEADER).div_ceil(3) * 4 + 16_384;
 
 pub(crate) struct DraftFile {
@@ -23,83 +23,122 @@ pub(crate) struct DraftFile {
     pub(crate) samples: Vec<(u8, Vec<u8>)>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Package {
+pub(super) struct Package {
     format: String,
     format_version: u32,
-    id: String,
+    pub(super) id: String,
     kind: String,
-    source: String,
+    pub(super) source: String,
     #[serde(default)]
-    samples: Vec<String>,
+    pub(super) name: String,
     #[serde(default)]
+    pub(super) author: String,
+    #[serde(default = "initial_version")]
+    pub(super) version: String,
+    #[serde(default)]
+    pub(super) description: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) samples: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     sample_data: BTreeMap<String, String>,
 }
 
 pub(super) fn read(path: &Path, expected: Kind) -> Result<DraftFile, String> {
+    load(path)?.draft(expected)
+}
+
+pub(super) fn load(path: &Path) -> Result<Package, String> {
     let file = open_regular(path)
         .map_err(|error| format!("Could not open {}: {error}", path.display()))?;
     let bytes = read_bounded(file, &path.display().to_string(), PACKAGE_LIMIT)?;
-    let package: Package =
-        serde_json::from_slice(&bytes).map_err(|error| format!("Invalid device file: {error}"))?;
-    let Package {
-        format,
-        format_version,
-        id,
-        kind,
-        source,
-        samples,
-        sample_data,
-    } = package;
-    if format != FORMAT || !valid_id(&id) {
-        return Err("Select an exported Nota device (.notadevice).".into());
-    }
-    if format_version != FORMAT_VERSION {
-        return Err(format!(
-            "Unsupported Nota device file version {format_version}."
-        ));
-    }
-    if kind != kind_name(expected) {
-        return Err(format!(
-            "This device file does not contain a {expected:?} program."
-        ));
-    }
-    validate_source(&source)?;
-    if samples.len() > SLOTS
-        || sample_data.len() > SLOTS
-        || expected != Kind::Instrument && (!samples.is_empty() || !sample_data.is_empty())
-    {
-        return Err("Only a Custom instrument can import samples, up to eight slots.".into());
-    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| "Custom device files must be UTF-8.")?;
+    Package::parse(text)
+}
 
-    let mut loaded = Vec::new();
-    let mut remaining = SAMPLE_BYTES;
-    for (slot, fingerprint) in samples.into_iter().enumerate() {
-        if fingerprint.is_empty() {
-            continue;
+fn initial_version() -> String {
+    "1".into()
+}
+
+impl Package {
+    pub(super) fn parse(text: &str) -> Result<Self, String> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let mut package: Self =
+            serde_json::from_str(text).map_err(|error| format!("Invalid device file: {error}"))?;
+        if package.format != FORMAT || !valid_id(&package.id) {
+            return Err("Select an exported Nota device (.notadevice).".into());
         }
-        let at = slot + 1;
-        let encoded = sample_data
-            .get(&fingerprint)
-            .ok_or_else(|| format!("Device file is missing the WAV for sample slot {at}."))?;
-        let wav = decode_base64(encoded, remaining + WAV_HEADER)
-            .ok_or_else(|| format!("Invalid or oversized base64 WAV in sample slot {at}."))?;
-        if ProgramDigest::of(&wav).to_string() != fingerprint {
-            return Err(format!("WAV fingerprint does not match sample slot {at}."));
-        }
-        if pcm(&wav).is_none() {
+        if package.format_version != FORMAT_VERSION {
             return Err(format!(
-                "Sample slot {at} is not a supported mono float WAV."
+                "Unsupported Nota device file version {}.",
+                package.format_version
             ));
         }
-        remaining -= wav.len() - WAV_HEADER;
-        loaded.push((slot as u8, wav));
+        validate_source(&package.source)?;
+        package.name = clean_name(&package.name);
+        if package.name.is_empty() {
+            package.name = name(&package.source)?;
+        }
+        Ok(package)
     }
-    Ok(DraftFile {
-        source,
-        samples: loaded,
-    })
+
+    pub(super) fn kind(&self) -> Result<Kind, String> {
+        match self.kind.as_str() {
+            "audioEffect" => Ok(Kind::Audio),
+            "midiEffect" => Ok(Kind::Midi),
+            "instrument" => Ok(Kind::Instrument),
+            _ => Err("Unknown Custom device kind.".into()),
+        }
+    }
+
+    pub(super) fn draft(&self, expected: Kind) -> Result<DraftFile, String> {
+        if self.kind()? != expected {
+            return Err(format!(
+                "This device file does not contain a {expected:?} program."
+            ));
+        }
+        let Self {
+            source,
+            samples,
+            sample_data,
+            ..
+        } = self;
+        if samples.len() > SLOTS
+            || sample_data.len() > SLOTS
+            || expected != Kind::Instrument && (!samples.is_empty() || !sample_data.is_empty())
+        {
+            return Err("Only a Custom instrument can import samples, up to eight slots.".into());
+        }
+
+        let mut loaded = Vec::new();
+        let mut remaining = SAMPLE_BYTES;
+        for (slot, fingerprint) in samples.iter().enumerate() {
+            if fingerprint.is_empty() {
+                continue;
+            }
+            let at = slot + 1;
+            let encoded = sample_data
+                .get(fingerprint)
+                .ok_or_else(|| format!("Device file is missing the WAV for sample slot {at}."))?;
+            let wav = decode_base64(encoded, remaining + WAV_HEADER)
+                .ok_or_else(|| format!("Invalid or oversized base64 WAV in sample slot {at}."))?;
+            if ProgramDigest::of(&wav).to_string() != *fingerprint {
+                return Err(format!("WAV fingerprint does not match sample slot {at}."));
+            }
+            if pcm(&wav).is_none() {
+                return Err(format!(
+                    "Sample slot {at} is not a supported mono float WAV."
+                ));
+            }
+            remaining -= wav.len() - WAV_HEADER;
+            loaded.push((slot as u8, wav));
+        }
+        Ok(DraftFile {
+            source: source.clone(),
+            samples: loaded,
+        })
+    }
 }
 
 pub(super) fn write(
@@ -107,26 +146,32 @@ pub(super) fn write(
     document: &ndms_project::ProjectDocument,
     review: &Review,
 ) -> Result<(), String> {
-    if !path.is_absolute() || !has_extension(path) {
-        return Err("Select a local .notadevice destination.".into());
-    }
+    export(path, &from_project(document, review, &review.source)?)
+}
+
+pub(super) fn from_project(
+    document: &ndms_project::ProjectDocument,
+    review: &Review,
+    source: &str,
+) -> Result<Package, String> {
     let description = review.validation.as_ref().map_err(Clone::clone)?;
     if description.source_fingerprint != review.identity.program {
         return Err("The saved source does not match the device program.".into());
     }
-    validate_source(&review.source)?;
-    let name = name(&review.source)?;
-    let mut package = serde_json::json!({
-        "format": FORMAT,
-        "formatVersion": FORMAT_VERSION,
-        "id": ndms_scripts::new_script_id(),
-        "kind": kind_name(description.kind),
-        "name": name,
-        "author": "",
-        "version": "1",
-        "description": "",
-        "source": review.source,
-    });
+    validate_source(source)?;
+    let mut package = Package {
+        format: FORMAT.into(),
+        format_version: FORMAT_VERSION,
+        id: ndms_scripts::new_script_id(),
+        kind: kind_name(description.kind).into(),
+        name: name(source)?,
+        author: String::new(),
+        version: initial_version(),
+        description: String::new(),
+        source: source.into(),
+        samples: Vec::new(),
+        sample_data: BTreeMap::new(),
+    };
     if let Some(last) = review.samples.iter().rposition(|digest| *digest != [0; 32]) {
         let mut slots = Vec::with_capacity(last + 1);
         let mut data = BTreeMap::new();
@@ -142,24 +187,35 @@ pub(super) fn write(
                 slots.push(key);
             }
         }
-        package["samples"] = slots.into();
-        package["sampleData"] = serde_json::to_value(data).map_err(|error| error.to_string())?;
+        package.samples = slots;
+        package.sample_data = data;
     }
+    Ok(package)
+}
+
+pub(super) fn serialize(package: &Package) -> Result<String, String> {
+    let text = serde_json::to_string(package).map_err(|error| error.to_string())?;
+    if text.len() > PACKAGE_LIMIT {
+        return Err("The device export exceeds the package size limit.".into());
+    }
+    Ok(text)
+}
+
+pub(super) fn export(path: &Path, package: &Package) -> Result<(), String> {
+    use std::io::Write;
+
+    if !path.is_absolute() || !has_extension(path) {
+        return Err("Select a local .notadevice destination.".into());
+    }
+    let text = serialize(package)?;
     let parent = path
         .parent()
         .ok_or("Select a local .notadevice destination.")?;
     let mut output = tempfile::NamedTempFile::new_in(parent)
         .map_err(|error| format!("Could not stage the device export: {}", error.kind()))?;
-    serde_json::to_writer(output.as_file_mut(), &package)
-        .map_err(|error| format!("Could not write the device export: {}", error))?;
-    let size = output
-        .as_file()
-        .metadata()
-        .map_err(|error| format!("Could not check the device export: {}", error.kind()))?
-        .len();
-    if size > PACKAGE_LIMIT as u64 {
-        return Err("The device export exceeds the package size limit.".into());
-    }
+    output
+        .write_all(text.as_bytes())
+        .map_err(|error| format!("Could not write the device export: {}", error.kind()))?;
     output
         .as_file()
         .sync_all()
@@ -194,7 +250,7 @@ fn validate_source(source: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn name(source: &str) -> Result<String, String> {
+pub(super) fn name(source: &str) -> Result<String, String> {
     use ndms_session::device_patch::DevicePatch;
 
     let name = if DevicePatch::looks_like(source) {
@@ -203,9 +259,17 @@ fn name(source: &str) -> Result<String, String> {
         ndms_custom::compiler::device_name(source)
     }
     .map_err(|error| error.to_string())?;
-    let clean = name.unwrap_or_default();
-    let clean = clean
-        .split(['\r', '\n', '\t'])
+    let clean = clean_name(&name.unwrap_or_default());
+    Ok(if clean.is_empty() {
+        "Untitled device".into()
+    } else {
+        clean
+    })
+}
+
+pub(super) fn clean_name(name: &str) -> String {
+    let clean = name
+        .split(char::is_control)
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
@@ -221,16 +285,10 @@ fn name(source: &str) -> Result<String, String> {
             true
         })
         .collect();
-    let name = name.trim_end();
-    Ok(if name.is_empty() {
-        "Untitled device"
-    } else {
-        name
-    }
-    .to_owned())
+    name.trim_end().to_owned()
 }
 
-fn valid_id(id: &str) -> bool {
+pub(super) fn valid_id(id: &str) -> bool {
     id.len() == 36
         && id.bytes().enumerate().all(|(index, byte)| {
             if matches!(index, 8 | 13 | 18 | 23) {

@@ -14,6 +14,7 @@ pub use curves::builtin::{
     builtin_instrument_parameter_index,
 };
 mod device;
+pub use device::clipboard::{DeviceClipboardDestination, DeviceClipboardSource, DeviceSnapshot};
 pub use device::eq::read_eq_annotation_state;
 pub mod device_patch;
 mod edit;
@@ -464,6 +465,12 @@ impl ProjectSession {
             .devices(kind)
             .get(index)
             .copied()
+    }
+
+    /// Resolve a track audio device to the ordered track and insert slot of this revision.
+    pub fn audio_device_slot(&self, device: DeviceId) -> Option<(usize, usize)> {
+        let position = self.current.ids.device_position(device)?;
+        (position.kind == DeviceKind::Audio).then_some((position.track, position.index))
     }
 
     pub fn rhythm_voice_fx(

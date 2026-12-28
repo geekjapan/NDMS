@@ -14,6 +14,18 @@ pub struct PreviewNote {
     pub pitch: u8,
     pub start: u64,
     pub end: Option<u64>,
+    pickup_start: u64,
+    pickup_end: u64,
+}
+
+impl PreviewNote {
+    pub fn start_sample(&self) -> i128 {
+        i128::from(self.start) - i128::from(self.pickup_start)
+    }
+
+    pub fn end_sample(&self) -> Option<i128> {
+        Some(i128::from(self.end?) - i128::from(self.pickup_end))
+    }
 }
 
 /// Bounded view of accepted input for one live take. Times use the capture clock.
@@ -48,9 +60,17 @@ impl TakePreview {
                     stereo: channels == 2,
                 }
             } else {
-                Content::Midi(Vec::with_capacity(NOTES))
+                Content::Midi(Vec::new())
             },
         }
+    }
+
+    pub fn track(&self) -> usize {
+        self.track
+    }
+
+    pub(crate) fn is_audio(&self) -> bool {
+        matches!(self.content, Content::Audio { .. })
     }
 
     pub fn peaks(&self) -> &[f32] {
@@ -100,12 +120,19 @@ impl TakePreview {
         let Content::Midi(notes) = &mut self.content else {
             return false;
         };
-        let Event::Midi { frame, event, .. } = message else {
+        let Event::Midi {
+            frame,
+            event,
+            pickup_frames,
+        } = message
+        else {
             return false;
         };
         if event.track != self.track || frame < self.start {
             return false;
         }
+        let pickup = pickup_frames.unwrap_or(0);
+        let sample = i128::from(frame) - i128::from(pickup);
         let channel = event.channel;
         let mut finish = |key: Option<(u8, u64)>| {
             let mut changed = false;
@@ -114,7 +141,13 @@ impl TakePreview {
                     && note.channel == channel
                     && key.is_none_or(|key| key == (note.pitch, note.id))
             }) {
-                note.end = Some(frame.max(note.start));
+                if sample >= note.start_sample() {
+                    note.end = Some(frame);
+                    note.pickup_end = pickup;
+                } else {
+                    note.end = Some(note.start);
+                    note.pickup_end = note.pickup_start;
+                }
                 changed = true;
             }
             changed
@@ -129,7 +162,10 @@ impl TakePreview {
             MidiEventKind::NoteOn { note_id, pitch, .. } => {
                 let ended = finish(Some((pitch, note_id)));
                 if notes.len() >= NOTES {
-                    return ended;
+                    let Some(oldest) = notes.iter().position(|note| note.end.is_some()) else {
+                        return ended;
+                    };
+                    notes.remove(oldest);
                 }
                 notes.push(PreviewNote {
                     id: note_id,
@@ -137,6 +173,8 @@ impl TakePreview {
                     pitch,
                     start: frame,
                     end: None,
+                    pickup_start: pickup,
+                    pickup_end: 0,
                 });
                 true
             }

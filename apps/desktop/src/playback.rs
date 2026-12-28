@@ -103,6 +103,7 @@ struct PreparedGraph {
 
 struct GraphRequest {
     result: mpsc::Receiver<GraphResult>,
+    target: GraphStamp,
     destination: GraphDestination,
     _cancel: CancelPreparation,
 }
@@ -131,6 +132,10 @@ enum GraphDestination {
 pub(crate) enum GraphChange {
     Replace,
     Tempo,
+    StrataTempo {
+        source: GraphStamp,
+        effect: ndms_engine::EffectId,
+    },
     SessionGates,
     SessionSlotLength((usize, usize)),
     PreserveRender,
@@ -675,7 +680,7 @@ pub struct Playback {
     stereo: Option<(GraphStamp, Arc<StereoReadback>)>,
     mixer_levels: Vec<Option<MixerLevel>>,
     mixer_master_level: Option<(GraphStamp, MixerLevel)>,
-    unpublished_non_routing_edit: bool,
+    unpublished_non_routing_edit: Option<GraphChange>,
     routing_release: Option<RoutingRelease>,
     route: OutputRoute,
     #[cfg(all(windows, target_pointer_width = "64"))]
@@ -1558,7 +1563,7 @@ impl Playback {
         self.route = route;
         self.graph_target = Some(stamp);
         self.routing_release = None;
-        self.unpublished_non_routing_edit = false;
+        self.unpublished_non_routing_edit = None;
         self.snapshot = None;
         self.slots.clear();
         self.studio_requests.clear();
@@ -1682,19 +1687,21 @@ impl Playback {
         self.cancel_mapped_session();
         self.routing_release = None;
         self.external_midi.playing(false);
-        if let Some(output) = &mut self.output {
-            let snapshot = output.control().snapshot();
-            if snapshot.playing {
-                self.beat = if self.graph_target != Some(snapshot.stamp) {
-                    snapshot.session_beat
-                } else {
-                    tempo.frame_to_beat(snapshot.position, snapshot.sample_rate)
-                };
-            }
-            let frame = tempo.beat_to_frame(self.beat, output.sample_rate());
-            output.control().stop();
-            output.control().seek(frame);
+        if let Some(snapshot) = self.output.as_ref().map(Output::snapshot)
+            && snapshot.playing
+        {
+            self.beat = if self.session_transport_active(&snapshot)
+                || self.graph_target != Some(snapshot.stamp)
+            {
+                snapshot.session_beat
+            } else {
+                tempo.frame_to_beat(snapshot.position, snapshot.sample_rate)
+            };
         }
+        if let Some(output) = &mut self.output {
+            output.control().stop_at_beat(self.beat);
+        }
+        self.arrangement_play_anchor = self.beat;
         self.playing = false;
         self.peak = [0.0; 2];
     }
@@ -1731,6 +1738,18 @@ impl Playback {
     }
 
     pub fn stop(&mut self) {
+        self.stop_at(if self.playing {
+            self.arrangement_play_anchor
+        } else {
+            0.0
+        });
+    }
+
+    pub(crate) fn stop_at_launch(&mut self) {
+        self.stop_at(self.arrangement_play_anchor);
+    }
+
+    fn stop_at(&mut self, beat: f64) {
         self.cancel_mapped_session();
         self.routing_release = None;
         self.external_midi.playing(false);
@@ -1740,21 +1759,21 @@ impl Playback {
             self.selecting_mapped_output = false;
         }
         if let Some(output) = &mut self.output {
-            output.control().stop();
+            output.control().stop_at_beat(beat);
         }
         self.playing = false;
         self.peak = [0.0; 2];
-        self.beat = 0.0;
+        self.beat = beat;
+        self.arrangement_play_anchor = beat;
     }
 
-    pub fn seek(&mut self, beat: f64, tempo: &TempoMap) {
+    pub fn seek(&mut self, beat: f64) {
         self.cancel_mapped_session();
         self.routing_release = None;
         self.beat = beat.clamp(0.0, 1.0e9);
         self.arrangement_play_anchor = self.beat;
         if let Some(output) = &mut self.output {
-            let frame = tempo.beat_to_frame(self.beat, output.sample_rate());
-            output.control().seek(frame);
+            output.control().seek_beat(self.beat);
         }
     }
 
@@ -1804,7 +1823,7 @@ impl Playback {
         self.stereo_gate.set_enabled(false);
         self.mixer_levels.clear();
         self.mixer_master_level = None;
-        self.unpublished_non_routing_edit = false;
+        self.unpublished_non_routing_edit = None;
         self.hosted_workers.clear();
         self.snapshot = None;
         self.graph_target = None;
@@ -1830,7 +1849,7 @@ impl Playback {
             return false;
         };
         if self.pending.is_some()
-            || self.unpublished_non_routing_edit
+            || self.unpublished_non_routing_edit.is_some()
             || old.generation != target.generation
             || old.revision.checked_add(1) != Some(target.revision)
             || output.control().publish_applied_revision(target).is_err()
@@ -1871,7 +1890,23 @@ impl Playback {
         self.cancel_mapped_session();
         self.custom_permissions.refresh(session);
         if change == GraphChange::PreserveRender {
-            if self.advance_revision(stamp(session)) {
+            let target = stamp(session);
+            if let Some(job) = &mut self.pending
+                && matches!(
+                    job.destination,
+                    GraphDestination::Publish {
+                        change: GraphChange::StrataTempo { .. },
+                        ..
+                    }
+                )
+                && job.target.generation == target.generation
+                && job.target.revision.checked_add(1) == Some(target.revision)
+            {
+                job.target = target;
+                self.graph_target = Some(target);
+                return false;
+            }
+            if self.advance_revision(target) {
                 return true;
             }
             // An outstanding or rejected edit must be prepared from the latest document.
@@ -1900,16 +1935,25 @@ impl Playback {
                     }
                 )
             });
-        if self.unpublished_non_routing_edit && !only_session_gates_pending
+        if self.unpublished_non_routing_edit.is_some() && !only_session_gates_pending
             || routing_pending
                 && matches!(
                     change,
                     GraphChange::SessionGates | GraphChange::SessionSlotLength(_)
                 )
         {
-            change = GraphChange::Replace;
+            // A second edit may replace a tempo job before the callback sees it.
+            let changes_tempo =
+                |edit| matches!(edit, GraphChange::Tempo | GraphChange::StrataTempo { .. });
+            change = if changes_tempo(change)
+                || self.unpublished_non_routing_edit.is_some_and(changes_tempo)
+            {
+                GraphChange::Tempo
+            } else {
+                GraphChange::Replace
+            };
         }
-        self.unpublished_non_routing_edit |= change != GraphChange::Routing;
+        self.unpublished_non_routing_edit = (change != GraphChange::Routing).then_some(change);
         self.hosted_permissions
             .retain(|permission| resolve_consent(session, permission).is_some());
         if let Some(GraphRequest {
@@ -2025,13 +2069,13 @@ impl Playback {
                 return;
             }
         };
-        let destination = self
-            .pending
-            .take()
-            .expect("polled prepared graph job")
-            .destination;
+        let GraphRequest {
+            target,
+            destination,
+            ..
+        } = self.pending.take().expect("polled prepared graph job");
         self.preparing = false;
-        let (target, result) = result;
+        let (prepared, result) = result;
         if target != stamp(session) {
             self.setup_failed("This audio graph was replaced by a newer edit.".into());
             return;
@@ -2100,6 +2144,19 @@ impl Playback {
                     {
                         next.effects = Arc::clone(&old.effects);
                     }
+                    if let GraphChange::StrataTempo { source, .. } = change
+                        && let (Some(next), Some(old)) = (&mut device_meters, &self.device_meters)
+                        && old.graph == source
+                        && next.rate == old.rate
+                    {
+                        for (id, observer) in Arc::make_mut(&mut next.effects) {
+                            if renderer.has_strata(*id)
+                                && let Some(previous) = old.effects.get(id)
+                            {
+                                *observer = previous.clone();
+                            }
+                        }
+                    }
                     let result = match change {
                         GraphChange::Routing | GraphChange::PreserveRender => {
                             control.publish_routing_edit(target, renderer)
@@ -2112,6 +2169,20 @@ impl Playback {
                         }
                         GraphChange::Replace => control.publish(target, renderer),
                         GraphChange::Tempo => control.publish_preserving_beat(target, renderer),
+                        GraphChange::StrataTempo { source, effect } => {
+                            control
+                                .publish_strata_tempo(prepared, renderer, source, effect)
+                                .and_then(|()| {
+                                    // Later revisions changed presentation only.
+                                    for prior in prepared.revision..target.revision {
+                                        control.publish_applied_revision(GraphStamp {
+                                            revision: prior + 1,
+                                            ..prepared
+                                        })?;
+                                    }
+                                    Ok(())
+                                })
+                        }
                     };
                     match result {
                         Ok(()) => {
@@ -2130,7 +2201,7 @@ impl Playback {
                             self.device_meters = device_meters;
                             self.cv_monitors = cv_monitors;
                             self.stereo = stereo;
-                            self.unpublished_non_routing_edit = false;
+                            self.unpublished_non_routing_edit = None;
                             self.error = None;
                         }
                         Err(error) => self.setup_failed(error.to_string()),
@@ -2175,7 +2246,7 @@ impl Playback {
                         self.cv_monitors = cv_monitors;
                         self.stereo = stereo;
                         self.stereo_master = Some(master);
-                        self.unpublished_non_routing_edit = false;
+                        self.unpublished_non_routing_edit = None;
                         if let Some(beat) = start_at {
                             self.start_playing(tempo, beat);
                         }
@@ -2422,7 +2493,7 @@ impl Playback {
                 && position >= end_frame
             {
                 self.stop();
-                self.seek(tempo.frame_to_beat(end_frame, sample_rate), tempo);
+                self.seek(tempo.frame_to_beat(end_frame, sample_rate));
             }
         }
         let refresh_ms = if self.playing || self.mixer_visible {
@@ -2434,15 +2505,24 @@ impl Playback {
     }
 
     pub(crate) fn tempo_write_available(&self, session: &ProjectSession) -> bool {
-        session.document().manifest()["transport"]["loopOn"] != true
+        self.parameter_write_available(session)
             && !self.preparing
+            && self
+                .snapshot
+                .as_ref()
+                .is_none_or(|snapshot| snapshot.stamp == stamp(session))
+    }
+
+    pub(crate) fn parameter_write_available(&self, session: &ProjectSession) -> bool {
+        session.document().manifest()["transport"]["loopOn"] != true
+            && !self.connecting_output()
             && self
                 .output
                 .as_ref()
                 .is_none_or(|output| output.count_in_remaining() == 0)
             && self.snapshot.as_ref().is_none_or(|snapshot| {
                 snapshot.playing
-                    && snapshot.stamp == stamp(session)
+                    && snapshot.stamp.generation == session.stamp().generation
                     && !snapshot.closed
                     && !snapshot.faulted
                     && !snapshot.render_faulted
@@ -2513,6 +2593,7 @@ impl Playback {
                 meter_numerator: snapshot.session_meter.map(|meter| meter.numerator),
                 playing: snapshot.playing,
                 recording_slots: Vec::new(),
+                recording_midi: Vec::new(),
                 joinable_tracks: Vec::new(),
                 audio_slots: snapshot.session_audio_available,
             }),
@@ -3025,6 +3106,7 @@ fn prepare_graph(
         .map_err(|error| error.to_string())?;
     Ok(GraphRequest {
         result: incoming,
+        target,
         destination,
         _cancel: CancelPreparation(cancel),
     })
@@ -3911,7 +3993,11 @@ mod tempo_recording_tests {
     use super::*;
     use crate::{Action, Desktop, record::tempo::Gesture};
 
-    fn await_clock(app: &mut Desktop, ctx: &Context, ready: impl Fn(Snapshot) -> bool) -> Snapshot {
+    pub(super) fn await_clock(
+        app: &mut Desktop,
+        ctx: &Context,
+        ready: impl Fn(Snapshot) -> bool,
+    ) -> Snapshot {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             let workspace = app.workspace.as_mut().unwrap();
@@ -3936,6 +4022,157 @@ mod tempo_recording_tests {
     }
 
     #[test]
+    fn arrange_seek_during_tempo_preparation_keeps_the_requested_beat() {
+        seek_during_tempo_preparation(false);
+    }
+
+    #[test]
+    fn f1022_seek_keeps_its_beat_when_controller_commit_supersedes_tempo_preparation() {
+        seek_during_tempo_preparation(true);
+    }
+
+    fn seek_during_tempo_preparation(record_controller: bool) {
+        let ctx = Context::default();
+        let mut app = Desktop::empty(None, Vec::new());
+        app.replace(ProjectDocument::new(), &ctx);
+        if record_controller {
+            app.dispatch(Action::ToggleTempoRecording, &ctx);
+            app.playback.playing = true;
+            app.playback.beat = 2.0;
+            app.dispatch(
+                Action::ControllerCommands(vec![ndms_session::Command::SetMasterVolume {
+                    volume: 0.25,
+                }]),
+                &ctx,
+            );
+            assert!(app.parameter_recording_pending());
+        }
+        let workspace = app.workspace.as_mut().unwrap();
+        let original = stamp(&workspace.session);
+        app.playback
+            .connect_recording_test_clock(&workspace.session);
+        workspace
+            .session
+            .apply(
+                workspace.session.stamp(),
+                &[ndms_session::Command::SetTempo { bpm: 150.0 }],
+            )
+            .unwrap();
+        let tempo_target = stamp(&workspace.session);
+        app.revision_changed_for_graph(&ctx, GraphChange::Tempo);
+        app.dispatch(Action::Seek(10.0), &ctx);
+        let target = stamp(&app.workspace.as_ref().unwrap().session);
+        assert_eq!(
+            target.revision,
+            tempo_target.revision + u64::from(record_controller)
+        );
+        assert!(!app.parameter_recording_pending());
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let old_clock = loop {
+            let snapshot = app.playback.output.as_mut().unwrap().control().snapshot();
+            assert_eq!(snapshot.stamp, original);
+            if snapshot.position > 0 {
+                break snapshot;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "software clock did not process the seek"
+            );
+            std::thread::yield_now();
+        };
+
+        let committed = await_clock(&mut app, &ctx, |snapshot| snapshot.stamp == target);
+        assert_eq!(committed.session_bpm, 150.0);
+        assert_eq!(committed.session_beat, 10.0);
+        assert_eq!(old_clock.session_bpm, 120.0);
+        assert_eq!(old_clock.session_beat, 10.0);
+    }
+
+    #[test]
+    fn f0120_pause_during_tempo_preparation_stops_at_the_same_beat_in_both_graphs() {
+        let ctx = Context::default();
+        let mut app = Desktop::empty(None, Vec::new());
+        app.replace(ProjectDocument::new(), &ctx);
+        let workspace = app.workspace.as_mut().unwrap();
+        let original = stamp(&workspace.session);
+        app.playback
+            .connect_recording_test_clock(&workspace.session);
+        app.playback.start_playing(&workspace.song.tempo, 10.0);
+        await_clock(&mut app, &ctx, |s| s.playing && s.session_beat >= 10.0);
+        let workspace = app.workspace.as_mut().unwrap();
+        workspace
+            .session
+            .apply(
+                workspace.session.stamp(),
+                &[ndms_session::Command::SetTempo { bpm: 150.0 }],
+            )
+            .unwrap();
+        let target = stamp(&workspace.session);
+        app.revision_changed_for_graph(&ctx, GraphChange::Tempo);
+        app.dispatch(Action::PlayPause, &ctx);
+        let paused = app.playback.beat;
+        assert!(paused >= 10.0);
+        // The old clock must consume Pause before the UI publishes the prepared graph.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snapshot = app.playback.output.as_mut().unwrap().control().snapshot();
+            assert_eq!(snapshot.stamp, original);
+            if !snapshot.playing {
+                assert!((snapshot.session_beat - paused).abs() < 0.0001);
+                break;
+            }
+            assert!(Instant::now() < deadline, "software clock did not pause");
+            std::thread::yield_now();
+        }
+        let committed = await_clock(&mut app, &ctx, |s| s.stamp == target);
+        assert!(!committed.playing);
+        assert_eq!(committed.session_bpm, 150.0);
+        assert!((committed.session_beat - paused).abs() < 0.0001);
+    }
+
+    #[test]
+    fn f0120_transport_pause_and_stop_move_the_software_playback_clock() {
+        let ctx = Context::default();
+        let mut app = Desktop::empty(None, Vec::new());
+        app.replace(ProjectDocument::new(), &ctx);
+        let workspace = app.workspace.as_mut().unwrap();
+        app.playback
+            .connect_recording_test_clock(&workspace.session);
+        app.playback.start_playing(&workspace.song.tempo, 2.0);
+
+        let initial = await_clock(&mut app, &ctx, |snapshot| {
+            snapshot.playing && snapshot.session_beat > 2.0
+        });
+        app.dispatch(Action::PlayPause, &ctx);
+        let paused = await_clock(&mut app, &ctx, |snapshot| !snapshot.playing);
+        assert!(paused.position >= initial.position);
+        assert_eq!(
+            paused.position,
+            app.workspace
+                .as_ref()
+                .unwrap()
+                .song
+                .tempo
+                .beat_to_frame(app.playback.beat, paused.sample_rate)
+        );
+
+        let workspace = app.workspace.as_mut().unwrap();
+        workspace.assets.validation = Some(Ok(48_000 * 60));
+        #[cfg(not(target_os = "linux"))]
+        app.dispatch(Action::PlayPause, &ctx);
+        #[cfg(target_os = "linux")]
+        app.playback
+            .start_playing(&workspace.song.tempo, app.playback.beat);
+
+        let resumed = await_clock(&mut app, &ctx, |snapshot| snapshot.playing);
+        assert!(resumed.position >= paused.position);
+        app.dispatch(Action::PlayStop, &ctx);
+        let stopped = await_clock(&mut app, &ctx, |snapshot| !snapshot.playing);
+        assert_eq!(stopped.position, paused.position);
+    }
+
+    #[test]
     fn f0075_released_tempo_write_reaches_the_running_playback_clock() {
         let ctx = Context::default();
         let mut app = Desktop::empty(None, Vec::new());
@@ -3944,7 +4181,7 @@ mod tempo_recording_tests {
         let before = workspace.session.stamp();
         app.playback
             .connect_recording_test_clock(&workspace.session);
-        app.playback.seek(2.0, &workspace.song.tempo);
+        app.playback.seek(2.0);
         app.playback.play_recording_test_clock();
         let initial = await_clock(&mut app, &ctx, |snapshot| {
             snapshot.playing && snapshot.session_beat >= 2.0

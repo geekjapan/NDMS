@@ -488,7 +488,10 @@ fn f2112_right_session_headers_keep_narrow_tracks_and_launch_controls_reachable(
     let mixer = at("Mixer · Bass");
     assert!(launch.x0 < header.x0);
     assert!(header.x1 <= stop.x0 && stop.x1 <= cue.x0 && cue.x1 <= mixer.x0);
-    assert!(mixer.x1 <= f64::from(view.width));
+    assert!(
+        mixer.x1 <= f64::from(view.width),
+        "{header:?} {cue:?} {mixer:?}"
+    );
     assert_eq!(header.y0, stop.y0);
     assert_eq!(header.y0, mixer.y0);
 
@@ -967,4 +970,43 @@ fn f0897_arrangement_sample_payload_fills_a_vacant_audio_session_slot() {
     view.session.undo(view.session.stamp()).unwrap();
     assert_eq!(view.session.document().manifest(), &original);
     assert!(!view.session.can_undo());
+}
+
+#[test]
+fn f0120_session_launch_quantization_presets_edit_project_and_undo() {
+    for width in [610.0, 940.0] {
+        let mut view = SessionView::new(width, session());
+        let (_, tree) = view.frame(vec![]);
+        let (quant, _) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.role() == accesskit::Role::ComboBox && node.value() == Some("Q · 1 Bar")
+            })
+            .expect("current launch quantization");
+        view.frame(activate(*quant));
+        let (_, menu) = view.frame(vec![]);
+        for label in ["None", "1/16", "4 Bars", "8 Bars"] {
+            control(&menu, label);
+        }
+        let (choice, _) = control(&menu, "1/16");
+        let input = view.frame(activate(choice)).0;
+        let stamp = view.session.stamp();
+        let after = view.session.apply(stamp, &input.commands).unwrap();
+        assert_eq!(
+            view.session.document().manifest()["session"]["launchQuant"],
+            json!(0.25)
+        );
+        let (_, tree) = view.frame(vec![]);
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.value() == Some("Q · 1/16"))
+        );
+        view.session.undo(after).unwrap();
+        assert_eq!(
+            view.session.document().manifest()["session"]["launchQuant"],
+            json!(4)
+        );
+    }
 }

@@ -285,6 +285,72 @@ impl MidiPlayer {
         self.rebind(old, next, replacement, inserted_row, None)
     }
 
+    /// Rebind a tempo-only graph at the same beat, leaving slot and launch coordinates intact.
+    pub fn rebind_session_tempo(
+        &mut self,
+        old: &MidiTimeline,
+        next: &MidiTimeline,
+        replacement: &mut Self,
+        (frame, phase): (u64, f64),
+    ) -> bool {
+        let beat = self.beat();
+        if !self.rebind_session(old, next, replacement) {
+            return false;
+        }
+        std::mem::swap(&mut self.tempo, &mut replacement.tempo);
+        self.position = frame;
+        self.sample_phase = phase;
+        if self.scene_bpm.is_some() {
+            self.anchor_beat = beat;
+            self.anchor_sample = frame as f64 + phase;
+        }
+        self.indexed_seam = None;
+        true
+    }
+
+    /// Reissue the current source's notes and controllers on the next render.
+    pub fn chase_track(&mut self, track: usize) {
+        if let Some(chase) = self.chase.get_mut(track) {
+            *chase = true;
+        }
+    }
+
+    /// Locate the active audio slot before a tempo-only replacement is installed.
+    pub fn active_audio_slot_at_tempo(
+        &self,
+        timeline: &MidiTimeline,
+        replacement: &Self,
+        (position, phase): (u64, f64),
+        track: usize,
+    ) -> Option<(usize, u64)> {
+        let (scene, _) = self.active_slot(timeline, track)?;
+        let Source::Slot { index, start, .. } = self.sources[track] else {
+            return None;
+        };
+        let slot = &timeline.tracks[track].slots[index];
+        let (anchor_sample, anchor_beat) = if self.scene_bpm.is_some() {
+            (position as f64 + phase, self.beat())
+        } else {
+            (self.anchor_sample, self.anchor_beat)
+        };
+        let clock = Clock::anchored(
+            &replacement.tempo,
+            self.sample_rate,
+            anchor_sample,
+            phase,
+            anchor_beat,
+            self.scene_bpm,
+        );
+        let cycle = if slot.looped() {
+            Self::audio_cycle(&clock, position, start, slot.length())
+                .ok()?
+                .0
+        } else {
+            start
+        };
+        Some((scene, position.saturating_sub(clock.frame(cycle, 0.0))))
+    }
+
     /// Rebind a graph whose only authored difference is one Session slot's length.
     pub fn rebind_resized_slot(
         &mut self,
@@ -1571,7 +1637,8 @@ impl MidiPlayer {
                     if !slot.looped() {
                         next = next.min(self.next_frame(start + slot.length()));
                     } else if track.kind == TrackKind::Audio {
-                        let (_, boundary) = self.audio_cycle(start, slot.length())?;
+                        let (_, boundary) =
+                            Self::audio_cycle(&self.clock(), self.position, start, slot.length())?;
                         next = next.min(boundary);
                     }
                 }
@@ -1813,16 +1880,22 @@ impl MidiPlayer {
         Ok(())
     }
 
-    fn audio_cycle(&self, start: f64, length: f64) -> Result<(f64, u64), MidiError> {
-        let clock = self.clock();
-        let cycle = ((self.beat() - start) / length).floor().max(0.0);
+    fn audio_cycle(
+        clock: &Clock<'_>,
+        position: u64,
+        start: f64,
+        length: f64,
+    ) -> Result<(f64, u64), MidiError> {
+        let cycle = ((clock.beat(position as f64) - start) / length)
+            .floor()
+            .max(0.0);
         let mut from = cycle.mul_add(length, start);
         let mut next = clock.frame((cycle + 1.0).mul_add(length, start), 0.0);
-        if next <= self.position {
+        if next <= position {
             from = (cycle + 1.0).mul_add(length, start);
             next = clock.frame((cycle + 2.0).mul_add(length, start), 0.0);
         }
-        if next <= self.position {
+        if next <= position {
             return Err(MidiError::Density);
         }
         Ok((from, next))
@@ -1849,7 +1922,7 @@ impl MidiPlayer {
                 } => {
                     let slot = &track.slots[index];
                     let from = if slot.looped() {
-                        self.audio_cycle(start, slot.length())?.0
+                        Self::audio_cycle(&clock, self.position, start, slot.length())?.0
                     } else {
                         start
                     };

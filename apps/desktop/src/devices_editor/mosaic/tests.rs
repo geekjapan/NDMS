@@ -1,0 +1,433 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::sync::Arc;
+
+use eframe::egui::{Context, Event, FullOutput, Modifiers, Pos2, Shape, Vec2};
+use ndms_engine::Renderer;
+use ndms_media::Audio;
+use ndms_project::{PreparedAudio, ProjectDocument};
+use serde_json::json;
+
+use super::*;
+use crate::devices_editor::{
+    DeviceEditor,
+    tests::{frame_with_events_at_height, test_context, text_position},
+};
+
+const PROGRAM: &str = "mosaic 1\nfile bundleSample:0\ngroup seq=2\ngroup\n\
+    zone f=0 root=60 klo=56 khi=65 vlo=56 vhi=110 seq=1\n\
+    zone f=0 root=61 klo=56 khi=65 vlo=56 vhi=110 seq=2\n\
+    zone f=0 g=1 root=64 klo=64 khi=67 vlo=68 vhi=113\n\
+    zone f=0 root=60 klo=56 khi=65 vlo=56 vhi=110 trig=1\n";
+
+struct Harness {
+    ctx: Context,
+    editor: DeviceEditor,
+    session: ProjectSession,
+    track: TrackId,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,
+                "tracks":[{"type":1,"name":"Map test","instrument":{"kind":17},"midiClips":[{
+                    "startBeat":0,"lengthBeats":1,
+                    "notes":[{"pitch":60,"start":0,"length":1,"velocity":0.60}]
+                }]}],
+            }))
+            .unwrap();
+        let mut session = ProjectSession::new(document);
+        let track = session.track_id(0).unwrap();
+        let sample = PreparedAudio::stage(
+            Arc::new(Audio {
+                sample_rate: 48_000,
+                frames: (0..4800)
+                    .map(|i| [((i % 64) as f32 - 32.0) * 0.01; 2])
+                    .collect(),
+            }),
+            1,
+        )
+        .unwrap();
+        let (preview, _) = session
+            .preview_mosaic_program(
+                session.stamp(),
+                Some(track),
+                "Map test",
+                PROGRAM,
+                vec![sample],
+                &[],
+            )
+            .unwrap();
+        session.commit_preview(preview).unwrap();
+        let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let editor = DeviceEditor {
+            selected: Some(device),
+            ..Default::default()
+        };
+        let ctx = test_context();
+        ctx.enable_accesskit();
+        Self {
+            ctx,
+            editor,
+            session,
+            track,
+        }
+    }
+
+    fn frame(&mut self, events: Vec<Event>) -> (FullOutput, Vec<Command>) {
+        frame_with_events_at_height(
+            &self.ctx,
+            &mut self.editor,
+            &self.session,
+            self.track,
+            events,
+            1000.0,
+        )
+    }
+
+    fn render(&mut self) -> FullOutput {
+        let (output, commands) = self.frame(vec![]);
+        assert!(commands.is_empty());
+        output
+    }
+
+    fn click(&mut self, pos: Pos2) -> FullOutput {
+        let (_, commands) = self.frame(vec![Event::PointerMoved(pos), button(pos, true)]);
+        assert!(commands.is_empty());
+        let (output, commands) = self.frame(vec![button(pos, false)]);
+        assert!(commands.is_empty());
+        output
+    }
+
+    fn drag(&mut self, from: Pos2, offset: Vec2) -> FullOutput {
+        assert!(
+            self.frame(vec![Event::PointerMoved(from), button(from, true)])
+                .1
+                .is_empty()
+        );
+        let end = from + offset;
+        let (preview, commands) = self.frame(vec![Event::PointerMoved(end)]);
+        assert!(commands.is_empty());
+        let (_, commands) = self.frame(vec![button(end, false)]);
+        assert_eq!(commands.len(), 1);
+        self.session.apply(self.session.stamp(), &commands).unwrap();
+        preview
+    }
+
+    fn audition_frame(&mut self, events: Vec<Event>) -> Option<(usize, u8)> {
+        let mut audition = None;
+        let mut commands = Vec::new();
+        self.editor.refresh(&self.session, Some(self.track));
+        let _ = self.ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940.0, 1000.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::SidePanel::right("device-test")
+                    .exact_width(248.0)
+                    .show(ctx, |ui| {
+                        self.editor
+                            .show(ui, &self.session, Some(self.track), &mut commands)
+                    });
+                audition = take_audition(ctx, &self.session).or(audition);
+            },
+        );
+        assert!(commands.is_empty());
+        audition
+    }
+
+    fn zones(&self) -> Vec<MosaicZoneLayout> {
+        self.session.mosaic_zone_layout(self.track).unwrap()
+    }
+}
+
+fn button(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+fn plot(output: &FullOutput) -> Rect {
+    output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            Shape::Rect(shape)
+                if shape.fill == theme::color(theme::WELL) && shape.rect.height() == 110.0 =>
+            {
+                Some(shape.rect)
+            }
+            _ => None,
+        })
+        .expect("the Mosaic card draws a full map")
+}
+
+fn selected_tile(output: &FullOutput, plot: Rect) -> Rect {
+    output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            Shape::Rect(shape)
+                if shape.stroke.width == 1.5
+                    && shape.stroke.color == theme::color(theme::AMBER)
+                    && plot.intersects(shape.rect) =>
+            {
+                Some(shape.rect)
+            }
+            _ => None,
+        })
+        .expect("the selected tile is outlined")
+}
+
+fn rendered_pcm(document: &ProjectDocument) -> Vec<[f32; 2]> {
+    Renderer::prepare(document, 48_000)
+        .unwrap()
+        .render(2400, 120)
+        .unwrap()
+        .frames
+}
+
+#[test]
+fn mosaic_map_moves_round_robin_preview_once_and_saves_playback_ranges() {
+    let mut h = Harness::new();
+    let zones = h.zones();
+    let audible = rendered_pcm(h.session.document());
+    assert!(audible.iter().flatten().any(|sample| sample.abs() > 0.001));
+
+    let output = h.render();
+    let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+    for label in ["Key low", "Key high", "Velocity low", "Velocity high"] {
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some(label)),
+            "{label}"
+        );
+    }
+    let plot = plot(&output);
+    let tile = selected_tile(&output, plot);
+    let picked = h.click(tile.center());
+    text_position(&picked.shapes, "2 · C♯4");
+
+    let step = vec2(plot.width() / 49.0, plot.height() / 128.0);
+    let before = h.session.stamp();
+    let preview = h.drag(tile.center(), step * vec2(8.0, -7.0));
+    let moved_tile = selected_tile(&preview, plot);
+    assert!((moved_tile.left() - tile.left() - 8.0 * step.x).abs() < 0.01);
+    assert!((moved_tile.top() - tile.top() + 7.0 * step.y).abs() < 0.01);
+    assert_eq!(h.session.stamp().revision, before.revision + 1);
+
+    let moved = h.zones();
+    for i in 0..2 {
+        assert_eq!(
+            moved[i],
+            MosaicZoneLayout {
+                keys: [64, 73],
+                velocities: [63, 117],
+                ..zones[i]
+            }
+        );
+    }
+    assert_eq!(moved[2..], zones[2..]);
+    let silent = rendered_pcm(h.session.document());
+    assert!(
+        silent
+            .iter()
+            .flatten()
+            .all(|sample| sample.abs() < 0.000001)
+    );
+
+    let folder = tempfile::tempdir().unwrap();
+    let bundle = folder.path().join("Mosaic map.nota");
+    ndms_storage::save_as(h.session.document(), &bundle).unwrap();
+    let reopened = ProjectDocument::open(&bundle).unwrap();
+    assert_eq!(rendered_pcm(&reopened), silent);
+    let reopened = ProjectSession::new(reopened);
+    assert_eq!(
+        reopened
+            .mosaic_zone_layout(reopened.track_id(0).unwrap())
+            .unwrap(),
+        moved
+    );
+
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(h.zones(), zones);
+    assert_eq!(rendered_pcm(h.session.document()), audible);
+    h.session.redo(h.session.stamp()).unwrap();
+    assert_eq!(h.zones(), moved);
+}
+
+#[test]
+fn mosaic_map_resizes_each_edge_and_drops_a_stale_drag() {
+    let mut h = Harness::new();
+    let zones = h.zones();
+    for (x, y, dk, dv, keys, velocities) in [
+        (0.0, 0.5, -3.0, 9.0, [53, 65], [56, 110]),
+        (1.0, 0.5, 4.0, 9.0, [53, 69], [56, 110]),
+        (0.5, 0.0, 4.0, 9.0, [53, 69], [56, 119]),
+        (0.5, 1.0, 4.0, -7.0, [53, 69], [49, 119]),
+    ] {
+        let output = h.render();
+        let plot = plot(&output);
+        let tile = selected_tile(&output, plot);
+        let from = pos2(egui::lerp(tile.x_range(), x), egui::lerp(tile.y_range(), y));
+        h.drag(
+            from,
+            vec2(plot.width() / 49.0 * dk, -plot.height() / 128.0 * dv),
+        );
+        let edited = h.zones();
+        for i in 0..2 {
+            assert_eq!(
+                edited[i],
+                MosaicZoneLayout {
+                    keys,
+                    velocities,
+                    ..zones[i]
+                }
+            );
+        }
+        assert_eq!(edited[2..], zones[2..]);
+    }
+
+    let output = h.render();
+    let zone_map = plot(&output);
+    let tile = selected_tile(&output, zone_map);
+    let start = tile.center();
+    let end = start + vec2(20.0, -10.0);
+    assert!(
+        h.frame(vec![Event::PointerMoved(start), button(start, true)])
+            .1
+            .is_empty()
+    );
+    assert!(h.frame(vec![Event::PointerMoved(end)]).1.is_empty());
+    let before = h.zones();
+    h.session
+        .apply(
+            h.session.stamp(),
+            &[Command::SetPan {
+                track: h.track,
+                value: 0.1,
+            }],
+        )
+        .unwrap();
+    assert!(h.frame(vec![button(end, false)]).1.is_empty());
+    assert_eq!(h.zones(), before);
+
+    use eframe::egui::accesskit::{Action, ActionRequest};
+    let output = h.render();
+    let tree = output.platform_output.accesskit_update.unwrap();
+    let (release, _) = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Release") && node.supports_action(Action::Click))
+        .expect("release view switch");
+    let (release_view, changes) = h.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+        target: *release,
+        action: Action::Click,
+        data: None,
+    })]);
+    assert!(changes.is_empty());
+    text_position(&release_view.shapes, "4 · C4");
+    let zone_map = plot(&release_view);
+    let tile = selected_tile(&release_view, zone_map);
+    assert!((tile.top() - zone_map.top() - 17.0 * zone_map.height() / 128.0).abs() < 0.01);
+    let keyboard = pos2(
+        zone_map.left() + 24.5 * zone_map.width() / 49.0,
+        zone_map.bottom() + 5.0,
+    );
+    assert_eq!(
+        h.audition_frame(vec![Event::PointerMoved(keyboard), button(keyboard, true)]),
+        Some((0, 60))
+    );
+    assert_eq!(
+        h.audition_frame(vec![Event::PointerMoved(pos2(0.0, 0.0))]),
+        Some((0, 60))
+    );
+    assert_eq!(h.audition_frame(vec![Event::WindowFocused(false)]), None);
+}
+
+#[test]
+fn mosaic_map_numeric_edit_and_live_scope_reach_the_card() {
+    use eframe::egui::accesskit::{Action, ActionData, ActionRequest};
+    use ndms_realtime::GraphStamp;
+
+    let mut h = Harness::new();
+    let initial = h.zones();
+    let stamp = h.session.stamp();
+    let graph = GraphStamp {
+        generation: stamp.generation,
+        revision: stamp.revision,
+    };
+    let mut renderer = Renderer::prepare(h.session.document(), 48_000).unwrap();
+    h.editor.device_meters = crate::playback::DeviceMeters::observe(&mut renderer, graph).unwrap();
+    let (mut control, mut audio) = ndms_realtime::connect(renderer, graph);
+    control.play();
+    for _ in 0..4 {
+        audio.process(&mut [[0.0; 2]; 128]);
+    }
+    let output = h.render();
+    let map = plot(&output);
+    assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+        Shape::Rect(rect) if rect.fill == theme::color(theme::AMBER).gamma_multiply(0.9)
+            && map.contains_rect(rect.rect))));
+    assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+        Shape::Rect(rect) if rect.fill == theme::color(theme::AMBER)
+            && rect.rect.top() > map.bottom()
+            && (rect.rect.left() - map.left() - 24.0 * map.width() / 49.0).abs() < 0.01)));
+
+    let tree = output.platform_output.accesskit_update.unwrap();
+    let (target, _) = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Key low") && node.supports_action(Action::SetValue))
+        .expect("Key low is accessible as a numeric control");
+    let (_, commands) = h.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+        target: *target,
+        action: Action::SetValue,
+        data: Some(ActionData::NumericValue(54.0)),
+    })]);
+    h.session.apply(h.session.stamp(), &commands).unwrap();
+    let edited = h.zones();
+    assert_eq!(edited[0].keys, [54, 65]);
+    assert_eq!(edited[1..], initial[1..]);
+    let stale = h.render();
+    assert!(!stale.shapes.iter().any(|shape| matches!(&shape.shape,
+        Shape::Rect(rect) if rect.fill == theme::color(theme::AMBER).gamma_multiply(0.9)
+            && map.contains_rect(rect.rect))));
+
+    let view = ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|registration| registration.kind == KIND)
+        .unwrap()
+        .parameters
+        .iter()
+        .position(|parameter| parameter.id == "view")
+        .unwrap();
+    let device = h
+        .session
+        .device_id(h.track, DeviceKind::Instrument, 0)
+        .unwrap();
+    h.session
+        .apply(
+            h.session.stamp(),
+            &[Command::SetDeviceParameter {
+                device,
+                index: view,
+                value: 1.0,
+            }],
+        )
+        .unwrap();
+    let mini = h.render();
+    assert!(
+        mini.shapes.iter().any(|shape| matches!(&shape.shape,
+        Shape::Rect(rect) if rect.fill == theme::color(theme::WELL) && rect.rect.height() == 47.0))
+    );
+    assert!(crate::devices_editor::tests::find_text_position(&mini.shapes, "Key low").is_none());
+}

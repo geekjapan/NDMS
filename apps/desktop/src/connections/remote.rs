@@ -190,21 +190,15 @@ impl RemotePanel {
         &mut self,
         workspace: &Workspace,
         playback: &Playback,
-        classic: bool,
-        skin_radii: Option<[u8; 2]>,
+        settings: &crate::settings::Settings,
+        ctx: &egui::Context,
         session_view: RemoteSessionPresentation<'_>,
     ) {
         let session = &workspace.session;
         let (tracks, master) = playback.remote_meters(session);
         self.hub.set_meters(session.stamp(), tracks, master);
-        self.presentation.update(
-            &self.hub,
-            workspace,
-            playback,
-            classic,
-            skin_radii,
-            session_view,
-        );
+        self.presentation
+            .update(&self.hub, workspace, playback, settings, ctx, session_view);
         if !self.capabilities.macros && self.presentation.has_controls() {
             self.capabilities.macros = true;
             self.capabilities.xy = true;

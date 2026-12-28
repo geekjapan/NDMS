@@ -984,9 +984,19 @@ pub enum Command {
         builtin_kind: i32,
         index: usize,
     },
+    #[serde(skip)]
+    AppendMasterBuiltinEffect {
+        kind: i32,
+        preset: Option<(crate::preset::PresetPatch, (String, String))>,
+    },
     MoveDevice {
         device: DeviceId,
         index: usize,
+    },
+    #[serde(skip)]
+    PasteDeviceClipboard {
+        destination: crate::DeviceClipboardDestination,
+        snapshot: crate::DeviceSnapshot,
     },
     MoveDeviceToTrack {
         device: DeviceId,
@@ -1001,6 +1011,13 @@ pub enum Command {
         target: crate::preset::PresetTarget,
         patch: crate::preset::PresetPatch,
         tag: Option<(String, String)>,
+    },
+    #[serde(skip)]
+    ApplyRackPreset {
+        target: crate::preset::PresetTarget,
+        kind: DeviceKind,
+        builtin_kind: i32,
+        preset: std::sync::Arc<crate::preset::RackPreset>,
     },
     SetBuiltinDeviceParameters {
         track: TrackId,
@@ -1020,6 +1037,14 @@ pub enum Command {
         band: usize,
         expected: String,
         label: String,
+    },
+    #[serde(skip)]
+    InsertCustomDevice {
+        track: Option<TrackId>,
+        kind: DeviceKind,
+        index: usize,
+        source: String,
+        samples: Vec<(u8, Vec<u8>)>,
     },
     SetCustomDeviceSource {
         device: DeviceId,
@@ -1086,6 +1111,12 @@ pub enum Command {
     SetSamplerProgram {
         device: DeviceId,
         program: ndms_instruments::SamplerProgram,
+    },
+    #[serde(skip)]
+    SamplerSlicesToDrumRack {
+        track: TrackId,
+        sample: String,
+        start_beat: f64,
     },
     SetAutomationPoint {
         target: AutomationTarget,

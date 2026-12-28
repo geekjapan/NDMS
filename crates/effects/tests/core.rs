@@ -236,6 +236,73 @@ fn eq_phase_and_quality_match_pinned_impulses_across_partitions() {
 }
 
 #[test]
+fn flat_eq_keeps_audio_and_observers_exact_across_partitions() {
+    let device = json!({"builtinKind": 0});
+    let mut reference = Effect::prepare(&device, 48_000, 512).unwrap();
+    let mut optimized = Effect::prepare(&device, 48_000, 512).unwrap();
+    let key = [[0.0; 2]; 512];
+    let mut start = 0;
+    for index in 0..35 {
+        for effect in [&mut reference, &mut optimized] {
+            match index {
+                1 => {
+                    effect.enable_observation().unwrap();
+                }
+                30 => effect.set_parameter(13, 7.0),
+                32 => effect.set_parameter(57, -2.5),
+                _ => {}
+            }
+        }
+        let mut expected: Vec<_> = (0..[512, 137, 11, 79][index % 4])
+            .map(|i| {
+                let x = (i as f32 * 0.085).sin();
+                [x, 0.6 * x]
+            })
+            .collect();
+        if index == 28 {
+            expected[3] = [-0.0, f32::from_bits(1)];
+        }
+        let mut actual = expected.clone();
+        let context = ProcessContext {
+            start_frame: start,
+            beat: start as f64 / 24_000.0,
+            bpm: 120.,
+            playing: true,
+            beats_per_bar: 4.,
+            sidechain: None,
+        };
+        optimized.process(&mut actual, context);
+        // A silent external key takes the full filter path without changing the program.
+        reference.process(
+            &mut expected,
+            ProcessContext {
+                sidechain: Some(Sidechain {
+                    frames: &key,
+                    gain_db: 0.0,
+                    mix: 1.0,
+                }),
+                ..context
+            },
+        );
+        let bits = |frame: &Frame| frame.map(f32::to_bits);
+        assert!(actual.iter().map(bits).eq(expected.iter().map(bits)));
+        start += actual.len() as u64;
+        if matches!(index, 27 | 29 | 34) {
+            let mut a = [0.; 4096];
+            let mut b = [0.; 4096];
+            let n = reference.observer().unwrap().read_scope(&mut a);
+            assert!(n > 16);
+            assert_eq!(optimized.observer().unwrap().read_scope(&mut b), n);
+            for header in [&mut a, &mut b] {
+                header[4] = 0.;
+                header[9] = 0.;
+            }
+            assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+        }
+    }
+}
+
+#[test]
 fn zero_eq_blocks_keep_meter_time_and_resume_through_band_and_gain_changes() {
     let device = json!({"builtinKind": 0});
     let mut reference = Effect::prepare(&device, 48_000, 512).unwrap();

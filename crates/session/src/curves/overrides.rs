@@ -25,7 +25,7 @@ pub(crate) enum ManualTarget {
 }
 
 impl ManualTarget {
-    fn from_command(command: &Command) -> Option<Self> {
+    pub(super) fn from_command(command: &Command) -> Option<Self> {
         match *command {
             Command::SetVolume { track, .. } => Some(Self::Volume(track)),
             Command::SetPan { track, .. } => Some(Self::Pan(track)),

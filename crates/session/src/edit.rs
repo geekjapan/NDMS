@@ -361,6 +361,11 @@ impl<'a> Candidate<'a> {
             }
             MoveTrack { track, index } => self.move_track(*track, *index)?,
             DeleteTrack { track } => self.delete_track(*track)?,
+            SamplerSlicesToDrumRack {
+                track,
+                sample,
+                start_beat,
+            } => crate::prepared_sample::slice_to_drum_rack(self, *track, sample, *start_beat)?,
             CreateMidiClip {
                 track,
                 start_beat,
@@ -737,10 +742,13 @@ impl<'a> Candidate<'a> {
             EditBuiltinDevice { .. }
             | ReplaceBuiltinInstrument { .. }
             | InsertDevice { .. }
+            | AppendMasterBuiltinEffect { .. }
             | MoveDevice { .. }
             | MoveDeviceToTrack { .. }
+            | PasteDeviceClipboard { .. }
             | RemoveDevice { .. }
             | ApplyDevicePreset { .. }
+            | ApplyRackPreset { .. }
             | SetBuiltinDeviceParameters { .. }
             | SetDeviceParameter { .. }
             | EditAuroraWavetable { .. }
@@ -754,7 +762,8 @@ impl<'a> Candidate<'a> {
             | SetSampleRoot { .. }
             | SetSamplerSample { .. }
             | SetSamplerProgram { .. } => crate::device::apply(self, command)?,
-            SetCustomDeviceSource { .. }
+            InsertCustomDevice { .. }
+            | SetCustomDeviceSource { .. }
             | SetCustomDeviceParameter { .. }
             | SetCustomDeviceSample { .. }
             | PutScript { .. }

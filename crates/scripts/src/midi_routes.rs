@@ -84,19 +84,48 @@ pub(crate) fn stage(
     edit: &Edit,
     local_run: bool,
 ) -> Result<Option<(u32, ExternalMidiDestination)>, &'static str> {
-    let Edit::SetExternalMidiRole { track_id, role } = edit else {
-        return Ok(None);
+    let track_id = match edit {
+        Edit::SetExternalMidiRole { track_id, .. } | Edit::SetExternalMidi { track_id, .. } => {
+            *track_id
+        }
+        _ => return Ok(None),
     };
     if !local_run || project.transport.playing {
         return Err("MIDI output role assignment requires a stopped local tool run");
     }
     let track = project
         .tracks
-        .iter()
-        .find(|track| track.id == *track_id && track.instrument_kind == 19)
+        .iter_mut()
+        .find(|track| track.id == track_id && track.instrument_kind == 19)
         .ok_or("Track is not an External MIDI track")?;
-    let id = project.midi_roles.assign_unbound(track, role)?;
-    Ok(Some((*track_id, ExternalMidiDestination::Role { id })))
+    let destination = match edit {
+        Edit::SetExternalMidiRole { role, .. } => {
+            let id = project.midi_roles.assign_role(track, role)?;
+            ExternalMidiDestination::Role { id }
+        }
+        Edit::SetExternalMidi {
+            output_uid,
+            channel,
+            ..
+        } => {
+            let uid = project
+                .midi_roles
+                .resolve_output(output_uid, local_run && !project.transport.playing)?;
+            let channel = ExternalMidiDestination::parse_channel(channel)?;
+            project.midi_roles.forget_track(track_id);
+            track.external_midi = ExternalMidi {
+                configured: true,
+                channel: Some(channel),
+            };
+            ExternalMidiDestination::Port {
+                uid,
+                name: ExternalMidiDestination::SELECTED_OUTPUT.into(),
+                channel,
+            }
+        }
+        _ => unreachable!(),
+    };
+    Ok(Some((track_id, destination)))
 }
 
 #[cfg(feature = "worker")]

@@ -111,6 +111,81 @@ fn points<'a>(rows: &'a Value, field: &'static str) -> Result<Vec<Point<'a>>, Se
     Ok(points)
 }
 
+fn capture_budget(start: f64, before: usize, after: usize) -> usize {
+    let boundary = usize::from(start > 0.0 || before != 0);
+    crate::MAX_BUILTIN_AUTOMATION_POINTS.saturating_sub(before + after + boundary)
+}
+
+pub(crate) fn check_automation_overdub_start(
+    rows: &Value,
+    start: f64,
+    required: usize,
+) -> Result<(), SessionError> {
+    let old = points(rows, "automation points")?;
+    let before = old.partition_point(|point| point.beat < start);
+    let after = old.len() - old.partition_point(|point| point.beat <= start);
+    if capture_budget(start, before, after) < required {
+        return Err(SessionError::InvalidEdit(
+            "automation lane has insufficient space to start recording",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn overdub_automation(
+    rows: &mut Value,
+    captured: &[crate::AutomationBreakpoint],
+    before: f64,
+) -> Result<bool, SessionError> {
+    let old = points(rows, "automation points")?;
+    let start = captured[0].beat;
+    let end = captured.last().unwrap().beat;
+    let first = old.partition_point(|point| point.beat < start);
+    let after = old.partition_point(|point| point.beat <= end);
+    let mut out = old[..first].to_vec();
+    let before = if old.is_empty() {
+        before
+    } else {
+        value_at(&old, start, false)
+    };
+    if let Some(left) = out.last_mut() {
+        left.curve = piece_curve(&old, left.beat, start);
+    }
+    if start > 0.0 || first != 0 {
+        out.push(Point {
+            row: None,
+            beat: start,
+            value: before,
+            curve: 0.0,
+        });
+    }
+    let budget = capture_budget(start, first, old.len() - after);
+    let mut reduced = Vec::new();
+    let captured = if captured.len() > budget {
+        reduced.extend_from_slice(captured);
+        if !crate::AutomationBreakpoint::simplify_recording(&mut reduced, budget) {
+            return Err(SessionError::InvalidEdit(
+                "automation lane has insufficient space to save the recording",
+            ));
+        }
+        &reduced
+    } else {
+        captured
+    };
+    out.extend(captured.iter().map(|point| Point {
+        row: None,
+        beat: point.beat,
+        value: point.value,
+        curve: point.curve,
+    }));
+    if let Some(right) = old.get(after) {
+        out.last_mut().unwrap().curve = piece_curve(&old, end, right.beat);
+    }
+    out.extend_from_slice(&old[after..]);
+    *rows = Value::Array(out.into_iter().map(Point::into_row).collect());
+    Ok(!reduced.is_empty())
+}
+
 fn remap_lane(rows: &mut Value, remap: &Remap) -> Result<(), SessionError> {
     let points = points(rows, "automation points")?;
     let Some(first) = points.first() else {

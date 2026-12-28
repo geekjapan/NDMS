@@ -288,6 +288,60 @@ impl Program {
             .clamp(0.1, 10.0)
     }
 
+    /// Ordered, non-overlapping source regions for MIDI and Drum Rack export.
+    pub fn slice_regions(&self, range: Range<usize>) -> impl Iterator<Item = (u8, Range<usize>)> {
+        let cuts = self
+            .cuts
+            .iter()
+            .map(|cut| cut.unsigned_abs())
+            .filter_map(|frame| usize::try_from(frame).ok())
+            .filter(move |&frame| range.start < frame && frame < range.end);
+        let first = usize::from(self.first_note).min(127 - cuts.clone().count());
+        std::iter::once(range.start)
+            .chain(cuts.clone())
+            .zip(cuts.chain(std::iter::once(range.end)))
+            .enumerate()
+            .map(move |(i, (start, end))| ((first + i) as u8, start..end))
+    }
+
+    /// Convert the program to a rack pad whose PCM starts at the slice boundary.
+    pub fn rack_pad(&self, range: Range<usize>) -> Self {
+        let mut pad = self.clone();
+        pad.sliced = false;
+        pad.one_shot_pad = self.policy != Policy::Gate;
+        pad.first_note = 60;
+        pad.cuts.clear();
+
+        if let [first, .., last] = self.warp.as_slice() {
+            let start = range.start as f64;
+            let end = range.end as f64;
+            pad.warp
+                .retain(|&[frame, _]| start <= frame && frame <= end);
+            // Add a boundary marker where trimming drops one side of a warp segment.
+            if first[0] < start
+                && start < last[0]
+                && pad.warp.first().is_none_or(|marker| marker[0] > start)
+            {
+                pad.warp
+                    .insert(0, [start, self.warp_position(start, 0, 0.0)]);
+            }
+            if first[0] < end
+                && end < last[0]
+                && pad.warp.last().is_none_or(|marker| marker[0] < end)
+            {
+                pad.warp.push([end, self.warp_position(end, 0, 0.0)]);
+            }
+            let first_beat = pad.warp.first().map_or(0.0, |marker| marker[1]);
+            for [frame, beat] in &mut pad.warp {
+                *frame -= start;
+                *beat -= first_beat;
+            }
+        } else {
+            pad.warp.clear();
+        }
+        pad
+    }
+
     pub fn region(&self, pitch: u8, range: Range<f64>, reverse: bool) -> Option<Range<f64>> {
         let cuts = self
             .cuts

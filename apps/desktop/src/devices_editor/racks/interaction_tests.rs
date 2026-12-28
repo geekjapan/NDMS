@@ -1144,3 +1144,148 @@ fn factory_kits_replace_top_level_and_nested_drum_racks_in_one_undo() {
         assert_eq!(session.rack_state(rack).unwrap(), after);
     }
 }
+
+#[test]
+fn rack_child_header_drag_and_device_clipboard_follow_the_selected_surface() {
+    use crate::devices_editor::tests::frame_with_events_at_height;
+
+    let mut rack_state = RackState::empty(RackKind::Audio);
+    rack_state.chains.extend([
+        ndms_racks::Chain {
+            name: "Source chain".into(),
+            effects: vec![
+                Child {
+                    kind: 4,
+                    ..Child::default()
+                },
+                Child {
+                    kind: 2,
+                    ..Child::default()
+                },
+            ],
+            ..Default::default()
+        },
+        ndms_racks::Chain {
+            name: "Destination chain".into(),
+            ..Default::default()
+        },
+    ]);
+    let (doc, reference) = ProjectDocument::new()
+        .with_plugin_state(&rack_state.encode().unwrap())
+        .unwrap();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] =
+        json!([{"type":0,"devices":[{"builtinKind":5,"state":reference},{"builtinKind":3}]}]);
+    let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let ctx = test_context();
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..Default::default()
+    };
+    let paint = |editor: &mut DeviceEditor, session: &ProjectSession, events| {
+        let (output, commands) =
+            frame_with_events_at_height(&ctx, editor, session, track, events, 1040.0);
+        (output.shapes, commands)
+    };
+    load(&mut editor, &session, track);
+    assert!(click(&ctx, &mut editor, &session, track, "Source chain").is_empty());
+    let (shapes, _) = paint(&mut editor, &session, vec![]);
+    let begin = text_position(&shapes, "Utility");
+    let end = text_position(&shapes, "Destination chain");
+    let start = vec![
+        egui::Event::PointerMoved(begin),
+        pointer_button(begin, true),
+    ];
+    let drag = vec![egui::Event::PointerMoved(begin.lerp(end, 0.35))];
+    let land = vec![egui::Event::PointerMoved(end)];
+    let release = vec![pointer_button(end, false)];
+    let escape = egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+
+    for events in [
+        start.clone(),
+        drag.clone(),
+        land.clone(),
+        vec![escape],
+        release.clone(),
+    ] {
+        assert!(paint(&mut editor, &session, events).1.is_empty());
+    }
+    for events in [start.clone(), drag.clone(), land.clone()] {
+        assert!(paint(&mut editor, &session, events).1.is_empty());
+    }
+    apply(
+        &mut session,
+        &[Command::RenameTrack {
+            track,
+            name: "Renamed during drag".into(),
+        }],
+    );
+    load(&mut editor, &session, track);
+    assert!(paint(&mut editor, &session, release.clone()).1.is_empty());
+    assert_eq!(session.rack_state(rack).unwrap(), rack_state);
+
+    for events in [start, drag, land] {
+        assert!(paint(&mut editor, &session, events).1.is_empty());
+    }
+    let commands = paint(&mut editor, &session, release).1;
+    assert_eq!(commands.len(), 1);
+    apply(&mut session, &commands);
+    let state = session.rack_state(rack).unwrap();
+    assert_eq!(state.chains[0].effects, rack_state.chains[0].effects[1..]);
+    assert_eq!(state.chains[1].effects, rack_state.chains[0].effects[..1]);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), rack_state);
+
+    load(&mut editor, &session, track);
+    let (shapes, _) = paint(&mut editor, &session, vec![]);
+    let click_at = |pos| {
+        vec![
+            egui::Event::PointerMoved(pos),
+            pointer_button(pos, true),
+            pointer_button(pos, false),
+        ]
+    };
+    let delay = text_position(&shapes, "Delay");
+    assert!(paint(&mut editor, &session, click_at(delay)).1.is_empty());
+    assert!(
+        paint(&mut editor, &session, vec![egui::Event::Copy])
+            .1
+            .is_empty()
+    );
+    // Select the rack header again to restore its body after changing focus to a sibling card.
+    let (shapes, _) = paint(&mut editor, &session, vec![]);
+    let rack_header = text_position(&shapes, "Audio Effect Rack");
+    assert!(
+        paint(&mut editor, &session, click_at(rack_header))
+            .1
+            .is_empty()
+    );
+    load(&mut editor, &session, track);
+    let (shapes, _) = paint(&mut editor, &session, vec![]);
+    let empty_chain = text_position(&shapes, "Destination chain");
+    assert!(
+        paint(&mut editor, &session, click_at(empty_chain))
+            .1
+            .is_empty()
+    );
+    let commands = paint(
+        &mut editor,
+        &session,
+        vec![egui::Event::Paste(String::new())],
+    )
+    .1;
+    assert_eq!(commands.len(), 1);
+    apply(&mut session, &commands);
+    assert_eq!(
+        session.rack_state(rack).unwrap().chains[1].effects[0].kind,
+        3
+    );
+}

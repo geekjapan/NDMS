@@ -211,6 +211,7 @@ impl ScriptPanel {
         session: &mut ProjectSession,
         ctx: &Context,
         transport: ScriptTransport,
+        server: Option<&ndms_mcp::McpServer>,
     ) {
         if self.busy() {
             return;
@@ -232,7 +233,10 @@ impl ScriptPanel {
                     active,
                 },
             };
-            self.dispatch_with_capture(action, session, ctx, transport, |_| RunInputs::default());
+            self.dispatch_with_capture(action, session, ctx, transport, |session| RunInputs {
+                live: server.and_then(|server| server.script_live_publication(session)),
+                ..RunInputs::default()
+            });
         }
         if self.pending.is_none() {
             self.midi_runs = Runs::default();

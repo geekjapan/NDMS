@@ -4,7 +4,8 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use ndms_instruments::{
-    Instrument, MOSAIC_SAMPLE_PREFIX, REGISTRATIONS, with_mosaic_program, with_parameter_value,
+    Instrument, MOSAIC_SAMPLE_PREFIX, MosaicZoneLayout, REGISTRATIONS, mosaic_zone_layout,
+    with_mosaic_program, with_parameter_value,
 };
 use ndms_project::PreparedAudio;
 use serde::{Deserialize, Serialize};
@@ -137,6 +138,29 @@ impl ProjectSession {
             snapshot: self.current.clone(),
             track,
         })
+    }
+
+    pub fn mosaic_zone_layout(
+        &self,
+        track: TrackId,
+    ) -> Result<Vec<MosaicZoneLayout>, SessionError> {
+        let index = self
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        let document = self.document();
+        let node = &document.manifest()["tracks"][index];
+        if !is_mosaic(node) {
+            return Err(SessionError::InvalidEdit(
+                "track needs a native Mosaic instrument",
+            ));
+        }
+        let state = crate::device::read_native_state_with_limit(
+            document,
+            &node["instrument"],
+            (MAX_PROGRAM_BYTES + 4096) as u64,
+        )?;
+        let text = ndms_instruments::mosaic_program_text(state.as_deref())?;
+        Ok(mosaic_zone_layout(text)?)
     }
 
     pub fn is_mosaic_track(&self, track: TrackId) -> bool {
@@ -325,6 +349,11 @@ pub enum MosaicEdit {
         index: usize,
         changes: Option<MosaicZoneEdit>,
     },
+    ZoneStackBounds {
+        index: usize,
+        keys: [u8; 2],
+        velocities: [u8; 2],
+    },
 }
 
 impl MosaicEdit {
@@ -360,6 +389,33 @@ impl MosaicEdit {
                     records.replace_or_add("zone", *index, fields);
                 } else {
                     records.remove("zone", *index);
+                }
+            }
+            Self::ZoneStackBounds {
+                index,
+                keys,
+                velocities,
+            } => {
+                let zones = mosaic_zone_layout(&records.lines.join("\n"))?;
+                let selected = *zones.get(*index).ok_or(INVALID_ZONE)?;
+                let changes = MosaicZoneEdit {
+                    key_lo: Some(keys[0]),
+                    key_hi: Some(keys[1]),
+                    velocity_lo: Some(velocities[0]),
+                    velocity_hi: Some(velocities[1]),
+                    ..Default::default()
+                };
+                let group_count = records.count("group");
+                let zone_lines = records
+                    .lines
+                    .iter_mut()
+                    .filter(|line| line.split_ascii_whitespace().next() == Some("zone"));
+                for (line, zone) in zone_lines.zip(zones) {
+                    if selected.stacked_with(zone) {
+                        let mut fields = RecordFields::read(line);
+                        fields.zone(&changes, group_count)?;
+                        *line = format!("zone {}", fields.0.join(" "));
+                    }
                 }
             }
         }
@@ -615,13 +671,7 @@ impl ProgramLines {
 
     fn fields(&self, kind: &str, ordinal: usize) -> Option<RecordFields> {
         let index = self.records(kind).nth(ordinal)?;
-        Some(RecordFields(
-            self.lines[index]
-                .split_ascii_whitespace()
-                .skip(1)
-                .map(str::to_owned)
-                .collect(),
-        ))
+        Some(RecordFields::read(&self.lines[index]))
     }
 
     fn replace_or_add(&mut self, kind: &str, ordinal: usize, fields: RecordFields) {
@@ -644,6 +694,15 @@ impl ProgramLines {
 struct RecordFields(Vec<String>);
 
 impl RecordFields {
+    fn read(line: &str) -> Self {
+        Self(
+            line.split_ascii_whitespace()
+                .skip(1)
+                .map(str::to_owned)
+                .collect(),
+        )
+    }
+
     fn set(&mut self, key: &str, value: impl std::fmt::Display) {
         let value = format!("{key}={value}");
         if let Some(field) = self

@@ -13,6 +13,7 @@ use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
 
 use crate::arrangement::state_button;
+use crate::browser::device_drop;
 use crate::song::{Song, Track, array};
 use crate::theme::*;
 use crate::workspace_ui::project_focus;
@@ -482,7 +483,7 @@ fn strip(
         } else {
             egui::Margin::symmetric(9, 7)
         });
-    frame.show(ui, |ui| {
+    let strip = frame.show(ui, |ui| {
         ui.vertical(|ui| {
             ui.set_width(layout.content_width());
             ui.spacing_mut().item_spacing.y = if compact { 2.0 } else { 4.0 };
@@ -653,6 +654,14 @@ fn strip(
             }
         });
     });
+    device_drop::drop_on(
+        ui,
+        strip.response.rect,
+        session,
+        device_drop::Target::track(track.id),
+        None,
+        None,
+    );
 }
 
 fn gain_db(ui: &mut Ui, gain: f64) {
@@ -871,6 +880,19 @@ pub(crate) fn number_response(
     decimals: usize,
     name: &str,
 ) -> (Option<f64>, egui::Response) {
+    let (commit, response, _) =
+        number_response_with_touch(ui, original, range, speed, decimals, name);
+    (commit, response)
+}
+
+pub(crate) fn number_response_with_touch(
+    ui: &mut Ui,
+    original: f64,
+    range: RangeInclusive<f64>,
+    speed: f64,
+    decimals: usize,
+    name: &str,
+) -> (Option<f64>, egui::Response, Option<(f64, bool)>) {
     ui.push_id(name, |ui| {
         let key = ui.id().with("number-value");
         let mut value = ui
@@ -891,12 +913,42 @@ pub(crate) fn number_response(
             info.label = Some(name.into());
             info
         });
+        let touch = pointer_touch(ui, &response, value, original);
         (
             finish_gesture(ui, key, original, value, &response),
             response,
+            touch,
         )
     })
     .inner
+}
+
+pub(crate) fn pointer_touch(
+    ui: &Ui,
+    response: &egui::Response,
+    value: f64,
+    original: f64,
+) -> Option<(f64, bool)> {
+    if !response.enabled() || !value.is_finite() {
+        return None;
+    }
+    let key = response.id.with("automation-touch-active");
+    if response.drag_stopped() {
+        ui.data_mut(|data| data.remove::<bool>(key));
+        return (response.drag_stopped_by(egui::PointerButton::Primary)
+            && ui.input(|input| input.pointer.primary_released()))
+        .then_some((value, true));
+    }
+    if !response.dragged_by(egui::PointerButton::Primary) {
+        return None;
+    }
+    let active = ui.data_mut(|data| {
+        let was_active = !response.drag_started() && data.get_temp::<bool>(key).unwrap_or(false);
+        let active = was_active || value != original;
+        data.insert_temp(key, active);
+        active
+    });
+    active.then_some((value, false))
 }
 
 fn finish_gesture(
@@ -975,6 +1027,9 @@ fn master_pan(ui: &mut Ui, layout: StripLayout, session: &ProjectSession, pan: f
     }) {
         return None;
     }
+    if let Some((pan, released)) = pointer_touch(ui, &response, value, pan) {
+        crate::record::parameters::touch(ui.ctx(), stamp, Command::SetMasterPan { pan }, released);
+    }
     if response.dragged() {
         let drag = previous.or_else(|| {
             response.drag_started().then_some(MasterPanDrag {
@@ -1011,7 +1066,7 @@ fn master(
     use ndms_session::{AutomationLaneKey, AutomationTarget};
 
     let stamp = session.stamp();
-    ui.vertical(|ui| {
+    let strip = ui.vertical(|ui| {
         let (width, meter_left, rail_width, rail_stride) = match layout {
             StripLayout::Full => (98.0, 20.0, 15.0, 20.0),
             StripLayout::Compact => (72.0, 8.0, 13.0, 17.0),
@@ -1023,8 +1078,22 @@ fn master(
         }
         ui.horizontal(|ui| {
             ui.label(secondary("Gain"));
-            let (changed, response) =
-                number_response(ui, volume, 0.0..=4.0, 0.01, 2, "Master gain");
+            let (changed, response, touch) = number_response_with_touch(
+                ui,
+                volume,
+                0.0..=ndms_engine::MAX_MASTER_VOLUME,
+                0.01,
+                2,
+                "Master gain",
+            );
+            if let Some((volume, released)) = touch {
+                crate::record::parameters::touch(
+                    ui.ctx(),
+                    stamp,
+                    Command::SetMasterVolume { volume },
+                    released,
+                );
+            }
             Control {
                 session,
                 track: None,
@@ -1091,6 +1160,14 @@ fn master(
                 .color(if playing { GREEN } else { MUTED }),
         );
     });
+    device_drop::drop_on(
+        ui,
+        strip.response.rect,
+        session,
+        device_drop::Target::Master,
+        None,
+        None,
+    );
 }
 
 #[cfg(test)]
@@ -1340,6 +1417,7 @@ mod tests {
                     actions.clear();
                     self.app.shortcuts(ctx, &mut actions);
                     self.app.draw(ctx, &mut actions);
+                    self.app.record_parameter_drags(ctx);
                 },
             );
             for action in actions {
@@ -1356,6 +1434,7 @@ mod tests {
                 ));
                 self.app.dispatch(action, &self.ctx);
             }
+            self.app.finish_parameter_pointer(&self.ctx);
             self.app.follow_arm_selection(&self.ctx);
             output
         }
@@ -1500,6 +1579,159 @@ mod tests {
                 Some(1.0)
             );
         }
+    }
+
+    #[test]
+    fn f1022_mixer_master_pan_records_until_mouse_release_and_undoes_once() {
+        use crate::Action;
+        let doc = ProjectDocument::new();
+        let mut manifest = doc.manifest().clone();
+        manifest["master"]["automation"] = json!([
+            {"target":1,"points":[
+                {"beat":0,"value":0,"curve":0.5},
+                {"beat":3,"value":0.2},
+                {"beat":8,"value":0.4}
+            ]}
+        ]);
+        let mut dock = Dock::new(
+            doc.with_manifest(manifest.clone()).unwrap(),
+            vec2(940.0, 620.0),
+        );
+        let initial = dock.frame(vec![]);
+        let bounds = control(&initial, "Master pan, left to right")
+            .1
+            .bounds()
+            .unwrap();
+        let y = ((bounds.y0 + bounds.y1) * 0.5) as f32;
+        let left = pos2(bounds.x0 as f32 + 2.0, y);
+        let right = pos2(bounds.x1 as f32 - 2.0, y);
+        let pointer = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        dock.app.dispatch(Action::ToggleTempoRecording, &dock.ctx);
+        dock.app.playback.playing = true;
+        dock.app.playback.beat = 2.0;
+        dock.frame(vec![egui::Event::PointerMoved(left), pointer(left, true)]);
+        dock.frame(vec![egui::Event::PointerMoved(right)]);
+        dock.frame(vec![key(egui::Key::Escape)]);
+        dock.frame(vec![pointer(right, false)]);
+        assert_eq!(dock.session().document().manifest(), &manifest);
+        assert!(!dock.session().can_undo());
+
+        dock.frame(vec![egui::Event::PointerMoved(right), pointer(right, true)]);
+        dock.frame(vec![egui::Event::PointerMoved(left)]);
+        dock.app.playback.beat = 2.5;
+        dock.frame(vec![egui::Event::PointerMoved(left.lerp(right, 0.5))]);
+        dock.app.playback.beat = 3.0;
+        dock.frame(vec![egui::Event::PointerMoved(left)]);
+        assert_eq!(dock.session().document().manifest(), &manifest);
+        dock.app.playback.beat = 4.0;
+        dock.frame(vec![pointer(left, false)]);
+        dock.app.playback.beat = 6.0;
+        dock.frame(vec![]);
+        let saved = dock.session().document().manifest();
+        let points = saved["master"]["automation"][0]["points"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            points
+                .iter()
+                .map(|point| point["beat"].as_f64().unwrap())
+                .collect::<Vec<_>>(),
+            [0.0, 2.0, 2.0, 2.5, 3.0, 4.0, 8.0]
+        );
+        assert!(points[2]["value"].as_f64().unwrap() < -0.5);
+        assert_eq!(points[3]["value"], 0.0);
+        assert_eq!(points[4]["value"], points[2]["value"]);
+        assert_eq!(points[5]["value"], points[4]["value"]);
+        assert_eq!(points[6], manifest["master"]["automation"][0]["points"][2]);
+        assert_eq!(saved["master"]["pan"], points[5]["value"]);
+        dock.app.dispatch(Action::Undo, &dock.ctx);
+        assert_eq!(dock.session().document().manifest(), &manifest);
+        assert!(!dock.session().can_undo());
+    }
+
+    #[test]
+    fn f1022_mixer_master_gain_records_threefold_pcm_and_a_return_to_unity() {
+        let doc = ProjectDocument::open(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/reference/source.nota"),
+        )
+        .unwrap();
+        let mut dock = Dock::new(doc.clone(), vec2(940.0, 620.0));
+        let frame = dock.frame(vec![]);
+        let start = parity_tests::point(&frame, "Master gain");
+        let louder = start + vec2(200.0, 0.0);
+        let pointer = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let gain = |dock: &Dock| {
+            let mut previews = Vec::new();
+            dock.app
+                .parameter_recording
+                .mix_previews(dock.session().stamp(), &mut previews);
+            previews.into_iter().find_map(|(fader, value)| {
+                (fader == ndms_remote::Fader::MasterVolume).then_some(value)
+            })
+        };
+
+        dock.app
+            .dispatch(crate::Action::ToggleTempoRecording, &dock.ctx);
+        dock.app.playback.playing = true;
+        dock.app.playback.beat = 0.005;
+        dock.frame(vec![egui::Event::PointerMoved(start), pointer(start, true)]);
+        dock.frame(vec![egui::Event::PointerMoved(louder)]);
+        assert_eq!(gain(&dock), Some(3.0));
+        dock.app.playback.beat = 0.011;
+        dock.frame(vec![]);
+        dock.app.playback.beat = 0.015;
+        dock.frame(vec![egui::Event::PointerMoved(start)]);
+        assert_eq!(gain(&dock), Some(1.0));
+        dock.app.playback.beat = 0.022;
+        dock.frame(vec![]);
+        assert_eq!(dock.session().document().manifest(), doc.manifest());
+        dock.app.playback.beat = 0.026;
+        dock.frame(vec![egui::Event::PointerMoved(louder)]);
+        dock.app.playback.beat = 0.030;
+        dock.frame(vec![pointer(louder, false)]);
+
+        let saved = dock.session().document();
+        let points = saved.manifest()["masterVolumeAutomation"]
+            .as_array()
+            .unwrap();
+        assert!(
+            points
+                .iter()
+                .any(|point| point["beat"] == 0.015 && point["value"] == 1.0)
+        );
+        assert!(
+            points
+                .iter()
+                .any(|point| point["beat"] == 0.022 && point["value"] == 1.0)
+        );
+        assert_eq!(saved.manifest()["transport"]["masterVolume"], 3.0);
+        let render = |document| {
+            ndms_engine::Renderer::prepare(document, 48_000)
+                .unwrap()
+                .render(576, 64)
+                .unwrap()
+                .frames
+        };
+        let original = render(&doc);
+        let recorded = render(saved);
+        assert!(original[257][0] > 0.0 && original[513][1] < 0.0);
+        assert!((recorded[257][0] - 3.0 * original[257][0]).abs() < 1e-6);
+        assert!((recorded[513][1] - original[513][1]).abs() < 1e-6);
+
+        dock.app.dispatch(crate::Action::Undo, &dock.ctx);
+        assert_eq!(dock.session().document().manifest(), doc.manifest());
+        assert!(!dock.session().can_undo());
     }
 
     #[test]

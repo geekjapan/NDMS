@@ -46,7 +46,7 @@ fn poll(
     panel.feedback = None;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        panel.poll_with_transport(session, ctx, transport, None);
+        panel.poll_with_transport(session, ctx, transport, None, None);
         if panel.pending.is_none() {
             break;
         }
@@ -307,7 +307,7 @@ fn approved_event_watch_discards_stale_work_but_preserves_fresh_input_on_a_trans
     );
     let (mut panel, ctx) = start(&mut session);
     panel.midi_event(&ctx, None, false, 0, 7, 1);
-    panel.poll_with_transport(&mut session, &ctx, ScriptTransport::default(), None);
+    panel.poll_with_transport(&mut session, &ctx, ScriptTransport::default(), None, None);
     assert!(panel.pending.is_some());
     session
         .apply(session.stamp(), &[Command::SetTempo { bpm: 150. }])
@@ -316,7 +316,7 @@ fn approved_event_watch_discards_stale_work_but_preserves_fresh_input_on_a_trans
     poll(&mut panel, &mut session, &ctx, false, 0.).unwrap();
     assert_eq!(session.document().manifest()["transport"]["bpm"], 82.);
     panel.midi_event(&ctx, None, false, 0, 7, 3);
-    panel.poll_with_transport(&mut session, &ctx, ScriptTransport::default(), None);
+    panel.poll_with_transport(&mut session, &ctx, ScriptTransport::default(), None, None);
     assert!(panel.pending.is_some());
     poll(&mut panel, &mut session, &ctx, true, 0.).unwrap();
     assert_eq!(session.document().manifest()["transport"]["bpm"], 83.);

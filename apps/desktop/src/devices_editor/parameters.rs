@@ -63,9 +63,9 @@ impl Parameter {
         };
         ui.push_id(self.index, |ui| {
             ui.horizontal_wrapped(|ui| {
-                let (value, response) = match self.control {
+                let (value, response, touch) = match self.control {
                     Control::Number { integral } => {
-                        let control = mixer::number_response(
+                        let control = mixer::number_response_with_touch(
                             ui,
                             self.value,
                             self.low..=self.high,
@@ -84,7 +84,11 @@ impl Parameter {
                     Control::Toggle => {
                         let mut checked = self.value >= 0.5;
                         let response = ui.checkbox(&mut checked, self.name.as_ref());
-                        (response.changed().then_some(f64::from(checked)), response)
+                        (
+                            response.changed().then_some(f64::from(checked)),
+                            response,
+                            None,
+                        )
                     }
                     Control::Choice(options) => {
                         let current = (self.value.round() as usize).min(options.len() - 1);
@@ -99,12 +103,14 @@ impl Parameter {
                         (
                             (selected != current).then_some(selected as f64),
                             response.labelled_by(label.id),
+                            None,
                         )
                     }
                 };
                 if let Some((card, chain, eligible)) = automation
                     && self.snapshot
                 {
+                    record_touch(ui, card, chain, self.index, touch);
                     match card.stage {
                         DeviceKind::Audio if eligible.contains(&self.index) => {
                             if let Some(default) = builtin_kind(card.stage, card.value)
@@ -129,6 +135,27 @@ impl Parameter {
                 }
             });
         });
+    }
+}
+
+pub(super) fn record_touch(
+    ui: &Ui,
+    card: Card<'_>,
+    chain: Chain<'_>,
+    index: usize,
+    touch: Option<(f64, bool)>,
+) {
+    if let Some((value, released)) = touch {
+        crate::record::parameters::touch(
+            ui.ctx(),
+            chain.session.stamp(),
+            Command::SetDeviceParameter {
+                device: card.id,
+                index,
+                value,
+            },
+            released,
+        );
     }
 }
 
@@ -245,7 +272,11 @@ pub(super) fn parameters(
             })
             .map(|(index, p)| Parameter {
                 index,
-                name: p.name.into(),
+                name: if (kind, index) == (15, 5) {
+                    "Set tempo from loop".into()
+                } else {
+                    p.name.into()
+                },
                 value: params[index].as_f64().unwrap_or_else(|| {
                     // Short pre-mode EQ Three arrays use the original Classic crossover.
                     if kind == 16 && index == 10 && array(params).len() <= 10 {
@@ -265,7 +296,7 @@ pub(super) fn parameters(
                 },
                 control: match (kind, index) {
                     (4, 3) => Control::Choice(&["Stereo", "Left", "Right", "Swap"]),
-                    (4, 5..=8 | 11 | 15) => Control::Toggle,
+                    (4, 5..=8 | 11 | 15) | (15, 5) => Control::Toggle,
                     (4, 9) => Control::Choice(&["L/R", "M/S"]),
                     (4, 10) => Control::Choice(&["6 dB/oct", "12 dB/oct", "24 dB/oct"]),
                     (4, 12) => Control::Choice(&["Input", "Target"]),

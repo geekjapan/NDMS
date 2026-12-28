@@ -4,10 +4,15 @@
 
 use eframe::egui::{self, Button, Modifiers, Ui};
 use ndms_racks::{grouping, links::LinkOwner};
-use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
+use ndms_session::{
+    Command, DeviceClipboardDestination, DeviceClipboardSource, DeviceId, DeviceKind,
+    ProjectSession, Stamp, TrackId,
+};
 
 use super::{
-    Card, Chain, DeviceEditor, card_name, is_plugin, kind, rack_kind, stage_values, track_name,
+    Card, Chain, DeviceEditor, card_name,
+    clipboard::{self, Action},
+    is_plugin, kind, rack_kind, stage_values, track_name,
 };
 
 #[derive(Default)]
@@ -188,6 +193,7 @@ impl DeviceEditor {
 
     pub(super) fn header_keys(
         &mut self,
+        ui: &Ui,
         title: &egui::Response,
         chain: Chain<'_>,
         commands: &mut Vec<Command>,
@@ -206,16 +212,142 @@ impl DeviceEditor {
             self.select_one(None);
             self.last_header_click = None;
         }
-        if title.ctx.input_mut(|input| {
-            input.consume_key(Modifiers::NONE, egui::Key::Delete)
-                || input.consume_key(Modifiers::NONE, egui::Key::Backspace)
-        }) {
+        if let Some(action) = clipboard::key(ui, title) {
             let selected: Vec<_> = chain_cards(chain)
                 .into_iter()
                 .filter(|card| self.is_selected(card.id))
                 .collect();
-            self.remove_cards(chain, &selected, commands);
+            self.clipboard_action(ui, chain, &selected, commands, action);
         }
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "track stage and its destination")]
+    pub(super) fn stage_clipboard(
+        &mut self,
+        ui: &Ui,
+        response: &egui::Response,
+        session: &ProjectSession,
+        track: TrackId,
+        kind: DeviceKind,
+        mut index: usize,
+        commands: &mut Vec<Command>,
+    ) {
+        let snapshots = clipboard::get(ui.ctx(), session.stamp());
+        let can_paste = snapshots.iter().any(|clip| clip.kind() == kind);
+        if response.clicked() {
+            response.request_focus();
+            self.select_one(None);
+        }
+        let mut paste = matches!(clipboard::key(ui, response), Some(Action::Paste));
+        response.context_menu(|ui| {
+            paste |= ui.add_enabled(can_paste, Button::new("Paste")).clicked();
+            if paste {
+                ui.close();
+            }
+        });
+        if paste {
+            let batch = snapshots
+                .into_iter()
+                .filter(|clip| clip.kind() == kind)
+                .map(|snapshot| {
+                    let at = index;
+                    index += 1;
+                    Command::PasteDeviceClipboard {
+                        destination: DeviceClipboardDestination::Track { track, index: at },
+                        snapshot,
+                    }
+                })
+                .collect();
+            clipboard::apply(ui, session, commands, batch, None);
+        }
+    }
+
+    fn clipboard_action(
+        &mut self,
+        ui: &Ui,
+        chain: Chain<'_>,
+        selected: &[Card<'_>],
+        commands: &mut Vec<Command>,
+        action: Action,
+    ) {
+        let stamp = chain.session.stamp();
+        let snapshots = match action {
+            Action::Delete => {
+                self.remove_cards(chain, selected, commands);
+                return;
+            }
+            Action::Paste => clipboard::get(ui.ctx(), stamp),
+            Action::Copy | Action::Cut | Action::Duplicate => {
+                if selected.is_empty() {
+                    return;
+                }
+                let captured = selected
+                    .iter()
+                    .map(|card| {
+                        chain
+                            .session
+                            .snapshot_device(DeviceClipboardSource::Track(card.id))
+                    })
+                    .collect::<Result<Vec<_>, _>>();
+                let snapshots = match captured {
+                    Ok(snapshots) => snapshots,
+                    Err(error) => {
+                        clipboard::report(ui, stamp, Some(error.to_string()));
+                        return;
+                    }
+                };
+                if action == Action::Copy {
+                    clipboard::set(ui.ctx(), stamp, snapshots);
+                    clipboard::report(ui, stamp, None);
+                    return;
+                }
+                if action == Action::Cut {
+                    let removes = selected
+                        .iter()
+                        .map(|card| Command::RemoveDevice { device: card.id })
+                        .collect();
+                    if clipboard::apply(ui, chain.session, commands, removes, None) {
+                        clipboard::set(ui.ctx(), stamp, snapshots);
+                    }
+                    return;
+                }
+                snapshots
+            }
+        };
+        let mut batch = Vec::new();
+        let mut drops_cc = false;
+        for stage in [DeviceKind::Midi, DeviceKind::Audio] {
+            if stage == DeviceKind::Midi && chain.node["type"] != 1 {
+                continue;
+            }
+            let at = selected
+                .iter()
+                .filter(|card| card.stage == stage)
+                .map(|card| card.slot + 1)
+                .max()
+                .unwrap_or_else(|| stage_values(chain.node, stage).len());
+            for (index, snapshot) in snapshots
+                .iter()
+                .filter(|clip| clip.kind() == stage)
+                .enumerate()
+            {
+                drops_cc |= snapshot.has_midi_route();
+                batch.push(Command::PasteDeviceClipboard {
+                    destination: DeviceClipboardDestination::Track {
+                        track: chain.track,
+                        index: at + index,
+                    },
+                    snapshot: snapshot.clone(),
+                });
+            }
+        }
+        clipboard::apply(
+            ui,
+            chain.session,
+            commands,
+            batch,
+            drops_cc.then_some("Pasted without MIDI CC routing."),
+        );
     }
 
     pub(super) fn bypass_checkbox(
@@ -289,6 +421,24 @@ impl DeviceEditor {
             .filter(|member| self.is_selected(member.id))
             .collect();
         let multiple = selected.len() > 1;
+        let can_copy = !selected.is_empty()
+            && selected.iter().all(|card| {
+                card.stage != DeviceKind::Instrument
+                    && !is_plugin(*card)
+                    && kind(*card).is_some_and(|kind| {
+                        !matches!(
+                            (card.stage, kind),
+                            (DeviceKind::Audio, 5 | 28) | (DeviceKind::Midi, 6)
+                        ) && card.stage.supports_builtin_effect(kind)
+                    })
+            });
+        let can_paste = clipboard::get(ui.ctx(), chain.session.stamp())
+            .iter()
+            .any(|clip| clip.kind() == DeviceKind::Audio || chain.node["type"] == 1);
+        if let Some(action) = clipboard::menu(ui, can_copy, can_paste, false) {
+            self.clipboard_action(ui, chain, &selected, commands, action);
+        }
+        ui.separator();
         if multiple {
             ui.label(format!("{} devices selected", selected.len()));
             ui.separator();

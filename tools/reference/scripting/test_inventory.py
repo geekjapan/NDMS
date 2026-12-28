@@ -27,11 +27,14 @@ class InventoryTest(unittest.TestCase):
         inventory, _, advertised, _ = ndms_api(self.root)
         for name in ("search_samples", "get_sample_info", "get_session_selection", "find_similar_samples",
                      "get_theme", "list_themes", "get_track_meter", "get_master_meter",
-                     "get_engine_info", "get_cpu_load", "list_audio_inputs",
+                     "get_engine_info", "get_cpu_load", "list_audio_inputs", "list_midi_outputs",
                      "list_user_presets", "list_ai_models", "list_system_fonts", "list_plugins", "find_plugin", "list_downloads"):
             self.assertEqual(inventory[name]["kind"], "read")
             self.assertIn("requires", inventory[name])
             self.assertNotIn(name, advertised)
+        for name in ("set_external_midi", "rebind_midi_output_role"):
+            self.assertEqual(inventory[name]["kind"], "change")
+            self.assertIn("owner-selected MIDI output", inventory[name]["requires"])
         self.assertEqual(inventory["find_similar_samples"]["requires"], "shared sample catalog")
         for name in ("list_user_tools", "read_user_tool", "read_custom_device"):
             self.assertEqual(inventory[name]["kind"], "read")

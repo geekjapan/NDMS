@@ -140,6 +140,9 @@ fn filter_graph_card_drags_cutoff_and_resonance_with_one_undo() {
     editor::frame(&ctx, &mut editor, &session, track, Some(title));
 
     let (open, _) = editor::frame(&ctx, &mut editor, &session, track, None);
+    let tab = editor::text_position(&open, "Filter");
+    editor::frame(&ctx, &mut editor, &session, track, Some(tab));
+    let (open, _) = editor::frame(&ctx, &mut editor, &session, track, None);
     assert!(editor::find_text_position(&open, "Filter 1").is_some());
     assert!(editor::find_text_position(&open, "Filter 2").is_some());
     let plot = open

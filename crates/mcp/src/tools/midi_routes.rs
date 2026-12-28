@@ -35,7 +35,17 @@ impl SelectedMidiInput {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ScriptMidiAccess {
+    #[default]
+    None,
+    List,
+    /// Keep the owner’s read grant while transport or a modal prevents edits.
+    Suspended,
+    Edit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectedMidiOutput {
     /// Stable host identifier kept inside the project and host.
     pub project_uid: String,
@@ -43,12 +53,16 @@ pub struct SelectedMidiOutput {
 }
 
 impl SelectedMidiOutput {
-    fn handle(&self) -> String {
+    pub(crate) fn listing(&self) -> Value {
+        json!([{"uid":self.handle(),"name":OUTPUT_NAME}])
+    }
+
+    pub(crate) fn handle(&self) -> String {
         format!("midi-output-{}", self.handle)
     }
 }
 
-const OUTPUT_NAME: &str = "Selected MIDI output";
+const OUTPUT_NAME: &str = ExternalMidiDestination::SELECTED_OUTPUT;
 
 fn view_is_current(view: &MidiRouteView, session: &ProjectSession) -> bool {
     view.generation == session.stamp().generation
@@ -381,7 +395,7 @@ pub(crate) fn query(
         "list_midi_outputs" => view
             .selected_output
             .as_ref()
-            .map(|port| json!([{"uid":port.handle(),"name":OUTPUT_NAME}]))
+            .map(SelectedMidiOutput::listing)
             .ok_or_else(|| "MIDI output sharing is disabled".into()),
         _ => Err("Unknown MIDI routing tool".into()),
     }
@@ -582,15 +596,8 @@ pub(crate) fn edit_output(
             }
         }
         "set_external_midi" => {
-            let raw = args["channel"].as_str().unwrap_or("1").trim();
-            let channel = if raw.eq_ignore_ascii_case("keep") {
-                0
-            } else {
-                raw.parse::<u8>()
-                    .ok()
-                    .filter(|channel| (1..=16).contains(channel))
-                    .ok_or("MIDI channel must be 1 through 16 or keep")?
-            };
+            let channel =
+                ExternalMidiDestination::parse_channel(args["channel"].as_str().unwrap_or("1"))?;
             Command::SetExternalMidi {
                 track: track_index(session, args)?.0,
                 destination: ExternalMidiDestination::Port {

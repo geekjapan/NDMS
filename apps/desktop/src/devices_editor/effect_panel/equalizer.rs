@@ -244,6 +244,7 @@ impl Selection {
 enum Target {
     Band(usize),
     Range(usize),
+    Spectrum(usize),
     Piano,
     Empty,
 }
@@ -391,16 +392,42 @@ fn add_band(
         (x, _) if x > 0.78 => 4,
         _ => 2,
     };
+    configure_band(
+        panel,
+        layout,
+        b,
+        Band {
+            on: true,
+            shape,
+            hz,
+            gain: if matches!(shape, 0 | 5) { 0.0 } else { gain },
+            q: 0.71,
+            slope: 0,
+            channel: 0,
+            mode: 0,
+            ..bands[b]
+        },
+        selection,
+    );
+}
+
+fn configure_band(
+    panel: &mut Panel<'_>,
+    layout: Layout,
+    b: usize,
+    band: Band,
+    selection: &mut Selection,
+) {
     let base = b * layout.stride;
-    panel.set(base, 1.0);
-    panel.set(base + 1, shape as f64);
-    panel.set(base + 2, hz);
-    panel.set(base + 3, if matches!(shape, 0 | 5) { 0.0 } else { gain });
-    panel.set(base + 4, 0.71);
-    panel.set(layout.slope + b, 0.0);
-    panel.set(layout.channel + b, 0.0);
+    panel.set(base, f64::from(band.on));
+    panel.set(base + 1, band.shape as f64);
+    panel.set(base + 2, band.hz);
+    panel.set(base + 3, band.gain);
+    panel.set(base + 4, band.q);
+    panel.set(layout.slope + b, band.slope as f64);
+    panel.set(layout.channel + b, band.channel as f64);
     if layout.is_dynamic() {
-        panel.set(base + 5, 0.0);
+        panel.set(base + 5, band.mode as f64);
     }
     selection.select(b);
 }

@@ -340,6 +340,93 @@ fn files_count_visible_tree_rows_and_keep_keyboard_and_pointer_results_reachable
 }
 
 #[test]
+fn browser_rack_preset_pointer_save_and_restore() {
+    use ndms_racks::{Chain, RackKind, RackState};
+    use ndms_session::RackEdit;
+
+    let mut rack = RackState::empty(RackKind::Audio);
+    rack.chains.push(Chain {
+        name: "Width".into(),
+        ..Chain::default()
+    });
+    rack.macro_names[0] = "Room".into();
+    rack.macro_values[0] = 0.75;
+    let (document, reference) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{"type": 0, "devices": [{"builtinKind": 5, "state": reference}]}]);
+    let mut ui = DesktopBrowser::new(document.with_manifest(manifest).unwrap());
+    ui.app.show_mixer = false;
+    let state = tempfile::tempdir().unwrap();
+    ui.app.browser.configure(Some(state.path().into()));
+    ui.tab("Presets");
+    ui.query("Preset name", "Room fixture");
+    ui.click("Save preset");
+
+    let pump = |ui: &mut DesktopBrowser| {
+        let workspace = ui.app.workspace.as_mut().unwrap();
+        let selected = workspace.selected_track();
+        ui.app
+            .browser
+            .pump(&ui.ctx, &mut workspace.session, selected, 0.)
+            .unwrap()
+    };
+    assert!(!pump(&mut ui));
+    let workspace = ui.app.workspace.as_mut().unwrap();
+    let track = workspace.selected_track().unwrap();
+    let device = workspace
+        .session
+        .device_id(track, DeviceKind::Audio, 0)
+        .unwrap();
+    workspace
+        .session
+        .apply(
+            workspace.session.stamp(),
+            &[Command::EditRack {
+                rack: device,
+                edit: RackEdit::SetMacro {
+                    index: 0,
+                    name: Some("Edited".into()),
+                    value: Some(0.25),
+                },
+            }],
+        )
+        .unwrap();
+
+    let mut restarted = BrowserState::default();
+    restarted.configure(Some(state.path().into()));
+    assert_eq!(restarted.preferences.presets.len(), 1);
+    ui.app.browser = restarted;
+    let output = ui.tab("Presets");
+    let row = output
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes
+        .into_iter()
+        .find(|(_, node)| node.label() == Some("Room fixture  ·  Audio Effect Rack"))
+        .expect("saved rack preset row");
+    assert!(row.1.supports_action(accesskit::Action::Click));
+    ui.frame(vec![Event::AccessKitActionRequest(
+        accesskit::ActionRequest {
+            action: accesskit::Action::Click,
+            target: row.0,
+            data: None,
+        },
+    )]);
+    ui.click("Apply preset");
+    assert!(pump(&mut ui));
+    let workspace = ui.app.workspace.as_mut().unwrap();
+    assert_eq!(workspace.session.rack_state(device).unwrap(), rack);
+    workspace.session.undo(workspace.session.stamp()).unwrap();
+    assert_eq!(
+        workspace.session.rack_state(device).unwrap().macro_names[0],
+        "Edited"
+    );
+}
+
+#[test]
 fn presets_count_and_filter_saved_rows_in_short_dock() {
     let mut session = ProjectSession::new(ProjectDocument::new());
     session

@@ -2,7 +2,7 @@
 // PCM16 quantization derived from PcmDitherConverter.h, Copyright (c) 2026 Nota DAW Team and contributors.
 
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -343,8 +343,23 @@ impl Audio {
         limit: Option<u64>,
     ) -> Result<(Self, u16), MediaError> {
         let file_size = file.metadata()?.len();
-        let mut input = BufReader::new(file);
-        let layout = WaveLayout::read(&mut input, file_size, false)?;
+        Self::read_wav_input(BufReader::new(file), file_size, limit)
+    }
+
+    /// Decode a portable WAV payload without opening a path.
+    pub fn read_wav_bytes_with_decoded_limit(
+        bytes: &[u8],
+        limit: u64,
+    ) -> Result<(Self, u16), MediaError> {
+        Self::read_wav_input(Cursor::new(bytes), bytes.len() as u64, Some(limit))
+    }
+
+    fn read_wav_input(
+        mut input: impl Read + Seek,
+        size: u64,
+        limit: Option<u64>,
+    ) -> Result<(Self, u16), MediaError> {
+        let layout = WaveLayout::read(&mut input, size, false)?;
         let channels = layout.format.channels;
         let decoded_bytes = layout.frames as u64 * u64::from(channels) * size_of::<f32>() as u64;
         if limit.is_some_and(|limit| decoded_bytes > limit) {

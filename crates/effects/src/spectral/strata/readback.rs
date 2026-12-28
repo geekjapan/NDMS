@@ -45,6 +45,7 @@ pub(crate) struct StrataReadback {
     count: AtomicUsize,
     first: AtomicBool,
     queued: AtomicBool,
+    first_loop_tempo: AtomicU32,
 }
 
 impl StrataReadback {
@@ -76,6 +77,8 @@ impl StrataReadback {
         }
         self.queued.store(strata.command.is_some(), Relaxed);
         self.first.store(strata.first_pass(), Relaxed);
+        self.first_loop_tempo
+            .store(strata.first_loop_tempo, Relaxed);
         self.length.store(
             if strata.first_pass() {
                 strata.recorded
@@ -119,6 +122,9 @@ impl StrataReadback {
             let take = self.take.load(Relaxed);
             let state = Snapshot {
                 shared: self,
+                take,
+                queued: self.queued.load(Relaxed),
+                first_loop_tempo: self.first_loop_tempo.load(Relaxed),
                 first: self.first.load(Relaxed),
                 length: self.length.load(Relaxed),
                 bars: self.bars.load(Relaxed),
@@ -182,9 +188,10 @@ impl StrataReadback {
     pub(crate) fn status(&self) -> Option<crate::StrataStatus> {
         self.read(|state| {
             Some(crate::StrataStatus {
-                take: self.take.load(Relaxed),
+                take: state.take,
                 layers: state.count,
-                queued: self.queued.load(Relaxed),
+                queued: state.queued,
+                first_loop_tempo: state.first_loop_tempo,
                 recording: state.layers[..state.count]
                     .last()
                     .is_some_and(|layer| layer.status == 2),
@@ -232,6 +239,9 @@ impl StrataReadback {
 
 struct Snapshot<'a> {
     shared: &'a StrataReadback,
+    take: usize,
+    queued: bool,
+    first_loop_tempo: u32,
     first: bool,
     length: usize,
     bars: i32,

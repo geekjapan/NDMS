@@ -459,6 +459,19 @@ pub(crate) fn assign_sample(
     )
 }
 
+pub(crate) fn automation_value(edit: &RhythmEdit) -> Option<(usize, f64)> {
+    match edit {
+        RhythmEdit::SelectBank { bank } if usize::from(*bank) < BANKS => {
+            Some((BANK_PARAM, f64::from(f32::from(*bank) / (BANKS - 1) as f32)))
+        }
+        RhythmEdit::SetParameters { values } => match values.as_slice() {
+            [(index, value)] => Some((*index, f64::from(*value))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub(super) fn apply(
     edit: &mut Candidate<'_>,
     track: TrackId,

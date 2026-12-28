@@ -188,6 +188,50 @@ fn patch_review_renders_diff_rejects_bad_wires_and_generates_without_running() {
 }
 
 #[test]
+fn selected_patch_proposal_shows_diff_and_preserves_manual_editor() {
+    let mut app = Headless::new();
+    let id = app
+        .panel
+        .stage_mcp_patch(&app.session, None, PATCH, "")
+        .unwrap();
+    app.click("Review tool patch");
+    app.click("Save to project");
+    let before = app.session.stamp();
+    let replacement = PATCH.replace("Original", "AI proposal");
+    app.panel
+        .stage_mcp_patch(&app.session, Some(&id), &replacement, "")
+        .unwrap();
+    assert!(!app.sees("+    3"));
+    assert!(app.panel.assistant_script_context(&app.session).is_none());
+
+    app.click("Review");
+    assert!(app.sees("-    3"));
+    assert!(app.sees("+    3"));
+    assert!(app.sees("AI proposal"));
+    let context = app.panel.assistant_script_context(&app.session).unwrap();
+    assert!(context.contains(&id));
+    assert!(context.contains("pending proposal"));
+    assert!(!context.contains("AI proposal"));
+
+    app.click("Edit");
+    let asset = &mut app.panel.draft.as_mut().unwrap().asset;
+    asset.source = PATCH.replace("Original", "Manual work");
+    assert!(app.sees("AI proposal"));
+    assert!(app.control("Review tool patch").1.is_disabled());
+    app.click("Discard MCP draft");
+    assert!(!app.sees("AI proposal"));
+    assert_eq!(
+        app.panel.draft.as_ref().unwrap().asset.source,
+        PATCH.replace("Original", "Manual work")
+    );
+    assert_eq!(app.session.stamp(), before);
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        PATCH
+    );
+}
+
+#[test]
 fn opened_patch_proposal_cannot_remove_or_save_after_session_changes() {
     let mut session = ProjectSession::new(ProjectDocument::new());
     let mut panel = ScriptPanel::default();

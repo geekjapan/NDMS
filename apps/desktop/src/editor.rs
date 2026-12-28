@@ -61,6 +61,7 @@ enum Page {
 pub(crate) struct EditorTransport<'a> {
     pub(crate) beat: f64,
     pub(crate) arrangement: Option<&'a mut Arrangement>,
+    pub(crate) recording: Option<&'a crate::record::live_midi::MidiTake>,
 }
 
 impl From<f64> for EditorTransport<'_> {
@@ -68,6 +69,7 @@ impl From<f64> for EditorTransport<'_> {
         Self {
             beat,
             arrangement: None,
+            recording: None,
         }
     }
 }
@@ -474,6 +476,13 @@ impl Editor {
         let position = transport.beat;
         self.grid_available = false;
         self.adsr_value_preview = None;
+        if let Some(take) = transport.recording
+            && let Some(track) = song.track(take.track)
+        {
+            self.cancel_gestures();
+            take.piano_roll(ui, track);
+            return Vec::new();
+        }
         let bounds = ui.available_rect_before_wrap();
         let generation = session.stamp().generation;
         if self

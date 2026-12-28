@@ -124,10 +124,7 @@ impl TrackInstrument {
                 }
                 true
             }
-            (Self::Rack(next, _), Self::Rack(old, _)) if old.is_builtin() && next.is_builtin() => {
-                std::mem::swap(next, old);
-                true
-            }
+            (Self::Rack(next, _), Self::Rack(old, _)) => next.continue_unchanged_from(old),
             _ => false,
         }
     }

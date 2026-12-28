@@ -4,7 +4,7 @@
 use eframe::egui::{DragValue, RichText};
 
 use super::*;
-use crate::theme::MUTED;
+use crate::theme::{MUTED, numeric};
 
 const MODES: [&str; 3] = ["Static", "Duck", "Lift"];
 const PHASES: [&str; 3] = ["Zero latency", "Natural phase", "Linear phase"];
@@ -63,7 +63,7 @@ pub(super) fn bands(
     ui.horizontal_wrapped(|ui| {
         for (b, band) in bands.iter().enumerate() {
             let text = RichText::new((b + 1).to_string())
-                .monospace()
+                .font(numeric(12.0))
                 .color(if band.on {
                     graph::channel_color(band.channel)
                 } else {

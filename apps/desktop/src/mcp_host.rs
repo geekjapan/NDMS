@@ -296,7 +296,34 @@ impl Desktop {
         self.mcp.server = None;
     }
 
-    pub(super) fn sync_mcp_appearance_view(&mut self) {
+    fn sync_mcp_midi_view(&mut self) {
+        let Some(server) = &mut self.mcp.server else {
+            return;
+        };
+        let Some(workspace) = &self.workspace else {
+            server.set_midi_route_view(None);
+            return;
+        };
+        let session = &workspace.session;
+        let permission = self.mcp.host.midi.output_permission(
+            session.stamp().generation,
+            server.has_toolset("arrangement"),
+            self.playback.playing || self.playback.preparing,
+            self.playback.external_midi_failed(),
+        );
+        self.playback.allow_external_midi(permission);
+        let idle = !self.recording.busy() && self.modal.is_none() && self.after_export.is_none();
+        let midi_view = self.mcp.host.midi.view(
+            session.stamp().generation,
+            self.recording.selected_midi_source(),
+            idle,
+        );
+        server.set_midi_route_view_and_scripts(midi_view, self.mcp.host.midi.script_access(idle));
+    }
+
+    pub(super) fn sync_script_views(&mut self) {
+        // A grant can be withdrawn during drawing, after this frame's MCP poll.
+        self.sync_mcp_midi_view();
         if let Some(server) = &mut self.mcp.server {
             self.mcp.host.appearance.sync_view(server, &self.settings);
         }
@@ -310,6 +337,7 @@ impl Desktop {
                 .map(|workspace| workspace.session.stamp().generation);
             if self.mcp.host.script_project != project {
                 self.mcp.host.script_project = project;
+                server.set_midi_route_view(None);
                 self.mcp.host.script_drafts = false;
                 self.mcp.host.script_catalogs = false;
                 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -339,6 +367,7 @@ impl Desktop {
                 self.mcp.host.recorder.revoke(workspace.session.stamp());
             }
         }
+        self.sync_mcp_midi_view();
         let (Some(server), Some(workspace)) = (&mut self.mcp.server, &self.workspace) else {
             return Ok(());
         };
@@ -352,18 +381,6 @@ impl Desktop {
         self.mcp
             .host
             .sync(server, &self.playback, &self.recording, session)?;
-        let permission = self.mcp.host.midi.output_permission(
-            session.stamp().generation,
-            server.has_toolset("arrangement"),
-            self.playback.playing || self.playback.preparing,
-            self.playback.external_midi_failed(),
-        );
-        self.playback.allow_external_midi(permission);
-        server.set_midi_route_view(self.mcp.host.midi.view(
-            session.stamp().generation,
-            self.recording.selected_midi_source(),
-            !self.recording.busy() && self.modal.is_none() && self.after_export.is_none(),
-        ));
         self.mcp.host.appearance.sync(server, &mut self.settings);
         self.mcp.host.preview.sync(
             server,

@@ -117,6 +117,15 @@ pub struct StrataStatus {
     pub layers: usize,
     pub recording: bool,
     pub queued: bool,
+    pub(crate) first_loop_tempo: u32,
+}
+
+impl StrataStatus {
+    /// Tempo chosen at close of a first loop with Set tempo enabled.
+    pub fn first_loop_bpm(self) -> Option<f64> {
+        (self.first_loop_tempo > 0 && self.layers > 0)
+            .then(|| f64::from(self.first_loop_tempo) / 100.0)
+    }
 }
 
 #[derive(Clone)]
@@ -341,6 +350,10 @@ impl Observation {
 
     pub(crate) fn readback(&self) -> &EffectObserver {
         &self.readback
+    }
+
+    pub(crate) fn tracks_processor(&self) -> bool {
+        matches!(self.readback.0, Source::Compressor(_)) || self.readback.1.is_some()
     }
 
     pub(crate) fn begin(&mut self, frames: usize) {

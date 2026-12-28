@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use eframe::egui::{self, Button, Id, Ui};
 use ndms_engine::RackAddress;
-use ndms_racks::RackReadback;
+use ndms_racks::{RackKind, RackReadback};
 use ndms_session::{DeviceId, FactoryKitDestination, ProjectSession, RackEdit, Stamp, TrackId};
 
 use super::{RackEditor, chain_limit, edit_name, scalar};
@@ -271,7 +271,35 @@ pub(in crate::devices_editor::racks) fn show(
                     });
                 }
             }
-            View::Chain => pad_picker(ui, rack, &entries, &mut selection, edit),
+            View::Chain => {
+                pad_picker(ui, rack, &entries, &mut selection, edit);
+                if super::super::child_interaction::dragging_here(ui, edit) {
+                    egui::ScrollArea::vertical()
+                        .id_salt("drum-child-drop-targets")
+                        .max_height(110.0)
+                        .show(ui, |ui| {
+                            for (key, index) in bank_entries(&rack.chains, None).chain(
+                                (0..BANKS.len() as u8)
+                                    .flat_map(|bank| bank_entries(&rack.chains, Some(bank))),
+                            ) {
+                                let chain = &rack.chains[index];
+                                let name = format!("{} · {}", chain.name, pad_note(key.0));
+                                let response = ui.add(Button::new(name).truncate());
+                                if super::super::child_interaction::drop_on_chain(
+                                    ui,
+                                    &response,
+                                    RackKind::Drum,
+                                    chain,
+                                    index,
+                                    edit,
+                                ) {
+                                    selection.bank = bank_of(chain.controls.trigger);
+                                    select(&mut selection, key);
+                                }
+                            }
+                        });
+                }
+            }
             View::Macro => unreachable!(),
         }
         if selection.view != View::Mixer
@@ -418,6 +446,13 @@ fn pad_grid(
                             Some(_) => format!("{label} · {note} · MIDI {pitch}"),
                             None => format!("{note} · MIDI {pitch} · Empty"),
                         });
+                    if chain.is_some() || rack.chains.len() < chain_limit(rack.controls.kind) {
+                        let placement = chain.map_or(
+                            super::RackPlacement::NewChain { pad: Some(pitch) },
+                            super::RackPlacement::Chain,
+                        );
+                        edit.browser_drop(ui, response.rect, rack.controls.kind, placement);
+                    }
                     if edit.outer_chain.is_none()
                         && chain.is_none_or(|index| {
                             let pad = &rack.chains[index].controls;

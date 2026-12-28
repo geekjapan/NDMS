@@ -20,7 +20,9 @@ use crate::scope::{MOSAIC_SCOPE_VALUES, SynthScope};
 use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
 
 use self::program::{LoopMode, Program};
-pub use self::program::{MOSAIC_SAMPLE_PREFIX, MosaicReadback, MosaicSourceKey, MosaicZoneAsset};
+pub use self::program::{
+    MOSAIC_SAMPLE_PREFIX, MosaicReadback, MosaicSourceKey, MosaicZoneAsset, MosaicZoneLayout,
+};
 
 pub fn read_mosaic_program(
     document: &ProjectDocument,
@@ -31,6 +33,38 @@ pub fn read_mosaic_program(
 
 pub fn mosaic_program_summary(text: &str) -> Result<String, InstrumentError> {
     Program::summary(text)
+}
+
+pub fn mosaic_zone_layout(text: &str) -> Result<Vec<MosaicZoneLayout>, InstrumentError> {
+    Program::layout(text)
+}
+
+const SCOPE_ZONES: usize = 16;
+const SCOPE_KEYS: usize = SCOPE_ZONES + 112;
+const SCOPE_ENV: usize = SCOPE_KEYS + 8;
+
+/// Sounding zone ordinals and key bits from the existing Mosaic instrument scope.
+#[derive(Clone, Copy)]
+pub struct MosaicActivity<'a> {
+    scope: &'a [f32],
+}
+
+impl<'a> MosaicActivity<'a> {
+    pub fn read(scope: &'a [f32]) -> Option<Self> {
+        (scope.len() == MOSAIC_SCOPE_VALUES).then_some(Self { scope })
+    }
+
+    /// State values are 0 (held), 1 (sustained) and 2 (releasing).
+    pub fn zones(self) -> impl Iterator<Item = (usize, u8)> + 'a {
+        let count = (self.scope[15] as usize).min(SCOPE_KEYS - SCOPE_ZONES);
+        self.scope[SCOPE_ZONES..SCOPE_ZONES + count]
+            .iter()
+            .map(|&code| (code as usize / 4, (code as usize % 4) as u8))
+    }
+
+    pub fn key(self, key: u8) -> bool {
+        key < 128 && self.scope[SCOPE_KEYS + usize::from(key / 16)] as u16 & (1 << (key % 16)) != 0
+    }
 }
 
 pub fn mosaic_program_text(state: Option<&[u8]>) -> Result<&str, InstrumentError> {
@@ -866,9 +900,6 @@ impl VoiceEngine for Mosaic {
     }
 
     fn mosaic_scope(&self, out: &mut [f32; MOSAIC_SCOPE_VALUES]) {
-        const ZONES: usize = 16;
-        const KEYS: usize = ZONES + 112;
-        const ENV: usize = KEYS + 8;
         let mut best: Option<&Voice> = None;
         let mut count = 0;
         let mut keys = [0_u16; 8];
@@ -897,14 +928,16 @@ impl VoiceEngine for Mosaic {
                 usize::from(!voice.held)
             };
             let code = (voice.zone * 4 + state) as f32;
-            if ZONES + count < KEYS && !out[ZONES..ZONES + count].contains(&code) {
-                out[ZONES + count] = code;
+            if SCOPE_ZONES + count < SCOPE_KEYS
+                && !out[SCOPE_ZONES..SCOPE_ZONES + count].contains(&code)
+            {
+                out[SCOPE_ZONES + count] = code;
                 count += 1;
             }
         }
         out[7] = -1.0;
         out[9..14].fill(-1.0);
-        out[ENV] = Stage::Off as u8 as f32;
+        out[SCOPE_ENV] = Stage::Off as u8 as f32;
         if let Some(voice) = best {
             let audio = self
                 .program
@@ -924,8 +957,8 @@ impl VoiceEngine for Mosaic {
             }
             out[12] = voice.zone as f32;
             if !voice.release_zone {
-                out[ENV] = voice.env.stage as u8 as f32;
-                out[ENV + 1] = voice.env.stage_progress(self.settings.envelope.sustain);
+                out[SCOPE_ENV] = voice.env.stage as u8 as f32;
+                out[SCOPE_ENV + 1] = voice.env.stage_progress(self.settings.envelope.sustain);
             }
         }
         if let Some((pitch, velocity)) = self.last_strike {
@@ -933,7 +966,7 @@ impl VoiceEngine for Mosaic {
             out[14] = (velocity * 127.0).round();
         }
         out[15] = count as f32;
-        out[KEYS..ENV].copy_from_slice(&keys.map(f32::from));
+        out[SCOPE_KEYS..SCOPE_ENV].copy_from_slice(&keys.map(f32::from));
     }
 
     fn event(&mut self, event: &MidiEvent) {

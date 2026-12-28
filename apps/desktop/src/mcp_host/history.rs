@@ -227,6 +227,12 @@ impl Desktop {
         let HostAction::ProjectHistory(action) = request.action() else {
             return false;
         };
+        if self.parameter_recording_pending()
+            && !matches!(action, ProjectHistoryAction::Annotate { .. })
+        {
+            request.finish(Err(HostRequestError::Unavailable), stamp);
+            return false;
+        }
         if matches!(action, ProjectHistoryAction::Save { .. })
             && !self.settings.current.record_version_history
         {
@@ -358,6 +364,8 @@ impl Desktop {
             if self.pending_project_save.is_some()
                 || self.recording.busy()
                 || self.export.is_some()
+                || (self.parameter_recording_pending()
+                    && !matches!(action, ProjectHistoryAction::Annotate { .. }))
                 || !self.mcp.host.history.share
                 || !self.mcp.host.history.allow_requests
             {

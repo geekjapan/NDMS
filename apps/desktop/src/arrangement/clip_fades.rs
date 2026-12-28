@@ -48,6 +48,7 @@ pub(super) fn commands(
                     index,
                     track,
                     clip,
+                    partner: false,
                 })
             })
             .collect();

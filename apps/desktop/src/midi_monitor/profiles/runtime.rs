@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use ndms_session::{ProjectSession, TrackId};
+use ndms_session::{AutomationTarget, ProjectSession, TrackId};
 
 use super::{Catalog, Encoder, MIXER_ID, Mode, Profile, Role};
 use crate::midi_monitor::mapping::{Control, Edits, Parameter, Signal, current, tracks};
@@ -205,18 +205,32 @@ impl Runtime {
                 let Some(current) = current(session, track, parameter) else {
                     return;
                 };
+                let held = match parameter {
+                    Parameter::Gain => edits
+                        .latched_value(AutomationTarget::Volume { track })
+                        .map(|value| value / 1.5),
+                    Parameter::Pan => edits
+                        .latched_value(AutomationTarget::Pan { track })
+                        .map(|value| (value + 1.0) / 2.0),
+                    _ => None,
+                };
                 edits
                     .tracks
                     .entry((track, parameter))
-                    .or_insert((current, current))
+                    .or_insert((current, held.unwrap_or(current)))
             }
-            Target::Master => edits.master.get_or_insert_with(|| {
-                let current = session.document().manifest()["transport"]["masterVolume"]
-                    .as_f64()
-                    .unwrap_or(1.0)
-                    / 1.5;
-                (current, current)
-            }),
+            Target::Master => {
+                let held = edits
+                    .latched_value(AutomationTarget::MasterVolume)
+                    .map(|value| value / 1.5);
+                edits.master.get_or_insert_with(|| {
+                    let current = session.document().manifest()["transport"]["masterVolume"]
+                        .as_f64()
+                        .unwrap_or(1.0)
+                        / 1.5;
+                    (current, held.unwrap_or(current))
+                })
+            }
         };
         if let Some(steps) = steps {
             position.1 = (position.1 + f64::from(steps) / 128.0).clamp(0.0, 1.0);
@@ -244,5 +258,103 @@ impl Encoder {
             Self::Offset => value - 64,
             Self::OffsetDirection => (value - 64).signum(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui::Context;
+    use ndms_project::ProjectDocument;
+    use serde_json::json;
+
+    use super::*;
+    use crate::{Action, Desktop, Workspace, midi_monitor::mapping::Kind};
+
+    #[test]
+    fn f1022_relative_steps_follow_the_latched_value_and_absolute_return_is_written() {
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"transport":{"bpm":120},
+                "tracks":[{"type":0,"volume":0.0}]
+            }))
+            .unwrap();
+        let ctx = Context::default();
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(document, &ctx, false));
+        app.dispatch(Action::ToggleTempoRecording, &ctx);
+        app.playback.playing = true;
+
+        let encoder = Control {
+            kind: Kind::Cc,
+            channel: 0,
+            number: 1,
+        };
+        let fader = Control {
+            number: 2,
+            ..encoder
+        };
+        let mut runtime = Runtime {
+            active: Some(Arc::new(Profile {
+                id: "record-test".into(),
+                name: "Record test".into(),
+                source: "synthetic".into(),
+                user: false,
+                pickup: false,
+                patterns: vec![],
+                controls: BTreeMap::from([
+                    (
+                        encoder,
+                        super::super::Declaration {
+                            role: Role::Knob(0),
+                            encoder: Encoder::Twos,
+                        },
+                    ),
+                    (
+                        fader,
+                        super::super::Declaration {
+                            role: Role::Fader(0),
+                            encoder: Encoder::Absolute,
+                        },
+                    ),
+                ]),
+            })),
+            mode: Mode::Volume,
+            ..Default::default()
+        };
+        for (beat, control, data) in [(2.0, encoder, 32), (4.0, encoder, 16), (6.0, fader, 0)] {
+            app.playback.beat = beat;
+            app.publish_parameter_latches(&ctx);
+            let session = &app.workspace.as_ref().unwrap().session;
+            let mut edits = Edits::default();
+            edits.read_latches(&ctx, Some(session));
+            let signal =
+                Signal::decode(ndms_io::MidiEvent::new(1, &[control.word(data)]).unwrap()).unwrap();
+            runtime.apply(signal, session, false, &mut edits, |_, _| false);
+            let commands = edits.commands_for(Some(session));
+            assert_eq!(commands.len(), 1, "beat {beat}");
+            app.dispatch(Action::ControllerCommands(commands), &ctx);
+        }
+        app.playback.beat = 8.0;
+        app.dispatch(Action::Stop, &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        let points = session.document().manifest()["tracks"][0]["automation"][0]["points"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            points
+                .iter()
+                .map(|point| (
+                    point["beat"].as_f64().unwrap(),
+                    point["value"].as_f64().unwrap()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (2.0, 0.0),
+                (2.0, 0.375),
+                (4.0, 0.5625),
+                (6.0, 0.0),
+                (8.0, 0.0)
+            ]
+        );
     }
 }

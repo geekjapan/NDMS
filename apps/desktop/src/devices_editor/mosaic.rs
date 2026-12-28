@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+// Zone map interaction follows MosaicViews.cs and MosaicInstrumentCard.cs at ea4778c2.
+
+use eframe::egui::{self, Align2, FontId, PointerButton, Rect, Sense, Ui, pos2, vec2};
+use ndms_instruments::{MosaicActivity, MosaicZoneLayout};
+use ndms_session::{
+    Command, DeviceId, DeviceKind, MosaicEdit, MosaicZoneEdit, ProjectSession, Stamp, TrackId,
+};
+
+use super::{Card, Chain, parameters::Parameter};
+use crate::{editor::note_name, mixer, theme};
+
+mod map;
+#[cfg(test)]
+mod tests;
+
+pub(super) const KIND: i32 = 17;
+
+type ZoneCache = ((Stamp, TrackId), Result<Vec<MosaicZoneLayout>, String>);
+
+#[derive(Default)]
+pub(super) struct Editor {
+    cached: Option<ZoneCache>,
+}
+
+#[derive(Clone, Default)]
+struct Selection {
+    release: bool,
+    zone: Option<usize>,
+}
+
+impl Editor {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        card: Card<'_>,
+        chain: Chain<'_>,
+        params: &[Parameter],
+        commands: &mut Vec<Command>,
+        scope: &[f32],
+    ) {
+        let stamp = chain.session.stamp();
+        let target = (stamp, chain.track);
+        if !self.cached.as_ref().is_some_and(|(key, _)| *key == target) {
+            self.cached = Some((
+                target,
+                chain
+                    .session
+                    .mosaic_zone_layout(chain.track)
+                    .map_err(|error| error.to_string()),
+            ));
+        }
+        let Some((_, Ok(zones))) = &self.cached else {
+            if let Some((_, Err(error))) = &self.cached {
+                ui.colored_label(theme::color(theme::WARNING), error);
+            }
+            return;
+        };
+        let mini = ndms_instruments::REGISTRATIONS
+            .iter()
+            .find(|registration| registration.kind == KIND)
+            .and_then(|registration| {
+                params
+                    .iter()
+                    .find(|param| registration.parameters[param.index].id == "view")
+            })
+            .is_some_and(|param| param.value() >= 0.5);
+
+        ui.push_id(("mosaic-zones", card.id, stamp.generation), |ui| {
+            let id = ui.id();
+            let mut selection = ui
+                .data(|data| data.get_temp::<Selection>(id))
+                .unwrap_or_default();
+            if !mini {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Zones");
+                    ui.selectable_value(&mut selection.release, false, "Attack");
+                    ui.selectable_value(&mut selection.release, true, "Release");
+                });
+            }
+            if !selection.zone.is_some_and(|index| {
+                zones
+                    .get(index)
+                    .is_some_and(|zone| zone.release == selection.release)
+            }) {
+                selection.zone = zones
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, zone)| zone.release == selection.release)
+                    .min_by_key(|(_, zone)| {
+                        u16::from(zone.root.abs_diff(60)) * 2
+                            + u16::from(127 - zone.velocities[1]) / 16
+                    })
+                    .map(|(index, _)| index);
+            }
+
+            let activity = MosaicActivity::read(scope);
+            if activity.is_some() {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(33));
+            }
+            let (bounds, response) = ui.allocate_exact_size(
+                vec2(ui.available_width(), if mini { 56.0 } else { 134.0 }),
+                if mini {
+                    Sense::hover()
+                } else {
+                    Sense::click_and_drag()
+                },
+            );
+            let map = map::Map::new(bounds, zones, mini);
+            let mut gesture = None;
+            if !mini {
+                let audition = AuditionTarget {
+                    track: chain.track,
+                    device: card.id,
+                    stamp,
+                };
+                gesture = map.interact(ui, zones, &response, &mut selection, audition, commands);
+            }
+            map.draw(ui, zones, &selection, gesture.as_ref(), activity);
+            if !mini && let Some(index) = selection.zone {
+                let zone_label = |i: usize| format!("{} · {}", i + 1, note_name(zones[i].root));
+                ui.horizontal_wrapped(|ui| {
+                    let label = ui.label("Zone");
+                    egui::ComboBox::from_id_salt("zone-selection")
+                        .selected_text(zone_label(index))
+                        .width(ui.available_width().min(ui.spacing().combo_width))
+                        .truncate()
+                        .show_ui(ui, |ui| {
+                            for (i, zone) in zones.iter().enumerate() {
+                                if zone.release == selection.release {
+                                    ui.selectable_value(
+                                        &mut selection.zone,
+                                        Some(i),
+                                        zone_label(i),
+                                    );
+                                }
+                            }
+                        })
+                        .response
+                        .labelled_by(label.id);
+                });
+                let selected = selection.zone.unwrap_or(index);
+                let zone = zones[selected];
+                let preview = gesture
+                    .filter(|gesture| gesture.index == selected)
+                    .map_or(zone, |gesture| gesture.preview);
+                ui.push_id(selected, |ui| {
+                    ui.add_enabled_ui(gesture.is_none(), |ui| {
+                        let mut number = |name, value: u8, lo: u8, hi: u8| {
+                            ui.horizontal(|ui| {
+                                let changed = mixer::number(
+                                    ui,
+                                    value.into(),
+                                    lo.into()..=hi.into(),
+                                    0.25,
+                                    0,
+                                    name,
+                                );
+                                ui.add(egui::Label::new(name).truncate());
+                                changed.map(|value| value.round() as u8)
+                            })
+                            .inner
+                        };
+                        let changes = MosaicZoneEdit {
+                            key_lo: number("Key low", preview.keys[0], 0, preview.keys[1]),
+                            key_hi: number("Key high", preview.keys[1], preview.keys[0], 127),
+                            velocity_lo: number(
+                                "Velocity low",
+                                preview.velocities[0],
+                                0,
+                                preview.velocities[1],
+                            ),
+                            velocity_hi: number(
+                                "Velocity high",
+                                preview.velocities[1],
+                                preview.velocities[0],
+                                127,
+                            ),
+                            ..Default::default()
+                        };
+                        if changes != MosaicZoneEdit::default() {
+                            commands.push(Command::EditMosaic {
+                                track: chain.track,
+                                edit: MosaicEdit::Zone {
+                                    index: selected,
+                                    changes: Some(changes),
+                                },
+                            });
+                        }
+                    });
+                });
+            }
+            ui.data_mut(|data| data.insert_temp(id, selection));
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AuditionTarget {
+    track: TrackId,
+    device: DeviceId,
+    stamp: Stamp,
+}
+
+#[derive(Clone, Copy)]
+struct HeldKey {
+    frame: u64,
+    target: AuditionTarget,
+    pitch: u8,
+}
+
+fn audition_id() -> egui::Id {
+    egui::Id::new("mosaic-held-key")
+}
+
+pub(crate) fn take_audition(ctx: &egui::Context, session: &ProjectSession) -> Option<(usize, u8)> {
+    let held = ctx.data_mut(|data| {
+        let held = data.get_temp::<HeldKey>(audition_id());
+        data.remove::<HeldKey>(audition_id());
+        held
+    })?;
+    let target = held.target;
+    if held.frame != ctx.cumulative_frame_nr()
+        || target.stamp != session.stamp()
+        || session.device_id(target.track, DeviceKind::Instrument, 0) != Some(target.device)
+    {
+        return None;
+    }
+    Some((session.track_index(target.track)?, held.pitch))
+}

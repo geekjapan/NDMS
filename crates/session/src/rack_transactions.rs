@@ -124,6 +124,12 @@ pub enum RackEdit {
         slot: usize,
         index: usize,
     },
+    MoveChildToChain {
+        chain: usize,
+        kind: DeviceKind,
+        slot: usize,
+        destination: usize,
+    },
     DuplicateChild {
         chain: usize,
         kind: DeviceKind,
@@ -164,6 +170,21 @@ pub enum RackEdit {
     },
 }
 
+pub(crate) fn nested_drum(
+    root: &mut RackState,
+    index: usize,
+) -> Result<&mut RackState, SessionError> {
+    let nested = (root.kind == RackKind::Instrument)
+        .then(|| root.chains.get_mut(index))
+        .flatten()
+        .filter(|chain| chain.instrument.kind == 4)
+        .map(|chain| &mut chain.instrument.payload);
+    let Some(Payload::Rack(rack)) = nested else {
+        return Err(SessionError::InvalidEdit("unknown nested drum rack"));
+    };
+    Ok(rack)
+}
+
 pub(crate) fn apply(
     batch: &mut Candidate<'_>,
     id: DeviceId,
@@ -173,15 +194,7 @@ pub(crate) fn apply(
     let position = device::position(batch, id)?;
     let mut root = rack_edit::read_at(&batch.document, device::get(batch, position), position)?;
     let (rack, host) = if let Some(index) = outer_chain {
-        let nested = (root.kind == RackKind::Instrument)
-            .then(|| root.chains.get_mut(index))
-            .flatten()
-            .filter(|chain| chain.instrument.kind == 4)
-            .map(|chain| &mut chain.instrument.payload);
-        let Some(Payload::Rack(rack)) = nested else {
-            return Err(SessionError::InvalidEdit("unknown nested drum rack"));
-        };
-        (rack.as_mut(), DRUM_BASE - index as i32)
+        (nested_drum(&mut root, index)?, DRUM_BASE - index as i32)
     } else {
         (&mut root, rack_edit::host(position)?)
     };
@@ -328,6 +341,7 @@ pub(crate) fn apply(
         RackEdit::MoveChain { .. }
         | RackEdit::DuplicateChain { .. }
         | RackEdit::MoveChild { .. }
+        | RackEdit::MoveChildToChain { .. }
         | RackEdit::DuplicateChild { .. }
         | RackEdit::SetDeviceParameter { .. }
         | RackEdit::SetDeviceParameters { .. } => {

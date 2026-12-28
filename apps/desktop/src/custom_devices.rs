@@ -2,6 +2,7 @@
 
 mod bundle;
 pub(crate) mod import;
+pub(crate) mod library;
 mod package;
 mod remembered;
 mod review_targets;
@@ -78,6 +79,13 @@ pub(crate) enum Action {
         path: PathBuf,
         reviewed: Option<Arc<Review>>,
     },
+    Library {
+        stamp: Stamp,
+        device: Device,
+        review: Arc<Review>,
+        expected: Option<library::Entry>,
+        intent: library::Card,
+    },
     Approve {
         stamp: Stamp,
         review: Arc<Review>,
@@ -101,7 +109,10 @@ pub(crate) enum Notice {
         review: Arc<Review>,
         telemetry: Option<Arc<CustomTelemetry>>,
         remembered: bool,
+        library: library::CardLibrary,
     },
+    LibrarySaved(Device, library::CardLibrary),
+    LibraryUsed(Device),
     Approved {
         device: Target,
         telemetry: Arc<CustomTelemetry>,
@@ -330,6 +341,7 @@ impl Approvals {
         let stamp = match &action {
             Action::Inspect { stamp, .. }
             | Action::Export { stamp, .. }
+            | Action::Library { stamp, .. }
             | Action::Approve { stamp, .. }
             | Action::Remember { stamp, .. }
             | Action::Revoke { stamp, .. }
@@ -351,6 +363,7 @@ impl Approvals {
                     review,
                     telemetry,
                     remembered,
+                    library: library::CardLibrary::default(),
                 })
             }
             Action::Export {
@@ -371,6 +384,7 @@ impl Approvals {
                 package::write(&path, session.document(), &review)?;
                 Ok(Notice::Exported(device))
             }
+            Action::Library { .. } => Err("Use the local device library.".into()),
             Action::Approve { review, .. } | Action::Remember { review, .. } => {
                 if !review.matches(session) {
                     return Err(

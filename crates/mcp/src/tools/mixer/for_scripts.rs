@@ -23,9 +23,11 @@ pub struct ControllerReadSnapshot {
 }
 
 pub struct LiveReadPublication {
+    output: Option<(crate::SelectedMidiOutput, crate::ScriptMidiAccess)>,
     controller: Option<ControllerReadSnapshot>,
     owner: Weak<Mutex<LocalCatalogs>>,
     lease: Weak<()>,
+    edit_lease: Weak<()>,
     meters: Option<Arc<MeterView>>,
     inputs: Option<Arc<AudioInputView>>,
     diagnostics: Option<EngineDiagnosticsView>,
@@ -55,6 +57,11 @@ impl LiveReadPublication {
                 && tools.includes("controllers")
                 && tools.includes("scripting")
         });
+        let output = host
+            .script_output
+            .as_ref()
+            .filter(|(generation, _, _)| *generation == stamp.generation)
+            .map(|(_, port, access)| (port.clone(), *access));
         let shared = host.script_catalogs == Some(stamp.generation);
         let fonts = host
             .system_fonts
@@ -95,7 +102,8 @@ impl LiveReadPublication {
             .filter(|v| mixer && v.stamp == stamp)
             .cloned();
         let diagnostics = state.diagnostics.filter(|v| settings && v.stamp == stamp);
-        if controller.is_none()
+        if output.is_none()
+            && controller.is_none()
             && meters.is_none()
             && inputs.is_none()
             && diagnostics.is_none()
@@ -108,9 +116,11 @@ impl LiveReadPublication {
             return None;
         }
         Some(Self {
+            output,
             controller,
             owner: Arc::downgrade(owner),
             lease: Arc::downgrade(&state.host.live_lease),
+            edit_lease: Arc::downgrade(&state.host.midi_edit_lease),
             fonts,
             presets,
             plugins,
@@ -130,11 +140,21 @@ impl LiveReadPublication {
         })
     }
 
+    /// Host-only binding. No native port identifier crosses the script worker boundary.
+    pub fn editable_midi_output(&self) -> Option<(String, String)> {
+        let (port, crate::ScriptMidiAccess::Edit) = self.output.as_ref()? else {
+            return None;
+        };
+        (self.is_current() && self.edit_lease.strong_count() != 0)
+            .then(|| (port.handle(), port.project_uid.clone()))
+    }
+
     pub fn snapshot(&self) -> Result<String, String> {
         if !self.is_current() {
             return Err("Live engine data is no longer shared".into());
         }
         serde_json::to_string(&LiveReadSnapshot {
+            outputs: self.output.as_ref().map(|(port, _)| port.listing()),
             controller: self.controller.clone(),
             fonts: self.fonts.as_deref().map(|names| json!(names)),
             presets: self.presets.as_ref().map(|p| p.listing()),
@@ -163,6 +183,7 @@ impl LiveReadPublication {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveReadSnapshot {
+    outputs: Option<Value>,
     controller: Option<ControllerReadSnapshot>,
     master: Option<Value>,
     tracks: Option<Value>,
@@ -179,6 +200,7 @@ pub struct LiveReadSnapshot {
 impl LiveReadSnapshot {
     fn view(&self, name: &str) -> Option<&Value> {
         match name {
+            "list_midi_outputs" => self.outputs.as_ref(),
             "list_midi_devices" => Some(&self.controller.as_ref()?.devices),
             "list_controllers" => Some(&self.controller.as_ref()?.controllers),
             "list_controller_profiles" => Some(&self.controller.as_ref()?.profiles),
@@ -263,6 +285,81 @@ mod tests {
     use super::*;
     use crate::{CpuLoad, McpServer, MeterLevels};
     use ndms_project::ProjectDocument;
+
+    #[test]
+    fn script_output_is_redacted_scoped_and_withdrawn_with_route_permission() {
+        use crate::{MidiRouteView, ScriptMidiAccess, SelectedMidiOutput};
+        let session = ProjectSession::new(ProjectDocument::new());
+        let generation = session.stamp().generation;
+        let route = |handle, allow_output_edit| {
+            Some(MidiRouteView {
+                generation,
+                selected_input: None,
+                selected_output: Some(SelectedMidiOutput {
+                    handle,
+                    project_uid: "private-hardware-key".into(),
+                }),
+                allow_output_edit,
+                allow_input_edit: false,
+                allow_role_edit: false,
+                allow_role_delete: false,
+            })
+        };
+        let mut server = McpServer::start(0).unwrap();
+        let share = |server: &mut McpServer, handle, edit| {
+            server.set_midi_route_view_and_scripts(route(handle, edit), ScriptMidiAccess::Edit)
+        };
+        server.set_midi_route_view(route(7, true));
+        assert!(server.script_live_publication(&session).is_none());
+        share(&mut server, 7, false);
+        let list = server.script_live_publication(&session).unwrap();
+        assert!(list.editable_midi_output().is_none());
+        let raw = list.snapshot().unwrap();
+        assert!(!raw.contains("private-hardware-key"));
+        let snapshot: LiveReadSnapshot = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            *snapshot
+                .query("list_midi_outputs", json!({}), |_| false)
+                .unwrap(),
+            json!([{"uid":"midi-output-7","name":"Selected MIDI output"}])
+        );
+        share(&mut server, 7, true);
+        assert!(!list.is_current());
+        let edit = server.script_live_publication(&session).unwrap();
+        assert_eq!(
+            edit.editable_midi_output().unwrap(),
+            (
+                "midi-output-7".to_string(),
+                "private-hardware-key".to_string()
+            )
+        );
+        share(&mut server, 7, true);
+        assert!(edit.is_current());
+        server.set_midi_route_view_and_scripts(route(7, false), ScriptMidiAccess::Suspended);
+        assert!(edit.snapshot().is_ok());
+        assert!(edit.editable_midi_output().is_none());
+        let during = server.script_live_publication(&session).unwrap();
+        assert!(during.editable_midi_output().is_none());
+        share(&mut server, 7, true);
+        assert!(during.snapshot().is_ok());
+        assert!(during.editable_midi_output().is_none());
+        assert!(edit.editable_midi_output().is_none());
+        let edit = server.script_live_publication(&session).unwrap();
+        assert!(edit.editable_midi_output().is_some());
+        share(&mut server, 8, true);
+        assert!(!edit.is_current());
+        assert!(edit.editable_midi_output().is_none());
+        let edit = server.script_live_publication(&session).unwrap();
+        share(&mut server, 8, false);
+        assert!(edit.snapshot().is_err());
+        let list = server.script_live_publication(&session).unwrap();
+        server.set_midi_route_view(None);
+        assert!(!list.is_current());
+        let mut limited =
+            McpServer::start_with_toolsets(0, Toolsets::parse("arrangement").unwrap()).unwrap();
+        share(&mut limited, 8, true);
+        assert!(limited.script_live_publication(&session).is_none());
+    }
 
     #[test]
     fn live_script_controllers_require_both_grants_and_check_the_requested_port() {

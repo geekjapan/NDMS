@@ -453,6 +453,7 @@ mod tests {
                                 show(
                                     ui,
                                     &mut Panel {
+                                        ctx: ui.ctx().clone(),
                                         card: super::super::super::Card {
                                             id: device,
                                             stage: DeviceKind::Audio,

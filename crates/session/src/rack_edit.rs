@@ -222,6 +222,25 @@ pub(super) fn apply_operation(
             }
             links::remap_children(manifest, owner, host, *chain, midi, &mapping)?;
         }
+        RackEdit::MoveChildToChain {
+            chain,
+            kind,
+            slot,
+            destination,
+        } => {
+            let midi = is_midi_insert(*kind)?;
+            let (count, at) = state.move_child_to_chain(*chain, midi, *slot, *destination)?;
+            links::transfer_child(
+                manifest,
+                owner,
+                host,
+                *chain,
+                midi,
+                *slot,
+                count,
+                (*destination, at),
+            )?;
+        }
         RackEdit::DuplicateChild {
             chain,
             kind,

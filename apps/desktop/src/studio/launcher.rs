@@ -2,11 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use eframe::egui::{self, Button, Key, Label, Response, RichText, Stroke, Ui};
+use eframe::egui::{self, Button, Key, Label, Rect, Response, RichText, Stroke, Ui};
 use ndms_session::{Command, ProjectSession, SessionScenePatch, SessionSlotPatch, Stamp, TrackId};
 use serde_json::Value;
 
 use crate::arrangement::add_track::TrackMenu;
+use crate::browser::device_drop;
 use crate::mixer::cue_key;
 use crate::mixer::group_link::{self, GroupLinks};
 use crate::settings::{Language, SessionGridOrientation};
@@ -325,6 +326,47 @@ impl SessionGrid {
                 {
                     input.playback = Some(StudioPlayback::StopAll);
                 }
+                let quant_label = |beats| match beats {
+                    0.0 => tr("None").to_owned(),
+                    0.25 => "1/16".into(),
+                    0.5 => "1/8".into(),
+                    1.0 => "1/4".into(),
+                    2.0 => "1/2".into(),
+                    4.0 => tr("1 Bar").into(),
+                    8.0 => tr("2 Bars").into(),
+                    16.0 => tr("4 Bars").into(),
+                    32.0 => tr("8 Bars").into(),
+                    _ => match language {
+                        Language::English => format!("{beats} beats"),
+                        Language::Japanese => format!("{beats} 拍"),
+                    },
+                };
+                let quantization = tr("Launch quantization");
+                if ui.available_size_before_wrap().x < ui.spacing().combo_width {
+                    ui.end_row();
+                }
+                let quant = ui.add_enabled_ui(!runtime.session_recording, |ui| {
+                    egui::ComboBox::from_id_salt("session-launch-quantization")
+                        .selected_text(format!("Q · {}", quant_label(self.launch_quant)))
+                        .show_ui(ui, |ui| {
+                            for beats in [0.0, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0] {
+                                if ui
+                                    .selectable_label(
+                                        beats == self.launch_quant,
+                                        quant_label(beats),
+                                    )
+                                    .clicked()
+                                    && beats != self.launch_quant
+                                {
+                                    input
+                                        .commands
+                                        .push(Command::SetSessionLaunchQuant { beats });
+                                }
+                            }
+                        })
+                        .response
+                });
+                quant.inner.on_hover_text(quantization);
                 let turn = ui
                     .add(theme::quiet_button(tr(orientation.label())))
                     .on_hover_text(tr(orientation.turned().label()));
@@ -346,14 +388,6 @@ impl SessionGrid {
                         }
                     });
                     ui.add_space(5.0);
-                    ui.label(theme::secondary(if self.launch_quant == 0.0 {
-                        tr("Launch · immediate").to_owned()
-                    } else {
-                        match language {
-                            Language::English => format!("Launch · {} beats", self.launch_quant),
-                            Language::Japanese => format!("起動 · {} 拍", self.launch_quant),
-                        }
-                    }));
                     ui.label(theme::secondary(if self.follow {
                         tr("Follow on")
                     } else {
@@ -674,6 +708,14 @@ impl SessionGrid {
         let mut blank = scroll.inner_rect;
         blank.min.x = scroll.inner.max(blank.min.x);
         controls.take_kit_drop(ui, blank, None);
+        controls.device_drop(
+            ui,
+            blank,
+            device_drop::Target::NewTrack {
+                beat: 0.0,
+                after: None,
+            },
+        );
     }
 
     fn show_across(
@@ -808,6 +850,14 @@ impl SessionGrid {
         let mut blank = scroll.inner_rect;
         blank.min.y += (scroll.content_size.y - scroll.state.offset.y).max(0.0);
         controls.take_kit_drop(ui, blank, None);
+        controls.device_drop(
+            ui,
+            blank,
+            device_drop::Target::NewTrack {
+                beat: 0.0,
+                after: None,
+            },
+        );
     }
 
     fn show_across_headers(
@@ -1052,6 +1102,18 @@ impl GridControls<'_> {
         }
     }
 
+    fn device_drop(&self, ui: &Ui, rect: egui::Rect, target: device_drop::Target) {
+        if !self.runtime.session_recording {
+            device_drop::drop_on(ui, rect, self.session, target, None, None);
+        }
+    }
+
+    fn track_device_drop(&self, ui: &Ui, rect: egui::Rect, track: TrackId, scene: usize) {
+        if !self.runtime.session_recording {
+            device_drop::timeline_drop(ui, rect, self.session, track, scene, 0.0, true);
+        }
+    }
+
     fn scene(&mut self, grid: &SessionGrid, ui: &mut Ui, scene: usize) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = EDIT_GAP;
@@ -1176,12 +1238,13 @@ impl GridControls<'_> {
             if edit.as_ref().is_some_and(Response::clicked) {
                 *self.edit = Some(target);
             }
+            let rect = edit
+                .as_ref()
+                .map_or(launch.rect, |edit| launch.rect.union(edit.rect));
             if track.kind == TrackKind::Midi {
-                let rect = edit
-                    .as_ref()
-                    .map_or(launch.rect, |edit| launch.rect.union(edit.rect));
                 self.take_kit_drop(ui, rect, Some(track.id));
             }
+            self.track_device_drop(ui, rect, track.id, scene);
             self.cell_focus(ui, target, &launch, edit.as_ref());
         });
     }
@@ -1269,6 +1332,7 @@ impl GridControls<'_> {
         if track.kind == TrackKind::Midi {
             self.take_kit_drop(ui, header.response.rect, Some(track.id));
         }
+        self.track_device_drop(ui, header.response.rect, track.id, 0);
     }
 
     fn cue_room(&self) -> f32 {
@@ -1493,6 +1557,23 @@ fn show_slot(
                 &track.name,
             ),
         );
+        if let Some(take) = launch.and_then(|launch| {
+            launch
+                .recording_midi
+                .iter()
+                .find(|take| take.track == track.id && take.scene == Some(scene))
+        }) {
+            let area = Rect::from_min_max(
+                response.rect.left_bottom() + egui::vec2(7.0, -10.0),
+                response.rect.right_bottom() - egui::vec2(7.0, 2.0),
+            );
+            take.paint_miniature(
+                ui.painter(),
+                area,
+                theme::track_color(track.effective_color),
+                |beat| area.left() + (beat / take.end) as f32 * area.width(),
+            );
+        }
         if !learning && response.clicked() {
             input.select_track = Some(track.id);
             input.selection = Some(Target::Slot {

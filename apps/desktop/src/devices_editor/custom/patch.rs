@@ -803,8 +803,11 @@ mod tests {
                         stage,
                     },
                     review: None,
+                    inspected: false,
                     telemetry: None,
                     remembered: false,
+                    library: Default::default(),
+                    save_name: None,
                     feedback: None,
                     draft: Some(Draft {
                         stamp,

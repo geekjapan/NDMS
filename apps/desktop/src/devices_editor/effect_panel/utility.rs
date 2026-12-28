@@ -765,6 +765,7 @@ mod tests {
                 CentralPanel::default().show(ctx, |ui| {
                     let mut commands = Vec::new();
                     let mut panel = Panel {
+                        ctx: ui.ctx().clone(),
                         card,
                         stamp: song.stamp(),
                         params: &params,

@@ -88,6 +88,7 @@ struct Strata {
     count_left: f64,
     last_bpm: f64,
     last_beats: f64,
+    first_loop_tempo: u32,
     instance: u32,
 }
 
@@ -192,6 +193,7 @@ pub(super) fn prepare(
         count_left: 0.0,
         last_bpm: 120.0,
         last_beats: 4.0,
+        first_loop_tempo: 0,
         instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
     };
     for (index, value) in params.into_iter().enumerate() {
@@ -213,8 +215,21 @@ impl Strata {
     fn finish_first(&mut self, bar: f64) {
         self.length = self.recorded.max(1);
         self.loop_bars = (self.length as f64 / bar.max(1.0)).round().max(1.0);
+        let bpm = self.loop_bpm();
+        self.first_loop_tempo = if self.params[5] > 0.5 && (20.0..=300.0).contains(&bpm) {
+            (f64::from(bpm) * 100.0).round_ties_even() as u32
+        } else {
+            0
+        };
         self.position = 0.0;
         self.recorded = 0;
+    }
+
+    fn loop_bpm(&self) -> f32 {
+        if self.length == 0 {
+            return 0.0;
+        }
+        (60.0 * self.last_beats * self.loop_bars * self.rate / self.length as f64) as f32
     }
 
     fn apply(&mut self, mut command: Command, bar: f64) {
@@ -228,6 +243,7 @@ impl Strata {
         match command {
             Command::Record | Command::Overdub => {
                 if self.layer_count == 0 {
+                    self.first_loop_tempo = 0;
                     self.layers[0].begin(0);
                     self.mode = Mode::Recording;
                     self.layer_count = 1;
@@ -514,11 +530,6 @@ impl Processor for Strata {
         } else {
             0.0
         };
-        let tempo = if length > 0.0 {
-            60.0 * self.last_beats * self.loop_bars * self.rate / length
-        } else {
-            0.0
-        };
         let pending = match self.command {
             None => -1.0,
             Some(Command::Record) => 0.0,
@@ -530,7 +541,7 @@ impl Processor for Strata {
         };
         output[30..].copy_from_slice(&[
             count as f32,
-            tempo as f32,
+            self.loop_bpm(),
             self.last_beats as f32,
             pending,
             self.instance as f32,

@@ -214,4 +214,157 @@ mod tests {
         assert_eq!(audio.chain_level(0), Some(0.0));
         assert_eq!(instrument.sampler_position(1), Some(-1.0));
     }
+
+    #[test]
+    fn strata_tempo_keeps_rack_voices_and_updates_replacement_readbacks() {
+        use ndms_racks::Payload;
+
+        let mut drum = RackState::empty(RackKind::Drum);
+        drum.chains.push(Chain {
+            trigger: 60,
+            instrument: Child {
+                kind: 1,
+                ..Child::default()
+            },
+            sampler: Some(EmbeddedSample {
+                root: 60,
+                loop_enabled: false,
+                channels: 1,
+                frames: 4096,
+                sample_rate: 48_000.0,
+                samples: vec![0.25; 4096],
+            }),
+            ..Chain::default()
+        });
+        let mut instrument = RackState::empty(RackKind::Instrument);
+        instrument.chains.push(drum.chains[0].clone());
+        instrument.chains.push(Chain {
+            instrument: Child {
+                kind: 4,
+                payload: Payload::Rack(Box::new(drum)),
+                ..Child::default()
+            },
+            ..Chain::default()
+        });
+        let (document, state) = ProjectDocument::new()
+            .with_plugin_state(&instrument.encode().unwrap())
+            .unwrap();
+        let prepare = |bpm| {
+            let document = document
+                .with_manifest(json!({
+                    "formatVersion":39,"transport":{"bpm":bpm},"sceneCount":1,
+                    "tracks":[{"type":1,
+                        "instrument":{"kind":3,"state":state},
+                        "devices":[{"builtinKind":15}],
+                        "sessionSlots":[{"scene":0,"lengthBeats":2,"loop":true,
+                            "notes":[{"pitch":60,"start":0,"length":1,"velocity":1}]}]
+                    }]
+                }))
+                .unwrap();
+            Renderer::prepare(&document, 48_000).unwrap()
+        };
+        let mut previous = prepare(120);
+        let retired = previous.observe_instrument_racks();
+        previous.queue_slot_immediate(0, 0).unwrap();
+        let mut block = [[0.0; 2]; 128];
+        previous.process(&mut block);
+        let positions = [0, 1].map(|index| {
+            let readback = &retired[index].readback;
+            assert!(readback.chain_level(0).unwrap() > 0.0);
+            let position = readback.sampler_position(0).unwrap();
+            assert!(position > 0.0);
+            position
+        });
+
+        let mut replacement = prepare(60);
+        let active = replacement.observe_instrument_racks();
+        assert_eq!(active[0].address, RackAddress::Instrument);
+        assert_eq!(active[1].address, RackAddress::Drum(1));
+        assert!(replacement.continue_strata_tempo_from(
+            &mut previous,
+            crate::EffectId {
+                node: NodeId::Track(0),
+                slot: Some(0)
+            },
+        ));
+        replacement.process(&mut block);
+        for ((active, retired), position) in active.iter().zip(&retired).zip(positions) {
+            assert!(active.readback.chain_level(0).unwrap() > 0.0);
+            assert!(active.readback.sampler_position(0).unwrap() > position);
+            assert_eq!(retired.readback.sampler_position(0), Some(position));
+        }
+        assert!(active[0].readback.chain_level(1).unwrap() > 0.0);
+    }
+
+    #[test]
+    fn strata_tempo_retimes_held_arpeggios_in_instrument_and_midi_racks() {
+        let arp = Child {
+            kind: 0,
+            params: vec![5.0, 1.0],
+            ..Child::default()
+        };
+        let mut instrument = RackState::empty(RackKind::Instrument);
+        instrument.chains.push(Chain {
+            instrument: Child {
+                kind: 0,
+                ..Child::default()
+            },
+            midi: vec![arp.clone()],
+            ..Chain::default()
+        });
+        let mut midi = RackState::empty(RackKind::Midi);
+        midi.chains.push(Chain {
+            midi: vec![arp],
+            ..Chain::default()
+        });
+        let (document, instrument) = ProjectDocument::new()
+            .with_plugin_state(&instrument.encode().unwrap())
+            .unwrap();
+        let (document, midi) = document.with_plugin_state(&midi.encode().unwrap()).unwrap();
+        let prepare = |bpm| {
+            let slot = json!({"scene":0,"lengthBeats":2,"loop":true,
+                "notes":[{"pitch":60,"start":0,"length":1,"velocity":1}]});
+            let document = document
+                .with_manifest(json!({
+                    "formatVersion":39,"transport":{"bpm":bpm},"sceneCount":1,
+                    "tracks":[
+                        {"type":1,"instrument":{"kind":3,"state":instrument},
+                            "devices":[{"builtinKind":15}],"sessionSlots":[slot]},
+                        {"type":1,"instrument":{"kind":0},
+                            "midiEffects":[{"kind":6,"state":midi}],"sessionSlots":[slot]}
+                    ]
+                }))
+                .unwrap();
+            Renderer::prepare(&document, 48_000).unwrap()
+        };
+        let step = |rack: &RackObserver| {
+            let mut scope = [0.0; 5];
+            assert_eq!(rack.readback.midi(0, 0).unwrap().scope(&mut scope), 5);
+            assert_eq!(scope[2], 1.0, "the held note survived the handoff");
+            scope[0]
+        };
+
+        let mut previous = prepare(120);
+        let retired = previous.observe_racks();
+        previous.queue_slot_immediate(0, 0).unwrap();
+        previous.queue_slot_immediate(1, 0).unwrap();
+        previous.process(&mut [[0.0; 2]; 1500]);
+        assert_eq!(retired.iter().map(step).collect::<Vec<_>>(), [0.0; 2]);
+
+        let mut replacement = prepare(60);
+        let active = replacement.observe_racks();
+        assert!(replacement.continue_strata_tempo_from(
+            &mut previous,
+            crate::EffectId {
+                node: NodeId::Track(0),
+                slot: Some(0)
+            },
+        ));
+        assert_eq!(replacement.position(), 3000);
+        replacement.process(&mut [[0.0; 2]; 4000]);
+        assert_eq!(active.iter().map(step).collect::<Vec<_>>(), [0.0; 2]);
+        replacement.process(&mut [[0.0; 2]; 5100]);
+        assert_eq!(active.iter().map(step).collect::<Vec<_>>(), [1.0; 2]);
+        assert_eq!(retired.iter().map(step).collect::<Vec<_>>(), [0.0; 2]);
+    }
 }

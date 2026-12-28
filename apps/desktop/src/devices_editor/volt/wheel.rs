@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Volt wheel behavior follows Nota at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+
+use eframe::egui::{self, Context, Id, Ui, ViewportId};
+use ndms_engine::LiveMidiEvent;
+use ndms_midi::{MidiEvent, MidiEventKind};
+use ndms_realtime::{Control, GraphStamp, LiveMidiSubmitError};
+use ndms_session::{DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
+
+const REQUEST: &str = "ndms.volt.pitch-wheel";
+const CENTER: u16 = 8192;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Target {
+    generation: u64,
+    track: TrackId,
+    device: DeviceId,
+}
+
+impl Target {
+    fn index(self, session: &ProjectSession) -> Option<usize> {
+        if session.stamp().generation != self.generation
+            || session.device_id(self.track, DeviceKind::Instrument, 0) != Some(self.device)
+        {
+            return None;
+        }
+        session.track_index(self.track)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Request {
+    stamp: Stamp,
+    target: Target,
+    frame: u64,
+    value: u16,
+}
+
+pub(super) fn show(
+    ui: &mut Ui,
+    session: &ProjectSession,
+    track: TrackId,
+    device: DeviceId,
+    range: f64,
+    inline: bool,
+) -> egui::Response {
+    let key = ui.id().with("volt-pitch-wheel");
+    let stamp = session.stamp();
+    let active = ui
+        .data(|data| data.get_temp::<(Stamp, u16)>(key))
+        .filter(|(started, _)| *started == stamp);
+    let mut value = active.map_or(CENTER, |(_, value)| value);
+    ui.spacing_mut().slider_width = if inline { 54.0 } else { 98.0 };
+    let response = ui
+        .add(
+            egui::Slider::new(&mut value, 0..=16_383)
+                .vertical()
+                .show_value(false),
+        )
+        .on_hover_text("Pitch bend · Returns to center");
+    let focused = ui.input(|input| input.focused && !input.key_pressed(egui::Key::Escape));
+    let has_focus = response.has_focus();
+    let pointer_down = response.is_pointer_button_down_on();
+    let (started, held) = ui.input(|input| {
+        let pointer = pointer_down && input.pointer.primary_down();
+        let keyboard = has_focus
+            && [egui::Key::ArrowUp, egui::Key::ArrowDown]
+                .into_iter()
+                .any(|key| input.key_down(key));
+        let key_pressed = has_focus
+            && input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::ArrowUp | egui::Key::ArrowDown,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            });
+        (
+            pointer && input.pointer.primary_pressed() || key_pressed,
+            pointer || keyboard,
+        )
+    });
+    if focused && held && (started || active.is_some()) {
+        let request = Request {
+            stamp,
+            target: Target {
+                generation: stamp.generation,
+                track,
+                device,
+            },
+            frame: ui.ctx().cumulative_frame_nr_for(ViewportId::ROOT),
+            value,
+        };
+        ui.data_mut(|data| {
+            data.insert_temp(key, (stamp, value));
+            data.insert_temp(Id::new(REQUEST), request);
+        });
+    } else {
+        ui.data_mut(|data| data.remove::<(Stamp, u16)>(key));
+        value = CENTER;
+    }
+    let readout = format!(
+        "{:+.1} st",
+        (f64::from(value) / f64::from(CENTER) - 1.0) * range
+    );
+    response.widget_info(|| {
+        let mut info = egui::WidgetInfo::slider(true, f64::from(value), "Pitch bend");
+        info.current_text_value = Some(readout.clone());
+        info
+    });
+    ui.label(crate::theme::secondary("Pitch"));
+    ui.label(readout);
+    response
+}
+
+#[derive(Default)]
+pub(crate) struct VoltBendPreview {
+    held: Option<(Target, u16, GraphStamp)>,
+}
+
+impl VoltBendPreview {
+    pub(crate) fn update(
+        &mut self,
+        ctx: &Context,
+        mut control: Option<&mut Control>,
+        session: Option<&ProjectSession>,
+        available: bool,
+    ) {
+        let request = ctx.data_mut(|data| {
+            let key = Id::new(REQUEST);
+            let request = data.get_temp::<Request>(key);
+            data.remove::<Request>(key);
+            request
+        });
+        let (Some(control), Some(session)) = (control.as_mut(), session) else {
+            self.held = None;
+            return;
+        };
+        let stamp = session.stamp();
+        let graph = GraphStamp {
+            generation: stamp.generation,
+            revision: stamp.revision,
+        };
+        let next = request.filter(|request| {
+            available
+                && request.stamp == stamp
+                && request.frame == ctx.cumulative_frame_nr_for(ViewportId::ROOT)
+                && request.target.index(session).is_some()
+        });
+        if let Some((target, _, _)) = self.held
+            && next.is_none_or(|request| request.target != target)
+        {
+            if let Some(track) = target.index(session)
+                && !send(control, graph, track, CENTER, ctx)
+            {
+                return;
+            }
+            self.held = None;
+        }
+        if let Some(request) = next
+            && self.held != Some((request.target, request.value, graph))
+            && let Some(track) = request.target.index(session)
+            && send(control, graph, track, request.value, ctx)
+        {
+            self.held = Some((request.target, request.value, graph));
+        }
+    }
+}
+
+fn send(control: &mut Control, graph: GraphStamp, track: usize, value: u16, ctx: &Context) -> bool {
+    if control.requested_stamp() != graph {
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        return false;
+    }
+    match control.enqueue_live_midi(
+        graph,
+        &[LiveMidiEvent::new(MidiEvent {
+            frame_offset: 0,
+            track,
+            role: 0,
+            channel: 0,
+            kind: MidiEventKind::PitchBend { value },
+        })],
+    ) {
+        Ok(()) | Err(LiveMidiSubmitError::Closed) => true,
+        Err(LiveMidiSubmitError::Full | LiveMidiSubmitError::Stale) => {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+    use ndms_project::ProjectDocument;
+
+    #[test]
+    fn pointer_bend_reaches_the_renderer_and_centers_without_updating_the_patch() {
+        let doc = ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion":39, "tracks":[{"type":1,"instrument":{"kind":6}}]
+            }))
+            .unwrap();
+        let session = ProjectSession::new(doc);
+        let track = session.track_id(0).unwrap();
+        let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let stamp = session.stamp();
+        let graph = GraphStamp {
+            generation: stamp.generation,
+            revision: stamp.revision,
+        };
+        let renderer = ndms_engine::Renderer::prepare(session.document(), 44_100).unwrap();
+        let (mut control, mut audio) = ndms_realtime::connect(renderer, graph);
+        control.play();
+        let ctx = Context::default();
+        let mut preview = VoltBendPreview::default();
+
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        let mut frame = |focused, events| {
+            let mut bounds = Rect::NOTHING;
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(280.0, 320.0))),
+                    focused,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        bounds = show(ui, &session, track, device, 2.0, false).rect;
+                    });
+                    preview.update(ctx, Some(&mut control), Some(&session), true);
+                },
+            );
+            audio.process(&mut [[0.0; 2]; 128]);
+            (bounds, control.delivered_controller(0, 128))
+        };
+
+        let (bounds, idle) = frame(true, vec![]);
+        assert!(idle.is_none());
+        let top = egui::pos2(bounds.center().x, bounds.top() + 8.0);
+        let (_, bent) = frame(true, vec![Event::PointerMoved(top), button(top, true)]);
+        assert!(bent.is_some_and(|value| value > 0.5), "{bent:?}");
+        assert_eq!(frame(false, vec![Event::WindowFocused(false)]).1, Some(0.0));
+        assert_eq!(frame(true, vec![Event::PointerMoved(top)]).1, Some(0.0));
+        assert_eq!(frame(true, vec![button(top, false)]).1, Some(0.0));
+        assert!(
+            frame(true, vec![Event::PointerMoved(top), button(top, true)])
+                .1
+                .is_some_and(|value| value > 0.5)
+        );
+        assert_eq!(frame(true, vec![button(top, false)]).1, Some(0.0));
+        assert_eq!(session.stamp(), stamp);
+    }
+}

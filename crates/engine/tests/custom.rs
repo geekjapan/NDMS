@@ -226,3 +226,74 @@ fn routing_chases_held_notes_for_custom_sources_and_midi_processors() {
         assert_eq!(after.position(), 256);
     }
 }
+
+#[test]
+fn strata_tempo_chases_custom_session_and_arrangement_voices() {
+    use ndms_engine::{EffectId, NodeId};
+
+    let mut programs = CustomPrograms::default();
+    let _voice = grant(&mut programs, 1, VOICE);
+    let _transpose = grant(&mut programs, 2, TRANSPOSE);
+    let tracks = json!([
+        {"type":0},
+        {"type":1,"volume":1,"pan":0,
+            "instrument":reference("kind",20,1,VOICE),
+            "midiEffects":[reference("kind",7,2,TRANSPOSE)],
+            "devices":[{"builtinKind":15}],
+            "sessionSlots":[{"scene":0,"lengthBeats":2,"loop":true,
+                "notes":[{"pitch":60,"start":0,"length":1.5,"velocity":1}]}]},
+        {"type":1,"volume":1,"pan":0,
+            "instrument":reference("kind",20,1,VOICE),
+            "midiClips":[{"startBeat":0,"lengthBeats":2,
+                "notes":[{"pitch":72,"start":0,"length":1,"velocity":1}]}]}
+    ]);
+    let prepare = |bpm| {
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"transport":{"bpm":bpm},"sceneCount":1,
+                "session":{"launchQuant":1},
+                "tracks":tracks
+            }))
+            .unwrap();
+        Renderer::prepare_with_custom(&doc, RATE, &programs).unwrap()
+    };
+    let mut previous = prepare(120);
+    previous.queue_slot_immediate(1, 0).unwrap();
+    let mut block = [[0.0; 2]; 128];
+    let mut tap = block;
+    for (track, pitch) in [(1, 67.0), (2, 72.0)] {
+        previous
+            .process_track_tap(&mut block, track, &mut tap)
+            .unwrap();
+        assert!((tap[64][0] - pitch / 127.0).abs() < 1e-6);
+    }
+
+    assert_eq!(previous.stop_slot(1).unwrap(), 24_000);
+    let mut replacement = prepare(60);
+    assert!(replacement.continue_strata_tempo_from(
+        &mut previous,
+        EffectId {
+            node: NodeId::Track(1),
+            slot: Some(0)
+        },
+    ));
+    assert_eq!(replacement.active_slot(1), Some(0));
+    assert_eq!(replacement.position(), 512);
+    for (track, pitch) in [(1, 67.0), (2, 72.0)] {
+        replacement
+            .process_track_tap(&mut block, track, &mut tap)
+            .unwrap();
+        assert!((tap[64][0] - pitch / 127.0).abs() < 1e-6, "track {track}");
+    }
+    let mut transitions = Vec::new();
+    replacement.process_with_session_changes(&mut vec![[0.0; 2]; 48_000], |change| {
+        transitions.push((change.track, change.scene, change.frame, change.started));
+    });
+    assert_eq!(transitions, [(1, 0, 48_000, false)]);
+    for track in [1, 2] {
+        replacement
+            .process_track_tap(&mut block, track, &mut tap)
+            .unwrap();
+        assert_eq!(tap, [[0.0; 2]; 128]);
+    }
+}

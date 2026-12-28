@@ -7,7 +7,7 @@ use ndms_assistant::{
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
 
-use crate::theme;
+use crate::{scripting::ScriptPanel, theme};
 
 mod history;
 mod local;
@@ -114,6 +114,7 @@ impl AssistantPanel {
         ui: &mut Ui,
         session: Option<&ProjectSession>,
         recording: bool,
+        scripts: Option<&ScriptPanel>,
     ) -> Option<AssistantAction> {
         if self.proposal.as_ref().is_some_and(|proposal| {
             session.is_none_or(|session| session.stamp() != proposal.edit.stamp())
@@ -171,10 +172,21 @@ impl AssistantPanel {
         } else {
             None
         };
-        if let Some(reply) = self
-            .local
-            .show(ui, self.mode, context, recording, self.history.full())
-        {
+        let script_context = if self.mode == Mode::Ask && self.local.enabled() {
+            scripts
+                .zip(session)
+                .and_then(|(scripts, session)| scripts.assistant_script_context(session))
+        } else {
+            None
+        };
+        if let Some(reply) = self.local.show(
+            ui,
+            self.mode,
+            context,
+            recording,
+            self.history.full(),
+            script_context.as_deref(),
+        ) {
             match reply {
                 local::Reply::Act(target, reply) => {
                     if let Some(session) = session {

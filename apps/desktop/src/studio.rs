@@ -100,6 +100,7 @@ pub(crate) struct StudioLaunch {
     pub(crate) meter_numerator: Option<u8>,
     pub(crate) playing: bool,
     pub(crate) recording_slots: Vec<(TrackId, usize, bool)>,
+    pub(crate) recording_midi: Vec<crate::record::live_midi::MidiTake>,
     pub(crate) joinable_tracks: Vec<TrackId>,
 }
 

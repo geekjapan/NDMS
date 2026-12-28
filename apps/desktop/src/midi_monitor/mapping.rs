@@ -3,8 +3,9 @@
 
 use std::collections::BTreeMap;
 
+use eframe::egui::Context;
 use ndms_io::{MidiEvent, MidiPortInfo};
-use ndms_session::{Command, DeviceId, LaunchSource, ProjectSession, TrackId};
+use ndms_session::{AutomationTarget, Command, DeviceId, LaunchSource, ProjectSession, TrackId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -1184,6 +1185,7 @@ fn cue_level(session: &ProjectSession) -> f64 {
 
 #[derive(Default)]
 pub(super) struct Edits {
+    latched: Vec<(AutomationTarget, f64)>,
     pub tracks: BTreeMap<(TrackId, Parameter), (f64, f64)>,
     pub master: Option<(f64, f64)>,
     cue_level: Option<(f64, f64)>,
@@ -1195,22 +1197,52 @@ pub(super) struct Edits {
 }
 
 impl Edits {
+    pub fn read_latches(&mut self, ctx: &Context, session: Option<&ProjectSession>) {
+        self.latched = session.map_or_else(Vec::new, |session| {
+            crate::record::parameters::read_latches(ctx, session.stamp())
+        });
+    }
+
+    pub fn latched_value(&self, target: AutomationTarget) -> Option<f64> {
+        self.latched
+            .iter()
+            .find_map(|&(held, value)| (held == target).then_some(value))
+    }
+
+    #[cfg(test)]
     pub fn commands(self) -> Vec<Command> {
+        self.commands_for(None)
+    }
+
+    pub fn commands_for(self, session: Option<&ProjectSession>) -> Vec<Command> {
+        let latched = &self.latched;
+        let should_send = |command: &Command, old: f64, new: f64| {
+            if !latched.is_empty()
+                && let Some((target, value)) =
+                    session.and_then(|session| session.recordable_parameter(command))
+                && let Some((_, previous)) = latched.iter().find(|(held, _)| *held == target)
+            {
+                return (previous - value).abs() > f64::EPSILON;
+            }
+            (old - new).abs() > f64::EPSILON
+        };
         self.tracks
             .into_iter()
-            .filter(|(_, (old, new))| (old - new).abs() > f64::EPSILON)
-            .filter_map(|((track, parameter), (_, new))| parameter.command(track, new))
+            .filter_map(|((track, parameter), (old, new))| {
+                let command = parameter.command(track, new)?;
+                should_send(&command, old, new).then_some(command)
+            })
             .chain(
                 self.devices
                     .into_iter()
-                    .filter(|(_, (old, new))| (old - new).abs() > f64::EPSILON)
-                    .map(
-                        |((device, index), (_, value))| Command::SetDeviceParameter {
+                    .filter_map(|((device, index), (old, value))| {
+                        let command = Command::SetDeviceParameter {
                             device,
                             index,
                             value,
-                        },
-                    ),
+                        };
+                        should_send(&command, old, value).then_some(command)
+                    }),
             )
             .chain(self.launch_mappings)
             .chain(
@@ -1220,11 +1252,10 @@ impl Edits {
                         value: new * MIDI_CUE_LEVEL_MAX,
                     }),
             )
-            .chain(
-                self.master
-                    .filter(|(old, new)| (old - new).abs() > f64::EPSILON)
-                    .map(|(_, new)| Command::SetMasterVolume { volume: new * 1.5 }),
-            )
+            .chain(self.master.and_then(|(old, new)| {
+                let command = Command::SetMasterVolume { volume: new * 1.5 };
+                should_send(&command, old, new).then_some(command)
+            }))
             .collect()
     }
 }

@@ -528,10 +528,14 @@ impl Spool {
         audio: &mut [Consumer<AudioFrame>],
         event_queues: [&mut Consumer<Event>; 3],
         rolling_bounds: Option<Range<u64>>,
-        mut preview: Option<&mut TakePreview>,
+        previews: &mut [TakePreview],
     ) -> Result<(bool, bool), RecordingError> {
         let mut wrote = false;
         let mut preview_changed = false;
+        let mut audio_preview = match previews {
+            [preview] if preview.is_audio() => Some(preview),
+            _ => None,
+        };
         for (queue, writer) in audio.iter_mut().zip(&mut self.audio) {
             let incoming = queue.slots();
             for _ in 0..incoming {
@@ -540,7 +544,7 @@ impl Spool {
                     .as_ref()
                     .is_none_or(|bounds| bounds.contains(&packet.frame))
                 {
-                    if let Some(preview) = &mut preview {
+                    if let Some(preview) = &mut audio_preview {
                         preview_changed |= preview.audio(&packet);
                     }
                     writer.write(packet)?;
@@ -560,8 +564,12 @@ impl Spool {
                     .as_ref()
                     .is_none_or(|bounds| bounds.contains(&event.frame()))
                 {
-                    if let Some(preview) = &mut preview {
-                        preview_changed |= preview.midi(event);
+                    if !previews.is_empty()
+                        && let Event::Midi { event: midi, .. } = event
+                        && let Ok(index) =
+                            previews.binary_search_by_key(&midi.track, TakePreview::track)
+                    {
+                        preview_changed |= previews[index].midi(event);
                     }
                     self.write_event(&path, WireEvent::try_from(event)?)?;
                     events_written = true;

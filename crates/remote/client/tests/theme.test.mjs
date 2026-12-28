@@ -101,3 +101,34 @@ test('Follow NDMS and Follow phone select different live themes and restore the 
   assert.deepEqual(phone(saved, false, '#p=0000').appearance(), ['dark', '#141619']);
   assert.equal(saved.has('ndms-remote-theme'), false);
 });
+
+test('A paired phone applies all user corners and locally available typeface choices across live theme switches', () => {
+  const saved = new Map([['ndms-remote-pairing', 'synthetic-pairing']]);
+  const phoneTheme = phone(saved, true);
+  phoneTheme.bind();
+  const th = {
+    night: { dark: true, font: 'Night Family', r: { card: 0, group: 1, field: 2, cell: 3, valueBar: 4, switch: 5, fine: 6 } },
+    day: { dark: false, font: 'Day Family', r: { card: 12.5, group: 8, field: 6, cell: 4, valueBar: 2, switch: 1, fine: 0 },
+      c: { Accent: '#ff9900', Warning: '#ee9900' } },
+    stock: { dark: false },
+  };
+  const corners = target => ['card', 'group', 'field', 'cell', 'value-bar', 'switch', 'fine']
+    .map(step => target.fill(`--radius-${step}`));
+  phoneTheme.receive({ on: 'night', dark: 'night', light: 'day', th });
+  assert.deepEqual(corners(phoneTheme), ['0px', '1px', '2px', '3px', '4px', '5px', '6px']);
+  assert.equal(phoneTheme.fill('--skin-font'), '"Night Family"');
+
+  phoneTheme.setDark(false);
+  phoneTheme.prefer('phone');
+  assert.deepEqual(corners(phoneTheme), ['12.5px', '8px', '6px', '4px', '2px', '1px', '0px']);
+  assert.equal(phoneTheme.fill('--skin-font'), '"Day Family"');
+  assert.equal(phoneTheme.fill('--accent'), '#ff9900');
+  assert.equal(phoneTheme.fill('--ready-ink'), '#16171a');
+  assert.equal(phoneTheme.fill('--warning'), '#16171a');
+  assert.deepEqual(corners(phone(saved, false)), corners(phoneTheme));
+
+  phoneTheme.prefer('host');
+  phoneTheme.receive({ on: 'stock', dark: 'night', light: 'stock', th });
+  assert.deepEqual(corners(phoneTheme), ['9px', '7px', '6px', '5px', '4px', '3px', '2px']);
+  assert.equal(phoneTheme.fill('--skin-font'), 'Geist');
+});

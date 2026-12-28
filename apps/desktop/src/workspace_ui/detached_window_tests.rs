@@ -443,11 +443,31 @@ fn detached_mixer_and_piano_roll_show_the_shared_transport_while_playing() {
         std::thread::sleep(Duration::from_millis(5));
     }
 
+    let press_space = |ui: &mut DesktopWindows, modifiers| {
+        let down = key(Key::Space, modifiers);
+        let mut up = down.clone();
+        if let Event::Key { pressed, .. } = &mut up {
+            *pressed = false;
+        }
+        ui.frame(raw(mixer_id(), true, vec![down]));
+        ui.frame(raw(mixer_id(), true, vec![up]));
+    };
     ui.control(mixer_id(), "Dock mixer", AccessAction::Focus, None);
-    ui.shortcut(mixer_id(), Key::Space, Modifiers::NONE);
+    press_space(&mut ui, Modifiers::SHIFT);
     assert!(ui.root.viewport_output.contains_key(&mixer_id()));
     assert!(!ui.app.playback.playing);
     assert!(ui.app.playback.beat > 0.2);
+    let paused = ui.app.playback.beat;
+    press_space(&mut ui, Modifiers::NONE);
+    assert!(
+        ui.app.playback.playing,
+        "ready={}, error={:?}",
+        ui.app.play_ready(),
+        ui.app.playback.error
+    );
+    press_space(&mut ui, Modifiers::NONE);
+    assert!(!ui.app.playback.playing);
+    assert_eq!(ui.app.playback.beat, paused);
 
     ui.shortcut(clip_id(), Key::Enter, Modifiers::NONE);
     assert_eq!(

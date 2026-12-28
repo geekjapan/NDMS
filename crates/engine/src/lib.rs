@@ -91,6 +91,9 @@ pub use ndms_mixer::{
     },
 };
 use ndms_mixer::{Mixer, MixerError};
+
+/// Upper bound for authored Master volume and transient Master fader touches.
+pub const MAX_MASTER_VOLUME: f64 = 4.0;
 #[cfg(any(
     unix,
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
@@ -1398,8 +1401,12 @@ impl Renderer {
 
     /// Position a newly installed graph without clearing Scope rings carried forward.
     pub fn seek_for_graph_install(&mut self, frame: u64) {
+        self.seek_for_graph_install_with_phase((frame, 0.0));
+    }
+
+    fn seek_for_graph_install_with_phase(&mut self, position: (u64, f64)) {
         self.preview_frame = None;
-        self.seek_inner((frame, 0.0), false, false, false, |_| {});
+        self.seek_inner(position, false, false, false, |_| {});
     }
 
     pub fn seek_with_session_changes(&mut self, frame: u64, emit: impl FnMut(SessionTransition)) {
@@ -1921,6 +1928,48 @@ impl Renderer {
             }
         }
         Ok(())
+    }
+
+    fn strata_tempo_position(&self, previous: &Self) -> (u64, f64) {
+        let sample = self.tempo.seconds_at(previous.session_beat()) * self.sample_rate;
+        let frame = sample.round();
+        (frame as u64, sample - frame)
+    }
+
+    /// Request the active Session pages on the replacement's clock without waiting for disk.
+    pub fn strata_tempo_session_pages_ready(&self, previous: &Self) -> bool {
+        let (Some(streams), Some(tracks), Some(next), Some(old)) = (
+            &self.streams,
+            &self.session_audio,
+            &self.midi,
+            &previous.midi,
+        ) else {
+            return true;
+        };
+        if streams.check_status().is_err() || !old.uses_player() {
+            return true;
+        }
+
+        let position = self.strata_tempo_position(previous);
+        let mut ready = true;
+        for (track, slots) in tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, slots)| !slots.is_empty())
+        {
+            if let Some((scene, local_frame)) =
+                old.player
+                    .active_audio_slot_at_tempo(&old.timeline, &next.player, position, track)
+                && let Ok(index) = slots.binary_search_by_key(&scene, |slot| slot.scene)
+                && let Some((pages, window)) = slots[index]
+                    .clip
+                    .stream_window(local_frame..local_frame.saturating_add(MIX_FRAMES as u64))
+            {
+                pages.request(window, false);
+                ready &= (window.first..=window.last).all(|page| pages.resident(page));
+            }
+        }
+        ready
     }
 
     /// Block on the control thread until the next internal block's exact pages

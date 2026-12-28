@@ -294,6 +294,17 @@ impl Source {
         ))
     }
 
+    pub(super) fn preview_sample(&self, rate: u32) -> Option<i128> {
+        let clock = self.clock()?;
+        let elapsed =
+            ndms_io::midi_host_delta_frames(clock.host_time, ndms_io::midi_host_time(), rate)
+                .ok()?;
+        Some(
+            i128::from(clock.frame) + i128::from(elapsed.max(0))
+                - i128::from(self.arrangement_lead_in.unwrap_or(0)),
+        )
+    }
+
     pub(super) fn poll(
         &mut self,
         status: Option<InputStatus>,

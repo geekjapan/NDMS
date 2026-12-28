@@ -12,6 +12,22 @@ use super::Playback;
 use super::{HostedBinding, HostedEffect, HostedOwner, PluginInfo, resolve_consent, same_binary};
 
 impl Playback {
+    pub(crate) fn apply_effect_parameter_previews(
+        &mut self,
+        session: &ProjectSession,
+        touches: &[(ndms_engine::EffectId, u32, f32)],
+    ) {
+        if let Some(output) = &mut self.output {
+            let control = output.control();
+            // A committed gesture can keep sounding on the old graph until its edit arrives.
+            if !control.preview_effect_parameters(super::stamp(session), touches)
+                && self.pending.is_none()
+            {
+                control.clear_effect_parameter_previews();
+            }
+        }
+    }
+
     pub(crate) fn mcp_hosted_automation(
         &self,
         session: &ProjectSession,
@@ -293,6 +309,107 @@ mod tests {
                 .session
                 .has_automation_overrides()
         );
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        all(windows, target_pointer_width = "64")
+    ))]
+    #[test]
+    fn f1022_controller_utility_gain_is_audible_before_stop_and_clears_on_seek() {
+        use std::time::{Duration, Instant};
+
+        let ctx = eframe::egui::Context::default();
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39, "transport": {"bpm": 120},
+                "tracks": [{
+                    "type": 1, "instrument": {"kind": 0},
+                    "devices": [{"builtinKind": 4}],
+                    "midiClips": [{"startBeat": 0, "lengthBeats": 24, "notes": [
+                        {"pitch": 60, "start": 0, "length": 24, "velocity": 0.75}
+                    ]}]
+                }]
+            }))
+            .unwrap();
+        let before = doc.manifest().clone();
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(doc, &ctx, false));
+        let session = &app.workspace.as_ref().unwrap().session;
+        let device = session
+            .device_id_at_track_index(0, ndms_session::DeviceKind::Audio, 0)
+            .unwrap();
+        app.playback
+            .prepare_test_output(&ctx, session, Some(8.0))
+            .unwrap();
+
+        use super::super::{stamp, tempo_recording_tests::await_clock};
+        await_clock(&mut app, &ctx, |state| state.playing);
+        assert!(app.playback.beat >= 8.0);
+        let measure = |app: &mut Desktop| {
+            let mut capture = app
+                .playback
+                .capture_test_master(&app.workspace.as_ref().unwrap().session);
+            let mut frames = [[0.0; 2]; 8192];
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while capture.available_frames() < frames.len() {
+                assert_eq!(capture.fault(), None);
+                assert!(
+                    Instant::now() < deadline,
+                    "silent graph did not render to the master"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            capture.seal();
+            assert_eq!(capture.read(&mut frames), frames.len());
+            frames[6144..]
+                .iter()
+                .flatten()
+                .map(|sample| sample.abs())
+                .fold(0.0_f32, f32::max)
+        };
+        let original = measure(&mut app);
+        assert!(original > 1e-3);
+        app.dispatch(Action::ToggleTempoRecording, &ctx);
+        app.dispatch(
+            Action::ControllerCommands(vec![Command::SetDeviceParameter {
+                device,
+                index: 0,
+                value: -24.0,
+            }]),
+            &ctx,
+        );
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.document().manifest(), &before);
+        assert!(!session.can_undo());
+        app.playback.apply_effect_parameter_previews(
+            session,
+            &app.parameter_recording.effect_previews(session),
+        );
+        let quiet = measure(&mut app);
+        assert!(
+            quiet > 0.0 && quiet < original * 0.1,
+            "{original} -> {quiet}"
+        );
+
+        app.dispatch(Action::Seek(1.0), &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert!(session.can_undo());
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["automation"][0]["points"][1]["value"],
+            -24.0
+        );
+        let target = stamp(session);
+        await_clock(&mut app, &ctx, |state| {
+            state.playing && state.stamp == target
+        });
+        let restored = measure(&mut app);
+        assert!(restored > quiet * 10.0, "{quiet} -> {restored}");
+        app.dispatch(Action::Undo, &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.document().manifest(), &before);
+        assert!(!session.can_undo());
     }
 
     #[cfg(target_os = "macos")]

@@ -761,13 +761,17 @@ impl Capture {
             });
             let clock = Arc::clone(&timing);
             create_journal_root(root)?;
-            let (stream, recorder) =
-                ndms_recording::open_rolling(root, config, origin.manual_bpm, move || {
+            let (stream, recorder) = ndms_recording::open_arrangement_with_midi_previews(
+                root,
+                config,
+                origin.manual_bpm,
+                Some(Box::new(move || {
                     clock.boundary().map(|boundary| {
                         boundary.map(|(_, span)| span).map_err(RecordingError::Data)
                     })
-                })
-                .map_err(|error| error.to_string())?;
+                })),
+            )
+            .map_err(|error| error.to_string())?;
             (
                 stream,
                 recorder,
@@ -783,7 +787,14 @@ impl Capture {
                 ndms_recording::open_with_take_preview(root, config, origin.manual_bpm)
                     .map_err(|error| error.to_string())?
             } else {
-                open(root, config, origin.manual_bpm)?
+                create_journal_root(root)?;
+                ndms_recording::open_arrangement_with_midi_previews(
+                    root,
+                    config,
+                    origin.manual_bpm,
+                    None,
+                )
+                .map_err(|error| error.to_string())?
             };
             (stream, recorder, None)
         };
@@ -945,6 +956,77 @@ impl Capture {
             }),
             monitoring: false,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn synthetic_midi_preview(
+        root: &Path,
+        session: &ProjectSession,
+        span: Range,
+        tracks: &[usize],
+        arrangement: bool,
+    ) -> (Self, ndms_recording::MidiInput) {
+        let origin = Origin::from_session(session);
+        let rate = 48_000;
+        let config = RecordingConfig {
+            generation: origin.stamp.generation,
+            sample_rate: rate,
+            start_frame: span.start,
+            punch_in: span.punch_in,
+            punch_out: span.punch_out,
+            loop_frames: span.loop_frames,
+            project_loop: span.project_loop,
+            audio_queue_frames: 0,
+            event_queue_capacity: 16,
+            audio: Vec::new(),
+            midi: tracks
+                .iter()
+                .map(|&track| MidiRoute {
+                    track,
+                    mode: MidiMode::Overdub,
+                })
+                .collect(),
+            session_slots: false,
+        };
+        let (stream, recorder) = if arrangement {
+            ndms_recording::open_arrangement_with_midi_previews(
+                root,
+                config,
+                origin.manual_bpm,
+                None,
+            )
+        } else {
+            ndms_recording::open_with_take_preview(root, config, origin.manual_bpm)
+        }
+        .unwrap();
+        (
+            Self {
+                origin,
+                recorder,
+                input: None,
+                bus: None,
+                #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+                midi: None,
+                rate,
+                now: span.start,
+                span,
+                arrangement_beat: arrangement.then_some(0.0),
+                count_in: None,
+                count_in_waiting: false,
+                rolling: None,
+                delay: 0,
+                stop: None,
+                report: CaptureReport::default(),
+                session: None,
+                monitoring: false,
+            },
+            stream.midi,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn preview_test_clock(&mut self, now: u64) {
+        self.now = now;
     }
 
     #[cfg(test)]
@@ -1224,6 +1306,46 @@ impl Capture {
 
     pub(super) fn take_preview(&self) -> Option<(ndms_recording::TakePreview, u64)> {
         Some((self.recorder.take_preview()?, self.now))
+    }
+
+    pub(super) fn arrangement_midi_previews(
+        &self,
+        session: &ProjectSession,
+        tempo: &TempoMap,
+    ) -> Vec<super::live_midi::MidiTake> {
+        use super::live_midi::MidiTake;
+
+        if self.arrangement_beat().is_none()
+            || self.stopping()
+            || self.origin.stamp != session.stamp()
+        {
+            return Vec::new();
+        }
+        let Some(previews) = self.recorder.take_previews() else {
+            return Vec::new();
+        };
+        let now = i128::from(self.now);
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        let now = if self.count_in_waiting {
+            self.midi
+                .as_ref()
+                .and_then(|midi| midi.preview_sample(self.rate))
+                .unwrap_or(now)
+        } else {
+            now
+        };
+        if self.awaiting_punch() {
+            return Vec::new();
+        }
+        previews
+            .into_iter()
+            .filter_map(|preview| {
+                let track = session.track_id(preview.track())?;
+                Some(MidiTake::arrangement(
+                    track, &preview, self.span, now, self.rate, tempo,
+                ))
+            })
+            .collect()
     }
 
     pub(super) fn elapsed(&self) -> f64 {

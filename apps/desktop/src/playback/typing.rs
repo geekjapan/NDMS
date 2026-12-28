@@ -6,7 +6,7 @@ use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_realtime::{Control, GraphStamp, LiveMidiSubmitError};
 
 use super::{array, stamp};
-use crate::{Desktop, focused_text};
+use crate::{Desktop, devices_editor::VoltBendPreview, focused_text};
 
 mod gamepad;
 
@@ -76,6 +76,7 @@ pub(super) struct Typing {
     stamp: Option<GraphStamp>,
     armed: Vec<usize>,
     audition: Option<(usize, u8)>,
+    volt_bend: VoltBendPreview,
     keys: Option<[Option<Key>; PIANO_KEYS]>,
     holds: [[Option<u8>; PIANO_KEYS]; 3],
     detached_viewport: Option<ViewportId>,
@@ -90,6 +91,7 @@ impl Default for Typing {
             stamp: None,
             armed: Vec::new(),
             audition: None,
+            volt_bend: VoltBendPreview::default(),
             keys: None,
             holds: [[None; PIANO_KEYS]; 3],
             detached_viewport: None,
@@ -135,11 +137,17 @@ impl Typing {
         row_track: Option<usize>,
         pitch: u8,
         down: bool,
+        audition_velocity: Option<f32>,
     ) -> Result<(), LiveMidiSubmitError> {
         let (Some(control), Some(graph)) = (control, self.stamp) else {
             return Ok(());
         };
-        let kind = self.note_kind(row_track, pitch, down);
+        let mut kind = self.note_kind(row_track, pitch, down);
+        if let (MidiEventKind::NoteOn { velocity, .. }, Some(value)) =
+            (&mut kind, audition_velocity)
+        {
+            *velocity = value;
+        }
         let tracks = row_track
             .as_ref()
             .map_or(self.armed.as_slice(), std::slice::from_ref);
@@ -210,17 +218,17 @@ impl Typing {
     fn audition(
         &mut self,
         mut control: Option<&mut Control>,
-        pressed: Option<(usize, u8)>,
+        pressed: Option<(usize, u8, f32)>,
     ) -> Result<(), LiveMidiSubmitError> {
-        if self.audition == pressed {
+        if self.audition == pressed.map(|(track, pitch, _)| (track, pitch)) {
             return Ok(());
         }
         if let Some((track, pitch)) = self.audition.take() {
-            self.send(control.as_deref_mut(), Some(track), pitch, false)?;
+            self.send(control.as_deref_mut(), Some(track), pitch, false, None)?;
         }
-        if let Some((track, pitch)) = pressed {
-            self.send(control, Some(track), pitch, true)?;
-            self.audition = pressed;
+        if let Some((track, pitch, velocity)) = pressed {
+            self.send(control, Some(track), pitch, true, Some(velocity))?;
+            self.audition = Some((track, pitch));
         }
         Ok(())
     }
@@ -237,7 +245,7 @@ impl Typing {
                 && pitch != CONTROL
                 && !self.pitch_held(pitch)
             {
-                self.send(control, None, pitch, false)?;
+                self.send(control, None, pitch, false, None)?;
             }
             return Ok(());
         }
@@ -264,7 +272,7 @@ impl Typing {
             note => {
                 let pitch = (60 + self.octave * 12 + note as i8) as u8;
                 if !self.pitch_held(pitch) {
-                    self.send(control, None, pitch, true)?;
+                    self.send(control, None, pitch, true, None)?;
                 }
                 pitch
             }
@@ -318,7 +326,10 @@ impl Desktop {
         let audition = self.workspace.as_mut().and_then(|w| {
             let pattern = w.editor.take_pattern_audition();
             let drum = crate::devices_editor::take_drum_audition(ctx, &w.session);
-            drum.or(pattern)
+            let mosaic = crate::devices_editor::take_mosaic_audition(ctx, &w.session);
+            mosaic
+                .map(|(track, pitch)| (track, pitch, 0.75))
+                .or_else(|| drum.or(pattern).map(|(track, pitch)| (track, pitch, 1.0)))
         });
         let available = self.workspace.is_some()
             && !self.exit_approved
@@ -441,6 +452,12 @@ impl Desktop {
         ) {
             self.playback.error = Some(format!("Note audition was dropped. {error}"));
         }
+        typing.volt_bend.update(
+            ctx,
+            output.control.as_deref_mut(),
+            self.workspace.as_ref().map(|workspace| &workspace.session),
+            keyboard_available && ready.is_some(),
+        );
         let claims = keys.map(|key| key.map(typing_key_token));
         let editor = self.device_editor.editor_input(
             ctx,
@@ -506,6 +523,7 @@ impl Desktop {
         }
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         if !commands.is_empty() && !self.recording.busy() {
+            let commands = self.controller_parameter_commands(commands);
             let before = self.workspace.as_ref().map(|w| stamp(&w.session));
             self.edit_with_routing(ctx, true, |session| {
                 session.apply_manual(session.stamp(), &commands)
@@ -591,19 +609,25 @@ mod tests {
     fn pattern_auditions_one_unarmed_track_and_releases_independently() {
         let (mut typing, session, mut control, mut audio) = setup();
         let graph = stamp(&session);
-        typing.audition(Some(&mut control), Some((0, 60))).unwrap();
+        typing
+            .audition(Some(&mut control), Some((0, 60, 1.0)))
+            .unwrap();
         assert!(peak(&mut audio, 5) > 1e-3);
         assert_eq!(control.pressed_pitches(graph, 0), 1 << 60);
         assert_eq!(control.pressed_pitches(graph, 1), 0);
         typing.key(Some(&mut control), LOCAL, 0, true).unwrap();
-        typing.audition(Some(&mut control), Some((1, 60))).unwrap();
+        typing
+            .audition(Some(&mut control), Some((1, 60, 1.0)))
+            .unwrap();
         peak(&mut audio, 5);
         assert_eq!(control.pressed_pitches(graph, 0), 0);
         typing.audition(Some(&mut control), None).unwrap();
         assert!(peak(&mut audio, 1300) > 1e-3);
         assert_eq!(control.pressed_pitches(graph, 1), 1 << 60);
         typing.release(Some(&mut control), LOCAL);
-        typing.audition(Some(&mut control), Some((0, 72))).unwrap();
+        typing
+            .audition(Some(&mut control), Some((0, 72, 1.0)))
+            .unwrap();
         let keys = typing.keys.unwrap();
         typing.bind(Some(&mut control), None, keys);
         assert!(peak(&mut audio, 1300) < 1e-6);

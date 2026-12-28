@@ -28,6 +28,17 @@ pub enum BuiltinDeviceOutcome {
 }
 
 impl Renderer {
+    pub fn has_strata(&self, effect: EffectId) -> bool {
+        self.effects.effect_kind_id(effect) == Some("strata")
+    }
+
+    /// Keep the running loop across a prepared tempo-only graph change.
+    pub fn continue_strata_from(&mut self, previous: &mut Self, effect: EffectId) {
+        if self.sample_rate() == previous.sample_rate() {
+            self.effects.continue_strata(&mut previous.effects, effect);
+        }
+    }
+
     /// Apply to the prepared built-in on the audio owner, without routing through a plug-in.
     pub fn run_builtin_device_action(
         &mut self,

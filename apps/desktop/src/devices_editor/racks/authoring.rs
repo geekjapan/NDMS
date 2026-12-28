@@ -6,6 +6,7 @@ use eframe::egui::{self, Ui};
 use ndms_racks::{Chain, RackKind, RackState};
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stamp, TrackId};
 
+use crate::browser::device_drop::{self, RackPlacement, RackTarget};
 use crate::{mixer, theme};
 
 use super::super::{Card, array, available_devices, device_name, sidechain};
@@ -93,6 +94,37 @@ pub(super) struct RackEditor<'a> {
 impl<'a> RackEditor<'a> {
     pub(super) fn device(&self) -> DeviceId {
         self.rack
+    }
+
+    pub(super) fn clipboard_context(
+        &mut self,
+    ) -> (&ProjectSession, Option<usize>, &mut Vec<Command>) {
+        (self.session, self.outer_chain, self.commands)
+    }
+
+    pub(super) fn browser_drop(
+        &self,
+        ui: &Ui,
+        rect: egui::Rect,
+        kind: RackKind,
+        placement: RackPlacement,
+    ) {
+        device_drop::drop_on(
+            ui,
+            rect,
+            self.session,
+            device_drop::Target::Rack {
+                track: self.track,
+                rack: RackTarget {
+                    device: self.rack,
+                    outer_chain: self.outer_chain,
+                    kind,
+                    placement,
+                },
+            },
+            None,
+            None,
+        );
     }
 
     pub(super) fn new(
@@ -223,6 +255,17 @@ impl<'a> RackEditor<'a> {
         }
     }
 
+    pub(super) fn apply_checked(&mut self, ui: &Ui, edit: RackEdit) -> bool {
+        let command = self.command(edit);
+        crate::devices_editor::clipboard::apply(
+            ui,
+            self.session,
+            self.commands,
+            vec![command],
+            None,
+        )
+    }
+
     pub(super) fn apply(&mut self, edit: RackEdit) {
         self.commands.push(self.command(edit));
     }
@@ -289,8 +332,16 @@ impl RackControls {
                         chains.len() < chain_limit(self.kind),
                         egui::Button::new("Add chain"),
                     )
-                    .on_disabled_hover_text("Rack chain capacity reached.")
-                    .clicked();
+                    .on_disabled_hover_text("Rack chain capacity reached.");
+                if add.enabled() {
+                    edit.browser_drop(
+                        ui,
+                        add.rect,
+                        self.kind,
+                        RackPlacement::NewChain { pad: None },
+                    );
+                }
+                let add = add.clicked();
                 let title = if self.kind == RackKind::Audio {
                     "Select ranges"
                 } else {

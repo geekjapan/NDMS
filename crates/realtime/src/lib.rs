@@ -5,6 +5,7 @@
 mod bus_capture;
 mod click;
 mod count_in;
+mod effect_preview;
 mod live_midi;
 mod midi_preview;
 mod mix;
@@ -32,6 +33,7 @@ pub use session::{
 };
 
 const GRAPH_QUEUE_CAPACITY: usize = 4;
+const STRATA_PAGE_WAIT_BLOCKS: u8 = 32;
 const SCRATCH_FRAMES: usize = 128;
 
 /// Project generation and revision, ordered by generation first.
@@ -94,12 +96,17 @@ struct Graph {
     position: GraphPosition,
     external_routes_from: Option<GraphStamp>,
     previews: Arc<mix::Previews>,
+    effect_previews: Arc<effect_preview::Previews>,
 }
 
 #[derive(Clone, Copy)]
 enum GraphPosition {
     Sample,
     Beat,
+    StrataTempo {
+        source_renderer: GraphStamp,
+        effect: ndms_engine::EffectId,
+    },
     Session,
     SessionSlotLength((usize, usize)),
     Routing,
@@ -463,6 +470,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
     let (live_control, live_audio) = live_midi::connect(&renderer);
     let (preview_control, preview_audio) = midi_preview::connect();
     let (mix, previews) = mix::connect(&renderer);
+    let (effect_preview, effect_previews) = effect_preview::connect(&renderer);
     let graph = Graph {
         stamp,
         render_stamp: stamp,
@@ -470,6 +478,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
         position: GraphPosition::Sample,
         external_routes_from: None,
         previews,
+        effect_previews,
     };
     let snapshot = graph.snapshot([0.0; 2], false, false, 0);
     let (session_control, session_audio) = session::connect();
@@ -508,6 +517,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             live: live_control,
             midi_preview: preview_control,
             mix,
+            effect_preview,
             shared: Arc::clone(&shared),
             intent,
             rejected: 0,
@@ -524,6 +534,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             live: live_audio,
             midi_preview: preview_audio,
             active: Some(Box::new(graph)),
+            strata_page_wait: 0,
             shared,
             seek_version: 0,
             stop_version: 0,
@@ -546,6 +557,7 @@ pub struct Control {
     live: live_midi::LiveControl,
     midi_preview: midi_preview::Control,
     mix: mix::Writer,
+    effect_preview: effect_preview::Writer,
     shared: Arc<Shared>,
     intent: Intent,
     rejected: u64,
@@ -628,6 +640,27 @@ impl Control {
         self.mix.replace(&[]);
     }
 
+    /// Replace the built-in insert touches on this exact playing graph.
+    /// Unknown controls and out-of-range values are ignored.
+    pub fn preview_effect_parameters(
+        &mut self,
+        stamp: GraphStamp,
+        values: &[(ndms_engine::EffectId, u32, f32)],
+    ) -> bool {
+        if stamp != self.intent.stamp
+            || !self.intent.playing
+            || !self.shared.accepting_graphs.load(Acquire)
+        {
+            return false;
+        }
+        self.effect_preview.replace(values);
+        true
+    }
+
+    pub fn clear_effect_parameter_previews(&mut self) {
+        self.effect_preview.replace(&[]);
+    }
+
     /// Preview Arrangement MIDI on the current graph without publishing a project revision.
     pub fn preview_midi(
         &mut self,
@@ -673,6 +706,32 @@ impl Control {
         self.publish_graph(stamp, renderer, GraphPosition::Beat)
     }
 
+    /// Install a tempo-only edit while continuing Session and the current Strata inserts.
+    pub fn publish_strata_tempo(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+        source: GraphStamp,
+        effect: ndms_engine::EffectId,
+    ) -> Result<(), PublishError> {
+        if source != self.intent.stamp
+            || source != self.snapshot().stamp
+            || source.generation != stamp.generation
+            || source.revision.checked_add(1) != Some(stamp.revision)
+            || !renderer.has_strata(effect)
+        {
+            return Err(PublishError::Stale);
+        }
+        self.publish_graph(
+            stamp,
+            renderer,
+            GraphPosition::StrataTempo {
+                source_renderer: self.intent.render_stamp(),
+                effect,
+            },
+        )
+    }
+
     /// Mute, solo, and articulation map edits preserve the active Session phase at the graph boundary.
     pub fn publish_session_gates(
         &mut self,
@@ -709,6 +768,7 @@ impl Control {
         {
             return Err(PublishError::Stale);
         }
+        self.clear_effect_parameter_previews();
         self.intent.stamp = stamp;
         self.shared.intent.write(self.intent.words());
         Ok(())
@@ -768,6 +828,7 @@ impl Control {
             Err(PublishError::SampleRateMismatch)
         } else if let Ok(slot) = self.pending.write_chunk_uninit(1) {
             let (mix, previews) = mix::connect(&renderer);
+            let (effect_preview, effect_previews) = effect_preview::connect(&renderer);
             slot.fill_from_iter([Box::new(Graph {
                 stamp,
                 render_stamp: stamp,
@@ -775,8 +836,10 @@ impl Control {
                 position,
                 external_routes_from: None,
                 previews,
+                effect_previews,
             })]);
             self.mix = mix;
+            self.effect_preview = effect_preview;
             Ok(())
         } else {
             Err(PublishError::Full)
@@ -1015,6 +1078,7 @@ impl Control {
     }
 
     fn set_seek(&mut self, position: SeekPosition) {
+        self.clear_effect_parameter_previews();
         if self.count_in_pending() {
             self.intent.playing = false;
         }
@@ -1399,6 +1463,7 @@ pub struct AudioEndpoint {
     live: live_midi::LiveAudio,
     midi_preview: midi_preview::Audio,
     active: Option<Box<Graph>>,
+    strata_page_wait: u8,
     shared: Arc<Shared>,
     seek_version: u64,
     stop_version: u64,
@@ -1567,14 +1632,32 @@ impl AudioEndpoint {
             if self.retired.slots() <= 2 {
                 break;
             }
+            // A cold incoming Session slot can be paged in while the current graph plays.
+            if self.strata_page_wait < STRATA_PAGE_WAIT_BLOCKS
+                && self.pending.slots() == 1
+                && self.pending.peek().is_ok_and(|graph| {
+                    let current = self.active.as_ref().expect("active graph");
+                    matches!(graph.position, GraphPosition::StrataTempo { source_renderer, effect }
+                        if source_renderer == current.render_stamp
+                            && current.renderer.has_strata(effect))
+                        && !graph
+                            .renderer
+                            .strata_tempo_session_pages_ready(&current.renderer)
+                })
+            {
+                self.strata_page_wait += 1;
+                break;
+            }
             let Ok(slot) = self.retired.write_chunk_uninit(1) else {
                 break;
             };
             let Ok(mut graph) = self.pending.pop() else {
                 break;
             };
+            self.strata_page_wait = 0;
             let current = self.active.as_mut().expect("active graph");
             self.midi_preview.restore(&mut current.renderer);
+            current.renderer.clear_effect_parameter_previews();
             let outgoing_position = current.renderer.position();
             let same_generation = current.stamp.generation == graph.stamp.generation;
             let continued_session = same_generation
@@ -1591,7 +1674,10 @@ impl AudioEndpoint {
                     _ => false,
                 };
             let position = if same_generation {
-                if matches!(graph.position, GraphPosition::Beat) {
+                if matches!(
+                    graph.position,
+                    GraphPosition::Beat | GraphPosition::StrataTempo { .. }
+                ) {
                     graph
                         .renderer
                         .arrangement_frame_at(current.renderer.session_beat())
@@ -1636,6 +1722,20 @@ impl AudioEndpoint {
                             }
                         }),
                     )),
+                    GraphPosition::StrataTempo {
+                        source_renderer,
+                        effect,
+                    } => Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                        || {
+                            if current.render_stamp != source_renderer
+                                || !graph
+                                    .renderer
+                                    .continue_strata_tempo_from(&mut current.renderer, effect)
+                            {
+                                graph.renderer.seek_for_graph_install(position);
+                            }
+                        },
+                    ))),
                     GraphPosition::ExternalRoutes => Some(std::panic::catch_unwind(
                         std::panic::AssertUnwindSafe(|| {
                             if graph
@@ -1742,6 +1842,9 @@ impl AudioEndpoint {
             self.playing = false;
         }
 
+        if let Some(graph) = &mut self.active {
+            graph.effect_previews.apply(&mut graph.renderer);
+        }
         self.bus.refresh(render_stamp, intent, self.playing);
         self.click.sync(
             active.generation,

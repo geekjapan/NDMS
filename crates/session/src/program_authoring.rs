@@ -42,6 +42,41 @@ pub struct ScriptAsset {
 
 pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), SessionError> {
     match command {
+        Command::InsertCustomDevice {
+            track,
+            kind,
+            index,
+            source,
+            samples,
+        } => {
+            let builtin = match kind {
+                DeviceKind::Audio => 28,
+                DeviceKind::Midi => 7,
+                DeviceKind::Instrument => 20,
+            };
+            let track = if let Some(track) = track {
+                let track = edit.track_index(*track)?;
+                let frozen = &edit.manifest["tracks"][track]["frozenState"];
+                if !frozen.is_null() && frozen != "" {
+                    return Err(SessionError::InvalidEdit("select an unfrozen track"));
+                }
+                device::insert(edit, track, *kind, builtin, *index)?;
+                track
+            } else if *kind == DeviceKind::Instrument && *index == 0 {
+                crate::track_authoring::instrument(edit, builtin as u32, None)?;
+                edit.ids.0.len() - 1
+            } else {
+                return Err(SessionError::InvalidEdit(
+                    "select a track to insert a custom effect",
+                ));
+            };
+            let device = edit.ids.0[track].devices(*kind)[*index];
+            set_device_source(edit, device, source)?;
+            for (slot, wav) in samples {
+                sample::set(edit, device, *slot, Some(wav))?;
+            }
+            Ok(())
+        }
         Command::SetCustomDeviceSource { device, source } => {
             set_device_source(edit, *device, source)
         }

@@ -2,9 +2,11 @@
 
 mod capture;
 pub(crate) mod input_setup;
+pub(crate) mod live_midi;
 mod mcp;
 mod retry;
 pub(crate) use capture::{hardware_channels, midi_source_uid};
+pub(crate) mod parameters;
 mod slot;
 pub(crate) mod tempo;
 pub(crate) use slot::RemoteSlotTake;

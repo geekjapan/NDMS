@@ -176,7 +176,10 @@ impl<'a> Owner<'a> {
                     AutomationTarget::Volume { track }
                 }),
                 "Volume".to_owned(),
-                [0., 2.],
+                [
+                    0.,
+                    self.track.map_or(ndms_engine::MAX_MASTER_VOLUME, |_| 2.),
+                ],
                 self.track.map_or_else(
                     || {
                         self.session.document().manifest()["transport"]["masterVolume"]

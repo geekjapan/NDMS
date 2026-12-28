@@ -33,7 +33,9 @@ fn public_script_error(error: ScriptError) -> String {
     match error {
         ScriptError::Session(_) => "The project could not apply the requested changes.".into(),
         ScriptError::Host(_) | ScriptError::Protocol(_) => "User tool worker failed.".into(),
-        ScriptError::Rejected(_) => "The script rejected the request.".into(),
+        ScriptError::Rejected(_) | ScriptError::Source(_) => {
+            "The script rejected the request.".into()
+        }
         ScriptError::Unapproved(_) | ScriptError::Revoked(_) => "Script approval required.".into(),
         ScriptError::Cancelled | ScriptError::Timeout | ScriptError::Input(_) => error.to_string(),
     }

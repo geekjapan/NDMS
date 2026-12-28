@@ -110,8 +110,9 @@ pub(super) fn show(
             if let Some((index, original)) = parameter(id) {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(label);
-                    let (changed, response) =
-                        mixer::number_response(ui, original, 0.0..=1.0, 0.004, 3, label);
+                    let (changed, response, touch) =
+                        mixer::number_response_with_touch(ui, original, 0.0..=1.0, 0.004, 3, label);
+                    super::parameters::record_touch(ui, card, chain, index, touch);
                     super::parameters::instrument_control(ui, &response, card, chain, index);
                     if let Some(value) = changed {
                         commands.push(edit_parameter(index, value));

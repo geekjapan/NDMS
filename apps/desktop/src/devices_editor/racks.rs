@@ -18,6 +18,7 @@ use super::{
 use crate::theme;
 
 mod authoring;
+mod child_interaction;
 pub(crate) use authoring::drum::take_audition as take_drum_audition;
 use authoring::{ChainControls, ConfirmRackEdit, RackControls, RackEditor};
 
@@ -158,6 +159,7 @@ impl RackInspector {
                     &surface,
                 );
                 let mut open = None;
+                super::clipboard::show_notice(ui, chain.session);
                 nested.show(
                     ui,
                     &mut root.nested(outer_chain),
@@ -242,6 +244,7 @@ struct ChildDetails {
     may_activate: bool,
     sidechain_kind: Option<i32>,
     can_detach: bool,
+    can_copy: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -328,6 +331,20 @@ impl RackDetails {
                     );
                     self.show_children(ui, index, edit, outer_chain, dock, open);
                 });
+            child_interaction::chain_row(
+                ui,
+                &header.header_response,
+                self.controls.kind,
+                chain,
+                index,
+                edit,
+            );
+            edit.browser_drop(
+                ui,
+                header.header_response.rect,
+                self.controls.kind,
+                crate::browser::device_drop::RackPlacement::Chain(index),
+            );
             if self.controls.kind == RackKind::Instrument && chain.controls.instrument == 1 {
                 crate::browser::ClipSample::drop_on(
                     ui,
@@ -356,7 +373,7 @@ impl RackDetails {
                     ui.add(egui::Label::new(theme::secondary(&child.name)).wrap());
                     return;
                 };
-                ui.collapsing(collapse_title(ui, &child.name), |ui| {
+                let mut body = |ui: &mut Ui, edit: &mut RackEditor<'_>| {
                     let target = WindowChild::Rack {
                         outer_chain,
                         chain: index,
@@ -393,7 +410,21 @@ impl RackDetails {
                     if let Some(nested) = &child.rack {
                         nested.show(ui, &mut edit.nested(index), Some(index), dock, open);
                     }
-                });
+                };
+                if address.kind == DeviceKind::Instrument {
+                    ui.collapsing(collapse_title(ui, &child.name), |ui| body(ui, edit));
+                } else {
+                    child_interaction::header(
+                        ui,
+                        self.controls.kind,
+                        chain,
+                        index,
+                        child,
+                        address,
+                        edit,
+                        body,
+                    );
+                }
             });
         }
         if chain.devices.is_empty() {
@@ -552,6 +583,12 @@ fn child_device(child: &Child, address: ChildAddress) -> ChildDetails {
         .then_some(child.kind),
         may_activate,
         can_detach,
+        can_copy: child.plugin_id.is_empty()
+            && !matches!(
+                (stage, child.kind),
+                (DeviceKind::Audio, 5 | 28) | (DeviceKind::Midi, 6)
+            )
+            && stage.supports_builtin_effect(child.kind),
         rack: rack.map(RackDetails::from_state),
         address,
         parameters,

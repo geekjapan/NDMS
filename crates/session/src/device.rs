@@ -10,6 +10,7 @@ use crate::{
     BuiltinDeviceEdit, Command, DeviceId, DeviceKind, SampleInstrumentKind, SessionError, TrackId,
 };
 
+pub(crate) mod clipboard;
 pub(crate) mod eq;
 mod instrument;
 pub use instrument::replace_instrument_row;
@@ -37,6 +38,24 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
         } => {
             let track = edit.track_index(*track)?;
             insert(edit, track, *kind, *builtin_kind, *index)?;
+        }
+        AppendMasterBuiltinEffect { kind, preset } => {
+            let mut row = effect_row(DeviceKind::Audio, *kind)?;
+            if *kind == 28 {
+                return Err(SessionError::InvalidEdit(
+                    "Custom Master devices require source review",
+                ));
+            }
+            if let Some((patch, tag)) = preset {
+                preset::apply_master(edit, *kind, &mut row, patch, tag)?;
+            }
+            let master = object(&mut edit.manifest, "project")?
+                .entry("master")
+                .or_insert_with(|| json!({}));
+            if master.is_null() {
+                *master = json!({});
+            }
+            list(master, "devices")?.push(row);
         }
         MoveDevice { device, index } => {
             let position = position(edit, *device)?;
@@ -66,6 +85,12 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             let ids = edit.ids.0[position.track].device_chain_mut(position.kind);
             let moved = ids.remove(position.index);
             ids.insert(*index, moved);
+        }
+        PasteDeviceClipboard {
+            destination,
+            snapshot,
+        } => {
+            clipboard::paste(edit, *destination, snapshot)?;
         }
         MoveDeviceToTrack {
             device,
@@ -100,6 +125,14 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
         }
         ApplyDevicePreset { target, patch, tag } => {
             preset::apply(edit, *target, patch, tag.as_ref())?;
+        }
+        ApplyRackPreset {
+            target,
+            kind,
+            builtin_kind,
+            preset,
+        } => {
+            preset::apply_rack(edit, *target, *kind, *builtin_kind, preset)?;
         }
         SetBuiltinDeviceParameters {
             track,
@@ -518,7 +551,7 @@ fn replaceable_rack(rack: &ndms_racks::RackState) -> bool {
     })
 }
 
-fn insert(
+pub(crate) fn insert(
     edit: &mut Candidate<'_>,
     track: usize,
     kind: DeviceKind,
@@ -544,8 +577,7 @@ fn insert(
         }
         return insert_instrument(edit, track, fresh_builtin_instrument(builtin_kind));
     }
-    let params = defaults(kind, builtin_kind)
-        .ok_or(SessionError::InvalidEdit("effect kind is unavailable"))?;
+    let effect = effect_row(kind, builtin_kind)?;
     let count = edit.ids.0[track].devices(kind).len();
     if index > count {
         return Err(SessionError::InvalidEdit(
@@ -558,15 +590,6 @@ fn insert(
     if index != count {
         remap(edit, track, kind, &mapping)?;
     }
-    let key = if kind == DeviceKind::Audio {
-        "builtinKind"
-    } else {
-        "kind"
-    };
-    let mut effect = json!({key:builtin_kind,"params":params,"bypassed":false});
-    if kind == DeviceKind::Audio && ndms_effects::builtin_default_sidechain_tap_pre(builtin_kind) {
-        effect["sidechainTapPre"] = json!(true);
-    }
     list(&mut edit.manifest["tracks"][track], field(kind))?.insert(index, effect);
     edit.ids.0[track]
         .device_chain_mut(kind)
@@ -577,6 +600,21 @@ fn insert(
         crate::rack_edit::stage(edit, DevicePosition { track, kind, index }, &rack)?;
     }
     Ok(())
+}
+
+fn effect_row(kind: DeviceKind, builtin_kind: i32) -> Result<Value, SessionError> {
+    let params = defaults(kind, builtin_kind)
+        .ok_or(SessionError::InvalidEdit("effect kind is unavailable"))?;
+    let key = if kind == DeviceKind::Audio {
+        "builtinKind"
+    } else {
+        "kind"
+    };
+    let mut effect = json!({key:builtin_kind,"params":params,"bypassed":false});
+    if kind == DeviceKind::Audio && ndms_effects::builtin_default_sidechain_tap_pre(builtin_kind) {
+        effect["sidechainTapPre"] = json!(true);
+    }
+    Ok(effect)
 }
 
 fn edit_builtin(

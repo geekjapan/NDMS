@@ -62,7 +62,7 @@ impl View {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    assert!(panel.show(ui, Some(project), false).is_none());
+                    assert!(panel.show(ui, Some(project), false, None).is_none());
                 });
             },
         ));

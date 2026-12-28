@@ -23,6 +23,21 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::with_audio(
+            (0..4800)
+                .map(|i| {
+                    if !(640..3840).contains(&i) {
+                        [0.0; 2]
+                    } else {
+                        let amp = if i < 2400 { 0.22 } else { 0.67 };
+                        [if i / 40 % 2 == 0 { amp } else { -amp }; 2]
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    fn with_audio(frames: Vec<[f32; 2]>) -> Self {
         let doc = ProjectDocument::new()
             .with_manifest(json!({
                 "formatVersion":39,
@@ -34,16 +49,7 @@ impl Harness {
         let sample = PreparedAudio::stage(
             Arc::new(Audio {
                 sample_rate: 48_000,
-                frames: (0..4800)
-                    .map(|i| {
-                        if !(640..3840).contains(&i) {
-                            [0.0; 2]
-                        } else {
-                            let amp = if i < 2400 { 0.22 } else { 0.67 };
-                            [if i / 40 % 2 == 0 { amp } else { -amp }; 2]
-                        }
-                    })
-                    .collect(),
+                frames,
             }),
             2,
         )
@@ -377,4 +383,194 @@ fn sampler_transient_cuts_detect_stereo_attacks_and_follow_playable_range() {
     .unwrap();
     assert_eq!(sample.transient_cuts(0, 12_000), vec![2800, 8300]);
     assert_eq!(sample.transient_cuts(3000, 12_000), vec![8300]);
+}
+
+#[test]
+fn sampler_card_slices_to_numbered_drum_pads_and_roundtrips_stereo() {
+    use ndms_racks::{RackKind, read_state};
+
+    let pcm: Vec<_> = (0..4800)
+        .map(|i| {
+            let amplitude = if i / 32 % 2 == 0 { 0.5 } else { -0.5 };
+            match i {
+                600..1800 => [amplitude, 0.0],
+                1800..3000 => [0.0, amplitude],
+                3000..4200 => [amplitude, -amplitude],
+                _ => [0.9, 0.9],
+            }
+        })
+        .collect();
+    let mut harness = Harness::with_audio(pcm.clone());
+    let track = harness.track;
+    let device = harness
+        .session
+        .device_id(track, DeviceKind::Instrument, 0)
+        .unwrap();
+    let mut program = harness.session.sampler_editor_program(track).unwrap().0;
+    program.sliced = true;
+    program.policy = SamplerSlicePolicy::Gate;
+    program.loop_mode = SamplerLoopMode::PingPong;
+    program.first_note = 127;
+    program.fade_in = 0.02_f32.into();
+    program.set_cuts(vec![-500, -1800, 3000, 4500]);
+    harness.apply(&[
+        Command::SetSamplerProgram { device, program },
+        Command::SetDeviceParameter {
+            device,
+            index: 4,
+            value: 0.125,
+        },
+        Command::SetDeviceParameter {
+            device,
+            index: 5,
+            value: 0.875,
+        },
+        Command::SetDeviceParameter {
+            device,
+            index: 13,
+            value: 0.0,
+        },
+        Command::SetDeviceParameter {
+            device,
+            index: 21,
+            value: 0.65,
+        },
+        Command::SetMute { track, value: true },
+    ]);
+
+    let folder = tempfile::tempdir().unwrap();
+    let initial = folder.path().join("Source.nota");
+    ndms_storage::save_as(harness.session.document(), &initial).unwrap();
+    harness.session = ProjectSession::new(ProjectDocument::open(&initial).unwrap());
+    harness.track = harness.session.track_id(0).unwrap();
+    harness.editor = DeviceEditor::default();
+    let (closed, _) = harness.frame(vec![]);
+    harness.click(card_test::text_position(&closed, "Sampler"));
+
+    let before = harness.session.document().manifest().clone();
+    let reference = before["tracks"][0]["instrument"]["sampler"]["sample"]
+        .as_str()
+        .unwrap();
+    let wav = harness
+        .session
+        .document()
+        .resolve_sample(reference)
+        .unwrap();
+    let initial_wav = std::fs::read(&wav).unwrap();
+    let (_, shapes) = harness.waveform();
+    let edits = harness.click(card_test::text_position(&shapes, "Slice to Drum Rack"));
+    assert_eq!(edits.len(), 1);
+    harness.apply(&edits);
+    assert_eq!(std::fs::read(wav).unwrap(), initial_wav);
+    let document = harness.session.document();
+    assert_eq!(document.manifest()["tracks"][0], before["tracks"][0]);
+    let saved = document.manifest().clone();
+
+    harness.session.undo(harness.session.stamp()).unwrap();
+    assert_eq!(harness.session.document().manifest(), &before);
+    harness.session.redo(harness.session.stamp()).unwrap();
+    assert_eq!(harness.session.document().manifest(), &saved);
+
+    let target = folder.path().join("Rack.nota");
+    ndms_storage::save_as(harness.session.document(), &target).unwrap();
+    let mut reopened = ProjectDocument::open(&target).unwrap();
+    let track = &reopened.manifest()["tracks"][1];
+    assert_eq!(track["name"], "Sample 1 Rack");
+    assert_eq!(track["instrument"]["kind"], 4);
+    let clip = &track["midiClips"][0];
+    assert_eq!(clip["name"], "Sample 1");
+    assert_eq!(clip["startBeat"], 2.0);
+    assert_eq!(clip["lengthBeats"], 0.25);
+    let notes = clip["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 3);
+    let rack = read_state(
+        &reopened,
+        RackKind::Drum,
+        track["instrument"]["state"].as_str(),
+    )
+    .unwrap();
+    assert_eq!(rack.chains.len(), 3);
+    for (i, ((pad, note), pitch)) in rack.chains.iter().zip(notes).zip(125..=127).enumerate() {
+        assert_eq!(pad.trigger, pitch);
+        assert_eq!(pad.name, format!("Sample 1 {}", i + 1));
+        assert_eq!(note["pitch"], pitch);
+        assert!((note["start"].as_f64().unwrap() - i as f64 * 0.05).abs() < 1e-9);
+        assert!((note["length"].as_f64().unwrap() - 0.05).abs() < 1e-9);
+        let sample = pad.sampler.as_ref().unwrap();
+        assert_eq!(
+            (
+                sample.root,
+                sample.channels,
+                sample.frames,
+                sample.sample_rate
+            ),
+            (pitch, 2, 1200, 48_000.0)
+        );
+        let start = 600 + i * 1200;
+        assert!(
+            sample
+                .samples
+                .iter()
+                .copied()
+                .eq(pcm[start..start + 1200].iter().flatten().copied())
+        );
+        let payload = pad.instrument.payload.bytes();
+        let state = ndms_instruments::sampler_editor_program(&json!(null), payload).unwrap();
+        let values = ndms_instruments::sampler_controls(&json!(null), payload).unwrap();
+        assert!(!state.sliced && !state.one_shot_pad && state.cuts().is_empty());
+        assert_eq!(state.policy, SamplerSlicePolicy::Gate);
+        assert_eq!(state.fade_in, f64::from(0.02_f32));
+        assert_eq!(
+            [
+                values[4], values[5], values[7], values[8], values[9], values[21]
+            ],
+            [0.0, 1.0, 1.0, 0.0, 1.0, 0.65]
+        );
+    }
+
+    let mut manifest = reopened.manifest().clone();
+    manifest["tracks"].as_array_mut().unwrap().remove(0);
+    reopened = reopened.with_manifest(manifest).unwrap();
+    let audio = ndms_engine::Renderer::prepare(&reopened, 48_000)
+        .unwrap()
+        .render(52_000, 128)
+        .unwrap()
+        .frames;
+    for (i, channel) in [0, 1].into_iter().enumerate() {
+        let start = 48_000 + i * 1200;
+        let frames = &audio[start + 160..start + 1100];
+        assert!(frames.iter().any(|frame| frame[channel].abs() > 0.08));
+        assert!(frames.iter().all(|frame| frame[1 - channel].abs() < 1e-6));
+    }
+}
+
+#[test]
+fn sampler_rack_pad_preserves_source_warp_inside_the_slice() {
+    let mut program = SamplerProgram::default();
+    program.sliced = true;
+    program.policy = SamplerSlicePolicy::Trigger;
+    program.playback = SamplerPlayback::Sync;
+    program.source_bpm = 120.0;
+    program.set_warp_markers(vec![[0.0, 0.0], [24_000.0, 0.5], [48_000.0, 2.0]]);
+
+    let slice = 12_000..36_000;
+    let pad = program.rack_pad(slice.clone());
+    assert!(!pad.sliced);
+    assert!(pad.one_shot_pad);
+    assert_eq!(
+        pad.warp_markers(),
+        &[[0.0, 0.0], [12_000.0, 0.25], [24_000.0, 1.0]]
+    );
+    program.sliced = false;
+    for (at, direction) in [
+        (16.0, 1.0),
+        (11_995.0, 1.0),
+        (12_080.0, -1.0),
+        (23_800.0, -1.0),
+    ] {
+        let ratio = |program: &SamplerProgram, position| {
+            program.stretch_ratio((48_000.0, 48_000.0), 24_000.0, position, direction, 16)
+        };
+        assert!((ratio(&pad, at) - ratio(&program, slice.start as f64 + at)).abs() < 1e-9);
+    }
 }

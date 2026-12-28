@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use eframe::egui::{self, Button, Context, Response, Ui};
+use ndms_session::{Command, DeviceSnapshot, ProjectSession, Stamp};
+
+use crate::arrangement::{ClipClipboardAction, clipboard_shortcut, delete_pressed};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Action {
+    Copy,
+    Cut,
+    Paste,
+    Duplicate,
+    Delete,
+}
+
+pub(super) fn key(ui: &Ui, response: &Response) -> Option<Action> {
+    if !response.enabled()
+        || !response.has_focus()
+        || egui::Popup::is_any_open(ui.ctx())
+        || !ui.input(|input| input.focused)
+    {
+        return None;
+    }
+    if let Some(key) = ui.input_mut(clipboard_shortcut) {
+        return Some(match key {
+            ClipClipboardAction::Copy => Action::Copy,
+            ClipClipboardAction::Cut => Action::Cut,
+            ClipClipboardAction::Paste | ClipClipboardAction::PasteLinked => Action::Paste,
+        });
+    }
+    if ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::D)) {
+        return Some(Action::Duplicate);
+    }
+    delete_pressed(ui).then_some(Action::Delete)
+}
+
+pub(super) fn menu(
+    ui: &mut Ui,
+    can_copy: bool,
+    can_paste: bool,
+    has_child: bool,
+) -> Option<Action> {
+    [
+        ("Copy", Action::Copy, can_copy),
+        ("Cut", Action::Cut, can_copy),
+        ("Paste", Action::Paste, can_paste),
+        ("Duplicate", Action::Duplicate, can_copy),
+        ("Delete", Action::Delete, has_child),
+    ]
+    .into_iter()
+    .filter(|(_, action, _)| *action != Action::Delete || has_child)
+    .find_map(|(label, action, enabled)| {
+        ui.add_enabled(enabled, Button::new(label))
+            .clicked()
+            .then(|| {
+                ui.close();
+                action
+            })
+    })
+}
+
+fn clipboard_id() -> egui::Id {
+    egui::Id::new("devices-editor-clipboard")
+}
+
+pub(super) fn get(ctx: &Context, stamp: Stamp) -> Vec<DeviceSnapshot> {
+    ctx.data_mut(|data| {
+        let Some((generation, devices)) =
+            data.get_temp::<(u64, Vec<DeviceSnapshot>)>(clipboard_id())
+        else {
+            return Vec::new();
+        };
+        if generation != stamp.generation {
+            data.remove::<(u64, Vec<DeviceSnapshot>)>(clipboard_id());
+            return Vec::new();
+        }
+        devices
+    })
+}
+
+pub(super) fn set(ctx: &Context, stamp: Stamp, devices: Vec<DeviceSnapshot>) {
+    ctx.data_mut(|data| data.insert_temp(clipboard_id(), (stamp.generation, devices)));
+}
+
+pub(super) fn apply(
+    ui: &Ui,
+    session: &ProjectSession,
+    commands: &mut Vec<Command>,
+    batch: Vec<Command>,
+    notice: Option<&str>,
+) -> bool {
+    if batch.is_empty() {
+        return false;
+    }
+    match session.preview(session.stamp(), &batch) {
+        Ok(_) => {
+            report(ui, session.stamp(), notice.map(str::to_owned));
+            commands.extend(batch);
+            true
+        }
+        Err(error) => {
+            report(ui, session.stamp(), Some(error.to_string()));
+            false
+        }
+    }
+}
+
+pub(super) fn report(ui: &Ui, stamp: Stamp, message: Option<String>) {
+    ui.data_mut(|data| {
+        data.insert_temp(
+            egui::Id::new("devices-editor-clipboard-notice"),
+            (stamp.generation, message),
+        );
+    });
+}
+
+pub(super) fn show_notice(ui: &mut Ui, session: &ProjectSession) {
+    let notice = ui.data(|data| {
+        data.get_temp::<(u64, Option<String>)>(egui::Id::new("devices-editor-clipboard-notice"))
+    });
+    if let Some((generation, Some(message))) = notice
+        && generation == session.stamp().generation
+    {
+        ui.label(crate::theme::secondary(message));
+    }
+}

@@ -2,17 +2,23 @@
 // Sampler program timing follows Nota SamplerState.cpp at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::{borrow::Cow, path::Path};
+use std::{borrow::Cow, fs::File, path::Path};
 
+use ndms_instruments::{
+    SamplerLoopMode, SamplerSlicePolicy, sampler_controls, sampler_editor_program,
+    sampler_program_state,
+};
+use ndms_media::{Audio, WavReader};
 use ndms_project::{PreparedAudio, PreparedAudioInfo, ProjectDocument};
-use ndms_racks::{EmbeddedSample, Payload, RackKind};
+use ndms_racks::{Chain, Child, EmbeddedSample, Payload, RackKind, RackState};
+use ndms_transport::TempoMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::edit::{Candidate, object};
 use crate::{
-    ClipKind, Command, DeviceId, DeviceKind, SampleInstrumentKind, SessionError, TrackId,
-    TrackKind, device, rack_edit,
+    ClipKind, Command, DeviceId, DeviceKind, SampleInstrumentKind, SessionError, SessionNote,
+    TrackId, TrackKind, device, rack_edit,
 };
 
 const SAMPLE_METADATA: &str = "ndmsPreparedSample";
@@ -585,6 +591,142 @@ fn assign_top(
         48_000,
     )?;
     Ok(())
+}
+
+pub(crate) fn slice_to_drum_rack(
+    edit: &mut Candidate<'_>,
+    track: TrackId,
+    reference: &str,
+    start_beat: f64,
+) -> Result<(), SessionError> {
+    crate::edit::validate_position(start_beat)?;
+    let track = edit.track_index(track)?;
+    let instrument = &edit.manifest["tracks"][track]["instrument"];
+    matching(instrument, SampleInstrumentKind::Sampler)?;
+    let sampler = &instrument["sampler"];
+    if reference.is_empty() || sampler["sample"].as_str() != Some(reference) {
+        return Err(SessionError::InvalidEdit(
+            "Sampler source changed before slice export",
+        ));
+    }
+    let state = device::read_native_state_with_limit(&edit.document, instrument, 4096)?;
+    let program = sampler_editor_program(sampler, state.as_deref())?;
+    if !program.sliced {
+        return Err(SessionError::InvalidEdit(
+            "Sampler is no longer in Slice mode",
+        ));
+    }
+    let mut controls = sampler_controls(sampler, state.as_deref())?;
+    let (audio, channels) =
+        if let Some((audio, channels)) = edit.document.resident_sample(Path::new(reference)) {
+            (Cow::Borrowed(audio.as_ref()), channels)
+        } else {
+            let file = File::open(edit.document.resolve_sample(reference)?)?;
+            let mut reader = WavReader::open_bounded(file, (MAX_FRAMES * 16) as u64)?;
+            if !(1..=MAX_FRAMES).contains(&reader.len()) {
+                return Err(SessionError::InvalidEdit("invalid Sampler source length"));
+            }
+            let mut frames = vec![[0.0; 2]; reader.len()];
+            reader.read_frames(0, &mut frames)?;
+            (
+                Cow::Owned(Audio {
+                    sample_rate: reader.sample_rate(),
+                    frames,
+                }),
+                reader.channels(),
+            )
+        };
+    let count = audio.frames.len();
+    if !(1..=MAX_FRAMES).contains(&count) || audio.sample_rate == 0 || !matches!(channels, 1 | 2) {
+        return Err(SessionError::InvalidEdit("invalid Sampler source format"));
+    }
+    let frame = |value| (f64::from(value) * count as f64).round() as usize;
+    let start = frame(controls[4]).min(count - 1);
+    let end = frame(controls[5]).clamp(start + 1, count);
+    for (index, value) in [(4, 0.0), (5, 1.0), (8, 0.0), (9, 1.0)] {
+        controls[index] = value;
+    }
+    controls[7] = if program.policy == SamplerSlicePolicy::Gate {
+        match program.loop_mode {
+            SamplerLoopMode::Off => 0.0,
+            SamplerLoopMode::Forward => 0.5,
+            SamplerLoopMode::PingPong => 1.0,
+        }
+    } else {
+        0.0
+    };
+    let params = json!({ "params": controls });
+    let name = sampler[SAMPLE_METADATA]["name"]
+        .as_str()
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| {
+            Path::new(reference)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+        })
+        .unwrap_or("Slice");
+
+    let tempo = TempoMap::from_manifest(&edit.manifest)?;
+    let seconds = tempo.seconds_at(start_beat);
+    let offset = |frame: usize| {
+        let elapsed = (frame - start) as f64 / f64::from(audio.sample_rate);
+        if program.source_bpm > 0.0 {
+            elapsed * program.source_bpm / 60.0
+        } else {
+            tempo.beat_at_seconds(seconds + elapsed) - start_beat
+        }
+    };
+    let mut rack = RackState::empty(RackKind::Drum);
+    let mut notes = Vec::new();
+    for (i, (pitch, range)) in program.slice_regions(start..end).enumerate() {
+        let note_start = offset(range.start);
+        let length = offset(range.end) - note_start;
+        crate::edit::validate_span(note_start, length)?;
+        notes.push(SessionNote {
+            pitch,
+            start: note_start,
+            length,
+            velocity: 1.0,
+            articulation: 0,
+        });
+        let pad = program.rack_pad(range.clone());
+        let state = sampler_program_state(&params, None, &pad)?;
+        rack.chains.push(Chain {
+            trigger: i32::from(pitch),
+            name: format!("{name} {}", i + 1),
+            instrument: Child {
+                kind: 1,
+                payload: Payload::Bytes(state),
+                ..Child::default()
+            },
+            sampler: Some(EmbeddedSample {
+                root: i32::from(pitch),
+                loop_enabled: false,
+                channels: i32::from(channels),
+                frames: range.len() as i64,
+                sample_rate: f64::from(audio.sample_rate),
+                samples: audio.frames[range]
+                    .iter()
+                    .flat_map(|frame| frame[..usize::from(channels)].iter().copied())
+                    .collect(),
+            }),
+            ..Chain::default()
+        });
+    }
+    let length = offset(end).max(0.25);
+    crate::edit::validate_span(start_beat, length)?;
+    let name = name.to_owned();
+    let rack_state = edit.stage_tracked_state(&rack.encode()?)?;
+    crate::track_authoring::instrument(edit, 4, None)?;
+    let index = edit.ids.0.len() - 1;
+    let track = edit.track_mut(edit.ids.0[index].id)?;
+    track["name"] = json!(format!("{name} Rack"));
+    track["instrument"]["state"] = json!(rack_state);
+    edit.insert_clip(
+        index,
+        ClipKind::Midi,
+        json!({ "name": name, "startBeat": start_beat, "lengthBeats": length, "active": true, "notes": notes }),
+    )
 }
 
 impl crate::ProjectSession {

@@ -16,6 +16,10 @@ pub(crate) struct MidiRoles {
     followers: BTreeMap<u32, String>,
     id_prefix: String,
     next_id: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    editable_output: Option<String>,
+    #[serde(skip)]
+    native_uid: Option<String>,
 }
 
 impl MidiRoles {
@@ -70,7 +74,31 @@ impl MidiRoles {
                 stamp.generation, stamp.revision
             ),
             next_id: 0,
+            editable_output: None,
+            native_uid: None,
         }
+    }
+
+    pub(crate) fn share_output(&mut self, handle: String, uid: String) {
+        self.editable_output = Some(handle);
+        self.native_uid = Some(uid);
+    }
+
+    #[cfg(feature = "worker")]
+    pub(crate) fn has_output(&self) -> bool {
+        self.editable_output.is_some()
+    }
+
+    pub(crate) fn resolve_output(
+        &self,
+        handle: &str,
+        stopped_local: bool,
+    ) -> Result<String, &'static str> {
+        if !stopped_local || self.editable_output.as_deref() != Some(handle) {
+            return Err("unknown or unapproved MIDI output for stopped local tool");
+        }
+        // The worker projects edits using the handle. Only the host knows the project UID.
+        Ok(self.native_uid.clone().unwrap_or_else(|| handle.into()))
     }
 
     pub(crate) fn forget_track(&mut self, track: u32) {
@@ -83,14 +111,14 @@ impl MidiRoles {
             .flatten()
     }
 
-    pub(crate) fn assign_unbound(
+    pub(crate) fn assign_role(
         &mut self,
         track: &Track,
         role: &str,
     ) -> Result<String, &'static str> {
         let id = self.find(role)?;
         let row = self.by_id(&id)?;
-        if row["configured"] == true {
+        if row["configured"] == true && row["rebound"] != true {
             return Err("a bound MIDI output role requires the owner outside the script");
         }
         self.followers.insert(track.id, id.clone());
@@ -155,6 +183,7 @@ impl MidiRoles {
         &mut self,
         tracks: &[Track],
         edit: &Edit,
+        stopped_local: bool,
     ) -> Result<Option<(MidiOutputRoleEdit, Value)>, &'static str> {
         let (edit, reply) = match edit {
             Edit::CreateMidiOutputRole { name } => {
@@ -182,6 +211,31 @@ impl MidiRoles {
                     },
                     reply,
                 )
+            }
+            Edit::RebindMidiOutputRole {
+                role,
+                output_uid,
+                preview,
+            } => {
+                let uid = self.resolve_output(output_uid, stopped_local)?;
+                let id = self.find(role)?;
+                let names = tracks
+                    .iter()
+                    .filter(|track| {
+                        self.followed_role(track)
+                            .is_some_and(|role| role.eq_ignore_ascii_case(&id))
+                    })
+                    .map(|track| &track.name)
+                    .collect::<Vec<_>>();
+                let edit = MidiOutputRoleEdit::Rebind {
+                    id,
+                    uid,
+                    name: ndms_session::ExternalMidiDestination::SELECTED_OUTPUT.into(),
+                };
+                if *preview {
+                    return Ok(Some((edit, json!(names))));
+                }
+                (edit, json!(names))
             }
             Edit::RenameMidiOutputRole { role, name } => (
                 MidiOutputRoleEdit::Rename {
@@ -219,6 +273,16 @@ impl MidiRoles {
             SessionError::InvalidEdit(reason) => reason,
             _ => "invalid project MIDI output roles",
         })?;
+        if let MidiOutputRoleEdit::Rebind { id, .. } = &edit
+            && let Some(row) = self
+                .rows
+                .iter_mut()
+                .flatten()
+                .find(|row| id_matches(row, id))
+        {
+            row["configured"] = json!(true);
+            row["rebound"] = json!(true);
+        }
         Ok(Some((edit, reply)))
     }
 

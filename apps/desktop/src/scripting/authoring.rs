@@ -35,6 +35,7 @@ pub(super) struct Draft {
     original: Option<BundleScript>,
     patch_graph: patch_graph::Editor,
     confirming_removal: bool,
+    error_line: Option<usize>,
     library_twin: Option<(library::Entry, ImportedTool)>,
     copied_from_library: bool,
     updating_project_from_library: bool,
@@ -77,6 +78,7 @@ impl Draft {
             original: None,
             patch_graph: patch_graph::Editor::default(),
             confirming_removal: false,
+            error_line: None,
             library_twin: None,
             copied_from_library: false,
             updating_project_from_library: false,
@@ -112,6 +114,7 @@ impl Draft {
             original: Some(original),
             patch_graph: patch_graph::Editor::default(),
             confirming_removal: false,
+            error_line: None,
             library_twin: None,
             copied_from_library: false,
             updating_project_from_library: false,
@@ -211,7 +214,9 @@ impl Draft {
         });
         if mcp_review.is_some() {
             let original = self.original.as_ref().map_or("", BundleScript::source);
-            line_diff::show(ui, original, &asset.source);
+            ui.push_id(("mcp-draft", &asset.id), |ui| {
+                line_diff::show(ui, original, &asset.source);
+            });
         }
         if asset.kind == ScriptAssetKind::ToolPatch {
             ui.horizontal_wrapped(|ui| {
@@ -233,18 +238,10 @@ impl Draft {
                 .id_salt(&asset.id)
                 .max_height(300.0)
                 .show(ui, |ui| {
-                    if crate::theme::text_edit(
-                        ui,
-                        egui::TextEdit::multiline(&mut asset.source)
-                            .code_editor()
-                            .hint_text(hint)
-                            .desired_rows(9)
-                            .desired_width(f32::INFINITY)
-                            .char_limit(256 * 1024),
-                    )
-                    .on_hover_text(hint)
-                    .changed()
+                    if super::code_editor::edit(ui, &mut asset.source, hint, self.error_line)
+                        .changed()
                     {
+                        self.error_line = None;
                         self.patch_graph.source_changed();
                     }
                 });
@@ -373,6 +370,7 @@ impl Draft {
         asset.source = tool.source().to_owned();
         self.patch_graph = patch_graph::Editor::default();
         self.confirming_removal = false;
+        self.error_line = None;
         self.updating_project_from_library = true;
         Ok(())
     }
@@ -635,38 +633,91 @@ impl ScriptPanel {
             } else {
                 "Review JavaScript draft"
             };
+            let active_editor = self.draft.is_some();
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!(
-                    "MCP draft · {}",
+                    "MCP draft for {} · {}",
+                    super::display_source(&draft.draft.asset.name),
                     super::display_source(&draft.request)
                 ));
                 if ui
-                    .add_enabled(!self.busy(), theme::quiet_button(label))
+                    .add_enabled(!self.busy() && !active_editor, theme::quiet_button(label))
+                    .on_disabled_hover_text("Finish editing before opening the MCP draft.")
                     .clicked()
                 {
                     *intent = Some(Intent::ReviewMcpDraft);
                 }
-                if ui.button("Discard MCP draft").clicked() {
+                if ui
+                    .add_enabled(!self.busy(), theme::quiet_button("Discard MCP draft"))
+                    .clicked()
+                {
                     *intent = Some(Intent::DiscardMcpDraft);
                 }
             });
+            if let Some(original) = &draft.draft.original
+                && self
+                    .open_project_script()
+                    .is_some_and(|open| open == original)
+            {
+                ui.push_id(("mcp-draft", &draft.draft.asset.id), |ui| {
+                    line_diff::show(ui, original.source(), &draft.draft.asset.source);
+                });
+            }
         }
     }
 
-    fn open_draft(&mut self, draft: Draft, proposed_by_mcp: bool) {
-        if let Some(original) = &draft.original {
+    fn open_project_script(&self) -> Option<&BundleScript> {
+        match &self.draft {
+            Some(draft) => draft.original.as_ref(),
+            None => self.review.as_ref().map(|review| &review.bundle),
+        }
+        .filter(|bundle| bundle.project_index().is_some())
+    }
+
+    pub(crate) fn assistant_script_context(&self, session: &ProjectSession) -> Option<String> {
+        let bundle = self.open_project_script()?;
+        let index = bundle.project_index()?;
+        let current = review_session_script(session, index).ok()?;
+        if current != *bundle {
+            return None;
+        }
+        let id = entries(session.document()).get(index)?["id"].as_str()?;
+        if !valid_script_id(id) {
+            return None;
+        }
+        let kind = match bundle.kind() {
+            BundleScriptKind::JavaScript => "JavaScript script",
+            BundleScriptKind::ToolPatch => "JSON tool patch",
+        };
+        let pending = if self.has_mcp_draft(id) {
+            " It has a pending proposal."
+        } else {
+            ""
+        };
+        Some(format!(
+            "The user has a {kind} open in the Scripts panel (item ID {id}).{pending} References to the current script mean this item."
+        ))
+    }
+
+    pub(super) fn has_manual_editor(&self) -> bool {
+        self.draft
+            .as_ref()
+            .is_some_and(|draft| draft.mcp_review.is_none())
+    }
+
+    fn open_draft(&mut self, mut draft: Draft) {
+        if draft.mcp_review.is_none()
+            && let Some(original) = &draft.original
+        {
             Self::withdraw_kept(&mut self.kept, original);
             if let Some(review) = &mut self.review
                 && review.bundle.same_item(original)
             {
-                if proposed_by_mcp {
-                    // A proposed replacement is inert until the owner saves it.
-                    review.publication = None;
-                    review.share_source = false;
-                } else {
-                    review.revoke();
-                    self.review = None;
+                if review.bundle == *original {
+                    draft.error_line = review.source_error.as_ref().map(|error| error.line);
                 }
+                review.revoke();
+                self.review = None;
             }
         }
         self.draft = Some(draft);
@@ -682,6 +733,9 @@ impl ScriptPanel {
         }
         match intent {
             Intent::New | Intent::Edit(_) => {
+                if self.draft.is_some() {
+                    return Err("Finish editing before opening another script.".into());
+                }
                 let mut draft = match intent {
                     Intent::Edit(index) => Draft::open(session, index)?,
                     _ => Draft::new(),
@@ -692,7 +746,7 @@ impl ScriptPanel {
                         Err(error) => self.feedback = Some(Err(error)),
                     }
                 }
-                self.open_draft(draft, false);
+                self.open_draft(draft);
             }
             Intent::Import(path) => {
                 if self.draft.is_some() {
@@ -709,7 +763,7 @@ impl ScriptPanel {
                 } else {
                     self.revoke_review();
                     self.review = None;
-                    self.open_draft(Draft::imported(session, &tool, None), false);
+                    self.open_draft(Draft::imported(session, &tool, None));
                 }
             }
             Intent::RefreshLibrary => self.library.refresh()?,
@@ -726,7 +780,7 @@ impl ScriptPanel {
                 }
                 self.revoke_review();
                 self.review = None;
-                self.open_draft(draft, false);
+                self.open_draft(draft);
             }
             Intent::SaveLibrary
             | Intent::SaveLibraryCopy
@@ -787,7 +841,7 @@ impl ScriptPanel {
                     request,
                 } = self.mcp_draft.take().ok_or("No current MCP draft.")?;
                 draft.mcp_review = Some(McpReview { stamp, request });
-                self.open_draft(draft, true);
+                self.open_draft(draft);
             }
             Intent::DiscardMcpDraft => self.mcp_draft = None,
             Intent::DiscardDraft => self.draft = None,
@@ -805,6 +859,11 @@ impl ScriptPanel {
                 session
                     .apply(session.stamp(), &[command])
                     .map_err(|error| error.to_string())?;
+                if let Some(original) = &draft.original
+                    && original.verify_session(session).is_err()
+                {
+                    Self::withdraw_kept(&mut self.kept, original);
+                }
                 if let Some(review) = &mut self.review
                     && review.verify(session).is_err()
                 {
@@ -918,6 +977,63 @@ mod tests {
             review_session_script(&session, 0).unwrap().source(),
             replacement
         );
+    }
+
+    #[test]
+    fn kept_approved_tool_remains_callable_while_replacement_is_reviewed() {
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let mut panel = ScriptPanel::default();
+        let old_patch = r#"{"format":"nota.patch","formatVersion":1,"kind":"tool","meta":{"name":"Synthetic"},"blocks":[{"id":"run","type":"event.run"}],"wires":[]}"#;
+        let id = panel
+            .stage_mcp_patch(&session, None, old_patch, "")
+            .unwrap();
+        panel.author(Intent::ReviewMcpDraft, &mut session).unwrap();
+        panel.author(Intent::SaveDraft, &mut session).unwrap();
+        let bundle = review_session_script(&session, 0).unwrap();
+        let original = bundle.fingerprint();
+        let host = ScriptHost::new(&std::env::current_exe().unwrap()).unwrap();
+        host.approve(original);
+        let declaration =
+            serde_json::from_value(json!({"name":"Synthetic", "can":"read"})).unwrap();
+        panel
+            .kept
+            .push(std::sync::Arc::new(super::super::ScriptPublication {
+                host: host.clone(),
+                bundle,
+                declaration,
+            }));
+        let replacement = old_patch.replace("Synthetic", "Replacement");
+        let before = session.stamp();
+        panel
+            .stage_mcp_patch(&session, Some(&id), &replacement, "Replace")
+            .unwrap();
+        panel.author(Intent::ReviewMcpDraft, &mut session).unwrap();
+
+        let palette = panel.palette_tools(&session);
+        assert_eq!(palette.len(), 1);
+        assert_eq!(palette[0].fingerprint, original);
+        let published = panel.mcp_publications().next().unwrap();
+        assert_eq!(published.bundle.source(), old_patch);
+        assert!(
+            published
+                .host
+                .prepare_published_tool(
+                    &session,
+                    &published.bundle,
+                    &published.declaration,
+                    json!({})
+                )
+                .is_ok()
+        );
+        assert_eq!(session.stamp(), before);
+
+        panel.author(Intent::SaveDraft, &mut session).unwrap();
+        let saved = review_session_script(&session, 0).unwrap();
+        assert_eq!(saved.source(), replacement);
+        assert!(!host.is_approved(original));
+        assert!(!host.is_approved(saved.fingerprint()));
+        assert!(panel.palette_tools(&session).is_empty());
+        assert!(panel.mcp_publications().next().is_none());
     }
 
     #[test]

@@ -267,16 +267,28 @@ mod capture {
                 .studio_ready(&app.workspace.as_ref().unwrap().session)
     }
     fn running() -> (Desktop, Context) {
+        running_with_tempo(false, false)
+    }
+
+    fn running_with_tempo(set_tempo: bool, automated: bool) -> (Desktop, Context) {
         let ctx = Context::default();
         let mut app = Desktop::empty(None, vec![]);
+        let mut manifest = serde_json::json!({
+            "formatVersion":39,
+            "transport":{"bpm":120,"timeSigNumerator":3,"timeSigDenominator":4},
+            "tracks":[{"type":1,"name":"Tone","instrument":{"kind":0},
+            "midiClips":[{"startBeat":0,"lengthBeats":64,"notes":[
+                {"pitch":60,"start":0,"length":32,"velocity":0.8}
+            ]}],
+            "devices":[{"builtinKind":15,"params":[100,0,1,0,0,u8::from(set_tempo),0,0]}]}]
+        });
+        if automated {
+            manifest["master"] = serde_json::json!({
+                "automation":[{"target":6,"points":[{"beat":0,"value":124}]}]
+            });
+        }
         let document = ndms_project::ProjectDocument::new()
-            .with_manifest(serde_json::json!({
-                "formatVersion":39,"tracks":[{"type":1,"name":"Tone","instrument":{"kind":0},
-                "midiClips":[{"startBeat":0,"lengthBeats":64,"notes":[
-                    {"pitch":60,"start":0,"length":32,"velocity":0.8}
-                ]}],
-                "devices":[{"builtinKind":15,"params":[100,0,1,0,0,0,0,0]}]}]
-            }))
+            .with_manifest(manifest)
             .unwrap();
         app.workspace = Some(Workspace::new(document, &ctx, false));
         let session = &app.workspace.as_ref().unwrap().session;
@@ -286,6 +298,167 @@ mod capture {
         wait(&mut app, &ctx, |a| ready(a) && a.playback.playing);
         (app, ctx)
     }
+
+    #[test]
+    fn strata_first_loop_sets_song_tempo_with_one_undo_and_keeps_an_active_tempo_lane() {
+        for (enabled, automated) in [(true, false), (false, false), (true, true)] {
+            let (mut app, ctx) = running_with_tempo(enabled, automated);
+            let record = strata_request(&app, 0, 0, 0.0);
+            let track = record.track;
+            let device = record.device;
+            let workspace = app.workspace.as_ref().unwrap();
+            let before = workspace.session.stamp();
+            let scope = |app: &Desktop| {
+                let session = &app.workspace.as_ref().unwrap().session;
+                let meters = app.playback.device_meters(session).unwrap();
+                let observer = meters.effect(session, track, 0).unwrap().1;
+                let mut scope = [0.0; 35];
+                assert_eq!(observer.read_scope(&mut scope), scope.len());
+                scope
+            };
+            let instance = scope(&app)[34];
+            let lane = workspace.session.document().manifest()["master"]["automation"].clone();
+            app.card_request(&ctx, record).unwrap();
+            wait(&mut app, &ctx, |app| {
+                let session = &app.workspace.as_ref().unwrap().session;
+                app.playback
+                    .device_meters(session)
+                    .and_then(|m| m.effect(session, track, 0)?.1.strata_status())
+                    .is_some_and(|status| status.recording)
+            });
+            let initial_beat = app.playback.beat;
+            wait(&mut app, &ctx, |app| {
+                app.playback.beat > initial_beat + 2.05
+            });
+            let workspace = app.workspace.as_ref().unwrap();
+            assert_eq!(workspace.session.stamp(), before);
+            assert_eq!(workspace.session.strata_state(device).unwrap(), None);
+
+            let close = strata_request(&app, 2, 0, 0.0);
+            app.card_request(&ctx, close).unwrap();
+            wait(&mut app, &ctx, ready);
+            let workspace = app.workspace.as_ref().unwrap();
+            let session = &workspace.session;
+            let take = session.strata_state(device).unwrap().unwrap();
+            let info = ndms_session::StrataStateInfo::read(&mut take.as_slice(), take.len() as u64)
+                .unwrap();
+            assert_eq!(info.layers.len(), 1);
+            assert_eq!(info.bars, 1);
+            let bpm_from_loop =
+                (18_000.0 * f64::from(info.sample_rate) / info.frames as f64).round() / 100.0;
+            assert!((135.0..200.0).contains(&bpm_from_loop), "{bpm_from_loop}");
+            let expected = if enabled && !automated {
+                bpm_from_loop
+            } else {
+                120.0
+            };
+            let baseline = |s: &ProjectSession| {
+                s.document().manifest()["transport"]["bpm"]
+                    .as_f64()
+                    .unwrap()
+            };
+            assert_eq!(baseline(session), expected);
+            assert_eq!(session.document().manifest()["master"]["automation"], lane);
+            assert_eq!(session.stamp().revision, before.revision + 1);
+            let running_bpm = if automated { 124.0 } else { expected };
+            assert_eq!(workspace.song.tempo.bpm_at(app.playback.beat), running_bpm);
+            assert!(app.playback.playing);
+            wait(&mut app, &ctx, |app| {
+                app.playback
+                    .studio_runtime(&app.workspace.as_ref().unwrap().session, false)
+                    .launch
+                    .is_ok_and(|clock| clock.playing && (clock.bpm - running_bpm).abs() < 1e-9)
+            });
+
+            let running_loop = scope(&app);
+            assert_eq!(running_loop[0], 2.0, "first loop must keep playing");
+            assert_eq!(
+                running_loop[34], instance,
+                "first loop processor was replaced"
+            );
+            let session = &mut app.workspace.as_mut().unwrap().session;
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("tempo.nota");
+            ndms_storage::save_as(session.document(), &path).unwrap();
+            let opened = ProjectSession::new(ndms_project::ProjectDocument::open(&path).unwrap());
+            let reopened_id = opened
+                .device_id(opened.track_id(0).unwrap(), DeviceKind::Audio, 0)
+                .unwrap();
+            assert_eq!(
+                opened.strata_state(reopened_id).unwrap(),
+                Some(take.clone())
+            );
+            assert_eq!(baseline(&opened), expected);
+            assert_eq!(opened.document().manifest()["master"]["automation"], lane);
+
+            session.undo(session.stamp()).unwrap();
+            assert_eq!(session.strata_state(device).unwrap(), None);
+            assert_eq!(baseline(session), 120.0);
+            assert!(!session.can_undo());
+            session.redo(session.stamp()).unwrap();
+            assert_eq!(session.strata_state(device).unwrap(), Some(take));
+            assert_eq!(baseline(session), expected);
+        }
+    }
+
+    #[test]
+    fn strata_tempo_keeps_the_first_loop_playing_when_another_card_folds() {
+        let (mut app, ctx) = running_with_tempo(true, false);
+        let record = strata_request(&app, 0, 0, 0.0);
+        let track = record.track;
+        let session = &app.workspace.as_ref().unwrap().session;
+        let before = session.stamp();
+        let instrument = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let read_scope = |app: &Desktop| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            let meters = app.playback.device_meters(session).unwrap();
+            let mut scope = [0.0; 35];
+            assert_eq!(
+                meters
+                    .effect(session, track, 0)
+                    .unwrap()
+                    .1
+                    .read_scope(&mut scope),
+                scope.len()
+            );
+            scope
+        };
+        let instance = read_scope(&app)[34];
+
+        app.card_request(&ctx, record).unwrap();
+        wait(&mut app, &ctx, |app| read_scope(app)[0] == 1.0);
+        let started = app.playback.beat;
+        wait(&mut app, &ctx, |app| app.playback.beat > started + 2.05);
+        let close = strata_request(&app, 2, 0, 0.0);
+        app.card_request(&ctx, close).unwrap();
+        wait(&mut app, &ctx, |app| {
+            app.workspace.as_ref().unwrap().session.stamp() != before
+        });
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.stamp().revision, before.revision + 1);
+        assert!(!app.playback.studio_ready(session));
+
+        for folded in [true, false, true] {
+            app.dispatch(
+                crate::Action::Commands(vec![Command::SetDeviceFolded {
+                    device: instrument,
+                    folded,
+                }]),
+                &ctx,
+            );
+        }
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.stamp().revision, before.revision + 4);
+        let manifest = session.document().manifest();
+        assert_eq!(manifest["tracks"][0]["instrument"]["folded"], true);
+        assert_ne!(manifest["transport"]["bpm"], 120.0);
+
+        wait(&mut app, &ctx, ready);
+        let scope = read_scope(&app);
+        assert_eq!(scope[0], 2.0, "first loop must keep playing");
+        assert_eq!(scope[34], instance, "first loop processor was replaced");
+    }
+
     #[test]
     fn strata_records_and_overdubs_on_the_software_clock_with_one_undo_per_take() {
         let (mut app, ctx) = running();

@@ -1,0 +1,1067 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Automation recording follows Nota's EngineAutomationWrite.cpp at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use eframe::egui::{self, Context, Id};
+use ndms_remote::Fader;
+use ndms_session::{
+    AutomationBreakpoint as Point, AutomationTarget, Command, MAX_BUILTIN_AUTOMATION_POINTS,
+    ProjectSession, SessionError, Stamp,
+};
+
+use crate::Desktop;
+
+pub(crate) const AUTOMATION_POINTS_REDUCED: &str =
+    "Automation recorded with reduced point density to fit the lane limit.";
+
+#[derive(Default)]
+pub(crate) struct ParameterRecording {
+    pointer: Vec<Pass>,
+    latched: Vec<Pass>,
+    cancelled: Vec<AutomationTarget>,
+}
+
+struct Pass {
+    stamp: Stamp,
+    target: AutomationTarget,
+    command: Command,
+    samples: Vec<Point>,
+    last_beat: f64,
+    released: bool,
+    simplified: bool,
+}
+
+impl Pass {
+    fn new(stamp: Stamp, target: AutomationTarget, command: Command, beat: f64) -> Self {
+        Self {
+            stamp,
+            target,
+            command,
+            samples: Vec::new(),
+            last_beat: beat,
+            released: false,
+            simplified: false,
+        }
+    }
+
+    fn sample(&mut self, beat: f64, value: f64, command: Command) -> Result<(), SessionError> {
+        if !(0.0..=1e8).contains(&beat) || beat < self.last_beat || !value.is_finite() {
+            return Err(SessionError::InvalidEdit(
+                "invalid automation write position or value",
+            ));
+        }
+        self.command = command;
+        let held_at = std::mem::replace(&mut self.last_beat, beat);
+        if let Some(last) = self.samples.last_mut() {
+            if beat == last.beat {
+                last.value = value;
+                return Ok(());
+            }
+            if last.value == value {
+                return Ok(());
+            }
+            if held_at > last.beat && held_at < beat {
+                let value = last.value;
+                self.samples.push(Point {
+                    beat: held_at,
+                    value,
+                    curve: 0.0,
+                });
+            }
+        }
+        self.samples.push(Point {
+            beat,
+            value,
+            curve: 0.0,
+        });
+        if self.samples.len() > MAX_BUILTIN_AUTOMATION_POINTS {
+            let fits = Point::simplify_recording(&mut self.samples, MAX_BUILTIN_AUTOMATION_POINTS);
+            debug_assert!(
+                fits,
+                "linear capture can always be reduced to the point limit"
+            );
+            self.simplified = true;
+        }
+        Ok(())
+    }
+
+    fn finish(&self, end: f64) -> Result<(Command, Vec<Point>), SessionError> {
+        if !(self.last_beat..=1e8).contains(&end) {
+            return Err(SessionError::InvalidEdit(
+                "automation write crossed a seek or loop",
+            ));
+        }
+        let mut samples = self.samples.clone();
+        let last = *samples.last().unwrap();
+        if end > last.beat {
+            samples.push(Point { beat: end, ..last });
+        }
+        Ok((self.command.clone(), samples))
+    }
+}
+
+const TOUCHES: &str = "ndms-automation-record-touches";
+const LATCHES: &str = "ndms-automation-record-latches";
+
+const GRAPH_RECORDING: &str = "ndms-automation-record-effect-graph";
+
+pub(crate) fn graph_recording(ctx: &Context, stamp: Stamp) -> bool {
+    ctx.data(|data| data.get_temp::<Stamp>(Id::new(GRAPH_RECORDING))) == Some(stamp)
+}
+
+pub(crate) fn read_latches(ctx: &Context, stamp: Stamp) -> Vec<(AutomationTarget, f64)> {
+    ctx.data(|data| data.get_temp::<(Stamp, Vec<(AutomationTarget, f64)>)>(Id::new(LATCHES)))
+        .filter(|(owner, _)| *owner == stamp)
+        .map(|(_, values)| values)
+        .unwrap_or_default()
+}
+
+pub(crate) fn touch(ctx: &Context, stamp: Stamp, command: Command, released: bool) {
+    ctx.data_mut(|data| {
+        let id = Id::new(TOUCHES);
+        let mut touches = data
+            .remove_temp::<Vec<(Stamp, Command, bool)>>(id)
+            .unwrap_or_default();
+        touches.push((stamp, command, released));
+        data.insert_temp(id, touches);
+    });
+}
+
+impl ParameterRecording {
+    pub(crate) fn cancel(&mut self) {
+        self.cancel_pointer();
+        self.latched.clear();
+    }
+
+    pub(crate) fn pending(&self, stamp: Stamp) -> bool {
+        self.pointer
+            .iter()
+            .chain(&self.latched)
+            .any(|pass| pass.stamp.generation == stamp.generation)
+    }
+
+    pub(crate) fn owns(&self, stamp: Stamp, target: AutomationTarget) -> bool {
+        self.pointer
+            .iter()
+            .chain(&self.latched)
+            .any(|pass| pass.stamp.generation == stamp.generation && pass.target == target)
+    }
+
+    pub(crate) fn follow_revision(&mut self, session: &ProjectSession) -> bool {
+        let stamp = session.stamp();
+        let mut keep = |pass: &mut Pass| {
+            let compatible = pass.stamp.generation == stamp.generation
+                && match pass.target {
+                    AutomationTarget::Volume { track } | AutomationTarget::Pan { track } => {
+                        session.track_index(track).is_some()
+                    }
+                    _ => session
+                        .recordable_parameter(&pass.command)
+                        .is_some_and(|(target, _)| target == pass.target),
+                };
+            if compatible {
+                pass.stamp = stamp;
+            }
+            compatible
+        };
+        let len = self.pointer.len() + self.latched.len();
+        self.pointer.retain_mut(|pass| {
+            if keep(pass) {
+                true
+            } else {
+                self.cancelled.push(pass.target);
+                false
+            }
+        });
+        self.latched.retain_mut(&mut keep);
+        len != self.pointer.len() + self.latched.len()
+    }
+
+    pub(crate) fn finish(
+        &mut self,
+        session: &mut ProjectSession,
+        end: f64,
+    ) -> Result<(Stamp, bool), SessionError> {
+        let stamp = session.stamp();
+        self.follow_revision(session);
+        let mut simplified = false;
+        let writes = self
+            .pointer
+            .iter()
+            .chain(&self.latched)
+            .map(|pass| {
+                simplified |= pass.simplified;
+                pass.finish(end.max(pass.last_beat))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if writes.is_empty() {
+            return Ok((stamp, false));
+        }
+        let (after, reduced_at_splice) = session.apply_recorded_parameters(stamp, &writes)?;
+        self.cancel();
+        Ok((after, simplified || reduced_at_splice))
+    }
+
+    fn cancel_pointer(&mut self) {
+        self.cancelled
+            .extend(self.pointer.drain(..).map(|pass| pass.target));
+    }
+
+    pub(crate) fn mix_previews(&self, stamp: Stamp, out: &mut Vec<(Fader, f64)>) -> Option<f32> {
+        let mut master_pan = None;
+        for pass in self
+            .latched
+            .iter()
+            .chain(&self.pointer)
+            .filter(|pass| pass.stamp == stamp)
+        {
+            let value = pass.samples.last().unwrap().value;
+            let fader = match pass.target {
+                AutomationTarget::Volume { track } => Fader::Volume(track),
+                AutomationTarget::Pan { track } => Fader::Pan(track),
+                AutomationTarget::MasterVolume => Fader::MasterVolume,
+                AutomationTarget::MasterPan => {
+                    master_pan = Some(value as f32);
+                    continue;
+                }
+                _ => continue,
+            };
+            out.push((fader, value));
+        }
+        master_pan
+    }
+}
+
+impl ParameterRecording {
+    pub(crate) fn effect_previews(
+        &self,
+        session: &ndms_session::ProjectSession,
+    ) -> Vec<(ndms_engine::EffectId, u32, f32)> {
+        let stamp = session.stamp();
+        self.latched
+            .iter()
+            .chain(&self.pointer)
+            .filter(|pass| pass.stamp == stamp)
+            .filter_map(|pass| {
+                let AutomationTarget::Device { device, param } = pass.target else {
+                    return None;
+                };
+                let (track, slot) = session.audio_device_slot(device)?;
+                Some((
+                    ndms_engine::EffectId {
+                        node: ndms_engine::NodeId::Track(track),
+                        slot: Some(slot),
+                    },
+                    u32::try_from(param).ok()?,
+                    pass.samples.last()?.value as f32,
+                ))
+            })
+            .collect()
+    }
+}
+
+impl Desktop {
+    fn parameter_write_available(&self) -> bool {
+        self.modal.is_none()
+            && self.pending_project_save.is_none()
+            && !self.settings.is_open()
+            && self.parameter_write_clock_available()
+    }
+
+    fn parameter_write_clock_available(&self) -> bool {
+        self.tempo_recording.armed
+            && self.playback.playing
+            && !self.recording.busy()
+            && self.freeze.is_none()
+            && self.script_scene_capture.is_none()
+            && self.workspace.as_ref().is_some_and(|workspace| {
+                self.playback.parameter_write_available(&workspace.session)
+            })
+    }
+
+    pub(crate) fn publish_graph_recording(&self, ctx: &Context) {
+        let stamp = self
+            .workspace
+            .as_ref()
+            .filter(|_| self.parameter_write_available())
+            .map(|workspace| workspace.session.stamp());
+        ctx.data_mut(|data| {
+            let id = Id::new(GRAPH_RECORDING);
+            if let Some(stamp) = stamp {
+                data.insert_temp(id, stamp);
+            } else {
+                data.remove::<Stamp>(id);
+            }
+        });
+    }
+
+    fn sample_parameter(&mut self, stamp: Stamp, command: Command, latched: bool, immediate: bool) {
+        let Some(session) = self.workspace.as_ref().map(|workspace| &workspace.session) else {
+            return;
+        };
+        if stamp != session.stamp() {
+            return;
+        }
+        let Some((target, value)) = session.recordable_parameter(&command) else {
+            return;
+        };
+        let beat = self.playback.beat;
+        let recording = &mut self.parameter_recording;
+        let (passes, other) = if latched {
+            (&mut recording.latched, &recording.pointer)
+        } else {
+            (&mut recording.pointer, &recording.latched)
+        };
+        // The source that starts writing owns the lane until its pass ends.
+        if other.iter().any(|pass| pass.target == target) {
+            return;
+        }
+        let result = if let Some(pass) = passes
+            .iter_mut()
+            .find(|pass| pass.target == target && pass.stamp == stamp)
+        {
+            pass.sample(beat, value, command)
+        } else {
+            session
+                .check_parameter_recording_start(target, beat, immediate)
+                .and_then(|()| {
+                    let mut pass = Pass::new(stamp, target, command.clone(), beat);
+                    pass.sample(beat, value, command)?;
+                    passes.retain(|pass| pass.target != target);
+                    passes.push(pass);
+                    Ok(())
+                })
+        };
+        if let Err(error) = result {
+            self.error("Could not record automation", error);
+        }
+    }
+
+    pub(crate) fn record_parameter_drags(&mut self, ctx: &Context) {
+        let touches =
+            ctx.data_mut(|data| data.remove_temp::<Vec<(Stamp, Command, bool)>>(Id::new(TOUCHES)));
+        let cancelled = ctx.input(|input| {
+            !input.focused
+                || input.key_pressed(egui::Key::Escape)
+                || input.pointer.button_pressed(egui::PointerButton::Secondary)
+                || input.pointer.secondary_clicked()
+        });
+        let clock_available = self.parameter_write_clock_available();
+        let can_touch = self.parameter_write_available() && !cancelled;
+        if cancelled || (clock_available && !can_touch) {
+            self.parameter_recording.cancel_pointer();
+        }
+        let beat = self.playback.beat;
+        let recording = &self.parameter_recording;
+        if !clock_available
+            || recording
+                .pointer
+                .iter()
+                .chain(&recording.latched)
+                .any(|pass| beat < pass.last_beat)
+        {
+            self.finish_parameter_recording(ctx);
+        } else if can_touch {
+            let current = self.workspace.as_ref().unwrap().session.stamp();
+            let recording = &mut self.parameter_recording;
+            recording.pointer.retain(|pass| {
+                if pass.stamp != current {
+                    recording.cancelled.push(pass.target);
+                }
+                pass.stamp == current
+            });
+            for (stamp, command, released) in touches.into_iter().flatten() {
+                let session = &self.workspace.as_ref().unwrap().session;
+                let Some((target, _)) = session.recordable_parameter(&command) else {
+                    continue;
+                };
+                if self.parameter_recording.cancelled.contains(&target)
+                    || released
+                        && !self
+                            .parameter_recording
+                            .pointer
+                            .iter()
+                            .any(|pass| pass.target == target)
+                {
+                    continue;
+                }
+                self.sample_parameter(stamp, command, false, released);
+                if released
+                    && let Some(pass) = self
+                        .parameter_recording
+                        .pointer
+                        .iter_mut()
+                        .find(|pass| pass.target == target)
+                {
+                    pass.released = true;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn record_parameter_release(
+        &mut self,
+        stamp: Option<Stamp>,
+        commands: &[Command],
+        ctx: &Context,
+    ) -> Option<bool> {
+        let workspace = self.workspace.as_ref()?;
+        let session = &workspace.session;
+        let stamp = stamp.unwrap_or(session.stamp());
+        if commands.is_empty()
+            || stamp != session.stamp()
+            || commands
+                .iter()
+                .any(|command| session.recordable_parameter(command).is_none())
+        {
+            return None;
+        }
+        if commands.iter().any(|command| {
+            session
+                .recordable_parameter(command)
+                .is_some_and(|(target, _)| self.parameter_recording.cancelled.contains(&target))
+        }) {
+            return Some(false);
+        }
+        if !self.parameter_write_available() {
+            return Some(false).filter(|_| self.parameter_recording.pending(stamp));
+        }
+        let mut released = Vec::new();
+        for command in commands {
+            let target = self
+                .workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .recordable_parameter(command)
+                .unwrap()
+                .0;
+            self.sample_parameter(stamp, command.clone(), false, true);
+            if let Some(index) = self
+                .parameter_recording
+                .pointer
+                .iter()
+                .position(|pass| pass.target == target)
+            {
+                released.push(self.parameter_recording.pointer.remove(index));
+            }
+        }
+        Some(self.commit_parameter_passes(stamp, released, ctx))
+    }
+
+    pub(crate) fn finish_parameter_pointer(&mut self, ctx: &Context) {
+        if !ctx.input(|input| input.pointer.primary_down()) {
+            let passes = std::mem::take(&mut self.parameter_recording.pointer);
+            self.parameter_recording.cancelled.clear();
+            if let Some(workspace) = &self.workspace {
+                self.commit_parameter_passes(
+                    workspace.session.stamp(),
+                    passes.into_iter().filter(|pass| pass.released).collect(),
+                    ctx,
+                );
+            }
+        }
+    }
+
+    pub(crate) fn controller_parameter_commands(&mut self, commands: Vec<Command>) -> Vec<Command> {
+        let writing = self.parameter_write_available();
+        if !writing && !self.parameter_recording_pending() {
+            return commands;
+        }
+        let stamp = self.workspace.as_ref().unwrap().session.stamp();
+        commands
+            .into_iter()
+            .filter_map(|command| {
+                let session = &self.workspace.as_ref().unwrap().session;
+                let Some((target, _)) = session.recordable_parameter(&command) else {
+                    return Some(command);
+                };
+                if writing {
+                    self.sample_parameter(stamp, command, true, false);
+                    return None;
+                }
+                (!self
+                    .parameter_recording
+                    .latched
+                    .iter()
+                    .any(|pass| pass.target == target))
+                .then_some(command)
+            })
+            .collect()
+    }
+
+    pub(crate) fn publish_parameter_latches(&self, ctx: &Context) {
+        let values = self
+            .workspace
+            .as_ref()
+            .filter(|_| self.parameter_write_available())
+            .map(|workspace| {
+                let stamp = workspace.session.stamp();
+                let values = self
+                    .parameter_recording
+                    .latched
+                    .iter()
+                    .filter(|pass| pass.stamp == stamp)
+                    .map(|pass| (pass.target, pass.samples.last().unwrap().value))
+                    .collect::<Vec<_>>();
+                (stamp, values)
+            });
+        ctx.data_mut(|data| {
+            let id = Id::new(LATCHES);
+            if let Some(values) = values {
+                data.insert_temp(id, values);
+            } else {
+                data.remove::<(Stamp, Vec<(AutomationTarget, f64)>)>(id);
+            }
+        });
+    }
+
+    pub(crate) fn hold_parameter_latches(&mut self) {
+        let beat = self.playback.beat;
+        let stamp = self
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.session.stamp());
+        for pass in &mut self.parameter_recording.latched {
+            if stamp == Some(pass.stamp) && (pass.last_beat..=1e8).contains(&beat) {
+                pass.last_beat = beat;
+            }
+        }
+    }
+
+    pub(crate) fn parameter_recording_pending(&self) -> bool {
+        self.workspace
+            .as_ref()
+            .is_some_and(|workspace| self.parameter_recording.pending(workspace.session.stamp()))
+    }
+
+    pub(crate) fn finish_parameter_recording(&mut self, ctx: &Context) -> bool {
+        let Some(workspace) = &mut self.workspace else {
+            return true;
+        };
+        let before = workspace.session.stamp();
+        match self
+            .parameter_recording
+            .finish(&mut workspace.session, self.playback.beat)
+        {
+            Ok((after, simplified)) => {
+                if self.tempo_recording.armed && (self.playback.playing || after != before) {
+                    self.midi_monitor.end_automation_pass();
+                }
+                if after != before {
+                    self.revision_changed(ctx);
+                }
+                if simplified {
+                    self.status(AUTOMATION_POINTS_REDUCED);
+                }
+                true
+            }
+            Err(error) => {
+                self.error("Could not record automation", error);
+                false
+            }
+        }
+    }
+
+    fn commit_parameter_passes(&mut self, stamp: Stamp, passes: Vec<Pass>, ctx: &Context) -> bool {
+        let end = self.playback.beat;
+        let mut simplified = false;
+        let writes = passes
+            .into_iter()
+            .filter(|pass| pass.stamp == stamp)
+            .map(|pass| {
+                simplified |= pass.simplified;
+                pass.finish(end)
+            })
+            .collect::<Result<Vec<_>, _>>();
+        let writes = match writes {
+            Ok(writes) if !writes.is_empty() => writes,
+            Ok(_) => return false,
+            Err(error) => {
+                self.error("Could not record automation", error);
+                return false;
+            }
+        };
+        let mut accepted = false;
+        self.edit(ctx, |session| {
+            let (after, reduced_at_splice) = session.apply_recorded_parameters(stamp, &writes)?;
+            simplified |= reduced_at_splice;
+            accepted = true;
+            Ok(after)
+        });
+        if accepted && simplified {
+            self.status(AUTOMATION_POINTS_REDUCED);
+        }
+        accepted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui::{self, Context};
+    use ndms_project::ProjectDocument;
+    use ndms_session::{Command, DeviceKind, ProjectSession};
+    use serde_json::json;
+
+    use crate::{Action, Desktop, Workspace};
+
+    fn arm(ctx: &Context) -> (Desktop, ndms_session::TrackId) {
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({"formatVersion":39,"tracks":[{"type":0,"volume":1.0}]}))
+            .unwrap();
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(doc, ctx, false));
+        let track = session(&app).track_id(0).unwrap();
+        app.dispatch(Action::ToggleTempoRecording, ctx);
+        app.playback.playing = true;
+        app.playback.beat = 2.0;
+        (app, track)
+    }
+
+    fn session(app: &Desktop) -> &ProjectSession {
+        &app.workspace.as_ref().unwrap().session
+    }
+
+    #[test]
+    fn f1022_long_controller_pass_keeps_the_sweep_and_final_hold_in_one_undo() {
+        let ctx = Context::default();
+        let (mut app, track) = arm(&ctx);
+        let previous = session(&app).document().manifest().clone();
+        let gain = |value| Command::SetVolume { track, value };
+        for i in 0..=512 {
+            app.playback.beat = 2.0 + f64::from(i) / 32.0;
+            app.dispatch(
+                Action::ControllerCommands(vec![gain(f64::from(i) / 512.0)]),
+                &ctx,
+            );
+        }
+        app.dispatch(Action::ControllerCommands(vec![gain(f64::NAN)]), &ctx);
+        let stamp = session(&app).stamp();
+        assert!(app.parameter_recording.owns(
+            ndms_session::Stamp {
+                revision: stamp.revision + 1,
+                ..stamp
+            },
+            ndms_session::AutomationTarget::Volume { track },
+        ));
+        app.playback.beat = 19.0;
+        app.dispatch(Action::Stop, &ctx);
+
+        let row = &session(&app).document().manifest()["tracks"][0];
+        let points = row["automation"][0]["points"].as_array().unwrap();
+        assert!(points.len() <= ndms_session::MAX_BUILTIN_AUTOMATION_POINTS);
+        assert_eq!(points[0], json!({"beat":2.0,"value":1.0}));
+        assert_eq!(points[1], json!({"beat":2.0,"value":0.0}));
+        assert_eq!(points[points.len() - 2], json!({"beat":18.0,"value":1.0}));
+        assert_eq!(points.last().unwrap(), &json!({"beat":19.0,"value":1.0}));
+        assert!(
+            points[1..].windows(2).all(|pair| {
+                pair[0]["beat"].as_f64().unwrap() < pair[1]["beat"].as_f64().unwrap()
+            })
+        );
+        for point in &points[1..points.len() - 1] {
+            assert_eq!(
+                point["value"].as_f64().unwrap(),
+                (point["beat"].as_f64().unwrap() - 2.0) / 16.0
+            );
+        }
+        assert_eq!(row["volume"], 1.0);
+        assert!(app.notice.as_ref().unwrap().message.contains("reduced"));
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &previous);
+        assert!(!session(&app).can_undo());
+    }
+
+    #[test]
+    fn f1022_dense_lane_budgets_a_pointer_sweep_without_discarding_outside_points() {
+        let ctx = Context::default();
+        let old = (0..248)
+            .map(|i| json!({"beat":i,"value":0.5,"curve":0.25}))
+            .chain([json!({"beat":280,"value":0.75,"curve":-0.5})])
+            .collect::<Vec<_>>();
+        let manifest = json!({"formatVersion":39,"tracks":[{"type":0,"volume":1.0,
+            "automation":[{"target":0,"points":old}]}]});
+        let mut app = Desktop::empty(None, vec![]);
+        let doc = ProjectDocument::new().with_manifest(manifest).unwrap();
+        app.workspace = Some(Workspace::new(doc, &ctx, false));
+        let previous = session(&app).document().manifest().clone();
+        let track = session(&app).track_id(0).unwrap();
+        app.dispatch(Action::ToggleTempoRecording, &ctx);
+        app.playback.playing = true;
+        let stamp = session(&app).stamp();
+        let gain = |value| Command::SetVolume { track, value };
+        for i in 0..=384 {
+            app.playback.beat = 250.0 + f64::from(i) / 32.0;
+            let value = if i <= 192 {
+                f64::from(i)
+            } else {
+                f64::from(384 - i)
+            } / 192.0;
+            let _ = ctx.run(Default::default(), |ctx| {
+                super::touch(ctx, stamp, gain(value), false);
+                app.record_parameter_drags(ctx);
+            });
+        }
+        app.playback.beat = 263.0;
+        assert_eq!(
+            app.record_parameter_release(Some(stamp), &[gain(0.0)], &ctx),
+            Some(true)
+        );
+        assert!(!app.parameter_recording_pending());
+        let row = &session(&app).document().manifest()["tracks"][0];
+        let points = row["automation"][0]["points"].as_array().unwrap();
+        assert!(points.len() <= ndms_session::MAX_BUILTIN_AUTOMATION_POINTS);
+        assert_eq!(&points[..247], &old[..247]);
+        assert_eq!(points.last().unwrap(), old.last().unwrap());
+        assert_eq!(points[247]["beat"], old[247]["beat"]);
+        assert_eq!(points[247]["value"], old[247]["value"]);
+        assert_eq!(points[248]["beat"], 250.0);
+        assert_eq!(points[249], json!({"beat":250.0,"value":0.0}));
+        assert!(points.contains(&json!({"beat":256.0,"value":1.0})));
+        assert_eq!(points[points.len() - 3], json!({"beat":262.0,"value":0.0}));
+        assert_eq!(points[points.len() - 2]["beat"], 263.0);
+        assert_eq!(points[points.len() - 2]["value"], 0.0);
+        assert!(app.notice.as_ref().unwrap().message.contains("reduced"));
+        app.dispatch(Action::Undo, &ctx);
+        assert!(session(&app).document().manifest() == &previous);
+        assert!(!session(&app).can_undo());
+    }
+
+    #[test]
+    fn f1022_saturated_lane_reports_the_rejection_before_starting_a_pass() {
+        let ctx = Context::default();
+        let points = (0..ndms_session::MAX_BUILTIN_AUTOMATION_POINTS)
+            .map(|beat| json!({"beat":beat,"value":0.5}))
+            .collect::<Vec<_>>();
+        let manifest = json!({"formatVersion":39,"tracks":[{"type":0,"volume":1.0,
+            "automation":[{"target":0,"points":points}]}]});
+        let doc = ProjectDocument::new().with_manifest(manifest).unwrap();
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(doc, &ctx, false));
+        let previous = session(&app).document().manifest().clone();
+        let track = session(&app).track_id(0).unwrap();
+        app.dispatch(Action::ToggleTempoRecording, &ctx);
+        app.playback.playing = true;
+        app.playback.beat = 260.0;
+        app.dispatch(
+            Action::ControllerCommands(vec![Command::SetVolume { track, value: 0.25 }]),
+            &ctx,
+        );
+        assert!(!app.parameter_recording_pending());
+        let notice = app.notice.as_ref().unwrap();
+        assert!(
+            notice.error
+                && notice
+                    .message
+                    .contains("insufficient space to start recording")
+        );
+        app.dispatch(Action::Stop, &ctx);
+        assert!(session(&app).document().manifest() == &previous);
+        assert!(!session(&app).can_undo());
+    }
+
+    #[test]
+    fn f1022_controller_pass_survives_mute_pointer_commit_and_graph_preparation() {
+        let ctx = Context::default();
+        let (mut app, track) = arm(&ctx);
+        let gain = |value| Command::SetVolume { track, value };
+        app.dispatch(
+            Action::ControllerCommands(vec![gain(0.25), Command::SetMute { track, value: true }]),
+            &ctx,
+        );
+        assert_eq!(
+            session(&app).document().manifest()["tracks"][0]["mute"],
+            true
+        );
+
+        // A pointer click elsewhere can commit while the controller is latched.
+        app.playback.beat = 3.0;
+        app.dispatch(
+            Action::PanelCommands(
+                session(&app).stamp(),
+                vec![Command::SetPan { track, value: 0.5 }],
+            ),
+            &ctx,
+        );
+        app.playback.preparing = true;
+        app.playback.beat = 4.0;
+        app.dispatch(Action::ControllerCommands(vec![gain(0.75)]), &ctx);
+        let _ = ctx.run(Default::default(), |ctx| app.record_parameter_drags(ctx));
+
+        app.modal = Some(crate::Modal::Rename {
+            track,
+            value: "New name".into(),
+            initial_focus: false,
+        });
+        app.playback.beat = 5.0;
+        let _ = ctx.run(Default::default(), |ctx| app.record_parameter_drags(ctx));
+        app.dispatch(Action::ControllerCommands(vec![gain(0.9)]), &ctx);
+        assert_eq!(
+            session(&app).document().manifest()["tracks"][0]["volume"],
+            1.0
+        );
+        app.modal = None;
+        app.playback.beat = 6.0;
+        app.dispatch(Action::Stop, &ctx);
+
+        let saved = &session(&app).document().manifest()["tracks"][0];
+        assert_eq!(saved["volume"], 0.75);
+        assert_eq!(saved["pan"], 0.5);
+        assert_eq!(
+            saved["automation"][1]["points"],
+            json!([
+                {"beat":2.0,"value":1.0},{"beat":2.0,"value":0.25},
+                {"beat":4.0,"value":0.75},{"beat":6.0,"value":0.75}
+            ])
+        );
+        app.dispatch(Action::Undo, &ctx);
+        let track_row = &session(&app).document().manifest()["tracks"][0];
+        assert_eq!(track_row["volume"], 1.0);
+        assert_eq!(track_row["pan"], 0.5);
+        assert_eq!(track_row["mute"], true);
+    }
+
+    #[test]
+    fn f1022_pointer_cancel_leaves_the_latch_and_undo_preserves_the_previous_edit() {
+        let ctx = Context::default();
+        let (mut app, track) = arm(&ctx);
+        let gain = |value| Command::SetVolume { track, value };
+        let pan = Command::SetPan { track, value: 0.5 };
+        app.dispatch(
+            Action::Commands(vec![Command::SetMute { track, value: true }]),
+            &ctx,
+        );
+        let previous = session(&app).document().manifest().clone();
+        let stamp = session(&app).stamp();
+        app.dispatch(Action::ControllerCommands(vec![gain(0.25)]), &ctx);
+
+        app.playback.beat = 3.0;
+        let _ = ctx.run(Default::default(), |ctx| {
+            super::touch(ctx, stamp, gain(0.9), false);
+            super::touch(ctx, stamp, pan.clone(), false);
+            app.record_parameter_drags(ctx);
+        });
+        let _ = ctx.run(
+            egui::RawInput {
+                focused: false,
+                ..Default::default()
+            },
+            |ctx| {
+                app.record_parameter_drags(ctx);
+                app.dispatch(
+                    Action::PanelCommands(stamp, vec![pan.clone(), gain(0.9)]),
+                    ctx,
+                );
+            },
+        );
+        assert_eq!(session(&app).document().manifest(), &previous);
+        assert!(app.dirty());
+
+        app.playback.beat = 4.0;
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &previous);
+        assert!(session(&app).can_undo());
+        app.dispatch(Action::Redo, &ctx);
+        let row = &session(&app).document().manifest()["tracks"][0];
+        assert_eq!(row["volume"], 0.25);
+        assert!(row.get("pan").is_none());
+        assert_eq!(
+            row["automation"][0]["points"][2],
+            json!({"beat":4.0,"value":0.25})
+        );
+    }
+
+    #[test]
+    fn f1022_seek_finishes_the_active_pointer_before_the_playhead_jumps() {
+        let ctx = Context::default();
+        let (mut app, track) = arm(&ctx);
+        let stamp = session(&app).stamp();
+        let gain = |value| Command::SetVolume { track, value };
+        let _ = ctx.run(Default::default(), |ctx| {
+            super::touch(ctx, stamp, gain(0.25), false);
+            app.record_parameter_drags(ctx);
+        });
+        app.playback.beat = 4.0;
+        app.dispatch(Action::ControllerCommands(vec![gain(0.75)]), &ctx);
+        app.dispatch(Action::Seek(1.0), &ctx);
+
+        let saved = &session(&app).document().manifest()["tracks"][0];
+        assert_eq!(saved["volume"], 0.25);
+        assert_eq!(
+            saved["automation"][0]["points"],
+            json!([
+                {"beat":2.0,"value":1.0},{"beat":2.0,"value":0.25},
+                {"beat":4.0,"value":0.25}
+            ])
+        );
+        assert_eq!(app.playback.beat, 1.0);
+        assert!(app.playback.playing);
+    }
+
+    #[test]
+    fn f1022_project_transition_reviews_the_pending_write_and_uses_its_own_generation() {
+        let ctx = Context::default();
+        let (mut app, track) = arm(&ctx);
+        let stamp = session(&app).stamp();
+        app.dispatch(
+            Action::ControllerCommands(vec![Command::SetVolume { track, value: 0.25 }]),
+            &ctx,
+        );
+        assert!(app.dirty());
+        assert!(!session(&app).is_dirty());
+        app.playback.beat = 5.0;
+        app.dispatch(Action::Transition(crate::Transition::New), &ctx);
+        assert!(matches!(
+            app.modal,
+            Some(crate::Modal::Changes(crate::Transition::New))
+        ));
+        assert_eq!(session(&app).stamp().generation, stamp.generation);
+        assert_eq!(
+            session(&app).document().manifest()["tracks"][0]["automation"][0]["points"][2],
+            json!({"beat":5.0,"value":0.25})
+        );
+
+        app.perform(crate::Transition::New, &ctx);
+        assert_ne!(session(&app).stamp().generation, stamp.generation);
+        app.dispatch(Action::Stop, &ctx);
+        assert!(!app.dirty());
+        assert!(!session(&app).can_undo());
+    }
+
+    #[test]
+    fn f1022_rhythm_bank_click_writes_a_step_at_the_playhead() {
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,
+                "tracks":[{"type":1,"instrument":{"kind":12}}]
+            }))
+            .unwrap();
+        let ctx = Context::default();
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(doc, &ctx, false));
+        let session = &app.workspace.as_ref().unwrap().session;
+        let manifest = session.document().manifest().clone();
+        let stamp = session.stamp();
+        let track = session.track_id(0).unwrap();
+        app.dispatch(Action::ToggleTempoRecording, &ctx);
+        app.playback.playing = true;
+        app.playback.beat = 4.0;
+        app.dispatch(
+            Action::PanelCommands(
+                stamp,
+                vec![Command::EditRhythm {
+                    track,
+                    edit: ndms_session::RhythmEdit::SelectBank { bank: 3 },
+                }],
+            ),
+            &ctx,
+        );
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.rhythm_state(track).unwrap().current_bank, 3);
+        let lane = &session.document().manifest()["tracks"][0]["automation"][0];
+        assert_eq!(lane["pluginParamId"], "bank");
+        assert_eq!(
+            lane["points"],
+            json!([
+                {"beat":4.0,"value":0.0},
+                {"beat":4.0,"value":1.0}
+            ])
+        );
+        app.dispatch(Action::Undo, &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.document().manifest(), &manifest);
+        assert!(!session.can_undo());
+    }
+
+    #[test]
+    fn f1022_controller_parameters_latch_through_stop_and_share_one_undo() {
+        let manifest = json!({
+            "formatVersion":39,"transport":{"bpm":120,"masterVolume":1.0,"timeSigDenominator":4,"timeSigNumerator":4},
+            "tracks":[{"type":0,"name":"Track","volume":1.0,
+                "devices":[{"builtinKind":4}],
+                "automation":[{"target":0,"points":[
+                    {"beat":0,"value":1.0},{"beat":3,"value":0.6},{"beat":10,"value":1.2}
+                ]}]}]
+        });
+        let doc = ProjectDocument::new()
+            .with_manifest(manifest.clone())
+            .unwrap();
+        let ctx = Context::default();
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(doc, &ctx, false));
+        let track = session(&app).track_id(0).unwrap();
+        let device = session(&app)
+            .device_id(track, DeviceKind::Audio, 0)
+            .unwrap();
+        let gain = |value| Command::SetVolume { track, value };
+
+        app.dispatch(Action::ToggleTempoRecording, &ctx);
+        app.playback.playing = true;
+        app.playback.beat = 2.0;
+        app.dispatch(
+            Action::ControllerCommands(vec![
+                gain(0.25),
+                Command::SetDeviceParameter {
+                    device,
+                    index: 0,
+                    value: -3.0,
+                },
+            ]),
+            &ctx,
+        );
+        app.playback.beat = 4.0;
+        app.hold_parameter_latches();
+        app.playback.beat = 5.0;
+        app.dispatch(Action::ControllerCommands(vec![gain(0.75)]), &ctx);
+        assert_eq!(session(&app).document().manifest(), &manifest);
+        assert!(!session(&app).can_undo());
+        app.playback.beat = 8.0;
+        app.dispatch(Action::Stop, &ctx);
+
+        let saved = session(&app).document().manifest();
+        let volume = &saved["tracks"][0]["automation"][0]["points"];
+        assert_eq!(volume.as_array().unwrap().len(), 7);
+        assert_eq!(volume[2]["beat"], 2.0);
+        assert_eq!(volume[2]["value"], 0.25);
+        assert_eq!(volume[3]["beat"], 4.0);
+        assert_eq!(volume[3]["value"], 0.25);
+        assert_eq!(volume[4]["beat"], 5.0);
+        assert_eq!(volume[4]["value"], 0.75);
+        assert_eq!(volume[5]["beat"], 8.0);
+        assert_eq!(volume[5]["value"], 0.75);
+        assert_eq!(
+            volume[6],
+            manifest["tracks"][0]["automation"][0]["points"][2]
+        );
+        let device_lane = &saved["tracks"][0]["automation"][1];
+        assert_eq!(device_lane["target"], 2);
+        assert_eq!(device_lane["points"][2]["beat"], 8.0);
+        assert_eq!(device_lane["points"][2]["value"], -3.0);
+        assert_eq!(saved["tracks"][0]["devices"][0]["params"][0], -3.0);
+        let mut renderer =
+            ndms_engine::Renderer::prepare(session(&app).document(), 48_000).unwrap();
+        let effect = ndms_engine::EffectId {
+            node: ndms_engine::NodeId::Track(0),
+            slot: Some(0),
+        };
+        for (beat, expected) in [(1, 0.0), (7, -3.0)] {
+            renderer.seek(beat * 24_000);
+            renderer.render(64, 64).unwrap();
+            assert_eq!(
+                renderer.automated_effect_parameter(effect, 0),
+                Some(expected)
+            );
+        }
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &manifest);
+        assert!(!session(&app).can_undo());
+
+        app.dispatch(Action::ControllerCommands(vec![gain(0.5)]), &ctx);
+        let stopped = session(&app).document().manifest();
+        assert_eq!(stopped["tracks"][0]["volume"], 0.5);
+        assert_eq!(
+            stopped["tracks"][0]["automation"],
+            manifest["tracks"][0]["automation"]
+        );
+    }
+}

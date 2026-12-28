@@ -46,7 +46,7 @@ fn dropped_approved_connection_preserves_input_for_manual_search_and_explicit_re
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    if let Some(action) = panel.show(ui, Some(&session), false) {
+                    if let Some(action) = panel.show(ui, Some(&session), false, None) {
                         assert!(matches!(action, AssistantAction::Search));
                         assert!(!panel.dispatch(action, Some(&mut session), false));
                     }
@@ -112,6 +112,56 @@ fn dropped_approved_connection_preserves_input_for_manual_search_and_explicit_re
 }
 
 #[test]
+fn local_ask_previews_focused_script_metadata_before_send() {
+    let focus =
+        "The user has a JavaScript script open (item ID 00000000-0000-4000-8000-000000000001).";
+    let mut panel = LocalPanel {
+        enabled: true,
+        question: QUESTION.into(),
+        ..Default::default()
+    };
+    let ctx = egui::Context::default();
+    crate::theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    ctx.style_mut(|style| style.animation_time = 0.0);
+    let mut frame = |events, script_context| {
+        ctx.run(
+            egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    assert!(
+                        panel
+                            .show(ui, Mode::Ask, None, false, false, script_context)
+                            .is_none()
+                    );
+                });
+            },
+        )
+    };
+    let initial = frame(vec![], None);
+    frame(
+        vec![activate(&initial, "Local model", Action::Click)],
+        Some(focus),
+    );
+    let shows_focus = |frame: egui::FullOutput| {
+        frame.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text().contains(focus))
+        })
+    };
+    assert!(shows_focus(frame(vec![], Some(focus))));
+    assert!(!shows_focus(frame(vec![], None)));
+    assert!(panel.pending.is_none());
+    assert_eq!(panel.question, QUESTION);
+}
+
+#[test]
 fn local_model_conversations_and_diagnostics_stay_out_of_saved_settings() {
     use std::{fs, path::Path};
 
@@ -168,7 +218,7 @@ fn local_model_conversations_and_diagnostics_stay_out_of_saved_settings() {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    if let Some(action) = app.assistant.show(ui, Some(&session), false) {
+                    if let Some(action) = app.assistant.show(ui, Some(&session), false, None) {
                         app.assistant.dispatch(action, Some(&mut session), false);
                     }
                 });

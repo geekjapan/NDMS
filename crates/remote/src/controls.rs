@@ -2,6 +2,8 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Presentation keys and gesture phases follow Nota ea4778c2.
 
+use std::collections::BTreeMap;
+
 use ndms_session::{Command, DeviceId, ProjectSession, RackEdit, Stamp, TrackId};
 use serde_json::{Value, json};
 
@@ -23,6 +25,12 @@ pub enum ControlBinding {
 }
 
 impl ControlBinding {
+    fn device(&self) -> DeviceId {
+        match *self {
+            Self::DeviceParameter { device, .. } | Self::RackMacro { device, .. } => device,
+        }
+    }
+
     fn command(&self, normalized: f64) -> Command {
         let value = normalized.clamp(0.0, 1.0);
         match *self {
@@ -76,10 +84,29 @@ pub struct TrackControls {
     pub xy: Option<(String, [ControlKnob; 2])>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DisplayDevice {
+    Instrument(&'static str),
+    Audio(&'static str),
+    Midi(&'static str),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DisplayReadback {
+    GainReduction(u8),
+    ReverbTail([Option<u8>; 64]),
+    MidiNotes {
+        input: Option<u8>,
+        output: Option<u8>,
+    },
+}
+
 #[derive(Default)]
 pub(crate) struct Catalog {
     pub(crate) stamp: Option<Stamp>,
     pub(crate) tracks: Vec<TrackControls>,
+    pub(crate) displays: BTreeMap<DeviceId, DisplayDevice>,
+    pub(crate) readbacks: BTreeMap<DeviceId, DisplayReadback>,
 }
 
 impl Catalog {
@@ -215,17 +242,53 @@ impl Cursor {
         packet
     }
 
+    pub(crate) fn shown_device(
+        self,
+        tracks: &Catalog,
+        track: TrackId,
+    ) -> Option<(DeviceId, DisplayDevice)> {
+        let controls = tracks.on_track(Some(track))?;
+        let device = self
+            .valid(controls)
+            .page(controls)?
+            .knobs
+            .first()?
+            .binding
+            .device();
+        Some((device, *tracks.displays.get(&device)?))
+    }
+
     pub(crate) fn display(
         self,
         tracks: &Catalog,
         track: Option<TrackId>,
         generation: u64,
+        gesture: Option<&Gesture>,
     ) -> MacroFrame {
         let controls = tracks.on_track(track);
         let current = controls.map_or(Self::default(), |controls| self.valid(controls));
         let page = controls.and_then(|controls| {
             let device = controls.devices.get(current.device)?;
-            Some((device.name.as_str(), device.pages.get(current.page)?))
+            let page = device.pages.get(current.page)?;
+            let kind = page
+                .knobs
+                .first()
+                .and_then(|knob| tracks.displays.get(&knob.binding.device()));
+            let picture =
+                kind.and_then(|kind| display::Picture::for_device(*kind, device, current.page));
+            let overlay =
+                gesture.and_then(|gesture| gesture.overlay(tracks.stamp?, controls.track, page));
+            let readback = page
+                .knobs
+                .first()
+                .and_then(|knob| tracks.readbacks.get(&knob.binding.device()));
+            Some(display::Page::new(
+                &device.name,
+                page,
+                picture,
+                overlay,
+                readback,
+            ))
         });
         MacroFrame::new(track, generation, current, page)
     }
@@ -276,6 +339,7 @@ pub(crate) struct Gesture {
     track: TrackId,
     kind: GestureKind,
     bindings: [Option<ControlBinding>; 2],
+    live_value: f64,
 }
 
 impl Gesture {
@@ -284,13 +348,45 @@ impl Gesture {
         track: TrackId,
         kind: GestureKind,
         bindings: [Option<ControlBinding>; 2],
+        live_value: f64,
     ) -> Self {
         Self {
             stamp,
             track,
             kind,
             bindings,
+            live_value,
         }
+    }
+
+    pub(crate) fn update(
+        &mut self,
+        stamp: Stamp,
+        track: TrackId,
+        kind: GestureKind,
+        bindings: &[Option<ControlBinding>; 2],
+        value: f64,
+    ) {
+        if (self.stamp, self.track, self.kind, &self.bindings) == (stamp, track, kind, bindings) {
+            self.live_value = value;
+        }
+    }
+
+    fn overlay(&self, stamp: Stamp, track: TrackId, page: &ControlPage) -> Option<String> {
+        let GestureKind::Macro(index) = self.kind else {
+            return None;
+        };
+        let knob = page.knobs.get(usize::from(index))?;
+        (self.stamp == stamp
+            && self.track == track
+            && self.bindings[0].as_ref() == Some(&knob.binding))
+        .then(|| {
+            format!(
+                "{} {:.0}%",
+                knob.name,
+                self.live_value.clamp(0.0, 1.0) * 100.0
+            )
+        })
     }
 
     pub(crate) fn finish(
@@ -314,5 +410,168 @@ impl Gesture {
                 .collect();
             let _ = session.apply(self.stamp, &changes);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use ndms_project::ProjectDocument;
+
+    fn decode(packet: Value) -> Vec<u8> {
+        assert_eq!(
+            (packet["w"].as_u64(), packet["h"].as_u64()),
+            (Some(128), Some(48))
+        );
+        assert_eq!(packet["enc"], "rle4");
+        let dots: Vec<_> = STANDARD
+            .decode(packet["f"].as_str().unwrap())
+            .unwrap()
+            .into_iter()
+            .flat_map(|run| std::iter::repeat_n(run & 15, usize::from(run >> 4) + 1))
+            .collect();
+        assert_eq!(dots.len(), 128 * 48);
+        dots
+    }
+
+    #[test]
+    fn f0808_macro_led_changes_picture_and_header_from_the_active_device_page_and_gesture() {
+        let session = ProjectSession::new(ProjectDocument::new().with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[{"type":1,"devices":[{"builtinKind":7},{"builtinKind":2},{"builtinKind":5}]}]
+        })).unwrap());
+        let track = session.track_id(0).unwrap();
+        let stamp = session.stamp();
+        let filter = session
+            .device_id(track, ndms_session::DeviceKind::Audio, 0)
+            .unwrap();
+        let reverb = session
+            .device_id(track, ndms_session::DeviceKind::Audio, 1)
+            .unwrap();
+        let other = session
+            .device_id(track, ndms_session::DeviceKind::Audio, 2)
+            .unwrap();
+        let knob = |id, index, name: &str, normalized| ControlKnob {
+            name: name.into(),
+            normalized,
+            text: format!("{:.0}%", normalized * 100.0),
+            automated: false,
+            binding: ControlBinding::DeviceParameter {
+                device: id,
+                parameter: index,
+                min: 0.0,
+                max: 1.0,
+            },
+        };
+        let page = |name: &str, knobs| ControlPage {
+            name: name.into(),
+            knobs,
+        };
+        let device = |pages| ControlDevice {
+            name: "Same user display name".into(),
+            pages,
+        };
+        let mut catalog = Catalog {
+            stamp: Some(stamp),
+            tracks: vec![TrackControls {
+                track,
+                xy: None,
+                devices: vec![
+                    device(vec![
+                        page(
+                            "Main",
+                            vec![knob(filter, 0, "Freq", 0.35), knob(filter, 1, "Res", 0.45)],
+                        ),
+                        page(
+                            "More",
+                            vec![
+                                knob(filter, 2, "LFO Rate", 0.35),
+                                knob(filter, 3, "LFO Amt", 0.45),
+                            ],
+                        ),
+                    ]),
+                    device(vec![page(
+                        "Main",
+                        vec![
+                            knob(reverb, 0, "Decay", 0.35),
+                            knob(reverb, 1, "HF Damp", 0.45),
+                        ],
+                    )]),
+                    device(vec![page(
+                        "Main",
+                        vec![knob(other, 0, "Freq", 0.35), knob(other, 1, "Res", 0.45)],
+                    )]),
+                ],
+            }],
+            readbacks: BTreeMap::new(),
+            displays: BTreeMap::from([
+                (filter, DisplayDevice::Audio("auto-filter")),
+                (reverb, DisplayDevice::Audio("reverb")),
+            ]),
+        };
+        let frame = |catalog: &Catalog, device, page| {
+            decode(
+                Cursor { device, page }
+                    .display(catalog, Some(track), stamp.generation, None)
+                    .packet(1),
+            )
+        };
+        let main = frame(&catalog, 0, 0);
+        assert_eq!(&main[..7 * 128], &frame(&catalog, 1, 0)[..7 * 128]);
+        assert_eq!(main[16 * 128 + 8], 13);
+        assert_eq!(main[39 * 128 + 112], 13);
+        assert_ne!(&main[8 * 128..], &frame(&catalog, 1, 0)[8 * 128..]);
+        assert_ne!(&main[8 * 128..], &frame(&catalog, 0, 1)[8 * 128..]);
+        let dry = frame(&catalog, 1, 0);
+        catalog
+            .readbacks
+            .insert(reverb, DisplayReadback::ReverbTail([Some(18); 64]));
+        let measured = frame(&catalog, 1, 0);
+        assert_eq!(measured[28 * 128 + 112], 9);
+        assert_ne!(&dry[8 * 128..], &measured[8 * 128..]);
+        assert_eq!(frame(&catalog, 0, 0), main);
+        let fallback = frame(&catalog, 2, 0);
+        assert_eq!(fallback[29 * 128 + 2], 1);
+        assert_eq!(fallback[30 * 128 + 2], 10);
+        catalog.tracks[0].devices[0].pages[0].knobs[0].normalized = 0.7;
+        let changed = frame(&catalog, 0, 0);
+        assert_ne!(&main[8 * 128..], &changed[8 * 128..]);
+
+        let binding = catalog.tracks[0].devices[0].pages[0].knobs[0]
+            .binding
+            .clone();
+        let mut gesture = Gesture::new(
+            stamp,
+            track,
+            GestureKind::Macro(0),
+            [Some(binding.clone()), None],
+            0.55,
+        );
+        let turning = |gesture: &Gesture| {
+            decode(
+                Cursor::default()
+                    .display(&catalog, Some(track), stamp.generation, Some(gesture))
+                    .packet(1),
+            )
+        };
+        let first = turning(&gesture);
+        assert_eq!(&first[..128], &[13; 128]);
+        assert_eq!(&first[8 * 128..], &changed[8 * 128..]);
+        gesture.update(
+            stamp,
+            track,
+            GestureKind::Macro(0),
+            &[Some(binding), None],
+            0.89,
+        );
+        assert_ne!(&first[..7 * 128], &turning(&gesture)[..7 * 128]);
+        let other_page = Cursor { device: 0, page: 1 }.display(
+            &catalog,
+            Some(track),
+            stamp.generation,
+            Some(&gesture),
+        );
+        assert_eq!(decode(other_page.packet(1)), frame(&catalog, 0, 1));
     }
 }

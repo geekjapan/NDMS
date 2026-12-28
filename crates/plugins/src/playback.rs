@@ -576,7 +576,13 @@ fn handle_command(
         }
         PluginCommand::SaveState => (PluginEvent::StateSaved(host.save_state()?), false),
         PluginCommand::RestoreState(state) => {
+            let latency = host.info().latency_frames;
             host.restore_state(&state)?;
+            if host.info().latency_frames != latency {
+                return Err(PluginError::Protocol(
+                    "hosted latency changed; prepare a new playback graph",
+                ));
+            }
             host.reset()?;
             (PluginEvent::StateRestored, true)
         }

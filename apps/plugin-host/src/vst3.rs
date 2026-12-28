@@ -449,10 +449,13 @@ impl PluginBackend for Vst3Unit {
         state.validate_for(self.info.descriptor.id)?;
         let state = plughost_core::PluginState::from_bytes(state.as_bytes())
             .map_err(|_| PluginError::InvalidState)?;
-        self.wake_processing();
         self.plugin
             .restore_state(&state, StatePurpose::Project)
-            .map_err(native_error)
+            .map_err(native_error)?;
+        // VST3 exposes the restored preset's latency after the processor activates again.
+        self.reset()?;
+        self.info.latency_frames = Process::<f32>::latency(&self.plugin).map_err(native_error)?;
+        Ok(())
     }
 
     fn reset(&mut self) -> Result<(), PluginError> {

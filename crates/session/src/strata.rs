@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 use crate::edit::{Candidate, object};
 use crate::identity::DevicePosition;
 use crate::{
-    CommandSnapshot, DeviceId, DeviceKind, EditPreview, ProjectSession, SessionError, Stamp, device,
+    Command, CommandSnapshot, DeviceId, DeviceKind, EditPreview, ProjectSession, SessionError,
+    Stamp, device,
 };
 
 const STRATA: i32 = 15;
@@ -150,6 +151,16 @@ impl CommandSnapshot {
         device: DeviceId,
         bytes: Option<&[u8]>,
     ) -> Result<EditPreview, SessionError> {
+        self.preview_strata_capture(device, bytes, None)
+    }
+
+    /// Stages the loop and optional baseline tempo in one undoable edit.
+    pub fn preview_strata_capture(
+        self,
+        device: DeviceId,
+        bytes: Option<&[u8]>,
+        bpm: Option<f64>,
+    ) -> Result<EditPreview, SessionError> {
         self.current.build_preview(
             self.stamp,
             |candidate| {
@@ -164,6 +175,9 @@ impl CommandSnapshot {
                 } else {
                     None
                 };
+                if let (Some(bpm), Some(_)) = (bpm, bytes) {
+                    candidate.apply_all(&[Command::SetTempo { bpm }])?;
+                }
                 replace_state(candidate, pos, bytes)
             },
             false,

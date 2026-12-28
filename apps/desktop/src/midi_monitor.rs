@@ -43,6 +43,12 @@ pub struct Monitor {
 }
 
 impl Monitor {
+    pub(crate) fn end_automation_pass(&mut self) {
+        // A delayed pre-stop CC must not become a second, manual edit after Stop.
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        self.controller.advance_cutoff();
+    }
+
     pub fn load(_storage: Option<&dyn eframe::Storage>) -> Self {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         return Self {
@@ -249,7 +255,8 @@ impl Monitor {
         }
         let launches = std::mem::take(&mut edits.launches);
         let tools = std::mem::take(&mut edits.tools);
-        (activity, edits.commands(), launches, tools)
+        edits.read_latches(ctx, session);
+        (activity, edits.commands_for(session), launches, tools)
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]

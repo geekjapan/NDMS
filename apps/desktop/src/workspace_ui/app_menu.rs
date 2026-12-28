@@ -447,10 +447,20 @@ impl Desktop {
             )
             .on_hover_text(tr("Time signature track"));
         }
+        let writing = self.parameter_recording_pending();
         if let Some(workspace) = &self.workspace
             && !self.show_welcome
         {
+            let can_play_pause = self.playback.playing || self.play_ready();
             let transport = ui.menu_button(tr("Transport"), |ui| {
+                menu(
+                    ui,
+                    tr("Play / Pause"),
+                    &self.settings.current.label(ctx, Shortcut::PlayPause),
+                    can_play_pause,
+                    Action::PlayPause,
+                    actions,
+                );
                 if ui
                     .checkbox(
                         &mut self.settings.current.arm_on_select,
@@ -485,7 +495,7 @@ impl Desktop {
                     ui,
                     tr("Undo"),
                     &self.settings.current.label(ctx, Shortcut::Undo),
-                    workspace.session.can_undo(),
+                    writing || workspace.session.can_undo(),
                     Action::Undo,
                     actions,
                 );
@@ -493,7 +503,7 @@ impl Desktop {
                     ui,
                     tr("Redo"),
                     &self.settings.current.label(ctx, Shortcut::Redo),
-                    workspace.session.can_redo(),
+                    !writing && workspace.session.can_redo(),
                     Action::Redo,
                     actions,
                 );

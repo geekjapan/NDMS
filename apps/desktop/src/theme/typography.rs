@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Typeface roles follow Nota DAW at ea4778c2. Copyright (c) 2026 Nota DAW Team and contributors.
+
+use std::sync::{Arc, OnceLock};
+
+use eframe::egui::{self, FontData, FontDefinitions, FontFamily, Id};
+use ndms_mcp::ThemeDraft;
+
+#[cfg(any(test, target_os = "macos", target_os = "linux", windows))]
+#[path = "typography/installed.rs"]
+mod installed;
+#[cfg(test)]
+#[path = "typography/tests.rs"]
+mod tests;
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct Typography {
+    classic: bool,
+    words: Option<String>,
+    values: Option<String>,
+}
+
+impl Typography {
+    pub(super) fn stock(classic: bool) -> Self {
+        Self {
+            classic,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn skin(classic: bool, theme: &ThemeDraft) -> Self {
+        let font = &theme.data()["font"];
+        let name = |role: &str| font[role].as_str().map(str::trim).map(str::to_owned);
+        Self {
+            classic,
+            words: name("family"),
+            values: name("values"),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Worn {
+    typography: Typography,
+    revision: u64,
+}
+
+pub(super) fn code_family() -> FontFamily {
+    FontFamily::Name("code".into())
+}
+
+pub(super) fn current(ctx: &egui::Context) -> Typography {
+    ctx.data(|data| data.get_temp::<Worn>(Id::NULL))
+        .map(|worn| worn.typography)
+        .unwrap_or_default()
+}
+
+pub(super) fn wear(ctx: &egui::Context, typography: Typography) {
+    let previous = ctx.data(|data| data.get_temp::<Worn>(Id::NULL));
+    if previous
+        .as_ref()
+        .is_some_and(|worn| worn.typography == typography)
+    {
+        return;
+    }
+    let revision = previous.map_or(0, |worn| worn.revision + 1);
+    let mut fonts = definitions(ctx, &typography);
+    // A fresh definition supersedes a queued A → B update if A is reselected before the next pass.
+    fonts.families.insert(
+        FontFamily::Name(format!("theme revision {revision}").into()),
+        Vec::new(),
+    );
+    ctx.set_fonts(fonts);
+    ctx.data_mut(|data| {
+        data.insert_temp(
+            Id::NULL,
+            Worn {
+                typography,
+                revision,
+            },
+        )
+    });
+    ctx.request_repaint();
+}
+
+fn definitions(ctx: &egui::Context, typography: &Typography) -> FontDefinitions {
+    static BASE: OnceLock<FontDefinitions> = OnceLock::new();
+    let mut fonts = BASE.get_or_init(super::platform_fonts).clone();
+    let look_up = |name| lookup(ctx, name);
+    let words = typography.words.as_deref().and_then(look_up);
+    let geist = look_up("Geist");
+    let values = typography.values.as_deref().and_then(look_up);
+    let classic = typography.classic;
+    let display = super::display_family();
+    let proportional = FontFamily::Proportional;
+    let monospace = FontFamily::Monospace;
+    fonts
+        .families
+        .insert(code_family(), fonts.families[&monospace].clone());
+
+    if let Some(geist) = geist {
+        prepend(&mut fonts, "geist-ui", geist, [&proportional, &display]);
+    }
+    if let Some(face) = words {
+        prepend(&mut fonts, "skin-words", face, [&proportional, &display]);
+    }
+    if classic {
+        if let Some(geist_mono) = look_up("Geist Mono") {
+            prepend(&mut fonts, "geist-values", geist_mono, [&monospace]);
+        }
+    } else {
+        fonts
+            .families
+            .insert(monospace.clone(), fonts.families[&proportional].clone());
+    }
+    if let Some(face) = values {
+        prepend(&mut fonts, "skin-values", face, [&monospace]);
+    }
+    fonts
+}
+
+fn prepend<'a>(
+    fonts: &mut FontDefinitions,
+    key: &str,
+    face: Arc<FontData>,
+    roles: impl IntoIterator<Item = &'a FontFamily>,
+) {
+    fonts.font_data.insert(key.to_owned(), face);
+    for role in roles {
+        fonts
+            .families
+            .get_mut(role)
+            .expect("typography role")
+            .insert(0, key.to_owned());
+    }
+}
+
+pub(super) fn eligible_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && !name
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '/' | '\\' | ':'))
+}
+
+fn lookup(_ctx: &egui::Context, name: &str) -> Option<Arc<FontData>> {
+    if !eligible_name(name) {
+        return None;
+    }
+    #[cfg(all(not(test), any(target_os = "macos", target_os = "linux", windows)))]
+    return installed::lookup(name);
+    #[cfg(test)]
+    return _ctx
+        .data(|data| data.get_temp::<tests::Lookup>(Id::NULL))
+        .and_then(|find| find(name));
+    #[cfg(all(not(test), not(any(target_os = "macos", target_os = "linux", windows))))]
+    None
+}

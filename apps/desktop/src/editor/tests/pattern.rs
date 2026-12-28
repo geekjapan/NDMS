@@ -171,7 +171,7 @@ fn labels<'a>(output: &'a egui::FullOutput, text: &'a str) -> impl Iterator<Item
         .shapes
         .iter()
         .filter_map(move |shape| match &shape.shape {
-            Shape::Text(item) if item.galley.text() == text => {
+            Shape::Text(item) if item.galley.text() == text && !item.galley.elided => {
                 Some(item.visual_bounding_rect().center())
             }
             _ => None,

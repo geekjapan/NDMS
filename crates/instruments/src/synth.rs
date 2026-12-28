@@ -341,6 +341,56 @@ impl Synth {
         }
     }
 
+    fn render_steady_single<const SUSTAIN: bool>(&mut self, index: usize, output: &mut [[f32; 2]]) {
+        let voice = &mut self.voices[index];
+        // The first tick clears the fresh-note flag even when expression is settled.
+        voice.expression.tick(self.global, self.expression_coeff);
+        let bend = voice.expression.bend();
+        let bend_multiplier = if bend == 0.0 { 1.0 } else { pitch_ratio(bend) };
+        let oscillator = self.oscillators[0];
+        let step =
+            (voice.frequency * self.tuning * bend_multiplier / self.sample_rate) * oscillator.ratio;
+        let pressure = f64::from(voice.expression.pressure());
+        let velocity = f64::from((1.0 - self.velocity_gain) + self.velocity_gain * voice.velocity);
+        let amplitude = velocity * (1.0 + 0.5 * pressure);
+        let coefficients = if self.filter > 0 {
+            let octaves = f64::from(voice.expression.slide()) * 2.0 + pressure * 2.0;
+            let cutoff = (self.cutoff * 2.0_f64.powf(octaves)).clamp(20.0, 20000.0);
+            FilterCoefficients::new(cutoff, self.sample_rate, 2.0 - 1.94 * self.resonance)
+        } else {
+            FilterCoefficients::default()
+        };
+
+        let mut phase = voice.phase[0];
+        let sustained_gain = f64::from(voice.env.level) * amplitude * f64::from(self.gain) * 0.25;
+        for output in output {
+            if !SUSTAIN {
+                voice.env.tick(&self.env);
+                if voice.env.stage == Stage::Off {
+                    break;
+                }
+            }
+            let value = sample(self.wave, phase, self.pulse_width);
+            phase += step;
+            if phase >= 1.0 {
+                phase -= phase.floor();
+            }
+            let mut signal = 0.0 + value * oscillator.pan[0];
+            if self.filter > 0 {
+                signal = coefficients.tick(&mut voice.filters[0], signal, self.filter);
+            }
+            let gain = if SUSTAIN {
+                sustained_gain
+            } else {
+                f64::from(voice.env.level) * amplitude * f64::from(self.gain) * 0.25
+            };
+            let sample = signal * gain;
+            output[0] += (sample * self.pan[0]) as f32;
+            output[1] += (sample * self.pan[1]) as f32;
+        }
+        voice.phase[0] = phase;
+    }
+
     fn key_up(&mut self, key: Key) {
         if self.pedal != 0
             && let Some(slot) = self.pending.iter_mut().find(|slot| slot.is_none())
@@ -441,6 +491,27 @@ impl crate::VoiceEngine for Synth {
     }
 
     fn render(&mut self, output: &mut [[f32; 2]]) {
+        if output.is_empty() {
+            return;
+        }
+        if self.unison == 1 && self.filter_env == 0.0 {
+            let Some(first) = self.voices.iter().position(|v| v.env.stage != Stage::Off) else {
+                return;
+            };
+            if self.voices[first..].iter().all(|voice| {
+                voice.env.stage == Stage::Off
+                    || (voice.frequency == voice.target && voice.expression.is_settled(self.global))
+            }) {
+                for index in first..self.voices.len() {
+                    match self.voices[index].env.stage {
+                        Stage::Off => {}
+                        Stage::Sustain => self.render_steady_single::<true>(index, output),
+                        _ => self.render_steady_single::<false>(index, output),
+                    }
+                }
+                return;
+            }
+        }
         for voice in &mut self.voices {
             if voice.env.stage == Stage::Off {
                 continue;

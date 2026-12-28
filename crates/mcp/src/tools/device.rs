@@ -6,8 +6,8 @@ use ndms_midi_effects::MidiEffectKind;
 use ndms_project::ProjectDocument;
 use ndms_racks::{Child, RackState};
 use ndms_session::{
-    Command, DeviceId, DeviceKind, ProjectSession, RackEdit, SIDECHAIN_ROUTE_CAPACITY, Stamp,
-    TrackId, rack_layout::RackLayout,
+    AutomationBreakpoint, AutomationTarget, Command, DeviceId, DeviceKind, EditPreview,
+    ProjectSession, RackEdit, SIDECHAIN_ROUTE_CAPACITY, Stamp, TrackId, rack_layout::RackLayout,
 };
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
@@ -884,12 +884,144 @@ pub(super) fn query(
     }
 }
 
+/// A validated batch and its staged readback. Dropping it leaves the project unchanged.
+pub struct DeviceParameterEdit {
+    commands: Vec<Command>,
+    preview: EditPreview,
+}
+
+impl DeviceParameterEdit {
+    /// Commit a regular edit or record the changes at the owner beat.
+    pub fn commit(
+        self,
+        session: &mut ProjectSession,
+        recording_beat: Option<f64>,
+        mut lane_owned: impl FnMut(AutomationTarget) -> bool,
+    ) -> Result<(), String> {
+        let mut writes = Vec::new();
+        for command in self.commands {
+            let Some((target, value)) = session.recordable_parameter(&command) else {
+                if recording_beat.is_some() {
+                    return Err(
+                        "The batch contains parameters that cannot be recorded by Auto Rec.".into(),
+                    );
+                }
+                continue;
+            };
+            if lane_owned(target) {
+                return Err(
+                    "Finish the active automation write for this parameter before editing it."
+                        .into(),
+                );
+            }
+            if let Some(beat) = recording_beat {
+                writes.push((
+                    command,
+                    vec![AutomationBreakpoint {
+                        beat,
+                        value,
+                        curve: 0.0,
+                    }],
+                ));
+            }
+        }
+        if recording_beat.is_some() {
+            session
+                .apply_recorded_parameters(self.preview.stamp(), &writes)
+                .map_err(session_error)?;
+        } else {
+            session
+                .commit_preview(self.preview)
+                .map_err(session_error)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn edit_parameters(
+    args: &Value,
+    session: &mut ProjectSession,
+    stamp: Stamp,
+    transport: crate::TransportView,
+    apply: impl FnOnce(&mut ProjectSession, DeviceParameterEdit) -> Result<(), String>,
+) -> Result<Value, String> {
+    if !args["part"].is_null() || !args["partIndex"].is_null() {
+        return Err("This device interface requires raw parameter edits".into());
+    }
+    let target = resolve(from_args(args, session)?, session)?;
+    let parameters = if let Some(address) = target.address.rack {
+        let rack = session.rack_state(target.id).map_err(session_error)?;
+        rack_parameters(rack_child(&rack, address)?, address)?
+    } else {
+        target.parameters(session.document())?
+    };
+    let slot = target
+        .address
+        .rack
+        .map(RackRef::slot)
+        .transpose()?
+        .unwrap_or_default();
+    let commands = parameter_changes(
+        target.has_eq3_profile(),
+        &parameters,
+        &args["values"],
+        &args["raw"],
+    )?
+    .into_iter()
+    .map(|(index, value)| match target.address.rack {
+        Some(address) => Command::SetRackDeviceParameter {
+            rack: target.id,
+            chain: address.chain,
+            kind: address.kind,
+            slot,
+            index,
+            value,
+        },
+        None => Command::SetDeviceParameter {
+            device: target.id,
+            index,
+            value,
+        },
+    })
+    .collect::<Vec<_>>();
+    let track = session
+        .track_index(target.address.track)
+        .ok_or("Unknown device.track")?;
+    let preview = session.preview(stamp, &commands).map_err(session_error)?;
+    if let Some(address) = target.address.rack {
+        let rack = preview.rack_state(target.id).map_err(session_error)?;
+        let child = rack_child(&rack, address)?;
+        let parameters = Some(rack_parameters(child, address)?);
+        let state = state(
+            identity(address.kind, child.kind, None),
+            parameters,
+            transport.playing,
+        );
+        if !commands.is_empty() {
+            apply(session, DeviceParameterEdit { commands, preview })?;
+        }
+        return Ok(state);
+    }
+    let document = preview.document();
+    let chain = &document.manifest()["tracks"][track][chain(target.address.chain)];
+    let node = if target.address.chain == DeviceKind::Instrument {
+        chain
+    } else {
+        &chain[target.address.index as usize]
+    };
+    let staged = Resolved { node, ..target };
+    let state = staged.state(!staged.has_eq3_profile(), transport.playing, &[], document)?;
+    if !commands.is_empty() {
+        apply(session, DeviceParameterEdit { commands, preview })?;
+    }
+    Ok(state)
+}
+
 pub(super) fn edit(
     name: &str,
     args: &Value,
     session: &mut ProjectSession,
     stamp: Stamp,
-    transport: crate::TransportView,
 ) -> Result<Value, String> {
     if matches!(
         name,
@@ -910,75 +1042,6 @@ pub(super) fn edit(
     if name == "move_device_to_track" {
         return transfer_device(args, session, stamp);
     }
-    if name == "set_device_params" {
-        if !args["part"].is_null() || !args["partIndex"].is_null() {
-            return Err("This device interface requires raw parameter edits".into());
-        }
-        let target = resolve(from_args(args, session)?, session)?;
-        let parameters = if let Some(address) = target.address.rack {
-            let rack = session.rack_state(target.id).map_err(session_error)?;
-            rack_parameters(rack_child(&rack, address)?, address)?
-        } else {
-            target.parameters(session.document())?
-        };
-        let slot = target
-            .address
-            .rack
-            .map(RackRef::slot)
-            .transpose()?
-            .unwrap_or_default();
-        let commands = parameter_changes(
-            target.has_eq3_profile(),
-            &parameters,
-            &args["values"],
-            &args["raw"],
-        )?
-        .into_iter()
-        .map(|(index, value)| match target.address.rack {
-            Some(address) => Command::SetRackDeviceParameter {
-                rack: target.id,
-                chain: address.chain,
-                kind: address.kind,
-                slot,
-                index,
-                value,
-            },
-            None => Command::SetDeviceParameter {
-                device: target.id,
-                index,
-                value,
-            },
-        })
-        .collect::<Vec<_>>();
-        let track = session
-            .track_index(target.address.track)
-            .ok_or("Unknown device.track")?;
-        let preview = session.preview(stamp, &commands).map_err(session_error)?;
-        if let Some(address) = target.address.rack {
-            let rack = preview.rack_state(target.id).map_err(session_error)?;
-            let child = rack_child(&rack, address)?;
-            let parameters = Some(rack_parameters(child, address)?);
-            let state = state(
-                identity(address.kind, child.kind, None),
-                parameters,
-                transport.playing,
-            );
-            session.commit_preview(preview).map_err(session_error)?;
-            return Ok(state);
-        }
-        let document = preview.document();
-        let chain = &document.manifest()["tracks"][track][chain(target.address.chain)];
-        let node = if target.address.chain == DeviceKind::Instrument {
-            chain
-        } else {
-            &chain[target.address.index as usize]
-        };
-        let staged = Resolved { node, ..target };
-        let state = staged.state(!staged.has_eq3_profile(), transport.playing, &[], document)?;
-        session.commit_preview(preview).map_err(session_error)?;
-        return Ok(state);
-    }
-
     let (track, node) = track_at(session, args)?;
     let device = |kind, index| {
         session

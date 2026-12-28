@@ -11,7 +11,9 @@ use std::{
     },
 };
 
-use ndms_effects::{Effect, EffectError, PrepareSpec, ProcessContext, Processor, Sidechain};
+use ndms_effects::{
+    Effect, EffectError, ParameterInfo, PrepareSpec, ProcessContext, Processor, Sidechain,
+};
 use ndms_midi::SessionMeter;
 use ndms_mixer::{
     EffectId, NodeId, Parameter, ParameterBlock, Sidechain as MixerSidechain, rack_path,
@@ -181,6 +183,16 @@ pub(crate) struct Effects {
     tail: u64,
     applied_rack_parameters: Vec<AppliedRackParameter>,
     cv_writes: Vec<AudioCvWrite>,
+    parameter_previews: Vec<ParameterPreview>,
+    active_parameter_previews: Vec<usize>,
+}
+
+pub(crate) struct ParameterPreview {
+    pub effect: EffectId,
+    pub parameter: u32,
+    pub range: std::ops::RangeInclusive<f32>,
+    base: f32,
+    value: Option<f32>,
 }
 
 struct AudioCvWrite {
@@ -211,6 +223,48 @@ impl Effects {
 
     fn insert_mut(&mut self, id: EffectId) -> Option<&mut Insert> {
         self.strip_mut(id.node)?.get_mut(id.slot?)?.as_mut()
+    }
+
+    pub(crate) fn parameter_previews(&self) -> &[ParameterPreview] {
+        &self.parameter_previews
+    }
+
+    pub(crate) fn set_parameter_preview(&mut self, index: usize, value: Option<f32>) {
+        let Some(preview) = self.parameter_previews.get_mut(index) else {
+            return;
+        };
+        if preview.value == value || value.is_some_and(|value| !preview.range.contains(&value)) {
+            return;
+        }
+        let previous = std::mem::replace(&mut preview.value, value);
+        match (previous, value) {
+            (None, Some(_)) => self.active_parameter_previews.push(index),
+            (Some(_), None) => {
+                self.active_parameter_previews
+                    .retain(|&active| active != index);
+                self.restore_parameter(index);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn clear_parameter_previews(&mut self) {
+        while let Some(index) = self.active_parameter_previews.pop() {
+            self.parameter_previews[index].value = None;
+            self.restore_parameter(index);
+        }
+    }
+
+    fn restore_parameter(&mut self, index: usize) {
+        let ParameterPreview {
+            effect,
+            parameter,
+            base,
+            ..
+        } = self.parameter_previews[index];
+        if let Some(Insert::Leaf(leaf)) = self.insert_mut(effect) {
+            leaf.set_parameter(parameter, base);
+        }
     }
 
     pub(crate) fn continue_strip(
@@ -509,6 +563,53 @@ impl Effects {
                     .collect()
             })
             .collect();
+        let mut parameter_previews = Vec::new();
+        for (node, owner, strip) in array(manifest, "tracks")?
+            .iter()
+            .zip(&tracks)
+            .enumerate()
+            .map(|(track, (owner, strip))| (NodeId::Track(track), owner, strip))
+            .chain([(NodeId::Master, &manifest["master"], &master)])
+        {
+            for (slot, (device, insert)) in array(owner, "devices")?.iter().zip(strip).enumerate() {
+                let Some(Insert::Leaf(leaf)) = insert else {
+                    continue;
+                };
+                let kind = device["builtinKind"].as_u64().unwrap_or(0) as u32;
+                let Some(parameters) = ndms_effects::builtin_parameters(kind) else {
+                    continue;
+                };
+                for (index, info) in parameters.iter().enumerate() {
+                    if info.flags & ParameterInfo::CONFIG != 0
+                        || info.minimum >= info.maximum
+                        || !leaf.supports_parameter(index as u32)
+                    {
+                        continue;
+                    }
+                    let base = device["params"][index].as_f64().map_or_else(
+                        || {
+                            if kind == 16 && index == 10 {
+                                0.0
+                            } else {
+                                info.default
+                            }
+                        },
+                        |value| value as f32,
+                    );
+                    parameter_previews.push(ParameterPreview {
+                        effect: EffectId {
+                            node,
+                            slot: Some(slot),
+                        },
+                        parameter: index as u32,
+                        range: info.minimum..=info.maximum,
+                        base,
+                        value: None,
+                    });
+                }
+            }
+        }
+        let active_parameter_previews = Vec::with_capacity(parameter_previews.len());
         Ok(Self {
             tracks,
             master,
@@ -519,6 +620,8 @@ impl Effects {
             tail,
             applied_rack_parameters,
             cv_writes: Vec::new(),
+            parameter_previews,
+            active_parameter_previews,
             midi_keys,
         })
     }
@@ -690,7 +793,42 @@ impl Effects {
             .any(|tail| matches!(tail, Tail::Fed | Tail::Ringing(_)))
     }
 
+    pub(crate) fn continue_strata(&mut self, previous: &mut Self, id: EffectId) {
+        let (Some(Insert::Leaf(next)), Some(Insert::Leaf(old))) =
+            (self.insert_mut(id), previous.insert_mut(id))
+        else {
+            return;
+        };
+        if next.id() == Some("strata") && old.id() == Some("strata") {
+            std::mem::swap(next, old);
+        }
+    }
+
+    pub(crate) fn continue_all_strata(&mut self, previous: &mut Self) {
+        self.continue_matching_inserts(previous, |next, old| {
+            matches!((next, old), (Some(Insert::Leaf(next)), Some(Insert::Leaf(old)))
+                if next.id() == Some("strata") && old.id() == Some("strata"))
+        });
+    }
+
     pub(crate) fn continue_unchanged(&mut self, previous: &mut Self) {
+        self.continue_matching_inserts(previous, |next, old| match (next, old) {
+            (Some(Insert::Leaf(next)), Some(Insert::Leaf(old))) => {
+                next.id() == old.id() && next.latency_frames() == old.latency_frames()
+            }
+            (Some(Insert::Rack(next)), Some(Insert::Rack(old))) => {
+                next.is_builtin() && old.is_builtin()
+            }
+            (Some(Insert::Custom(_)), Some(Insert::Custom(_))) => true,
+            _ => false,
+        });
+    }
+
+    fn continue_matching_inserts(
+        &mut self,
+        previous: &mut Self,
+        matches: impl Fn(&Option<Insert>, &Option<Insert>) -> bool,
+    ) {
         let old = previous.tracks.iter_mut().chain([&mut previous.master]);
         let next = self.tracks.iter_mut().chain([&mut self.master]);
         for ((strip, old_strip), (tails, old_tails)) in next
@@ -702,17 +840,7 @@ impl Effects {
                 .zip(old_strip)
                 .zip(tails.iter_mut().zip(old_tails))
             {
-                let same_processor = match (&*next, &*old) {
-                    (Some(Insert::Leaf(next)), Some(Insert::Leaf(old))) => {
-                        next.id() == old.id() && next.latency_frames() == old.latency_frames()
-                    }
-                    (Some(Insert::Rack(next)), Some(Insert::Rack(old))) => {
-                        next.is_builtin() && old.is_builtin()
-                    }
-                    (Some(Insert::Custom(_)), Some(Insert::Custom(_))) => true,
-                    _ => false,
-                };
-                if same_processor {
+                if matches(next, old) {
                     std::mem::swap(next, old);
                     std::mem::swap(tail, old_tail);
                 }
@@ -865,6 +993,19 @@ impl Effects {
             hosted.process(frames, start, &[]);
             return false;
         }
+        let previews = self
+            .active_parameter_previews
+            .iter()
+            .map(|&index| &self.parameter_previews[index])
+            .filter(|preview| preview.effect == id);
+        let touched = |parameter| {
+            previews
+                .clone()
+                .any(|preview| preview.parameter == parameter)
+        };
+        for preview in previews.clone() {
+            effect.set_parameter(preview.parameter, preview.value.expect("active preview"));
+        }
         let mut offset = 0;
         while offset < frames.len() {
             let frame = start.saturating_add(offset as u64);
@@ -904,6 +1045,9 @@ impl Effects {
                     }
                     _ => unreachable!("validated insert automation"),
                 };
+                if child.is_none() && touched(parameter) {
+                    continue;
+                }
                 let value = lane.sample_piece(
                     frame,
                     beat,
@@ -930,7 +1074,11 @@ impl Effects {
                     (Insert::Rack(rack), Some((chain, slot))) => {
                         rack.set_chain_parameter(chain, slot, write.parameter, write.value);
                     }
-                    (effect, None) => effect.set_parameter(write.parameter, write.value),
+                    (effect, None) => {
+                        if !touched(write.parameter) {
+                            effect.set_parameter(write.parameter, write.value);
+                        }
+                    }
                     _ => unreachable!("validated audio CV target"),
                 }
             }
@@ -939,7 +1087,9 @@ impl Effects {
                 .filter_map(|route| Some((route, route.insert_child(slot)?)))
             {
                 match (route.value.get(), child, &mut *effect) {
-                    (Some(value), None, effect) => effect.set_parameter(route.parameter, value),
+                    (Some(value), None, effect) if !touched(route.parameter) => {
+                        effect.set_parameter(route.parameter, value);
+                    }
                     (Some(value), Some((chain, slot)), Insert::Rack(rack)) => {
                         rack.set_chain_parameter(chain, slot, route.parameter, value);
                     }

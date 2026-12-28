@@ -12,9 +12,11 @@ use crate::Desktop;
 pub(crate) struct Capture {
     stamp: Stamp,
     device: DeviceId,
+    effect: ndms_engine::EffectId,
     request: ndms_realtime::SessionRequestId,
     observer: EffectObserver,
     before: StrataStatus,
+    first_pass: bool,
     meters: crate::playback::DeviceMeters,
     stalled_since: Option<Instant>,
 }
@@ -104,9 +106,17 @@ impl Desktop {
             self.strata_capture = Some(Capture {
                 stamp: expected,
                 device,
+                effect: ndms_engine::EffectId {
+                    node: ndms_engine::NodeId::Track(track),
+                    slot: Some(target.slot),
+                },
                 request,
                 observer,
                 before,
+                first_pass: self
+                    .strata_capture
+                    .as_ref()
+                    .map_or(action.id <= 1 && before.layers == 0, |old| old.first_pass),
                 meters,
                 stalled_since: None,
             });
@@ -167,6 +177,11 @@ impl Desktop {
             self.strata_capture = Some(capture);
             return;
         };
+        let bpm = if capture.first_pass && !workspace.session.tempo_automated() {
+            status.first_loop_bpm()
+        } else {
+            None
+        };
         let snapshot = workspace.session.command_snapshot();
         let result = self.start_card_job(ctx, true, move || {
             let bytes = if status.layers == 0 {
@@ -183,11 +198,11 @@ impl Desktop {
                 return Err("The Strata loop changed while copying it.".into());
             }
             let edit = snapshot
-                .preview_strata_state(capture.device, bytes.as_deref())
+                .preview_strata_capture(capture.device, bytes.as_deref(), bpm)
                 .map_err(|error| error.to_string())?;
             Ok(Completed::Edit {
                 expected,
-                applied_to: Some(capture.meters),
+                applied_to: Some((capture.meters, capture.effect)),
                 label: "Strata loop",
                 edit: Box::new(edit),
             })

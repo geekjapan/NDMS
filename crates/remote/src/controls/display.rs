@@ -6,7 +6,10 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use ndms_session::TrackId;
 use serde_json::{Value, json};
 
-use super::{ControlPage, Cursor};
+use super::{ControlPage, Cursor, DisplayReadback};
+
+mod picture;
+pub(super) use picture::Picture;
 
 const WIDTH: usize = 128;
 const HEIGHT: usize = 48;
@@ -25,19 +28,38 @@ pub(crate) struct MacroFrame {
 }
 
 #[derive(Clone, PartialEq)]
-struct Page {
+pub(super) struct Page {
     title: String,
     heights: [Option<usize>; SLOTS],
+    picture: Option<Picture>,
+    overlay: Option<String>,
+    readback: Option<DisplayReadback>,
 }
 
-impl MacroFrame {
+impl Page {
     pub(super) fn new(
-        track: Option<TrackId>,
-        generation: u64,
-        cursor: Cursor,
-        page: Option<(&str, &ControlPage)>,
+        device: &str,
+        page: &ControlPage,
+        picture: Option<Picture>,
+        overlay: Option<String>,
+        readback: Option<&DisplayReadback>,
     ) -> Self {
-        let page = page.map(|(device, page)| Page {
+        Self {
+            readback: readback
+                .filter(|reading| {
+                    picture
+                        .as_ref()
+                        .is_some_and(|picture| picture.accepts(reading))
+                })
+                .cloned(),
+            picture,
+            overlay: overlay.map(|value| {
+                value
+                    .chars()
+                    .take(31)
+                    .map(|ch| ch.to_ascii_uppercase())
+                    .collect()
+            }),
             title: device
                 .chars()
                 .chain(std::iter::once(' '))
@@ -53,7 +75,17 @@ impl MacroFrame {
                 let height = knob.normalized.clamp(0.0, 1.0) * BAR_HEIGHT as f64;
                 Some(height.round_ties_even() as usize)
             }),
-        });
+        }
+    }
+}
+
+impl MacroFrame {
+    pub(super) fn new(
+        track: Option<TrackId>,
+        generation: u64,
+        cursor: Cursor,
+        page: Option<Page>,
+    ) -> Self {
         Self {
             track,
             generation,
@@ -65,27 +97,39 @@ impl MacroFrame {
     pub(crate) fn packet(&self, seq: u64) -> Value {
         let mut dots = [0_u8; WIDTH * HEIGHT];
         if let Some(page) = &self.page {
-            text(&mut dots, &page.title, 0, 0, 15);
-            for x in (0..WIDTH).step_by(2) {
-                dots[6 * WIDTH + x] = 2;
-            }
-            for (slot, height) in page.heights.iter().enumerate() {
-                let x = slot * SLOT_WIDTH;
-                let top = if height.is_some() {
-                    BAR_TOP
-                } else {
-                    BAR_BOTTOM
-                };
-                for y in top..=BAR_BOTTOM {
-                    let level = if BAR_BOTTOM - y < height.unwrap_or(0) {
-                        10
-                    } else {
-                        1
-                    };
-                    dots[y * WIDTH + x + 2..y * WIDTH + x + SLOT_WIDTH - 2].fill(level);
+            if let Some(overlay) = &page.overlay {
+                dots[..7 * WIDTH].fill(13);
+                text(&mut dots, overlay, 2, 1, 0);
+            } else {
+                text(&mut dots, &page.title, 0, 0, 15);
+                for x in (0..WIDTH).step_by(2) {
+                    dots[6 * WIDTH + x] = 2;
                 }
-                let label = char::from(b'1' + slot as u8).to_string();
-                text(&mut dots, &label, x + (SLOT_WIDTH - 3) / 2, HEIGHT - 5, 5);
+            }
+            if let Some(picture) = &page.picture {
+                picture.draw(&mut dots);
+                if let Some(readback) = &page.readback {
+                    picture::draw_readback(&mut dots, readback);
+                }
+            } else {
+                for (slot, height) in page.heights.iter().enumerate() {
+                    let x = slot * SLOT_WIDTH;
+                    let top = if height.is_some() {
+                        BAR_TOP
+                    } else {
+                        BAR_BOTTOM
+                    };
+                    for y in top..=BAR_BOTTOM {
+                        let level = if BAR_BOTTOM - y < height.unwrap_or(0) {
+                            10
+                        } else {
+                            1
+                        };
+                        dots[y * WIDTH + x + 2..y * WIDTH + x + SLOT_WIDTH - 2].fill(level);
+                    }
+                    let label = char::from(b'1' + slot as u8).to_string();
+                    text(&mut dots, &label, x + (SLOT_WIDTH - 3) / 2, HEIGHT - 5, 5);
+                }
             }
         } else {
             let message = "NO DEVICES";

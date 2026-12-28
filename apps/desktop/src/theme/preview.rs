@@ -11,6 +11,7 @@ use ndms_mcp::{AppearanceLook, ThemeDraft, ThemeTemplates, theme_template};
 use serde_json::{Value, json};
 
 use super::track_palette::{RETURN_A, RETURN_B, SHADE_DOWN, SHADE_UP};
+use super::typography::{self, Typography};
 use super::{
     AMBER, AMBER_WELL, BASE, CANVAS, CONTROL, DANGER, GREEN, INK, LINE, MUTED, PANEL, SELECTED,
     SOLO, SUBTLE, TRACKS, WARNING, WELL,
@@ -100,6 +101,7 @@ pub(crate) fn templates() -> Arc<ThemeTemplates> {
 pub(crate) struct SkinPreview {
     id: String,
     previous: Arc<Style>,
+    previous_typography: Typography,
     previous_colors: Option<BTreeMap<[u8; 4], Color32>>,
     context: egui::Context,
 }
@@ -157,6 +159,11 @@ impl SkinPreview {
             }
         }
         let previous = ctx.style();
+        let previous_typography = typography::current(ctx);
+        typography::wear(
+            ctx,
+            Typography::skin(look == AppearanceLook::Classic, theme),
+        );
         let shade = |stock: Color32| {
             patch
                 .colors
@@ -185,6 +192,7 @@ impl SkinPreview {
         Self {
             id: theme.id().to_owned(),
             previous,
+            previous_typography,
             previous_colors,
             context: ctx.clone(),
         }
@@ -195,6 +203,7 @@ impl Drop for SkinPreview {
     fn drop(&mut self) {
         MAPPING.with_borrow_mut(|mapping| *mapping = self.previous_colors.take());
         self.context.set_style(self.previous.clone());
+        typography::wear(&self.context, std::mem::take(&mut self.previous_typography));
     }
 }
 
@@ -214,7 +223,11 @@ fn prepare(look: AppearanceLook, theme: &ThemeDraft) -> Option<PalettePatch> {
     };
     let data = theme.data();
     if data["kind"] != "dark"
-        || !data["font"].is_null()
+        || ["family", "values"].iter().any(|key| {
+            data["font"][key]
+                .as_str()
+                .is_some_and(|name| !typography::eligible_name(name))
+        })
         || data["radius"]["scale"]
             .as_f64()
             .is_some_and(|scale| scale != 1.)

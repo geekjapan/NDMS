@@ -98,6 +98,15 @@ fn paint_contains_in(output: &egui::FullOutput, expected: &str, area: egui::Rect
 }
 
 fn mcp_call(endpoint: SocketAddr, name: &str, arguments: Value) -> JoinHandle<Value> {
+    mcp_call_result(endpoint, name, arguments, false)
+}
+
+fn mcp_call_result(
+    endpoint: SocketAddr,
+    name: &str,
+    arguments: Value,
+    is_error: bool,
+) -> JoinHandle<Value> {
     assert!(endpoint.ip().is_loopback());
     let body = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -120,9 +129,101 @@ fn mcp_call(endpoint: SocketAddr, name: &str, arguments: Value) -> JoinHandle<Va
         assert!(headers.starts_with("HTTP/1.1 200 "), "{headers}");
         let response: Value = serde_json::from_str(payload).unwrap();
         assert_eq!(response["id"], 1, "{response}");
-        assert_eq!(response["result"]["isError"], false, "{response}");
-        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        assert_eq!(response["result"]["isError"], is_error, "{response}");
+        let text = &response["result"]["content"][0]["text"];
+        if is_error {
+            text.clone()
+        } else {
+            serde_json::from_str(text.as_str().unwrap()).unwrap()
+        }
     })
+}
+
+#[test]
+fn f1022_loopback_device_edits_keep_desktop_latches_and_record_one_undo() {
+    use ndms_session::{Command, DeviceKind};
+
+    let ctx = context();
+    let mut app = Desktop::empty(None, vec![]);
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["tracks"] = json!([{"type":0,"devices":[{"builtinKind":4}]}]);
+    let document = ProjectDocument::new().with_manifest(manifest).unwrap();
+    app.workspace = Some(Workspace::new(document, &ctx, false));
+    let session = &app.workspace.as_ref().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let before = session.stamp();
+
+    app.mcp.toolsets = "devices".into();
+    app.mcp.port = 0;
+    app.dispatch(Action::StartMcp, &ctx);
+    let endpoint = app.mcp.server.as_ref().unwrap().local_addr();
+    app.dispatch(Action::ToggleTempoRecording, &ctx);
+    app.playback.playing = true;
+    app.playback.beat = 2.0;
+    app.dispatch(
+        Action::ControllerCommands(vec![Command::SetDeviceParameter {
+            device,
+            index: 0,
+            value: -3.0,
+        }]),
+        &ctx,
+    );
+
+    let call = |app: &mut Desktop, raw, is_error| {
+        let request = mcp_call_result(
+            endpoint,
+            "set_device_params",
+            json!({"device":{"track":track,"chain":"audio","index":0},"raw":raw}),
+            is_error,
+        );
+        let deadline = Instant::now() + WAIT;
+        while !request.is_finished() {
+            assert!(Instant::now() < deadline, "MCP edit timed out");
+            app.tick_mcp(&ctx);
+            thread::sleep(Duration::from_millis(2));
+        }
+        request.join().unwrap()
+    };
+    let batch = json!([{"index":1,"value":0.5},{"index":0,"value":-6.0}]);
+    let denied = call(&mut app, batch.clone(), true);
+    assert!(denied.as_str().unwrap().contains("active automation write"));
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), before);
+    app.dispatch(Action::Stop, &ctx);
+    let after_latch = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()
+        .clone();
+    assert_eq!(
+        after_latch["tracks"][0]["automation"][0]["points"][1],
+        json!({"beat":2.0,"value":-3.0})
+    );
+
+    app.playback.playing = true;
+    app.playback.beat = 7.0;
+    let recorded = call(&mut app, batch, false);
+    assert_eq!(recorded["parameters"][0]["value"], -6.0);
+    assert_eq!(recorded["parameters"][1]["value"], 0.5);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let lanes = &session.document().manifest()["tracks"][0]["automation"];
+    assert_eq!(lanes[0]["points"][3], json!({"beat":7.0,"value":-6.0}));
+    assert_eq!(lanes[1]["points"][1], json!({"beat":7.0,"value":0.5}));
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest(),
+        &after_latch
+    );
+    app.dispatch(Action::Stop, &ctx);
+    app.dispatch(Action::StopMcp, &ctx);
 }
 
 #[test]

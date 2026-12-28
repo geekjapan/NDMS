@@ -708,15 +708,15 @@ impl Processor for Eq {
             && !warm
             && sidechain.is_none()
             && *gains == targets
-            && silent
+            && (silent || targets == [1.0; 2])
             && self
                 .bands
                 .iter()
                 .zip(&self.target)
                 .all(|(state, band)| state.settled_identity(band))
-            && frames
-                .iter()
-                .all(|frame| frame[0].to_bits() | frame[1].to_bits() == 0)
+            // Identity biquads still add positive zero. Keep signed zero, subnormals and
+            // nonfinite inputs on the scalar path so delay state stays bit exact.
+            && frames.as_flattened().iter().all(|v| v.to_bits() == 0 || (!silent && v.is_normal()))
         {
             if active {
                 self.control_remaining =
@@ -724,10 +724,21 @@ impl Processor for Eq {
             }
             if let Some(meter) = &mut self.meter {
                 meter.begin();
-                meter.silence(frames.len());
-                meter.end([0.0; 2], decay, auto_db, false);
+                let mut peak = 0.0;
+                if silent {
+                    meter.silence(frames.len());
+                } else {
+                    for &frame in frames.iter() {
+                        meter.sample(frame, frame, [0.0; 2], &mut peak);
+                    }
+                }
+                meter.end([peak; 2], decay, auto_db, false);
             }
-            self.quiet_frames = self.quiet_frames.saturating_add(frames.len());
+            self.quiet_frames = if silent {
+                self.quiet_frames.saturating_add(frames.len())
+            } else {
+                0
+            };
             return;
         }
         let mut peak = 0.0_f32;

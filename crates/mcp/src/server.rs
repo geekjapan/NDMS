@@ -30,8 +30,8 @@ use crate::user_tool::{Publications, SharedPublications};
 use crate::{
     ApprovedDeviceSource, ApprovedModelInventory, ApprovedSampleCatalog, AudioInputView,
     DownloadCatalog, EngineDiagnosticsView, HostAction, HostRequest, HostRequestError, MeterView,
-    SessionAction, SessionActionKind, SessionRuntimeView, Toolsets, TransportCommand,
-    TransportView, UserTool, UserToolInvocation,
+    ProjectOwnerCommand, SessionAction, SessionActionKind, SessionRuntimeView, Toolsets,
+    TransportCommand, TransportView, UserTool, UserToolInvocation,
 };
 
 const DEADLINE: Duration = Duration::from_secs(3);
@@ -55,6 +55,13 @@ pub struct McpServer {
     stamp: Arc<Mutex<Option<Stamp>>>,
     stop: Option<oneshot::Sender<bool>>,
     worker: Option<JoinHandle<()>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Recording {
+    Idle,
+    Session,
+    Automation,
 }
 
 struct Pending {
@@ -688,11 +695,53 @@ impl McpServer {
         Ok(())
     }
 
-    /// Publish only an already owner-selected MIDI input; names and routing identifiers stay private.
+    /// MIDI routing is private to MCP unless the owner separately enables local scripts.
     pub fn set_midi_route_view(&mut self, view: Option<crate::MidiRouteView>) {
+        self.set_midi_route_view_and_scripts(view, crate::ScriptMidiAccess::None);
+    }
+
+    pub fn set_midi_route_view_and_scripts(
+        &mut self,
+        view: Option<crate::MidiRouteView>,
+        access: crate::ScriptMidiAccess,
+    ) {
+        use crate::ScriptMidiAccess;
         let view = view
             .filter(|_| self.toolsets.includes("mixer") || self.toolsets.includes("arrangement"));
-        self.catalogs.lock().expect("MCP catalog lock").midi_routes = view.map(Arc::new);
+        let output = view.as_ref().and_then(|routing| {
+            if access == ScriptMidiAccess::None
+                || !self.has_toolset("arrangement")
+                || !self.has_toolset("scripting")
+            {
+                return None;
+            }
+            let access = if routing.allow_output_edit || access == ScriptMidiAccess::Suspended {
+                access
+            } else {
+                ScriptMidiAccess::List
+            };
+            Some((routing.generation, routing.selected_output.clone()?, access))
+        });
+        let mut state = self.catalogs.lock().expect("MCP catalog lock");
+        if state.host.script_output != output {
+            if let Some((generation, port, access)) = &state.host.script_output {
+                let suspension = output.as_ref().is_some_and(|(next, selected, mode)| {
+                    generation == next
+                        && port == selected
+                        && matches!(
+                            (access, mode),
+                            (ScriptMidiAccess::Edit, ScriptMidiAccess::Suspended)
+                                | (ScriptMidiAccess::Suspended, ScriptMidiAccess::Edit)
+                        )
+                });
+                if !suspension {
+                    state.host.live_lease = Arc::default();
+                }
+                state.host.midi_edit_lease = Arc::default();
+            }
+            state.host.script_output = output;
+        }
+        state.midi_routes = view.map(Arc::new);
     }
 
     /// Set the active render rate for consolidation on the owner thread.
@@ -1005,11 +1054,77 @@ impl McpServer {
         &mut self,
         session: &mut ProjectSession,
         transport: TransportView,
-        playback: impl FnMut(&ProjectSession, TransportCommand) -> Result<TransportView, String>,
+        mut playback: impl FnMut(&ProjectSession, TransportCommand) -> Result<TransportView, String>,
         invoke: impl FnMut(&mut ProjectSession, UserToolInvocation),
         host: impl FnMut(&mut ProjectSession, HostRequest),
     ) -> bool {
-        self.poll_owner(session, transport, playback, invoke, host, false)
+        self.poll_with_owner_transport(
+            session,
+            transport,
+            false,
+            |session, command| playback(session, command),
+            invoke,
+            host,
+        )
+    }
+
+    /// Let the project owner commit pending automation before moving the transport.
+    pub fn poll_with_owner_transport(
+        &mut self,
+        session: &mut ProjectSession,
+        transport: TransportView,
+        automation_recording: bool,
+        mut playback: impl FnMut(&mut ProjectSession, TransportCommand) -> Result<TransportView, String>,
+        invoke: impl FnMut(&mut ProjectSession, UserToolInvocation),
+        host: impl FnMut(&mut ProjectSession, HostRequest),
+    ) -> bool {
+        self.poll_with_project_owner(
+            session,
+            transport,
+            automation_recording,
+            |session, transport, command| match command {
+                ProjectOwnerCommand::Transport(command) => {
+                    *transport = playback(session, command)?;
+                    Ok(())
+                }
+                ProjectOwnerCommand::DeviceParameters(_) if automation_recording => {
+                    Err("Finish the automation recording before editing device parameters.".into())
+                }
+                ProjectOwnerCommand::DeviceParameters(edit) => {
+                    edit.commit(session, None, |_| false)
+                }
+            },
+            invoke,
+            host,
+        )
+    }
+
+    /// Run transport and device parameter transactions on the project owner thread.
+    pub fn poll_with_project_owner(
+        &mut self,
+        session: &mut ProjectSession,
+        transport: TransportView,
+        automation_recording: bool,
+        owner: impl FnMut(
+            &mut ProjectSession,
+            &mut TransportView,
+            ProjectOwnerCommand,
+        ) -> Result<(), String>,
+        invoke: impl FnMut(&mut ProjectSession, UserToolInvocation),
+        host: impl FnMut(&mut ProjectSession, HostRequest),
+    ) -> bool {
+        self.poll_owner(
+            session,
+            transport,
+            owner,
+            invoke,
+            host,
+            if automation_recording {
+                Recording::Automation
+            } else {
+                Recording::Idle
+            },
+        )
     }
 
     /// Keep approved reads and Session stop requests responsive during a take.
@@ -1022,12 +1137,12 @@ impl McpServer {
         self.poll_owner(
             session,
             transport,
-            |_, _| Err("Session recording is active".into()),
+            |_, _, _| Err("Session recording is active".into()),
             |session, request| {
                 request.finish(Err("Session recording is active".into()), session.stamp())
             },
             host,
-            true,
+            Recording::Session,
         );
     }
 
@@ -1035,10 +1150,14 @@ impl McpServer {
         &mut self,
         session: &mut ProjectSession,
         mut transport: TransportView,
-        mut playback: impl FnMut(&ProjectSession, TransportCommand) -> Result<TransportView, String>,
+        mut owner: impl FnMut(
+            &mut ProjectSession,
+            &mut TransportView,
+            ProjectOwnerCommand,
+        ) -> Result<(), String>,
         mut invoke: impl FnMut(&mut ProjectSession, UserToolInvocation),
         mut host: impl FnMut(&mut ProjectSession, HostRequest),
-        recording: bool,
+        recording: Recording,
     ) -> bool {
         let before = session.stamp();
         self.catalogs
@@ -1114,7 +1233,9 @@ impl McpServer {
                 break;
             };
             if !pending.claimed.swap(true, Ordering::AcqRel) && !pending.reply.is_closed() {
-                if recording && !allowed_during_session_recording(&pending.call.target) {
+                if recording == Recording::Session
+                    && !allowed_during_session_recording(&pending.call.target)
+                {
                     let _ = pending.reply.send(protocol::tool_response(
                         pending.call.id,
                         Err(
@@ -1127,7 +1248,8 @@ impl McpServer {
                 }
                 match pending.call.target {
                     Target::Builtin(_) | Target::Automation(_, _) => {
-                        let published = self.catalogs.lock().expect("MCP catalog lock").clone();
+                        let mut published = self.catalogs.lock().expect("MCP catalog lock").clone();
+                        published.automation_recording = recording == Recording::Automation;
                         let consolidation_sample_rate = self
                             .consolidation_sample_rate
                             .filter(|(generation, _)| *generation == session.stamp().generation)
@@ -1138,12 +1260,13 @@ impl McpServer {
                             pending.observed,
                             &published,
                             consolidation_sample_rate,
-                            |session, command| {
-                                if self.transport_allowed.load(Ordering::Acquire) {
-                                    playback(session, command)
-                                } else {
-                                    Err("Transport commands are disabled".into())
+                            |session, transport, command| {
+                                if matches!(&command, ProjectOwnerCommand::Transport(_))
+                                    && !self.transport_allowed.load(Ordering::Acquire)
+                                {
+                                    return Err("Transport commands are disabled".into());
                                 }
+                                owner(session, transport, command)
                             },
                         );
                         *self.stamp.lock().expect("MCP stamp lock") = Some(session.stamp());

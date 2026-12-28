@@ -21,13 +21,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ndms_session::{Command, ProjectSession, Stamp, TrackId};
+use ndms_session::{Command, DeviceId, ProjectSession, Stamp, TrackId};
 use ndms_transport::{TempoMap, Transport};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
 pub use articulations::ArticulationSelection;
-pub use controls::{ControlBinding, ControlDevice, ControlKnob, ControlPage, TrackControls};
+pub use controls::{
+    ControlBinding, ControlDevice, ControlKnob, ControlPage, DisplayDevice, DisplayReadback,
+    TrackControls,
+};
 pub use listener_policy::PrivateNetwork;
 pub use pairing::{Access, Device, PairingCode};
 pub use previews::{ClipContent, ClipPreview};
@@ -601,12 +604,60 @@ impl RemoteHub {
     }
 
     pub fn set_controls(&self, stamp: Stamp, tracks: Vec<TrackControls>) {
+        self.set_controls_with_displays(stamp, tracks, BTreeMap::new());
+    }
+
+    pub fn set_controls_with_displays(
+        &self,
+        stamp: Stamp,
+        tracks: Vec<TrackControls>,
+        displays: BTreeMap<DeviceId, DisplayDevice>,
+    ) {
         let mut core = lock(&self.core);
         if core.generation <= stamp.generation {
             core.controls = controls::Catalog {
                 stamp: Some(stamp),
                 tracks,
+                displays,
+                readbacks: BTreeMap::new(),
             };
+        }
+    }
+
+    pub fn watched_displays(&self, stamp: Stamp) -> BTreeSet<(TrackId, DeviceId, DisplayDevice)> {
+        let core = lock(&self.core);
+        if core.controls.stamp != Some(stamp) {
+            return BTreeSet::new();
+        }
+        core.connections
+            .values()
+            .filter_map(|peer| {
+                if peer.is_closed()
+                    || peer.selection.screen != "Macros"
+                    || peer.selection.macro_pages == 0
+                    || peer
+                        .device
+                        .as_deref()
+                        .and_then(|id| core.pairing.device(id))
+                        .is_none()
+                {
+                    return None;
+                }
+                let track = peer.selection.track?;
+                let (id, kind) = peer.control_cursor.shown_device(&core.controls, track)?;
+                Some((track, id, kind))
+            })
+            .collect()
+    }
+
+    pub fn set_display_readbacks(
+        &self,
+        stamp: Stamp,
+        readings: BTreeMap<DeviceId, DisplayReadback>,
+    ) {
+        let mut core = lock(&self.core);
+        if core.controls.stamp == Some(stamp) {
+            core.controls.readbacks = readings;
         }
     }
 
@@ -678,7 +729,12 @@ impl Peer {
                 track,
                 kind,
                 bindings,
+                values[0],
             ));
+        } else if phase == 0
+            && let Some(gesture) = &mut self.control_gesture
+        {
+            gesture.update(session.stamp(), track, kind, &bindings, values[0]);
         } else if phase == 2
             && let Some(gesture) = self.control_gesture.take()
         {

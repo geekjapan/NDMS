@@ -20,6 +20,9 @@ pub(super) fn transport(
         if prefs.consume(input, Shortcut::Play) {
             actions.push(Action::PlayStop);
         }
+        if prefs.consume(input, Shortcut::PlayPause) {
+            actions.push(Action::PlayPause);
+        }
         if prefs.consume(input, Shortcut::Stop) {
             actions.push(Action::Stop);
         }

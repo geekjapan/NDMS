@@ -295,6 +295,7 @@ impl Desktop {
                                 ui,
                                 workspace.map(|workspace| &workspace.session),
                                 self.recording.capturing(),
+                                scripts.then_some(&self.scripts),
                             ) {
                                 actions.push(Action::Assistant(action));
                             }

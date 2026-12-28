@@ -206,6 +206,61 @@ impl InstrumentRack {
         true
     }
 
+    /// Move runtime state between matching racks while keeping the newly prepared clock and readers.
+    pub fn continue_unchanged_from(&mut self, previous: &mut Self) -> bool {
+        if !self.can_continue_unchanged_from(previous) {
+            return false;
+        }
+        self.move_runtime_from(previous);
+        true
+    }
+
+    fn can_continue_unchanged_from(&self, previous: &Self) -> bool {
+        self.rate == previous.rate
+            && self.branches.len() == previous.branches.len()
+            && self.is_builtin()
+            && previous.is_builtin()
+            && self
+                .branches
+                .iter()
+                .zip(&previous.branches)
+                .all(|(next, old)| match (&next.source, &old.source) {
+                    (Some(Source::Instrument(next)), Some(Source::Instrument(old))) => {
+                        next.can_continue_midi_routing() && old.can_continue_midi_routing()
+                    }
+                    (Some(Source::Drum(next)), Some(Source::Drum(old))) => {
+                        next.can_continue_unchanged_from(old)
+                    }
+                    (None, None) => true,
+                    _ => false,
+                })
+    }
+
+    fn move_runtime_from(&mut self, previous: &mut Self) {
+        std::mem::swap(&mut self.drum_time, &mut previous.drum_time);
+        std::mem::swap(&mut self.mono, &mut previous.mono);
+        for (next, old) in self.branches.iter_mut().zip(&mut previous.branches) {
+            match (&mut next.source, &mut old.source) {
+                (Some(Source::Instrument(next)), Some(Source::Instrument(old))) => {
+                    next.continue_midi_routing_from(old);
+                }
+                (Some(Source::Drum(next)), Some(Source::Drum(old))) => next.move_runtime_from(old),
+                _ => {}
+            }
+            if let (Some(next), Some(old)) = (&mut next.pad, &old.pad) {
+                next.gain = old.gain;
+            }
+            if let (Some(next), Some(old)) = (&mut next.midi, &mut old.midi) {
+                next.continue_midi_routing_from(old);
+            }
+            for (next, old) in next.effects.iter_mut().zip(&mut old.effects) {
+                if let (AudioChild::Effect(next), AudioChild::Effect(old)) = (next, old) {
+                    next.continue_observed_runtime_from(old);
+                }
+            }
+        }
+    }
+
     /// Move the native voice state when the original instrument becomes the first rack chain.
     pub fn continue_grouped_instrument(&mut self, previous: &mut Instrument) -> bool {
         let Some(Source::Instrument(next)) = self

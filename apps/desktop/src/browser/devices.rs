@@ -13,8 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    BrowserTarget, audition::DevicePreview, factory_presets, library::normalize, results, tags,
+    BrowserTarget, audition::DevicePreview, device_drop, factory_presets, library::normalize,
+    results, tags,
 };
+use crate::custom_devices::library::{Entry as SavedEntry, Library as SavedLibrary};
 use crate::devices_editor::{available_devices, device_name, pristine_instrument, stage_values};
 use crate::settings::plugin_visibility::{Format, Visibility, duplicate_key, known_vendor};
 use crate::theme;
@@ -93,12 +95,18 @@ fn plugin_category(plugin: &PluginDescriptor) -> &'static str {
         .unwrap_or(OTHER)
 }
 
+pub(super) enum SavedAction {
+    Import,
+    Export(SavedEntry),
+    Refresh,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pages: [Page; 3],
     notice: Option<String>,
     tag_editor: tags::Editor,
-    instrument_click: Option<(egui::Id, f64)>,
+    last_row_click: Option<(egui::Id, f64)>,
 }
 
 #[derive(Default)]
@@ -240,6 +248,13 @@ struct Row {
 }
 
 impl Row {
+    fn drag_source(&self, stage: DeviceKind) -> device_drop::Source {
+        match self.source {
+            Source::Builtin(kind) => device_drop::Source::Builtin(stage, kind),
+            Source::Plugin(id) => device_drop::Source::Plugin(stage, id, self.name.clone()),
+        }
+    }
+
     fn plugin(&self) -> bool {
         matches!(self.source, Source::Plugin(_))
     }
@@ -568,7 +583,14 @@ impl State {
         stage: DeviceKind,
         target: &BrowserTarget<'_>,
         options: &mut Preferences,
-    ) -> (bool, Vec<Command>, Option<DevicePreview>) {
+        saved: &SavedLibrary,
+    ) -> (
+        bool,
+        Vec<Command>,
+        Option<DevicePreview>,
+        Option<SavedAction>,
+    ) {
+        let mut saved_action = None;
         let mut preview = None;
         let release = ui.input(|input| {
             input.events.iter().rev().find_map(|event| match event {
@@ -581,7 +603,7 @@ impl State {
                 _ => None,
             })
         });
-        let previous_click = release.and_then(|_| self.instrument_click.take());
+        let previous_click = release.and_then(|_| self.last_row_click.take());
         let (page, categories, title) = match stage {
             DeviceKind::Instrument => (&mut self.pages[0], INSTRUMENTS, "Instruments"),
             DeviceKind::Audio => (&mut self.pages[1], AUDIO, "Audio Effects"),
@@ -623,6 +645,20 @@ impl State {
                             .checkbox(&mut options.favorites_first, "Favorites first")
                             .changed();
                         ui.separator();
+                        if saved.available() {
+                            if ui
+                                .add_enabled(!target.blocked, Button::new("Import device…"))
+                                .clicked()
+                            {
+                                saved_action = Some(SavedAction::Import);
+                                ui.close();
+                            }
+                            if ui.button("Refresh device library").clicked() {
+                                saved_action = Some(SavedAction::Refresh);
+                                ui.close();
+                            }
+                            ui.separator();
+                        }
                         if ui.button("Edit Tags").clicked() {
                             self.tag_editor.open = true;
                             ui.close();
@@ -673,6 +709,33 @@ impl State {
             target.plugin_visibility,
         );
 
+        let mut saved_rows: Vec<_> = saved
+            .entries()
+            .iter()
+            .filter(|entry| entry.stage() == stage)
+            .filter(|entry| {
+                let key = entry.key();
+                let text = normalize(&format!(
+                    "{} {} Custom Patch",
+                    entry.name, entry.description
+                ));
+                page.category.is_none_or(|category| category == "Custom")
+                    && page
+                        .filter
+                        .matches(&options.tags, &key, options.favorites.contains(&key))
+                    && terms.iter().all(|term| {
+                        text.contains(term)
+                            || options
+                                .tags
+                                .assigned_tags(&key)
+                                .any(|(tag, _)| normalize(tag).contains(term))
+                    })
+            })
+            .collect();
+        if options.favorites_first {
+            saved_rows.sort_by_key(|entry| !options.favorites.contains(&entry.key()));
+        }
+
         let status_rect = ui
             .allocate_space(egui::vec2(
                 ui.available_width(),
@@ -696,7 +759,7 @@ impl State {
             ui.label(theme::secondary(notice).color(theme::WARNING));
         }
         ui.separator();
-        let empty = if rows.is_empty() {
+        let empty = if rows.is_empty() && saved_rows.is_empty() {
             let filtered = !terms.is_empty()
                 || page.category.is_some()
                 || page.filter != tags::Filter::All
@@ -766,19 +829,25 @@ impl State {
                             } else {
                                 device_row(ui, stage, row, options, ui.available_width())
                             };
+                            if !target.blocked
+                                && row.enabled(target.plugin_visibility)
+                                && response.drag_started_by(egui::PointerButton::Primary)
+                            {
+                                row.drag_source(stage)
+                                    .start(&response, target.session.stamp());
+                            }
                             let activation = if stage != DeviceKind::Instrument {
                                 response.clicked().then_some(false)
                             } else if response.clicked_by(egui::PointerButton::Primary)
                                 && let Some((now, alt)) = release
                             {
-                                let delay = ui.ctx().options(|options| {
-                                    options.input_options.max_double_click_delay
-                                });
-                                let same_row = previous_click.is_some_and(|(id, then)| {
-                                    id == response.id && now - then < delay
-                                });
-                                self.instrument_click = (!same_row).then_some((response.id, now));
-                                same_row.then_some(alt)
+                                repeated_click(
+                                    &response,
+                                    now,
+                                    previous_click,
+                                    &mut self.last_row_click,
+                                )
+                                .then_some(alt)
                             } else if response.clicked() {
                                 ui.input(|input| {
                                     if input.has_accesskit_action_request(
@@ -805,7 +874,7 @@ impl State {
                                 activation.filter(|_| row.enabled(target.plugin_visibility))
                             {
                                 self.notice = None;
-                                self.instrument_click = None;
+                                self.last_row_click = None;
                                 if stage == DeviceKind::Instrument
                                     && !target.blocked
                                     && (destination.is_err() || alt)
@@ -821,6 +890,16 @@ impl State {
                                             }
                                         }
                                     });
+                                } else if !target.blocked
+                                    && target.master_selected
+                                    && stage == DeviceKind::Audio
+                                    && !row.plugin()
+                                {
+                                    row.drag_source(stage).queue(
+                                        ui.ctx(),
+                                        target.session.stamp(),
+                                        device_drop::Target::Master,
+                                    );
                                 } else if let Ok(destination) = &destination {
                                     match destination.command(target.session, stage, row) {
                                         Ok(command) => commands.push(command),
@@ -829,7 +908,7 @@ impl State {
                                 }
                             }
                             response.context_menu(|ui| {
-                                changed |= row_menu(ui, row, options, &mut self.tag_editor);
+                                changed |= row_menu(ui, &row.key, options, &mut self.tag_editor);
                             });
                         };
                         if let Some(presets) = row.factory(stage) {
@@ -837,11 +916,23 @@ impl State {
                                 preset_rows += presets.show(
                                     ui,
                                     device_terms,
-                                    destination.is_ok(),
-                                    !target.blocked,
+                                    destination.is_ok()
+                                        || !target.blocked
+                                            && target.master_selected
+                                            && stage == DeviceKind::Audio,
+                                    (!target.blocked).then_some(target.session.stamp()),
                                     &mut preview,
-                                    |preset| {
-                                        if let Ok(destination) = &destination {
+                                    |ui, preset| {
+                                        if !target.blocked
+                                            && target.master_selected
+                                            && stage == DeviceKind::Audio
+                                        {
+                                            device_drop::Source::Factory(preset).queue(
+                                                ui.ctx(),
+                                                target.session.stamp(),
+                                                device_drop::Target::Master,
+                                            );
+                                        } else if let Ok(destination) = &destination {
                                             match destination.preset_commands(
                                                 target.session,
                                                 row,
@@ -912,14 +1003,101 @@ impl State {
                             show_section(ui, section);
                         }
                     }
-                } else {
+                } else if !rows.is_empty() {
                     show_section(ui, &rows);
+                }
+                if !saved_rows.is_empty() {
+                    let header = egui::CollapsingHeader::new(theme::strong(
+                        format!("Patch ({})", saved_rows.len()),
+                        12.0,
+                    ))
+                    .id_salt((title, "saved-custom-devices"))
+                    .default_open(true)
+                    .show_unindented(ui, |ui| {
+                        for entry in &saved_rows {
+                            let key = entry.key();
+                            ui.push_id(&key, |ui| {
+                                let row = ui
+                                    .add_sized(
+                                        [ui.available_width(), 20.0],
+                                        Button::new(&entry.name)
+                                            .truncate()
+                                            .sense(egui::Sense::click_and_drag()),
+                                    )
+                                    .on_hover_text(format!("Double-click to add · {}", entry.name));
+                                let row = project_focus(ui, row);
+                                let keyboard = row.has_focus()
+                                    && ui.input(|input| {
+                                        input.key_pressed(egui::Key::Enter)
+                                            || input.key_pressed(egui::Key::Space)
+                                    });
+                                let accesskit = ui.input(|input| {
+                                    input.has_accesskit_action_request(
+                                        row.id,
+                                        egui::accesskit::Action::Click,
+                                    )
+                                });
+                                if !target.blocked
+                                    && row.drag_started()
+                                    && let Some(drag) = saved.drag(entry, target.session.stamp())
+                                {
+                                    row.dnd_set_drag_payload(drag);
+                                }
+                                let double_clicked = row.clicked_by(egui::PointerButton::Primary)
+                                    && release.is_some_and(|(now, _)| {
+                                        repeated_click(
+                                            &row,
+                                            now,
+                                            previous_click,
+                                            &mut self.last_row_click,
+                                        )
+                                    });
+                                let mut add = double_clicked || keyboard || accesskit;
+                                row.context_menu(|ui| {
+                                    changed |= row_menu(ui, &key, options, &mut self.tag_editor);
+                                    ui.separator();
+                                    if ui
+                                        .add_enabled(!target.blocked, Button::new("Add device"))
+                                        .clicked()
+                                    {
+                                        add = true;
+                                        ui.close();
+                                    }
+                                    if ui.button("Export…").clicked() {
+                                        saved_action = Some(SavedAction::Export((*entry).clone()));
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .add_enabled(!target.blocked, Button::new("Import device…"))
+                                        .clicked()
+                                    {
+                                        saved_action = Some(SavedAction::Import);
+                                        ui.close();
+                                    }
+                                });
+                                if add && !target.blocked {
+                                    match saved.activate(
+                                        target.session,
+                                        target.selected_track.filter(|_| !target.master_selected),
+                                        entry,
+                                    ) {
+                                        Ok(command) => {
+                                            commands.push(command);
+                                            self.notice = None;
+                                        }
+                                        Err(error) => self.notice = Some(error),
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    project_focus(ui, header.header_response);
                 }
             });
         results::count(
             ui,
             count_rect,
-            builtin + plugins + preset_rows,
+            builtin + plugins + preset_rows + saved_rows.len(),
             "Matching devices and presets",
         );
         let plugin_label = if plugins == 1 { "plug-in" } else { "plug-ins" };
@@ -938,13 +1116,27 @@ impl State {
             }
             changed = true;
         }
-        (changed, commands, preview)
+        (changed, commands, preview, saved_action)
     }
 
     pub(super) fn clear_notice(&mut self) {
         self.notice = None;
-        self.instrument_click = None;
+        self.last_row_click = None;
     }
+}
+
+fn repeated_click(
+    response: &egui::Response,
+    now: f64,
+    previous: Option<(egui::Id, f64)>,
+    pending: &mut Option<(egui::Id, f64)>,
+) -> bool {
+    let delay = response
+        .ctx
+        .options(|options| options.input_options.max_double_click_delay);
+    let same_row = previous.is_some_and(|(id, then)| id == response.id && now - then < delay);
+    *pending = (!same_row).then_some((response.id, now));
+    same_row
 }
 
 fn device_row(
@@ -964,7 +1156,9 @@ fn device_row(
         |vendor| format!("{} · {vendor}", row.detail),
     );
     let width = width.max(0.0);
-    let mut button = Button::new(RichText::new(&name).size(13.0)).truncate();
+    let mut button = Button::new(RichText::new(&name).size(13.0))
+        .sense(egui::Sense::click_and_drag())
+        .truncate();
     let assigned = options.tags.assigned_tags(&row.key);
     let font = theme::readable(11.0);
     let name_width = ui.fonts_mut(|fonts| {
@@ -1016,9 +1210,10 @@ fn device_row(
     } else {
         "Add"
     };
-    let response = ui
-        .add_sized([width, 20.0], button)
-        .on_hover_text(format!("{action} {} · {detail}", row.name));
+    let response = ui.add_sized([width, 20.0], button).on_hover_text(format!(
+        "{action} {} · {detail}\nDrag to a track or device chain",
+        row.name
+    ));
     if stage == DeviceKind::Instrument {
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
         ui.ctx().accesskit_node_builder(response.id, |node| {
@@ -1028,8 +1223,8 @@ fn device_row(
     project_focus(ui, response)
 }
 
-fn row_menu(ui: &mut Ui, row: &Row, options: &mut Preferences, editor: &mut tags::Editor) -> bool {
-    let favorite = options.favorites.contains(&row.key);
+fn row_menu(ui: &mut Ui, key: &str, options: &mut Preferences, editor: &mut tags::Editor) -> bool {
+    let favorite = options.favorites.contains(key);
     let mut changed = false;
     if ui
         .button(if favorite {
@@ -1040,15 +1235,15 @@ fn row_menu(ui: &mut Ui, row: &Row, options: &mut Preferences, editor: &mut tags
         .clicked()
     {
         if favorite {
-            options.favorites.remove(&row.key);
+            options.favorites.remove(key);
         } else {
-            options.favorites.insert(row.key.clone());
+            options.favorites.insert(key.to_owned());
         }
         changed = true;
         ui.close();
     }
     ui.separator();
-    changed | options.tags.assignment_menu(ui, &row.key, editor)
+    changed | options.tags.assignment_menu(ui, key, editor)
 }
 
 #[cfg(test)]

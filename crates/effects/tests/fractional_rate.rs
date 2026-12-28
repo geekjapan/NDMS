@@ -129,6 +129,52 @@ fn strata_count_in_and_state_use_the_actual_fractional_rate() {
 }
 
 #[test]
+fn strata_first_loop_tempo_uses_fractional_rate_and_meter_at_close() {
+    let config = json!({"builtinKind": 15, "params": [100.0, 0.0, 1.0, 0.0, 0.0, 1.0]});
+    let mut strata = Effect::prepare(&config, 32_000.5, 257).unwrap();
+    let observer = strata.enable_observation().unwrap();
+    assert!(strata.device_action(0, 0, 0.0));
+    let mut take = vec![[0.25, -0.5]; 23_999];
+    for (block, frames) in take.chunks_mut(257).enumerate() {
+        strata.process(
+            frames,
+            ProcessContext {
+                beats_per_bar: 3.0,
+                ..context((block * 257) as u64)
+            },
+        );
+    }
+    assert_eq!(observer.strata_status().unwrap().first_loop_bpm(), None);
+    assert!(strata.device_action(1, 0, 0.0));
+    strata.process(
+        &mut [[0.0; 2]],
+        ProcessContext {
+            beats_per_bar: 3.0,
+            ..context(23_999)
+        },
+    );
+    let closing = observer.strata_status().unwrap();
+    assert!(closing.recording);
+    assert_eq!(closing.layers, 2);
+    assert_eq!(closing.first_loop_bpm(), Some(240.01));
+
+    assert!(strata.device_action(2, 0, 0.0));
+    strata.process(&mut [[0.0; 2]], context(24_000));
+    let closed = observer.strata_status().unwrap();
+    assert!(!closed.recording);
+    assert_eq!(closed.first_loop_bpm(), Some(240.01));
+
+    assert!(strata.device_action(5, 0, 0.0));
+    strata.process(&mut [[0.0; 2]], context(24_001));
+    assert_eq!(observer.strata_status().unwrap().first_loop_bpm(), None);
+    assert!(strata.device_action(0, 0, 0.0));
+    strata.process(&mut [[0.0; 2]], context(24_002));
+    assert!(strata.device_action(2, 0, 0.0));
+    strata.process(&mut [[0.0; 2]], context(24_003));
+    assert_eq!(observer.strata_status().unwrap().first_loop_bpm(), None);
+}
+
+#[test]
 fn shifter_synced_echo_uses_the_output_clock_at_sub_hz_rates() {
     let config = json!({
         "builtinKind": 30,

@@ -10,6 +10,7 @@ use super::*;
 use crate::theme::{AMBER, DANGER, GRID, INK, MUTED, SOLO, WELL};
 
 const POINTS: usize = 256;
+const GRAB_WINDOW: usize = POINTS / 24;
 const CHANNEL_COLORS: [Color32; 5] = [
     AMBER,
     Color32::from_rgb(126, 203, 172),
@@ -18,6 +19,7 @@ const CHANNEL_COLORS: [Color32; 5] = [
     Color32::from_rgb(228, 149, 178),
 ];
 const PLOT_LABEL: &str = "EQ response · Drag frequency and gain · Ctrl/⌘ drag or wheel for Q · Dynamic EQ: Alt drag for range";
+const EQ_PLOT_LABEL: &str = "EQ response · Drag frequency and gain · Ctrl/⌘ drag or wheel for Q · Spectrum Grab: Left/Right to search, Enter or Space to add a band";
 
 pub(super) fn channel_color(channel: usize) -> Color32 {
     CHANNEL_COLORS[channel]
@@ -36,7 +38,12 @@ pub(super) fn show(
         VIEW_XL => 254.0,
         _ => 174.0,
     };
-    let Some(plot) = panel.plot(ui, height, PLOT_LABEL) else {
+    let label = if layout.is_dynamic() {
+        PLOT_LABEL
+    } else {
+        EQ_PLOT_LABEL
+    };
+    let Some(plot) = panel.plot(ui, height, label) else {
         return;
     };
     let piano = panel.value(layout.piano) >= 0.5;
@@ -55,10 +62,51 @@ pub(super) fn show(
         .rect_contains_pointer(plot.rect)
         .then(|| ui.input(|i| i.pointer.hover_pos()))
         .flatten();
-    let marquee = interact(ui, panel, layout, axis, &plot, bands, selection);
+    let analyzer = Analyzer::new(panel, layout);
+    let marquee = interact(
+        ui,
+        panel,
+        layout,
+        (axis, &plot),
+        bands,
+        selection,
+        &analyzer,
+    );
+    let plot_id = ui.id().with(EQ_PLOT_LABEL);
+    let focused = ui.memory(|m| m.has_focus(plot_id));
+    let free = bands.iter().position(|band| !band.on);
+    let keyboard = keyboard_peak(
+        ui,
+        axis,
+        focused && analyzer.grab.is_some() && free.is_some(),
+        bands[selection.band],
+        hover,
+    );
+    let peak = (ui.is_enabled() && free.is_some() && plot.gesture.is_none())
+        .then(|| {
+            if let Some(x) = keyboard {
+                return analyzer.peak_at(axis, x);
+            }
+            let at = hover.filter(|pos| rect.contains(*pos))?;
+            matches!(target(at, axis, bands, false, piano), Target::Empty)
+                .then(|| analyzer.peak_at(axis, at.x))
+                .flatten()
+        })
+        .flatten();
+    if focused
+        && let Some((peak, b)) = peak.zip(free)
+        && ui.ctx().read_response(plot_id).is_some_and(|response| {
+            response.clicked() && !response.clicked_by(PointerButton::Primary)
+        })
+    {
+        ui.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+        });
+        configure_band(panel, layout, b, peak.band(bands[b]), selection);
+    }
     let p = ui.painter().with_clip_rect(plot.rect);
     draw_grid(&p, axis, piano);
-    let analyzer = Analyzer::new(panel, layout);
     analyzer.draw(&p, axis, reference);
     let curves = Curves::new(panel, layout, bands);
     curves.draw(&p, axis, selection.band);
@@ -73,6 +121,19 @@ pub(super) fn show(
         bands,
         (*selection, band_labels.as_ref()),
     );
+    if let Some(peak) = peak {
+        if keyboard.is_none() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        analyzer.draw_grab(&p, axis, peak, piano);
+    }
+    if let Some(x) = keyboard {
+        p.vline(
+            x,
+            rect.y_range(),
+            Stroke::new(1.0, SOLO.gamma_multiply(0.5)),
+        );
+    }
     if let Some(rect) = marquee {
         p.rect(
             rect,
@@ -106,10 +167,10 @@ fn interact(
     ui: &Ui,
     panel: &mut Panel<'_>,
     layout: Layout,
-    axis: Axis,
-    plot: &super::super::Plot,
+    (axis, plot): (Axis, &super::super::Plot),
     bands: &mut [Band; 8],
     selection: &mut Selection,
+    analyzer: &Analyzer<'_>,
 ) -> Option<Rect> {
     let key = ui.id().with("band-drag");
     let hover = ui
@@ -137,6 +198,9 @@ fn interact(
         )
     });
     if let Some((start, at_press)) = pressed.filter(|_| ui.is_enabled() && hover.is_some()) {
+        if !layout.is_dynamic() {
+            ui.memory_mut(|m| m.request_focus(ui.id().with(EQ_PLOT_LABEL)));
+        }
         let hit = target(
             start,
             axis,
@@ -144,6 +208,14 @@ fn interact(
             layout.is_dynamic() && at_press.alt,
             piano,
         );
+        let hit = match hit {
+            Target::Empty if axis.rect.contains(start) && bands.iter().any(|band| !band.on) => {
+                analyzer
+                    .peak_at(axis, start.x)
+                    .map_or(Target::Empty, |peak| Target::Spectrum(peak.bin))
+            }
+            hit => hit,
+        };
         match hit {
             Target::Band(b) if !double_clicked => selection.press(b, at_press.shift),
             Target::Range(b) => selection.select(b),
@@ -203,6 +275,29 @@ fn interact(
                 }
                 if band.mode > 0 {
                     band.range = panel.edit(g, base + 7, band.range + db);
+                }
+            }
+            Target::Spectrum(bin)
+                if !double_clicked
+                    && let Some(peak) = analyzer.peak_at(axis, g.start.x)
+                    && peak.bin == bin
+                    && let Some(b) = bands.iter().position(|band| !band.on) =>
+            {
+                let band = peak.band(bands[b]);
+                bands[b] = band;
+                if delta.length_sq() > 0.0 {
+                    edit_bands(
+                        panel,
+                        layout,
+                        bands,
+                        Selection { band: b, group: 0 },
+                        axis,
+                        Gesture { commit: false, ..g },
+                        modifiers,
+                    );
+                }
+                if g.commit {
+                    configure_band(panel, layout, b, bands[b], selection);
                 }
             }
             Target::Empty if double_clicked => {
@@ -274,6 +369,62 @@ fn interact(
         }
     }
     marquee
+}
+
+fn keyboard_peak(
+    ui: &Ui,
+    axis: Axis,
+    focused: bool,
+    selected: Band,
+    hover: Option<Pos2>,
+) -> Option<f32> {
+    let key = ui.id().with("spectrum-keyboard");
+    if !focused || !ui.is_enabled() {
+        ui.data_mut(|data| data.remove::<f32>(key));
+        return None;
+    }
+    ui.memory_mut(|m| {
+        m.set_focus_lock_filter(
+            ui.id().with(EQ_PLOT_LABEL),
+            egui::EventFilter {
+                horizontal_arrows: true,
+                ..Default::default()
+            },
+        );
+    });
+    let (moved, step) = ui.input_mut(|input| {
+        let moved = input
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::PointerMoved(_)));
+        let right = input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight);
+        let left = input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft);
+        (moved, i32::from(right) - i32::from(left))
+    });
+    if moved {
+        ui.data_mut(|data| data.remove::<f32>(key));
+    }
+    let position = ui.data(|data| data.get_temp::<f32>(key));
+    let base = || {
+        hover
+            .filter(|pos| axis.rect.contains(*pos))
+            .map_or(fraction(selected.hz) as f32, |pos| {
+                (pos.x - axis.rect.left()) / axis.rect.width()
+            })
+    };
+    let position = if step != 0 {
+        let x = position.unwrap_or_else(base);
+        let x = (x + step as f32 * GRAB_WINDOW as f32 / (POINTS - 1) as f32).clamp(0.0, 1.0);
+        ui.data_mut(|data| data.insert_temp(key, x));
+        x
+    } else if let Some(position) = position {
+        position
+    } else if hover.is_none() {
+        base()
+    } else {
+        return None;
+    };
+    Some(egui::lerp(axis.rect.x_range(), position))
 }
 
 fn draw_grid(p: &Painter, axis: Axis, piano: bool) {
@@ -361,7 +512,33 @@ pub(super) fn spectrum(scope: &[f32], layout: Layout, layer: usize) -> Option<&[
     bins.iter().all(|v| v.is_finite()).then_some(bins)
 }
 
+#[derive(Clone, Copy)]
+struct Peak {
+    bin: usize,
+    db: f32,
+}
+
+impl Peak {
+    fn hz(self) -> f64 {
+        frequency(self.bin as f64 / (POINTS - 1) as f64)
+    }
+
+    fn band(self, previous: Band) -> Band {
+        Band {
+            on: true,
+            shape: 2,
+            hz: self.hz(),
+            gain: 0.0,
+            q: 3.5,
+            slope: 0,
+            channel: 0,
+            ..previous
+        }
+    }
+}
+
 struct Analyzer<'a> {
+    grab: Option<&'a [f32; POINTS]>,
     pre: Option<&'a [f32]>,
     post: Option<&'a [f32]>,
     peak: Option<&'a [f32]>,
@@ -380,7 +557,15 @@ impl<'a> Analyzer<'a> {
             && panel.scope[layout.scope.analysis_valid] >= 0.5)
             .then(|| &panel.scope[layout.scope.header..])
             .filter(|bins| bins.iter().all(|v| v.is_finite()));
+        let grab = (!layout.is_dynamic()
+            && mode != 2
+            && panel.card.value["bypassed"] != true
+            && panel.scope.len() >= layout.scope.header + 3 * POINTS
+            && panel.scope[layout.scope.analysis_valid] > 0.5)
+            .then(|| spectrum(panel.scope, layout, mode))
+            .flatten();
         Self {
+            grab,
             pre: (mode != 2)
                 .then(|| ext(0).or(if mode == 0 { legacy } else { None }))
                 .flatten(),
@@ -396,11 +581,53 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    fn tilted(&self, db: f32, t: f64) -> f32 {
+        db + self.tilt * (frequency(t) as f32 / 1_000.0).log2()
+    }
+
+    fn peak_at(&self, axis: Axis, x: f32) -> Option<Peak> {
+        let bins = self.grab?;
+        let t = ((x - axis.rect.left()) / axis.rect.width()).clamp(0.0, 1.0);
+        let center = ((t * (POINTS - 1) as f32).round() as usize).clamp(2, POINTS - 3);
+        let start = center.saturating_sub(GRAB_WINDOW).max(2);
+        let end = (center + GRAB_WINDOW).min(POINTS - 3);
+        let value = |i| self.tilted(bins[i], i as f64 / (POINTS - 1) as f64);
+        let mut best = None;
+        let mut min_db = 12.0 - self.floor;
+        for bin in start..=end {
+            let db = value(bin);
+            if db.is_finite() && db > min_db && db >= value(bin - 1) && db >= value(bin + 1) {
+                best = Some(Peak { bin, db });
+                min_db = db;
+            }
+        }
+        best
+    }
+
+    fn draw_grab(&self, p: &Painter, axis: Axis, peak: Peak, piano: bool) {
+        let hz = peak.hz();
+        let y = (-peak.db / self.floor).clamp(0.04, 0.96);
+        let at = egui::pos2(axis.x(hz), egui::lerp(axis.rect.y_range(), y));
+        p.circle(at, 4.5, WELL, Stroke::new(1.5, SOLO));
+        let mut caption = hz_text(hz);
+        if piano {
+            caption += " · ";
+            caption += &crate::editor::note_name(piano_note(hz) as u8);
+        }
+        let text = p.layout_no_wrap(caption, crate::theme::numeric(9.0), INK);
+        let size = text.size() + egui::vec2(8.0, 4.0);
+        let left = (at.x + 7.0).min(axis.rect.right() - size.x);
+        let top = (at.y - size.y / 2.0).clamp(axis.rect.top(), axis.rect.bottom() - size.y);
+        let label = Rect::from_min_size(egui::pos2(left.max(axis.rect.left()), top), size);
+        p.rect(label, 3.0, WELL, Stroke::new(1.0, SOLO), StrokeKind::Inside);
+        p.galley(label.min + egui::vec2(4.0, 2.0), text, INK);
+    }
+
     fn draw(&self, p: &Painter, axis: Axis, reference: Option<&[f32; POINTS]>) {
         let area = axis.rect;
-        let point = |i: usize, len: usize, db: f32, tilt: f32| {
+        let point = |i: usize, len: usize, db: f32| {
             let t = i as f64 / (len - 1) as f64;
-            let tilted = db + tilt * (frequency(t) as f32 / 1_000.0).log2();
+            let tilted = self.tilted(db, t);
             let level = ((tilted + self.floor) / self.floor).clamp(0.0, 1.0);
             egui::pos2(
                 egui::lerp(area.x_range(), t as f32),
@@ -416,7 +643,7 @@ impl<'a> Analyzer<'a> {
             let color = DANGER.gamma_multiply(0.12);
             let width = area.width() / (key.len() - 1) as f32;
             for (i, (&k, &main)) in key.iter().zip(active).enumerate() {
-                let at = point(i, key.len(), k, self.tilt);
+                let at = point(i, key.len(), k);
                 if at.y < area.bottom() - 6.0 / self.floor * area.height() && k >= main - 3.0 {
                     p.rect_filled(
                         Rect::from_min_max(
@@ -451,7 +678,7 @@ impl<'a> Analyzer<'a> {
                 let points = bins
                     .iter()
                     .enumerate()
-                    .map(|(i, &db)| point(i, bins.len(), db, self.tilt))
+                    .map(|(i, &db)| point(i, bins.len(), db))
                     .collect::<Vec<_>>();
                 if filled {
                     fill(p, &points, area.bottom(), color.gamma_multiply(0.24));

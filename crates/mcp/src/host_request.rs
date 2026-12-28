@@ -432,8 +432,10 @@ impl HostRequestError {
 pub(crate) struct HostPublications {
     pub version: u64,
     pub live_lease: Arc<()>,
+    pub midi_edit_lease: Arc<()>,
     pub script_catalogs: Option<u64>,
     pub script_controllers: Option<u64>,
+    pub script_output: Option<(u64, crate::SelectedMidiOutput, crate::ScriptMidiAccess)>,
     pub controllers: crate::ControllerGrants,
     pub device_actions_generation: Option<u64>,
     pub session: BTreeSet<SessionActionKind>,

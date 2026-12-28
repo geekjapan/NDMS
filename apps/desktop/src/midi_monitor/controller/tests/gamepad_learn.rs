@@ -355,3 +355,70 @@ fn gamepad_and_legacy_midi_mappings_round_trip_without_sharing_port_identity() {
     reopened.apply(reopened.stamp(), &commands).unwrap();
     assert!((gain(&reopened) - 0.15).abs() < 1e-12);
 }
+
+#[test]
+fn f1022_gamepad_axis_return_to_rest_records_until_stop() {
+    use crate::{Action, Desktop, Workspace};
+
+    let doc = ndms_project::ProjectDocument::new()
+        .with_manifest(serde_json::json!({
+            "formatVersion":39,"tracks":[{"type":0,"name":"Track","volume":0.0}]
+        }))
+        .unwrap();
+    let ctx = Context::default();
+    let mut app = Desktop::empty(None, vec![]);
+    app.workspace = Some(Workspace::new(doc, &ctx, false));
+    let session = &app.workspace.as_ref().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    let stamp = session.stamp();
+    app.midi_monitor.controller.sync_project(Some(session));
+    app.midi_monitor
+        .controller
+        .preferences
+        .bind_gamepad(
+            gamepad::PadControl::Axis(STICK_AXES as u8),
+            LearnTarget::Fixed(track, Parameter::Gain),
+            session,
+            None,
+        )
+        .unwrap();
+    app.dispatch(Action::ToggleTempoRecording, &ctx);
+    app.playback.playing = true;
+
+    let mut input = Input::new();
+    for (beat, value) in [(1.0, 0.0), (2.0, 1.0), (4.0, 0.0)] {
+        app.playback.beat = beat;
+        let mut axes = [0.0; AXES];
+        axes[STICK_AXES] = value;
+        input.sample(16, &[pad(1, &[], axes)]);
+        app.publish_parameter_latches(&ctx);
+        let (_, commands, _, _) = app.midi_monitor.map_gamepads(
+            &ctx,
+            &input.source.poll(),
+            app.workspace.as_ref().map(|workspace| &workspace.session),
+            Some(track),
+            (true, true, &[]),
+            &mut app.device_editor,
+        );
+        if beat == 1.0 {
+            assert!(commands.is_empty());
+        } else {
+            assert_eq!(
+                commands,
+                [Command::SetVolume {
+                    track,
+                    value: f64::from(value) * 1.5
+                }]
+            );
+        }
+        assert!(app.controller_parameter_commands(commands).is_empty());
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+    }
+    app.playback.beat = 8.0;
+    app.dispatch(Action::Stop, &ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let points = &session.document().manifest()["tracks"][0]["automation"][0]["points"];
+    assert_eq!(points[1], serde_json::json!({"beat":2.0,"value":1.5}));
+    assert_eq!(points[2], serde_json::json!({"beat":4.0,"value":0.0}));
+    assert_eq!(points[3], serde_json::json!({"beat":8.0,"value":0.0}));
+}

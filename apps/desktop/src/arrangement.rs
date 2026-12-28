@@ -12,11 +12,13 @@ use ndms_session::{
 };
 use ndms_transport::{MeterMap, TempoMap};
 
+use crate::browser::device_drop;
 use crate::browser::{AudioDrop, ClipSample, ClipSampleDrop, take_audio_drop};
 use crate::devices_editor::factory_kits::KitDrop;
 use crate::edit_grid::{EditGrid, GridLines, GridSettings, GridTarget, PhraseBars};
 use crate::editor::{audio_tools, audio_view, warp};
 use crate::mixer::{CueOutput, cue_key, group_link::GroupLinks, midi_source_picker};
+use crate::record::live_midi::MidiTake;
 use crate::song::{Assets, Clip, ClipContent, Song, Track};
 use crate::theme::{color as themed, *};
 use crate::workspace_ui::dock::TrackHeadersSide;
@@ -53,12 +55,29 @@ pub struct Selection {
     pub clip: Option<usize>,
 }
 
+pub(crate) struct ArrangementTransport<'a> {
+    pub(crate) beat: f64,
+    pub(crate) playing: bool,
+    pub(crate) recording: &'a [MidiTake],
+}
+
+impl From<(f64, bool)> for ArrangementTransport<'_> {
+    fn from((beat, playing): (f64, bool)) -> Self {
+        Self {
+            beat,
+            playing,
+            recording: &[],
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ClipTarget<'a> {
     id: ClipId,
     index: usize,
     track: &'a Track,
     clip: &'a Clip,
+    partner: bool,
 }
 
 pub struct Arrangement {
@@ -286,7 +305,11 @@ impl Arrangement {
                     .map(|(index, _)| (track, index))
             }) {
                 for candidate in linked_targets(session, song, track, index, alone) {
-                    if !scope.iter().any(|target| target.id == candidate.id) {
+                    if let Some(existing) =
+                        scope.iter_mut().find(|target| target.id == candidate.id)
+                    {
+                        existing.partner &= candidate.partner;
+                    } else {
                         scope.push(candidate);
                     }
                 }
@@ -923,17 +946,21 @@ impl Arrangement {
         clippy::too_many_arguments,
         reason = "The arrangement renders project, transport and routing state"
     )]
-    pub fn show(
+    pub fn show<'a>(
         &mut self,
         ui: &mut Ui,
         session: &ProjectSession,
         song: &Song,
         assets: &Assets,
-        transport: (f64, bool),
+        transport: impl Into<ArrangementTransport<'a>>,
         track_menu: TrackMenu<'_>,
         cue_output: &CueOutput,
     ) -> ArrangementInput {
-        let (position, playing) = transport;
+        let ArrangementTransport {
+            beat: position,
+            playing,
+            recording,
+        } = transport.into();
         let links = GroupLinks::read(session);
         let show_cue = cue_output
             .show_track_keys(crate::song::array(&session.document().manifest()["tracks"]));
@@ -1207,6 +1234,11 @@ impl Arrangement {
         let rows = Rows::new(&self.sizing, &outline, song, |track| {
             self.takes.height(session, track)
         });
+        let device_drop_beat = ui
+            .input(|input| input.pointer.interact_pos())
+            .map_or(self.first_beat, |point| {
+                self.snap_beat(song, scale.beat(timeline.x_range().clamp(point.x)))
+            });
         let scroll = rows.show(
             egui::ScrollArea::vertical()
                 .id_salt("arrangement-tracks")
@@ -1259,6 +1291,17 @@ impl Arrangement {
                         &mut result,
                     );
                     self.row_resize_handle(ui, header, track, song, &outline, top);
+                    if device_drop::timeline_drop(
+                        ui,
+                        row,
+                        session,
+                        track.id,
+                        0,
+                        device_drop_beat,
+                        false,
+                    ) {
+                        device_drop::highlight(ui, header, None);
+                    }
                     if track.kind == "MIDI"
                         && let Some(drop) = KitDrop::take(ui, row, session.stamp(), Some(track.id))
                     {
@@ -1463,6 +1506,39 @@ impl Arrangement {
                             &selected_partners,
                         );
                     }
+                    if let Some(take) = recording
+                        .iter()
+                        .find(|take| take.track == track.id && take.scene.is_none())
+                    {
+                        let left = scale.x(take.start);
+                        let rect = clip_rect(
+                            left,
+                            scale.x(take.now).max(left + 2.0),
+                            lane.top(),
+                            lane.height(),
+                        );
+                        let recording = ui
+                            .interact(
+                                rect.intersect(lane),
+                                ui.id().with(("recording-midi", track.id)),
+                                Sense::click(),
+                            )
+                            .on_hover_text("Show recording in piano roll");
+                        recording.widget_info(|| {
+                            WidgetInfo::labeled(
+                                WidgetType::Button,
+                                true,
+                                format!("Show {} recording in piano roll", track.title),
+                            )
+                        });
+                        if recording.clicked() {
+                            self.select(track.id);
+                            result.selection_detail = Some(SelectionDetail::Open);
+                        }
+                        let color = track_color(track.color);
+                        painter.rect_filled(rect, 2.0, color.gamma_multiply(0.24));
+                        take.paint_miniature(&painter, rect, color, |beat| scale.x(beat));
+                    }
                 }
             },
         );
@@ -1547,6 +1623,17 @@ impl Arrangement {
             scroll.inner_rect.max,
         );
         if below_tracks.is_positive() {
+            device_drop::drop_on(
+                ui,
+                below_tracks,
+                session,
+                device_drop::Target::NewTrack {
+                    beat: device_drop_beat,
+                    after: None,
+                },
+                None,
+                None,
+            );
             if let Some(drop) = KitDrop::take(ui, below_tracks, session.stamp(), None) {
                 result.kit_drop = Some(drop);
             }
@@ -1632,6 +1719,9 @@ impl Arrangement {
             track_menu.language,
             &mut result,
         );
+        if device_drop::drop_on(ui, footer, session, device_drop::Target::Master, None, None) {
+            device_drop::highlight(ui, footer_header, None);
+        }
         self.sizing.master_handle(ui, footer_header);
         tempo_mapping.paint(
             ui,
@@ -2360,10 +2450,14 @@ impl Arrangement {
                         (clip.start + direction * 0.125).max(0.0)
                     };
                     let scope = self.selected_scope(session, song);
-                    commands.extend(
-                        move_targets(song, outline, &scope, start_beat - clip.start, 0)
-                            .unwrap_or_default(),
-                    );
+                    commands.extend(move_targets(
+                        song,
+                        outline,
+                        &scope,
+                        start_beat - clip.start,
+                        0,
+                        |_, _, _| {},
+                    ));
                 }
             }
             if delete_pressed(ui) {
@@ -2659,21 +2753,20 @@ impl Arrangement {
                 && lane.x_range().contains(pointer.x)
                 && ui.clip_rect().contains(pointer)
                 && (row_offset != 0 || (target - clip.start).abs() > 1e-9)
-                && let Some(moved) =
-                    move_targets(song, outline, &scope, target - clip.start, row_offset)
             {
-                for item in scope {
-                    let start = item.clip.start + target - clip.start;
-                    let end = start + item.clip.end - item.clip.start;
-                    let row = outline
-                        .position(item.track)
-                        .saturating_add_signed(row_offset);
-                    previews.push(DragPreview {
-                        rect: preview(row, start, end),
-                        audio: None,
-                    });
-                }
-                edits = moved;
+                edits = move_targets(
+                    song,
+                    outline,
+                    &scope,
+                    target - clip.start,
+                    row_offset,
+                    |row, start, end| {
+                        previews.push(DragPreview {
+                            rect: preview(row, start, end),
+                            audio: None,
+                        })
+                    },
+                );
             }
             if response.dragged() {
                 drag_preview.extend(previews);
@@ -3044,6 +3137,7 @@ fn linked_targets<'a>(
         index,
         track,
         clip,
+        partner: false,
     }];
     let tracks = crate::song::array(&session.document().manifest()["tracks"]);
     if alone {
@@ -3065,6 +3159,7 @@ fn linked_targets<'a>(
                         index,
                         track: peer,
                         clip: candidate,
+                        partner: true,
                     });
                 }
             }
@@ -3079,24 +3174,43 @@ fn move_targets(
     targets: &[ClipTarget<'_>],
     delta: f64,
     rows: isize,
-) -> Option<Vec<Command>> {
+    mut preview: impl FnMut(usize, f64, f64),
+) -> Vec<Command> {
     let delta = targets
         .iter()
         .fold(delta, |shift, target| shift.max(-target.clip.start));
-    targets
-        .iter()
-        .map(|item| {
-            let destination = outline
+    // Only explicitly selected clips change lanes. If one cannot, keep every lane.
+    let shift = rows != 0
+        && targets.iter().filter(|item| !item.partner).all(|item| {
+            outline
                 .position(item.track)
                 .checked_add_signed(rows)
                 .and_then(|row| outline.rows.get(row))
-                .and_then(|&index| song.tracks.get(index))
-                .filter(|track| track.kind == item.track.kind)?;
-            Some(Command::MoveClip {
+                .is_some_and(|&index| song.tracks[index].kind == item.track.kind)
+        });
+    if !shift && delta.abs() <= 1e-9 {
+        return Vec::new();
+    }
+    targets
+        .iter()
+        .map(|item| {
+            let row = outline.position(item.track);
+            let row = if shift && !item.partner {
+                row.saturating_add_signed(rows)
+            } else {
+                row
+            };
+            let start_beat = (item.clip.start + delta).max(0.0);
+            preview(
+                row,
+                start_beat,
+                start_beat + (item.clip.end - item.clip.start),
+            );
+            Command::MoveClip {
                 clip: item.id,
-                track: destination.id,
-                start_beat: (item.clip.start + delta).max(0.0),
-            })
+                track: song.tracks[outline.rows[row]].id,
+                start_beat,
+            }
         })
         .collect()
 }
@@ -3707,6 +3821,62 @@ mod tests {
     }
 
     #[test]
+    fn f0357_link_partners_follow_time_but_keep_their_lanes_unless_selected() {
+        let (mut session, ctx) = groups_fixture();
+        let assets = Assets::load(session.document(), &ctx);
+        let song = Song::read(&session, &assets);
+        let outline = Outline::new(&session, &song);
+        let mut selection = Arrangement {
+            selection: Some(Selection {
+                track: song.tracks[2].id,
+                clip: Some(0),
+            }),
+            ..Default::default()
+        };
+        let scope = selection.selected_scope(&session, &song);
+        let before = session.document().manifest().clone();
+        let mut preview = Vec::new();
+        let moves = move_targets(&song, &outline, &scope, 1., 2, |row, start, end| {
+            preview.push((row, start, end))
+        });
+        assert_eq!(preview, [(4, 3., 5.), (3, 3., 5.)]);
+        session.apply(session.stamp(), &moves).unwrap();
+        assert!(array_of_clips(&session, 2).is_empty());
+        assert_eq!(array_of_clips(&session, 3)[0]["startBeat"], 3.0);
+        assert!(
+            array_of_clips(&session, 4)
+                .iter()
+                .any(|clip| clip["startBeat"] == 3.0)
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+
+        selection.additional.push((scope[1].id, false));
+        let both = selection.selected_scope(&session, &song);
+        // The last explicitly selected clip would land outside the arrangement.
+        let moves = move_targets(&song, &outline, &both, 1., 2, |_, _, _| {});
+        session.apply(session.stamp(), &moves).unwrap();
+        for t in [2, 3] {
+            assert_eq!(array_of_clips(&session, t)[0]["startBeat"], 3.0);
+        }
+        assert_eq!(
+            array_of_clips(&session, 4),
+            before["tracks"][4]["midiClips"].as_array().unwrap()
+        );
+        session.undo(session.stamp()).unwrap();
+        let moves = move_targets(&song, &outline, &both, -4., 1, |_, _, _| {});
+        session.apply(session.stamp(), &moves).unwrap();
+        assert!(array_of_clips(&session, 2).is_empty());
+        for t in [3, 4] {
+            assert!(
+                array_of_clips(&session, t)
+                    .iter()
+                    .any(|clip| clip["startBeat"] == 0.0)
+            );
+        }
+    }
+
+    #[test]
     fn outer_linked_group_moves_matching_clips_in_one_undo_and_alt_can_bypass() {
         let (mut session, ctx) = groups_fixture();
         let assets = Assets::load(session.document(), &ctx);
@@ -3719,9 +3889,9 @@ mod tests {
         );
         assert_eq!(linked_targets(&session, &song, track, 0, true).len(), 1);
         let outline = Outline::new(&session, &song);
-        assert!(move_targets(&song, &outline, &scope, 1.0, -1).is_none());
+        assert!(move_targets(&song, &outline, &scope, 0.0, -1, |_, _, _| {}).is_empty());
         let before = session.document().manifest().clone();
-        let commands = move_targets(&song, &outline, &scope, 3.0, 0).unwrap();
+        let commands = move_targets(&song, &outline, &scope, 3.0, 0, |_, _, _| {});
         session.apply(session.stamp(), &commands).unwrap();
         for row in [2, 3] {
             assert_eq!(array_of_clips(&session, row)[0]["startBeat"], 5.0);

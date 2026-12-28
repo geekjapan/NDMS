@@ -6,7 +6,9 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use ndms_session::TrackKind;
-use rquickjs::{Context, Ctx, Error, Exception, Function, IntoJs, Object, Runtime, Value};
+use rquickjs::{
+    Context, Ctx, Error, Exception, Function, IntoJs, Object, Runtime, Value, context::EvalOptions,
+};
 use serde::Deserialize;
 
 use crate::arrangement::Arrangement;
@@ -17,7 +19,7 @@ use crate::sample_info::{library as project_samples, publication as sample_publi
 use crate::track_inputs::{self, InputChange};
 use crate::track_order::TrackOrder;
 use crate::wire::{
-    DESTROY_OPERATIONS, DeviceAddress, EDIT_OPERATIONS, Edit, MAX_ARGUMENTS, MAX_EDITS,
+    DESTROY_OPERATIONS, DeviceAddress, EDIT_OPERATIONS, Edit, Failure, MAX_ARGUMENTS, MAX_EDITS,
     MAX_REQUEST, MAX_RESPONSE, MAX_TRACKS, Outcome, Output, READ_OPERATIONS, Request, RunMode,
 };
 use crate::{Fingerprint, ListenerSpec, StopMode, ToolAccess, ToolDeclaration};
@@ -43,12 +45,14 @@ pub fn serve(input: impl Read, mut output: impl Write) -> io::Result<()> {
     let outcome = evaluate(request);
     let mut response = serde_json::to_vec(&outcome).map_err(io::Error::other)?;
     if response.len() > MAX_RESPONSE {
-        response = serde_json::to_vec(&Outcome::Err("response size limit reached".into()))?;
+        response = serde_json::to_vec(&Outcome::<Failure>::Err(
+            "response size limit reached".into(),
+        ))?;
     }
     output.write_all(&response)
 }
 
-fn evaluate(request: Request) -> Outcome {
+fn evaluate(request: Request) -> Outcome<Failure> {
     Fingerprint::of(&request.source).map_err(|err| err.to_string())?;
     if !request.arguments.is_object()
         || request
@@ -139,8 +143,12 @@ fn evaluate(request: Request) -> Outcome {
         listener,
         ..Staging::default()
     }));
+    let max_line = syntax::source_line_limit(&request.source);
     let result = context.with(|ctx| {
-        execute(&ctx, request, state.clone()).map_err(|error| format_error(&ctx, error))
+        let reader = syntax::error_reader(&ctx).map_err(|error| error.to_string())?;
+        execute(&ctx, request, state.clone()).map_err(|error| {
+            syntax::diagnostic(&ctx, &reader, error, max_line, 512, "JavaScript exception")
+        })
     });
     if runtime.is_job_pending() {
         return Err("asynchronous jobs are unsupported".into());
@@ -517,12 +525,14 @@ fn stage_project_edit(
     state: &mut Staging,
     edit: Edit,
 ) -> Result<Option<serde_json::Value>, &'static str> {
-    if let Some((_, reply)) = state
-        .project
-        .midi_roles
-        .stage(&state.project.tracks, &edit)?
-    {
-        state.edits.push(edit);
+    if let Some((_, reply)) = state.project.midi_roles.stage(
+        &state.project.tracks,
+        &edit,
+        state.local_run && !state.project.transport.playing,
+    )? {
+        if !matches!(edit, Edit::RebindMidiOutputRole { preview: true, .. }) {
+            state.edits.push(edit);
+        }
         return Ok(Some(reply));
     }
     if crate::midi_routes::stage(&mut state.project, &edit, state.local_run)?.is_some() {
@@ -1050,8 +1060,15 @@ fn install_bridge<'js>(
     } else {
         &[]
     };
+    let midi_output_edit = local_run
+        && !state.borrow().project.transport.playing
+        && state.borrow().project.midi_roles.has_output();
+    let available = move |name: &str| {
+        midi_output_edit || !matches!(name, "set_external_midi" | "rebind_midi_output_role")
+    };
     let edits: Vec<_> = EDIT_OPERATIONS
         .iter()
+        .filter(|(name, _)| available(name))
         .chain(local_kits)
         .chain(local_run.then_some(&crate::mosaic::LOAD_OPERATION))
         .chain(imports)
@@ -1487,7 +1504,8 @@ fn install_bridge<'js>(
     let live_names: Vec<_> = live_reads.map(|(name, _)| *name).collect();
     let source_tool_names: Vec<_> = source_operations.map(|(name, _)| *name).collect();
     let definition = Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: String| {
-        if (!local_run && name == crate::mosaic::LOAD_OPERATION.0)
+        if !available(&name)
+            || (!local_run && name == crate::mosaic::LOAD_OPERATION.0)
             || (!history_shared && name == "list_versions")
             || (selection.is_none() && name == "get_session_selection")
             || (crate::live::READ_OPERATIONS
@@ -1786,7 +1804,9 @@ fn execute<'js>(
         state.new_track_ids = request.new_track_ids.map(Vec::into_iter);
     }
     let finish = install_bridge(ctx, &state, matches!(request.mode, RunMode::Inspect))?;
-    let _: Value = ctx.eval(strip_export(&request.source).as_ref())?;
+    let mut options = EvalOptions::default();
+    options.filename = Some(syntax::SOURCE_FILE.into());
+    let _: Value = ctx.eval_with_options(strip_export(&request.source).as_ref(), options)?;
     let given = request.arguments.as_object().ok_or(Error::Unknown)?;
     let handlers = {
         let mut state = state.borrow_mut();
@@ -1901,7 +1921,7 @@ fn strip_export(source: &str) -> std::borrow::Cow<'_, str> {
     loop {
         if let Some(comment) = body.strip_prefix("//") {
             body = comment
-                .split_once('\n')
+                .split_once(['\r', '\n', '\u{2028}', '\u{2029}'])
                 .map_or("", |(_, body)| body)
                 .trim_start();
         } else if let Some(comment) = body.strip_prefix("/*") {
@@ -1936,18 +1956,6 @@ fn strip_export(source: &str) -> std::borrow::Cow<'_, str> {
     );
     stripped.push_str(expression);
     stripped.into()
-}
-
-fn format_error(ctx: &Ctx<'_>, error: Error) -> String {
-    if !error.is_exception() {
-        return error.to_string();
-    }
-    ctx.catch()
-        .into_object()
-        .and_then(Exception::from_object)
-        .and_then(|exception| exception.message())
-        .map(|message| message.chars().take(512).collect())
-        .unwrap_or_else(|| "JavaScript exception".into())
 }
 
 #[test]

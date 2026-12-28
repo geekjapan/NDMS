@@ -15,7 +15,7 @@ pub use syntax::{FormulaEdit, LoweredFormula, lower_formula};
 
 use crate::{Error, format::MAX_PARAMETERS};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Position {
     line: usize,
     column: usize,
@@ -55,6 +55,11 @@ impl std::error::Error for Diagnostic {}
 /// Reads the optional device name using the DSP parser and literal field rules.
 pub fn device_name(source: &str) -> Result<Option<String>, Diagnostic> {
     Ok(lower::module_name(&syntax::parse(source)?)?.map(str::to_owned))
+}
+
+/// Replaces or inserts the literal name on the exported device object.
+pub fn rename_device(source: &str, name: &str) -> Result<String, Diagnostic> {
+    syntax::rename_device(source, name)
 }
 
 /// Reads literal layout metadata from DSP text without granting executable access.

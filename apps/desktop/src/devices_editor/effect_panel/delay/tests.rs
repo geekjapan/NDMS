@@ -180,6 +180,7 @@ fn render_graph(
                 let mut commands = Vec::new();
                 if let Some(scope) = partial {
                     let mut panel = Panel {
+                        ctx: ui.ctx().clone(),
                         card,
                         stamp: session.stamp(),
                         params: &params,

@@ -1144,7 +1144,6 @@ pub(crate) fn edit(
     session: &mut ProjectSession,
     expected: Stamp,
     toolsets: Toolsets,
-    transport: TransportView,
     sample_rate: u32,
 ) -> Result<Value, String> {
     let apply = |session: &mut ProjectSession, commands: &[Command]| {
@@ -1425,8 +1424,7 @@ pub(crate) fn edit(
         | "set_kit_humanize"
         | "set_rack_mono"
         | "set_rack_glide" => rack::edit(name, args, session, expected),
-        "set_device_params"
-        | "add_device"
+        "add_device"
         | "remove_device"
         | "move_device"
         | "set_device_bypass"
@@ -1441,7 +1439,7 @@ pub(crate) fn edit(
         | "duplicate_midi_rack_chain"
         | "move_midi_rack_chain_device"
         | "duplicate_rack_chain"
-        | "move_rack_chain_midi_fx" => device::edit(name, args, session, expected, transport),
+        | "move_rack_chain_midi_fx" => device::edit(name, args, session, expected),
         "set_project_key" => {
             let key = args["key"]
                 .as_str()

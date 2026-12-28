@@ -65,6 +65,26 @@ impl Zone {
     }
 }
 
+/// Geometry and identity of a zone in program order, without loading samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MosaicZoneLayout {
+    pub keys: [u8; 2],
+    pub velocities: [u8; 2],
+    pub root: u8,
+    pub group: usize,
+    pub release: bool,
+    pub exclusive: bool,
+}
+
+impl MosaicZoneLayout {
+    pub fn stacked_with(self, other: Self) -> bool {
+        self.keys == other.keys
+            && self.velocities == other.velocities
+            && self.group == other.group
+            && self.release == other.release
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Program {
     pub readback: MosaicReadback,
@@ -258,6 +278,22 @@ impl Program {
             }
         }
         Ok((program, references))
+    }
+
+    pub(super) fn layout(text: &str) -> Result<Vec<MosaicZoneLayout>, InstrumentError> {
+        let (program, _) = Self::parse(text)?;
+        Ok(program
+            .zones
+            .into_iter()
+            .map(|zone| MosaicZoneLayout {
+                keys: zone.keys,
+                velocities: zone.velocities,
+                root: zone.root as u8,
+                group: zone.group,
+                release: zone.release,
+                exclusive: zone.exclusive != 0 || zone.off_by != 0,
+            })
+            .collect())
     }
 
     pub(super) fn summary(text: &str) -> Result<String, InstrumentError> {

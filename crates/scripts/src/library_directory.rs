@@ -90,7 +90,7 @@ impl LibraryDirectory {
         }
     }
 
-    pub(crate) fn read(&self, name: &OsStr, limit: usize) -> Result<String, crate::ScriptError> {
+    pub fn read(&self, name: &OsStr, limit: usize) -> Result<String, crate::ScriptError> {
         validate_name(name)?;
         #[cfg(unix)]
         let file = {

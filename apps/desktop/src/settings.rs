@@ -44,6 +44,8 @@ pub enum Shortcut {
     Rename,
     Home,
     Play,
+    #[serde(rename = "transport.playPause")]
+    PlayPause,
     Stop,
     Record,
     #[serde(rename = "transport.retryTake")]
@@ -211,6 +213,11 @@ const COMMANDS: &[(Shortcut, &str, KeyboardShortcut)] = &[
         Play,
         "Playback",
         KeyboardShortcut::new(Modifiers::NONE, Key::Space),
+    ),
+    (
+        PlayPause,
+        "Play / Pause",
+        KeyboardShortcut::new(Modifiers::SHIFT, Key::Space),
     ),
     (
         Stop,
@@ -605,6 +612,13 @@ impl Language {
             "Return to the start" => "先頭に戻る",
             "Playback" | "Play" => "再生",
             "Pause" => "一時停止",
+            "Play / Pause" => "再生 / 一時停止",
+            "More transport controls" => "その他のトランスポート操作",
+            "Launch quantization" => "起動クオンタイズ",
+            "1 Bar" => "1小節",
+            "2 Bars" => "2小節",
+            "4 Bars" => "4小節",
+            "8 Bars" => "8小節",
             "Playing" => "再生中",
             "Stop" => "停止",
             "Record" => "録音",
@@ -745,7 +759,7 @@ impl Language {
             "Automation" => "オートメーション",
             "Automation Record" => "オートメーション録音",
             "Undo palette insertion" => "パレットからの挿入を取り消す",
-            "Record tempo changes during playback" => "再生中のテンポ操作を記録",
+            "Record automation during playback" => "再生中のオートメーション操作を記録",
             "Tempo automation recording needs Arrangement playback without loop or count-in." => {
                 "テンポの記録には、ループやカウントインのないアレンジメント再生が必要です。"
             }
@@ -1411,6 +1425,7 @@ impl Preferences {
                         | ShowPlayhead
                         | LoopRecordMode
                         | Play
+                        | PlayPause
                         | Stop
                         | Record
                         | RetryTake
@@ -1799,21 +1814,11 @@ impl Settings {
         self.user_skin = None;
         let prefs = self.draft.as_ref().unwrap_or(&self.current);
         theme::apply_appearance(ctx, prefs.classic, prefs.appearance);
-        let catalog = self
-            .appearance_editor
-            .catalog()
-            .filter(|_| self.draft.is_some())
-            .unwrap_or(&self.themes);
         let light = prefs
             .appearance
             .active(ctx.system_theme())
             .is_some_and(theme::Palette::is_light);
-        let id = if light {
-            &prefs.user_light_theme
-        } else {
-            &prefs.user_dark_theme
-        };
-        if let Some(theme) = id.as_deref().and_then(|id| catalog.find(id, light)) {
+        if let Some(theme) = self.user_theme(light) {
             self.user_skin = theme::SkinPreview::wear_user(
                 ctx,
                 ndms_mcp::AppearanceLook::from_classic(prefs.classic),
@@ -1821,6 +1826,20 @@ impl Settings {
                 prefs.appearance.accent == theme::Accent::Orange,
             );
         }
+    }
+
+    pub(crate) fn user_theme(&self, light: bool) -> Option<&ndms_mcp::ThemeDraft> {
+        let prefs = self.preview();
+        let id = if light {
+            prefs.user_light_theme.as_deref()
+        } else {
+            prefs.user_dark_theme.as_deref()
+        }?;
+        self.appearance_editor
+            .catalog()
+            .filter(|_| self.draft.is_some())
+            .unwrap_or(&self.themes)
+            .find(id, light)
     }
 
     pub fn open(&mut self) {

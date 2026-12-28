@@ -5,6 +5,7 @@ pub(crate) use ndms_session::pristine_instrument;
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
 
+use crate::browser::device_drop;
 use crate::settings::Language;
 use crate::theme::{self, LINE, PANEL, SELECTED, WARNING};
 use crate::workspace_ui::documentation;
@@ -12,6 +13,7 @@ use crate::workspace_ui::documentation;
 mod aurora;
 #[cfg(test)]
 mod card_tests;
+mod clipboard;
 mod compare;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod controller_focus;
@@ -30,6 +32,8 @@ pub(crate) use parameters::learnable_effect_parameters;
 mod consort;
 mod keys;
 mod midi_panel;
+mod mosaic;
+pub(crate) use mosaic::take_audition as take_mosaic_audition;
 mod operator;
 mod pendulum;
 mod physical;
@@ -53,6 +57,8 @@ pub(crate) mod sidechain;
 mod synth;
 mod transfer;
 mod twin;
+mod volt;
+pub(crate) use volt::wheel::VoltBendPreview;
 mod window;
 use compare::Compare;
 pub(crate) use compare::CompareEdit;
@@ -124,6 +130,7 @@ pub(crate) struct DeviceEditor {
     instrument_values: Option<InstrumentValues>,
     aurora: aurora::Editor,
     sampler: sampler::Editor,
+    mosaic: mosaic::Editor,
     pub(crate) device_meters: Option<crate::playback::DeviceMeters>,
     grain: grain::Editor,
     automation_support: Option<AutomationSupport>,
@@ -702,6 +709,7 @@ impl DeviceEditor {
         self.track_selection(Some((session.stamp().generation, track)));
 
         ui.add(egui::Label::new(theme::strong(track_name(node, index), 15.0)).truncate());
+        clipboard::show_notice(ui, session);
         ui.separator();
         ScrollArea::vertical()
             .id_salt(("device-chain", track))
@@ -714,7 +722,51 @@ impl DeviceEditor {
                     let values = stage_values(node, stage);
                     ui.push_id(stage_label(stage), |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(theme::strong(stage_label(stage), 13.0));
+                            let stage_label = ui.add(
+                                egui::Label::new(theme::strong(stage_label(stage), 13.0))
+                                    .sense(egui::Sense::click()),
+                            );
+                            if stage != DeviceKind::Instrument {
+                                self.stage_clipboard(
+                                    ui,
+                                    &stage_label,
+                                    session,
+                                    track,
+                                    stage,
+                                    values.len(),
+                                    commands,
+                                );
+                            }
+                            device_drop::drop_on(
+                                ui,
+                                stage_label.rect,
+                                session,
+                                device_drop::Target::track(track),
+                                Some(stage),
+                                None,
+                            );
+                            if ui.is_enabled()
+                                && stage_label
+                                    .dnd_hover_payload::<crate::custom_devices::library::Drag>()
+                                    .is_some_and(|drag| drag.entry.stage() == stage)
+                            {
+                                ui.painter().rect_stroke(
+                                    stage_label.rect.expand(2.0),
+                                    2.0,
+                                    ui.visuals().selection.stroke,
+                                    egui::StrokeKind::Outside,
+                                );
+                                if let Some(drag) = stage_label
+                                    .dnd_release_payload::<crate::custom_devices::library::Drag>()
+                                {
+                                    match (*drag).clone().insert(session, track) {
+                                        Ok(command) => commands.push(command),
+                                        Err(error) => {
+                                            ui.label(RichText::new(error).color(WARNING));
+                                        }
+                                    }
+                                }
+                            }
                             let label = match stage {
                                 DeviceKind::Instrument => {
                                     commands
@@ -749,13 +801,24 @@ impl DeviceEditor {
                         }
 
                         if values.is_empty() {
-                            ui.label(theme::secondary(match stage {
+                            let row = ui.label(theme::secondary(match stage {
                                 DeviceKind::Midi => "MIDI passes through.",
                                 DeviceKind::Instrument => "No instrument.",
                                 DeviceKind::Audio => "Audio passes through.",
                             }));
+                            let mut rect = row.rect;
+                            rect.max.x = ui.clip_rect().right();
+                            device_drop::drop_on(
+                                ui,
+                                rect,
+                                session,
+                                device_drop::Target::track(track),
+                                Some(stage),
+                                None,
+                            );
                         }
 
+                        let spacing = ui.spacing().item_spacing.y;
                         for (slot, value) in values.iter().enumerate() {
                             if let Some(id) = session.device_id(track, stage, slot) {
                                 let card = Card {
@@ -772,7 +835,20 @@ impl DeviceEditor {
                                     len: values.len(),
                                     language,
                                 };
-                                self.card(ui, card, chain, commands, dock);
+                                let rect = self.card(ui, card, chain, commands, dock);
+                                if stage == DeviceKind::Instrument {
+                                    device_drop::drop_on(
+                                        ui,
+                                        rect,
+                                        session,
+                                        device_drop::Target::track(track),
+                                        Some(stage),
+                                        None,
+                                    );
+                                } else {
+                                    let rect = rect.expand2(egui::vec2(0.0, 0.5 * spacing));
+                                    device_drop::card_drop(ui, rect, session, track, stage, slot);
+                                }
                             }
                         }
                     });
@@ -808,11 +884,13 @@ impl DeviceEditor {
         chain: Chain<'_>,
         commands: &mut Vec<Command>,
         dock: Option<window::DockControls>,
-    ) {
+    ) -> egui::Rect {
         ui.scope_builder(
             egui::UiBuilder::new().id(("device-card", chain.session.stamp().generation, card.id)),
             |ui| self.card_contents(ui, card, chain, commands, dock),
-        );
+        )
+        .response
+        .rect
     }
 
     fn card_contents(
@@ -826,6 +904,21 @@ impl DeviceEditor {
         let dock = dock.map(|dock| dock.for_card(card, chain));
         let name = card_name(card);
         let in_window = self.location.is_detached() && dock.is_none();
+        let instrument = self
+            .instrument_values
+            .as_ref()
+            .filter(|cached| {
+                cached.stamp == chain.session.stamp() && cached.track == Some(chain.track)
+            })
+            .and_then(|cached| cached.values.as_ref());
+        let volt_view = (card.stage == DeviceKind::Instrument && kind(card) == Some(volt::KIND))
+            .then(|| {
+                window::controls::instrument_view(
+                    volt::KIND,
+                    instrument?.as_ref().ok().map(Vec::as_slice),
+                )
+            })
+            .flatten();
         let open = self.selected == Some(card.id) || in_window;
         let highlighted = in_window || self.is_selected(card.id);
         let folded = !in_window && card.value["folded"].as_bool().unwrap_or(false);
@@ -860,6 +953,19 @@ impl DeviceEditor {
                     ui.horizontal(|ui| {
                         self.bypass_checkbox(ui, card, chain, &name, commands);
                         title(ui, ui.available_width())
+                    })
+                    .inner
+                } else if let Some((index, small)) = volt_view.filter(|_| !in_window) {
+                    ui.horizontal(|ui| {
+                        let title = title(ui, (ui.available_width() - 58.0).max(0.0));
+                        if let Some(next) = window::controls::size(ui, chain.language, small) {
+                            commands.push(Command::SetDeviceParameter {
+                                device: card.id,
+                                index,
+                                value: f64::from(next),
+                            });
+                        }
+                        title
                     })
                     .inner
                 } else {
@@ -927,7 +1033,7 @@ impl DeviceEditor {
                         });
                     }
                     self.header_drag(ui, &title, card, chain, commands);
-                    self.header_keys(&title, chain, commands);
+                    self.header_keys(ui, &title, chain, commands);
                     title.context_menu(|ui| {
                         if !self.selection_menu(ui, card, chain, commands) || folded {
                             return;
@@ -1143,6 +1249,9 @@ impl DeviceEditor {
                                 Some(aurora::KIND) => {
                                     self.aurora.show(ui, card, chain, &params, commands, live);
                                 }
+                                Some(volt::KIND) => {
+                                    volt::show(ui, card, chain, &params, commands, live, volt_view);
+                                }
                                 Some(2) => physical::show(ui, card, chain, &params, commands, live),
                                 Some(9) => operator::show(ui, card, chain, &params, commands, live),
                                 Some(rhythm::KIND) => {
@@ -1166,10 +1275,21 @@ impl DeviceEditor {
                                 Some(keys::KIND) => {
                                     keys::show(ui, card, chain, &params, commands, live)
                                 }
+                                Some(mosaic::KIND) => self.mosaic.show(
+                                    ui,
+                                    card,
+                                    chain,
+                                    &params,
+                                    commands,
+                                    live.map_or(&[][..], |(scope, _, _)| scope),
+                                ),
                                 Some(18) => twin::show(ui, card, chain, &params, commands, live),
                                 _ => {}
                             }
-                            if !matches!(instrument_kind, Some(0 | 1 | aurora::KIND | flux::KIND)) {
+                            if !matches!(
+                                instrument_kind,
+                                Some(0 | 1 | aurora::KIND | flux::KIND | volt::KIND)
+                            ) {
                                 let stamp = chain.session.stamp();
                                 envelope::show(
                                     ui,
@@ -1230,6 +1350,7 @@ impl DeviceEditor {
                                         | pendulum::KIND
                                         | aurora::KIND
                                         | flux::KIND
+                                        | volt::KIND
                                 )
                             )
                         {
@@ -1343,6 +1464,17 @@ enum InstrumentMenu {
     Insert,
     Choose { custom: bool },
     Replace { current: i32 },
+}
+
+pub(crate) fn can_insert_custom_instrument(
+    session: &ProjectSession,
+    track: TrackId,
+    index: usize,
+) -> bool {
+    matches!(
+        instrument_menu(session, track, index),
+        Some(InstrumentMenu::Insert | InstrumentMenu::Choose { custom: true })
+    )
 }
 
 fn instrument_menu(

@@ -8,6 +8,7 @@ use ndms_project::ProjectDocument;
 struct TransportUi {
     app: Desktop,
     ctx: Context,
+    width: f32,
 }
 
 impl TransportUi {
@@ -17,13 +18,17 @@ impl TransportUi {
         install_offscreen(&ctx, false);
         let mut app = Desktop::empty(None, Vec::new());
         app.replace(document, &ctx);
-        Self { app, ctx }
+        Self {
+            app,
+            ctx,
+            width: 940.0,
+        }
     }
 
     fn frame(&mut self, time: f64, events: Vec<Event>) -> FullOutput {
         let mut input = RawInput {
             time: Some(time),
-            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(940.0, 620.0))),
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(self.width, 620.0))),
             events,
             ..Default::default()
         };
@@ -211,4 +216,61 @@ fn f0140_tap_tempo_discards_gaps_older_than_the_last_eight() {
     assert_eq!(ui.bpm(), 123.0);
     ui.frame(5.15, vec![pointer(pos, true), pointer(pos, false)]);
     assert_eq!(ui.bpm(), 122.0);
+}
+
+#[test]
+fn f2090_transport_menu_scale_applies_and_round_trips_the_appearance_preference() {
+    fn node(output: &FullOutput, label: &str) -> (NodeId, Rect) {
+        let (id, node) = output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label) || node.value() == Some(label))
+            .unwrap_or_else(|| panic!("Missing control {label}"));
+        let rect = node.bounds().unwrap();
+        (
+            *id,
+            Rect::from_min_max(
+                pos2(rect.x0 as f32, rect.y0 as f32),
+                pos2(rect.x1 as f32, rect.y1 as f32),
+            ),
+        )
+    }
+
+    fn activate(id: NodeId) -> Vec<Event> {
+        vec![Event::AccessKitActionRequest(ActionRequest {
+            action: AccessAction::Click,
+            target: id,
+            data: None,
+        })]
+    }
+
+    for width in [420.0, 2200.0] {
+        let mut ui = TransportUi::new(ProjectDocument::new());
+        ui.width = width;
+        let output = ui.frame(0.0, vec![]);
+        let (_, bounds) = node(&output, "More transport controls");
+        assert!(bounds.right() <= width && bounds.left() > width - 60.0);
+        let quick = bounds.center();
+        ui.frame(0.1, vec![Event::PointerMoved(quick), pointer(quick, true)]);
+        ui.frame(0.2, vec![pointer(quick, false)]);
+        let output = ui.frame(0.3, vec![]);
+        let (entry, _) = node(&output, "Interface scale 100%");
+        ui.frame(0.4, activate(entry));
+        let output = ui.frame(0.5, vec![]);
+        for scale in SCALES {
+            node(&output, &format!("{scale}%"));
+        }
+        let (scale, _) = node(&output, "150%");
+        ui.frame(0.6, activate(scale));
+        ui.frame(0.7, vec![]);
+        assert_eq!(ui.ctx.zoom_factor(), 1.5);
+        assert_eq!(ui.app.settings.preview().appearance.scale, 150);
+        let encoded = serde_json::to_value(&ui.app.settings.current).unwrap();
+        let reopened: Preferences = serde_json::from_value(encoded).unwrap();
+        assert_eq!(reopened.appearance.scale, 150);
+    }
 }

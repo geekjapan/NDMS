@@ -170,6 +170,7 @@ impl OpenCancellation {
 pub struct PluginHost {
     process: Worker,
     info: PluginInfo,
+    offline: bool,
     processing_observer: Option<ProcessingObserver>,
 }
 
@@ -317,6 +318,7 @@ impl PluginHost {
         Ok(Self {
             process,
             info,
+            offline: false,
             processing_observer: None,
         })
     }
@@ -445,7 +447,20 @@ impl PluginHost {
     pub fn restore_state(&mut self, state: &PluginState) -> Result<(), PluginError> {
         state.validate_for(self.info.descriptor.id)?;
         self.process
-            .expect_done(&Request::RestoreState(state.clone()))
+            .expect_done(&Request::RestoreState(state.clone()))?;
+        if !self.info.supports_offline_info {
+            return Ok(());
+        }
+        // Reuse the negotiated info reply without changing the selected processing mode.
+        match self.set_offline(self.offline) {
+            Err(PluginError::Rejected(_)) => {
+                self.process.terminate();
+                Err(PluginError::Protocol(
+                    "worker did not report latency after state restore",
+                ))
+            }
+            result => result,
+        }
     }
 
     pub fn reset(&mut self) -> Result<(), PluginError> {
@@ -468,6 +483,7 @@ impl PluginHost {
                     && info.supports_offline_info =>
             {
                 self.info = info;
+                self.offline = offline;
                 Ok(())
             }
             _ => {

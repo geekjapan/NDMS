@@ -866,7 +866,8 @@ impl Cell {
             _ => {}
         }
         let padding = ui.spacing().button_padding.x;
-        ui.spacing_mut().button_padding.x = padding.min(size.x * 0.25);
+        // The final, partial step can be just wide enough for its two digits.
+        ui.spacing_mut().button_padding.x = 0.0;
         let response = ui
             .add_sized(
                 size,

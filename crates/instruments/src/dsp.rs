@@ -305,6 +305,16 @@ impl Expression {
         }
     }
 
+    // A tick can still change negative zero to positive zero.
+    pub fn is_settled(&self, global: [f32; 3]) -> bool {
+        self.current
+            .into_iter()
+            .zip(self.target.into_iter().zip(global))
+            .all(|(current, (target, add))| {
+                current.to_bits() != (-0.0_f32).to_bits() && current == target + add
+            })
+    }
+
     pub fn bend(self) -> f64 {
         self.current[0].into()
     }

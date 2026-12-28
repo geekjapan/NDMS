@@ -7,7 +7,7 @@ use crate::host_request::{self, HostAction};
 use crate::local_catalog::LocalCatalogs;
 use crate::tools::{self, Access, Tool};
 use crate::user_tool::Publications;
-use crate::{Toolsets, TransportCommand, TransportView};
+use crate::{ProjectOwnerCommand, Toolsets, TransportCommand, TransportView};
 
 const CURRENT: &str = "2025-11-25";
 const STAMP_KEY: &str = "ndms.dev/projectStamp";
@@ -412,7 +412,11 @@ impl Call {
         observed: Option<Stamp>,
         published: &LocalCatalogs,
         consolidation_sample_rate: u32,
-        mut owner: impl FnMut(&ProjectSession, TransportCommand) -> Result<TransportView, String>,
+        mut owner: impl FnMut(
+            &mut ProjectSession,
+            &mut TransportView,
+            ProjectOwnerCommand,
+        ) -> Result<(), String>,
     ) -> Value {
         let (tool, automation) = match &self.target {
             Target::Builtin(tool) => (*tool, None),
@@ -480,13 +484,37 @@ impl Call {
                     {
                         tools::automation::set_points(&self.arguments, session, stamp, automation)
                     }
+                    Some(stamp)
+                        if stamp == session.stamp()
+                            && published.automation_recording
+                            && matches!(tool.name, "undo" | "redo") =>
+                    {
+                        Err(
+                            "Finish the automation recording before editing project history."
+                                .into(),
+                        )
+                    }
+                    Some(stamp) if stamp == session.stamp() && tool.name == "set_device_params" => {
+                        tools::device::edit_parameters(
+                            &self.arguments,
+                            session,
+                            stamp,
+                            *transport,
+                            |session, edit| {
+                                owner(
+                                    session,
+                                    transport,
+                                    ProjectOwnerCommand::DeviceParameters(edit),
+                                )
+                            },
+                        )
+                    }
                     Some(stamp) if stamp == session.stamp() => tools::edit(
                         tool.name,
                         &self.arguments,
                         session,
                         stamp,
                         self.toolsets,
-                        *transport,
                         consolidation_sample_rate,
                     ),
                     Some(_) => Err(
@@ -569,7 +597,7 @@ impl Call {
                     Err("Stale project generation or revision. Read get_overview and retry.".into())
                 } else {
                     transport_command(tool.name, &self.arguments).and_then(|command| {
-                        *transport = owner(session, command)?;
+                        owner(session, transport, ProjectOwnerCommand::Transport(command))?;
                         Ok(Value::Null)
                     })
                 }
@@ -669,6 +697,202 @@ mod tests {
     use ndms_project::ProjectDocument;
 
     #[test]
+    fn f1022_device_edits_record_atomically_without_overwriting_a_latch() {
+        use ndms_session::{AutomationTarget, DeviceKind};
+
+        let document = ProjectDocument::new();
+        let mut manifest = document.manifest().clone();
+        manifest["tracks"] = json!([{"type":0,"devices":[{"builtinKind":4},{"builtinKind":0}]}]);
+        let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+        let before = session.stamp();
+        let original = session.document().manifest().clone();
+        let track = session.track_id(0).unwrap();
+        let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let gain = AutomationTarget::Device { device, param: 0 };
+        let catalogs = LocalCatalogs::default();
+        let toolsets = Toolsets::parse("devices").unwrap();
+        let call = |session: &mut ProjectSession, index, raw, recording: bool, owned| {
+            let request = json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"set_device_params","arguments":{
+                    "device":{"track":track,"chain":"audio","index":index},"raw":raw
+                },"_meta":{(EXPECTED_KEY):session.stamp()}}
+            });
+            let Dispatch::Project(call) = dispatch(
+                request.to_string().as_bytes(),
+                &toolsets,
+                &Publications::default(),
+                true,
+                &catalogs,
+            ) else {
+                panic!("expected a project tool");
+            };
+            call.run(
+                session,
+                &mut TransportView {
+                    playing: true,
+                    position_beats: 7.0,
+                },
+                None,
+                &catalogs,
+                48_000,
+                |session, transport, command| match command {
+                    ProjectOwnerCommand::DeviceParameters(edit) => edit.commit(
+                        session,
+                        recording.then_some(transport.position_beats),
+                        |target| owned == Some(target),
+                    ),
+                    ProjectOwnerCommand::Transport(_) => unreachable!(),
+                },
+            )
+        };
+        let batch =
+            json!([{"index":1,"value":0.5},{"index":0,"value":-9.0},{"index":0,"value":-6.0}]);
+        for (reply, reason) in [
+            (
+                call(&mut session, 0, batch.clone(), true, Some(gain)),
+                "active automation write",
+            ),
+            (
+                call(
+                    &mut session,
+                    1,
+                    json!([{"index":3,"value":-6.0},{"index":64,"value":1.0}]),
+                    true,
+                    None,
+                ),
+                "cannot be recorded",
+            ),
+        ] {
+            assert_eq!(reply["result"]["isError"], true, "{reason}");
+            assert!(
+                reply["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(reason)
+            );
+            assert_eq!(reply["result"]["_meta"][STAMP_KEY], json!(before));
+        }
+        assert_eq!(session.document().manifest(), &original);
+        assert!(!session.can_undo());
+
+        let reply = call(&mut session, 0, batch.clone(), true, None);
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let readback: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(readback["parameters"][0]["value"], -6.0);
+        assert_eq!(readback["parameters"][1]["value"], 0.5);
+        assert_eq!(reply["result"]["_meta"][STAMP_KEY], json!(session.stamp()));
+        let track_state = &session.document().manifest()["tracks"][0];
+        let lanes = track_state["automation"].as_array().unwrap();
+        assert_eq!(lanes.len(), 2);
+        assert_eq!(lanes[0]["points"][1], json!({"beat":7.0,"value":0.5}));
+        assert_eq!(lanes[1]["points"][1], json!({"beat":7.0,"value":-6.0}));
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &original);
+        assert!(!session.can_undo());
+
+        let reply = call(&mut session, 0, batch, false, None);
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let ordinary: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(ordinary, readback);
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["automation"],
+            original["tracks"][0]["automation"]
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &original);
+        assert!(!session.can_undo());
+    }
+
+    #[test]
+    fn f1022_transport_checks_the_request_before_recording_and_reports_the_new_stamp() {
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let before = session.stamp();
+        let stale = Stamp {
+            revision: before.revision + 1,
+            ..before
+        };
+        let catalogs = LocalCatalogs {
+            automation_recording: true,
+            ..LocalCatalogs::default()
+        };
+        let toolsets = Toolsets::parse("core").unwrap();
+        let mut transport = TransportView {
+            playing: true,
+            position_beats: 7.0,
+        };
+        let mut call = |name, arguments, stamp| {
+            let request = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name":name,"arguments":arguments,"_meta":{(EXPECTED_KEY):stamp}}
+            });
+            match dispatch(
+                request.to_string().as_bytes(),
+                &toolsets,
+                &Publications::default(),
+                true,
+                &catalogs,
+            ) {
+                Dispatch::Project(call) => call.run(
+                    &mut session,
+                    &mut transport,
+                    None,
+                    &catalogs,
+                    48_000,
+                    |session, transport, command| {
+                        assert!(matches!(
+                            command,
+                            ProjectOwnerCommand::Transport(TransportCommand::Seek { beat: 9.0 })
+                        ));
+                        session
+                            .apply_recorded_parameters(
+                                session.stamp(),
+                                &[(
+                                    ndms_session::Command::SetMasterVolume { volume: 0.25 },
+                                    vec![ndms_session::AutomationBreakpoint {
+                                        beat: 7.0,
+                                        value: 0.25,
+                                        curve: 0.0,
+                                    }],
+                                )],
+                            )
+                            .map_err(|error| error.to_string())?;
+                        *transport = TransportView {
+                            playing: true,
+                            position_beats: 9.0,
+                        };
+                        Ok(())
+                    },
+                ),
+                Dispatch::Reply(reply) => reply,
+                _ => panic!("expected a project tool"),
+            }
+        };
+
+        for denied in [
+            call("stop", json!({}), stale),
+            call("seek", json!({"beat":-1}), before),
+            call("undo", json!({}), before),
+        ] {
+            assert_eq!(denied["result"]["isError"], true, "{denied}");
+            assert_eq!(denied["result"]["_meta"][STAMP_KEY], json!(before));
+        }
+        let accepted = call("seek", json!({"beat":9.0}), before);
+        assert_eq!(accepted["result"]["isError"], false);
+        assert_eq!(
+            accepted["result"]["_meta"][STAMP_KEY],
+            json!(session.stamp())
+        );
+        assert_eq!(transport.position_beats, 9.0);
+        assert_eq!(
+            session.document().manifest()["masterVolumeAutomation"][1],
+            json!({"beat":7.0,"value":0.25})
+        );
+    }
+
+    #[test]
     fn midi_routes_distinguish_disabled_inputs_from_all_channels() {
         let document = ProjectDocument::new().with_manifest(json!({
             "formatVersion":39,
@@ -717,7 +941,7 @@ mod tests {
                     None,
                     &catalogs,
                     48_000,
-                    |_, _| panic!("route reads must not control transport"),
+                    |_, _, _| panic!("route reads must not control transport"),
                 ),
                 _ => panic!("expected a project call or an argument error"),
             }
@@ -826,7 +1050,7 @@ mod tests {
                 observed,
                 &catalogs,
                 48_000,
-                |_, _| panic!("instrument replacement must not grant transport access"),
+                |_, _, _| panic!("instrument replacement must not grant transport access"),
             ),
             _ => panic!("expected a project call or an argument error"),
         };

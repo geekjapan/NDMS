@@ -96,6 +96,7 @@ pub(in crate::devices_editor::effect_panel) fn narrow(
                 draw(
                     ui,
                     &mut Panel {
+                        ctx: ui.ctx().clone(),
                         card,
                         stamp: song.stamp(),
                         params: &params,

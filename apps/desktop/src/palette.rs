@@ -37,6 +37,7 @@ enum PaletteCommand {
     EditSelectedClips,
     FadeAtSplits,
     ShowScripts,
+    ImportCustomDevice,
 }
 
 enum ResultItem<'a> {
@@ -248,6 +249,14 @@ impl Desktop {
                 shortcut: String::new(),
             },
             ResultItem::Command {
+                command: PaletteCommand::ImportCustomDevice,
+                category: "Devices",
+                name: "Import custom device…",
+                aliases: "Import custom DSP notadevice patch saved device library",
+                enabled: can_insert && self.browser.saved_devices.available(),
+                shortcut: String::new(),
+            },
+            ResultItem::Command {
                 command: PaletteCommand::ShowScripts,
                 category: "View",
                 name: language.text("Show scripts"),
@@ -353,13 +362,13 @@ impl Palette {
         }
     }
 
-    fn search(
+    fn search<const N: usize>(
         &mut self,
         ui: &mut Ui,
         tools: &[PaletteTool],
         workspace: Option<&Workspace>,
         user_presets: Option<&[devices::Entry]>,
-        commands: [ResultItem<'_>; 7],
+        commands: [ResultItem<'_>; N],
     ) -> Option<Action> {
         let (up, down, enter, enter_press, apply_mode, mode) = ui.input_mut(|input| {
             let enter_modifiers = input.events.iter().find_map(|event| match event {
@@ -564,6 +573,7 @@ impl Palette {
                     PaletteCommand::ToggleAutomationMode => Action::ToggleAutomationMode,
                     PaletteCommand::ToggleClipTrackMode => Action::ToggleClipTrackMode,
                     PaletteCommand::ShowScripts => Action::OpenScripts,
+                    PaletteCommand::ImportCustomDevice => Action::ImportCustomDevice,
                     PaletteCommand::FadeAtSplits => {
                         let workspace = workspace?;
                         let commands = workspace

@@ -19,6 +19,10 @@ use super::{
     code, defaults, get, get_mut, insert, node, read_native_state, set_native_state, set_parameter,
 };
 
+mod rack;
+pub(super) use rack::apply as apply_rack;
+pub use rack::{RackPreset, capture_rack, rack_preset_label};
+
 const TAG: &str = "preset";
 const UNSUPPORTED: SessionError = SessionError::InvalidEdit("device preset is unavailable");
 const VIEW_FLAGS: u32 = ParameterInfo::EDITOR_VIEW | ParameterInfo::NO_PRESET;
@@ -442,6 +446,54 @@ pub fn state(
     tagged.unwrap_or_default()
 }
 
+impl PresetPatch {
+    fn validate(&self) -> Result<(), SessionError> {
+        let controls = controls(self.kind, self.builtin_kind).ok_or(UNSUPPORTED)?;
+        if controls.len() != self.values.len()
+            || controls
+                .iter()
+                .zip(&self.values)
+                .any(|(control, value)| value.is_some_and(|value| !control.selectable(value)))
+        {
+            return Err(SessionError::InvalidEdit("invalid preset parameters"));
+        }
+        Ok(())
+    }
+
+    pub fn rack_parameters(&self) -> Option<Vec<(usize, f32)>> {
+        self.validate().ok()?;
+        self.aurora_tables.is_none().then(|| {
+            self.values
+                .iter()
+                .enumerate()
+                .filter_map(|(index, value)| value.map(|value| (index, value)))
+                .collect()
+        })
+    }
+}
+
+pub(super) fn apply_master(
+    edit: &Candidate<'_>,
+    builtin: i32,
+    row: &mut Value,
+    patch: &PresetPatch,
+    tag: &(String, String),
+) -> Result<(), SessionError> {
+    if patch.kind != DeviceKind::Audio || patch.builtin_kind != builtin {
+        return Err(UNSUPPORTED);
+    }
+    patch.validate()?;
+    let mut values = current_values(&edit.document, row, patch.kind, builtin)?;
+    for (current, value) in values.iter_mut().zip(&patch.values) {
+        if let Some(value) = value {
+            *current = *value;
+        }
+    }
+    row["params"] = json!(values);
+    row[TAG] = json!(PresetTag::new(tag.0.clone(), tag.1.clone(), values));
+    Ok(())
+}
+
 pub(super) fn apply(
     edit: &mut Candidate<'_>,
     target: PresetTarget,
@@ -450,15 +502,7 @@ pub(super) fn apply(
 ) -> Result<(), SessionError> {
     let kind = patch.kind;
     let builtin = patch.builtin_kind;
-    let controls = controls(kind, builtin).ok_or(UNSUPPORTED)?;
-    if controls.len() != patch.values.len()
-        || controls
-            .iter()
-            .zip(&patch.values)
-            .any(|(control, value)| value.is_some_and(|value| !control.selectable(value)))
-    {
-        return Err(SessionError::InvalidEdit("invalid preset parameters"));
-    }
+    patch.validate()?;
     let (track, index) = match target {
         PresetTarget::NewTrack if kind == DeviceKind::Instrument => {
             let name = ndms_instruments::REGISTRATIONS

@@ -183,6 +183,7 @@ fn ime_search_filters_unicode_and_keeps_shortcuts_with_their_focus_owner() {
         vec![
             key(Key::S, Modifiers::COMMAND),
             key(Key::Space, Modifiers::NONE),
+            key(Key::Space, Modifiers::SHIFT),
         ],
         true,
     );
@@ -219,4 +220,45 @@ fn ime_search_filters_unicode_and_keeps_shortcuts_with_their_focus_owner() {
     assert!(matches!(actions.as_slice(), [Action::Save]));
     let (_, actions) = frame(&ctx, &mut app, vec![key(Key::Space, Modifiers::NONE)], true);
     assert!(matches!(actions.as_slice(), [Action::PlayStop]));
+}
+
+#[test]
+fn f0120_shift_space_pauses_at_the_playhead_and_space_stops_at_the_anchor() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    app.dispatch(Action::Seek(2.0), &ctx);
+    app.playback.playing = true;
+    app.playback.beat = 3.0;
+
+    let (_, actions) = frame(
+        &ctx,
+        &mut app,
+        vec![key(Key::Space, Modifiers::SHIFT)],
+        true,
+    );
+    for action in actions {
+        app.dispatch(action, &ctx);
+    }
+    assert!(!app.playback.playing, "Shift+Space pauses playback");
+    assert_eq!(app.playback.beat, 3.0);
+    let mut release = key(Key::Space, Modifiers::SHIFT);
+    if let Event::Key { pressed, .. } = &mut release {
+        *pressed = false;
+    }
+    frame(&ctx, &mut app, vec![release], true);
+
+    app.playback.playing = true;
+    app.playback.beat = 5.0;
+    let (_, actions) = frame(&ctx, &mut app, vec![key(Key::Space, Modifiers::NONE)], true);
+    for action in actions {
+        app.dispatch(action, &ctx);
+    }
+    assert!(!app.playback.playing, "Space stops playback");
+    assert_eq!(app.playback.beat, 3.0, "pausing moved the launch anchor");
+
+    let (_, actions) = frame(&ctx, &mut app, vec![key(Key::Enter, Modifiers::NONE)], true);
+    for action in actions {
+        app.dispatch(action, &ctx);
+    }
+    assert_eq!(app.playback.beat, 0.0);
 }

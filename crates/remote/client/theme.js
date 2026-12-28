@@ -59,14 +59,12 @@ const remoteTheme = (() => {
     for (const token of Object.keys(tokens)) {
       const value = entry.c?.[token];
       if (validColor(value)) c[token] = value;
-      else if (value !== undefined && Object.hasOwn(base, token)) return null;
+      else if (value !== undefined) return null;
     }
     const palette = { ...defaults[entry.dark ? 'dark' : 'light'], ...c };
     const readable = (ink, ...fills) => fills.every(fill => contrast(palette[ink], palette[fill]) >= 4.5);
     if (!readable('TextPrimary', 'BgApp', 'Panel', 'SurfaceRaised', 'BgSunken') ||
-        !readable('TextMuted', 'BgApp', 'Panel', 'SurfaceRaised') ||
-        !readable('Warning', 'BgApp') ||
-        !readable('Accent', 'BgApp', 'Panel')) return null;
+        !readable('TextMuted', 'BgApp', 'Panel', 'SurfaceRaised')) return null;
     for (const step of Object.keys(radii)) {
       const value = entry.r?.[step];
       if (Number.isFinite(value) && value >= 0 && value <= 24) r[step] = value;
@@ -109,6 +107,10 @@ const remoteTheme = (() => {
     for (const [token, property] of Object.entries(tokens)) {
       if (entry && Object.hasOwn(entry.c, token)) vars[property] = entry.c[token];
     }
+    const inkOnPanels = color => [palette.BgApp, palette.Panel, palette.SurfaceRaised]
+      .every(fill => contrast(color, fill) >= 4.5) ? color : palette.TextPrimary;
+    vars['--ready-ink'] = inkOnPanels(palette.Accent);
+    vars['--warning'] = inkOnPanels(palette.Warning);
     if (entry?.font) vars['--skin-font'] = `"${entry.font}"`;
     for (const [step, value] of Object.entries(entry?.r ?? {})) vars[radii[step]] = `${value}px`;
     for (const [token, property] of Object.entries(fills)) {

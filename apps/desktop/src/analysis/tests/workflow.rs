@@ -352,7 +352,7 @@ fn analysis_and_manual_inputs_stay_out_of_saved_desktop_preferences() {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    if let Some(action) = app.assistant.show(ui, None, false) {
+                    if let Some(action) = app.assistant.show(ui, None, false, None) {
                         searched = matches!(action, crate::connections::AssistantAction::Search);
                         app.assistant.dispatch(action, None, false);
                     }

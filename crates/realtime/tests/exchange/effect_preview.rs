@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ndms_engine::EffectId;
+use ndms_realtime::{AudioEndpoint, Control};
+
+use super::*;
+
+fn graph(automated: bool) -> Renderer {
+    let mut track = json!({
+        "type": 1,
+        "instrument": {"kind": 0},
+        "devices": [{"builtinKind": 4, "params": [-6.0]}],
+        "midiClips": [{"startBeat": 0, "lengthBeats": 24, "notes": [
+            {"pitch": 60, "start": 0, "length": 24, "velocity": 0.75}
+        ]}]
+    });
+    if automated {
+        track["automation"] = json!([{
+            "target": 2, "deviceIndex": 0, "paramIndex": 0,
+            "points": [{"beat": 0.0, "value": -3.0}]
+        }]);
+    }
+    let document = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion": 39, "transport": {"bpm": 120}, "tracks": [track]}))
+        .unwrap();
+    Renderer::prepare(&document, RATE).unwrap()
+}
+
+fn settled_audio(audio: &mut AudioEndpoint, reference: &mut AudioEndpoint) -> f32 {
+    let mut actual = [[0.0; 2]; 128];
+    let mut expected = [[0.0; 2]; 128];
+    for _ in 0..64 {
+        assert_eq!(memory_operations(|| audio.process(&mut actual)), (0, 0));
+        reference.process(&mut expected);
+    }
+    let peak = |frames: &[[f32; 2]]| frames.iter().flatten().map(|x| x.abs()).fold(0.0, f32::max);
+    let reference_peak = peak(&expected);
+    assert!(reference_peak > 0.001);
+    peak(&actual) / reference_peak
+}
+
+#[test]
+fn f1022_effect_touches_override_live_audio_and_restore_without_callback_memory_operations() {
+    for (automated, normal_gain) in [(false, -6.0_f32), (true, -3.0)] {
+        let (mut control, mut audio) = connect(graph(automated), FIRST);
+        let (mut reference_control, mut reference_audio) = connect(graph(automated), FIRST);
+        let effect = EffectId {
+            node: NodeId::Track(0),
+            slot: Some(0),
+        };
+        let touch = |control: &mut Control, stamp| {
+            control.preview_effect_parameters(stamp, &[(effect, 0, -24.0)])
+        };
+        let ratio = 10.0_f32.powf((-24.0 - normal_gain) / 20.0);
+        assert!(!touch(&mut control, FIRST));
+        control.play();
+        reference_control.play();
+        assert_eq!(settled_audio(&mut audio, &mut reference_audio), 1.0);
+        assert!(touch(&mut control, FIRST));
+        assert!((settled_audio(&mut audio, &mut reference_audio) - ratio).abs() < 1e-4);
+
+        assert!(control.preview_effect_parameters(FIRST, &[]));
+        assert!((settled_audio(&mut audio, &mut reference_audio) - 1.0).abs() < 1e-4);
+        assert!(touch(&mut control, FIRST));
+        assert!((settled_audio(&mut audio, &mut reference_audio) - ratio).abs() < 1e-4);
+
+        control.seek(0);
+        reference_control.seek(0);
+        assert!((settled_audio(&mut audio, &mut reference_audio) - 1.0).abs() < 1e-4);
+        assert!(touch(&mut control, FIRST));
+        assert!((settled_audio(&mut audio, &mut reference_audio) - ratio).abs() < 1e-4);
+
+        control
+            .publish_routing_edit(revision(1), graph(automated))
+            .unwrap();
+        reference_control
+            .publish_routing_edit(revision(1), graph(automated))
+            .unwrap();
+        assert!(!touch(&mut control, FIRST));
+        assert!((settled_audio(&mut audio, &mut reference_audio) - 1.0).abs() < 1e-4);
+        assert!(touch(&mut control, revision(1)));
+        assert!((settled_audio(&mut audio, &mut reference_audio) - ratio).abs() < 1e-4);
+
+        control.stop();
+        reference_control.stop();
+        assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+        reference_audio.process(&mut []);
+        assert!(!touch(&mut control, revision(1)));
+        control.play();
+        reference_control.play();
+        assert!((settled_audio(&mut audio, &mut reference_audio) - 1.0).abs() < 1e-4);
+    }
+}

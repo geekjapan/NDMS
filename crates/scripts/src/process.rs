@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crate::ScriptError;
 #[cfg(not(windows))]
 use crate::wire::MAX_RESPONSE;
-use crate::wire::{MAX_REQUEST, Outcome, Request};
+use crate::wire::{Failure, MAX_REQUEST, Outcome, Request};
 
 #[cfg(windows)]
 pub(crate) mod windows;
@@ -24,7 +24,7 @@ pub(crate) fn evaluate(
     executable: &Path,
     request: &Request,
     check: impl Fn() -> Result<(), ScriptError>,
-) -> Result<Outcome, ScriptError> {
+) -> Result<Outcome<Failure>, ScriptError> {
     // The worker enforces the 50 ms event limit inside the interpreter.
     // Include sandbox startup and both pipe transfers in the outer watchdog.
     let timeout = crate::wire::WORKER_TIMEOUT;

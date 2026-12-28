@@ -614,7 +614,7 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
         let deadline = Instant::now() + Duration::from_secs(3);
         while panel.pending.is_some() {
             assert!(Instant::now() < deadline, "event worker did not stop");
-            panel.poll_with_transport(session, &ctx, transport(playing, 0.0), None);
+            panel.poll_with_transport(session, &ctx, transport(playing, 0.0), None, None);
             std::thread::sleep(Duration::from_millis(1));
         }
     };
@@ -635,10 +635,10 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
     wait(&mut panel, &mut session, false);
     dispatch(&mut panel, &mut session, Intent::StartWatch);
     assert!(panel.watch.is_some());
-    panel.poll_with_transport(&mut session, &ctx, transport(false, 0.0), None);
+    panel.poll_with_transport(&mut session, &ctx, transport(false, 0.0), None, None);
     assert!(panel.pending.is_none());
 
-    panel.poll_with_transport(&mut session, &ctx, transport(true, 2.0), None);
+    panel.poll_with_transport(&mut session, &ctx, transport(true, 2.0), None, None);
     assert!(panel.pending.is_some());
     wait(&mut panel, &mut session, true);
     assert_eq!(preview(&panel, &session), Some(152.0));
@@ -655,7 +655,7 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
     );
     assert_eq!(session.document().manifest(), &manifest);
 
-    panel.poll_with_transport(&mut session, &ctx, transport(false, 4.0), None);
+    panel.poll_with_transport(&mut session, &ctx, transport(false, 4.0), None, None);
     assert!(panel.mix_previews(&session).is_empty());
     assert!(preview(&panel, &session).is_none());
     wait(&mut panel, &mut session, false);
@@ -665,17 +665,17 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
     ));
     assert!(preview(&panel, &session).is_none());
 
-    panel.poll_with_transport(&mut session, &ctx, transport(true, 1.0), None);
+    panel.poll_with_transport(&mut session, &ctx, transport(true, 1.0), None, None);
     wait(&mut panel, &mut session, true);
     assert_eq!(preview(&panel, &session), Some(151.0));
     dispatch(&mut panel, &mut session, Intent::StopWatch);
     assert!(panel.watch.is_none());
-    panel.poll_with_transport(&mut session, &ctx, transport(false, 0.0), None);
+    panel.poll_with_transport(&mut session, &ctx, transport(false, 0.0), None, None);
     assert!(panel.pending.is_none());
 
     dispatch(&mut panel, &mut session, Intent::StartWatch);
-    panel.poll_with_transport(&mut session, &ctx, transport(false, 0.0), None);
-    panel.poll_with_transport(&mut session, &ctx, transport(true, 0.0), None);
+    panel.poll_with_transport(&mut session, &ctx, transport(false, 0.0), None, None);
+    panel.poll_with_transport(&mut session, &ctx, transport(true, 0.0), None, None);
     assert!(panel.pending.is_some());
     // Same call as closing the Scripts panel in the Desktop.
     panel.suspend_interaction();
@@ -684,11 +684,11 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
     assert!(panel.feedback.is_none());
 
     dispatch(&mut panel, &mut session, Intent::StartWatch);
-    panel.poll_with_transport(&mut session, &ctx, transport(false, 0.0), None);
-    panel.poll_with_transport(&mut session, &ctx, transport(true, 7.0), None);
+    panel.poll_with_transport(&mut session, &ctx, transport(false, 0.0), None, None);
+    panel.poll_with_transport(&mut session, &ctx, transport(true, 7.0), None, None);
     assert!(panel.pending.is_some());
-    panel.poll_with_transport(&mut session, &ctx, transport(false, 8.0), None);
-    panel.poll_with_transport(&mut session, &ctx, transport(true, 9.0), None);
+    panel.poll_with_transport(&mut session, &ctx, transport(false, 8.0), None, None);
+    panel.poll_with_transport(&mut session, &ctx, transport(true, 9.0), None, None);
     wait(&mut panel, &mut session, true);
     assert_eq!(preview(&panel, &session), Some(159.0));
     assert!(matches!(
@@ -696,7 +696,7 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
         Some(Ok(result)) if result.outcome.log == ["[9,true,0,159,true]"]
     ));
 
-    panel.poll_with_transport(&mut session, &ctx, transport(false, 10.0), None);
+    panel.poll_with_transport(&mut session, &ctx, transport(false, 10.0), None, None);
     assert!(panel.pending.is_some());
     dispatch(&mut panel, &mut session, Intent::Revoke);
     wait(&mut panel, &mut session, false);
@@ -869,6 +869,7 @@ fn midi_route_batch_rechecks_playback_at_poll_and_confirmation() {
                 &mut session,
                 &ctx,
                 if destructive { stopped } else { playing },
+                None,
                 None,
             );
             std::thread::sleep(Duration::from_millis(1));
@@ -1147,6 +1148,7 @@ fn f2327_midi_runs_use_defaults_declaration_order_and_one_undo_per_movement() {
             enabled: yesNo(true), z_first: int(80, 160, 111), a_later: number(80, 160, 99)
         }, run({enabled, z_first, a_later}) {
             if (!enabled || a_later !== 99) throw Error("changed the wrong parameter");
+            if (nota.list_midi_outputs()[0].uid !== "midi-output-29") throw Error("missing shared output");
             nota.set_tempo({bpm: z_first});
         }});
     "#,
@@ -1159,10 +1161,26 @@ fn f2327_midi_runs_use_defaults_declaration_order_and_one_undo_per_movement() {
         panel.handle(intent, &mut session, &ctx, transport).unwrap();
     }
     wait_for_approval(&mut panel, &mut session, &ctx);
+    let mut server = ndms_mcp::McpServer::start(0).unwrap();
+    server.set_midi_route_view_and_scripts(
+        Some(ndms_mcp::MidiRouteView {
+            generation: session.stamp().generation,
+            selected_output: Some(ndms_mcp::SelectedMidiOutput {
+                handle: 29,
+                project_uid: "synthetic-id".into(),
+            }),
+            selected_input: None,
+            allow_output_edit: false,
+            allow_input_edit: false,
+            allow_role_edit: false,
+            allow_role_delete: false,
+        }),
+        ndms_mcp::ScriptMidiAccess::List,
+    );
     let wait = |panel: &mut ScriptPanel, session: &mut ProjectSession| {
         let deadline = Instant::now() + Duration::from_secs(6);
         loop {
-            panel.poll_with_transport(session, &ctx, transport, None);
+            panel.poll_with_transport(session, &ctx, transport, None, Some(&server));
             if panel.pending.is_none() {
                 break;
             }
@@ -1271,6 +1289,8 @@ fn script_live_reads_require_current_desktop_grants_through_commit() {
             let rejected = false;
             try { nota.get_track_meter({trackId: 0}); } catch { rejected = true; }
             const portUid = nota.list_midi_devices()[0].uid;
+            const outputUid = nota.list_midi_outputs()[0].uid;
+            nota.set_external_midi({trackId:nota.get_overview().tracks[1].id,outputUid});
             let blocked = false;
             try { nota.get_controller_focus({portUid:"test:unshared"}); } catch { blocked = true; }
             const controller = [nota.get_midi_activity()[0].number, nota.get_midi_mappings()[0].channel,
@@ -1289,7 +1309,8 @@ fn script_live_reads_require_current_desktop_grants_through_commit() {
     "#,
     );
     let mut manifest = session.document().manifest().clone();
-    manifest["tracks"] = json!([{"type":0,"name":"Local"}]);
+    manifest["tracks"] = json!([{"type":0,"name":"Local"},
+        {"type":1,"name":"Keys","instrument":{"kind":19,"externalMidi":{}}}]);
     session.replace(session.document().with_manifest(manifest).unwrap());
     let ctx = Context::default();
     let mut panel = ScriptPanel::default();
@@ -1425,6 +1446,37 @@ fn script_live_reads_require_current_desktop_grants_through_commit() {
     server.share_controllers_with_scripts(Some(stamp.generation));
     server.share_catalogs_with_scripts(Some(stamp.generation));
     server.set_meter_view(Some(levels.clone())).unwrap();
+    let share = |server: &mut McpServer, access| {
+        server.set_midi_route_view_and_scripts(
+            Some(ndms_mcp::MidiRouteView {
+                generation: stamp.generation,
+                selected_input: None,
+                selected_output: Some(ndms_mcp::SelectedMidiOutput {
+                    handle: 37,
+                    project_uid: "synthetic-output".into(),
+                }),
+                allow_output_edit: true,
+                allow_input_edit: false,
+                allow_role_edit: false,
+                allow_role_delete: false,
+            }),
+            access,
+        )
+    };
+    let share_output = |server: &mut McpServer| share(server, ndms_mcp::ScriptMidiAccess::Edit);
+    share_output(&mut server);
+    run(&mut panel, &mut session, &server);
+    share(&mut server, ndms_mcp::ScriptMidiAccess::Suspended);
+    share_output(&mut server);
+    assert!(!panel.poll(&mut session, &ctx));
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
+    run(&mut panel, &mut session, &server);
+    server.set_midi_route_view(None);
+    share_output(&mut server);
+    assert!(!panel.poll(&mut session, &ctx));
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
     run(&mut panel, &mut session, &server);
     server.share_controllers_with_scripts(None);
     server.share_controllers_with_scripts(Some(stamp.generation));
@@ -1476,8 +1528,109 @@ fn script_live_reads_require_current_desktop_grants_through_commit() {
         session.document().manifest()["transport"]["bpm"].as_f64(),
         Some(151.)
     );
+    let saved = &session.document().manifest()["tracks"][1]["instrument"]["externalMidi"];
+    assert_eq!(saved["outputUid"], "synthetic-output");
+    assert_eq!(saved["channel"], 1);
     session.undo(session.stamp()).unwrap();
     assert!(!session.can_undo());
+    assert_eq!(
+        session.document().manifest()["tracks"][1]["instrument"]["externalMidi"],
+        json!({})
+    );
+    server.set_midi_route_view(None);
     server.share_catalogs_with_scripts(None);
     assert!(server.script_live_publication(&session).is_none());
+}
+
+#[test]
+fn f2310_review_reveals_the_reported_line_and_discards_stale_results() {
+    use eframe::egui::{RawInput, Rect, Shape, pos2};
+
+    let source = format!(
+        "{}throw Error('synthetic');\n",
+        "// synthetic line for paging and scrolling\n".repeat(140)
+    );
+    let (_directory, _, mut session) = fixture(source.as_bytes());
+    let ctx = Context::default();
+    theme::install_offscreen(&ctx, false);
+    ctx.style_mut(|style| style.animation_time = 0.0);
+    let mut panel = ScriptPanel::default();
+    panel.sync_project(&session);
+    panel.review = Some(Review::load(&session, 0).unwrap());
+    let queued_result = |stamp| {
+        let (sender, result) = mpsc::channel();
+        sender
+            .send(Err(ScriptError::Source(ndms_scripts::SourceDiagnostic {
+                line: 141.try_into().unwrap(),
+                column: None,
+                message: "synthetic".into(),
+            })))
+            .unwrap();
+        Pending {
+            stamp,
+            cancel: Cancellation::default(),
+            purpose: Purpose::Run,
+            result,
+        }
+    };
+
+    let before = session.stamp();
+    panel.pending = Some(queued_result(before));
+    session
+        .apply(before, &[Command::SetTempo { bpm: 123.0 }])
+        .unwrap();
+    assert!(!panel.poll(&mut session, &ctx));
+    assert!(panel.review.as_ref().unwrap().source_error.is_none());
+    assert_eq!(panel.review.as_ref().unwrap().page, 0);
+
+    panel.pending = Some(queued_result(session.stamp()));
+    assert!(!panel.poll(&mut session, &ctx));
+    assert_eq!(
+        panel
+            .review
+            .as_ref()
+            .unwrap()
+            .source_error
+            .as_ref()
+            .unwrap()
+            .line,
+        141
+    );
+    assert_eq!(panel.review.as_ref().unwrap().page, 1);
+    let analysis = crate::analysis::AnalysisPanel::default();
+    let mut draw = |time| {
+        ctx.run(
+            RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_max(pos2(0.0, 0.0), pos2(380.0, 820.0))),
+                ..RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    panel.show(ui, &session, false, None, &analysis, None);
+                });
+            },
+        )
+    };
+    draw(0.0);
+    let output = draw(1.0);
+    let error_number = output.shapes.iter().find_map(|shape| {
+        let Shape::Text(text) = &shape.shape else {
+            return None;
+        };
+        let bounds = text.galley.rect.translate(text.pos.to_vec2());
+        (text.galley.text() == "141" && bounds.intersects(shape.clip_rect))
+            .then_some((text, bounds))
+    });
+    let (number, number_bounds) = error_number.expect("error line number should be visible");
+    assert_eq!(number.galley.job.sections[0].format.color, theme::DANGER);
+    assert!(output.shapes.iter().any(|shape| {
+        let Shape::Rect(mark) = &shape.shape else {
+            return false;
+        };
+        mark.fill == theme::DANGER.gamma_multiply(0.20) && mark.rect.intersects(number_bounds)
+    }));
+    assert!(output.shapes.iter().any(|shape| {
+        matches!(&shape.shape, Shape::Text(text) if text.galley.text().contains("Page 2 of 2"))
+    }));
 }

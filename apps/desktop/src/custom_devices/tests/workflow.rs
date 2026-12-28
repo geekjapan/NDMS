@@ -5,6 +5,7 @@ use eframe::egui::{self, Context, Event, Key, Modifiers, Pos2, RawInput, Rect, S
 use crate::{Desktop, Transition};
 
 mod export;
+mod library;
 
 use super::{DeviceKind, Notice, ProgramDigest, ProjectSession, RATE, device, mono_wav, project};
 
@@ -60,20 +61,16 @@ impl Editor {
     }
 
     fn frame(&mut self, events: Vec<Event>) -> Vec<egui::epaint::ClippedShape> {
-        let session = &self.app.workspace.as_ref().unwrap().session;
-        let editor = &mut self.app.device_editor;
         let action = match self.picked_file.take() {
-            Some(path) => editor.poll_custom_action_with_file(path),
-            None => editor.poll_custom_action(),
+            Some(path) => self.app.device_editor.poll_custom_action_with_file(path),
+            None => self.app.device_editor.poll_custom_action(),
         };
         if let Some(action) = action {
-            let notice = self
-                .app
-                .playback
-                .apply_custom_action(session, action)
-                .unwrap();
-            editor.receive_custom_notice(Ok(notice));
+            let notice = self.app.apply_custom_device_action(action, &self.ctx);
+            self.app.device_editor.receive_custom_notice(notice);
         }
+        let session = &self.app.workspace.as_ref().unwrap().session;
+        let editor = &mut self.app.device_editor;
         let track = session.track_id(0).unwrap();
         editor.refresh(session, Some(track));
         let mut commands = Vec::new();

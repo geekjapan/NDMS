@@ -522,9 +522,22 @@ impl Controls<'_> {
                     format!("{label} · {unit}")
                 };
                 ui.label(&label);
-                let (changed, response) =
-                    mixer::number_response(ui, value, min..=max, (max - min) / 250.0, 0, &label);
+                let (changed, response, touch) = mixer::number_response_with_touch(
+                    ui,
+                    value,
+                    min..=max,
+                    (max - min) / 250.0,
+                    0,
+                    &label,
+                );
                 if let Some(param) = self.parameter(id) {
+                    super::parameters::record_touch(
+                        ui,
+                        self.card,
+                        self.chain,
+                        param.index,
+                        touch.map(|(next, released)| ((next - min) / (max - min), released)),
+                    );
                     super::parameters::instrument_control(
                         ui,
                         &response,

@@ -611,6 +611,27 @@ impl Effect {
         self.actions.as_ref().map(ActionQueue::sender)
     }
 
+    /// Preserve DSP state for an unchanged effect when its observations can stay attached.
+    pub fn continue_observed_runtime_from(&mut self, previous: &mut Self) {
+        if self.id != previous.id
+            || self.latency_frames() != previous.latency_frames()
+            || self.observation.is_some() && previous.observation.is_none()
+            || self
+                .observation
+                .iter()
+                .chain(&previous.observation)
+                .any(observation::Observation::tracks_processor)
+        {
+            return;
+        }
+        if let (Some(processor), Some(actions)) = (&mut previous.processor, &mut previous.actions) {
+            actions.drain(|action| {
+                processor.device_action(action.id, action.index, action.value);
+            });
+        }
+        std::mem::swap(&mut self.processor, &mut previous.processor);
+    }
+
     /// Attach an observer on the control thread before this effect runs.
     pub fn enable_observation(&mut self) -> Option<EffectObserver> {
         if self.observation.is_none() {

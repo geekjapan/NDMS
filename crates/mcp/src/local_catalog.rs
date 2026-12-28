@@ -312,6 +312,7 @@ pub struct ApprovedModelInventory {
 pub(crate) struct LocalCatalogs {
     pub host: crate::host_request::HostPublications,
     pub loop_record_replace: bool,
+    pub automation_recording: bool,
     pub samples: Option<Arc<ApprovedSampleCatalog>>,
     pub session: Option<Arc<crate::SessionRuntimeView>>,
     pub dsp_sources: Arc<[crate::ApprovedDeviceSource]>,

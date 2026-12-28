@@ -106,6 +106,7 @@ fn transport_controls_remain_separate_at_minimum_and_standard_widths() {
             ui.app.settings.current.language = language;
             for width in [
                 940., 1200., 1440., 1519., 1520., 1639., 1640., 1720., 1759., 1760., 1806., 1840.,
+                1879., 1880., 1926., 2080.,
             ] {
                 ui.width = width;
                 ui.frame(vec![]);
