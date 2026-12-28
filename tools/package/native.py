@@ -24,7 +24,11 @@ def inspect(executable, target):
         if any(not path.startswith(("/System/Library/", "/usr/lib/")) for path in libraries):
             raise ValueError(f"{executable.name} has a non-system Mach-O dependency: {libraries}")
         build = text("/usr/bin/otool", "-l", executable)
-        minimums = re.findall(r"^\s*minos ([\d.]+)$", build, re.M)
+        minimums = re.findall(
+            r"^\s*cmd (?:LC_VERSION_MIN_MACOSX\s+cmdsize \d+\s+version"
+            r"|LC_BUILD_VERSION\s+cmdsize \d+\s+platform (?:1|MACOS)\s+minos)"
+            r"\s+(\d+(?:\.\d+){1,2})[ \t]*$", build, re.M | re.I,
+        )
         metadata = {"minimum_macos": max(minimums, key=version) if minimums else None}
     elif kind == "windows":
         report = text("llvm-objdump", "--file-headers", "--private-headers", executable)

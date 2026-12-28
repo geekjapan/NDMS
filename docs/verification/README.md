@@ -14,6 +14,21 @@
 
 [4b405bf](https://github.com/geekjapan/NDMS/commit/4b405bffa2a327d06c688af1371cdc91a8ea41f0) と[対象試験](https://github.com/geekjapan/NDMS/blob/4b405bffa2a327d06c688af1371cdc91a8ea41f0/apps/desktop/src/connections/assistant.rs#L769)および Assistant の処理が同じ開発ビルドを使った。合成した曲のテンポとトラック名に試行ごとの値を指定し、Mac 上の 30B 量子化モデルで 1 回だけ提案を生成した。ループバックの OpenAI 互換接続を使い、生成に 5.985 秒かかった。プレビューで変更が 2 件あり、確定前は元の曲に変更がないこと、確定後の 1 回の Undo でマニフェストが一致し、余分な履歴が残らないことを確認した。[P27.04 の記録](https://github.com/geekjapan/NDMS/issues/28#issuecomment-8146889281)は実曲や他モデルの品質評価を含まない。
 
+## Mac 用 DMG の照合
+
+[ソースと実行ファイルの版 a8bc9ab](https://github.com/geekjapan/NDMS/commit/a8bc9abe26d16d46befc30ce18a472d9b8946a50) からローカルで DMG を作成した。x86_64 版では `LC_VERSION_MIN_MACOSX` を読み取れるように組み立て側の検査を修正した。両方を読み取り専用でマウントし、同梱された 5 本の実行ファイルの CPU と動的依存を照合した。旧エンジンと .NET の動的依存は見つからなかった。
+
+| 対象 | 実行環境 | 目録のファイル | Cargo 依存 | 告知ファイル | DMG の SHA-256 |
+|---|---|---:|---:|---:|---|
+| arm64 | Apple M4 Pro | 562 | 318 | 553 | `7c525c536d0db7f6147e8a8c375e0ab8ec3001c1c056093cd61ce3cfd346b155` |
+| x86_64 | 同じ Mac 上の Rosetta | 564 | 319 | 555 | `f18f068ef980e4d0b4474b305ee29856f3a331bd2ce2d9cb7477c64771a19175` |
+
+両版でデスクトップと CLI の版を確認し、[基準曲の試験](../../tools/package/check_project.py)を実行した。x86_64 では Rosetta 上で両実行ファイルを個別に起動し、同じ編集・復元処理を呼び出した。トラック名を変えて 2 回別名保存し、履歴の親の版を別コピーに復元した。原本の内容は不変。原本、最新版、復元版をそれぞれ 128、64、512 フレーム単位で書き出し、各 8,192 フレームの最大絶対差は固定版と比べて 0 だった。
+
+[Apple Low Pass の試験](https://github.com/geekjapan/NDMS/blob/a8bc9abe26d16d46befc30ce18a472d9b8946a50/apps/plugin-host/tests/stock_au.rs) で、DMG 内のスキャナーとホストを指定した。スキャン、サンプルレート、状態の保存と復元、パラメーターの適用、無効な状態の拒否、オフライン用の設定を使えない場合の処理が各 6 件成功した。編集窓の試験は実施していない。
+
+**P30.09 は未達。** 両版ともフォント 4 件とスキル資料 142 件が一致した。`dispatch 0.2.0` の告知ファイルが未収録で、残る依存の告知も配布条件の確認が必要。ビルド来歴、対応ソースの提供、公開更新先の証拠が残る。署名・公証、クリーン環境での初回起動、実機での録音と再生、Intel Mac での実行、下限 OS は未確認。DMG は公開していない。
+
 ## 工程ごとの到達点
 
 完了を確認したのは P01〜P04。P05 以降は途中経過である。表のコミットはその行の測定対象を示す。合否は個別の試験について記録し、未実行の条件を含めて工程を閉じない。各工程のリンクに 10 件ずつの受け入れ条件がある。
@@ -49,7 +64,7 @@
 | [P27](https://github.com/geekjapan/NDMS/issues/28) | [4b405bf](https://github.com/geekjapan/NDMS/commit/4b405bffa2a327d06c688af1371cdc91a8ea41f0) | [ローカル検索](../analysis.md)で 1,910 節を索引化。実モデルによる 2 項目の編集を一度で取り消せた。 | 初回索引作成には約 56 秒。実画面での全操作と実曲での品質評価。 |
 | [P28](https://github.com/geekjapan/NDMS/issues/29) | [f84b227](https://github.com/geekjapan/NDMS/commit/f84b22738a631e441521f60627e86ebae6e5406e) | [Linux](linux.md) arm64 と [Windows](windows.md) x64 用のバイナリで VST2・VST3 の編集、保存、再承認、出力と子プロセス終了を確認。 | Windows 版は Wine 上で実行。Windows 実機、MSVC、各 OS の物理入出力と抜き差しは未確認。 |
 | [P29](https://github.com/geekjapan/NDMS/issues/30) | [a8bc9ab](https://github.com/geekjapan/NDMS/commit/a8bc9abe26d16d46befc30ce18a472d9b8946a50) | Mac arm64 で C と .NET から元版の全 1,264 関数を実行。構造体 53 件が一致し、元の C# 試験 4,618 項目が両版で合格。 | 拡張 9 件があり公開名は完全一致しない。Mac の比較 4 条件は基準内。他の対象での実行と命令数の照合が残る。 |
-| [P30](https://github.com/geekjapan/NDMS/issues/31) | [8e5b224](https://github.com/geekjapan/NDMS/commit/8e5b224dd0ba1263d6a17ba61cfff81eaffc1631)・[c0c06c3](https://github.com/geekjapan/NDMS/commit/c0c06c3d7225fdf2fc5d135fbde5ca1224d48820) | macOS arm64 の異なる 2 ビルドを使って、試験用の配布物の更新と切り戻しを確認。Linux 2 構成で起動、終了、自作 VST の状態復元を確認。 | 6 構成の実機、署名・公証、実際の配布経路での更新。 |
+| [P30](https://github.com/geekjapan/NDMS/issues/31) | [8e5b224](https://github.com/geekjapan/NDMS/commit/8e5b224dd0ba1263d6a17ba61cfff81eaffc1631)・[c0c06c3](https://github.com/geekjapan/NDMS/commit/c0c06c3d7225fdf2fc5d135fbde5ca1224d48820) | [両 CPU 向けの DMG](#mac-用-dmg-の照合)で、履歴復元と AU の処理を確認。macOS arm64 の試験用配布物で更新と切り戻しを確認。Linux 2 構成で起動、終了、自作 VST の状態復元を確認。 | 告知の不足、6 構成の実機、署名・公証、実際の配布経路での更新。 |
 
 ## 編集、保存、復元
 

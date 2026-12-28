@@ -1,6 +1,6 @@
 # 300 件の操作試験
 
-[ロードマップ](../roadmap.md) の工程ごとに実操作 10 件を採番した。結果は **PASS 270 件、FAIL 0 件、BLOCKED 21 件、NOT RUN 9 件**。未実施の項目と、環境が足りないために止まった項目は合格数に含めていない。
+[ロードマップ](../roadmap.md) の工程ごとに実操作 10 件を採番した。結果は **PASS 270 件、FAIL 1 件、BLOCKED 21 件、NOT RUN 8 件**。未実施の項目と、環境が足りないために止まった項目は合格数に含めていない。
 
 個別に版を記した行を除き、試験コードは [NDMS 48a12e9](https://github.com/geekjapan/NDMS/commit/48a12e9c058980c9d70cf1e58f5d27ee4ce62294) に固定した。比較先は [Nota ea4778c](https://github.com/geekjapan/nota/tree/ea4778c2d0b1048340542d955fdaec28642636e7)。特記のない Rust の試験は Mac arm64 上で合成データを使って実行した。過去の画面確認や長時間計測の対象版と環境は[検証記録](README.md)を参照。
 
@@ -39,7 +39,7 @@ PASS は各行に書いた範囲の動作が確認できたことを示す。FAI
 | [P27　支援機能と音声解析モデルを個別に検証する](#p27) | 10 | 0 | 0 | 0 |
 | [P28　Windows と Linux で機器と画面の互換性を確認する](#p28) | 2 | 0 | 8 | 0 |
 | [P29　既存クライアントと Rust の C ABI を照合する](#p29) | 10 | 0 | 0 | 0 |
-| [P30　6 配布対象で復元と切り戻しを確認する](#p30) | 2 | 0 | 4 | 4 |
+| [P30　6 配布対象で復元と切り戻しを確認する](#p30) | 2 | 1 | 4 | 3 |
 
 <a name="p01"></a>
 
@@ -600,13 +600,13 @@ PASS は各行に書いた範囲の動作が確認できたことを示す。FAI
 
 | 番号 | 操作 | 結果 | 確認したこと・残る条件 | 根拠 |
 |---|---|---|---|---|
-| P30.01 | macOS arm64のDMGで共通手順を通す | NOT RUN | ローカルCLIでWAV書出しを照合した。macOS arm64の新規環境でDMGから起動して録音、編集、再読込まで通す試験は未実施。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/cli/tests/cli.rs#L329) |
-| P30.02 | macOS x86_64で共通手順とAU読込を通す | NOT RUN | macOS arm64で純正AUの状態を再読込して出力を照合した。x86_64の配布物で共通手順、依存およびAUの読込は未実施。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/plugin-host/tests/stock_au.rs#L66) |
+| P30.01 | macOS arm64のDMGで共通手順を通す | NOT RUN | arm64 の DMG 内で v39 の編集、別名保存、履歴復元、基準音との照合、純正 AU の処理を確認。クリーン環境での初回起動と実機録音は未実施。 | [記録](README.md#mac-用-dmg-の照合) |
+| P30.02 | macOS x86_64で共通手順とAU読込を通す | NOT RUN | x86_64 の DMG 内の実行ファイル 5 本の依存を照合し、Rosetta で編集、復元、純正 AU の試験を実行。Intel Mac での実機試験は未実施。 | [記録](README.md#mac-用-dmg-の照合) |
 | P30.03 | Windows x64に設定を保ってインストールする | BLOCKED | 旧音声設定をRustで読んで他の設定を保持した。Windows x64でインストールしWASAPIで共通手順を通す試験は未実施。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/ffi/src/audio/config.rs#L115) |
 | P30.04 | Windows arm64実機で共通手順とMIDIとVSTを試す | BLOCKED | Windows arm64実機でインストール、録音、再読込までの共通手順とネイティブ依存、MIDI、VSTの復元は未実施。 | — |
 | P30.05 | Linux x86_64でAppImageとNixを起動する | BLOCKED | Linux x86_64で両配布物を起動し、シンボル条件を確認して録音、編集、書出しを含む共通手順を通す試験は未実施。 | — |
 | P30.06 | Linux aarch64で両配布物と実機入出力を試す | BLOCKED | Linux aarch64の実機で両配布物を起動し、共通手順と音声およびMIDIの入出力を通す試験は未実施。 | — |
 | P30.07 | 更新失敗時に以前の実行ファイルとデータに戻す | PASS | Mac arm64 の作業用アプリ 2 版で、目録破損、起動時と切替後のバージョン照合失敗を再現した。旧版で再起動でき、設定、曲、履歴のバイト列も復元した。署名済み配布物や他 OS での更新は未確認。 | [照合](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/tools/package/check_update.py) |
 | P30.08 | NDMSで保存した複製を旧版で開く | PASS | NDMS の v39 保存コピーを旧版の ProjectStore で開き、ProjectHistory で初版と最新版を復元した。テンポ、パン則、Utility、設定を確認し、両版の 8,192 フレームが一致した。外部プラグインと画面操作は含まない。 | [照合](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/tools/abi/projectstore/rollback.py) |
-| P30.09 | 配布物の同梱物と告知と更新先を突き合わせる | NOT RUN | 実際の配布物を展開して、依存、フォント、資料、告知と更新先の対応を照合する試験は未実施。 | [照合](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/tools/package/inventory.py) |
+| P30.09 | 配布物の同梱物と告知と更新先を突き合わせる | FAIL | 両 Mac 用 DMG のフォントと資料は一致。dispatch 0.2.0 の告知ファイルがなく、対応ソースの提供と公開更新先も未確認。他の 4 構成は未実施。 | [記録](README.md#mac-用-dmg-の照合) |
 | P30.10 | 移植台帳と成果物から全六対象の証拠を再集計する | NOT RUN | 六対象の配布物と台帳を照合し、未試験と免除を区別して全対象の実行証拠を再集計した記録は未確認。 | — |

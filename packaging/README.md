@@ -45,6 +45,18 @@ python3 tools/package/package.py build x86_64-unknown-linux-gnu target/x86_64-un
 python3 tools/package/package.py verify x86_64-unknown-linux-gnu "$scratch/linux-x64/NDMS.AppDir" --smoke
 ```
 
+## 同梱した CLI で基準曲を編集して復元する
+
+対象と同じ OS と CPU で、展開したアプリ、信頼できる経路で取得した `package.json` の SHA-256、未作成の作業ディレクトリを指定する。作業先はアプリの外に置く。配布物を入手した経路とマニフェストの正しさは、実行前に確認する。
+
+```sh
+python3 -B tools/package/check_project.py aarch64-apple-darwin "$stage" "$manifest_sha256" "$scratch/project-test"
+```
+
+マニフェスト、収録ファイル、依存、CLI とデスクトップの版を照合してから、作業先に v39 の基準曲をコピーする。CLI でトラック名を変えて別名保存を 2 回行い、親の版を別の場所に復元する。原本のファイルのハッシュ、履歴の親子関係、各版を開き直した結果、基準音との最大絶対差を確認する。各回とも 48 kHz で 8,192 フレームを出力する。処理単位は原本で 128、最新版で 64、復元版で 512 フレーム。非有限値と 10⁻⁶ を超える差を拒否する。
+
+成功時は JSON を出力し、曲と音声を作業先に残す。`first_cli_render_seconds` は最初の CLI 呼び出しから出力の確認までの時間。デスクトップの起動、実機での再生・録音は別に測る。
+
 ## ローカル更新と切り戻しを試す
 
 新しい試験ディレクトリと、同じターゲット向けに `package.py stage` で作った 2 版を用意する。各版の `package.json` の SHA-256 を、別途信頼できる経路で入手する。macOS では `NDMS.app/Contents/Resources/package.json`、Windows では `NDMS/licenses/package.json`、Linux では `NDMS.AppDir/usr/share/ndms/package.json` が対象となる。
