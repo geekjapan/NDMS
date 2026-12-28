@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ndms_effects::{
-    Effect, Frame, ParameterInfo, ProcessContext, builtin_accepts_sidechain, builtin_id,
+    Effect, Frame, ParameterInfo, ProcessContext, Sidechain, builtin_accepts_sidechain, builtin_id,
     builtin_is_supported, builtin_parameters,
 };
 use serde_json::{Value, json};
@@ -233,6 +233,94 @@ fn eq_phase_and_quality_match_pinned_impulses_across_partitions() {
             assert_eq!(baseline, partitioned);
         }
     }
+}
+
+#[test]
+fn zero_eq_blocks_keep_meter_time_and_resume_through_band_and_gain_changes() {
+    let device = json!({"builtinKind": 0});
+    let mut reference = Effect::prepare(&device, 48_000, 512).unwrap();
+    let mut optimized = Effect::prepare(&device, 48_000, 512).unwrap();
+    for effect in [&mut reference, &mut optimized] {
+        effect.enable_observation().unwrap();
+    }
+    let mut start = 0;
+    for index in 0..50 {
+        for effect in [&mut reference, &mut optimized] {
+            if index == 43 {
+                effect.set_parameter(13, 8.0);
+                effect.set_parameter(57, -3.0);
+            }
+            if index == 45 {
+                effect.set_parameter(13, -5.0);
+            }
+        }
+        let mut expected = vec![[0.0; 2]; 512 - (index * 19) % 89];
+        if index == 42 {
+            assert!(start > 16_384);
+        }
+        if matches!(index, 42 | 43 | 46) {
+            expected[0] = [0.75, -0.25];
+        }
+        let mut actual = expected.clone();
+        let key = vec![[0.0; 2]; actual.len()];
+        let context = ProcessContext {
+            start_frame: start,
+            beat: start as f64 / 24_000.0,
+            bpm: 120.0,
+            playing: true,
+            beats_per_bar: 4.0,
+            sidechain: None,
+        };
+        optimized.process(&mut actual, context);
+        reference.process(
+            &mut expected,
+            ProcessContext {
+                sidechain: (index < 42).then_some(Sidechain {
+                    frames: &key,
+                    gain_db: 0.0,
+                    mix: 1.0,
+                }),
+                ..context
+            },
+        );
+        let bits = |frame: &Frame| frame.map(f32::to_bits);
+        assert!(actual.iter().map(bits).eq(expected.iter().map(bits)));
+        if index < 42 {
+            let mut expected_header = [0.0; 16];
+            let mut actual_header = [0.0; 16];
+            assert_eq!(
+                reference
+                    .observer()
+                    .unwrap()
+                    .read_scope(&mut expected_header),
+                16
+            );
+            assert_eq!(
+                optimized.observer().unwrap().read_scope(&mut actual_header),
+                16
+            );
+            assert_eq!(actual_header[9], 0.0);
+            assert_eq!(expected_header[9], 1.0);
+            for header in [&mut actual_header, &mut expected_header] {
+                // CPU depends on runtime cost. Only the reference has the zero external key.
+                header[4] = 0.0;
+                header[9] = 0.0;
+            }
+            assert_eq!(
+                actual_header.map(f32::to_bits),
+                expected_header.map(f32::to_bits)
+            );
+        }
+        start += actual.len() as u64;
+    }
+    let mut expected = [0.0; 4096];
+    let mut actual = [0.0; 4096];
+    let count = reference.observer().unwrap().read_scope(&mut expected);
+    assert!(count > 16);
+    assert_eq!(optimized.observer().unwrap().read_scope(&mut actual), count);
+    actual[4] = 0.0;
+    expected[4] = 0.0;
+    assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
 }
 
 #[test]

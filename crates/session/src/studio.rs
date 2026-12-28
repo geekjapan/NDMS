@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_effects::{ParameterInfo, builtin_is_supported, builtin_parameters};
+use ndms_effects::ParameterInfo;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+mod cv_edit;
+pub(crate) use cv_edit::apply_cv_edit;
+pub use cv_edit::{CvEdit, CvInput, CvRouteRef, CvRouteSource};
 
 use crate::{
     DeviceId, ProjectSession, SessionError, TrackId,
@@ -33,14 +37,14 @@ enum CvSource {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-struct CvParameter {
-    device: CvDevice,
-    parameter: usize,
+pub struct CvParameter {
+    pub device: CvDevice,
+    pub parameter: usize,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum CvDevice {
+pub enum CvDevice {
     Track { id: DeviceId },
     Master { index: usize, kind_id: u32 },
 }
@@ -171,19 +175,8 @@ fn parameter(
     let parameter = usize::try_from(integer(row, parameter_key, -1)?).ok()?;
     let node = channel(manifest, track)?;
     let effect = node["devices"].get(index)?;
-    if effect["bypassed"].as_bool() == Some(true) {
-        return None;
-    }
-    let kind = u32::try_from(effect["builtinKind"].as_u64()?).ok()?;
-    let info = *builtin_parameters(kind)?.get(parameter)?;
-    if !builtin_is_supported(kind)
-        || info.flags
-            & (ParameterInfo::CONFIG | ParameterInfo::EDITOR_VIEW | ParameterInfo::DISPLAY_STATE)
-            != 0
-        || info.minimum >= info.maximum
-    {
-        return None;
-    }
+    let (kind, params) = cv_edit::audio_parameters(effect)?;
+    let info = cv_edit::audio_parameter(params, parameter)?;
     let device = match track {
         Some(track) => CvDevice::Track {
             id: *ids.0.get(track)?.audio_devices.get(index)?,

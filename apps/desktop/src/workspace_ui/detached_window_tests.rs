@@ -1032,3 +1032,264 @@ fn f0661_detached_audio_uses_the_same_side_and_reversal_undo_as_the_dock() {
     ui.shortcut(clip_id(), Key::Z, Modifiers::COMMAND);
     assert!(!reversed(&ui));
 }
+
+fn piano_follow_fixture() -> DesktopWindows {
+    let mut ui = DesktopWindows::new();
+    let document = ndms_project::ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = serde_json::json!([{"type": 1, "name": "Keys", "midiClips": [
+        {"name": "Opening", "startBeat": 12.0, "lengthBeats": 4.0,
+         "notes": [{"pitch": 60, "start": 0.5, "length": 0.5, "velocity": 0.8}]},
+        {"name": "Ending", "startBeat": 32.0, "lengthBeats": 4.0, "notes": []}
+    ]}]);
+    ui.app
+        .replace(document.with_manifest(manifest).unwrap(), &ui.ctx);
+    ui.app.show_mixer = false;
+    ui.app.show_inspector = false;
+    ui.app.browser_visible = false;
+    ui.app.settings.current.dock_sizes.clip = Some(300.0);
+    ui.idle(ROOT);
+    ui.click(ROOT, "Opening");
+    ui.app.dispatch(Action::OpenClipEditor, &ui.ctx);
+    ui.idle(ROOT);
+    control(&ui.root, "Track mode");
+    ui
+}
+
+fn piano_follow_line(output: &FullOutput) -> Option<(Rect, f32)> {
+    let (_, node) = output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find(|(_, node)| {
+            node.role() == egui::accesskit::Role::Unknown
+                && node
+                    .label()
+                    .is_some_and(|label| label == "Piano roll" || label.starts_with("Piano roll,"))
+        })?;
+    let roll = node.bounds()?;
+    output.shapes.iter().find_map(|entry| {
+        if let Shape::LineSegment {
+            points: [top, bottom],
+            stroke,
+        } = &entry.shape
+            && stroke.color == AMBER
+            && top.x == bottom.x
+            && f64::from(top.y) >= roll.y0
+            && (f64::from(bottom.y) - roll.y1).abs() < 0.1
+        {
+            Some((entry.clip_rect, top.x))
+        } else {
+            None
+        }
+    })
+}
+
+fn assert_piano_follow_centered(ui: &DesktopWindows, id: ViewportId) -> Rect {
+    let (canvas, x) = ui
+        .inspect(id, piano_follow_line)
+        .expect("Piano Roll playhead");
+    assert!(
+        (x - canvas.center().x).abs() < 0.1,
+        "{x} != {}",
+        canvas.center().x
+    );
+    canvas
+}
+
+fn follow_wheel(at: egui::Pos2, delta: egui::Vec2, modifiers: Modifiers) -> Vec<Event> {
+    vec![
+        Event::PointerMoved(at),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta,
+            modifiers,
+        },
+    ]
+}
+
+#[test]
+fn f0120_docked_clip_follow_waits_for_a_gesture_and_retains_project_position_after_refresh() {
+    let mut ui = piano_follow_fixture();
+    ui.app.playback.beat = 25.0;
+    ui.idle(ROOT);
+    assert!(piano_follow_line(&ui.root).is_none());
+
+    ui.app.dispatch(Action::ToggleFollowPlayhead, &ui.ctx);
+    ui.idle(ROOT);
+    assert_piano_follow_centered(&ui, ROOT);
+    ui.app.playback.playing = true;
+    ui.app.playback.beat = 112.0;
+    ui.idle(ROOT);
+    let canvas = assert_piano_follow_centered(&ui, ROOT);
+    let stamp = ui.app.workspace.as_ref().unwrap().session.stamp();
+
+    let pointer = canvas.center();
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    ui.frame(raw(
+        ROOT,
+        true,
+        vec![Event::PointerMoved(pointer), button(pointer, true)],
+    ));
+    ui.app.playback.beat = 112.5;
+    let moved = pointer + vec2(14.0, 0.0);
+    ui.frame(raw(ROOT, true, vec![Event::PointerMoved(moved)]));
+    let (_, x) = piano_follow_line(&ui.root).unwrap();
+    assert!((x - canvas.center().x).abs() > 10.0);
+    ui.frame(raw(ROOT, true, vec![button(moved, false)]));
+    ui.idle(ROOT);
+    assert_piano_follow_centered(&ui, ROOT);
+
+    ui.frame(raw(
+        ROOT,
+        true,
+        follow_wheel(pointer, vec2(0.0, 72.0), Modifiers::SHIFT),
+    ));
+    let first = ui.app.workspace.as_ref().unwrap().arrangement.first_beat;
+    assert!(
+        ui.app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .arrangement
+            .follow_suspended()
+    );
+    ui.app.playback.beat = 113.0;
+    ui.idle(ROOT);
+    assert_eq!(
+        ui.app.workspace.as_ref().unwrap().arrangement.first_beat,
+        first
+    );
+    ui.shortcut(ROOT, Key::P, Modifiers::NONE);
+    assert_piano_follow_centered(&ui, ROOT);
+    assert!(
+        !ui.app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .arrangement
+            .follow_suspended()
+    );
+    let ruler = control(&ui.root, "Seek using time ruler")
+        .1
+        .bounds()
+        .unwrap();
+    let ruler_pointer = pos2(
+        ((ruler.x0 + ruler.x1) / 2.0) as f32,
+        ((ruler.y0 + ruler.y1) / 2.0) as f32,
+    );
+    ui.frame(raw(
+        ROOT,
+        true,
+        follow_wheel(ruler_pointer, vec2(-72.0, 0.0), Modifiers::NONE),
+    ));
+    assert!(
+        ui.app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .arrangement
+            .follow_suspended()
+    );
+    ui.app.playback.beat = 113.5;
+    ui.idle(ROOT);
+    assert!((piano_follow_line(&ui.root).unwrap().1 - canvas.center().x).abs() > 10.0);
+    ui.click(ROOT, "Follow paused");
+    assert_piano_follow_centered(&ui, ROOT);
+    assert_eq!(ui.app.workspace.as_ref().unwrap().session.stamp(), stamp);
+
+    ui.app.playback.playing = false;
+    ui.idle(ROOT);
+    let before = piano_follow_line(&ui.root).unwrap().1;
+    let workspace = ui.app.workspace.as_ref().unwrap();
+    let track = workspace.session.track_id(0).unwrap();
+    let clip =
+        crate::arrangement::clip_id(&workspace.session, &workspace.song.tracks[0], 0).unwrap();
+    ui.app.dispatch(
+        Action::Commands(vec![Command::MoveClip {
+            clip,
+            track,
+            start_beat: 11.0,
+        }]),
+        &ui.ctx,
+    );
+    ui.idle(ROOT);
+    assert!((piano_follow_line(&ui.root).unwrap().1 - before).abs() < 0.1);
+    assert_eq!(ui.app.playback.beat, 113.5);
+    assert_eq!(ui.app.workspace.as_ref().unwrap().song.end_beat, 36.0);
+}
+
+#[test]
+fn f0120_detached_track_follow_suspends_and_reveals_in_both_viewports() {
+    let mut ui = piano_follow_fixture();
+    ui.click(ROOT, "Track mode");
+    ui.click(ROOT, "Float");
+    ui.app.dispatch(Action::ToggleFollowPlayhead, &ui.ctx);
+    ui.app.playback.playing = true;
+    ui.app.playback.beat = 96.0;
+    ui.idle(clip_id());
+    let canvas = assert_piano_follow_centered(&ui, clip_id());
+
+    ui.frame(raw(
+        clip_id(),
+        true,
+        follow_wheel(canvas.center(), vec2(0.0, 45.0), Modifiers::NONE),
+    ));
+    assert!(
+        !ui.app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .arrangement
+            .follow_suspended()
+    );
+    ui.frame(raw(
+        clip_id(),
+        true,
+        follow_wheel(canvas.center(), vec2(45.0, 0.0), Modifiers::NONE),
+    ));
+    assert!(
+        ui.app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .arrangement
+            .follow_suspended()
+    );
+    let paused = ui.inspect(clip_id(), |out| piano_follow_line(out).unwrap().1);
+    assert!((paused - canvas.center().x - 45.0).abs() < 0.1);
+    ui.app.playback.playing = false;
+    ui.idle(clip_id());
+    assert_eq!(
+        ui.inspect(clip_id(), |out| piano_follow_line(out).unwrap().1),
+        paused
+    );
+    ui.shortcut(clip_id(), Key::P, Modifiers::NONE);
+    assert_piano_follow_centered(&ui, clip_id());
+    assert!(
+        !ui.app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .arrangement
+            .follow_suspended()
+    );
+
+    ui.app.playback.playing = true;
+    ui.app.playback.beat = 180.0;
+    ui.idle(clip_id());
+    assert_piano_follow_centered(&ui, clip_id());
+    ui.app.playback.playing = false;
+    ui.idle(clip_id());
+    assert_piano_follow_centered(&ui, clip_id());
+    assert_eq!(ui.app.playback.beat, 180.0);
+    assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
+}

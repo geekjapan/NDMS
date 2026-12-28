@@ -53,6 +53,10 @@ impl Coefficients {
         num / den.max(1e-24)
     }
 
+    pub(super) fn is_identity(self) -> bool {
+        self.b[0] == 1.0 && self.b[1..].iter().chain(&self.a).all(|v| v.to_bits() == 0)
+    }
+
     pub(crate) fn run(self, input: f64, history: &mut [f64; 2]) -> f64 {
         let output = self.b[0] * input + history[0];
         history[0] = self.b[1] * input - self.a[0] * output + history[1];

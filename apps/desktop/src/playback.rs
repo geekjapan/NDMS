@@ -3,6 +3,7 @@
 #[cfg(all(windows, target_pointer_width = "64"))]
 mod asio;
 mod automation;
+pub(crate) mod cv_monitors;
 mod device_actions;
 mod dsp_monitor;
 mod external_midi;
@@ -350,6 +351,7 @@ pub struct Playback {
     track_peaks: Option<(GraphStamp, Arc<ndms_engine::MixerPeaks>)>,
     remote_levels: Vec<[f32; 2]>,
     instrument_meters: Option<InstrumentMeters>,
+    cv_monitors: Option<cv_monitors::CvMonitors>,
     mixer_reader: Option<(GraphStamp, MixerMeterReader)>,
     mixer_visible: bool,
     stereo_gate: StereoMeasureGate,
@@ -1038,10 +1040,19 @@ impl Playback {
             let meters = renderer.observe_mixer_levels()?;
             let stereo = renderer
                 .observe_stereo_with_gate(Some(master.clone()), Some(self.stereo_gate.clone()))?;
-            Ok((negotiation, renderer, peaks, meters, stereo, instruments))
+            let cv = cv_monitors::CvMonitors::observe(&renderer, session);
+            Ok((
+                negotiation,
+                renderer,
+                peaks,
+                meters,
+                stereo,
+                instruments,
+                cv,
+            ))
         });
         let connected = prepared.and_then(
-            |(negotiation, renderer, peaks, meters, stereo, instruments)| {
+            |(negotiation, renderer, peaks, meters, stereo, instruments, cv)| {
                 if let Some(output) = &mut self.output {
                     output.reconnect_prepared_with_stereo(
                         negotiation,
@@ -1056,10 +1067,10 @@ impl Playback {
                         master.clone(),
                     )?);
                 }
-                Ok((peaks, meters, stereo, instruments))
+                Ok((peaks, meters, stereo, instruments, cv))
             },
         );
-        let (peaks, meters, stereo, instruments) = match connected {
+        let (peaks, meters, stereo, instruments, cv) = match connected {
             Ok(readback) => readback,
             Err(error) => {
                 if self
@@ -1079,6 +1090,7 @@ impl Playback {
         self.track_peaks = Some((target, peaks));
         self.mixer_reader = Some((target, meters));
         self.instrument_meters = instruments;
+        self.cv_monitors = cv;
         self.stereo_master = Some(master);
         self.stereo = Some((target, stereo));
         Ok(())
@@ -1411,6 +1423,7 @@ impl Playback {
         self.remote_levels.clear();
         self.mixer_reader = None;
         self.instrument_meters = None;
+        self.cv_monitors = None;
         self.stereo = None;
         self.stereo_master = None;
         self.stereo_gate.set_enabled(false);
@@ -1453,6 +1466,7 @@ impl Playback {
         self.typing.advance_fold(old, target);
         for stamp in [
             self.snapshot.as_mut().map(|v| &mut v.stamp),
+            self.cv_monitors.as_mut().map(|v| &mut v.graph),
             self.instrument_meters.as_mut().map(|v| &mut v.graph),
             self.hybrid_observer.as_mut().map(|v| &mut v.0),
             self.track_peaks.as_mut().map(|v| &mut v.0),
@@ -1660,6 +1674,7 @@ impl Playback {
                 return;
             }
         };
+        let cv_monitors = cv_monitors::CvMonitors::observe(&renderer, session);
         let duration = renderer.duration_frames();
         let disk_observer =
             (self.streaming == StreamingPolicy::Disk).then(|| renderer.streaming_observer());
@@ -1695,6 +1710,7 @@ impl Playback {
                             self.track_peaks = track_peaks;
                             self.mixer_reader = mixer_reader;
                             self.instrument_meters = instrument_meters;
+                            self.cv_monitors = cv_monitors;
                             self.stereo = stereo;
                             self.unpublished_non_routing_edit = false;
                             self.error = None;
@@ -1738,6 +1754,7 @@ impl Playback {
                         self.track_peaks = track_peaks;
                         self.mixer_reader = mixer_reader;
                         self.instrument_meters = instrument_meters;
+                        self.cv_monitors = cv_monitors;
                         self.stereo = stereo;
                         self.stereo_master = Some(master);
                         self.unpublished_non_routing_edit = false;
@@ -2099,6 +2116,19 @@ impl Playback {
         self.studio_ready(session)
             .then_some(self.snapshot?)
             .map(|snapshot| snapshot.master_controls)
+    }
+
+    pub(crate) fn cv_readback(
+        &self,
+        session: &ProjectSession,
+        tempo: &TempoMap,
+    ) -> Option<cv_monitors::CvReadback<'_>> {
+        if self.output.as_ref()?.status().needs_reconnect {
+            return None;
+        }
+        self.cv_monitors
+            .as_ref()?
+            .active(session, self.snapshot?, tempo.bpm_at(self.beat))
     }
 
     pub(crate) fn instrument_meters(&self, session: &ProjectSession) -> Option<InstrumentMeters> {

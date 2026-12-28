@@ -595,12 +595,31 @@ impl Renderer {
         self.rebind_session(previous, inserted, None)
     }
 
-    /// Keep the running Session when an existing MIDI slot's length is the only edit.
+    /// Keep the running Session when an existing Session slot's length is the only edit.
     pub fn continue_resized_session_slot(
         &mut self,
         previous: &mut Self,
         slot: (usize, usize),
     ) -> bool {
+        if let Some(tracks) = &self.session_audio
+            && tracks.get(slot.0).is_some_and(|slots| {
+                slots
+                    .binary_search_by_key(&slot.1, |clip| clip.scene)
+                    .is_ok()
+            })
+            && (self.sample_rate != previous.sample_rate
+                || tracks.iter().enumerate().any(|(track, slots)| {
+                    previous.active_slot(track).is_some_and(|scene| {
+                        slots
+                            .binary_search_by_key(&scene, |clip| clip.scene)
+                            .ok()
+                            .is_some_and(|index| slots[index].clip.has_disk_pages())
+                    })
+                }))
+        {
+            // A new streaming graph primes clip heads, not the active Session phase.
+            return false;
+        }
         self.rebind_session(previous, None, Some(slot))
     }
 

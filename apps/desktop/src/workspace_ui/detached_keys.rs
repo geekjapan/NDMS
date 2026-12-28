@@ -6,7 +6,12 @@ use crate::record::RecordingAction;
 use crate::settings::{Preferences, Shortcut};
 use crate::{Action, WINDOW_SHORTCUTS, arrangement, focused_text, playback::TypingInput};
 
-pub(super) fn transport(ctx: &Context, prefs: Option<&Preferences>, actions: &mut Vec<Action>) {
+pub(super) fn transport(
+    ctx: &Context,
+    prefs: Option<&Preferences>,
+    piano_roll: bool,
+    actions: &mut Vec<Action>,
+) {
     let ime = ime_for_frame(ctx);
     let Some(prefs) = prefs.filter(|_| !ime && accepts_shortcuts(ctx)) else {
         return;
@@ -23,6 +28,9 @@ pub(super) fn transport(ctx: &Context, prefs: Option<&Preferences>, actions: &mu
         }
         if prefs.consume(input, Shortcut::RetryTake) {
             actions.push(Action::Recording(RecordingAction::RetryTake));
+        }
+        if piano_roll && prefs.consume(input, Shortcut::ShowPlayhead) {
+            actions.push(Action::ShowPlayhead);
         }
         if prefs.consume(input, Shortcut::AutomationMode) {
             actions.push(Action::ToggleAutomationMode);

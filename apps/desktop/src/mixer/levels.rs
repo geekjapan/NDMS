@@ -27,15 +27,28 @@ pub(super) fn meter(
     if !ui.is_rect_visible(rect) {
         return;
     }
-    let horizontal = rails[0].left() == rails[1].left();
     let id = Id::new(("mixer-peak-hold", identity));
     let response = project_focus(
         ui,
         ui.interact(rect, ui.id().with(id), egui::Sense::click()),
     );
+    let values = paint(ui, rails, identity, reading, playing, response.clicked());
+    details(response, name, values);
+}
+
+pub(super) fn paint(
+    ui: &Ui,
+    rails: [Rect; 2],
+    identity: (u64, Option<TrackId>),
+    reading: Option<MixerLevel>,
+    playing: bool,
+    clear_hold: bool,
+) -> String {
+    let horizontal = rails[0].left() == rails[1].left();
+    let id = Id::new(("mixer-peak-hold", identity));
     let previous = ui.data(|data| data.get_temp::<PeakHold>(id).unwrap_or_default());
     let values = reading.unwrap_or_default();
-    let peak = if response.clicked() || previous.playing && !playing {
+    let peak = if clear_hold || previous.playing && !playing {
         values.peak
     } else {
         std::array::from_fn(|channel| previous.peak[channel].max(values.peak[channel]))
@@ -87,7 +100,7 @@ pub(super) fn meter(
             mark(ui, rail, horizontal, fraction(peak[i]), INK);
         }
     }
-    details(response, name, reading, peak);
+    readings(reading, peak)
 }
 
 pub(super) fn fraction(amplitude: f32) -> f32 {
@@ -119,8 +132,7 @@ fn mark(ui: &Ui, rail: Rect, horizontal: bool, level: f32, tone: egui::Color32) 
     ui.painter().line_segment(endpoints, Stroke::new(1.0, tone));
 }
 
-fn details(response: Response, name: &str, reading: Option<MixerLevel>, hold: [f32; 2]) {
-    let label = format!("Reset {name} meter peak hold");
+fn readings(reading: Option<MixerLevel>, hold: [f32; 2]) -> String {
     let stereo = |values: [f32; 2], unit: &str| {
         let [l, r] = values.map(|value| {
             if value > 0.0 {
@@ -131,7 +143,7 @@ fn details(response: Response, name: &str, reading: Option<MixerLevel>, hold: [f
         });
         format!("L {l} / R {r} {unit}")
     };
-    let values = if let Some(level) = reading {
+    if let Some(level) = reading {
         format!(
             "Peak {}\nRMS {}\nTrue peak {}\nHold {}",
             stereo(level.peak, "dBFS"),
@@ -141,7 +153,11 @@ fn details(response: Response, name: &str, reading: Option<MixerLevel>, hold: [f
         )
     } else {
         format!("Waiting for audio\nHold {}", stereo(hold, "dBFS"))
-    };
+    }
+}
+
+fn details(response: Response, name: &str, values: String) {
+    let label = format!("Reset {name} meter peak hold");
     response.widget_info(|| egui::WidgetInfo {
         current_text_value: Some(values.clone()),
         ..egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label)

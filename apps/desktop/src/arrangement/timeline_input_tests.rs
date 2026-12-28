@@ -12,6 +12,7 @@ const SCREEN: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1440., 960.));
 struct Harness {
     app: Desktop,
     ctx: Context,
+    screen: Rect,
 }
 
 impl Harness {
@@ -39,7 +40,11 @@ impl Harness {
         let mut workspace = Workspace::new(doc.with_manifest(manifest).unwrap(), &ctx, false);
         workspace.arrangement.pixels_per_beat = zoom;
         app.workspace = Some(workspace);
-        Self { app, ctx }
+        Self {
+            app,
+            ctx,
+            screen: SCREEN,
+        }
     }
 
     fn frame(&mut self, events: Vec<Event>) -> FullOutput {
@@ -51,7 +56,7 @@ impl Harness {
             RawInput {
                 events,
                 modifiers,
-                screen_rect: Some(SCREEN),
+                screen_rect: Some(self.screen),
                 ..Default::default()
             },
             |ctx| {
@@ -401,3 +406,169 @@ mod sizing_tests;
 
 #[path = "header_routing_tests.rs"]
 mod header_routing_tests;
+
+fn follow_ruler(output: &FullOutput) -> Rect {
+    bounds(control(output, "Seek using time ruler").1)
+}
+
+fn assert_playhead_at(output: &FullOutput, fraction: f32) {
+    let ruler = follow_ruler(output);
+    let x = ruler.left() + ruler.width() * fraction;
+    assert!(
+        paints(output, |shape, clip| {
+            matches!(shape, Shape::LineSegment { points: [start, end], stroke }
+                if stroke.color == AMBER && (start.x - x).abs() < 0.05
+                    && (end.x - x).abs() < 0.05 && (start.y - ruler.top()).abs() < 0.05
+                    && clip.contains(pos2(x, ruler.center().y)))
+        }),
+        "playhead should be at {fraction} of the ruler"
+    );
+}
+
+fn click_control(ui: &mut Harness, output: &FullOutput, label: &str) {
+    let at = bounds(control(output, label).1).center();
+    ui.frame(vec![Event::PointerMoved(at), pointer(at, true)]);
+    ui.frame(vec![pointer(at, false)]);
+}
+
+fn press_show_playhead(ui: &mut Harness) {
+    let key = |pressed| Event::Key {
+        key: egui::Key::P,
+        physical_key: Some(egui::Key::P),
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    ui.frame(vec![key(true), key(false)]);
+}
+
+#[test]
+fn f0120_show_playhead_by_shortcut_menu_and_ruler_preserves_transport_and_edits() {
+    let mut ui = Harness::new(48.0);
+    let initial = ui.frame(vec![]);
+    click_control(&mut ui, &initial, "Phrase");
+    let selection = ui.workspace().arrangement.selection;
+    assert!(selection.is_some());
+    let stamp = ui.workspace().session.stamp();
+    let zoom = ui.workspace().arrangement.pixels_per_beat;
+
+    ui.app.playback.beat = 240.0;
+    ui.frame(vec![]);
+    press_show_playhead(&mut ui);
+    assert_playhead_at(&ui.frame(vec![]), 0.25);
+    let start = ui.workspace().arrangement.first_beat;
+    press_show_playhead(&mut ui);
+    ui.frame(vec![]);
+    assert_eq!(ui.workspace().arrangement.first_beat, start);
+
+    ui.app.playback.beat = 96.0;
+    let output = ui.frame(vec![]);
+    let arrow = bounds(control(&output, "Show playhead").1);
+    assert_eq!(arrow.left(), follow_ruler(&output).left());
+    click_control(&mut ui, &output, "Show playhead");
+    assert_playhead_at(&ui.frame(vec![]), 0.25);
+    assert_eq!(ui.app.playback.beat, 96.0);
+
+    ui.app.playback.beat = 160.0;
+    let output = ui.frame(vec![]);
+    let arrow = bounds(control(&output, "Show playhead").1);
+    assert_eq!(arrow.right(), follow_ruler(&output).right());
+    click_control(&mut ui, &output, "View");
+    let menu = ui.frame(vec![]);
+    click_control(&mut ui, &menu, "Show playhead P");
+    assert_playhead_at(&ui.frame(vec![]), 0.25);
+    assert_eq!(ui.app.playback.beat, 160.0);
+    assert!(!ui.app.playback.playing);
+    assert!(!ui.workspace().arrangement.follow);
+    assert_eq!(ui.workspace().arrangement.pixels_per_beat, zoom);
+    assert_eq!(ui.workspace().arrangement.selection, selection);
+    assert_eq!(ui.workspace().session.stamp(), stamp);
+    assert!(!ui.workspace().session.can_undo());
+}
+
+#[test]
+fn f0120_follow_centers_beyond_content_and_resumes_after_manual_navigation() {
+    let mut ui = Harness::new(48.0);
+    let initial = ui.frame(vec![]);
+    let original_end = ui.workspace().song.end_beat;
+    let zoom = ui.workspace().arrangement.pixels_per_beat;
+    ui.app.playback.beat = 120.0;
+    ui.app.playback.playing = true;
+    click_control(&mut ui, &initial, "Follow");
+    let following = ui.frame(vec![]);
+    assert_playhead_at(&following, 0.5);
+
+    let ruler = follow_ruler(&following);
+    let pointer = ruler.center() + vec2(0.0, 42.0);
+    let wheel = |delta| {
+        vec![
+            Event::PointerMoved(pointer),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    };
+    ui.frame(wheel(vec2(0.0, -80.0)));
+    assert!(!ui.workspace().arrangement.follow_suspended());
+    ui.frame(wheel(vec2(-196.0, 0.0)));
+    let scrolled = ui.workspace().arrangement.first_beat;
+    ui.app.playback.beat = 240.0;
+    ui.frame(vec![]);
+    assert!(ui.workspace().arrangement.follow_suspended());
+    assert_eq!(ui.workspace().arrangement.first_beat, scrolled);
+
+    press_show_playhead(&mut ui);
+    assert_playhead_at(&ui.frame(vec![]), 0.25);
+    assert_playhead_at(&ui.frame(vec![]), 0.5);
+    assert!(!ui.workspace().arrangement.follow_suspended());
+
+    let overview = ui.frame(vec![]);
+    click_control(&mut ui, &overview, "Scroll arrangement overview");
+    let paused = ui.frame(vec![]);
+    assert!(ui.workspace().arrangement.follow_suspended());
+    click_control(&mut ui, &paused, "Follow paused");
+    assert_playhead_at(&ui.frame(vec![]), 0.5);
+
+    ui.frame(wheel(vec2(196.0, 0.0)));
+    ui.app.playback.playing = false;
+    let stopped_view = ui.workspace().arrangement.first_beat;
+    ui.frame(vec![]);
+    assert_eq!(ui.workspace().arrangement.first_beat, stopped_view);
+    ui.app.playback.playing = true;
+    ui.app.playback.beat = 480.0;
+    assert_playhead_at(&ui.frame(vec![]), 0.5);
+    assert_eq!(ui.app.playback.beat, 480.0);
+    assert_eq!(ui.workspace().song.end_beat, original_end);
+    assert_eq!(ui.workspace().arrangement.pixels_per_beat, zoom);
+
+    ui.app.replace(ProjectDocument::new(), &ui.ctx);
+    ui.frame(vec![]);
+    assert_eq!(ui.workspace().arrangement.first_beat, 0.0);
+    assert!(!ui.workspace().arrangement.follow_suspended());
+}
+
+#[test]
+fn f0120_follow_uses_tempo_axis_with_a_narrow_viewport() {
+    let mut ui = Harness::new(48.0);
+    ui.app.show_inspector = false;
+    ui.app.show_mixer = false;
+    ui.screen = Rect::from_min_size(Pos2::ZERO, vec2(420.0, 440.0));
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["master"]["automation"] = json!([{"target":6,"points":[
+        {"beat":0.0,"value":120.0,"curve":0.0},
+        {"beat":80.0,"value":240.0,"curve":0.0}
+    ]}]);
+    ui.app
+        .replace(document.with_manifest(manifest).unwrap(), &ui.ctx);
+    assert!(ui.workspace().song.tempo.has_tempo_lane());
+    ui.app.playback.beat = 100.0;
+    ui.frame(vec![]);
+    press_show_playhead(&mut ui);
+    assert_playhead_at(&ui.frame(vec![]), 0.25);
+    ui.app.dispatch(Action::ToggleFollowPlayhead, &ui.ctx);
+    ui.app.playback.playing = true;
+    assert_playhead_at(&ui.frame(vec![]), 0.5);
+}

@@ -23,7 +23,9 @@ mod folds;
 pub(crate) mod group_link;
 mod levels;
 mod midi_input;
+mod midi_routes;
 mod stereo_map;
+mod track_faders;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum MixerView {
@@ -61,7 +63,7 @@ pub(crate) fn view_selector(ui: &mut Ui) {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum StripLayout {
     #[default]
     Full,
@@ -146,7 +148,10 @@ pub(crate) fn show_with_stereo(
             ]
         });
     let layout_id = Id::new("mixer-strip-layout");
-    let layout = ui.data(|data| data.get_temp::<StripLayout>(layout_id).unwrap_or_default());
+    let layout = ui.data_mut(|data| {
+        data.get_persisted::<StripLayout>(layout_id)
+            .unwrap_or_default()
+    });
     let returns: [Option<&Track>; 4] = std::array::from_fn(|bus| {
         routing
             .iter()
@@ -287,44 +292,77 @@ pub(crate) fn show_with_stereo(
             );
         }
     };
-    if map {
-        let width = ui.available_width();
-        let min_strip_width = if show_cue {
-            min_track_width + output_room
+    let show_content = |ui: &mut Ui, input: &mut MixerInput| {
+        if map {
+            let width = ui.available_width();
+            let min_strip_width = if show_cue {
+                min_track_width + output_room
+            } else {
+                230.0
+            };
+            let strip_width = (width * 0.40).clamp(min_strip_width, 440.0);
+            let map_width = (width - strip_width - ui.spacing().item_spacing.x).max(min_map_width);
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(map_width, 155.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        stereo_map::show(
+                            ui,
+                            song,
+                            session,
+                            selected,
+                            stereo,
+                            meters.0,
+                            playing,
+                            master_position,
+                            input,
+                        );
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    vec2(strip_width, 155.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.horizontal_top(|ui| show_strips(ui, input));
+                    },
+                );
+            });
         } else {
-            230.0
-        };
-        let strip_width = (width * 0.40).clamp(min_strip_width, 440.0);
-        let map_width = (width - strip_width - ui.spacing().item_spacing.x).max(min_map_width);
+            stereo_map::cancel_gesture(ui.ctx());
+            ui.horizontal_top(|ui| show_strips(ui, input));
+        }
+    };
+    let routes_id = Id::new("mixer-midi-routes-visible");
+    let mut show_routes =
+        ui.data_mut(|data| data.get_persisted::<bool>(routes_id).unwrap_or_default());
+    if show_routes && ui.available_width() >= if map || show_cue { 920.0 } else { 620.0 } {
+        let routes_width = 280.0;
+        let strips_width = ui.available_width() - routes_width - ui.spacing().item_spacing.x;
+        let height = ui.available_height();
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
-                vec2(map_width, 155.0),
+                vec2(strips_width, height),
                 Layout::top_down(Align::Min),
                 |ui| {
-                    stereo_map::show(
-                        ui,
-                        song,
-                        session,
-                        selected,
-                        stereo,
-                        meters.0,
-                        playing,
-                        master_position,
-                        &mut input,
-                    );
+                    ui.set_max_width(strips_width);
+                    show_content(ui, &mut input);
                 },
             );
             ui.allocate_ui_with_layout(
-                vec2(strip_width, 155.0),
+                vec2(routes_width, height),
                 Layout::top_down(Align::Min),
                 |ui| {
-                    ui.horizontal_top(|ui| show_strips(ui, &mut input));
+                    ui.set_max_width(routes_width);
+                    midi_routes::show(ui, song, session, selected, &mut input);
                 },
             );
         });
-    } else {
+    } else if show_routes {
         stereo_map::cancel_gesture(ui.ctx());
-        ui.horizontal_top(|ui| show_strips(ui, &mut input));
+        midi_routes::show(ui, song, session, selected, &mut input);
+    } else {
+        show_content(ui, &mut input);
     }
     ui.horizontal(|ui| {
         let mut compact = layout == StripLayout::Compact;
@@ -336,7 +374,7 @@ pub(crate) fn show_with_stereo(
         });
         if project_focus(ui, toggle).changed() {
             ui.data_mut(|data| {
-                data.insert_temp(
+                data.insert_persisted(
                     layout_id,
                     if compact {
                         StripLayout::Compact
@@ -349,6 +387,12 @@ pub(crate) fn show_with_stereo(
         }
         ui.separator();
         pan_law(ui, &manifest["mixer"], &mut input);
+        ui.separator();
+        let routes = ui.toggle_value(&mut show_routes, "MIDI routes");
+        if project_focus(ui, routes).changed() {
+            ui.data_mut(|data| data.insert_persisted(routes_id, show_routes));
+            ui.ctx().request_repaint();
+        }
     });
     input
 }
@@ -460,60 +504,26 @@ fn strip(
                     }
                 });
             }
-            let gain_id = ui.id().with("track-gain");
             if track.kind == "MIDI" {
                 midi_source_picker(ui, track, routing, session, song, &mut input.commands);
-            } else {
+            } else if !compact {
+                ui.label(secondary("Gain · linear"));
+            }
+            if !compact {
+                track_faders::slider(ui, layout, track, stamp, track_faders::Target::Gain, input);
+            }
+            ui.horizontal(|ui| {
                 ui.label(if compact {
-                    secondary("Gain")
+                    secondary("Pan")
                 } else {
-                    secondary("Gain · linear")
+                    secondary("Pan · L / R")
                 });
-            }
-            let gain_name = format!("{} gain, linear multiplier", track.title);
-            if let Some(value) = slider(
-                ui,
-                layout,
-                track.volume,
-                0.0..=1.5,
-                " ×",
-                gain_id,
-                &gain_name,
-            ) {
-                input.commands.push(Command::SetVolume {
-                    track: track.id,
-                    value,
-                });
-            }
-            let pan_label = ui
-                .horizontal(|ui| {
-                    let label = ui.label(if compact {
-                        secondary("Pan")
-                    } else {
-                        secondary("Pan · L / R")
-                    });
-                    if stereo_pan && track.kind == "Group" {
-                        ui.label(secondary("BAL"))
-                            .on_hover_text("Groups keep balance with unity gain at center.");
-                    }
-                    label
-                })
-                .inner;
-            let pan_name = format!("{} pan, left to right", track.title);
-            if let Some(value) = slider(
-                ui,
-                layout,
-                track.pan,
-                -1.0..=1.0,
-                "",
-                pan_label.id,
-                &pan_name,
-            ) {
-                input.commands.push(Command::SetPan {
-                    track: track.id,
-                    value,
-                });
-            }
+                if stereo_pan && track.kind == "Group" {
+                    ui.label(secondary("BAL"))
+                        .on_hover_text("Groups keep balance with unity gain at center.");
+                }
+            });
+            track_faders::slider(ui, layout, track, stamp, track_faders::Target::Pan, input);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = if compact { 2.0 } else { 5.0 };
                 let size = if compact { [19.0, 18.0] } else { [25.0, 21.0] };
@@ -569,9 +579,10 @@ fn strip(
                 }
             });
             if compact {
-                gain_db(ui, track.volume);
+                track_faders::compact_gain(ui, track, stamp, meter, playing, input);
+            } else {
+                track_meter(ui, track, stamp.generation, meter, playing);
             }
-            track_meter(ui, track, stamp.generation, meter, playing);
         });
     });
 }
@@ -582,7 +593,8 @@ fn gain_db(ui: &mut Ui, gain: f64) {
     } else {
         format!("{:+.1} dB", 20.0 * gain.log10()).replace('-', "−")
     };
-    ui.label(digits(db, 10.0).color(MUTED));
+    ui.add(egui::Label::new(digits(&db, 10.0).color(MUTED)).truncate())
+        .on_hover_text(db);
 }
 
 fn pan_law(ui: &mut Ui, mixer: &Value, input: &mut MixerInput) {
@@ -726,7 +738,8 @@ fn slider(
     let mut value = ui
         .data(|data| data.get_temp::<f64>(key))
         .unwrap_or(original);
-    let response = slider_widget(ui, layout, &mut value, range, suffix, name);
+    let (rail, field) = slider_widget(ui, layout, &mut value, range, suffix, name, false);
+    let response = rail.union(field);
     finish_gesture(ui, key, original, value, &response)
 }
 
@@ -737,7 +750,8 @@ fn slider_widget(
     range: RangeInclusive<f64>,
     suffix: &str,
     name: &str,
-) -> egui::Response {
+    rail_clicks: bool,
+) -> (egui::Response, egui::Response) {
     ui.horizontal(|ui| {
         if layout == StripLayout::Compact {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -758,6 +772,12 @@ fn slider_widget(
         } else {
             slider
         });
+        let slider = if rail_clicks {
+            ui.interact(slider.rect, slider.id, Sense::click_and_drag())
+                .union(slider)
+        } else {
+            slider
+        };
         let field = ui.add(
             egui::DragValue::new(value)
                 .range(range)
@@ -777,7 +797,7 @@ fn slider_widget(
             info.label = Some(format!("{name} value"));
             info
         });
-        slider.union(field)
+        (slider, field)
     })
     .inner
 }
@@ -859,15 +879,16 @@ fn master_pan(ui: &mut Ui, layout: StripLayout, stamp: Stamp, pan: f64) -> Optio
         drag.filter(|drag| drag.stamp == stamp)
     });
     let mut value = previous.map_or(pan, |drag| drag.pan);
-    let response = slider_widget(
+    let (rail, field) = slider_widget(
         ui,
         layout,
         &mut value,
         -1.0..=1.0,
         "",
         "Master pan, left to right",
+        false,
     );
-    let response = project_focus(ui, response);
+    let response = project_focus(ui, rail.union(field));
     if ui.input(|input| !input.focused || input.key_pressed(egui::Key::Escape)) {
         return None;
     }
@@ -1005,6 +1026,7 @@ mod tests {
 
     mod fold_device_tests;
     mod group_link_tests;
+    mod parity_tests;
     mod routing_tests;
 
     #[test]

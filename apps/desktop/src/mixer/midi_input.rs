@@ -4,6 +4,15 @@
 
 use super::*;
 
+pub(super) fn source_indices(routing: &Value) -> &[Value] {
+    let legacy_source = &routing["midiFrom"];
+    match routing["midiFromTracks"].as_array() {
+        Some(sources) => sources.as_slice(),
+        None if legacy_source.is_u64() => std::slice::from_ref(legacy_source),
+        None => &[],
+    }
+}
+
 pub(crate) fn show(
     ui: &mut Ui,
     track: &Track,
@@ -12,12 +21,7 @@ pub(crate) fn show(
     song: &Song,
     commands: &mut Vec<Command>,
 ) {
-    let legacy_source = &routing["midiFrom"];
-    let source_indices = match routing["midiFromTracks"].as_array() {
-        Some(sources) => sources.as_slice(),
-        None if legacy_source.is_u64() => std::slice::from_ref(legacy_source),
-        None => &[],
-    };
+    let source_indices = source_indices(routing);
     let mut sources: Vec<_> = source_indices
         .iter()
         .filter_map(|source| {

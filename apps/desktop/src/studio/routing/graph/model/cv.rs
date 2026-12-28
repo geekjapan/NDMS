@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use ndms_session::{CvLinkIdentity, CvOwner, DeviceKind, ProjectSession, TrackId};
+use ndms_session::{CvDevice, CvLinkIdentity, CvOwner, DeviceKind, ProjectSession, TrackId};
 use serde_json::Value;
 
 use super::{Graph, Jack, Node, NodeId, Strip, Wire, array, index};
@@ -17,6 +17,7 @@ pub(in crate::studio::routing::graph) struct CvLink {
     pub(in crate::studio::routing::graph) source: Option<&'static str>,
     pub(in crate::studio::routing::graph) target: &'static str,
     pub(in crate::studio::routing::graph) depth: f64,
+    pub(in crate::studio::routing::graph) mode: u8,
 }
 
 impl Graph {
@@ -26,6 +27,27 @@ impl Graph {
         strips: &[Strip<'_>],
         master: &Value,
     ) {
+        for node in &mut self.nodes {
+            let device = match node.id {
+                NodeId::Device(id) => CvDevice::Track { id },
+                NodeId::MasterDevice(index) => {
+                    let Some(kind_id) = master["devices"][index]["builtinKind"]
+                        .as_u64()
+                        .and_then(|kind| u32::try_from(kind).ok())
+                    else {
+                        continue;
+                    };
+                    CvDevice::Master { index, kind_id }
+                }
+                _ => continue,
+            };
+            if session.cv_parameters(device).next().is_some() {
+                self.cv_devices.insert(node.id, device);
+                node.inputs.push(Jack::Cv);
+                node.outputs.push(Jack::Cv);
+            }
+        }
+
         let owners = strips
             .iter()
             .enumerate()
@@ -68,7 +90,7 @@ impl Graph {
                     Some((id, kind, title, entry))
                 })
                 .collect::<Vec<_>>();
-            for (column, &(id, kind, title, _)) in modulators.iter().enumerate() {
+            for (column, &(id, kind, title, entry)) in modulators.iter().enumerate() {
                 let id_key = NodeId::Modulator(track, id);
                 nodes.insert(id_key, self.nodes.len());
                 self.nodes.push(Node {
@@ -78,6 +100,7 @@ impl Graph {
                     row,
                     column,
                     owner: track,
+                    scope: (kind == 6).then(|| super::super::scope::Config::read(entry)),
                     inputs: match kind {
                         5 => vec![Jack::CvA, Jack::CvB],
                         6 => vec![Jack::CvA],
@@ -183,6 +206,7 @@ fn cv_route(
             source,
             target: target.name,
             depth: entry["depth"].as_f64().unwrap_or(1.0),
+            mode: entry["mode"].as_u64().unwrap_or_default() as u8,
         },
     ))
 }

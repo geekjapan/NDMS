@@ -825,6 +825,146 @@ fn audio_slot_capability_and_pcm_follow_the_active_graph_stamp() {
 }
 
 #[test]
+fn audio_slot_length_publication_uses_the_new_loop_with_the_same_clock_and_warp() {
+    const SWITCH: usize = 6_250;
+    const AFTER: usize = 1_300;
+    let source = impulse();
+    let prepare = |length| {
+        let mut manifest = source.manifest().clone();
+        manifest["sceneCount"] = json!(2);
+        let track = &mut manifest["tracks"][0];
+        let mut clip = track["audioClips"][0].clone();
+        clip["warpEnabled"] = json!(1);
+        clip["warpBeats"] = json!(0.2);
+        clip["warpMode"] = json!(3);
+        track["sessionSlots"] = json!([
+            {"scene":0, "lengthBeats":length, "quant":0, "loop":true, "audio":clip},
+            {"scene":1, "lengthBeats":0.25, "quant":1, "loop":true, "audio":clip}
+        ]);
+        Renderer::prepare(&source.with_manifest(manifest).unwrap(), RATE).unwrap()
+    };
+    let mut reference = prepare(0.25);
+    reference.queue_slot(0, 0).unwrap();
+    let mut expected = [[0.; 2]; SWITCH + AFTER];
+    reference.process(&mut expected);
+    assert!(expected[SWITCH..].iter().any(|frame| *frame != [0.; 2]));
+
+    let (mut control, mut audio) = connect(prepare(0.5), FIRST);
+    control.play();
+    control.queue_slot(FIRST, 0, 0).unwrap();
+    let mut initial = [[0.; 2]; SWITCH];
+    audio.process(&mut initial);
+    assert!(initial[..1_300].iter().any(|frame| *frame != [0.; 2]));
+    control.poll_session_receipt().unwrap();
+    assert!(matches!(
+        control.poll_session_event().unwrap().kind,
+        SessionEventKind::Transition(change) if change.started && change.scene == 0 && change.frame == 0
+    ));
+    let queued = control.queue_slot(FIRST, 0, 1).unwrap();
+    audio.process(&mut []);
+    let launch = control.poll_session_receipt().unwrap();
+    assert_eq!(launch.id, queued);
+    assert_eq!(
+        launch.outcome,
+        SessionOutcome::SlotQueued {
+            track: 0,
+            scene: 1,
+            frame: 24_000
+        }
+    );
+
+    let stamp = revision(1);
+    control
+        .publish_session_slot_length(stamp, prepare(0.25), (0, 0))
+        .unwrap();
+    let read = control.read_slot(stamp, 0).unwrap();
+    let mut actual = [[0.; 2]; AFTER];
+    assert_eq!(memory_operations(|| audio.process(&mut actual)), (0, 0));
+    assert_eq!(actual, expected[SWITCH..]);
+    assert!(control.snapshot_for(FIRST).is_none());
+    assert!(control.snapshot_for(stamp).is_some());
+    let state = control.poll_session_receipt().unwrap();
+    assert_eq!(state.id, read);
+    assert!(matches!(
+        state.outcome,
+        SessionOutcome::SlotState {
+            track: 0,
+            active: Some(0),
+            pending: Some(1),
+            position_millibeats: Some(10),
+            ..
+        }
+    ));
+    let exchange = control.poll_session_event().unwrap();
+    assert_eq!(exchange.stamp, FIRST);
+    assert_eq!(
+        exchange.kind,
+        SessionEventKind::GraphReplaced {
+            next: stamp,
+            frame: SWITCH as u64
+        }
+    );
+    assert!(control.poll_session_event().is_none());
+
+    let mut remaining = [[0.; 2]; 24_000 - SWITCH - AFTER + 1];
+    audio.process(&mut remaining);
+    assert!(
+        std::iter::from_fn(|| control.poll_session_event()).any(|event| event.stamp == stamp
+            && matches!(event.kind, SessionEventKind::Transition(change)
+            if change.started && change.scene == 1 && change.frame == 24_000))
+    );
+}
+
+#[test]
+fn audio_slot_length_publication_resets_an_active_streamed_slot() {
+    let source = impulse();
+    let prepare = |length| {
+        let mut manifest = source.manifest().clone();
+        let track = &mut manifest["tracks"][0];
+        track["sessionSlots"] = json!([{
+            "scene": 0, "lengthBeats": length, "quant": 0, "loop": true,
+            "audio": track["audioClips"][0].clone()
+        }]);
+        let document = source.with_manifest(manifest).unwrap();
+        let graph =
+            Renderer::prepare_with_streaming(&document, RATE, ndms_engine::StreamingPolicy::Disk)
+                .unwrap();
+        assert!(graph.has_streamed_audio());
+        graph
+    };
+    let (mut control, mut audio) = connect(prepare(0.5), FIRST);
+    control.play();
+    control.queue_slot(FIRST, 0, 0).unwrap();
+    audio.process(&mut [[0.; 2]; 300]);
+    control.poll_session_receipt().unwrap();
+    let read = control.read_slot(FIRST, 0).unwrap();
+    audio.process(&mut []);
+    let state = control.poll_session_receipt().unwrap();
+    assert_eq!(state.id, read);
+    assert!(matches!(
+        state.outcome,
+        SessionOutcome::SlotState {
+            active: Some(0),
+            ..
+        }
+    ));
+
+    let next = revision(1);
+    control
+        .publish_session_slot_length(next, prepare(0.25), (0, 0))
+        .unwrap();
+    let read = control.read_slot(next, 0).unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+    let state = control.poll_session_receipt().unwrap();
+    assert_eq!(state.id, read);
+    assert!(matches!(
+        state.outcome,
+        SessionOutcome::SlotState { active: None, .. }
+    ));
+    assert!(control.snapshot_for(next).is_some());
+}
+
+#[test]
 fn session_queue_defers_future_graph_and_rejects_superseded_requests() {
     let (mut control, mut audio) = connect(silent(), FIRST);
     for number in 1..=4 {

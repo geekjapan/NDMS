@@ -29,7 +29,7 @@ impl Placement {
     pub(super) fn default_for(node: &Node, row: usize) -> Self {
         Self {
             position: egui::pos2(18.0 + 200.0 * node.column as f32, 18.0 + 150.0 * row as f32),
-            size: egui::vec2(164.0, 120.0),
+            size: egui::vec2(164.0, if node.scope.is_some() { 146.0 } else { 120.0 }),
         }
     }
 }

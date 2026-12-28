@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use ndms_project::{PreparedAudio, ProjectDocument};
+use ndms_racks::{RackKind, RackState};
 use serde_json::json;
 use std::borrow::Cow;
 
@@ -78,6 +79,27 @@ impl AudioClipAnalysis {
         beats: f64,
         notes: Vec<SessionNote>,
     ) -> Result<AudioAnalysisEdit, SessionError> {
+        self.prepare_midi_track(beats, notes, None)
+    }
+
+    pub fn prepare_drum_midi(
+        self,
+        beats: f64,
+        notes: Vec<SessionNote>,
+        rack: RackState,
+    ) -> Result<AudioAnalysisEdit, SessionError> {
+        if rack.kind != RackKind::Drum || rack.chains.is_empty() {
+            return Err(SessionError::InvalidEdit("expected a populated Drum Rack"));
+        }
+        self.prepare_midi_track(beats, notes, Some(rack))
+    }
+
+    fn prepare_midi_track(
+        self,
+        beats: f64,
+        notes: Vec<SessionNote>,
+        rack: Option<RackState>,
+    ) -> Result<AudioAnalysisEdit, SessionError> {
         if notes.is_empty() || !beats.is_finite() || beats <= 0.0 {
             return Err(SessionError::InvalidEdit(
                 "expected notes within a positive clip length",
@@ -89,9 +111,14 @@ impl AudioClipAnalysis {
         let preview = self.snapshot.build_preview(
             self.stamp,
             |edit| {
-                track_authoring::instrument(edit, 6, None)?;
+                track_authoring::instrument(edit, if rack.is_some() { 4 } else { 6 }, None)?;
                 let index = edit.ids.0.len() - 1;
-                new_track = Some(edit.ids.0[index].id);
+                let track = edit.ids.0[index].id;
+                new_track = Some(track);
+                if let Some(rack) = rack {
+                    let reference = edit.stage_tracked_state(&rack.encode()?)?;
+                    edit.track_mut(track)?["instrument"]["state"] = json!(reference);
+                }
                 edit.insert_clip(
                     index,
                     ClipKind::Midi,

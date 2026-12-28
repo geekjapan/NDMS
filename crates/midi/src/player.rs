@@ -6,7 +6,9 @@ use ndms_transport::TempoMap;
 
 use crate::articulation;
 use crate::clip::{Clock, Placement, Sink};
-use crate::{MAX_BLOCK_EVENTS, MidiError, MidiEvent, MidiTimeline, Scheduled, Track, TrackKind};
+use crate::{
+    MAX_BLOCK_EVENTS, MidiError, MidiEvent, MidiTimeline, Scheduled, SlotContent, Track, TrackKind,
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct SlotRules {
@@ -283,7 +285,7 @@ impl MidiPlayer {
         self.rebind(old, next, replacement, inserted_row, None)
     }
 
-    /// Rebind a graph whose only authored difference is one MIDI slot's length.
+    /// Rebind a graph whose only authored difference is one Session slot's length.
     pub fn rebind_resized_slot(
         &mut self,
         old: &MidiTimeline,
@@ -324,8 +326,11 @@ impl MidiPlayer {
                 let before = &old.tracks[track].slots[index];
                 let after = &next.tracks[track].slots[new_index];
                 let resize = resized_slot == Some((track, before.scene))
-                    && before.midi().is_some()
-                    && after.midi().is_some();
+                    && matches!(
+                        (&before.content, &after.content),
+                        (SlotContent::Midi(_), SlotContent::Midi(_))
+                            | (SlotContent::Audio(_), SlotContent::Audio(_))
+                    );
                 if before.looped() != after.looped()
                     || (before.length() != after.length() && !resize)
                 {
@@ -342,7 +347,7 @@ impl MidiPlayer {
                 let before = &old.tracks[track].slots[*index];
                 let after = &next.tracks[track].slots[new_index];
                 if before.length() != after.length() {
-                    self.resized[track] = true;
+                    self.resized[track] = before.midi().is_some();
                     if before.rules.follow_beats <= 0.0 {
                         *follow_at += after.length() - before.length();
                     }

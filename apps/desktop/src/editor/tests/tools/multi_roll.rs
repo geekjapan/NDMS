@@ -585,6 +585,27 @@ fn the_arrangement_double_click_opens_selected_clips_in_the_dock_and_detached_ed
             .all(|id| *id == egui::ViewportId::ROOT)
     );
     assert!(multi(&detached.platform_output.accesskit_update.unwrap()));
+    app.toggle_palette(&ctx);
+    frame(&mut app, Vec::new(), Modifiers::NONE);
+    frame(
+        &mut app,
+        vec![Event::Text("toggle clip editor track mode".into())],
+        Modifiers::NONE,
+    );
+    frame(&mut app, vec![press(Key::Enter)], Modifiers::NONE);
+    let track_mode = frame(&mut app, Vec::new(), Modifiers::NONE);
+    let tree = track_mode.platform_output.accesskit_update.unwrap();
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Piano roll, 2 clips, 0 notes selected"))
+    );
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Hide reference notes for Other track"))
+    );
+    assert!(app.settings.current.clip_panel.track_mode);
 }
 
 #[test]
@@ -814,4 +835,217 @@ fn changing_the_primary_arrangement_clip_keeps_other_selected_clips_locked() {
         before["tracks"][1]
     );
     roll.undo();
+}
+
+#[test]
+fn track_mode_edits_the_whole_track_and_external_references_are_read_only() {
+    let mut roll = selected_roll(false, false);
+    roll.editor.reference_clips = std::mem::take(&mut roll.editor.tool_clips);
+    let song = Song::read(&roll.session, &roll.assets);
+    let own = track_color(song.tracks[0].color).gamma_multiply(0.8);
+    let ghost = mix(WELL, track_color(song.tracks[1].color), 0.25);
+    let painted = |output: &egui::FullOutput, fill| {
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Rect(note) if note.fill == fill => Some(note.rect),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    assert!(roll.control("Track mode").1.is_empty());
+    let frame = roll.frame(Vec::new()).0;
+    let mut notes = painted(&frame, own);
+    notes.sort_by(|a, b| a.left().total_cmp(&b.left()));
+    assert_eq!(notes.len(), 3);
+    assert_eq!(painted(&frame, ghost).len(), 2);
+    let tree = frame.platform_output.accesskit_update.unwrap();
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Piano roll, 2 clips, 0 notes selected"))
+    );
+    let before = roll.session.document().manifest().clone();
+
+    assert!(
+        roll.control("Hide reference notes for Other track")
+            .1
+            .is_empty()
+    );
+    let hidden = roll.frame(Vec::new()).0;
+    assert!(painted(&hidden, ghost).is_empty());
+    assert_eq!(painted(&hidden, own).len(), 3);
+    roll.control("Show reference notes for Other track");
+    let shown = roll.frame(Vec::new()).0;
+    let references = painted(&shown, ghost);
+    assert_eq!(references.len(), 2);
+    assert!(
+        roll.click(references[0].center(), Modifiers::NONE)
+            .is_empty()
+    );
+    assert!(key(&mut roll, Key::Delete, Modifiers::NONE).is_empty());
+    assert_eq!(roll.session.document().manifest(), &before);
+
+    let seam = notes[1].center();
+    let beat = (notes[1].left() - notes[0].left()) / 3.0;
+    let after_seam = seam + vec2(beat, 0.0);
+    let original = roll.ids(0)[1];
+    let commands = roll.stroke(&[seam, after_seam]);
+    roll.apply(&commands);
+    assert_eq!(roll.ids(1)[0], original);
+    assert_eq!(roll.notes(1)[0]["start"], 0.5);
+    assert_eq!(
+        roll.session.document().manifest()["tracks"][1],
+        before["tracks"][1]
+    );
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+
+    assert!(
+        roll.button(seam, PointerButton::Primary, true, Modifiers::NONE)
+            .is_empty()
+    );
+    assert!(
+        roll.frame(vec![Event::PointerMoved(after_seam)])
+            .1
+            .is_empty()
+    );
+    let stamp = roll.session.stamp();
+    assert!(roll.editor.piano_preview(stamp).is_some());
+    roll.session
+        .apply(
+            stamp,
+            &[Command::CreateMidiClip {
+                track: roll.selection.track,
+                start_beat: 14.0,
+                length_beats: 2.0,
+            }],
+        )
+        .unwrap();
+    assert!(
+        roll.button(after_seam, PointerButton::Primary, false, Modifiers::NONE)
+            .is_empty()
+    );
+    assert!(roll.editor.piano_preview(roll.session.stamp()).is_none());
+    assert_eq!(roll.ids(0)[1], original);
+    let tree = roll
+        .frame(Vec::new())
+        .0
+        .platform_output
+        .accesskit_update
+        .unwrap();
+    assert!(tree.nodes.iter().any(|(_, node)| {
+        node.label()
+            .is_some_and(|label| label.starts_with("Piano roll, 3 clips"))
+    }));
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+    roll.control("Lanes");
+    let with_velocity = roll.frame(Vec::new()).0;
+    let marker_count = |output: &egui::FullOutput| {
+        output
+            .shapes
+            .iter()
+            .filter(|shape| matches!(&shape.shape, Shape::Circle(marker) if marker.fill == ghost))
+            .count()
+    };
+    assert_eq!(marker_count(&with_velocity), 2);
+    roll.control("Hide reference notes for Other track");
+    assert_eq!(marker_count(&roll.frame(Vec::new()).0), 0);
+    roll.control("Lanes");
+
+    roll.control("+");
+    roll.control("+");
+    let before_focus = roll
+        .frame(Vec::new())
+        .0
+        .platform_output
+        .accesskit_update
+        .unwrap();
+    let shows = |tree: &TreeUpdate, name| {
+        tree.nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some(name))
+    };
+    assert!(!shows(&before_focus, "Repeat"));
+    roll.selection.clip = Some(1);
+    let with_focus = roll
+        .frame(Vec::new())
+        .0
+        .platform_output
+        .accesskit_update
+        .unwrap();
+    assert!(shows(&with_focus, "Repeat"));
+
+    roll.selection = Selection {
+        track: song.tracks[1].id,
+        clip: Some(0),
+    };
+    let other_track = roll
+        .frame(Vec::new())
+        .0
+        .platform_output
+        .accesskit_update
+        .unwrap();
+    assert!(shows(&other_track, "Second"));
+    assert!(shows(&other_track, "Untouched"));
+}
+
+#[test]
+fn track_mode_preference_round_trip_and_one_clip_use_the_arrangement_axis() {
+    let mut roll = selected_roll(false, false);
+    roll.editor.tool_clips.clear();
+    roll.selection = Selection {
+        track: roll.session.track_id(1).unwrap(),
+        clip: Some(0),
+    };
+    let untouched = roll
+        .session
+        .clip_id(roll.selection.track, ClipKind::Midi, 1)
+        .unwrap();
+    roll.apply(&[Command::DeleteClip { clip: untouched }]);
+    assert!(roll.control("Track mode").1.is_empty());
+    let preferences = serde_json::to_string(&roll.editor.clip_panel).unwrap();
+    roll.editor = Editor::default();
+    roll.editor.clip_panel = serde_json::from_str(&preferences).unwrap();
+
+    let output = roll.frame(Vec::new()).0;
+    let tree = output.platform_output.accesskit_update.unwrap();
+    let grid = tree
+        .nodes
+        .iter()
+        .find_map(|(_, node)| {
+            node.label()?
+                .starts_with("Piano roll, 1 clips")
+                .then(|| node.bounds())?
+        })
+        .expect("Track mode keeps the clip strip and arrangement axis for one clip");
+    let color = Song::read(&roll.session, &roll.assets).tracks[1].color;
+    let first = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            Shape::Rect(rect) if rect.fill == track_color(color).gamma_multiply(0.8) => {
+                Some(rect.rect)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let span = grid.x1 as f32 - (grid.x0 as f32 + PIANO_GUTTER);
+    let offset = (first.left() - grid.x0 as f32 - PIANO_GUTTER) / span;
+    assert!((offset - 8.25 / 11.0).abs() < 0.01);
+    roll.control("Clip mode");
+    let tree = roll
+        .frame(Vec::new())
+        .0
+        .platform_output
+        .accesskit_update
+        .unwrap();
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Piano roll"))
+    );
 }

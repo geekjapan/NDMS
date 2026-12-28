@@ -96,7 +96,9 @@ pub use session_scenes::{
     SessionLandingRule, SessionScenePatch, SessionSlotPatch, SessionTakeLength,
     SessionTimeSignature,
 };
-pub use studio::{CvLinkIdentity, CvOwner};
+pub use studio::{
+    CvDevice, CvEdit, CvInput, CvLinkIdentity, CvOwner, CvParameter, CvRouteRef, CvRouteSource,
+};
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;

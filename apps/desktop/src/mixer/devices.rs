@@ -34,30 +34,64 @@ pub(super) fn show(
             input.device = Some((track.id, None));
         }
     };
-    let mut row = |ui: &mut Ui, (id, caption, bypassed): (DeviceId, String, bool)| {
+    let mut row = |ui: &mut Ui, stage, (id, caption, bypassed): (DeviceId, String, bool)| {
         let label = format!("{} on {}", caption, track.title);
         let help = if bypassed {
             format!("{label} · Bypassed")
         } else {
-            label
+            label.clone()
         };
         let row_id = ("mixer-device-row", ui.layer_id(), id);
         ui.scope_builder(egui::UiBuilder::new().id(row_id), |ui| {
-            let text = secondary(caption).color(if bypassed { MUTED } else { INK });
-            let response = ui
-                .add_sized([width, height], egui::Button::new(text).truncate())
-                .on_hover_text(&help);
-            response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), &help)
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let mut name_width = width;
+                if stage != DeviceKind::Instrument {
+                    let stamp = session.stamp();
+                    ui.push_id((stamp.generation, stamp.revision), |ui| {
+                        let enabled = !bypassed;
+                        let caption = if enabled {
+                            format!("Bypass {label}")
+                        } else {
+                            format!("Enable {label}")
+                        };
+                        let label = format!("Enable {label}");
+                        let switch = ui
+                            .add_sized([18.0, height], state_button("⏻", enabled, GREEN))
+                            .on_hover_text(caption);
+                        switch.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::Checkbox,
+                                switch.enabled(),
+                                enabled,
+                                &label,
+                            )
+                        });
+                        if project_focus(ui, switch).clicked() {
+                            input.commands.push(Command::SetDeviceBypass {
+                                device: id,
+                                bypassed: enabled,
+                            });
+                        }
+                    });
+                    name_width -= 20.0;
+                }
+                let text = secondary(caption).color(if bypassed { MUTED } else { INK });
+                let response = ui
+                    .add_sized([name_width, height], egui::Button::new(text).truncate())
+                    .on_hover_text(&help);
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), &help)
+                });
+                if project_focus(ui, response).clicked() {
+                    input.device = Some((track.id, Some(id)));
+                }
             });
-            if project_focus(ui, response).clicked() {
-                input.device = Some((track.id, Some(id)));
-            }
         });
     };
     if compact {
         if let Some(first) = chain_rows(session, track.id, route, DeviceKind::Audio).next() {
-            row(ui, first);
+            row(ui, DeviceKind::Audio, first);
         } else {
             add(ui, input);
         }
@@ -69,15 +103,17 @@ pub(super) fn show(
         };
         let mut rows = stages
             .iter()
-            .flat_map(|&stage| chain_rows(session, track.id, route, stage))
+            .flat_map(|&stage| {
+                chain_rows(session, track.id, route, stage).map(move |row| (stage, row))
+            })
             .peekable();
         if rows.peek().is_some() {
             egui::ScrollArea::vertical()
                 .max_height(3.0 * height + 2.0 * ui.spacing().item_spacing.y)
                 .id_salt("device-rows")
                 .show(ui, |ui| {
-                    for device in rows {
-                        row(ui, device);
+                    for (stage, device) in rows {
+                        row(ui, stage, device);
                     }
                 });
         }

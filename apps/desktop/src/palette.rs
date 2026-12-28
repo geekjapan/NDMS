@@ -27,6 +27,8 @@ enum PaletteCommand {
     TapTempo,
     RetryTake,
     ToggleAutomationMode,
+    ToggleClipTrackMode,
+    EditSelectedClips,
 }
 
 enum ResultItem<'a> {
@@ -159,6 +161,14 @@ impl Desktop {
         }
         let can_edit = !self.recording.busy();
         let language = self.settings.preview().language;
+        let workspace = self.workspace.as_ref().expect("palette requires a project");
+        let arrangement = self.view == crate::View::Arrangement;
+        let midi_selection = Editor::palette_target(
+            &workspace.session,
+            &workspace.song,
+            workspace.arrangement.selection,
+        )
+        .is_some();
         let commands = [
             ResultItem::Command {
                 command: PaletteCommand::TapTempo,
@@ -184,9 +194,29 @@ impl Desktop {
                 enabled: true,
                 shortcut: self.settings.current.label(ctx, Shortcut::AutomationMode),
             },
+            ResultItem::Command {
+                command: PaletteCommand::ToggleClipTrackMode,
+                name: language.text("Toggle clip editor track mode"),
+                category: "Piano roll",
+                aliases: "Track mode whole track all clips every clip piano roll",
+                enabled: arrangement,
+                shortcut: String::new(),
+            },
+            ResultItem::Command {
+                command: PaletteCommand::EditSelectedClips,
+                name: language.text("Edit selected clips together"),
+                category: "Piano roll",
+                aliases: "Multi clip editing arrangement selected MIDI clips",
+                enabled: arrangement
+                    && midi_selection
+                    && !workspace
+                        .arrangement
+                        .additional_midi_selections(&workspace.session, &workspace.song)
+                        .is_empty(),
+                shortcut: String::new(),
+            },
         ];
         let palette = self.palette.as_mut().expect("checked open palette");
-        let workspace = self.workspace.as_ref().expect("palette requires a project");
         if workspace.session.stamp().generation != palette.generation {
             self.toggle_palette(ctx);
             return;
@@ -277,7 +307,7 @@ impl Palette {
         ui: &mut Ui,
         tools: &[PaletteTool],
         workspace: Option<&Workspace>,
-        commands: [ResultItem<'_>; 3],
+        commands: [ResultItem<'_>; 5],
     ) -> Option<Action> {
         let (up, down, enter, enter_press) = ui.input_mut(|input| {
             let enter_press = input.events.iter().any(|event| {
@@ -396,6 +426,10 @@ impl Palette {
                     PaletteCommand::TapTempo => Action::TapTempo(ui.input(|input| input.time)),
                     PaletteCommand::RetryTake => Action::Recording(RecordingAction::RetryTake),
                     PaletteCommand::ToggleAutomationMode => Action::ToggleAutomationMode,
+                    PaletteCommand::ToggleClipTrackMode => Action::ToggleClipTrackMode,
+                    PaletteCommand::EditSelectedClips => Action::ShowSelectionDetail(
+                        crate::arrangement::SelectionDetail::OpenSelectedMidi,
+                    ),
                 })
             }
             ResultItem::Command { .. } => None,

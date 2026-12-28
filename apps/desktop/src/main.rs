@@ -266,6 +266,7 @@ enum Action {
     Recording(record::RecordingAction),
     OpenScripts,
     TogglePalette,
+    ToggleClipTrackMode,
     RunPaletteTool(scripting::ScriptAction),
     OpenPaletteTransform(ndms_session::Stamp, ndms_session::ClipId, &'static str),
     Script(scripting::ScriptAction),
@@ -274,6 +275,8 @@ enum Action {
     Seek(f64),
     TapTempo(f64),
     ToggleMetronome,
+    ToggleFollowPlayhead,
+    ShowPlayhead,
     ToggleAutomationMode,
     MetronomePreset {
         stamp: ndms_session::Stamp,
@@ -1781,7 +1784,7 @@ impl Desktop {
     }
 
     fn show_selection_detail(&mut self, detail: arrangement::SelectionDetail, ctx: &Context) {
-        let explicit = matches!(detail, arrangement::SelectionDetail::Open);
+        let explicit = !matches!(detail, arrangement::SelectionDetail::Follow);
         if !explicit && !self.settings.current.open_detail_on_select {
             return;
         }
@@ -1794,6 +1797,24 @@ impl Desktop {
         if selection.clip.is_some() {
             if explicit {
                 workspace.editor.select_detail_tab(false);
+                let together = matches!(detail, arrangement::SelectionDetail::OpenSelectedMidi);
+                if together {
+                    self.settings.current.clip_panel.track_mode = false;
+                }
+                if !self.settings.current.clip_panel.track_mode {
+                    let additional = workspace
+                        .arrangement
+                        .additional_midi_selections(&workspace.session, &workspace.song);
+                    if let Some(id) = editor::Editor::palette_target(
+                        &workspace.session,
+                        &workspace.song,
+                        Some(selection),
+                    ) {
+                        workspace
+                            .editor
+                            .open_arrangement_clips((id, selection), additional);
+                    }
+                }
             }
             self.editor_visible = true;
             self.devices_detail_visible = false;
@@ -2127,6 +2148,15 @@ impl Desktop {
             Action::Recording(action) => self.recording_action(action, ctx),
             Action::OpenScripts => self.scripts_visible = true,
             Action::TogglePalette => self.toggle_palette(ctx),
+            Action::ToggleClipTrackMode => {
+                self.settings.current.clip_panel.track_mode =
+                    !self.settings.current.clip_panel.track_mode;
+                if let Some(workspace) = &mut self.workspace {
+                    workspace.editor.tool_clips.clear();
+                    workspace.editor.cancel_gestures();
+                }
+                ctx.request_repaint();
+            }
             Action::OpenPaletteTransform(stamp, clip, name) => {
                 self.open_palette_transform(stamp, clip, name, ctx);
             }
@@ -2195,6 +2225,20 @@ impl Desktop {
                     )
                 {
                     self.error("Could not start playback", error);
+                }
+            }
+            Action::ToggleFollowPlayhead => {
+                if let Some(workspace) = &mut self.workspace {
+                    workspace.arrangement.toggle_follow();
+                    ctx.request_repaint();
+                }
+            }
+            Action::ShowPlayhead => {
+                if self.arrangement_visible()
+                    && let Some(workspace) = &mut self.workspace
+                {
+                    workspace.arrangement.show_playhead();
+                    ctx.request_repaint();
                 }
             }
             Action::Stop => self.playback.stop(),
@@ -2329,6 +2373,16 @@ impl Desktop {
                     });
                     if !accepted {
                         self.reject_duplicate(&commands);
+                    } else if let [Command::SetSessionSlotLength { track, scene, .. }] =
+                        commands.as_slice()
+                        && let Some(workspace) = &self.workspace
+                    {
+                        self.studio.keep_slot_selection_after_resize(
+                            stamp,
+                            workspace.session.stamp(),
+                            *track,
+                            *scene,
+                        );
                     } else if let [Command::GroupReservedTracks { reservation, .. }] =
                         commands.as_slice()
                         && let Some(workspace) = &mut self.workspace
@@ -2979,6 +3033,7 @@ impl Desktop {
             self.browser.handle_shortcuts(ctx, shortcuts);
         }
         let browser_focused = browser_visible && self.browser.files_have_focus(ctx);
+        let arrangement_visible = self.arrangement_visible();
         let track_headers_focused = self.view == View::Arrangement
             && self
                 .workspace
@@ -3026,6 +3081,14 @@ impl Desktop {
                 }
             }
             if let Some(workspace) = &mut self.workspace {
+                if arrangement_visible
+                    && !popup_open
+                    && input.focused
+                    && !input.events.contains(&Event::WindowFocused(false))
+                    && shortcuts.consume(input, ShowPlayhead)
+                {
+                    actions.push(Action::ShowPlayhead);
+                }
                 if !popup_open
                     && input.focused
                     && !input.events.contains(&Event::WindowFocused(false))

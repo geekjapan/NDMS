@@ -15,6 +15,7 @@ pub(crate) enum Side {
 #[serde(default)]
 pub(crate) struct Preferences {
     pub(super) midi: Panel,
+    pub(crate) track_mode: bool,
     pub(super) audio: Panel,
 }
 
@@ -22,6 +23,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             midi: Panel::new(Section::Notes),
+            track_mode: false,
             audio: Panel::new(Section::Clip),
         }
     }

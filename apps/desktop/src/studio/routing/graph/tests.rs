@@ -10,6 +10,8 @@ use serde_json::json;
 use crate::settings::Language;
 use crate::studio::{StudioInput, StudioState};
 
+mod cv;
+mod scope;
 mod search;
 mod track;
 
@@ -38,7 +40,7 @@ impl Surface {
         crate::theme::install_offscreen(&ctx, false);
         ctx.enable_accesskit();
         let selected = session.track_id(0);
-        let (_, output) = frame(&ctx, &mut studio, session, selected, vec![]);
+        let (_, output) = frame(&ctx, &mut studio, session, selected, None, vec![]);
         let mut surface = Self {
             ctx,
             tree: output.platform_output.accesskit_update.unwrap(),
@@ -54,7 +56,23 @@ impl Surface {
     }
 
     fn frame(&mut self, session: &ProjectSession, events: Vec<egui::Event>) -> StudioInput {
-        let (input, output) = frame(&self.ctx, &mut self.studio, session, self.selected, events);
+        self.frame_with_cv(session, None, events)
+    }
+
+    fn frame_with_cv(
+        &mut self,
+        session: &ProjectSession,
+        cv: Option<crate::playback::cv_monitors::CvReadback<'_>>,
+        events: Vec<egui::Event>,
+    ) -> StudioInput {
+        let (input, output) = frame(
+            &self.ctx,
+            &mut self.studio,
+            session,
+            self.selected,
+            cv,
+            events,
+        );
         self.tree = output.platform_output.accesskit_update.unwrap();
         self.shapes = output.shapes;
         input
@@ -119,6 +137,7 @@ fn frame(
     studio: &mut StudioState,
     session: &ProjectSession,
     selected: Option<ndms_session::TrackId>,
+    cv: Option<crate::playback::cv_monitors::CvReadback<'_>>,
     events: Vec<egui::Event>,
 ) -> (StudioInput, egui::FullOutput) {
     let mut input = StudioInput::default();
@@ -133,7 +152,7 @@ fn frame(
         },
         |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                input = studio.show_modular(ui, session, selected, None, Language::English);
+                input = studio.show_modular(ui, session, selected, None, Language::English, cv);
             });
         },
     );

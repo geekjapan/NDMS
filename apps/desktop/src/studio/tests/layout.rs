@@ -41,6 +41,14 @@ impl SessionView {
     }
 
     fn frame(&mut self, events: Vec<egui::Event>) -> (StudioInput, accesskit::TreeUpdate) {
+        self.frame_modified(events, egui::Modifiers::NONE)
+    }
+
+    fn frame_modified(
+        &mut self,
+        events: Vec<egui::Event>,
+        modifiers: egui::Modifiers,
+    ) -> (StudioInput, accesskit::TreeUpdate) {
         let mut result = StudioInput::default();
         let output = self.context.run(
             egui::RawInput {
@@ -49,6 +57,7 @@ impl SessionView {
                     egui::vec2(self.width, 520.0),
                 )),
                 events,
+                modifiers,
                 ..Default::default()
             },
             |context| {
@@ -395,4 +404,218 @@ fn f2112_right_session_headers_keep_narrow_tracks_and_launch_controls_reachable(
         .bounds()
         .unwrap();
     assert!(header.y1 <= launch.y0 && header.x1 > launch.x0 && header.x0 < launch.x1);
+}
+
+fn length_view() -> (SessionView, TrackId) {
+    let mut view = SessionView::new(350., session());
+    view.preferences.session_inspector = true;
+    view.runtime.launch.as_mut().unwrap().meter_numerator = Some(6);
+    let track = view.session.track_id(0).unwrap();
+    view.studio.select_slot(view.session.stamp(), track, 0);
+    (view, track)
+}
+
+fn length_pointer(pos: egui::Pos2, pressed: bool, modifiers: egui::Modifiers) -> Vec<egui::Event> {
+    vec![
+        egui::Event::PointerMoved(pos),
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        },
+    ]
+}
+
+fn length_position(view: &mut SessionView, label: &str) -> egui::Pos2 {
+    let (_, tree) = view.frame(vec![]);
+    let bounds = control(&tree, label).1.bounds().unwrap();
+    assert!(bounds.x0 >= 0. && bounds.x1 <= f64::from(view.width));
+    egui::pos2(
+        ((bounds.x0 + bounds.x1) / 2.) as f32,
+        ((bounds.y0 + bounds.y1) / 2.) as f32,
+    )
+}
+
+fn apply_length(view: &mut SessionView, track: TrackId, input: StudioInput, length: f64) {
+    assert!(input.playback.is_none());
+    assert_eq!(
+        input.commands,
+        [Command::SetSessionSlotLength {
+            track,
+            scene: 0,
+            length_beats: length
+        }]
+    );
+    let before = view.session.stamp();
+    let after = view.session.apply_manual(before, &input.commands).unwrap();
+    view.studio
+        .keep_slot_selection_after_resize(before, after, track, 0);
+    assert_eq!(
+        view.studio.session_selection(&view.session),
+        Some(SessionSelection::Slot { track, scene: 0 })
+    );
+}
+
+#[test]
+fn session_inspector_length_drags_in_beats_and_shift_sixteenths_with_one_undo_each() {
+    let (mut view, track) = length_view();
+    let original = view.session.document().manifest()["tracks"][0]["sessionSlots"][0].clone();
+    for (label, modifier, expected) in [
+        ("Length · 0.4.0", egui::Modifiers::NONE, 6.),
+        ("Length · 1.0.0", egui::Modifiers::SHIFT, 6.5),
+    ] {
+        let from = length_position(&mut view, label);
+        assert!(
+            view.frame_modified(length_pointer(from, true, modifier), modifier)
+                .0
+                .commands
+                .is_empty()
+        );
+        let to = from - egui::vec2(0., 12.);
+        assert!(
+            view.frame_modified(vec![egui::Event::PointerMoved(to)], modifier)
+                .0
+                .commands
+                .is_empty()
+        );
+        let input = view
+            .frame(length_pointer(to, false, egui::Modifiers::NONE))
+            .0;
+        apply_length(&mut view, track, input, expected);
+        let mut changed = original.clone();
+        changed["lengthBeats"] = json!(expected);
+        assert_eq!(
+            view.session.document().manifest()["tracks"][0]["sessionSlots"][0],
+            changed
+        );
+    }
+    view.session.undo(view.session.stamp()).unwrap();
+    assert_eq!(
+        view.session.document().manifest()["tracks"][0]["sessionSlots"][0]["lengthBeats"],
+        6.
+    );
+    view.session.undo(view.session.stamp()).unwrap();
+    assert_eq!(
+        view.session.document().manifest()["tracks"][0]["sessionSlots"][0],
+        original
+    );
+}
+
+#[test]
+fn session_inspector_length_accepts_keyboard_musical_input_and_uses_current_meter_presets() {
+    let (mut view, track) = length_view();
+    view.focus("Length · 0.4.0");
+    assert!(view.key(egui::Key::Enter).commands.is_empty());
+    assert!(
+        view.frame(vec![egui::Event::Text("2.1.2".into())])
+            .0
+            .commands
+            .is_empty()
+    );
+    let input = view.key(egui::Key::Enter);
+    apply_length(&mut view, track, input, 13.5);
+
+    let pos = length_position(&mut view, "Length · 2.1.2");
+    let alt = egui::Modifiers::ALT;
+    view.frame_modified(length_pointer(pos, true, alt), alt);
+    view.frame_modified(length_pointer(pos, false, alt), alt);
+    view.frame(vec![egui::Event::Text("0:2:1".into())]);
+    let input = view.key(egui::Key::Enter);
+    apply_length(&mut view, track, input, 2.25);
+
+    view.focus("Length · 0.2.1");
+    view.key(egui::Key::Enter);
+    view.frame(vec![egui::Event::Text("256.0.1".into())]);
+    assert!(view.key(egui::Key::Enter).commands.is_empty());
+    length_position(&mut view, "Length · 0.2.1");
+
+    let menu = length_position(&mut view, "Length presets");
+    view.frame(length_pointer(menu, true, egui::Modifiers::NONE));
+    view.frame(length_pointer(menu, false, egui::Modifiers::NONE));
+    let input = view.click("64 bars");
+    apply_length(&mut view, track, input, 384.);
+}
+
+#[test]
+fn session_inspector_length_discards_stale_input_on_revision_and_meter_changes() {
+    let (mut view, track) = length_view();
+    for replace in [false, true] {
+        view.focus("Length · 0.4.0");
+        view.key(egui::Key::Enter);
+        view.frame(vec![egui::Event::Text("3.1.0".into())]);
+        let before = view.session.stamp();
+        if replace {
+            let document = view.session.document().clone();
+            let mut manifest = document.manifest().clone();
+            manifest["tracks"][0]["sessionSlots"][0] =
+                json!({"scene": 0, "name": "Replacement", "lengthBeats": 8.});
+            view.session
+                .replace(document.with_manifest(manifest).unwrap());
+            let track = view.session.track_id(0).unwrap();
+            view.studio.select_slot(view.session.stamp(), track, 0);
+        } else {
+            view.runtime.launch.as_mut().unwrap().meter_numerator = Some(4);
+        }
+        let input = view.key(egui::Key::Enter);
+        assert!(input.commands.is_empty());
+        assert!(input.playback.is_none());
+        let length =
+            &view.session.document().manifest()["tracks"][0]["sessionSlots"][0]["lengthBeats"];
+        view.runtime.launch.as_mut().unwrap().meter_numerator = Some(6);
+        if replace {
+            assert_ne!(view.session.stamp().generation, before.generation);
+            assert_eq!(*length, 8.);
+        } else {
+            assert!(length.is_null());
+            assert_eq!(
+                view.studio.session_selection(&view.session),
+                Some(SessionSelection::Slot { track, scene: 0 })
+            );
+        }
+    }
+}
+
+#[test]
+fn session_inspector_length_double_click_edits_audio_without_rewriting_the_source() {
+    let (mut view, _) = length_view();
+    view.preferences.session_grid = Across;
+    let track = view.session.track_id(1).unwrap();
+    view.studio.select_slot(view.session.stamp(), track, 1);
+    let pos = length_position(&mut view, "Length · 0.4.0");
+    for pressed in [true, false, true, false] {
+        let input = view
+            .frame(length_pointer(pos, pressed, egui::Modifiers::NONE))
+            .0;
+        assert!(input.commands.is_empty());
+        assert!(input.playback.is_none());
+    }
+    view.frame(vec![egui::Event::Text("2".into())]);
+    let input = view.key(egui::Key::Enter);
+    assert_eq!(
+        input.commands,
+        [Command::SetSessionSlotLength {
+            track,
+            scene: 1,
+            length_beats: 12.
+        }]
+    );
+    assert!(input.playback.is_none());
+
+    let before = view.session.document().manifest()["tracks"][1]["sessionSlots"][0].clone();
+    view.session
+        .apply_manual(view.session.stamp(), &input.commands)
+        .unwrap();
+    let mut expected = before.clone();
+    expected["lengthBeats"] = json!(12.);
+    assert_eq!(
+        view.session.document().manifest()["tracks"][1]["sessionSlots"][0],
+        expected
+    );
+
+    view.session.undo(view.session.stamp()).unwrap();
+    assert_eq!(
+        view.session.document().manifest()["tracks"][1]["sessionSlots"][0],
+        before
+    );
 }

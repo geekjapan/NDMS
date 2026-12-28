@@ -10,6 +10,7 @@ use crate::Desktop;
 
 use super::{
     AnalysisPanel, Completed, Task,
+    clip_drums::{DrumMidiMode, convert_drums_or_slices},
     clip_midi::{MidiMode, transcribe_clip},
     clip_stems::separate_clip,
     jobs::Operation,
@@ -19,20 +20,22 @@ use super::{
 #[derive(Clone, Copy)]
 pub(crate) enum ClipAnalysis {
     Midi(MidiMode),
+    DrumMidi(DrumMidiMode),
     Stems,
 }
 
 impl ClipAnalysis {
-    fn operation(self) -> Operation {
+    fn operation(self) -> Option<Operation> {
         match self {
-            Self::Midi(_) => Operation::Transcription,
-            Self::Stems => Operation::Separation,
+            Self::Midi(_) => Some(Operation::Transcription),
+            Self::DrumMidi(_) => None,
+            Self::Stems => Some(Operation::Separation),
         }
     }
 
     fn error_title(self) -> &'static str {
         match self {
-            Self::Midi(_) => "Could not convert audio to MIDI",
+            Self::Midi(_) | Self::DrumMidi(_) => "Could not convert audio to MIDI",
             Self::Stems => "Could not separate stems",
         }
     }
@@ -40,6 +43,7 @@ impl ClipAnalysis {
     fn stale_message(self) -> &'static str {
         match self {
             Self::Midi(_) => "The project changed while transcribing the audio clip.",
+            Self::DrumMidi(_) => "The project changed while converting the audio clip.",
             Self::Stems => "The project changed while separating the audio clip.",
         }
     }
@@ -72,24 +76,29 @@ impl Desktop {
                 return;
             }
         };
-        let operation = kind.operation();
-        let model = operation.model().expect("clip analysis requires a model");
-        let Some(folder) = self.analysis.local_model_folder(model) else {
-            if self.analysis.operation != operation {
-                self.analysis.operation = operation;
-                self.analysis.output = None;
-                self.analysis.saved = None;
-            }
-            self.analysis_visible = true;
-            self.status(match kind {
-                ClipAnalysis::Midi(_) => "Select a folder with the pinned Basic Pitch model and runtime.",
-                ClipAnalysis::Stems => "Select a folder with the pinned HTDemucs model and runtime, then retry from the clip menu.",
-            });
-            return;
+        let folder = if let Some(operation) = kind.operation() {
+            let model = operation.model().expect("model-backed clip analysis");
+            let Some(folder) = self.analysis.local_model_folder(model) else {
+                if self.analysis.operation != operation {
+                    self.analysis.operation = operation;
+                    self.analysis.output = None;
+                    self.analysis.saved = None;
+                }
+                self.analysis_visible = true;
+                self.status(match kind {
+                    ClipAnalysis::Midi(_) => "Select a folder with the pinned Basic Pitch model and runtime.",
+                    ClipAnalysis::Stems => "Select a folder with the pinned HTDemucs model and runtime, then retry from the clip menu.",
+                    ClipAnalysis::DrumMidi(_) => unreachable!("drum conversion has no model"),
+                });
+                return;
+            };
+            Some(folder)
+        } else {
+            None
         };
         let tempo = match kind {
-            ClipAnalysis::Midi(mode) => match session.playback_tempo() {
-                Ok(tempo) => Some((mode, tempo)),
+            ClipAnalysis::Midi(_) | ClipAnalysis::DrumMidi(_) => match session.playback_tempo() {
+                Ok(tempo) => Some(tempo),
                 Err(error) => {
                     self.error(kind.error_title(), error);
                     return;
@@ -98,9 +107,17 @@ impl Desktop {
             ClipAnalysis::Stems => None,
         };
         self.analysis.start(ctx, Task::Clip(kind), move |job| {
-            let result = match tempo {
-                Some((mode, tempo)) => transcribe_clip(source, tempo, mode, &folder, job),
-                None => separate_clip(source, &folder, job).map_err(ClipError::analysis),
+            let result = match (kind, tempo, folder) {
+                (ClipAnalysis::Midi(mode), Some(tempo), Some(folder)) => {
+                    transcribe_clip(source, tempo, mode, &folder, job)
+                }
+                (ClipAnalysis::DrumMidi(mode), Some(tempo), None) => {
+                    convert_drums_or_slices(source, tempo, mode, job)
+                }
+                (ClipAnalysis::Stems, None, Some(folder)) => {
+                    separate_clip(source, &folder, job).map_err(ClipError::analysis)
+                }
+                _ => unreachable!("clip analysis has its required inputs"),
             };
             match result {
                 Ok(edit) => Ok(Completed::Clip(Box::new(edit))),
@@ -141,7 +158,15 @@ impl Desktop {
                         .arrangement
                         .select_placed(std::iter::once((track, 0, id)), true);
                 }
-                self.status(format!("Converted {notes} notes to a new MIDI track."));
+                self.status(match kind {
+                    ClipAnalysis::DrumMidi(DrumMidiMode::Drums) => {
+                        format!("Converted {notes} hits to a new Drum Rack track.")
+                    }
+                    ClipAnalysis::DrumMidi(DrumMidiMode::Slice) => {
+                        format!("Created a Drum Rack track with {notes} slices.")
+                    }
+                    _ => format!("Converted {notes} notes to a new MIDI track."),
+                });
             }
             Ok(AudioAnalysisReceipt::Stems { group, .. }) => {
                 self.revision_changed(ctx);

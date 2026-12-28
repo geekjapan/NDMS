@@ -38,9 +38,9 @@ pub(super) fn transcribe_clip(
     input.prepare_edit(source, mode, notes, job)
 }
 
-struct MidiInput {
-    audio: Audio,
-    beats: f64,
+pub(super) struct MidiInput {
+    pub(super) audio: Audio,
+    pub(super) beats: f64,
     frame_zero: f64,
     range: Range<f64>,
     reverse: bool,
@@ -61,7 +61,7 @@ enum ClipClock {
 }
 
 impl MidiInput {
-    fn read(
+    pub(super) fn read(
         source: &AudioClipAnalysis,
         tempo: TempoMap,
         job: &mut Job<'_>,
@@ -130,7 +130,7 @@ impl MidiInput {
         })
     }
 
-    fn beat_at(&self, seconds: f64) -> f64 {
+    pub(super) fn beat_at(&self, seconds: f64) -> f64 {
         let distance = seconds * f64::from(self.audio.sample_rate);
         let frame = if self.reverse {
             self.frame_zero - distance

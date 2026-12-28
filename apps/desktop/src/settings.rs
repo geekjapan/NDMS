@@ -44,6 +44,8 @@ pub enum Shortcut {
     RetryTake,
     Metronome,
     Loop,
+    #[serde(rename = "view.showPlayhead")]
+    ShowPlayhead,
     #[serde(rename = "transport.loopRecordMode")]
     LoopRecordMode,
     ZoomOut,
@@ -217,6 +219,11 @@ const COMMANDS: &[(Shortcut, &str, KeyboardShortcut)] = &[
         Loop,
         "Loop",
         KeyboardShortcut::new(Modifiers::COMMAND, Key::L),
+    ),
+    (
+        ShowPlayhead,
+        "Show playhead",
+        KeyboardShortcut::new(Modifiers::NONE, Key::P),
     ),
     (
         LoopRecordMode,
@@ -700,6 +707,9 @@ impl Language {
             "Return" => "リターン",
             "Recent" => "最近追加した楽器",
             "Follow" => "追従",
+            "Follow paused" => "追従を一時停止中",
+            "Show playhead" => "再生ヘッドを表示",
+            "Resume following the playhead" => "再生ヘッドの追従を再開",
             "Fit" => "全体表示",
             "Fit project to timeline" => "タイムラインにプロジェクト全体を表示",
             "No tracks in this project" => "このプロジェクトにはトラックがありません",
@@ -1253,6 +1263,7 @@ impl Preferences {
                         | GroupTracks
                         | UngroupTracks
                         | Loop
+                        | ShowPlayhead
                         | LoopRecordMode
                         | Play
                         | Stop

@@ -21,6 +21,8 @@ use super::{
 
 use super::authoring::Target;
 
+mod slot_length;
+
 const EDIT_WIDTH: f32 = 27.0;
 const EDIT_GAP: f32 = 4.0;
 const CUE_WIDTH: f32 = 22.0;
@@ -252,6 +254,14 @@ impl SessionGrid {
         playable
     }
 
+    fn slot_meter(&self, launch: Option<&StudioLaunch>) -> slot_length::Meter {
+        slot_length::Meter(
+            launch
+                .and_then(|launch| launch.meter_numerator)
+                .unwrap_or(self.meter_numerator),
+        )
+    }
+
     pub(super) fn show(
         &self,
         ui: &mut Ui,
@@ -271,6 +281,12 @@ impl SessionGrid {
         let tr = |s: &'static str| language.text(s);
         let mut input = StudioInput::default();
         let launch = runtime.launch.as_ref().ok();
+        let meter = self.slot_meter(launch);
+        let length_state = ui.make_persistent_id("session-slot-length");
+        let mut length_edit = ui.data_mut(|data| {
+            data.get_temp_mut_or_default::<Option<slot_length::State>>(length_state)
+                .take()
+        });
         theme::panel(PANEL, 10, 7).show(ui, |ui| {
             let compact = ui.available_width() < 860.0;
             ui.horizontal_wrapped(|ui| {
@@ -450,6 +466,37 @@ impl SessionGrid {
                         _ => tr("Select a scene or slot to inspect.").into(),
                     };
                     ui.add(Label::new(theme::secondary(title)).truncate());
+                    if let Some(Target::Slot { track, scene }) = selected
+                        && let Some(slot) = self.tracks.iter().find_map(|column| {
+                            (column.id == track && column.kind.editable())
+                                .then(|| column.slots.get(&scene))
+                                .flatten()
+                        })
+                    {
+                        let next = ui
+                            .horizontal(|ui| {
+                                ui.push_id((stamp.revision, track, scene, meter.0), |ui| {
+                                    slot_length::show(
+                                        ui,
+                                        length_state,
+                                        length_edit.take(),
+                                        (stamp, track, scene, meter),
+                                        slot.length,
+                                        !runtime.session_recording,
+                                        language,
+                                    )
+                                })
+                                .inner
+                            })
+                            .inner;
+                        if let Some(length_beats) = next {
+                            input.commands.push(Command::SetSessionSlotLength {
+                                track,
+                                scene,
+                                length_beats,
+                            });
+                        }
+                    }
                     if ui
                         .add_enabled(
                             selected.is_some_and(|target| match target {
@@ -983,12 +1030,7 @@ impl GridControls<'_> {
                     );
                     &fallback
                 };
-                let beats_per_bar = self
-                    .launch
-                    .and_then(|launch| launch.meter_numerator)
-                    .unwrap_or(grid.meter_numerator);
-                let valid =
-                    |beats| (0.25..=256. * f64::from(beats_per_bar) + 1e-9).contains(&beats);
+                let meter = grid.slot_meter(self.launch);
                 menu.context_menu(|ui| {
                     if slot.audio {
                         let document = self.session.document();
@@ -1017,8 +1059,8 @@ impl GridControls<'_> {
                         if ui
                             .add_enabled(
                                 !self.runtime.session_recording
-                                    && valid(slot.length)
-                                    && valid(length_beats),
+                                    && meter.valid(slot.length)
+                                    && meter.valid(length_beats),
                                 Button::new(self.track_menu.language.text(label)),
                             )
                             .clicked()

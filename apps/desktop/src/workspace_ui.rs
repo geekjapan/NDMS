@@ -161,6 +161,11 @@ impl Desktop {
             self.clip_maximized = false;
             self.focus_clip_toggle = false;
         }
+        if let Some(workspace) = &mut self.workspace {
+            workspace
+                .arrangement
+                .observe_playback(self.playback.playing);
+        }
         self.top(ctx, actions);
         self.footer(ctx, actions);
         let mut mixer_visible = false;
@@ -470,6 +475,23 @@ impl Desktop {
                     }
                     project_focus(ui, file.response);
                     ui.menu_button(tr("View"), |ui| {
+                        if let Some(workspace) = self.workspace.as_ref().filter(|_| !self.show_welcome) {
+                            let mut following = workspace.arrangement.follow;
+                            let suspended = workspace.arrangement.follow_suspended();
+                            let label = if suspended { "Follow paused" } else { "Follow" };
+                            if ui.checkbox(&mut following, tr(label)).changed() {
+                                actions.push(Action::ToggleFollowPlayhead);
+                                ui.close();
+                            }
+                        }
+                        menu(
+                            ui,
+                            tr("Show playhead"),
+                            &self.settings.current.label(ctx, Shortcut::ShowPlayhead),
+                            self.arrangement_visible() && self.workspace.is_some(),
+                            Action::ShowPlayhead,
+                            actions,
+                        );
                         menu(
                             ui,
                             tr("Toggle full screen"),
@@ -1124,6 +1146,8 @@ impl Desktop {
                             workspace.selected_track(),
                             self.playback.cue_output().as_deref(),
                             language,
+                            self.playback
+                                .cv_readback(&workspace.session, &workspace.song.tempo),
                         )
                     };
                     if let Some(orientation) = input.session_grid {
@@ -1208,7 +1232,18 @@ impl Desktop {
                             actions.push(Action::AddTrack(stamp, add));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.toggle_value(&mut workspace.arrangement.follow, tr("Follow"));
+                            let suspended = workspace.arrangement.follow_suspended();
+                            let mut following = workspace.arrangement.follow && !suspended;
+                            let label = if suspended { "Follow paused" } else { "Follow" };
+                            let response = ui.toggle_value(&mut following, tr(label));
+                            let response = if suspended {
+                                response.on_hover_text(tr("Resume following the playhead"))
+                            } else {
+                                response
+                            };
+                            if response.changed() {
+                                actions.push(Action::ToggleFollowPlayhead);
+                            }
                             if ui
                                 .add(quiet_button(tr("Fit")))
                                 .on_hover_text(tr("Fit project to timeline"))
@@ -1216,6 +1251,7 @@ impl Desktop {
                             {
                                 let width =
                                     workspace.arrangement.timeline_width(ui.max_rect().width());
+                                workspace.arrangement.suspend_follow();
                                 workspace.arrangement.fit(workspace.song.end_beat, width);
                             }
                             if ui
@@ -1626,16 +1662,21 @@ impl Desktop {
                 workspace.editor.clip_panel_side =
                     self.settings.preview().dock_placement.clip_panel;
                 workspace.editor.clip_panel = self.settings.current.clip_panel;
-                workspace.editor.tool_clips = workspace
-                    .arrangement
-                    .additional_midi_selections(&workspace.session, &workspace.song);
+                workspace.editor.set_arrangement_references(
+                    workspace
+                        .arrangement
+                        .additional_midi_selections(&workspace.session, &workspace.song),
+                );
                 let commands = workspace.editor.show(
                     ui,
                     &workspace.session,
                     &workspace.song,
                     &workspace.assets,
                     workspace.arrangement.selection,
-                    self.playback.beat,
+                    crate::editor::EditorTransport {
+                        beat: self.playback.beat,
+                        arrangement: Some(&mut workspace.arrangement),
+                    },
                 );
                 self.settings.current.clip_grid = workspace.editor.grid_settings;
                 self.settings.current.clip_panel = workspace.editor.clip_panel;
@@ -1687,19 +1728,24 @@ impl Desktop {
         workspace.editor.clip_panel_side = clip_panel_side;
         workspace.editor.clip_panel = self.settings.current.clip_panel;
         workspace.editor.label_all_notes = self.settings.current.piano_roll_label_all_notes;
-        workspace.editor.tool_clips = workspace
-            .arrangement
-            .additional_midi_selections(&workspace.session, &workspace.song);
+        workspace.editor.set_arrangement_references(
+            workspace
+                .arrangement
+                .additional_midi_selections(&workspace.session, &workspace.song),
+        );
         let commands = workspace.editor.detached(
             ctx,
             &workspace.session,
             &workspace.song,
             &workspace.assets,
             workspace.arrangement.selection,
-            self.playback.beat,
+            crate::editor::EditorTransport {
+                beat: self.playback.beat,
+                arrangement: Some(&mut workspace.arrangement),
+            },
             |ctx, editor, before_contents| {
                 if before_contents {
-                    detached_keys::transport(ctx, shortcuts, &mut window_actions);
+                    detached_keys::transport(ctx, shortcuts, true, &mut window_actions);
                 } else if editing
                     && detached_keys::edits(ctx, shortcuts, &mut window_actions)
                     && editor.grid_available
@@ -1928,7 +1974,7 @@ impl Desktop {
                     )
                 });
                 if !close_requested {
-                    detached_keys::transport(ctx, shortcuts, &mut window_actions);
+                    detached_keys::transport(ctx, shortcuts, false, &mut window_actions);
                     egui::CentralPanel::default()
                         .frame(panel(
                             worn_surface(BASE, self.settings.preview().classic),
@@ -2002,7 +2048,7 @@ impl Desktop {
             &mut commands,
             |ctx, before_contents| {
                 if before_contents {
-                    detached_keys::transport(ctx, shortcuts, &mut window_actions);
+                    detached_keys::transport(ctx, shortcuts, false, &mut window_actions);
                 } else {
                     detached_keys::edits(ctx, shortcuts, &mut window_actions);
                 }

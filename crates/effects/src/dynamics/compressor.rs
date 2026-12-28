@@ -182,6 +182,7 @@ impl Processor for Compressor {
         let key_gain = ((key_gain + key.map_or(0.0, |key| key.gain_db)) * 0.115_129_25).exp();
         let linked = link >= 0.5;
         let listen = listen >= 0.5;
+        let detection = detection.round() as u8;
         if let Some(telemetry) = &mut self.telemetry {
             telemetry.begin(frames.len());
         }
@@ -225,7 +226,7 @@ impl Processor for Compressor {
                 }
                 filtered[c] = signal;
                 let peak = signal.abs();
-                let detected = match detection.round() as u8 {
+                let detected = match detection {
                     0 => peak,
                     mode => {
                         s.square = (rms * f64::from(s.square)
@@ -252,12 +253,18 @@ impl Processor for Compressor {
                     };
                     s.envelope = follow(s.envelope, detected, release);
                 }
-                let over = 20.0 * (s.envelope + 1e-9).log10() - thresh;
-                let gain_drop = if knee > 0.01 && 2.0 * over > -knee && 2.0 * over < knee {
-                    let x = over + knee * 0.5;
-                    slope * x * x / (2.0 * knee)
+                // Even the lowest threshold (-60 dB) and widest knee (32 dB)
+                // start reducing above -76 dB. This bound stays below it.
+                let gain_drop = if s.envelope <= 1e-4 {
+                    0.0
                 } else {
-                    slope * over.max(0.0)
+                    let over = 20.0 * (s.envelope + 1e-9).log10() - thresh;
+                    if knee > 0.01 && 2.0 * over > -knee && 2.0 * over < knee {
+                        let x = over + knee * 0.5;
+                        slope * x * x / (2.0 * knee)
+                    } else {
+                        slope * over.max(0.0)
+                    }
                 };
                 s.reduction = gain_drop.min(range);
                 reduction[c] = s.reduction;
@@ -271,6 +278,9 @@ impl Processor for Compressor {
             let mix = self.mix.tick();
             *frame = if listen {
                 filtered
+            } else if linked {
+                let gain = (1.0 - mix) + mix * fast_gain(makeup - reduction[0]);
+                dry.map(|sample| sample * gain)
             } else {
                 std::array::from_fn(|c| {
                     dry[c] * ((1.0 - mix) + mix * fast_gain(makeup - reduction[c]))
@@ -377,6 +387,51 @@ fn silent(frames: &[Frame]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lowest_threshold_widest_knee_keeps_quiet_key_and_compresses_louder_key() {
+        let mut compressor = Compressor::new(
+            &DeviceState {
+                params: &[],
+                bytes: None,
+            },
+            48_000.0,
+        )
+        .unwrap();
+        for (index, value) in [(0, -60.0), (1, 20.0), (2, 0.1), (5, 24.0), (12, 3.0)] {
+            compressor.set_parameter(index, value);
+        }
+        let observer = compressor.enable_compressor_observation().unwrap();
+        let input = [0.375, -0.25];
+        for (key, compresses) in [(0.0001, false), (0.0002, true)] {
+            let mut audio = [input; 512];
+            let key = [[key; 2]; 512];
+            compressor.process(
+                &mut audio,
+                ProcessContext {
+                    start_frame: 0,
+                    beat: 0.0,
+                    bpm: 120.0,
+                    playing: true,
+                    beats_per_bar: 4.0,
+                    sidechain: Some(crate::Sidechain {
+                        frames: &key,
+                        gain_db: 0.0,
+                        mix: 1.0,
+                    }),
+                },
+            );
+            let output = audio.last().unwrap();
+            if compresses {
+                assert!(observer.gain_reduction_db() > 0.0);
+                assert!(output[0] > 0.0 && output[0] < input[0]);
+                assert_eq!(output[0] / input[0], output[1] / input[1]);
+            } else {
+                assert_eq!(observer.gain_reduction_db().to_bits(), 0);
+                assert_eq!(*output, input);
+            }
+        }
+    }
 
     #[test]
     fn silent_lookahead_overwrites_only_elapsed_frames_and_keeps_the_write_position() {

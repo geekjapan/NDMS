@@ -7,8 +7,8 @@ use crate::prepared_sample::InstrumentSample;
 use crate::{SessionScenePatch, SessionSlotPatch};
 
 use crate::{
-    ClipId, ClipSnapshot, CvLinkIdentity, CvOwner, DeviceId, NoteId, ScriptAsset, Section, TrackId,
-    TrackReservation,
+    ClipId, ClipSnapshot, CvEdit, CvLinkIdentity, CvOwner, DeviceId, NoteId, ScriptAsset, Section,
+    TrackId, TrackReservation,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -896,6 +896,9 @@ pub enum Command {
         index: usize,
         expected: CvLinkIdentity,
         depth: f64,
+    },
+    EditCv {
+        edit: CvEdit,
     },
     EditBuiltinDevice {
         track: TrackId,

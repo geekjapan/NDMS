@@ -14,6 +14,7 @@ pub(super) struct OpenClip<'a> {
     pub(super) notes: &'a [Note],
     pub(super) ids: &'a [NoteId],
     pub(super) locked: bool,
+    pub(super) hidden: bool,
     region: Option<ClipLoop>,
     pub(super) source: Option<u64>,
 }
@@ -28,6 +29,7 @@ impl<'a> OpenClip<'a> {
             notes,
             ids: target.session.note_ids(target.id).unwrap_or_default(),
             locked,
+            hidden: false,
             region: midi_loop(target.data),
             source: target.data["clipSourceId"].as_u64().filter(|&id| id != 0),
         })
@@ -104,27 +106,67 @@ pub(super) struct Placement<'a> {
 pub(super) struct ClipSet<'a> {
     pub(super) clips: Vec<OpenClip<'a>>,
     pub(super) active: OpenClip<'a>,
+    references: Vec<OpenClip<'a>>,
+    track_mode: bool,
     pub(super) origin: f64,
     pub(super) length: f64,
 }
 
 impl<'a> ClipSet<'a> {
-    pub(super) fn new(
-        primary: SelectedClip<'a>,
-        additional: &[(ClipId, Selection)],
-        state: &MultiClip,
-    ) -> Option<Self> {
+    pub(super) fn new(primary: SelectedClip<'a>, editor: &Editor) -> Option<Self> {
+        let state = &editor.multi_clip;
+        let track_mode = editor.clip_panel.track_mode;
         let mut clips = vec![OpenClip::new(primary, state.locked.contains(&primary.id))?];
         let mut seen = BTreeSet::from([primary.id]);
-        for &(id, selection) in additional {
-            if let Some(target) = SelectedClip::resolve(primary.session, primary.song, selection)
-                && target.id == id
-                && seen.insert(id)
-                && let Some(clip) = OpenClip::new(target, state.locked.contains(&id))
-            {
-                clips.push(clip);
+        let resolve = |(id, selection)| {
+            SelectedClip::resolve(primary.session, primary.song, selection)
+                .filter(|target| target.id == id)
+        };
+        if track_mode {
+            clips.extend(
+                primary
+                    .track
+                    .clips
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, clip)| {
+                        if !matches!(clip.content, ClipContent::Midi(_)) {
+                            return None;
+                        }
+                        let target = SelectedClip::resolve(
+                            primary.session,
+                            primary.song,
+                            Selection {
+                                track: primary.track.id,
+                                clip: Some(index),
+                            },
+                        )?;
+                        seen.insert(target.id)
+                            .then(|| OpenClip::new(target, state.locked.contains(&target.id)))?
+                    }),
+            );
+        } else {
+            for target in editor.tool_clips.iter().copied().filter_map(resolve) {
+                if seen.insert(target.id)
+                    && let Some(clip) = OpenClip::new(target, state.locked.contains(&target.id))
+                {
+                    clips.push(clip);
+                }
             }
         }
+        let references = editor
+            .reference_clips
+            .iter()
+            .copied()
+            .chain(editor.tool_clips.iter().copied().filter(|_| track_mode))
+            .filter_map(resolve)
+            .filter(|target| seen.insert(target.id))
+            .filter_map(|target| {
+                let mut clip = OpenClip::new(target, true)?;
+                clip.hidden = state.hidden_tracks.contains(&target.track.id);
+                Some(clip)
+            })
+            .collect();
         clips.sort_by(|a, b| {
             a.target
                 .clip
@@ -145,10 +187,22 @@ impl<'a> ClipSet<'a> {
         {
             clip.locked = false;
         }
-        let (origin, length) = if clips.len() > 1 {
+        for clip in &mut clips {
+            if clip.target.id != active.target.id
+                && state.hidden_tracks.contains(&clip.target.track.id)
+            {
+                clip.hidden = true;
+                clip.locked = true;
+            }
+        }
+        let (origin, length) = if track_mode || clips.len() > 1 {
             let earliest = clips[0].target.clip.start;
             let meter = &primary.song.meter;
-            let origin = meter.beat_at_bar(meter.bar_at_beat(earliest)).min(earliest);
+            let origin = if track_mode {
+                0.0
+            } else {
+                meter.beat_at_bar(meter.bar_at_beat(earliest)).min(earliest)
+            };
             let end = clips
                 .iter()
                 .map(|clip| clip.target.clip.end)
@@ -160,13 +214,30 @@ impl<'a> ClipSet<'a> {
         Some(Self {
             clips,
             active,
+            references,
+            track_mode,
             origin,
             length,
         })
     }
 
     pub(super) fn multi(&self) -> bool {
-        self.clips.len() > 1
+        self.track_mode || self.clips.len() > 1
+    }
+
+    pub(super) fn view_bounds(&self) -> Range<f64> {
+        self.references.iter().fold(0.0..self.length, |view, clip| {
+            view.start.min(clip.target.clip.start - self.origin)
+                ..view.end.max(clip.target.clip.end - self.origin)
+        })
+    }
+
+    pub(super) fn pitch_notes(&self) -> impl Iterator<Item = &Note> {
+        self.clips
+            .iter()
+            .chain(&self.references)
+            .filter(|clip| !clip.hidden)
+            .flat_map(|clip| clip.notes)
     }
 
     pub(super) fn note(&self, id: NoteId) -> Option<RollNote<'a>> {
@@ -195,7 +266,7 @@ impl<'a> ClipSet<'a> {
             .clips
             .iter()
             .copied()
-            .filter(|clip| clip.target.id != self.active.target.id)
+            .filter(|clip| !clip.hidden && clip.target.id != self.active.target.id)
             .chain(std::iter::once(self.active))
         {
             for (offset, bounds) in self.slices(clip, grid) {
@@ -229,20 +300,99 @@ impl<'a> ClipSet<'a> {
         clip: OpenClip<'_>,
         grid: RollGeometry<'_>,
     ) -> impl Iterator<Item = (f64, Range<f64>)> {
-        let left = clip.target.clip.start - self.origin;
-        let width = clip.target.clip.end - clip.target.clip.start;
-        let single = !self.multi();
-        let first = grid.first - left;
-        let last = grid.beat(grid.canvas.right()) - left;
-        let parts = crate::arrangement::occurrences(clip.region, width, first, last);
-        single
+        self.slices_with_axis(clip, grid, self.multi())
+    }
+
+    fn slices_with_axis(
+        &self,
+        clip: OpenClip<'_>,
+        grid: RollGeometry<'_>,
+        arrangement_axis: bool,
+    ) -> impl Iterator<Item = (f64, Range<f64>)> {
+        (!arrangement_axis)
             .then_some((0.0, f64::NEG_INFINITY..f64::INFINITY))
             .into_iter()
             .chain(
-                parts
-                    .filter(move |_| !single)
-                    .map(move |part| (left + part.offset - part.begin, part.begin..part.end)),
+                self.arrangement_slices(clip, grid)
+                    .filter(move |_| arrangement_axis),
             )
+    }
+
+    fn arrangement_slices(
+        &self,
+        clip: OpenClip<'_>,
+        grid: RollGeometry<'_>,
+    ) -> impl Iterator<Item = (f64, Range<f64>)> {
+        let left = clip.target.clip.start - self.origin;
+        let width = clip.target.clip.end - clip.target.clip.start;
+        let first = grid.first - left;
+        let last = grid.beat(grid.canvas.right()) - left;
+        crate::arrangement::occurrences(clip.region, width, first, last)
+            .map(move |part| (left + part.offset - part.begin, part.begin..part.end))
+    }
+
+    pub(super) fn paint_references(&self, painter: &egui::Painter, grid: RollGeometry<'_>) {
+        for &clip in self.references.iter().filter(|clip| !clip.hidden) {
+            let tone = mix(WELL, track_color(clip.target.track.color), 0.25);
+            for (offset, bounds) in self.arrangement_slices(clip, grid) {
+                for note in clip.notes {
+                    if note.end > note.start
+                        && let Some(rect) = note_rect(
+                            grid,
+                            note.start,
+                            note.end,
+                            note.pitch as u8,
+                            offset,
+                            &bounds,
+                        )
+                    {
+                        painter.rect_filled(rect, 2.0, tone);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn velocity_lane(&self, ui: &mut Ui, grid: RollGeometry<'_>) {
+        let (lane, _) = ui.allocate_exact_size(vec2(ui.available_width(), 31.0), Sense::hover());
+        let canvas = Rect::from_min_max(pos2(grid.canvas.left(), lane.top()), lane.max);
+        let painter = ui.painter().with_clip_rect(canvas);
+        painter.rect_filled(canvas, 0.0, WELL);
+        ui.painter().text(
+            lane.left_center(),
+            Align2::LEFT_CENTER,
+            "Velocity",
+            numeric(10.0),
+            MUTED,
+        );
+        for &clip in self
+            .references
+            .iter()
+            .chain(&self.clips)
+            .filter(|clip| !clip.hidden)
+        {
+            let is_active = clip.target.id == self.active.target.id;
+            let colour = mix(
+                WELL,
+                track_color(clip.target.track.color),
+                if is_active { 0.8 } else { 0.25 },
+            );
+            for (offset, bounds) in self.slices_with_axis(clip, grid, self.multi() || !is_active) {
+                for (index, note) in clip.notes.iter().enumerate() {
+                    let x = grid.x(note.start + offset);
+                    if bounds.contains(&note.start) && canvas.x_range().contains(x) {
+                        let velocity = number(&clip.target.data["notes"][index]["velocity"], 1.0)
+                            .clamp(0.0, 1.0) as f32;
+                        let top = lane.bottom() - 2.0 - velocity * (lane.height() - 5.0);
+                        painter.line_segment(
+                            [pos2(x, top), pos2(x, lane.bottom() - 2.0)],
+                            Stroke::new(1.0, colour),
+                        );
+                        painter.circle_filled(pos2(x, top), 2.0, colour);
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn hit(visible: &[VisibleNote<'a>], pointer: Pos2) -> Option<VisibleNote<'a>> {
@@ -282,11 +432,13 @@ impl<'a> ClipSet<'a> {
     pub(super) fn placement(&self, editor_beat: f64) -> Option<Placement<'a>> {
         let active = self.active;
         if !self.multi() {
-            return Some(Placement {
-                clip: active,
-                source_start: editor_beat,
-                remaining: self.length - editor_beat,
-            });
+            return self
+                .local_in_clip(active, editor_beat)
+                .map(|source_start| Placement {
+                    clip: active,
+                    source_start,
+                    remaining: self.length - source_start,
+                });
         }
         let beat = self.origin + editor_beat;
         let clip = std::iter::once(active)
@@ -514,6 +666,10 @@ pub(super) struct MultiClip {
     pub(super) active: Option<ClipId>,
     pub(super) locked: BTreeSet<ClipId>,
     pub(super) scope: Vec<ClipId>,
+    pub(super) track: Option<ndms_session::TrackId>,
+    pub(super) hidden_tracks: BTreeSet<ndms_session::TrackId>,
+    pub(super) shared_axis: bool,
+    pub(super) reveal: Option<f64>,
     drag: Option<Drag>,
     copy: Option<PendingCopies>,
     preview: Option<(Stamp, Vec<Command>)>,
@@ -579,6 +735,7 @@ impl ClipSet<'_> {
         let tracks: BTreeSet<_> = self
             .clips
             .iter()
+            .chain(&self.references)
             .map(|clip| clip.target.track.number)
             .collect();
         let active = self.active.target.track.number;
@@ -588,7 +745,7 @@ impl ClipSet<'_> {
     }
 
     pub(super) fn strip_height(&self) -> f32 {
-        if self.multi() {
+        if self.multi() || !self.references.is_empty() {
             self.strip_tracks().count() as f32 * STRIP_HEIGHT
         } else {
             0.0
@@ -599,7 +756,7 @@ impl ClipSet<'_> {
 impl Editor {
     pub(super) fn sync_clip_set(&mut self, clips: &ClipSet<'_>) {
         let scope: Vec<_> = clips.clips.iter().map(|clip| clip.target.id).collect();
-        if self.multi_clip.scope != scope {
+        if self.multi_clip.scope != scope || self.multi_clip.shared_axis != clips.multi() {
             self.multi_clip.cancel_drag();
             self.drag = None;
             self.note_press = None;
@@ -607,12 +764,13 @@ impl Editor {
             self.note_copy = None;
             self.multi_clip.copy = None;
             self.multi_clip.locked.retain(|id| scope.contains(id));
-            if clips.multi() != (self.multi_clip.scope.len() > 1) {
+            if clips.multi() != self.multi_clip.shared_axis {
                 self.zoom = 0.0;
                 self.first = 0.0;
                 self.anchor = clips.active.target.clip.start - clips.origin;
             }
             self.multi_clip.scope = scope;
+            self.multi_clip.shared_axis = clips.multi();
         }
         if clips.multi() {
             self.multi_clip.active = Some(clips.active.target.id);
@@ -671,8 +829,45 @@ impl Editor {
         }
     }
 
+    fn toggle_roll_track(&mut self, clips: &ClipSet<'_>, track: ndms_session::TrackId) {
+        self.cancel_gestures();
+        self.tools.reset_target();
+        if !self.multi_clip.hidden_tracks.remove(&track) {
+            self.multi_clip.hidden_tracks.insert(track);
+            for clip in &clips.clips {
+                if clip.target.track.id == track && clip.target.id != clips.active.target.id {
+                    self.selected_notes
+                        .retain(|id| clip.ids.binary_search(id).is_err());
+                }
+            }
+        }
+    }
+
     pub(super) fn clip_picker(&mut self, ui: &mut Ui, clips: &ClipSet<'_>) {
         ui.menu_button("Open clips", |ui| {
+            let tracks: BTreeSet<_> = clips
+                .clips
+                .iter()
+                .chain(&clips.references)
+                .map(|clip| {
+                    (
+                        clip.target.track.number,
+                        clip.target.track.id,
+                        clip.target.track.title.as_str(),
+                    )
+                })
+                .collect();
+            for (_, id, title) in tracks {
+                let visible = !self.multi_clip.hidden_tracks.contains(&id);
+                if ui
+                    .selectable_label(visible, format!("{title} references"))
+                    .clicked()
+                {
+                    self.toggle_roll_track(clips, id);
+                    ui.close();
+                }
+            }
+            ui.separator();
             for &clip in &clips.clips {
                 let target = clip.target;
                 ui.horizontal(|ui| {
@@ -694,7 +889,13 @@ impl Editor {
                         ui.close();
                     }
                     if ui
-                        .add_enabled(!active, egui::Button::selectable(clip.locked, "Lock"))
+                        .add_enabled(
+                            !active,
+                            egui::Button::selectable(
+                                self.multi_clip.locked.contains(&target.id),
+                                "Lock",
+                            ),
+                        )
                         .clicked()
                     {
                         self.lock_roll_clip(clip);
@@ -713,11 +914,65 @@ impl Editor {
         ui.painter().rect_filled(bounds, 0.0, CONTROL);
         for (row, track) in clips.strip_tracks().enumerate() {
             let y = first_y + row as f32 * STRIP_HEIGHT;
+            let projection = clips
+                .references
+                .iter()
+                .chain(&clips.clips)
+                .find(|clip| clip.target.track.number == track)
+                .expect("strip rows contain clips");
+            let track = projection.target.track;
+            let visible = !self.multi_clip.hidden_tracks.contains(&track.id);
+            let action = if visible { "Hide" } else { "Show" };
+            let label = format!("{action} reference notes for {}", track.title);
+            let eye = ui
+                .put(
+                    Rect::from_min_size(pos2(bounds.left() - 25.0, y), vec2(23.0, STRIP_HEIGHT)),
+                    egui::Button::selectable(visible, if visible { "◉" } else { "○" }),
+                )
+                .on_hover_text(&label);
+            eye.widget_info(|| {
+                WidgetInfo::selected(WidgetType::SelectableLabel, true, visible, &label)
+            });
+            if eye.clicked() {
+                self.toggle_roll_track(clips, track.id);
+                ui.ctx().request_repaint();
+            }
+            for clip in clips
+                .references
+                .iter()
+                .filter(|clip| clip.target.track.id == track.id)
+            {
+                let left = grid
+                    .x(clip.target.clip.start - clips.origin)
+                    .max(bounds.left());
+                let right = grid
+                    .x(clip.target.clip.end - clips.origin)
+                    .min(bounds.right());
+                if right > left {
+                    let bar = Rect::from_min_max(
+                        pos2(left, y + 1.0),
+                        pos2(right, y + STRIP_HEIGHT - 1.0),
+                    );
+                    let tone = mix(
+                        CONTROL,
+                        track_color(track.color),
+                        if visible { 0.45 } else { 0.15 },
+                    );
+                    ui.painter().rect_filled(bar, 1.0, tone);
+                    ui.painter().with_clip_rect(bar).text(
+                        bar.left_center() + vec2(3.0, 0.0),
+                        Align2::LEFT_CENTER,
+                        &clip.target.clip.title,
+                        numeric(10.0),
+                        MUTED,
+                    );
+                }
+            }
             for clip in clips
                 .clips
                 .iter()
                 .copied()
-                .filter(|clip| clip.target.track.number == track)
+                .filter(|clip| clip.target.track.id == track.id)
             {
                 let target = clip.target;
                 let left = grid.x(target.clip.start - clips.origin).max(bounds.left());
@@ -726,6 +981,7 @@ impl Editor {
                     continue;
                 }
                 let active = target.id == clips.active.target.id;
+                let locked = self.multi_clip.locked.contains(&target.id);
                 let tone = track_color(target.track.color);
                 let rect =
                     Rect::from_min_max(pos2(left, y + 1.0), pos2(right, y + STRIP_HEIGHT - 1.0));
@@ -766,9 +1022,9 @@ impl Editor {
                         let response = ui
                             .put(
                                 Rect::from_min_max(pos2(title.right(), rect.top()), rect.max),
-                                egui::Button::new(if clip.locked { "▣" } else { "□" }).frame(false),
+                                egui::Button::new(if locked { "▣" } else { "□" }).frame(false),
                             )
-                            .on_hover_text(if clip.locked {
+                            .on_hover_text(if locked {
                                 "Unlock clip"
                             } else {
                                 "Lock as a read-only reference"
@@ -777,11 +1033,7 @@ impl Editor {
                             WidgetInfo::labeled(
                                 WidgetType::Button,
                                 true,
-                                if clip.locked {
-                                    "Unlock clip"
-                                } else {
-                                    "Lock clip"
-                                },
+                                if locked { "Unlock clip" } else { "Lock clip" },
                             )
                         });
                         if response.clicked() {

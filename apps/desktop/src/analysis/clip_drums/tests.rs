@@ -1,0 +1,419 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{
+    fs,
+    time::{Duration, Instant},
+};
+
+use eframe::egui::{
+    self, Context, Event, FullOutput, Modifiers, PointerButton, RawInput, accesskit,
+};
+use ndms_engine::Renderer;
+use ndms_media::Audio;
+use ndms_project::ProjectDocument;
+use ndms_racks::read_state;
+use ndms_session::{AudioAnalysisReceipt, Command, ProjectSession};
+use serde_json::json;
+
+use crate::{Desktop, Workspace};
+
+use super::*;
+
+const RATE: u32 = 8000;
+const TRIM: usize = 4000;
+
+fn fixture(signal: impl Fn(usize) -> f32) -> (tempfile::TempDir, ProjectSession) {
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("input.wav");
+    Audio {
+        sample_rate: RATE,
+        frames: (0..16_000)
+            .map(|frame| {
+                if (TRIM..TRIM + RATE as usize).contains(&frame) {
+                    let x = signal(frame - TRIM);
+                    [x, x * 0.5]
+                } else {
+                    [0.97, 0.97]
+                }
+            })
+            .collect(),
+    }
+    .write_wav(&path)
+    .unwrap();
+    let document = ProjectDocument::new()
+        .with_sample_file(scratch.path(), &path)
+        .unwrap();
+    let (_, sample) = document.sample_files().next().unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{
+        "type": 0,
+        "name": "Source",
+        "audioClips": [{
+            "sample": sample, "name": "Test audio", "startBeat": 2.0,
+            "sourceOffsetFrames": TRIM, "lengthFrames": RATE, "active": true,
+        }],
+    }]);
+    manifest["master"]["automation"] = json!([{
+        "target": 6,
+        "points": [
+            {"beat": 0, "value": 60}, {"beat": 2.5, "value": 60},
+            {"beat": 2.5, "value": 120},
+        ],
+    }]);
+    let session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    (scratch, session)
+}
+
+fn percussion(frame: usize) -> f32 {
+    for (attack, frequency, gain) in [
+        (1600, 50.0, 0.45),
+        (3200, 500.0, 0.65),
+        (4800, 1800.0, 0.55),
+        (6400, 50.0, 0.8),
+    ] {
+        if (attack..attack + 520).contains(&frame) {
+            let phase = (frame - attack) as f64 / f64::from(RATE);
+            return (phase * frequency * std::f64::consts::TAU).cos() as f32 * gain;
+        }
+    }
+    0.0
+}
+
+fn convert(
+    session: &ProjectSession,
+    mode: DrumMidiMode,
+    cancellation: &Cancellation,
+) -> Result<AudioAnalysisEdit, AnalysisError> {
+    convert_drums_or_slices(
+        session
+            .prepare_audio_clip_analysis(session.stamp(), session.track_id(0).unwrap(), 0)
+            .unwrap(),
+        session.playback_tempo().unwrap(),
+        mode,
+        &mut Job {
+            cancellation,
+            progress: &mut |_| {},
+        },
+    )
+}
+
+fn rack(document: &ProjectDocument) -> RackState {
+    let instrument = &document.manifest()["tracks"][1]["instrument"];
+    assert_eq!(instrument["kind"], 4);
+    read_state(document, RackKind::Drum, instrument["state"].as_str()).unwrap()
+}
+
+fn render_kit(document: &ProjectDocument) -> Audio {
+    let mut isolated = document.manifest().clone();
+    isolated["tracks"][0]["audioClips"][0]["active"] = json!(false);
+    let isolated = document.with_manifest(isolated).unwrap();
+    Audio {
+        sample_rate: RATE,
+        frames: Renderer::prepare(&isolated, RATE)
+            .unwrap()
+            .render(26_000, 127)
+            .unwrap()
+            .frames,
+    }
+}
+
+#[test]
+fn f0840_drum_conversion_classifies_and_reopens_a_playable_strongest_hit_kit() {
+    let (scratch, mut session) = fixture(percussion);
+    let original = session.document().manifest().clone();
+    let source_path = scratch.path().join("input.wav");
+    let original_audio = fs::read(&source_path).unwrap();
+    let edit = convert(&session, DrumMidiMode::Drums, &Cancellation::default()).unwrap();
+    let AudioAnalysisReceipt::Midi { track, notes } = edit.receipt() else {
+        panic!("expected a MIDI clip");
+    };
+    edit.commit(&mut session).unwrap();
+    let after = session.document().manifest().clone();
+    assert_eq!(notes, 4);
+    assert_eq!(session.track_id(1), Some(track));
+    assert_eq!(after["tracks"][0], original["tracks"][0]);
+    let output = &after["tracks"][1]["midiClips"][0];
+    assert_eq!(output["startBeat"], 2.0);
+    assert_eq!(output["lengthBeats"], 1.5);
+    let notes = output["notes"].as_array().unwrap();
+    for (note, (pitch, start, velocity)) in notes.iter().zip([
+        (36, 0.185, 0.53625),
+        (38, 0.385, 0.64125),
+        (42, 0.67, 0.58875),
+        (36, 1.07, 0.72),
+    ]) {
+        assert_eq!(note["pitch"], pitch);
+        assert!((note["start"].as_f64().unwrap() - start).abs() < 1e-9);
+        assert!((note["length"].as_f64().unwrap() - 0.1).abs() < 1e-9);
+        assert!((note["velocity"].as_f64().unwrap() - velocity).abs() < 1e-6);
+    }
+
+    let state = rack(session.document());
+    assert_eq!(state.chains.len(), 3);
+    for (chain, (pitch, name)) in state.chains.iter().zip(DRUM_PADS) {
+        let sample = chain.sampler.as_ref().unwrap();
+        assert_eq!(
+            (chain.trigger, chain.name.as_str()),
+            (i32::from(pitch), name)
+        );
+        assert_eq!(
+            (sample.root, sample.channels, sample.frames),
+            (i32::from(pitch), 1, 1600)
+        );
+        assert_eq!(sample.sample_rate, f64::from(RATE));
+    }
+    let kick = state.chains[0].sampler.as_ref().unwrap();
+    assert!((kick.samples[120] - 0.6).abs() < 1e-6);
+
+    assert_eq!(fs::read(&source_path).unwrap(), original_audio);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    assert!(!session.can_undo());
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+    let destination = scratch.path().join("Converted.nota");
+    ndms_storage::save_as(session.document(), &destination).unwrap();
+    drop(session);
+    fs::remove_file(source_path).unwrap();
+    let reopened = ProjectDocument::open(&destination).unwrap();
+    assert_eq!(rack(&reopened), state);
+    let render = render_kit(&reopened);
+    assert!(
+        render.frames[..16_000]
+            .iter()
+            .all(|frame| *frame == [0.0; 2])
+    );
+    for attack in [17_600, 19_200, 20_800, 22_400] {
+        assert!(
+            render.frames[attack..attack + 500]
+                .iter()
+                .flatten()
+                .any(|sample| sample.abs() > 0.05)
+        );
+    }
+}
+
+#[test]
+fn f0840_slice_grid_uses_the_trimmed_range_and_live_tempo() {
+    let (scratch, mut session) = fixture(|frame| 0.20 + frame as f32 / 80_000.0);
+    let edit = convert(&session, DrumMidiMode::Slice, &Cancellation::default()).unwrap();
+    edit.commit(&mut session).unwrap();
+    let output = &session.document().manifest()["tracks"][1]["midiClips"][0];
+    assert_eq!(output["startBeat"], 2.0);
+    assert_eq!(output["lengthBeats"], 1.5);
+    let notes = output["notes"].as_array().unwrap();
+    let state = rack(session.document());
+    assert_eq!(notes.len(), 16);
+    assert_eq!(state.chains.len(), 16);
+    for (index, (note, pad)) in notes.iter().zip(&state.chains).enumerate() {
+        let (start, length) = if index < 8 {
+            (index as f64 / 16.0, 0.0625)
+        } else {
+            (0.5 + (index - 8) as f64 / 8.0, 0.125)
+        };
+        assert_eq!(note["pitch"], 36 + index);
+        assert_eq!(note["start"], start);
+        assert_eq!(note["length"], length);
+        assert_eq!(note["velocity"], 0.9);
+        assert_eq!(pad.trigger, 36 + index as i32);
+        let sample = pad.sampler.as_ref().unwrap();
+        assert_eq!(sample.frames, 500);
+        let first = 0.75 * (0.20 + (index * 500) as f32 / 80_000.0);
+        assert!((sample.samples[0] - first).abs() < 1e-6);
+    }
+    let destination = scratch.path().join("Sliced.nota");
+    ndms_storage::save_as(session.document(), &destination).unwrap();
+    drop(session);
+    fs::remove_file(scratch.path().join("input.wav")).unwrap();
+    let reopened = ProjectDocument::open(&destination).unwrap();
+    assert_eq!(rack(&reopened), state);
+    let render = render_kit(&reopened);
+    for index in 0..16 {
+        let interior = 16_050 + index * 500;
+        assert!(
+            render.frames[interior..interior + 300]
+                .iter()
+                .flatten()
+                .any(|sample| sample.abs() > 0.04)
+        );
+    }
+}
+
+#[test]
+fn f0840_slice_grid_follows_the_reversed_warp_play_window() {
+    let (_scratch, original) = fixture(|frame| 0.20 + frame as f32 / 80_000.0);
+    let mut manifest = original.document().manifest().clone();
+    let clip = &mut manifest["tracks"][0]["audioClips"][0];
+    clip["warpEnabled"] = json!(1);
+    clip["warpPlayStart"] = json!(0.25);
+    clip["warpPlayEnd"] = json!(1.25);
+    clip["reversed"] = json!(true);
+    clip["warpMarkers"] = json!([
+        {"src": 4000, "beat": 0}, {"src": 8000, "beat": 0.5},
+        {"src": 12000, "beat": 2},
+    ]);
+    let mut session = ProjectSession::new(original.document().with_manifest(manifest).unwrap());
+    convert(&session, DrumMidiMode::Slice, &Cancellation::default())
+        .unwrap()
+        .commit(&mut session)
+        .unwrap();
+    let document = session.document();
+    let output = &document.manifest()["tracks"][1]["midiClips"][0];
+    assert_eq!(output["startBeat"], 2.0);
+    assert_eq!(output["lengthBeats"], 1.0);
+    let notes = output["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 16);
+    assert_eq!(notes[1]["start"], 0.09375);
+    assert_eq!(notes[8]["start"], 0.75);
+    assert_eq!(notes[9]["start"], 0.78125);
+    let state = rack(document);
+    let first = state.chains[0].sampler.as_ref().unwrap();
+    let last = state.chains[15].sampler.as_ref().unwrap();
+    assert_eq!(first.frames, 250);
+    assert!((first.samples[0] - 0.75 * (0.20 + 5999.0 / 80_000.0)).abs() < 1e-6);
+    assert!((last.samples[249] - 0.75 * (0.20 + 2000.0 / 80_000.0)).abs() < 1e-6);
+}
+
+#[test]
+fn f0840_silent_cancelled_and_stale_jobs_leave_no_partial_conversion() {
+    let (_scratch, mut session) = fixture(|_| 0.0);
+    let original = session.document().manifest().clone();
+    let stamp = session.stamp();
+    let cancellation = Cancellation::default();
+    assert!(matches!(
+        convert(&session, DrumMidiMode::Drums, &cancellation),
+        Err(AnalysisError::Audio("no drum hits found in the audio clip"))
+    ));
+    cancellation.cancel();
+    assert!(matches!(
+        convert(&session, DrumMidiMode::Slice, &cancellation),
+        Err(AnalysisError::Cancelled)
+    ));
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &original);
+    assert!(!session.can_undo());
+
+    let edit = convert(&session, DrumMidiMode::Slice, &Cancellation::default()).unwrap();
+    session
+        .apply(
+            stamp,
+            &[Command::RenameTrack {
+                track: session.track_id(0).unwrap(),
+                name: "Renamed".into(),
+            }],
+        )
+        .unwrap();
+    let renamed = session.document().manifest().clone();
+    let revision = session.stamp();
+    assert!(matches!(
+        edit.commit(&mut session),
+        Err(ndms_session::SessionError::Stale { .. })
+    ));
+    assert_eq!(session.document().manifest(), &renamed);
+    assert_eq!(session.stamp(), revision);
+    session.undo(revision).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    assert!(!session.can_undo());
+}
+
+fn frame(app: &mut Desktop, ctx: &Context, events: Vec<Event>) -> FullOutput {
+    ctx.run(
+        RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 900.0),
+            )),
+            events,
+            ..Default::default()
+        },
+        |ctx| {
+            let mut actions = Vec::new();
+            app.draw(ctx, &mut actions);
+            for action in actions {
+                app.dispatch(action, ctx);
+            }
+        },
+    )
+}
+
+fn node(output: &FullOutput, label: &str) -> (accesskit::NodeId, accesskit::Rect) {
+    output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find_map(|(id, node)| (node.label() == Some(label)).then(|| (*id, node.bounds().unwrap())))
+        .unwrap_or_else(|| panic!("missing control: {label}"))
+}
+
+fn click_at(app: &mut Desktop, ctx: &Context, bounds: accesskit::Rect, button: PointerButton) {
+    let position = egui::pos2(
+        ((bounds.x0 + bounds.x1) / 2.0) as f32,
+        ((bounds.y0 + bounds.y1) / 2.0) as f32,
+    );
+    let event = |pressed| Event::PointerButton {
+        pos: position,
+        button,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    frame(app, ctx, vec![Event::PointerMoved(position), event(true)]);
+    frame(app, ctx, vec![event(false)]);
+}
+
+#[test]
+fn f0840_audio_clip_menu_runs_both_model_free_workers() {
+    let (_scratch, seed) = fixture(percussion);
+    for (label, notes) in [("Convert Drums", 4), ("Slice to New MIDI Track", 5)] {
+        let ctx = Context::default();
+        crate::theme::install_offscreen(&ctx, false);
+        ctx.enable_accesskit();
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let mut app = Desktop::empty(None, Vec::new());
+        app.workspace = Some(Workspace::new(seed.document().clone(), &ctx, false));
+        assert!(app.analysis.assets.is_none());
+        let view = frame(&mut app, &ctx, vec![]);
+        click_at(
+            &mut app,
+            &ctx,
+            node(&view, "Test audio").1,
+            PointerButton::Secondary,
+        );
+        let menu = frame(&mut app, &ctx, vec![]);
+        click_at(
+            &mut app,
+            &ctx,
+            node(&menu, "Convert ⏵").1,
+            PointerButton::Primary,
+        );
+        let submenu = frame(&mut app, &ctx, vec![]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
+                target: node(&submenu, label).0,
+                action: accesskit::Action::Click,
+                data: None,
+            })],
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.analysis.converting() {
+            app.tick_clip_analysis(&ctx);
+            assert!(Instant::now() < deadline, "analysis worker did not finish");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!app.analysis_visible);
+        let workspace = app.workspace.as_ref().unwrap();
+        assert_eq!(workspace.selected_track(), workspace.session.track_id(1));
+        let document = workspace.session.document();
+        let result = &document.manifest()["tracks"][1]["midiClips"][0];
+        assert_eq!(result["notes"].as_array().unwrap().len(), notes);
+        if notes == 5 {
+            let rack = rack(document);
+            assert_eq!(rack.chains.len(), notes);
+            assert_eq!(rack.chains[0].sampler.as_ref().unwrap().frames, 1480);
+        }
+    }
+}

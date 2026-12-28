@@ -110,6 +110,11 @@ impl Ring {
         }
     }
 
+    fn advance_empty(&mut self, frames: usize) {
+        let len = self.data.len();
+        self.write = (self.write + frames % len) % len;
+    }
+
     fn tap(&self, offset: isize) -> f32 {
         self.data[self.write.wrapping_sub(1).wrapping_add_signed(-offset) & (self.data.len() - 1)]
     }
@@ -251,6 +256,7 @@ struct Delay {
     tape: Frame,
     mono: f32,
     sleep: Sleep,
+    empty_loop: bool,
     meter: Option<history::EchoMeter>,
 }
 
@@ -278,6 +284,7 @@ impl Delay {
             tape: [0.0; 2],
             mono: 0.0,
             sleep: Sleep::default(),
+            empty_loop: true,
             meter: None,
         })
     }
@@ -292,6 +299,7 @@ impl Delay {
         self.tape = [0.0; 2];
         self.mono = 0.0;
         self.sleep = Sleep::default();
+        self.empty_loop = true;
     }
 
     fn diffusion_delay(&self) -> usize {
@@ -531,6 +539,47 @@ impl Processor for Delay {
             return;
         }
 
+        // Before the first input (or after clearing), the rings and all filter
+        // memories contain zeros. Advance the clocks without interpolating zeros.
+        if self.empty_loop
+            && !freeze
+            && self.phase < 1.0
+            && phase_inc <= 1.0
+            && (fade || self.current == target)
+            && frames
+                .iter()
+                .all(|frame| frame[0].to_bits() | frame[1].to_bits() == 0)
+        {
+            for _ in 0..frames.len() {
+                self.phase += phase_inc;
+                if self.phase >= 1.0 {
+                    self.phase -= 1.0;
+                }
+            }
+            self.fade_position = self
+                .fade_position
+                .saturating_add(frames.len())
+                .min(self.fade_frames);
+            for ring in self
+                .lines
+                .iter_mut()
+                .chain(self.diffusion.iter_mut().flatten())
+            {
+                ring.advance_empty(frames.len());
+            }
+            if output.is_sign_negative() {
+                frames.fill([-0.0; 2]);
+            }
+            if let Some(meter) = &mut self.meter {
+                meter.push_silence(frames.len(), self.rate);
+            }
+            let flight =
+                self.current[0].max(self.current[1]).ceil() as u64 + self.diffusion_delay() as u64;
+            self.sleep.observe(true, 0.0, 0.0, frames.len(), flight);
+            return;
+        }
+        self.empty_loop = false;
+
         let hp = one_pole(exp_map(p[16], 20.0, 2000.0), self.rate);
         let lp = one_pole(exp_map(p[17], 200.0, 20_000.0), self.rate);
         let tape_coefficient = one_pole(8000.0, self.rate);
@@ -671,6 +720,123 @@ mod tests {
                 },
             );
         }
+    }
+
+    #[test]
+    fn empty_loop_keeps_meter_history_and_resumes_after_automation_and_clear() {
+        let make = || {
+            let mut delay = Delay::new(
+                &DeviceState {
+                    params: &[],
+                    bytes: None,
+                },
+                DspPrepareSpec {
+                    sample_rate: 8_000.0,
+                    max_block: 512,
+                },
+            )
+            .unwrap();
+            delay.enable_scope_sampling();
+            delay
+        };
+        let mut reference = make();
+        let mut optimized = make();
+        let mut start = 0;
+        for index in 0..83 {
+            let bpm = if index < 7 { 120.0 } else { 180.0 };
+            for delay in [&mut reference, &mut optimized] {
+                if index == 7 {
+                    delay.set_parameter(9, 1.0);
+                    delay.set_parameter(15, 0.45);
+                    delay.set_parameter(18, 1.0);
+                }
+                if index == 65 {
+                    assert!(delay.device_action(0, 0, 0.0));
+                }
+                if index == 66 {
+                    delay.set_parameter(13, -0.0);
+                }
+                if index == 69 {
+                    delay.set_parameter(13, 0.5);
+                    delay.set_parameter(19, 0.0);
+                }
+            }
+            reference.empty_loop = false;
+            let mut expected = vec![[0.0; 2]; 512 - (index * 17) % 113];
+            if index == 52 {
+                assert!(reference.is_idle() && optimized.is_idle());
+            }
+            if index == 52 || index == 71 {
+                expected[0] = [0.375, -0.25];
+            }
+            let mut actual = expected.clone();
+            let context = ProcessContext {
+                start_frame: start,
+                beat: start as f64 / 4_000.0,
+                bpm,
+                playing: true,
+                beats_per_bar: 4.0,
+                sidechain: None,
+            };
+            reference.process(&mut expected, context);
+            optimized.process(&mut actual, context);
+            let bits = |f: &Frame| f.map(f32::to_bits);
+            assert!(
+                actual.iter().map(bits).eq(expected.iter().map(bits)),
+                "block {index}"
+            );
+            assert_eq!(optimized.is_idle(), reference.is_idle());
+            let before = reference.observed_layers().unwrap();
+            let after = optimized.observed_layers().unwrap();
+            for (layer, len) in history::LENGTHS.into_iter().enumerate() {
+                let mut a = vec![0.0; len];
+                let mut b = vec![0.0; len];
+                assert_eq!(before.read(layer as i32, &mut a), len);
+                assert_eq!(after.read(layer as i32, &mut b), len);
+                assert!(
+                    a.into_iter()
+                        .map(f32::to_bits)
+                        .eq(b.into_iter().map(f32::to_bits))
+                );
+            }
+            start += actual.len() as u64;
+        }
+    }
+
+    #[test]
+    fn empty_loop_keeps_wow_readback_at_extreme_fractional_rate() {
+        let rate = f64::from(f32::MIN_POSITIVE);
+        let mut delay = Delay::new(
+            &DeviceState {
+                params: &[],
+                bytes: None,
+            },
+            DspPrepareSpec {
+                sample_rate: rate,
+                max_block: 64,
+            },
+        )
+        .unwrap();
+        delay.set_parameter(9, 1.0);
+        delay.enable_scope_sampling();
+        let mut frames = [[0.0; 2]; 64];
+        delay.process(
+            &mut frames,
+            ProcessContext {
+                start_frame: 0,
+                beat: 0.0,
+                bpm: 120.0,
+                playing: true,
+                beats_per_bar: 4.0,
+                sidechain: None,
+            },
+        );
+        assert_eq!(frames, [[0.0; 2]; 64]);
+        // The legacy f32 WOW phase overflows at this supported rate.
+        let mut wet = [0.0; history::LENGTHS[2]];
+        let count = delay.observed_layers().unwrap().read(2, &mut wet);
+        assert_eq!(count, wet.len());
+        assert!(wet[count - 1].is_nan());
     }
 
     #[test]

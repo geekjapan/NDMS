@@ -103,16 +103,20 @@ impl RoutingEdit {
             if old == next {
                 continue;
             }
-            if old["type"] != 1 || !same_except(old, next, &["sessionSlots"]) {
+            if !same_except(old, next, &["sessionSlots"]) {
                 return None;
             }
+            let track_kind = old["type"].as_u64();
             if !same_rows(&old["sessionSlots"], &next["sessionSlots"], |old, next| {
                 if old == next {
                     return true;
                 }
-                if resized.is_some()
-                    || !old["audio"].is_null()
-                    || !same_except(old, next, &["lengthBeats"])
+                let playable_kind = match track_kind {
+                    Some(0) => old["audio"].is_object(),
+                    Some(1) => old["audio"].is_null(),
+                    _ => false,
+                };
+                if resized.is_some() || !playable_kind || !same_except(old, next, &["lengthBeats"])
                 {
                     return false;
                 }
@@ -307,5 +311,48 @@ mod tests {
             .apply(session.stamp(), &[Command::DeleteTrack { track }])
             .unwrap();
         assert!(!routed.matches(&session));
+    }
+
+    #[test]
+    fn an_audio_slot_length_edit_keeps_its_target_only_when_other_content_matches() {
+        let document = ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion": 39,
+                "tracks": [{"type": 0, "sessionSlots": [{
+                    "scene": 2, "lengthBeats": 1.5, "loop": true,
+                    "audio": {"sample": "synthetic.wav", "lengthFrames": 24_000, "warpEnabled": 1}
+                }]}]
+            }))
+            .unwrap();
+        let mut session = ProjectSession::new(document);
+        let track = session.track_id(0).unwrap();
+        let before = RoutingEdit::before(&session);
+        let length = Command::SetSessionSlotLength {
+            track,
+            scene: 2,
+            length_beats: 2.,
+        };
+        session
+            .apply(session.stamp(), std::slice::from_ref(&length))
+            .unwrap();
+        assert_eq!(before.resized_session_slot(&session), Some((0, 2)));
+        session.undo(session.stamp()).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[
+                    length,
+                    Command::SetSessionSlot {
+                        track,
+                        scene: 2,
+                        settings: ndms_session::SessionSlotPatch {
+                            loop_enabled: Some(false),
+                            ..Default::default()
+                        },
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(before.resized_session_slot(&session), None);
     }
 }

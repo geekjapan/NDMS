@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui::Color32;
-use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, TrackId, TrackOutput};
+use ndms_session::{Command, CvDevice, DeviceId, DeviceKind, ProjectSession, TrackId, TrackOutput};
 
 use super::super::{Strip, index, label, send_gain, track_for_index};
 use crate::devices_editor::{device_name, registered_slug};
@@ -106,6 +106,7 @@ pub(super) struct Node {
     pub(super) row: usize,
     pub(super) column: usize,
     pub(super) owner: Option<TrackId>,
+    pub(super) scope: Option<super::scope::Config>,
     pub(super) inputs: Vec<Jack>,
     pub(super) outputs: Vec<Jack>,
 }
@@ -124,6 +125,7 @@ pub(super) struct Graph {
     pub(super) wires: Vec<Wire>,
     midi_outputs: BTreeMap<TrackId, NodeId>,
     pub(super) devices: BTreeMap<DeviceId, device::Controls>,
+    pub(super) cv_devices: BTreeMap<NodeId, CvDevice>,
 }
 
 impl Graph {
@@ -144,6 +146,7 @@ impl Graph {
                 row,
                 column: 0,
                 owner: Some(strip.id),
+                scope: None,
                 inputs: vec![Audio],
                 outputs: if is_midi {
                     vec![Audio, Midi]
@@ -179,6 +182,7 @@ impl Graph {
                         row,
                         column,
                         owner: Some(strip.id),
+                        scope: None,
                         inputs: vec![Midi],
                         outputs: vec![Midi],
                     });
@@ -206,6 +210,7 @@ impl Graph {
                         row,
                         column,
                         owner: Some(strip.id),
+                        scope: None,
                         inputs: vec![Midi],
                         outputs: vec![Audio],
                     });
@@ -244,6 +249,7 @@ impl Graph {
                     row,
                     column,
                     owner: Some(strip.id),
+                    scope: None,
                     inputs: if has_key {
                         vec![Audio, Sidechain]
                     } else {
@@ -271,6 +277,7 @@ impl Graph {
                 row,
                 column,
                 owner: Some(strip.id),
+                scope: None,
                 inputs: vec![Audio],
                 outputs: vec![Main, Send, Sidechain],
             });
@@ -290,6 +297,7 @@ impl Graph {
             row: strips.len(),
             column: 0,
             owner: None,
+            scope: None,
             inputs: vec![Audio],
             outputs: vec![],
         });
@@ -305,6 +313,7 @@ impl Graph {
                 row: strips.len(),
                 column: slot + 1,
                 owner: None,
+                scope: None,
                 inputs: vec![Audio],
                 outputs: vec![Audio],
             });
@@ -422,7 +431,8 @@ impl Graph {
 
     pub(super) fn can_patch(&self, node: &Node, jack: Jack) -> bool {
         match jack {
-            Jack::Audio | Jack::Cv | Jack::CvA | Jack::CvB => false,
+            Jack::Audio | Jack::CvA | Jack::CvB => false,
+            Jack::Cv => matches!(node.id, NodeId::Modulator(..)),
             Jack::Main | Jack::Send | Jack::Sidechain => true,
             Jack::Midi => {
                 node.owner

@@ -682,7 +682,7 @@ impl Control {
         self.publish_graph(stamp, renderer, GraphPosition::Session)
     }
 
-    /// Publish a graph with one authored MIDI slot length change.
+    /// Publish a graph with one authored Session slot length change.
     pub fn publish_session_slot_length(
         &mut self,
         stamp: GraphStamp,

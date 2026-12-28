@@ -9,8 +9,10 @@ use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 use super::{Strip, StudioInput};
 use crate::{settings::Language, theme};
 
+mod cv;
 mod layout;
 mod model;
+mod scope;
 #[cfg(test)]
 mod tests;
 
@@ -36,6 +38,8 @@ pub(in crate::studio) struct Editor {
     scope: Option<TrackId>,
     projection: Option<(Stamp, Graph)>,
     patch: Option<(Stamp, Port)>,
+    cv: cv::Editor,
+    cv_scopes: scope::Editor,
     front: Option<NodeId>,
     focused: Option<NodeId>,
     reveal: Option<NodeId>,
@@ -53,6 +57,7 @@ impl Editor {
             view
         };
         self.patch = None;
+        self.cv = cv::Editor::default();
         self.reveal = None;
     }
 
@@ -87,6 +92,7 @@ impl Editor {
         session: &ProjectSession,
         strips: &[Strip<'_>],
         (selected, language): (Option<TrackId>, Language),
+        cv_readback: Option<crate::playback::cv_monitors::CvReadback<'_>>,
         input: &mut StudioInput,
     ) {
         let stamp = session.stamp();
@@ -95,6 +101,7 @@ impl Editor {
         if scope_changed {
             self.scope = scope;
             self.patch = None;
+            self.cv = cv::Editor::default();
             self.focused = None;
         }
         let graph_changed = self
@@ -109,6 +116,7 @@ impl Editor {
             {
                 self.layout = None;
                 self.track_layouts.clear();
+                self.cv_scopes = scope::Editor::default();
                 self.front = None;
                 self.focused = None;
                 self.reveal = None;
@@ -116,8 +124,12 @@ impl Editor {
                 self.no_match = false;
             }
             self.patch = None;
-            self.projection = Some((stamp, Graph::read(session, strips)));
+            self.cv = cv::Editor::default();
+            let graph = Graph::read(session, strips);
+            self.cv_scopes.retain(&graph.nodes);
+            self.projection = Some((stamp, graph));
         }
+        self.cv_scopes.set_stream(cv_readback);
         if self.layout.is_none() {
             self.load_layout(session);
         }
@@ -168,6 +180,7 @@ impl Editor {
             .any(|changed| changed);
             if search.changed() || filters_changed || graph_changed || scope_changed {
                 self.patch = None;
+                self.cv = cv::Editor::default();
                 let found = graph.search(strips, &self.search, &self.signals, scope);
                 self.no_match = !self.search.trim().is_empty() && found.is_none();
                 if search.changed()
@@ -181,6 +194,7 @@ impl Editor {
             if self.no_match {
                 ui.label(theme::secondary(no_match));
             }
+            self.cv.show_status(ui, language);
         });
         let focused = self
             .focused
@@ -387,6 +401,16 @@ impl Editor {
                         controls.show(&mut controls_ui, device, (&node.title, language), input);
                     }
 
+                    if self.signals.cv && matches!(node.id, NodeId::Modulator(..)) {
+                        let wired = node.scope.is_some()
+                            && graph
+                                .wires
+                                .iter()
+                                .any(|wire| wire.to == (node.id, Jack::CvA));
+                        self.cv_scopes
+                            .draw(ui, node, rect, wired, cv_readback, language);
+                    }
+
                     for (outputs, jacks) in [(false, &node.inputs), (true, &node.outputs)] {
                         for &jack in jacks {
                             let port = (node.id, jack);
@@ -396,9 +420,17 @@ impl Editor {
                             let hit =
                                 Rect::from_center_size(center, Vec2::splat(2.0 * JACK_RADIUS));
                             let compatible = !outputs
-                                && self.patch.is_some_and(|(_, from)| {
-                                    graph.command(session, strips, from, port, true).is_some()
-                                });
+                                && (self.cv.accepts(graph, port)
+                                    || self.patch.is_some_and(|(_, from)| {
+                                        if from.1 == Jack::Cv {
+                                            cv::source_patch(from)
+                                                .is_some_and(|patch| patch.accepts(graph, port))
+                                        } else {
+                                            graph
+                                                .command(session, strips, from, port, true)
+                                                .is_some()
+                                        }
+                                    }));
                             let painter = ui.painter();
                             painter.circle_filled(
                                 center,
@@ -430,7 +462,14 @@ impl Editor {
                                     )
                                 });
                                 if response.drag_started_by(egui::PointerButton::Primary) {
+                                    self.cv = cv::Editor::default();
                                     self.patch = Some((stamp, port));
+                                }
+                                if jack == Jack::Cv {
+                                    if response.clicked() {
+                                        self.cv.patch = cv::source_patch(port);
+                                    }
+                                    continue;
                                 }
                                 response.context_menu(|ui| {
                                     let mut connected = false;
@@ -456,24 +495,81 @@ impl Editor {
                                         ui.label("No connection");
                                     }
                                 });
-                            } else if !outputs && jack == Jack::Cv {
+                            } else if outputs
+                                && scope.is_none()
+                                && jack == Jack::Cv
+                                && let Some(&device) = graph.cv_devices.get(&node.id)
+                            {
+                                let response = ui
+                                    .interact(
+                                        hit,
+                                        ui.id().with((port, "cv-source")),
+                                        Sense::click(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::Crosshair);
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Button,
+                                        true,
+                                        format!("{} · CV out", node.title),
+                                    )
+                                });
+                                if response.clicked() {
+                                    self.cv.pick_source(node, device);
+                                }
+                            } else if !outputs
+                                && matches!(jack, Jack::Cv | Jack::CvA | Jack::CvB)
+                                && (scope.is_none() || jack == Jack::Cv)
+                            {
+                                let connected = graph.wires.iter().any(|wire| wire.to == port);
+                                let name = if jack == Jack::Cv && !connected {
+                                    "CV parameter input".to_owned()
+                                } else {
+                                    format!("{} in", jack.name())
+                                };
                                 let response = ui
                                     .interact(
                                         hit,
                                         ui.id().with((port, "cv-inspector", stamp.revision)),
                                         Sense::click(),
                                     )
-                                    .on_hover_text("Inspect CV routes");
+                                    .on_hover_text(match language {
+                                        Language::English => "Inspect CV routes",
+                                        Language::Japanese => "CV 配線を確認",
+                                    });
                                 response.widget_info(|| {
                                     egui::WidgetInfo::labeled(
                                         egui::WidgetType::Button,
                                         true,
-                                        format!("{} · CV in", node.title),
+                                        format!("{} · {name}", node.title),
                                     )
                                 });
+                                if scope.is_none()
+                                    && response.clicked()
+                                    && let Some(patch) =
+                                        self.cv.patch.filter(|patch| patch.accepts(graph, port))
+                                {
+                                    self.cv.drop(graph, session, patch, port, input);
+                                    continue;
+                                }
                                 egui::Popup::menu(&response)
                                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                                     .show(|ui| {
+                                        if !connected {
+                                            ui.label(match language {
+                                                Language::English => {
+                                                    "Drag a compatible CV output here"
+                                                }
+                                                Language::Japanese => {
+                                                    "対応する CV 出力をここにドラッグ"
+                                                }
+                                            });
+                                        }
+                                        if jack != Jack::Cv {
+                                            cv::inspect_input(
+                                                ui, session, graph, port, language, input,
+                                            );
+                                        }
                                         for wire in
                                             graph.wires.iter().filter(|wire| wire.to == port)
                                         {
@@ -524,6 +620,10 @@ impl Editor {
                                                         ui.ctx().request_repaint();
                                                         ui.close();
                                                     }
+                                                }
+                                                if scope.is_none() {
+                                                    self.cv
+                                                        .inspect_route(ui, language, link, input);
                                                 }
                                                 if let Some(depth) = crate::mixer::number(
                                                     ui,
@@ -588,9 +688,13 @@ impl Editor {
                                 })
                             });
                             if let Some(to) = target {
-                                input
-                                    .commands
-                                    .extend(graph.command(session, strips, from, to, true));
+                                if let Some(patch) = cv::source_patch(from) {
+                                    self.cv.drop(graph, session, patch, to, input);
+                                } else {
+                                    input
+                                        .commands
+                                        .extend(graph.command(session, strips, from, to, true));
+                                }
                             }
                         }
                     }
@@ -602,6 +706,9 @@ impl Editor {
         if viewport.state.offset != layout.scroll {
             layout.scroll = viewport.state.offset;
             layout.changed = true;
+        }
+        if scope.is_none() {
+            self.cv.show(ui, session, language, input);
         }
     }
 }

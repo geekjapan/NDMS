@@ -43,6 +43,7 @@ pub(super) fn show(
     selected_track: Option<TrackId>,
     cue_output: Option<&str>,
     language: Language,
+    cv_readback: Option<crate::playback::cv_monitors::CvReadback<'_>>,
 ) -> StudioInput {
     let tr = |s: &'static str| language.text(s);
     let mut input = StudioInput::default();
@@ -76,13 +77,27 @@ pub(super) fn show(
         View::Track => {
             if let Some(strip) = selected {
                 ui.push_id(("track-diagram", strip.id), |ui| {
-                    editor.show(ui, session, &strips, (selected_track, language), &mut input);
+                    editor.show(
+                        ui,
+                        session,
+                        &strips,
+                        (selected_track, language),
+                        cv_readback,
+                        &mut input,
+                    );
                 });
             } else {
                 ui.label(theme::secondary(tr("Select a track to edit its routing.")));
             }
         }
-        View::Global => editor.show(ui, session, &strips, (selected_track, language), &mut input),
+        View::Global => editor.show(
+            ui,
+            session,
+            &strips,
+            (selected_track, language),
+            cv_readback,
+            &mut input,
+        ),
         View::Routes => {
             egui::ScrollArea::vertical()
                 .id_salt("modular-routing")

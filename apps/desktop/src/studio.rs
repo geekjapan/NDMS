@@ -228,6 +228,22 @@ impl StudioState {
         input
     }
 
+    pub(crate) fn keep_slot_selection_after_resize(
+        &mut self,
+        previous: Stamp,
+        current: Stamp,
+        track: TrackId,
+        scene: usize,
+    ) {
+        let target = authoring::Target::Slot { track, scene };
+        if self.selection == Some((previous, target))
+            && previous.generation == current.generation
+            && previous.revision.checked_add(1) == Some(current.revision)
+        {
+            self.selection = Some((current, target));
+        }
+    }
+
     pub(crate) fn keep_held_slot_after_routing(&mut self, stamp: Stamp) {
         if let Some(held) = &mut self.held {
             held.keep_after_routing(stamp);
@@ -261,6 +277,7 @@ impl StudioState {
         selected_track: Option<TrackId>,
         cue_output: Option<&str>,
         language: Language,
+        cv_readback: Option<crate::playback::cv_monitors::CvReadback<'_>>,
     ) -> StudioInput {
         let stamp = session.stamp();
         ui.push_id(("modular", stamp.generation), |ui| {
@@ -271,6 +288,7 @@ impl StudioState {
                 selected_track,
                 cue_output,
                 language,
+                cv_readback,
             )
         })
         .inner

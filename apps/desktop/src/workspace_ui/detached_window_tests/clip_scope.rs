@@ -130,6 +130,16 @@ fn f0641_clip_scope_keeps_tool_and_preview_actions_reachable_in_the_dock() {
         pointer_control(&mut ui, "Ending", Modifiers::SHIFT);
         ui.app.editor_visible = true;
         ui.idle(ROOT);
+        let editor = &ui.app.workspace.as_ref().unwrap().editor;
+        assert!(
+            editor.tool_clips.is_empty(),
+            "selection alone opens ghost notes"
+        );
+        ui.app.show_selection_detail(
+            crate::arrangement::SelectionDetail::OpenSelectedMidi,
+            &ui.ctx,
+        );
+        ui.idle(ROOT);
         ui.click(ROOT, "Generate");
 
         let overflow = !painted_in_clip(&ui.root, "Clip scope");

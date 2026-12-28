@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod clip;
+mod clip_drums;
 mod clip_midi;
 mod clip_stems;
 mod jobs;
 mod mcp;
 mod sharing;
-pub(crate) use {clip::ClipAnalysis, clip_midi::MidiMode, sharing::SampleCandidate};
+pub(crate) use {
+    clip::ClipAnalysis, clip_drums::DrumMidiMode, clip_midi::MidiMode, sharing::SampleCandidate,
+};
 
 use std::{
     future::Future,

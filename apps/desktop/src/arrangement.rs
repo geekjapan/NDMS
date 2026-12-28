@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Consolidation selection follows Nota ArrangementView.cs at ea4778c2.
+// Consolidation selection and playhead navigation follow Nota ArrangementView.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use eframe::egui::{
@@ -59,6 +59,12 @@ pub struct Arrangement {
     pub first_beat: f64,
     pub pixels_per_beat: f64,
     pub follow: bool,
+    follow_suspended: bool,
+    was_playing: bool,
+    playhead_scroll: Option<PlayheadScroll>,
+    piano_reveal: bool,
+    follow_end: f64,
+    zoomed: bool,
     pub selection: Option<Selection>,
     pub(crate) followed_arm_selection: Option<TrackId>,
     pub(crate) master_selected: bool,
@@ -101,6 +107,12 @@ impl Default for Arrangement {
             first_beat: 0.0,
             pixels_per_beat: 28.0,
             follow: false,
+            follow_suspended: false,
+            was_playing: false,
+            playhead_scroll: None,
+            piano_reveal: false,
+            follow_end: 0.0,
+            zoomed: false,
             selection: None,
             followed_arm_selection: None,
             master_selected: false,
@@ -139,6 +151,12 @@ impl Default for Arrangement {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PlayheadScroll {
+    Reveal,
+    Center,
+}
+
 #[derive(Clone)]
 struct TimeRange {
     rows: Vec<usize>,
@@ -166,6 +184,7 @@ struct ClipClipboard {
 pub(crate) enum SelectionDetail {
     Follow,
     Open,
+    OpenSelectedMidi,
 }
 
 impl SelectionDetail {
@@ -763,7 +782,87 @@ impl Arrangement {
         }
     }
 
+    pub(crate) fn follow_suspended(&self) -> bool {
+        self.follow && self.follow_suspended
+    }
+
+    pub(crate) fn suspend_follow(&mut self) {
+        if self.follow && self.was_playing {
+            self.follow_suspended = true;
+            self.piano_reveal = false;
+        }
+    }
+
+    pub(crate) fn observe_playback(&mut self, playing: bool) {
+        if playing && !self.was_playing {
+            self.follow_suspended = false;
+        }
+        self.was_playing = playing;
+    }
+
+    pub(crate) fn toggle_follow(&mut self) {
+        self.follow = self.follow_suspended() || !self.follow;
+        self.follow_suspended = false;
+        self.playhead_scroll = self.follow.then_some(PlayheadScroll::Center);
+        self.piano_reveal = self.follow;
+    }
+
+    pub(crate) fn show_playhead(&mut self) {
+        self.follow_suspended = false;
+        self.playhead_scroll = Some(PlayheadScroll::Reveal);
+        self.piano_reveal = self.follow;
+    }
+
+    pub(crate) fn piano_should_center(&mut self) -> bool {
+        self.follow
+            && !self.follow_suspended
+            && (std::mem::take(&mut self.piano_reveal) || self.was_playing)
+    }
+
+    pub(crate) fn follow_timeline_end(&self, song: &Song) -> f64 {
+        Self::content_end(song).max(self.follow_end)
+    }
+
+    fn content_end(song: &Song) -> f64 {
+        let bar = song.meter.at_beat(0.0).marker.beats_per_bar().max(1.0);
+        ((song.end_beat / bar).ceil() * bar + 16.0).max(64.0)
+    }
+
+    fn scale<'a>(&self, origin: f32, song: &'a Song) -> Scale<'a> {
+        Scale::new(origin, self.first_beat, self.pixels_per_beat, &song.tempo)
+    }
+
+    fn track_playhead(&mut self, song: &Song, width: f32, position: f64, gesturing: bool) {
+        let zoomed = std::mem::take(&mut self.zoomed);
+        if width <= 0.0 || !position.is_finite() || gesturing {
+            return;
+        }
+        let scroll = self.playhead_scroll.take().or_else(|| {
+            (self.follow && !self.follow_suspended() && self.was_playing && !zoomed)
+                .then_some(PlayheadScroll::Center)
+        });
+        let offset = match scroll {
+            Some(PlayheadScroll::Center) => width * 0.5,
+            Some(PlayheadScroll::Reveal) => {
+                let x = self.scale(0.0, song).x(position);
+                if (width * 0.05..=width * 0.95).contains(&x) {
+                    return;
+                }
+                width * 0.25
+            }
+            None => return,
+        };
+        let at_playhead = Scale::new(0.0, position, self.pixels_per_beat, &song.tempo);
+        let right = at_playhead.beat(width);
+        if right > Self::content_end(song) {
+            let bar = song.meter.at_beat(0.0).marker.beats_per_bar().max(1.0);
+            self.follow_end = self.follow_end.max(((right + 16.0) / bar).ceil() * bar);
+        }
+        self.first_beat = at_playhead.beat(-offset).max(0.0);
+    }
+
     pub fn zoom_at(&mut self, factor: f64, screen_x: f64) {
+        self.zoomed = true;
         self.initial_view = false;
         let beat = self.first_beat + screen_x / self.pixels_per_beat;
         self.pixels_per_beat = (self.pixels_per_beat * factor).clamp(MIN_ZOOM, MAX_ZOOM);
@@ -805,6 +904,7 @@ impl Arrangement {
         tempo_mapping.restore_viewport(self, &song.tempo, session.stamp());
 
         self.playhead = position;
+        self.observe_playback(playing);
         self.sync_selection(session, song);
         if self.drag.is_some_and(|drag| drag.stamp != session.stamp())
             || ui.input(|input| input.key_pressed(egui::Key::Escape))
@@ -823,20 +923,11 @@ impl Arrangement {
                 self.fit(1.0_f64.max(song.end_beat), timeline_width);
             }
         }
-        let view = Scale::new(0.0, self.first_beat, self.pixels_per_beat, &song.tempo);
-        let span = view.beat(timeline_width) - self.first_beat;
-        if !tempo_mapping.active()
-            && playing
-            && self.follow
-            && (position < self.first_beat || position > self.first_beat + span * 0.9)
-        {
-            self.first_beat = (position - span * 0.12).max(0.0);
-        }
         if !tempo_mapping.active() && ui.rect_contains_pointer(bounds) {
             let (pointer, scroll, zoom, shifted) = ui.input(|input| {
                 (
                     input.pointer.hover_pos(),
-                    input.smooth_scroll_delta,
+                    input.raw_scroll_delta,
                     input.zoom_delta(),
                     input.modifiers.shift,
                 )
@@ -852,16 +943,51 @@ impl Arrangement {
                         self.first_beat = axis.clock.beat_at_seconds(seconds);
                     }
                 } else {
-                    let distance = if shifted {
-                        scroll.x + scroll.y
-                    } else {
+                    let over_strip = pointer.y < bounds.top() + OVERVIEW + RULER;
+                    let distance = if scroll.x.abs() > scroll.y.abs() {
                         scroll.x
+                    } else if shifted || over_strip {
+                        scroll.y
+                    } else {
+                        0.0
                     };
-                    self.first_beat = scale.beat(origin - distance);
+                    if distance != 0.0 {
+                        self.suspend_follow();
+                        self.first_beat = scale.beat(origin - distance);
+                        ui.input_mut(|input| input.smooth_scroll_delta = egui::Vec2::ZERO);
+                    }
                 }
             }
         }
-        self.first_beat = self.first_beat.clamp(0.0, song.end_beat.max(0.0) + span);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let (overview, _) = ui.allocate_exact_size(vec2(width, OVERVIEW), Sense::hover());
+        let overview_canvas = columns.split(overview).1.shrink2(vec2(8.0, 5.0));
+        if !tempo_mapping.active() {
+            self.navigate_overview(ui, overview_canvas, song, timeline_width);
+        }
+        let gesturing = tempo_mapping.active()
+            || ui.ctx().drag_stopped_id().is_some()
+            || ui.input(|input| {
+                input.pointer.primary_down()
+                    && input
+                        .pointer
+                        .press_origin()
+                        .is_some_and(|point| timeline.contains(point))
+            });
+        self.track_playhead(song, timeline.width(), position, gesturing);
+        let content_end = Self::content_end(song);
+        if self.follow_end <= content_end
+            || (!playing
+                && position <= content_end
+                && self.scale(0.0, song).beat(timeline_width) <= content_end)
+        {
+            self.follow_end = 0.0;
+        }
+        let end = content_end.max(self.follow_end);
+        let max_start = Scale::new(0.0, end, self.pixels_per_beat, &song.tempo)
+            .beat(-timeline_width)
+            .max(0.0);
+        self.first_beat = self.first_beat.clamp(0.0, max_start);
         let footer = Rect::from_min_max(
             pos2(bounds.left(), (bounds.bottom() - ROW).max(bounds.top())),
             bounds.right_bottom(),
@@ -884,10 +1010,8 @@ impl Arrangement {
             &mut result.commands,
         );
         let preview = tempo_mapping.scale(initial);
-        let span = preview.beat(timeline.right()) - preview.beat(origin);
-        ui.spacing_mut().item_spacing.y = 0.0;
-        let (overview, _) = ui.allocate_exact_size(vec2(width, OVERVIEW), Sense::hover());
-        self.overview(ui, overview, columns, song, span, position);
+        let right = preview.beat(timeline.right());
+        self.overview(ui, overview, columns, song, right, position);
         let (ruler, _) = ui.allocate_exact_size(vec2(width, RULER), Sense::hover());
         let (ruler_header, ruler_canvas) = columns.split(ruler);
         let initial = Scale::new(origin, self.first_beat, self.pixels_per_beat, &song.tempo);
@@ -961,6 +1085,47 @@ impl Arrangement {
                 Stroke::NONE,
             ));
             ruler_painter.vline(playhead_x, ruler.y_range(), Stroke::new(1.0, themed(AMBER)));
+        } else if ruler_canvas.is_positive() && playhead_x.is_finite() {
+            let left = playhead_x < ruler_canvas.left();
+            let width = ruler_canvas.width().min(22.0);
+            let edge = if left {
+                ruler_canvas.left()
+            } else {
+                ruler_canvas.right()
+            };
+            let dir = if left { 1.0 } else { -1.0 };
+            let rect = Rect::from_two_pos(
+                pos2(edge, ruler.top()),
+                pos2(edge + dir * width, ruler.bottom()),
+            );
+            let label = track_menu.language.text("Show playhead");
+            let arrow = ui
+                .interact(rect, ui.id().with("show-playhead-arrow"), Sense::click())
+                .on_hover_text(label)
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            arrow.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+            let visuals = ui.style().interact(&arrow);
+            ruler_painter.rect_filled(
+                rect,
+                0.0,
+                if arrow.hovered() || arrow.has_focus() {
+                    visuals.weak_bg_fill
+                } else {
+                    themed(PANEL)
+                },
+            );
+            let tip = edge + dir * width * 0.27;
+            let base = edge + dir * width * 0.62;
+            let y = ruler.center().y;
+            ruler_painter.add(Shape::convex_polygon(
+                vec![pos2(tip, y), pos2(base, y - 4.5), pos2(base, y + 4.5)],
+                themed(AMBER),
+                Stroke::NONE,
+            ));
+            if arrow.clicked() {
+                self.show_playhead();
+                ui.ctx().request_repaint();
+            }
         }
 
         if let Some(command) =
@@ -1436,29 +1601,10 @@ impl Arrangement {
             .unwrap_or(snapped)
     }
 
-    fn overview(
-        &mut self,
-        ui: &mut Ui,
-        area: Rect,
-        columns: Columns,
-        song: &Song,
-        span: f64,
-        position: f64,
-    ) {
-        let (gutter, canvas) = columns.split(area);
-        ui.painter().rect_filled(area, 0.0, themed(WELL));
-        ui.painter().rect_filled(gutter, 0.0, themed(PANEL));
-        let rect = canvas.shrink2(vec2(8.0, 5.0));
+    fn navigate_overview(&mut self, ui: &Ui, rect: Rect, song: &Song, width: f32) {
         if !rect.is_positive() {
             return;
         }
-        let length = song
-            .end_beat
-            .max(span * 1.25)
-            .max(position + 1.0)
-            .max(self.first_beat + span);
-        let per_beat = f64::from(rect.width()) / length;
-        let x_at = |beat: f64| rect.left() + (beat * per_beat) as f32;
         let response = ui.interact(
             rect,
             ui.id().with("overview-scroll"),
@@ -1472,9 +1618,38 @@ impl Arrangement {
             .interact_pointer_pos()
             .filter(|_| response.clicked() || response.dragged())
         {
-            self.first_beat = ((f64::from(pointer.x - rect.left()) / per_beat) - span / 2.0)
-                .clamp(0.0, (length - span).max(0.0));
+            let length = Self::content_end(song)
+                .max(self.follow_end)
+                .max(self.scale(0.0, song).beat(width));
+            let fraction = f64::from((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+            let at_pointer = Scale::new(0.0, fraction * length, self.pixels_per_beat, &song.tempo);
+            let next = at_pointer.beat(-width * 0.5).max(0.0);
+            if (next - self.first_beat).abs() > 1e-9 {
+                self.suspend_follow();
+                self.first_beat = next;
+            }
         }
+    }
+
+    fn overview(
+        &self,
+        ui: &Ui,
+        area: Rect,
+        columns: Columns,
+        song: &Song,
+        right: f64,
+        position: f64,
+    ) {
+        let (gutter, canvas) = columns.split(area);
+        ui.painter().rect_filled(area, 0.0, themed(WELL));
+        ui.painter().rect_filled(gutter, 0.0, themed(PANEL));
+        let rect = canvas.shrink2(vec2(8.0, 5.0));
+        if !rect.is_positive() {
+            return;
+        }
+        let length = Self::content_end(song).max(self.follow_end).max(right);
+        let per_beat = f64::from(rect.width()) / length;
+        let x_at = |beat: f64| rect.left() + (beat * per_beat) as f32;
         let painter = ui.painter().with_clip_rect(rect);
         painter.rect_filled(rect, 3.0, themed(CANVAS));
         let row_height = rect.height() / song.tracks.len().max(5) as f32;
@@ -1494,7 +1669,7 @@ impl Arrangement {
         }
         let view = Rect::from_min_max(
             pos2(x_at(self.first_beat), rect.top()),
-            pos2(x_at(self.first_beat + span), rect.bottom()),
+            pos2(x_at(right), rect.bottom()),
         );
         painter.rect_filled(view, 3.0, Color32::from_white_alpha(13));
         painter.rect_stroke(
@@ -2145,15 +2320,26 @@ impl Arrangement {
                 return;
             }
             if matches!(clip.content, ClipContent::Audio { .. }) {
-                use crate::analysis::{ClipAnalysis, MidiMode};
+                use crate::analysis::{ClipAnalysis, DrumMidiMode, MidiMode};
 
                 ui.menu_button("Convert", |ui| {
-                    for (label, mode) in [
-                        ("Melody to new MIDI track", MidiMode::Melody),
-                        ("Harmony to new MIDI track", MidiMode::Harmony),
+                    for (label, analysis) in [
+                        (
+                            "Melody to new MIDI track",
+                            ClipAnalysis::Midi(MidiMode::Melody),
+                        ),
+                        (
+                            "Harmony to new MIDI track",
+                            ClipAnalysis::Midi(MidiMode::Harmony),
+                        ),
+                        ("Convert Drums", ClipAnalysis::DrumMidi(DrumMidiMode::Drums)),
+                        (
+                            "Slice to New MIDI Track",
+                            ClipAnalysis::DrumMidi(DrumMidiMode::Slice),
+                        ),
                     ] {
                         if ui.button(label).clicked() {
-                            input.clip_analysis = Some((track.id, index, ClipAnalysis::Midi(mode)));
+                            input.clip_analysis = Some((track.id, index, analysis));
                             ui.close();
                         }
                     }
@@ -2163,7 +2349,7 @@ impl Arrangement {
                 if !self.additional_midi_selections(session, song).is_empty()
                     && ui.button("Edit selected clips together").clicked()
                 {
-                    input.selection_detail = Some(SelectionDetail::Open);
+                    input.selection_detail = Some(SelectionDetail::OpenSelectedMidi);
                     ui.close();
                 }
                 if ui.button("Duplicate linked").clicked() {
@@ -3563,7 +3749,6 @@ mod tests {
         let mut arrangement = Arrangement {
             selection: Some(selection),
             selected_clip: clip_id(&session, track, 0),
-            first_beat: 0.2,
             follow: true,
             ..Default::default()
         };

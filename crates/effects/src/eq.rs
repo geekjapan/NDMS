@@ -300,6 +300,21 @@ impl BandDsp {
         }
     }
 
+    fn settled_identity(&self, band: &Band) -> bool {
+        !band.enabled
+            || (self.controls == Some(band.controls)
+                && self.route == Route::Stereo
+                && self.cascade.coefficients[..self.cascade.len]
+                    .iter()
+                    .all(|coefficient| coefficient.is_identity())
+                && self.history.iter().all(|channel| {
+                    channel[..self.cascade.len]
+                        .iter()
+                        .flatten()
+                        .all(|sample| sample.to_bits() == 0)
+                }))
+    }
+
     fn filter(&mut self, channel: usize, mut sample: f64) -> f64 {
         for (coef, history) in self.cascade.coefficients[..self.cascade.len]
             .iter()
@@ -661,6 +676,33 @@ impl Processor for Eq {
         let gains = self.gains.get_or_insert(targets);
         let rate = self.phase.rate(self.rate);
         let active = self.target.iter().any(|band| band.enabled);
+        if matches!(self.phase, Phase::Zero)
+            && !solo
+            && !warm
+            && sidechain.is_none()
+            && *gains == targets
+            && silent
+            && self
+                .bands
+                .iter()
+                .zip(&self.target)
+                .all(|(state, band)| state.settled_identity(band))
+            && frames
+                .iter()
+                .all(|frame| frame[0].to_bits() | frame[1].to_bits() == 0)
+        {
+            if active {
+                self.control_remaining =
+                    (usize::from(self.control_remaining) + 16 - frames.len() % 16) as u8 % 16;
+            }
+            if let Some(meter) = &mut self.meter {
+                meter.begin();
+                meter.silence(frames.len());
+                meter.end([0.0; 2], decay, auto_db, false);
+            }
+            self.quiet_frames = self.quiet_frames.saturating_add(frames.len());
+            return;
+        }
         let mut peak = 0.0_f32;
         let mut input_peak = 0.0_f32;
         if let Some(meter) = &mut self.meter {
@@ -670,14 +712,14 @@ impl Processor for Eq {
             let input = *frame;
             let mut filter = |frame: Frame| {
                 if self.control_remaining == 0 {
-                    for (state, band) in self.bands.iter_mut().zip(self.target) {
+                    for (state, &band) in self.bands.iter_mut().zip(&self.target) {
                         state.glide(band, self.band_ratio, rate, self.params[ADAPTIVE_Q] >= 0.5);
                     }
                     self.control_remaining = 16;
                 }
                 self.control_remaining -= 1;
                 let mut frame = frame.map(f64::from);
-                for (state, band) in self.bands.iter_mut().zip(self.target) {
+                for (state, band) in self.bands.iter_mut().zip(&self.target) {
                     if band.enabled {
                         frame = state.run(frame, false);
                     }
