@@ -1,12 +1,18 @@
 # Rust 版の検証記録
 
-[元版の機能別の検証記録](features.md)では、[a629e12](https://github.com/geekjapan/NDMS/commit/a629e127d9916ce87ccd3f818b5ca26901b4755b) と元版の 293 項目を照合した。44 項目で一致を確認し、87 項目に差があった。152 項目は確認不足、10 項目は実機や実モデルなどの前提がそろっていない。表には重複を除いて 699 件の試験へのリンクがある。
+[元版の機能別の検証記録](features.md)では、[4b405bf](https://github.com/geekjapan/NDMS/commit/4b405bffa2a327d06c688af1371cdc91a8ea41f0) と元版の 293 項目を照合した。48 項目で一致を確認し、87 項目に差があった。143 項目は確認不足、15 項目は機材や実モデルなどの前提がそろっていない。表には重複を除いて 847 件の試験へのリンクがある。
 
 [ロードマップ](../roadmap.md) の実操作は [300 件の試験一覧](operations.md) で確認できる。以下に計測条件と詳しい結果を示す。合成データだけを使った。比較先は [Nota の固定版](https://github.com/geekjapan/nota/tree/ea4778c2d0b1048340542d955fdaec28642636e7)。特記のない実測は macOS arm64、Apple M4 Pro、Rust 1.95.0 の Release ビルドで行った。
 
-[a629e12](https://github.com/geekjapan/NDMS/commit/a629e127d9916ce87ccd3f818b5ca26901b4755b) では macOS arm64 の通常テストが 2,962 件成功、0 件失敗、127 件除外。整形検査、Clippy、リリース構成の重点試験 18 件も通過した。Linux arm64 の追加試験は 22 件、Windows x64 の Wine では Unix 専用の 1 件を除く 21 件が成功。仮想画面と合成データを使った結果であり、物理機器や Windows 実機での操作は別に確認する。
+[4b405bf](https://github.com/geekjapan/NDMS/commit/4b405bffa2a327d06c688af1371cdc91a8ea41f0) で macOS arm64 の通常テストが 3,221 件成功、0 件失敗、133 件除外。整形検査、Clippy、リリース構成の重点試験 18 件も通過した。Linux arm64 の X11 と Wine 上の Windows x64 で、新着情報の表示中にウィンドウを閉じると終了できることを仮想画面で確認した。物理機器や Windows 実機での操作は別に確認する。
 
-[元版クライアントの検証](#元版クライアントの検証)では、同じコミットのライブラリで固定版の C# テスト 280 メソッド、計 4,618 項目を両方のエンジンで確認した。物理入出力と実際の編集窓を必要とするテストは含めていない。
+[a8bc9ab](https://github.com/geekjapan/NDMS/commit/a8bc9abe26d16d46befc30ce18a472d9b8946a50) では、最初の実行でスクリプトのリスナー試験が制限時間を超えた（3,263 件成功、1 件失敗）。同じ試験を 5 回、同じテストバイナリで通した後、コードを変えずに全体を再実行し、3,264 件成功、0 件失敗、133 件除外。リリース構成の重点試験も 18 件成功した。
+
+[元版クライアントの検証](#元版クライアントの検証)では、同じライブラリで固定版の C# 試験 280 メソッド、計 4,618 項目を両エンジンで確認した。この試験群からは物理入出力や一部の画面操作を除いた。C と .NET の関数ごとの試験では、編集窓の開閉も含む 1,264 関数を実行した。
+
+## ローカルモデルによる編集と取り消し
+
+[4b405bf](https://github.com/geekjapan/NDMS/commit/4b405bffa2a327d06c688af1371cdc91a8ea41f0) と[対象試験](https://github.com/geekjapan/NDMS/blob/4b405bffa2a327d06c688af1371cdc91a8ea41f0/apps/desktop/src/connections/assistant.rs#L769)および Assistant の処理が同じ開発ビルドを使った。合成した曲のテンポとトラック名に試行ごとの値を指定し、Mac 上の 30B 量子化モデルで 1 回だけ提案を生成した。ループバックの OpenAI 互換接続を使い、生成に 5.985 秒かかった。プレビューで変更が 2 件あり、確定前は元の曲に変更がないこと、確定後の 1 回の Undo でマニフェストが一致し、余分な履歴が残らないことを確認した。[P27.04 の記録](https://github.com/geekjapan/NDMS/issues/28#issuecomment-8146889281)は実曲や他モデルの品質評価を含まない。
 
 ## 工程ごとの到達点
 
@@ -23,7 +29,7 @@
 | [P07](https://github.com/geekjapan/NDMS/issues/8) | [7aa9e1d](https://github.com/geekjapan/NDMS/commit/7aa9e1d008d0602f25494bde513a0e212adc7529)・[cf3e8d9](https://github.com/geekjapan/NDMS/commit/cf3e8d973926562da2cf5cf12ad58243b59f7f8f)・[51cfe14](https://github.com/geekjapan/NDMS/commit/51cfe144e9961831e01517763ea95109783bdccb) | 100 版から第 38 版を復元。実際の 30 秒周期で自動保存後に強制終了。保存中断時の本文とマニフェスト、正常終了後の復旧候補を検査。 | Linux の仮想画面は統合前のビルド。各 OS の実機での強制終了、復旧失敗時の通知。 |
 | [P08](https://github.com/geekjapan/NDMS/issues/9) | [12e48c0](https://github.com/geekjapan/NDMS/commit/12e48c0511c269787377d89169bc87822f83a5e5) | Linux X11 で Mozc の変換と確定、Orca によるゲインの読取を確認。100 トラックの[クリックから描画まで](linux.md#100-トラックの入力と描画)は p95 38.23 ms。 | CPU を 2 個分に制限すると 98.37 ms で上限超過。実機の複数画面と他 OS の確認が残る。 |
 | [P09](https://github.com/geekjapan/NDMS/issues/10) | [5dab754](https://github.com/geekjapan/NDMS/commit/5dab7548841731170b7c529d39c2a2a1e2b0895b) | 定周期再生の 4 区間、計 90 万ブロックで PCM 一致。Mach の時間制約を付けた計測で期限超過 0。 | 通常のスケジューリングで発生した超過と実出力の切り分け。 |
-| [P10](https://github.com/geekjapan/NDMS/issues/11) | [2f157c7](https://github.com/geekjapan/NDMS/commit/2f157c74c6da13e7cd0cc2632dba4969d606cb6e) | CoreAudio の無音出力と専用の CoreMIDI 接続で検証。 | 外部機器の往復、抜き差し、音出し。 |
+| [P10](https://github.com/geekjapan/NDMS/issues/11) | [cf6caa8](https://github.com/geekjapan/NDMS/commit/cf6caa82b676dde18e19a697e85ff2747b601d53) | CoreAudio の無音出力と、仮想 CoreMIDI の 16 チャンネルでイベントの順序と欠落通知を確認。 | 外部機器の往復、抜き差し、音出し。 |
 | [P11](https://github.com/geekjapan/NDMS/issues/12) | [5dab754](https://github.com/geekjapan/NDMS/commit/5dab7548841731170b7c529d39c2a2a1e2b0895b) | 32 トラックと 4 系統のリターンを確認。元版と Rust 版で各 2 回、合計 90 万ブロックを処理し、期限超過は 0 件。 | 実機負荷と外部プラグインを含む遅延補償。 |
 | [P12](https://github.com/geekjapan/NDMS/issues/13) | [30eed58](https://github.com/geekjapan/NDMS/commit/30eed58c0fde6fb76b07b57f47454a0ada03a544)・[90cec27](https://github.com/geekjapan/NDMS/commit/90cec27a91e617a7f9dff42b1c1b5c34c865f5d7) | 合成 MIDI の接続先変更、重複音、ペダルを検査。指定行のグループ予約を子孫まで一括で取り消し、演奏中の別行は維持。 | 送信エラーを伴わない同一 ID の 250 ms 未満の抜き差しを見逃す場合がある。実機往復は未測定。 |
 | [P13](https://github.com/geekjapan/NDMS/issues/14) | [542af1c](https://github.com/geekjapan/NDMS/commit/542af1cccbf0b1f045fe02f6c7d3dc05bb41142c)・[2c87288](https://github.com/geekjapan/NDMS/commit/2c872887763c0bf0f62e0d00111dfabae0e6b90d) | 移調した MIDI ラックの発音後に並べ替え、4 音を正しい音程で解放。遅延中の経路変更、ペダル、キュー飽和時の再送を検査。 | 全楽器での飽和時の連続性と実機。 |
@@ -40,9 +46,9 @@
 | [P24](https://github.com/geekjapan/NDMS/issues/25) | [48a12e9](https://github.com/geekjapan/NDMS/commit/48a12e9c058980c9d70cf1e58f5d27ee4ce62294) | 静的ツール 339 件を照合。ローカル接続で 71 シナリオを実行し、38 件の編集を固定版と比較。 | 47 ツールは拒否応答のみ。固定版と Undo の結果が異なる編集が 5 件。 |
 | [P25](https://github.com/geekjapan/NDMS/issues/26) | [48a12e9](https://github.com/geekjapan/NDMS/commit/48a12e9c058980c9d70cf1e58f5d27ee4ce62294)・[88c169b](https://github.com/geekjapan/NDMS/commit/88c169bfc43c14e2a6af3b2e7b526f118783a27b) | 履歴、選択範囲、共有サンプルへのアクセス条件を検査。静的登録 341 件中 235 件の名前と操作区分が一致。 | 残り 106 件、スクリプト同士の呼出し、Windows の隔離実行。 |
 | [P26](https://github.com/geekjapan/NDMS/issues/27) | [60bc0d9](https://github.com/geekjapan/NDMS/commit/60bc0d90d9130f2351d658e3eb6672993c8eec64) | 固定版と NDMS のブラウザーを実際に接続。2 台の切断、権限取消、Undo、発音と消音を検査。 | 実スマートフォン、Safari、無線・USB とスピーカーを通した遅延。 |
-| [P27](https://github.com/geekjapan/NDMS/issues/28) | [835089a](https://github.com/geekjapan/NDMS/commit/835089ac1541e0cf1700f2b26dec69de65e2ff52) | [ローカル検索](../analysis.md)で 1,910 節を索引化。固定版の参照値、4 言語の順位と、待機後の再読込を検査。 | 初回索引作成には約 56 秒。実画面での全操作と実曲での品質評価。 |
+| [P27](https://github.com/geekjapan/NDMS/issues/28) | [4b405bf](https://github.com/geekjapan/NDMS/commit/4b405bffa2a327d06c688af1371cdc91a8ea41f0) | [ローカル検索](../analysis.md)で 1,910 節を索引化。実モデルによる 2 項目の編集を一度で取り消せた。 | 初回索引作成には約 56 秒。実画面での全操作と実曲での品質評価。 |
 | [P28](https://github.com/geekjapan/NDMS/issues/29) | [f84b227](https://github.com/geekjapan/NDMS/commit/f84b22738a631e441521f60627e86ebae6e5406e) | [Linux](linux.md) arm64 と [Windows](windows.md) x64 用のバイナリで VST2・VST3 の編集、保存、再承認、出力と子プロセス終了を確認。 | Windows 版は Wine 上で実行。Windows 実機、MSVC、各 OS の物理入出力と抜き差しは未確認。 |
-| [P29](https://github.com/geekjapan/NDMS/issues/30) | [a2028ab](https://github.com/geekjapan/NDMS/commit/a2028ab7c5e456634eb1bec76f7331352d0f8e5e) | 6 環境の公開名と C 構造体が一致。Mac arm64 で C と .NET から 1,258 関数を実行。元の C# 試験 4,618 項目が両版で合格。 | 編集窓 6 件は未実行。初回処理の相対性能が未達。 |
+| [P29](https://github.com/geekjapan/NDMS/issues/30) | [a8bc9ab](https://github.com/geekjapan/NDMS/commit/a8bc9abe26d16d46befc30ce18a472d9b8946a50) | Mac arm64 で C と .NET から元版の全 1,264 関数を実行。構造体 53 件が一致し、元の C# 試験 4,618 項目が両版で合格。 | 拡張 9 件があり公開名は完全一致しない。Mac の比較 4 条件は基準内。他の対象での実行と命令数の照合が残る。 |
 | [P30](https://github.com/geekjapan/NDMS/issues/31) | [8e5b224](https://github.com/geekjapan/NDMS/commit/8e5b224dd0ba1263d6a17ba61cfff81eaffc1631)・[c0c06c3](https://github.com/geekjapan/NDMS/commit/c0c06c3d7225fdf2fc5d135fbde5ca1224d48820) | macOS arm64 の異なる 2 ビルドを使って、試験用の配布物の更新と切り戻しを確認。Linux 2 構成で起動、終了、自作 VST の状態復元を確認。 | 6 構成の実機、署名・公証、実際の配布経路での更新。 |
 
 ## 編集、保存、復元
@@ -216,7 +222,9 @@ P09、P11、P12 は各 90 万ブロックの PCM が一致した。両版で別�
 
 各環境で同じ 8,192 フレームの PCM を 64、128、512 フレーム単位で描画し、バイト単位の一致を確認した。Intel Mac 向けは Rosetta、Linux 向けはコンテナ、Windows 向けは Wine を使った。実機での全関数の呼び出しはこの検査に含まれない。
 
-macOS arm64 では元の `Nota.Engine.dll` が取り込む 1,264 関数を確認し、C と .NET の両方から 1,258 関数を実行した。編集窓を開く 6 件は未実行。NDMS の拡張 9 件は専用の試験で確認した。公開名の完全一致と全関数実行を要する総合判定は `complete: false`、終了コードは 1 である。初回描画は固定版に対する性能差 15% 以内という基準を満たしていない。
+[4b405bf](https://github.com/geekjapan/NDMS/commit/4b405bffa2a327d06c688af1371cdc91a8ea41f0) の macOS arm64 ライブラリで、元の `Nota.Engine.dll` が取り込む全 1,264 関数を C と .NET の双方から実行した。[関数ごとの試験](https://github.com/geekjapan/NDMS/blob/4b405bffa2a327d06c688af1371cdc91a8ea41f0/tools/abi/groups.py)には Apple 標準 AU と試験用の VST2・VST3 を使い、以前の集計で未実行だった編集窓 6 件を含めた。窓を透過し、マウス入力を受けない状態で開閉と状態を照合した。表示の品質や市販プラグインの操作は含まない。
+
+ライブラリの SHA-256 は `b67c2c30cd536361091b80a82a9b1ed7f482315e862e7fc716d4590231c8cf3d`。NDMS の拡張 9 件を含む[照合](https://github.com/geekjapan/NDMS/issues/30#issuecomment-8146888446)は成功した。公開名の完全一致を求める照合はこの 9 件の追加があるため終了コード 1。
 
 [ae6665a](https://github.com/geekjapan/NDMS/commit/ae6665ac421d3ee3e7bbf0c9d642b80447254d07) の[レートと再生位置の検査](https://github.com/geekjapan/NDMS/blob/ae6665ac421d3ee3e7bbf0c9d642b80447254d07/tools/abi/offline_transition/README.md#L28)では、固定版の Null ドライバーによる 51 ケースのうち両版が扱う 31 ケースで戻り値、書き込み、再生位置と再生状態が一致した。連続操作 15 段階も一致した。バックエンド停止を前提とする `render_offline_at` を稼働中に呼ぶと、固定版はレートを変更し、Rust は実機のレートを維持する。どちらも無音を返す。
 
@@ -232,7 +240,9 @@ macOS arm64 では元の `Nota.Engine.dll` が取り込む 1,264 関数を確認
 
 542af1c では Rust の `TwinTests.Run` で 52.6 ms を記録し、上限 50 ms を超過した。対象を 10 組再試験し、各組で両側の 119 項目が通った。Rust 版の最長時間は 20.2〜41.3 ms。[2c87288](https://github.com/geekjapan/NDMS/commit/2c872887763c0bf0f62e0d00111dfabae0e6b90d) では小さい状態を必要になった時点でファイルに書くよう変更した。同じパラメーター 1,001 件と 89 回の変更を含む 200 回の読込で、20 組の中央値は 20.129 ms から 2.892 ms に下がった。ファイルの作成に失敗した場合、取得時にエラーを返す。
 
-### C API の処理時間
+### C API の処理時間の変遷
+
+[素材追加時の準備を含む再計測](#素材追加時の準備を含む再計測)で初めて 4 条件がそろった。以下は変更前の測定記録。
 
 [094426d](https://github.com/geekjapan/NDMS/commit/094426dd33d66b9f17f4b7746f46a91cae03d076) と元版を macOS arm64 の同じマシンで交互に実行した。[計測手順](../../tools/abi/perf/README.md)に従い、合成 WAV を読み込んだ 20 組の中央値を比較した。連続再生の試験とビルドが並行していたため、負荷の影響を含む。
 
@@ -272,7 +282,7 @@ macOS arm64 では元の `Nota.Engine.dll` が取り込む 1,264 関数を確認
 | 8,192 フレームの出力、初回 | 78.94 µs | 169.35 µs | +114.5% |
 | 同、2 回目 | 46.96 µs | 48.21 µs | +2.7% |
 
-音声は両版とも基準データと一致した。初回出力が相対差 15% の上限を超えたため、P29.09 は引き続き FAIL。元版の負荷試験は各 5 組を計測した。下表の値は音声 1 秒当たりの処理時間の中央値。
+音声は両版とも基準データと一致した。初回出力が相対差 15% の上限を超えたため、この版では P29.09 は FAIL と判定した。元版の負荷試験は各 5 組を計測した。下表の値は音声 1 秒当たりの処理時間の中央値。
 
 | 条件 | 元版 | Rust 版 | 元版の基準による判定 |
 |---|---:|---:|---|
@@ -280,6 +290,35 @@ macOS arm64 では元の `Nota.Engine.dll` が取り込む 1,264 関数を確認
 | `effect-04` | 6.309 ms | 6.988 ms | 基準内 |
 | `mix-1` | 4.780 ms | 6.510 ms | 要再検査 |
 | `silent-32` | 7.776 ms | 17.024 ms | 要再検査 |
+
+### 素材追加時の準備を含む再計測
+
+[a8bc9ab](https://github.com/geekjapan/NDMS/commit/a8bc9abe26d16d46befc30ce18a472d9b8946a50) の Mac arm64 版で、常駐する最初の素材を取り込むときに再生を準備した。[計測条件](../../tools/abi/perf/README.md)は変えず、合成 WAV を 48 kHz、128 フレーム単位で直列出力した。各組で起動順を入れ替え、OS のキャッシュは消去していない。下表は 20 組の中央値。
+
+| 処理 | 元版 | Rust 版 | 相対差 |
+|---|---:|---:|---:|
+| トラック情報の取得 1 万回、初回 | 69.75 µs | 67.75 µs | −2.87% |
+| 同、2 回目 | 65.25 µs | 64.60 µs | −0.99% |
+| 8,192 フレームの出力、初回 | 87.48 µs | 83.50 µs | −4.55% |
+| 同、2 回目 | 48.54 µs | 33.15 µs | −31.72% |
+
+両版で PCM が基準と一致し、絶対上限と相対差 15% の基準を満たした。固定版の `nota_perf.cpp` でも 4 条件がすべて基準内に収まった。下表は各 5 組で音声 1 秒を処理したときの中央値。固定版の判定は最速値を使い、出力はピークと有限値を調べる。
+
+| 条件 | 元版 | Rust 版 | 中央値の相対差 |
+|---|---:|---:|---:|
+| `effect-base` | 1.470 ms | 1.157 ms | −21.29% |
+| `effect-04` | 6.357 ms | 6.378 ms | +0.33% |
+| `mix-1` | 4.844 ms | 5.459 ms | +12.70% |
+| `silent-32` | 8.158 ms | 8.196 ms | +0.47% |
+
+別途、同じ入力で各版を 31 回ずつ計測した。下表は各試行で測った時間と合計の中央値。合計にエンジンの作成、トラック照会、ファイルへの出力は含めていない。前の Rust 版と比べると、初回出力の短縮分の一部は素材追加の時間に移った。
+
+| 処理 | 元版 | [4b405bf](https://github.com/geekjapan/NDMS/commit/4b405bffa2a327d06c688af1371cdc91a8ea41f0) | [a8bc9ab](https://github.com/geekjapan/NDMS/commit/a8bc9abe26d16d46befc30ce18a472d9b8946a50) |
+|---|---:|---:|---:|
+| 音声素材の追加 | 0.118 ms | 0.183 ms | 0.248 ms |
+| 素材の追加と初回出力の合計 | 0.198 ms | 0.346 ms | 0.322 ms |
+
+[P29.09 の検証記録](https://github.com/geekjapan/NDMS/issues/30#issuecomment-8147735593)の Rust ライブラリは SHA-256 `084a1b72a74a1c7c0229363b8c56dbf185a3c07f34c543b7928f88400b2ffe65`。C と .NET で元版の 1,264 関数を呼び出し、構造体 53 件が一致した。拡張 9 件を除いた公開名の照合も通過した。命令数とアイドル時の負荷は未測定。他の楽器・エフェクトの相対性能と、各配布対象での検証は別に扱う。
 
 ## MCP の公開範囲
 

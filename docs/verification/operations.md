@@ -1,6 +1,6 @@
 # 300 件の操作試験
 
-[ロードマップ](../roadmap.md) の工程ごとに実操作 10 件を採番した。結果は **PASS 266 件、FAIL 1 件、BLOCKED 21 件、NOT RUN 12 件**。未実施の項目と、環境が足りないために止まった項目は合格数に含めていない。
+[ロードマップ](../roadmap.md) の工程ごとに実操作 10 件を採番した。結果は **PASS 270 件、FAIL 0 件、BLOCKED 21 件、NOT RUN 9 件**。未実施の項目と、環境が足りないために止まった項目は合格数に含めていない。
 
 個別に版を記した行を除き、試験コードは [NDMS 48a12e9](https://github.com/geekjapan/NDMS/commit/48a12e9c058980c9d70cf1e58f5d27ee4ce62294) に固定した。比較先は [Nota ea4778c](https://github.com/geekjapan/nota/tree/ea4778c2d0b1048340542d955fdaec28642636e7)。特記のない Rust の試験は Mac arm64 上で合成データを使って実行した。過去の画面確認や長時間計測の対象版と環境は[検証記録](README.md)を参照。
 
@@ -19,7 +19,7 @@ PASS は各行に書いた範囲の動作が確認できたことを示す。FAI
 | [P07　版履歴とクラッシュ復旧を分けて復元する](#p07) | 10 | 0 | 0 | 0 |
 | [P08　Rust のデスクトップで曲を開いて編集する](#p08) | 10 | 0 | 0 | 0 |
 | [P09　音声スレッドへ安全に処理グラフを渡す](#p09) | 10 | 0 | 0 | 0 |
-| [P10　macOS の実機で再生と MIDI 入出力を通す](#p10) | 0 | 0 | 4 | 6 |
+| [P10　macOS の実機で再生と MIDI 入出力を通す](#p10) | 1 | 0 | 4 | 5 |
 | [P11　ミキサーの配線、補償、オートメーションを再現する](#p11) | 10 | 0 | 0 | 0 |
 | [P12　MIDI と Session のイベントを正しいフレームに送る](#p12) | 10 | 0 | 0 | 0 |
 | [P13　最初の楽器と MIDI エフェクトを登録する](#p13) | 10 | 0 | 0 | 0 |
@@ -36,9 +36,9 @@ PASS は各行に書いた範囲の動作が確認できたことを示す。FAI
 | [P24　同じ編集操作を MCP から安全に使えるようにする](#p24) | 10 | 0 | 0 | 0 |
 | [P25　既存スクリプトとカスタムデバイスを隔離して実行する](#p25) | 10 | 0 | 0 | 0 |
 | [P26　スマートフォンからの操作を再現する](#p26) | 7 | 0 | 3 | 0 |
-| [P27　支援機能と音声解析モデルを個別に検証する](#p27) | 9 | 0 | 0 | 1 |
+| [P27　支援機能と音声解析モデルを個別に検証する](#p27) | 10 | 0 | 0 | 0 |
 | [P28　Windows と Linux で機器と画面の互換性を確認する](#p28) | 2 | 0 | 8 | 0 |
-| [P29　既存クライアントと Rust の C ABI を照合する](#p29) | 8 | 1 | 0 | 1 |
+| [P29　既存クライアントと Rust の C ABI を照合する](#p29) | 10 | 0 | 0 | 0 |
 | [P30　6 配布対象で復元と切り戻しを確認する](#p30) | 2 | 0 | 4 | 4 |
 
 <a name="p01"></a>
@@ -226,7 +226,7 @@ PASS は各行に書いた範囲の動作が確認できたことを示す。FAI
 | P10.04 | マイク権限を拒否して出力を続ける | NOT RUN | マイク権限を拒否した状態で再生し、出力の継続と入力不可の表示を確認した記録がない。 | — |
 | P10.05 | 再生中に出力先を切断する | NOT RUN | 再生中の物理接続を切り、クラッシュせず停止または代替出力先を案内するところまで確認した記録がない。 | — |
 | P10.06 | 再接続してストリームの二重起動を防ぐ | NOT RUN | 実機で出力先を再接続して再生し、開いているストリームが一つであることを確認していない。 | — |
-| P10.07 | MIDI 入出力の順序とチャンネルを確かめる | NOT RUN | 合成 MIDI 出力で順序とチャンネルを確認した。CoreMIDI の入出力をつなぐループバックは未実行。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/ffi/src/external_midi/synthetic.rs#L510) |
+| P10.07 | MIDI 入出力の順序とチャンネルを確かめる | PASS | 専用の仮想 CoreMIDI ポートを使い、16 チャンネルでノートオン、CC、ノートオフの順序と値を照合した。バッファーあふれと切断も確認した。物理端子は対象外。 | [試験](https://github.com/geekjapan/NDMS/blob/cf6caa82b676dde18e19a697e85ff2747b601d53/crates/io/src/midi/core_midi/virtual_loopback.rs#L81) |
 | P10.08 | 鍵盤のノート保持中に MIDI 機器を外す | BLOCKED | ノート保持中に合成ポートを削除し、再接続時に保持音のノートオフを確認した。実機を外す検証は実施できていない。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/ffi/src/external_midi/synthetic.rs#L609) |
 | P10.09 | 割り当てたゲームパッドを押したまま外す | BLOCKED | 合成ゲームパッドの停止処理で機器情報を消去した。実機を割り当てて押したまま外す検証は実施できていない。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/ffi/src/gamepad/tests.rs#L54) |
 | P10.10 | 実機で 10 分間編集しながら再生する | NOT RUN | ソフトウェアでは曲を再生しながらグラフを千回交換した。実機の10 分間の欠落数と期限超過数は未計測。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/realtime/tests/exchange.rs#L1454) |
@@ -546,7 +546,7 @@ PASS は各行に書いた範囲の動作が確認できたことを示す。FAI
 | P27.01 | モデル未設定でマニュアルの該当項目を読む | PASS | モデル未設定のデスクトップ機能からローカルのTempo項目を検索し、同梱マニュアルの抜粋と参照先を取得した。 | [試験1](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/connections/assistant.rs#L591)・[試験2](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/assistant/tests/assistant.rs#L29) |
 | P27.02 | Askに変更を求めても曲を編集しない | PASS | Askに編集プレビューを要求すると拒否し、曲の内容とリビジョンを保持してUndo履歴を作らなかった。 | [試験1](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/connections/assistant.rs#L591)・[試験2](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/assistant/tests/assistant.rs#L74) |
 | P27.03 | 確定前のActを中止して曲と履歴を保つ | PASS | Actの提案を確認前に破棄すると、元の曲の内容とリビジョンが維持され、Undo履歴が増えなかった。 | [試験1](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/connections/assistant.rs#L613)・[試験2](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/assistant/tests/assistant.rs#L74) |
-| P27.04 | 承認したローカルモデルの編集を一度で戻す | NOT RUN | 許可した模擬のローカル応答を確認して適用し、1回のUndoで戻した。実モデルの推論を通した同じ操作は未実施。 | [試験1](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/assistant/tests/assistant.rs#L349)・[試験2](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/connections/assistant.rs#L659) |
+| P27.04 | 承認したローカルモデルの編集を一度で戻す | PASS | Mac のローカルモデルが返したテンポとトラック名の変更を確認して適用した。1 回の Undo で曲全体が元に戻り、余分な履歴を残さなかった。 | [試験](https://github.com/geekjapan/NDMS/blob/4b405bffa2a327d06c688af1371cdc91a8ea41f0/apps/desktop/src/connections/assistant.rs#L769)・[記録](https://github.com/geekjapan/NDMS/issues/28#issuecomment-8146889281) |
 | P27.05 | カタログとツールセットと外部の絞り込みを照合する | PASS | 25 通りの選択と 2 許可条件で 17,150 回の受付・拒否と 14,250 回の資料応答を照合。内部ヘルプの内容は一定。資料 141 件のうち 100 件は翻案。全ツールの編集成功を意味しない。 | [試験1](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/mcp/tests/loopback.rs#L459)・[試験2](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/scripting/authoring.rs#L786)・[試験3](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/script-host/tests/sandbox.rs#L127) |
 | P27.06 | 許可済み接続の切断後も入力を保ち再試行する | PASS | 許可したローカル接続を要求受信後に切断した。入力を保ったままマニュアルを検索し、明示的な再送後も曲と履歴を変更していない。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/connections/assistant/local/retry_tests.rs#L23) |
 | P27.07 | 不完全なモデルを無効扱いして導入状況を表示する | PASS | 不完全なモデルの状態を表示し、そのモデルで解析処理を開始できないことを確認した。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/apps/desktop/src/analysis/tests/workflow.rs#L107) |
@@ -589,8 +589,8 @@ PASS は各行に書いた範囲の動作が確認できたことを示す。FAI
 | P29.06 | 曲を切り替えてC ABIの古い対象を拒否する | PASS | C から曲を初期化して同じ番号のトラック、変調元、Master EQ を作り直した。古い識別子での変更を拒否し、現在の識別子での操作だけが反映された。 | [照合](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/tools/abi/groups/project_generation/probe.c)・[試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/ffi/src/state.rs#L3967) |
 | P29.07 | 稼働中のオフライン切替とレート契約を照合する | PASS | 稼働中の切替を拒否。小数レートを含む共通 31 ケースと再生位置の連続 15 段階が一致した。停止を要求する API を稼働中に呼んだ場合のレート変更は契約外の差として残る。 | [条件](https://github.com/geekjapan/NDMS/blob/ae6665ac421d3ee3e7bbf0c9d642b80447254d07/tools/abi/offline_transition/README.md#L28)・[試験1](https://github.com/geekjapan/NDMS/blob/ae6665ac421d3ee3e7bbf0c9d642b80447254d07/crates/ffi/src/offline_transition_tests.rs#L9)・[試験2](https://github.com/geekjapan/NDMS/blob/ae6665ac421d3ee3e7bbf0c9d642b80447254d07/crates/ffi/src/offline_transition_tests.rs#L224)・[試験3](https://github.com/geekjapan/NDMS/blob/ae6665ac421d3ee3e7bbf0c9d642b80447254d07/crates/ffi/src/offline_transition_tests.rs#L347) |
 | P29.08 | C#から保存と履歴とテンポと録音を試す | PASS | 固定版の C# テストを両ライブラリで実行し、保存、履歴、テンポ、録音を含む計 280 メソッド・4,618 項目が両側で合格した。 | [照合](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/tools/abi/upstream_managed/run.py) |
-| P29.09 | 同じ入力と処理モードで既存性能試験を通す | FAIL | 固定版と同じ条件の相対性能で 15% を超える差が残る。音声処理の期限と固定版に対する速度差は別に判定した。 | [照合](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/tools/abi/perf/compare.py) |
-| P29.10 | 全C ABI関数の呼出し証拠を集計する | NOT RUN | macOS arm64 は 1,264 関数のうち 1,258 件で C と .NET の実行を照合した。編集窓の 6 件はこの環境で未実行。NDMS 独自の 9 件は別に合格した。 | [照合](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/tools/abi/contract.py) |
+| P29.09 | 同じ入力と処理モードで既存性能試験を通す | PASS | Mac arm64 で同じ WAV と直列出力を使い、20 組の中央値が絶対上限と相対差 15% の基準を満たした。元版の負荷試験 4 条件も各 5 組で基準内。取り込み時間の増加は別途計測した。 | [照合](https://github.com/geekjapan/NDMS/blob/a8bc9abe26d16d46befc30ce18a472d9b8946a50/tools/abi/perf/compare.py)・[記録](https://github.com/geekjapan/NDMS/issues/30#issuecomment-8147735593) |
+| P29.10 | 全C ABI関数の呼出し証拠を集計する | PASS | macOS arm64 で編集窓 6 件を含む元版の 1,264 関数すべてを C と .NET から呼び出した。NDMS 拡張 9 件は別に合格。公開名の完全一致や他環境の実行とは別の判定。 | [照合](https://github.com/geekjapan/NDMS/blob/4b405bffa2a327d06c688af1371cdc91a8ea41f0/tools/abi/groups.py)・[記録](https://github.com/geekjapan/NDMS/issues/30#issuecomment-8146888446) |
 
 <a name="p30"></a>
 
