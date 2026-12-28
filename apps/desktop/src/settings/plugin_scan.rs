@@ -6,7 +6,11 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+    },
     time::Duration,
 };
 
@@ -32,7 +36,67 @@ pub(crate) struct Paths {
     au: Option<Vec<PathBuf>>,
 }
 
+#[derive(Default)]
+pub(crate) struct Roots([Vec<PathBuf>; FORMAT_COUNT]);
+
+pub(crate) struct ResolvedRoots([(Vec<PathBuf>, bool); FORMAT_COUNT]);
+
+impl Roots {
+    pub(crate) fn resolve(self) -> ResolvedRoots {
+        ResolvedRoots(self.0.map(|roots| {
+            let mut incomplete = false;
+            let paths = roots
+                .into_iter()
+                .filter_map(|path| match fs::canonicalize(path) {
+                    Ok(path) => Some(path),
+                    Err(error) => {
+                        incomplete |= error.kind() != std::io::ErrorKind::NotFound;
+                        None
+                    }
+                })
+                .collect();
+            (paths, incomplete)
+        }))
+    }
+}
+
+impl ResolvedRoots {
+    pub(crate) fn contains(&self, format: BinaryFormat, source: &Path) -> Option<bool> {
+        let index = FORMATS.iter().position(|item| *item == format)?;
+        let (roots, incomplete) = &self.0[index];
+        let parent = source.parent()?;
+        // Windows canonical paths have a verbatim prefix even when the approval does not.
+        #[cfg(windows)]
+        let resolved = fs::canonicalize(parent);
+        #[cfg(windows)]
+        let parent = match &resolved {
+            Ok(parent) => parent,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(false),
+            Err(_) => return None,
+        };
+        if roots.iter().any(|root| parent.starts_with(root)) {
+            Some(true)
+        } else if *incomplete {
+            None
+        } else {
+            Some(false)
+        }
+    }
+}
+
 impl Paths {
+    pub(super) fn roots(&self, state_root: Option<&Path>) -> Roots {
+        Roots(FORMATS.map(|format| {
+            match format {
+                BinaryFormat::Vst3 => &self.vst3,
+                BinaryFormat::Vst2 => &self.vst2,
+                BinaryFormat::Au => &self.au,
+            }
+            .clone()
+            .unwrap_or_else(|| defaults(format, state_root))
+        }))
+    }
+
     fn slot(&mut self, format: BinaryFormat) -> &mut Option<Vec<PathBuf>> {
         match format {
             BinaryFormat::Vst3 => &mut self.vst3,
@@ -50,7 +114,7 @@ fn label(format: BinaryFormat) -> &'static str {
     }
 }
 
-fn defaults(format: BinaryFormat) -> Vec<PathBuf> {
+fn defaults(format: BinaryFormat, state_root: Option<&Path>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     let home = || std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
     let mut add = |base: Option<std::ffi::OsString>, relative: &str| {
@@ -99,6 +163,14 @@ fn defaults(format: BinaryFormat) -> Vec<PathBuf> {
             add(Some(path.into_os_string()), "");
         }
     }
+    if let Some(root) = state_root.filter(|root| root.is_absolute())
+        && matches!(format, BinaryFormat::Vst2 | BinaryFormat::Vst3)
+    {
+        let path = root.join("plugins").join(label(format));
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
     paths
 }
 
@@ -137,7 +209,7 @@ struct Results {
     incomplete: bool,
 }
 
-fn discover(roots: [Vec<PathBuf>; FORMAT_COUNT]) -> Results {
+fn discover(Roots(roots): Roots, cancelled: &AtomicBool) -> Results {
     let mut results = Results {
         candidates: Default::default(),
         incomplete: false,
@@ -147,6 +219,9 @@ fn discover(roots: [Vec<PathBuf>; FORMAT_COUNT]) -> Results {
         let mut pending: Vec<_> = roots.into_iter().map(|path| (path, 0)).collect();
         let mut visited = BTreeSet::new();
         while let Some((path, depth)) = pending.pop() {
+            if cancelled.load(Ordering::Relaxed) {
+                return results;
+            }
             if !path.is_absolute() || !visited.insert(path.clone()) {
                 continue;
             }
@@ -165,6 +240,9 @@ fn discover(roots: [Vec<PathBuf>; FORMAT_COUNT]) -> Results {
                 }
             };
             for entry in entries {
+                if cancelled.load(Ordering::Relaxed) {
+                    return results;
+                }
                 let Some(remaining) = entries_left.checked_sub(1) else {
                     results.incomplete = true;
                     return results;
@@ -194,10 +272,21 @@ fn discover(roots: [Vec<PathBuf>; FORMAT_COUNT]) -> Results {
     results
 }
 
+struct Discovery {
+    results: Receiver<Results>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for Discovery {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Editor {
     selected: usize,
-    scan: Option<Receiver<Results>>,
+    scan: Option<Discovery>,
     results: Option<Results>,
     error: Option<String>,
 }
@@ -209,6 +298,7 @@ impl Editor {
         lang: Language,
         paths: &mut Paths,
         can_review: bool,
+        state_root: Option<&Path>,
     ) -> Option<(BinaryFormat, PathBuf)> {
         let tr = |label| lang.text(label);
         ui.strong(tr("Plug-in scan folders"));
@@ -218,7 +308,7 @@ impl Editor {
             }
         });
         let format = FORMATS[self.selected];
-        let standard = defaults(format);
+        let standard = defaults(format, state_root);
         let slot = paths.slot(format);
         let mut folders = slot.clone().unwrap_or_else(|| standard.clone());
         let mut changed = false;
@@ -281,7 +371,10 @@ impl Editor {
         }
 
         if let Some(scan) = &self.scan {
-            match scan.try_recv() {
+            match scan.results.try_recv() {
+                Ok(_) if scan.cancelled.load(Ordering::Relaxed) => {
+                    self.scan = None;
+                }
                 Ok(results) => {
                     self.results = Some(results);
                     self.scan = None;
@@ -298,33 +391,45 @@ impl Editor {
         if ui
             .add_enabled(
                 self.scan.is_none(),
-                egui::Button::new(tr("Rescan plug-ins")),
+                egui::Button::new(tr("Find plug-in candidates")),
             )
             .clicked()
         {
-            let roots = FORMATS.map(|format| {
-                paths
-                    .slot(format)
-                    .clone()
-                    .unwrap_or_else(|| defaults(format))
-            });
+            let roots = paths.roots(state_root);
             let (sender, receiver) = mpsc::channel();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let cancellation = Arc::clone(&cancelled);
             self.error = None;
             self.results = None;
             match std::thread::Builder::new()
                 .name("ndms-plugin-discovery".into())
                 .spawn(move || {
-                    let _ = sender.send(discover(roots));
+                    let _ = sender.send(discover(roots, &cancellation));
                 }) {
                 Ok(_) => {
-                    self.scan = Some(receiver);
+                    self.scan = Some(Discovery {
+                        results: receiver,
+                        cancelled,
+                    });
                     ui.ctx().request_repaint_after(Duration::from_millis(50));
                 }
-                Err(error) => self.error = Some(error.to_string()),
+                Err(_) => self.error = Some(tr("The folder scan stopped.").into()),
             }
         }
-        if self.scan.is_some() {
-            ui.spinner();
+        if let Some(scan) = &self.scan {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                if ui
+                    .add_enabled(
+                        !scan.cancelled.load(Ordering::Relaxed),
+                        egui::Button::new(tr("Cancel folder search")),
+                    )
+                    .clicked()
+                {
+                    scan.cancelled.store(true, Ordering::Relaxed);
+                    self.error = Some(tr("The folder search was cancelled.").into());
+                }
+            });
         }
         if let Some(error) = self.error.as_ref() {
             ui.label(error);
@@ -407,6 +512,42 @@ mod tests {
     }
 
     #[test]
+    fn plugin_scan_only_retains_coverage_under_configured_format_roots() {
+        let scratch = tempfile::tempdir().unwrap();
+        let old = scratch.path().join("removed");
+        let active = scratch.path().join("active");
+        fs::create_dir(&old).unwrap();
+        fs::create_dir(&active).unwrap();
+        let old = old.canonicalize().unwrap();
+        let active = active.canonicalize().unwrap();
+        let paths = Paths {
+            vst3: Some(vec![active.clone()]),
+            vst2: Some(vec![old.clone()]),
+            au: Some(Vec::new()),
+        };
+        let scope = paths.roots(None).resolve();
+        assert_eq!(
+            scope.contains(BinaryFormat::Vst3, &active.join("Fixture.vst3")),
+            Some(true)
+        );
+        assert_eq!(
+            scope.contains(BinaryFormat::Vst3, &old.join("Fixture.vst3")),
+            Some(false)
+        );
+        assert_eq!(
+            scope.contains(BinaryFormat::Vst2, &old.join("Fixture.dll")),
+            Some(true)
+        );
+        assert_eq!(
+            scope.contains(
+                BinaryFormat::Vst3,
+                &scratch.path().join("active-other/Fixture.vst3")
+            ),
+            Some(false)
+        );
+    }
+
+    #[test]
     fn plugin_scan_discovery_filters_nested_candidates_without_opening_bundles() {
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path().join("root");
@@ -435,12 +576,15 @@ mod tests {
             fs::create_dir(&au_bundle).unwrap();
             (vst_bundle, au_bundle)
         };
-        let results = discover([
-            vec![root.clone(), nested],
-            vec![root.clone()],
-            #[cfg(target_os = "macos")]
-            vec![root],
-        ]);
+        let results = discover(
+            Roots([
+                vec![root.clone(), nested],
+                vec![root.clone()],
+                #[cfg(target_os = "macos")]
+                vec![root],
+            ]),
+            &AtomicBool::new(false),
+        );
         assert!(!results.incomplete);
         assert_eq!(
             results.candidates,

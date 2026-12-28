@@ -145,6 +145,20 @@ impl Playback {
                             && consent.id == plugin
                             && resolve_consent(session, consent).is_some()
                     });
+                    if (self.output.is_some() || self.pending.is_some())
+                        && let Some(status) = self.hosted_loads.master_status(session, slot, plugin)
+                    {
+                        ui.label(format!("{}. {plugin}", slot + 1));
+                        if let Some(action) = status.show(ui, false) {
+                            actions.push(crate::Action::MasterHostedLoad {
+                                stamp: session.stamp(),
+                                slot,
+                                plugin,
+                                action,
+                            });
+                            ui.close();
+                        }
+                    }
                     let approved = editor.master_effect_approval(plugin).is_some();
                     let verb = if active { "Revoke" } else { "Allow" };
                     let response = ui.add_enabled(
@@ -193,7 +207,7 @@ impl Playback {
         plugin: ndms_session::PluginId,
         binary: Option<Option<ndms_plugins::ApprovedBinary>>,
         enabled: bool,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if session.stamp() != stamp
             || session
                 .hosted_effect(HostedEffect::Master(slot), plugin)
@@ -203,9 +217,38 @@ impl Playback {
         }
         let owner = HostedOwner::Master(slot);
         if !enabled {
-            self.hosted_permissions
-                .retain(|consent| consent.owner != owner);
-            return Ok(());
+            let Some(index) = self
+                .hosted_permissions
+                .iter()
+                .position(|consent| consent.owner == owner)
+            else {
+                return Ok(false);
+            };
+            self.hosted_permissions.remove(index);
+            self.hosted_loads.revoke(owner);
+            if self.output.is_none() && self.pending.is_none() {
+                return Ok(false);
+            }
+
+            // An unchanged project stamp cannot supersede a live graph or an already queued attach.
+            let route = match (&self.output, &self.pending) {
+                (
+                    None,
+                    Some(super::GraphRequest {
+                        destination: super::GraphDestination::Open { route, .. },
+                        ..
+                    }),
+                ) => route.clone(),
+                _ => self.route.clone(),
+            };
+            if let Ok(tempo) = session.playback_tempo() {
+                self.pause(&tempo);
+            }
+            let mapped_output = self.mapped_output.take();
+            self.release_output();
+            self.mapped_output = mapped_output;
+            self.route = route;
+            return Ok(true);
         }
         let binary = binary.ok_or("This master effect needs approval for its exact binary.")?;
         if plugin.binary_format() != binary.as_ref().map(ndms_plugins::ApprovedBinary::format) {
@@ -222,6 +265,7 @@ impl Playback {
                 binary,
             },
         )
+        .map(|()| false)
     }
 }
 
@@ -410,6 +454,126 @@ mod tests {
         let session = &app.workspace.as_ref().unwrap().session;
         assert_eq!(session.document().manifest(), &before);
         assert!(!session.can_undo());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn master_revoke_releases_the_same_revision_output_and_pending_graph() {
+        use super::super::{
+            GraphDestination, GraphRequest, OutputRoute, PreparedGraph,
+            tempo_recording_tests::await_clock,
+        };
+        use std::time::{Duration, Instant};
+
+        let ctx = eframe::egui::Context::default();
+        let plugin = ndms_session::PluginId::AppleLowPass;
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"master":{"devices":[{"builtinKind":-1,"pluginId":plugin}]}
+            }))
+            .unwrap();
+
+        for installed in [false, true] {
+            let mut app = Desktop::empty(None, Vec::new());
+            app.workspace = Some(Workspace::new(document.clone(), &ctx, false));
+            let workspace = app.workspace.as_ref().unwrap();
+            let session = &workspace.session;
+            let stamp = session.stamp();
+            app.playback
+                .set_master_hosted(session, stamp, 0, plugin, Some(None), true)
+                .unwrap();
+            let route = OutputRoute {
+                settings: ndms_io::OutputSettings {
+                    sample_rate: Some(48_000),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let target = super::super::stamp(session);
+            let negotiation = ndms_io::Output::negotiate_silent();
+            let renderer =
+                || ndms_engine::Renderer::prepare(&ProjectDocument::new(), 48_000).unwrap();
+            app.playback.graph_target = Some(target);
+            if installed {
+                app.playback.output = Some(negotiation.open_prepared(renderer(), target).unwrap());
+                app.playback.route = route.clone();
+                let control = app.playback.output.as_mut().unwrap().control();
+                let request = control.request_hosted_attach(target).unwrap();
+                control.publish_hosted_attach(request, renderer()).unwrap();
+                app.playback.start_playing(&workspace.song.tempo, 2.0);
+                await_clock(&mut app, &ctx, |state| {
+                    state.playing && state.session_beat >= 2.0
+                });
+            } else {
+                let (sender, result) = std::sync::mpsc::channel();
+                sender
+                    .send((
+                        target,
+                        Ok((
+                            PreparedGraph {
+                                renderer: renderer(),
+                                workers: Vec::new(),
+                            },
+                            None,
+                        )),
+                    ))
+                    .unwrap();
+                app.playback.pending = Some(GraphRequest {
+                    result,
+                    target,
+                    destination: GraphDestination::Open {
+                        negotiation: Box::new(negotiation),
+                        route: route.clone(),
+                        start_at: Some(2.0),
+                    },
+                    hosted_attach: None,
+                    _cancel: super::super::CancelPreparation(Default::default()),
+                });
+                app.playback.preparing = true;
+            }
+
+            app.dispatch(
+                Action::MasterHostedApproval {
+                    stamp,
+                    slot: 0,
+                    plugin,
+                    enabled: false,
+                },
+                &ctx,
+            );
+
+            let session = &app.workspace.as_ref().unwrap().session;
+            assert_eq!(session.stamp(), stamp);
+            assert_eq!(session.document().manifest(), document.manifest());
+            assert!(!app.playback.hosted_plan(session).unwrap().is_active());
+            assert!(!app.playback.playing);
+            assert!(app.playback.output.is_none());
+            assert!(app.playback.pending.is_none());
+            assert!(app.playback.route == route);
+            if installed {
+                assert!(app.playback.beat >= 2.0);
+            }
+            assert!(app.notice.as_ref().unwrap().message.contains("revoked"));
+
+            app.playback
+                .prepare_test_output(&ctx, session, Some(2.0))
+                .unwrap();
+            let tempo = &app.workspace.as_ref().unwrap().song.tempo;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while app.playback.connecting_output() {
+                app.playback.poll_graph(&ctx, session, tempo, false);
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(app.playback.output.is_none());
+            assert!(
+                app.playback
+                    .error
+                    .as_deref()
+                    .unwrap()
+                    .contains("hosted effect")
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]

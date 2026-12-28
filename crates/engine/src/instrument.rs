@@ -45,6 +45,7 @@ pub(crate) struct PlayedInstrument {
     pub instrument: TrackInstrument,
     pub chain: TrackMidi,
     pub(crate) wire: Option<SourceWire>,
+    pub(crate) loading_midi: Option<LoadingMidi>,
     pub dynamic_clock: bool,
     pub bypassed: bool,
     bypass_fade: Option<Range<usize>>,
@@ -115,6 +116,7 @@ impl PlayedInstrument {
             instrument,
             chain,
             wire: None,
+            loading_midi: None,
             dynamic_clock,
             bypassed,
             bypass_fade: None,
@@ -206,6 +208,9 @@ impl PlayedInstrument {
         if let Some(wire) = &mut self.wire {
             wire.clear();
         }
+        if let Some(wire) = &mut self.loading_midi {
+            wire.clear();
+        }
         match &mut self.instrument {
             TrackInstrument::Leaf(device) => device.release_for_playback_seek(),
             other => other.reset(),
@@ -216,6 +221,9 @@ impl PlayedInstrument {
         self.bypass_fade = None;
         self.chain.reset();
         if let Some(wire) = &mut self.wire {
+            wire.clear();
+        }
+        if let Some(wire) = &mut self.loading_midi {
             wire.clear();
         }
         self.instrument.reset();
@@ -331,8 +339,8 @@ pub(crate) struct SessionClip {
 #[path = "midi_routes.rs"]
 mod midi_routes;
 pub(crate) mod offline;
-use midi_routes::MidiRoutes;
-pub(crate) use midi_routes::SourceWire;
+pub(crate) use midi_routes::{LoadingMidi, SourceWire};
+use midi_routes::{MAX_LOADING_REPLAY_EVENTS, MidiRoutes};
 
 #[derive(Clone, Copy)]
 pub struct RoutedMidiEvent {
@@ -413,7 +421,12 @@ pub(crate) fn input_capacity(
     timeline
         .arrangement_max_track_events(MIX_FRAMES as u32 + 1)
         .max(PLAYER_EVENTS)
-        .checked_add(LIVE_MIDI_CAPACITY + seam_capacity.max(PREVIEW_RELEASE_EVENTS_PER_TRACK))
+        // The first block after attaching can also carry the loading MIDI snapshot.
+        .checked_add(
+            LIVE_MIDI_CAPACITY
+                + MAX_LOADING_REPLAY_EVENTS
+                + seam_capacity.max(PREVIEW_RELEASE_EVENTS_PER_TRACK),
+        )
         .ok_or(RenderError::MidiCapacity)
 }
 
@@ -1003,6 +1016,14 @@ impl MidiRender {
         }
     }
 
+    pub(crate) fn chase_replacement_track(&mut self, track: usize, frame: u64, phase: f64) {
+        if self.mode == Schedule::Indexed {
+            self.player.sync_arrangement_with_phase(frame, phase);
+            self.mode = Schedule::Chase;
+        }
+        self.player.chase_track(track);
+    }
+
     pub(crate) fn continue_track_notes(&mut self, previous: &mut Self, track: usize) {
         if let (Some(next), Some(old)) = (&mut self.routes, &mut previous.routes) {
             next.continue_notes_from(old, track);
@@ -1041,6 +1062,24 @@ impl MidiRender {
         self.dispatched_stops = previous.dispatched_stops;
         self.release_at_seam = previous.release_at_seam;
         true
+    }
+
+    pub(crate) fn can_continue_hosted_attach_from(
+        &self,
+        previous: &Self,
+        restored_preview: Option<&crate::midi_preview::MidiSchedule>,
+    ) -> bool {
+        if let Some(preview) = restored_preview {
+            return preview.player.can_rebind_session(
+                &preview.timeline,
+                &self.timeline,
+                &self.player,
+            );
+        }
+        !previous.uses_player()
+            || previous
+                .player
+                .can_rebind_session(&previous.timeline, &self.timeline, &self.player)
     }
 
     pub(crate) fn continue_session_from(&mut self, previous: &mut Self) -> bool {
@@ -1082,6 +1121,7 @@ impl MidiRender {
             return false;
         }
         std::mem::swap(&mut self.player, &mut previous.player);
+        std::mem::swap(&mut self.preview_releases, &mut previous.preview_releases);
         self.mode = previous.mode;
         self.release_at_seam = previous.release_at_seam;
         true
@@ -1421,6 +1461,18 @@ impl MidiRender {
             }
             events.append(&mut wire.local_restores);
             events.rotate_right(count);
+        }
+        if !frames.is_empty()
+            && let Some(loading) = &mut instrument.loading_midi
+        {
+            if instrument.bypassed {
+                loading.remember(events);
+            } else {
+                if !loading.resume(track, events) {
+                    return None;
+                }
+                loading.clear();
+            }
         }
         crate::midi_effects::update_cc(cc, instrument);
         let keys = InstrumentKeys {

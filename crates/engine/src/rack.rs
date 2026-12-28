@@ -114,6 +114,40 @@ impl TrackInstrument {
         }
     }
 
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    pub(crate) fn can_attach_hosted_from(&self, previous: &Self) -> bool {
+        match (self, previous) {
+            (Self::Hosted(next), Self::Hosted(old)) => next.can_continue_live_from(old),
+            (Self::Hosted(next), Self::Leaf(old)) if !old.has_device() => next.is_prepared_live(),
+            _ => std::mem::discriminant(self) == std::mem::discriminant(previous),
+        }
+    }
+
+    pub(crate) fn continue_hosted_attachment(&mut self, previous: &mut Self) -> bool {
+        match (self, previous) {
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            (Self::Hosted(next), Self::Hosted(old)) => {
+                crate::hosted::HostedProcessor::move_live_from(next, old);
+                true
+            }
+            (Self::Custom(next), Self::Custom(old)) => {
+                std::mem::swap(next, old);
+                true
+            }
+            (Self::ExternalMidi(next), Self::ExternalMidi(old)) if next.is_none() => {
+                *next = old.take();
+                true
+            }
+            (next, old) => next.continue_unchanged(old),
+        }
+    }
+
     pub(crate) fn continue_unchanged(&mut self, previous: &mut Self) -> bool {
         match (self, previous) {
             (Self::Leaf(next), Self::Leaf(old)) => {
@@ -446,6 +480,20 @@ impl TrackMidi {
                     next.continue_midi_routing_from(old);
                 }
                 _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn continue_hosted_attachment(&mut self, previous: &mut Self) {
+        std::mem::swap(self, previous);
+        for (active, prepared) in self.stages.iter_mut().zip(&mut previous.stages) {
+            if let (
+                MidiStage::Leaf(active_first, active),
+                MidiStage::Leaf(prepared_first, prepared),
+            ) = (active, prepared)
+                && active_first == prepared_first
+            {
+                active.adopt_observers_from(prepared);
             }
         }
     }

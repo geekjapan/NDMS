@@ -199,6 +199,7 @@ pub struct CustomTelemetry {
     beat: AtomicU64,
     code: AtomicI32,
     load: AtomicU32,
+    voices: AtomicU32,
     reset: AtomicU64,
     taps: [Tap; TAPS],
 }
@@ -210,6 +211,7 @@ impl Default for CustomTelemetry {
             beat: AtomicU64::new(0),
             code: AtomicI32::new(-1),
             load: AtomicU32::new(0),
+            voices: AtomicU32::new(0),
             reset: AtomicU64::new(0),
             taps: std::array::from_fn(|_| Tap::default()),
         }
@@ -265,6 +267,10 @@ impl CustomTelemetry {
 
     pub fn load(&self) -> f32 {
         f32::from_bits(self.load.load(Ordering::Relaxed))
+    }
+
+    pub fn active_voices(&self) -> u32 {
+        self.voices.load(Ordering::Relaxed)
     }
 
     pub fn request_clear(&self) {
@@ -328,6 +334,7 @@ impl CustomDevice {
     pub fn reset(&mut self) {
         self.last_error = false;
         self.runtime.reset();
+        self.telemetry.voices.store(0, Ordering::Relaxed);
     }
 
     fn before(&mut self) -> Instant {
@@ -370,6 +377,12 @@ impl CustomDevice {
     ) -> Result<(), CustomError> {
         let started = self.before();
         let result = self.runtime.process_instrument(frames, events, context);
+        let voices = if result.is_ok() {
+            self.runtime.active_voices() as u32
+        } else {
+            0
+        };
+        self.telemetry.voices.store(voices, Ordering::Relaxed);
         self.after(started, &result, frames.len(), context.beat);
         result.map_err(Into::into)
     }

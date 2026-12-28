@@ -102,11 +102,13 @@ def ndms_api(root):
             ".chain(local_run.then_some(&crate::mosaic::LOAD_OPERATION)) .chain(imports) .collect()",
             'midi_output_edit || !matches!(name, "set_external_midi" | "rebind_midi_output_role")',
             "!available(&name) || (!local_run && name == crate::mosaic::LOAD_OPERATION.0)",
-            "serialize(&(edits, reads, DESTROY_OPERATIONS))", "ctx.json_parse(operations)?",
+            "let catalog = state.borrow().user_tools.tools.clone()",
+            "serialize(&(edits, reads, DESTROY_OPERATIONS, user_operations))", "ctx.json_parse(operations)?",
             "crate::theme::READ_OPERATIONS", '"list_themes" => theme_list_available',
             '"get_theme" => theme_file_available')
     prelude = (source / "prelude.js").read_text(encoding="utf-8")
-    require(prelude, "const [edits, reads, destructive] = operations;",
+    require(prelude, "const [edits, reads, destructive, userTools] = operations;",
+            "for (const [name] of userTools)", "nota[name] = args => callUserTool(name, args ?? {}, checkNumber);",
             "for (const [operation, fields] of [...edits, ...destructive])", "nota[operation] = args => stage(",
             "Object.defineProperty(globalThis, 'nota', { value: freeze(inspectOnly ? create(null) : nota) })")
     changes, destroys, reads = (
@@ -164,7 +166,8 @@ def ndms_api(root):
     registrations = unique([*(match[1] for match in direct), *computed])
     if edits & (reads | registrations):
         raise ValueError("NDMS prelude shadows a generated edit")
-    if len(re.findall(r'\bnota\[', prelude)) != 1 + len(conditional):
+    # Built-in edits and per-project grants are separate loops. Only built-ins have stable names.
+    if len(re.findall(r'\bnota\[', prelude)) != 2 + len(conditional):
         raise ValueError("Unrecognized computed nota registration")
     entries = {
         name: {"kind": "destroy" if name in destroys else "change", "source": "crates/scripts/src/wire.rs"}

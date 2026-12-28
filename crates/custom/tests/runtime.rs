@@ -3,7 +3,7 @@
 use ndms_custom::{
     Approval, Error, Frame, Kind, ProcessContext, Program, ProgramDigest, SavedState,
 };
-use ndms_midi::{MidiEvent, MidiEventKind};
+use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::path::Path;
@@ -311,6 +311,119 @@ fn polyphonic_voice_process_matches_native_and_releases() {
     assert_eq!(frames[..35], [[0.0; 2]; 35]);
     assert_eq!(frames[35], [96.0 / 127.0; 2]);
     assert_eq!(instrument.active_voices(), 1);
+}
+
+#[test]
+fn custom_instrument_64_voice_limit_reuses_released_then_oldest_voices() {
+    let bytes = ndms_custom::compiler::compile(
+        r#"export default device({
+            kind: "instrument", voices: 64,
+            voice: { process() { return [note.pitch, note.gate]; } }
+        });"#,
+    )
+    .unwrap();
+    assert_eq!(ndms_custom::inspect_bytes(&bytes).unwrap().voices, 64);
+    let mut instance = load(&bytes).prepare(RATE, BLOCK).unwrap();
+    let events: [MidiEvent; 64] =
+        std::array::from_fn(|pitch| midi(true, 0, pitch as u8, 127, pitch as u64 + 1));
+    let mut output = [[0.0; 2]; 8];
+    realtime(|| instance.process_instrument(&mut output, &events, context(0))).unwrap();
+    assert_eq!(instance.active_voices(), 64);
+    assert_eq!(output[0], [2016.0, 64.0]);
+
+    let events = [
+        midi(false, 0, 21, 0, 22),
+        midi(false, 0, 9, 0, 10),
+        midi(true, 1, 64, 127, 65),
+        midi(true, 2, 65, 127, 66),
+        midi(true, 3, 66, 127, 67),
+        midi(true, 4, 63, 127, 68),
+    ];
+    realtime(|| instance.process_instrument(&mut output, &events, context(8))).unwrap();
+    assert_eq!(
+        output[..5],
+        [
+            [2016.0, 62.0],
+            [2071.0, 63.0],
+            [2115.0, 64.0],
+            [2181.0, 64.0],
+            [2181.0, 64.0],
+        ]
+    );
+    assert_eq!(instance.active_voices(), 64);
+}
+
+#[test]
+fn custom_instrument_expression_targets_the_current_note_and_inherits_channel_controls() {
+    use ExpressionDimension::{Pitch, Pressure, Timbre};
+    use MidiEventKind::{ControlChange, Expression, PolyPressure};
+
+    let bytes = ndms_custom::compiler::compile(
+        r#"export default device({
+            kind: "instrument", voices: 2,
+            voice: { process() {
+                return [note.hz / 440, note.pressure + 2 * note.slide + note.gate];
+            } }
+        });"#,
+    )
+    .unwrap();
+    let mut instance = load(&bytes).prepare(RATE, BLOCK).unwrap();
+    let event = |frame_offset, kind| MidiEvent {
+        frame_offset,
+        kind,
+        ..midi(true, 0, 69, 127, 1)
+    };
+    let expression = |offset, note_id, dimension, value| {
+        event(
+            offset,
+            Expression {
+                note_id,
+                pitch: 69,
+                dimension,
+                value,
+            },
+        )
+    };
+    let events = [
+        event(
+            0,
+            ControlChange {
+                controller: 74,
+                value: 127,
+            },
+        ),
+        midi(true, 1, 69, 127, 1),
+        midi(true, 2, 81, 127, 2),
+        expression(3, 1, Pitch, 12.0),
+        expression(3, 1, Pressure, 0.5),
+        expression(3, 1, Timbre, 0.25),
+        event(
+            4,
+            PolyPressure {
+                pitch: 81,
+                value: 127,
+            },
+        ),
+        midi(true, 5, 69, 127, 3),
+        expression(6, 1, Pitch, -12.0),
+        midi(false, 6, 69, 0, 1),
+        midi(false, 7, 69, 0, 3),
+    ];
+    let mut output = [[0.0; 2]; 8];
+    realtime(|| instance.process_instrument(&mut output, &events, context(0))).unwrap();
+    assert_eq!(
+        output,
+        [
+            [0.0, 0.0],
+            [1.0, 3.0],
+            [3.0, 6.0],
+            [4.0, 5.0],
+            [4.0, 6.0],
+            [3.0, 7.0],
+            [3.0, 7.0],
+            [3.0, 6.0],
+        ]
+    );
 }
 
 #[test]

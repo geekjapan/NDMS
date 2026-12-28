@@ -56,6 +56,7 @@ fn custom_frame(
                             &params,
                             &mut commands,
                             Some((48_000.0, observer)),
+                            None,
                         );
                     }
                     Scope::Partial(samples) => show(

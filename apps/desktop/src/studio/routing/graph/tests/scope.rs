@@ -230,3 +230,31 @@ fn track_port_drag_drives_a_live_scope_and_undo_detaches_its_trace() {
             .any(|(_, node)| node.label().or(node.value()) == Some("Patch CV A to read a trace"))
     );
 }
+
+#[test]
+fn modular_scope_opens_its_own_view_of_the_same_settings() {
+    let session = ProjectSession::new(project(json!([{
+        "type": 0,
+        "modulators": [{"id": 2, "kind": 6, "scopeHeight": 130.0}]
+    }])));
+    let mut surface = Surface::new(&session);
+    surface.ctx.set_embed_viewports(true);
+    assert_eq!(surface.bounds("Scope 2 · Scope settings").height(), 130.0);
+    surface.click(&session, "Scope 2 · Scope settings");
+    surface.frame(&session, vec![]);
+    assert!(
+        surface
+            .click(&session, "Open Scope window")
+            .commands
+            .is_empty()
+    );
+    surface.frame(&session, vec![]);
+    let count = surface
+        .tree
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.label() == Some("Scope 2 · Scope settings"))
+        .count();
+    assert_eq!(count, 2);
+    assert!(!session.is_dirty());
+}

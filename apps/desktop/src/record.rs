@@ -1332,9 +1332,18 @@ impl RecordingState {
             })
         };
         ui.horizontal_wrapped(|ui| {
+            let hint = preferences
+                .language
+                .text("Start the selected inputs from the arrangement playhead");
+            let shortcut = preferences.label(ui.ctx(), Shortcut::Record);
+            let hint = if shortcut.is_empty() {
+                hint.to_owned()
+            } else {
+                format!("{hint} · {shortcut}")
+            };
             if ui
                 .add_enabled(blocked.is_none(), primary_button("Record"))
-                .on_hover_text("Start the selected inputs from the arrangement playhead")
+                .on_hover_text(hint)
                 .clicked()
             {
                 actions.push(Action::Recording(RecordingAction::Start));
@@ -1823,4 +1832,50 @@ fn connecting_an_output_during_capture_authorization_is_blocked() {
     );
     assert!(!notice.error);
     assert!(app.recording.capturing());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn master_revoke_during_recording_is_reported_and_can_be_retried() {
+    let ctx = Context::default();
+    let mut app = Desktop::empty(None, Vec::new());
+    let plugin = ndms_session::PluginId::AppleLowPass;
+    let document = ProjectDocument::new()
+        .with_manifest(serde_json::json!({
+            "formatVersion":39,"master":{"devices":[{"builtinKind":-1,"pluginId":plugin}]}
+        }))
+        .unwrap();
+    let workspace = Workspace::new(document, &ctx, false);
+    let stamp = workspace.session.stamp();
+    app.playback
+        .set_master_hosted(&workspace.session, stamp, 0, plugin, Some(None), true)
+        .unwrap();
+    app.workspace = Some(workspace);
+    let (_authorization, receiver) = mpsc::channel();
+    app.recording.phase = Phase::Authorizing(receiver, stamp, Intent::Existing);
+
+    let revoke = || Action::MasterHostedApproval {
+        stamp,
+        slot: 0,
+        plugin,
+        enabled: false,
+    };
+    let approved = |app: &Desktop| {
+        app.playback
+            .hosted_plan(&app.workspace.as_ref().unwrap().session)
+            .unwrap()
+            .is_active()
+    };
+    app.dispatch(revoke(), &ctx);
+    assert!(app.recording.capturing());
+    assert!(approved(&app));
+    assert_eq!(
+        app.notice.as_ref().unwrap().message,
+        "Finish recording before changing master plug-in approval."
+    );
+
+    app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+    assert!(!app.recording.busy());
+    app.dispatch(revoke(), &ctx);
+    assert!(!approved(&app));
 }

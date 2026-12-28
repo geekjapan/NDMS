@@ -68,14 +68,14 @@ pub(super) fn show(
     chain: Chain<'_>,
     kind: MidiEffectKind,
     live: Option<&MidiEffectObserver>,
-    detached: bool,
+    (detached, modular_small): (bool, Option<bool>),
     commands: &mut Vec<Command>,
 ) {
     let Ok(values) = parameter_values(card.value) else {
         return;
     };
     let index = view_index(kind);
-    let mini = values[index] >= 0.5;
+    let mini = modular_small.unwrap_or(values[index] >= 0.5);
     let live = live.filter(|_| !card.value["bypassed"].as_bool().unwrap_or(false));
     let mut scope = [0.0; MIDI_SCOPE_CAPACITY];
     let count = live.map_or(0, |observer| observer.scope(&mut scope));
@@ -88,7 +88,7 @@ pub(super) fn show(
         mini,
         edits: Vec::new(),
     };
-    if !detached {
+    if !detached && modular_small.is_none() {
         if let Some(next) = controls::size(ui, chain.language, mini) {
             panel.set(index, f32::from(next));
         }

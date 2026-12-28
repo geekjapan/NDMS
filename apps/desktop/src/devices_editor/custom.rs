@@ -334,7 +334,24 @@ impl Inspector {
             self.faceplate.refresh();
         }
         ui.separator();
-        ui.label(theme::strong("Custom DSP", 13.0));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::strong("Custom DSP", 13.0));
+            if let Some(program) = selection
+                .review
+                .as_ref()
+                .and_then(|review| review.validation.as_ref().ok())
+                .filter(|program| program.kind == Kind::Instrument)
+            {
+                let active = selection
+                    .telemetry
+                    .as_ref()
+                    .map_or(0, |t| t.active_voices());
+                ui.label(theme::secondary(format!(
+                    "Voices {active}/{}",
+                    program.voices
+                )));
+            }
+        });
         ui.label(theme::secondary(
             "Custom DSP needs approval. You can remember approval for this exact source and samples.",
         ));

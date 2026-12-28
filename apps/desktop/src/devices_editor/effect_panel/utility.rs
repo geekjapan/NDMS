@@ -614,6 +614,7 @@ mod tests {
                         &params,
                         &mut commands,
                         live.map(|o| (48_000.0, o)),
+                        None,
                     );
                     assert!(commands.is_empty());
                     assert!(ui.min_rect().right() <= ui.max_rect().right() + 1.0);

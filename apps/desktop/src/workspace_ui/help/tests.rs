@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::Desktop;
+use crate::settings::Language;
 use egui::accesskit::{Action as AccessAction, ActionRequest, Node, NodeId, TreeUpdate};
 use egui::{Event, FullOutput, Pos2, RawInput, Rect};
 use std::collections::BTreeMap;
@@ -253,4 +254,115 @@ fn f1958_whats_new_opens_from_help_and_status_and_acknowledges_the_build() {
     let closed = restarted.frame(vec![]);
     assert!(text(&closed, "未リリース").is_none());
     assert_eq!(tree(&closed).focus, status);
+}
+
+#[test]
+fn f1958_native_close_with_startup_notes_still_quits_a_clean_project() {
+    let mut view = DesktopView::new(Language::English, vec2(640.0, 420.0));
+    view.app.startup_notes_pending = true;
+    for close in [false, true] {
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, view.size)),
+            ..Default::default()
+        };
+        if close {
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .events
+                .push(egui::ViewportEvent::Close);
+        }
+        let output = view.ctx.run(input, |ctx| {
+            eframe::App::update(&mut view.app, ctx, &mut eframe::Frame::_new_kittest())
+        });
+        if !close {
+            assert!(text(&output, "Unreleased").is_some());
+            assert!(!view.app.exit_approved);
+        } else {
+            assert!(
+                output.viewport_output[&egui::ViewportId::ROOT]
+                    .commands
+                    .contains(&egui::ViewportCommand::Close)
+            );
+            assert!(view.app.exit_approved);
+            assert_eq!(
+                view.app.settings.current.last_seen_version.as_deref(),
+                Some(VERSION)
+            );
+        }
+    }
+}
+
+#[test]
+fn f1958_first_launch_waits_for_recovery_then_persists_after_dismissal() {
+    let state = tempfile::tempdir().unwrap();
+    let store = ndms_history::RecoveryStore::new(&state.path().join("recovery"));
+    let mut previous = store.begin_session().unwrap();
+    previous
+        .autosave(&crate::project_template::new(), None)
+        .unwrap();
+    drop(previous);
+
+    let mut view = DesktopView::new(Language::English, vec2(640.0, 420.0));
+    view.app = Desktop::initialize(
+        &view.ctx,
+        Vec::new(),
+        None,
+        Some(state.path().to_owned()),
+        Default::default(),
+    );
+    view.app.settings.current.last_seen_version = Some("0.0.1".to_owned());
+    view.app.startup_notes_pending = true;
+
+    fn frame(view: &mut DesktopView, events: Vec<Event>) -> FullOutput {
+        view.ctx.run(
+            RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, view.size)),
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(&mut view.app, ctx, &mut eframe::Frame::_new_kittest()),
+        )
+    }
+
+    let recovering = frame(&mut view, vec![]);
+    assert!(text(&recovering, "Recover an unsaved project").is_some());
+    assert!(text(&recovering, "Unreleased").is_none());
+    assert_eq!(
+        view.app.settings.current.last_seen_version.as_deref(),
+        Some("0.0.1")
+    );
+
+    let later = control(&recovering, "Later");
+    frame(&mut view, vec![access(later, AccessAction::Click)]);
+    let notes = frame(&mut view, vec![]);
+    assert!(text(&notes, "Unreleased").is_some());
+    let link = control(&notes, "Device guide");
+    let receipt = frame(&mut view, vec![access(link, AccessAction::Click)]);
+    assert!(
+        receipt
+            .platform_output
+            .commands
+            .contains(&egui::OutputCommand::OpenUrl(egui::OpenUrl::same_tab(
+                "https://github.com/geekjapan/NDMS/blob/main/docs/devices.md"
+            )))
+    );
+    assert_eq!(
+        view.app.settings.current.last_seen_version.as_deref(),
+        Some("0.0.1")
+    );
+
+    frame(&mut view, vec![press(Key::Escape)]);
+    let mut storage = MemoryStorage::default();
+    eframe::App::save(&mut view.app, &mut storage);
+    let mut restarted = DesktopView::new(Language::English, vec2(640.0, 420.0));
+    restarted.app.settings.current = crate::settings::Preferences::load(Some(&storage));
+    restarted.app.startup_notes_pending = true;
+    let ready = frame(&mut restarted, vec![]);
+    assert_eq!(
+        restarted.app.settings.current.last_seen_version.as_deref(),
+        Some(VERSION)
+    );
+    assert!(text(&ready, "Unreleased").is_none());
 }

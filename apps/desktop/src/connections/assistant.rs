@@ -102,6 +102,15 @@ impl AssistantPanel {
         if recording || self.mode != Mode::Ask {
             self.semantic = None;
         }
+        if recording {
+            self.cancel_turn();
+            self.local.cancel_discovery();
+        }
+    }
+
+    pub(crate) fn cancel_turn(&mut self) {
+        self.local.cancel_request();
+        self.proposal = None;
     }
 
     pub(crate) fn close_model(&mut self) {
@@ -124,6 +133,8 @@ impl AssistantPanel {
         recording: bool,
         scripts: Option<&ScriptPanel>,
     ) -> Option<AssistantAction> {
+        self.sync_manual_search(recording);
+        let mut mode = self.effective_mode(recording);
         if self.proposal.as_ref().is_some_and(|proposal| {
             session.is_none_or(|session| session.stamp() != proposal.edit.stamp())
         }) {
@@ -134,41 +145,48 @@ impl AssistantPanel {
             });
         }
 
-        if self.history.show(ui, self.mode == Mode::Ask) {
+        if self.history.show(ui, mode == Mode::Ask) {
             self.mode = Mode::Ask;
+            mode = Mode::Ask;
             self.proposal = None;
             self.draft = Draft::default();
             self.local.clear_question();
             self.end_manual_walk();
             self.status = None;
         }
-        if self.mode == Mode::Ask {
+        if mode == Mode::Ask {
             self.history.show_transcript(ui);
         }
-        ui.horizontal(|ui| {
-            let previous = self.mode;
-            ui.selectable_value(&mut self.mode, Mode::Ask, "Ask");
-            ui.selectable_value(&mut self.mode, Mode::Act, "Act · Project edits");
-            if previous != self.mode {
-                self.end_manual_walk();
-                self.proposal = None;
-                self.local.cancel();
-                self.status = None;
-            }
+        ui.add_enabled_ui(!recording, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut mode, Mode::Ask, "Ask");
+                ui.selectable_value(&mut mode, Mode::Act, "Act · Project edits");
+            });
         });
+        if recording {
+            ui.label(theme::secondary(
+                "Recording is active. Ask searches the manual.",
+            ));
+        } else if self.mode != mode {
+            self.mode = mode;
+            self.end_manual_walk();
+            self.proposal = None;
+            self.local.cancel();
+            self.status = None;
+        }
         ui.separator();
-        if !recording && self.mode == Mode::Ask {
+        if !recording && mode == Mode::Ask {
             self.manual_model_controls(ui);
         }
-        let action = match self.mode {
+        let action = match mode {
             Mode::Ask => self.show_ask(ui),
-            Mode::Act => self.show_act(ui, session, recording),
+            Mode::Act => self.show_act(ui, session),
         };
         if matches!(action, Some(AssistantAction::Search)) {
             ui.ctx().request_repaint();
         }
         ui.separator();
-        let context = if self.mode == Mode::Act && self.proposal.is_none() && action.is_none() {
+        let context = if mode == Mode::Act && self.proposal.is_none() && action.is_none() {
             session.and_then(|session| {
                 let (track, _) = self.draft.selected(session)?;
                 Some(Context {
@@ -182,7 +200,7 @@ impl AssistantPanel {
         } else {
             None
         };
-        let script_context = if self.mode == Mode::Ask && self.local.enabled() {
+        let script_context = if !recording && mode == Mode::Ask && self.local.enabled() {
             scripts
                 .zip(session)
                 .and_then(|(scripts, session)| scripts.assistant_script_context(session))
@@ -191,7 +209,7 @@ impl AssistantPanel {
         };
         if let Some(reply) = self.local.show(
             ui,
-            self.mode,
+            mode,
             context,
             recording,
             self.history.full(),
@@ -272,7 +290,6 @@ impl AssistantPanel {
         &mut self,
         ui: &mut Ui,
         session: Option<&ProjectSession>,
-        recording: bool,
     ) -> Option<AssistantAction> {
         let Some(session) = session else {
             ui.label("Open a project to preview an edit.");
@@ -281,9 +298,6 @@ impl AssistantPanel {
         ui.label(theme::secondary(
             "Choose a target for the local model or prepare a manual edit.",
         ));
-        if recording {
-            ui.label(theme::secondary("Act is paused while recording."));
-        }
         if let Some(proposal) = &self.proposal {
             theme::panel(theme::WELL, 10, 8).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -297,10 +311,7 @@ impl AssistantPanel {
             });
             return ui
                 .horizontal(|ui| {
-                    if ui
-                        .add_enabled(!recording, theme::primary_button("Apply as one edit"))
-                        .clicked()
-                    {
+                    if ui.add(theme::primary_button("Apply as one edit")).clicked() {
                         Some(AssistantAction::Apply(proposal.edit.stamp()))
                     } else if ui.add(theme::quiet_button("Discard preview")).clicked() {
                         Some(AssistantAction::Discard)
@@ -312,7 +323,7 @@ impl AssistantPanel {
         }
         self.draft.show(ui, session);
         ui.add_enabled(
-            !recording && self.draft.ready(session),
+            self.draft.ready(session),
             theme::primary_button("Preview change"),
         )
         .clicked()
@@ -321,12 +332,17 @@ impl AssistantPanel {
 }
 
 impl AssistantPanel {
+    fn effective_mode(&self, recording: bool) -> Mode {
+        if recording { Mode::Ask } else { self.mode }
+    }
+
     pub(crate) fn dispatch(
         &mut self,
         action: AssistantAction,
         session: Option<&mut ProjectSession>,
         recording: bool,
     ) -> bool {
+        self.sync_manual_search(recording);
         self.status = None;
         if recording
             && matches!(
@@ -340,7 +356,7 @@ impl AssistantPanel {
             });
             return false;
         }
-        match self.handle(action, session) {
+        match self.handle(action, session, self.effective_mode(recording)) {
             Ok(changed) => changed,
             Err(error) => {
                 self.status = Some(Status {
@@ -356,10 +372,11 @@ impl AssistantPanel {
         &mut self,
         action: AssistantAction,
         session: Option<&mut ProjectSession>,
+        mode: Mode,
     ) -> Result<bool, String> {
         let cancel = Cancellation::default();
         match action {
-            AssistantAction::Search if self.mode == Mode::Ask => {
+            AssistantAction::Search if mode == Mode::Ask => {
                 self.manual_reader = manual::Reader::default();
                 self.manual_guidance = None;
                 self.search_results = None;
@@ -377,7 +394,7 @@ impl AssistantPanel {
                 }
                 Ok(false)
             }
-            AssistantAction::Preview(stamp) if self.mode == Mode::Act => {
+            AssistantAction::Preview(stamp) if mode == Mode::Act => {
                 let session = session.ok_or("Open a project to preview an edit.")?;
                 let (commands, summary) = self.draft.commands(session);
                 let edit = propose_act(
@@ -395,7 +412,7 @@ impl AssistantPanel {
                 });
                 Ok(false)
             }
-            AssistantAction::Apply(stamp) if self.mode == Mode::Act => {
+            AssistantAction::Apply(stamp) if mode == Mode::Act => {
                 let session = session.ok_or("Open a project to apply an edit.")?;
                 let proposal = self
                     .proposal
@@ -669,11 +686,158 @@ mod tests {
         panel.dispatch(AssistantAction::Preview(next), Some(&mut session), false);
         assert!(!panel.dispatch(AssistantAction::Apply(next), Some(&mut session), true));
         assert_eq!(session.stamp(), next);
+        assert!(!panel.dispatch(AssistantAction::Apply(next), Some(&mut session), false));
+        assert!(!panel.dispatch(AssistantAction::Preview(next), Some(&mut session), false));
         assert!(panel.dispatch(AssistantAction::Apply(next), Some(&mut session), false));
         assert_eq!(session.document().manifest()["transport"]["bpm"], 148.0);
         assert_eq!(session.document().manifest()["tracks"][0]["volume"], 0.35);
         session.undo(session.stamp()).unwrap();
         assert_eq!(session.document().manifest(), &before);
+    }
+
+    #[test]
+    fn recording_enforces_manual_ask_and_retires_act_until_fresh_approval() {
+        let mut session = synthetic_model_session();
+        let original = session.document().manifest().clone();
+        let stamp = session.stamp();
+        let track = session.track_id(0).unwrap();
+        let target = Target { stamp, track };
+        let mut panel = AssistantPanel {
+            mode: Mode::Act,
+            search: "tempo".into(),
+            ..Default::default()
+        };
+        panel.receive_model_proposal(&session, target, r#"{"bpm":140}"#);
+        let pending = panel
+            .local
+            .stage_reply(Some(target), None, Ok(r#"{"bpm":150}"#.into()));
+
+        panel.sync_manual_search(true);
+        assert!(pending.is_cancelled());
+        assert!(panel.proposal.is_none());
+        assert!(matches!(panel.effective_mode(true), Mode::Ask));
+        assert!(!panel.dispatch(AssistantAction::Search, Some(&mut session), true));
+        assert!(
+            panel
+                .search_results
+                .as_ref()
+                .is_some_and(|results| !results.is_empty())
+        );
+
+        let ask = panel
+            .local
+            .stage_reply(None, Some("tempo"), Ok("Model answer".into()));
+        panel.sync_manual_search(true);
+        assert!(ask.is_cancelled());
+        panel.sync_manual_search(false);
+        assert!(matches!(panel.effective_mode(false), Mode::Act));
+        assert!(!panel.dispatch(AssistantAction::Apply(stamp), Some(&mut session), false));
+        assert_eq!(session.document().manifest(), &original);
+        assert!(!session.can_undo());
+
+        panel.receive_model_proposal(&session, target, r#"{"bpm":145}"#);
+        assert!(panel.dispatch(AssistantAction::Apply(stamp), Some(&mut session), false));
+        assert_eq!(session.document().manifest()["transport"]["bpm"], 145.0);
+    }
+
+    #[test]
+    fn history_change_cancels_pending_act_and_retires_its_preview() {
+        let mut session = synthetic_model_session();
+        let stamp = session.stamp();
+        let target = Target {
+            stamp,
+            track: session.track_id(0).unwrap(),
+        };
+        let mut panel = AssistantPanel {
+            mode: Mode::Act,
+            ..Default::default()
+        };
+        panel.receive_model_proposal(&session, target, r#"{"bpm":140}"#);
+        let pending = panel
+            .local
+            .stage_reply(Some(target), None, Ok(r#"{"bpm":150}"#.into()));
+
+        panel.cancel_turn();
+        assert!(pending.is_cancelled());
+        assert!(!panel.dispatch(AssistantAction::Apply(stamp), Some(&mut session), false));
+        assert_eq!(session.stamp(), stamp);
+        assert!(!session.can_undo());
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly approved local inference runtime with installed weights"]
+    fn approved_local_model_act_reverts_with_one_undo() {
+        // Set these only for an approved inference server with request logging disabled.
+        assert_eq!(std::env::var("NDMS_P27_APPROVE").as_deref(), Ok("1"));
+        let protocol = match std::env::var("NDMS_P27_PROTOCOL").as_deref() {
+            Ok("openai") => ndms_assistant::LocalModelProtocol::OpenAi,
+            Ok("ollama") => ndms_assistant::LocalModelProtocol::Ollama,
+            _ => panic!("set NDMS_P27_PROTOCOL to openai or ollama"),
+        };
+        let address = std::env::var("NDMS_P27_SOCKET")
+            .expect("set NDMS_P27_SOCKET to the approved numeric loopback socket")
+            .parse()
+            .expect("numeric loopback socket required");
+        let name =
+            std::env::var("NDMS_P27_MODEL").expect("set NDMS_P27_MODEL to the installed model");
+        let endpoint = protocol
+            .model(address, &name)
+            .expect("approved local model");
+        let mut session = synthetic_model_session();
+        let original = session.document().manifest().clone();
+        let stamp = session.stamp();
+        let track = session.track_id(0).unwrap();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_micros();
+        let name = format!("Copper-{nonce}");
+        let bpm = 126 + nonce % 19;
+        let prompt = ndms_assistant::act_prompt(
+            &format!("Set tempo to {bpm} BPM and rename the track to {name}."),
+            &session,
+            track,
+        )
+        .unwrap();
+        let reply = endpoint
+            .reply(&prompt, &Cancellation::default())
+            .expect("approved service must return one inference result");
+
+        let mut panel = AssistantPanel {
+            mode: Mode::Act,
+            ..Default::default()
+        };
+        panel.receive_model_proposal(&session, Target { stamp, track }, &reply);
+        let proposal = panel.proposal.as_ref().expect("valid model edit preview");
+        let preview = proposal.edit.preview_manifest();
+        assert!(
+            preview["transport"]["bpm"] == f64::from(bpm) && preview["tracks"][0]["name"] == name
+        );
+        assert_eq!(proposal.edit.commands().len(), 2);
+        assert_eq!(session.document().manifest(), &original);
+        assert!(!session.can_undo());
+
+        assert!(panel.dispatch(AssistantAction::Apply(stamp), Some(&mut session), false));
+        assert_eq!(session.stamp().revision, stamp.revision + 1);
+        assert!(session.document().manifest()["transport"]["bpm"] == f64::from(bpm));
+        assert!(session.document().manifest()["tracks"][0]["name"] == name);
+        session
+            .undo(session.stamp())
+            .expect("undo the entire model edit");
+        assert_eq!(session.document().manifest(), &original);
+        assert!(!session.can_undo());
+    }
+
+    fn synthetic_model_session() -> ProjectSession {
+        ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(serde_json::json!({
+                    "formatVersion": 39,
+                    "transport": {"bpm": 120},
+                    "tracks": [{"type": 0, "name": "Calibrator", "volume": 0.5, "pan": 0}]
+                }))
+                .unwrap(),
+        )
     }
 
     #[test]

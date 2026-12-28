@@ -67,7 +67,7 @@ pub(super) fn frame_with_request(
         |ctx| {
             commands.clear();
             CentralPanel::default().show(ctx, |ui| {
-                request = show(ui, card, session, &params, &mut commands, live);
+                request = show(ui, card, session, &params, &mut commands, live, None);
                 assert!(ui.min_rect().right() <= ui.max_rect().right() + 1.0);
             });
         },

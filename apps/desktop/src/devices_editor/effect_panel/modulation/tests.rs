@@ -179,7 +179,7 @@ fn narrow_two_cycle_graphs_publish_live_markers_from_the_dsp() {
                             };
                             show(ui, &mut panel);
                         } else {
-                            super::super::show(ui, card, &song, &params, &mut edits, live);
+                            super::super::show(ui, card, &song, &params, &mut edits, live, None);
                         }
                         assert!(edits.is_empty());
                         assert!(ui.min_rect().right() <= ui.max_rect().right() + 1.0);

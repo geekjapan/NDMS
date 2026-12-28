@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 // Arrangement and Session placement follow MainWindow.MidiImport.cs at ea4778c2.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
@@ -10,6 +10,26 @@ use crate::{
     ClipKind, EditPreview, FactoryKitRecipe, PreparedFactoryKit, ProjectSession, SessionError,
     Snapshot, Stamp, TrackId, edit, session_slots, track_authoring,
 };
+
+/// Load a standalone score for a short offline audition with the file's own conductor.
+pub fn read_midi_audition(path: &Path) -> Result<ndms_project::ProjectDocument, SessionError> {
+    let document = ndms_smf::import_smf(path)?;
+    let tracks = document.manifest()["tracks"]
+        .as_array()
+        .expect("MIDI audition tracks");
+    if tracks.len() > 64
+        || tracks.iter().any(|track| {
+            track["midiClips"][0]["lengthBeats"]
+                .as_f64()
+                .is_some_and(|beats| beats > 4096.0)
+        })
+    {
+        return Err(SessionError::InvalidEdit(
+            "MIDI file exceeds the audition track or beat limit",
+        ));
+    }
+    Ok(document)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MidiImportTarget {

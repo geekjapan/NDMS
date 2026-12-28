@@ -20,7 +20,7 @@ use std::any::Any;
 use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::{Acquire, Release, SeqCst};
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64};
 
 pub use ndms_engine::SessionMeter;
 use ndms_engine::{NodeId, Renderer, SceneError};
@@ -82,10 +82,50 @@ pub enum PublishError {
     Stale,
     #[error("the audio graph queue is full")]
     Full,
+    #[error("the current audio graph cannot be refreshed while recording")]
+    Recording,
     #[error("graph sample rate does not match the audio endpoint")]
     SampleRateMismatch,
     #[error("the audio endpoint is closed")]
     Closed,
+}
+
+/// A one-use request to attach prepared hosted devices to the current project revision.
+pub struct HostedAttachRequest {
+    stamp: GraphStamp,
+    identity: Arc<()>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HostedAttachOutcome {
+    Applied = 1,
+    Rejected,
+    Closed,
+}
+
+/// Callback acknowledgement for one same-stamp hosted attach.
+#[derive(Clone)]
+pub struct HostedAttachReceipt {
+    outcome: Arc<AtomicU8>,
+    shared: Arc<Shared>,
+}
+
+impl HostedAttachReceipt {
+    pub fn outcome(&self) -> Option<HostedAttachOutcome> {
+        let accepting = self.shared.accepting_graphs.load(Acquire);
+        match self.outcome.load(Acquire) {
+            1 => Some(HostedAttachOutcome::Applied),
+            2 => Some(HostedAttachOutcome::Rejected),
+            _ if !accepting => Some(HostedAttachOutcome::Closed),
+            _ => None,
+        }
+    }
+}
+
+struct PendingHostedAttach {
+    receipt: HostedAttachReceipt,
+    controllers: Option<Arc<ndms_engine::ControllerReceipts>>,
 }
 
 struct Graph {
@@ -94,6 +134,7 @@ struct Graph {
     render_stamp: GraphStamp,
     renderer: Renderer,
     position: GraphPosition,
+    hosted_attach: Option<Arc<AtomicU8>>,
     external_routes_from: Option<GraphStamp>,
     previews: Arc<mix::Previews>,
     effect_previews: Arc<effect_preview::Previews>,
@@ -476,6 +517,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
         render_stamp: stamp,
         renderer,
         position: GraphPosition::Sample,
+        hosted_attach: None,
         external_routes_from: None,
         previews,
         effect_previews,
@@ -520,6 +562,8 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             effect_preview,
             shared: Arc::clone(&shared),
             intent,
+            hosted_attach: None,
+            pending_hosted_attach: None,
             rejected: 0,
             sample_rate: snapshot.sample_rate,
             cached: Cell::new(snapshot),
@@ -560,6 +604,8 @@ pub struct Control {
     effect_preview: effect_preview::Writer,
     shared: Arc<Shared>,
     intent: Intent,
+    hosted_attach: Option<Arc<()>>,
+    pending_hosted_attach: Option<PendingHostedAttach>,
     rejected: u64,
     sample_rate: f64,
     cached: Cell<Snapshot>,
@@ -631,12 +677,14 @@ impl Control {
         stamp: GraphStamp,
         values: &[(ndms_engine::MixTarget, f32)],
     ) -> bool {
+        self.finish_hosted_attach();
         stamp == self.intent.stamp
             && self.shared.accepting_graphs.load(Acquire)
             && self.mix.replace(values)
     }
 
     pub fn clear_mix_previews(&mut self) {
+        self.finish_hosted_attach();
         self.mix.replace(&[]);
     }
 
@@ -647,6 +695,7 @@ impl Control {
         stamp: GraphStamp,
         values: &[(ndms_engine::EffectId, u32, f32)],
     ) -> bool {
+        self.finish_hosted_attach();
         if stamp != self.intent.stamp
             || !self.intent.playing
             || !self.shared.accepting_graphs.load(Acquire)
@@ -658,6 +707,7 @@ impl Control {
     }
 
     pub fn clear_effect_parameter_previews(&mut self) {
+        self.finish_hosted_attach();
         self.effect_preview.replace(&[]);
     }
 
@@ -769,6 +819,7 @@ impl Control {
             return Err(PublishError::Stale);
         }
         self.clear_effect_parameter_previews();
+        self.hosted_attach = None;
         self.intent.stamp = stamp;
         self.shared.intent.write(self.intent.words());
         Ok(())
@@ -813,33 +864,153 @@ impl Control {
         self.publish_graph(stamp, renderer, GraphPosition::InstrumentParameter(edit))
     }
 
+    pub fn request_hosted_attach(
+        &mut self,
+        stamp: GraphStamp,
+    ) -> Result<HostedAttachRequest, PublishError> {
+        self.finish_hosted_attach();
+        self.check_hosted_attach(stamp)?;
+        let identity = Arc::new(());
+        self.hosted_attach = Some(identity.clone());
+        Ok(HostedAttachRequest { stamp, identity })
+    }
+
+    pub fn publish_hosted_attach(
+        &mut self,
+        request: HostedAttachRequest,
+        renderer: Renderer,
+    ) -> Result<HostedAttachReceipt, PublishError> {
+        if !self
+            .hosted_attach
+            .as_ref()
+            .is_some_and(|pending| Arc::ptr_eq(pending, &request.identity))
+        {
+            return Err(PublishError::Stale);
+        }
+        self.hosted_attach = None;
+        self.check_hosted_attach(request.stamp)?;
+        let receipt = HostedAttachReceipt {
+            outcome: Arc::new(AtomicU8::new(0)),
+            shared: Arc::clone(&self.shared),
+        };
+        self.queue_graph(
+            request.stamp,
+            renderer,
+            GraphPosition::Sample,
+            Some(receipt.clone()),
+        )?;
+        Ok(receipt)
+    }
+
+    fn finish_hosted_attach(&mut self) {
+        if let Some(outcome) = self
+            .pending_hosted_attach
+            .as_ref()
+            .and_then(|pending| pending.receipt.outcome())
+        {
+            let pending = self
+                .pending_hosted_attach
+                .take()
+                .expect("hosted attach receipt");
+            if outcome == HostedAttachOutcome::Applied {
+                self.live.receipts = pending.controllers;
+            } else if outcome == HostedAttachOutcome::Rejected {
+                self.rejected = self.rejected.saturating_add(1);
+            }
+        }
+    }
+
+    /// Whether a recording request or capture must finish before a hosted attach.
+    pub fn recording_blocks_hosted_attach(&self) -> bool {
+        self.bus.has_active_capture()
+            || self.session.has_active_pass()
+            || self
+                .recording_boundary
+                .is_some_and(|(_, outcome)| outcome.is_none())
+    }
+
+    fn check_hosted_attach(&self, stamp: GraphStamp) -> Result<(), PublishError> {
+        if !self.shared.accepting_graphs.load(Acquire) {
+            return Err(PublishError::Closed);
+        }
+        if stamp != self.intent.stamp
+            || stamp != self.snapshot().stamp
+            || self.pending.slots() != GRAPH_QUEUE_CAPACITY
+            || self.pending_hosted_attach.is_some()
+        {
+            return Err(PublishError::Stale);
+        }
+        if self.recording_blocks_hosted_attach() {
+            return Err(PublishError::Recording);
+        }
+        Ok(())
+    }
+
     fn publish_graph(
         &mut self,
         stamp: GraphStamp,
         renderer: Renderer,
         position: GraphPosition,
     ) -> Result<(), PublishError> {
-        let receipts = renderer.controller_receipts();
+        if stamp <= self.intent.stamp {
+            self.rejected = self.rejected.saturating_add(1);
+            return Err(if self.shared.accepting_graphs.load(Acquire) {
+                PublishError::Stale
+            } else {
+                PublishError::Closed
+            });
+        }
+        self.queue_graph(stamp, renderer, position, None)
+    }
+
+    fn queue_graph(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+        position: GraphPosition,
+        hosted_attach: Option<HostedAttachReceipt>,
+    ) -> Result<(), PublishError> {
         let result = if !self.shared.accepting_graphs.load(Acquire) {
             Err(PublishError::Closed)
-        } else if stamp <= self.intent.stamp {
-            Err(PublishError::Stale)
         } else if renderer.sample_rate() != self.sample_rate {
             Err(PublishError::SampleRateMismatch)
         } else if let Ok(slot) = self.pending.write_chunk_uninit(1) {
-            let (mix, previews) = mix::connect(&renderer);
-            let (effect_preview, effect_previews) = effect_preview::connect(&renderer);
+            let controllers = renderer.controller_receipts();
+            let (previews, effect_previews) = if hosted_attach.is_some() {
+                (self.mix.previews(), self.effect_preview.previews())
+            } else {
+                let (mix, previews) = mix::connect(&renderer);
+                let (effect_preview, effect_previews) = effect_preview::connect(&renderer);
+                self.mix = mix;
+                self.effect_preview = effect_preview;
+                (previews, effect_previews)
+            };
+            let render_stamp = if hosted_attach.is_some() {
+                self.intent.render_stamp()
+            } else {
+                stamp
+            };
             slot.fill_from_iter([Box::new(Graph {
                 stamp,
-                render_stamp: stamp,
+                render_stamp,
                 renderer,
                 position,
+                hosted_attach: hosted_attach
+                    .as_ref()
+                    .map(|receipt| Arc::clone(&receipt.outcome)),
                 external_routes_from: None,
                 previews,
                 effect_previews,
             })]);
-            self.mix = mix;
-            self.effect_preview = effect_preview;
+            if let Some(receipt) = hosted_attach {
+                self.pending_hosted_attach = Some(PendingHostedAttach {
+                    receipt,
+                    controllers,
+                });
+                return Ok(());
+            }
+            self.pending_hosted_attach = None;
+            self.live.receipts = controllers;
             Ok(())
         } else {
             Err(PublishError::Full)
@@ -847,8 +1018,8 @@ impl Control {
 
         match result {
             Ok(()) => {
+                self.hosted_attach = None;
                 self.midi_preview.cancel();
-                self.live.receipts = receipts;
                 let changed_generation = stamp.generation != self.intent.stamp.generation;
                 self.intent.stamp = stamp;
                 self.intent.render_revision = stamp.revision;
@@ -888,7 +1059,7 @@ impl Control {
     }
 
     pub fn delivered_controller(&self, track: usize, controller: u8) -> Option<f32> {
-        self.live.receipts.as_ref()?.get(track, controller)
+        self.controller_receipts()?.get(track, controller)
     }
 
     /// Live keys held on the current graph, excluding scheduled notes and release tails.
@@ -899,10 +1070,17 @@ impl Control {
         {
             return 0;
         }
-        self.live
-            .receipts
-            .as_ref()
+        self.controller_receipts()
             .map_or(0, |receipts| receipts.pressed_pitches(track))
+    }
+
+    fn controller_receipts(&self) -> Option<&ndms_engine::ControllerReceipts> {
+        if let Some(pending) = &self.pending_hosted_attach
+            && pending.receipt.outcome() == Some(HostedAttachOutcome::Applied)
+        {
+            return pending.controllers.as_deref();
+        }
+        self.live.receipts.as_deref()
     }
 
     pub fn live_midi_stats(&self) -> LiveMidiStats {
@@ -1433,6 +1611,7 @@ impl Control {
 
     /// Destroy returned graphs on the control thread and report how many were dropped.
     pub fn reclaim(&mut self) -> usize {
+        self.finish_hosted_attach();
         self.bus.reclaim();
         self.count_in.reclaim();
         self.midi_preview.reclaim();
@@ -1661,6 +1840,72 @@ impl AudioEndpoint {
             };
             self.strata_page_wait = 0;
             let current = self.active.as_mut().expect("active graph");
+            if let Some(outcome) = &graph.hosted_attach {
+                if graph.render_stamp != current.render_stamp
+                    || !graph
+                        .renderer
+                        .effect_parameter_previews()
+                        .eq(current.renderer.effect_parameter_previews())
+                    || !graph.renderer.can_continue_hosted_attach_from(
+                        &current.renderer,
+                        self.midi_preview.original_schedule(),
+                    )
+                {
+                    outcome.store(HostedAttachOutcome::Rejected as u8, Release);
+                    slot.fill_from_iter([Retired::Graph(graph)]);
+                    continue;
+                }
+
+                let adopted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.midi_preview.restore(&mut current.renderer);
+                    current.renderer.clear_effect_parameter_previews();
+                    graph.effect_previews.refresh();
+                    if !graph
+                        .renderer
+                        .continue_hosted_attach_from(&mut current.renderer, self.playing)
+                    {
+                        return false;
+                    }
+                    if self.playing {
+                        graph.renderer.continue_pan_law_from(&current.renderer);
+                    }
+                    graph.previews.refresh();
+                    true
+                }));
+                match adopted {
+                    Ok(true) => {
+                        graph.external_routes_from = current.external_routes_from;
+                        self.session.event(
+                            current.stamp,
+                            SessionEventKind::GraphReplaced {
+                                next: graph.stamp,
+                                frame: current.renderer.position(),
+                            },
+                        );
+                        graph
+                            .renderer
+                            .continue_click_sounds_from(&mut current.renderer);
+                        slot.fill_from_iter(self.active.replace(graph).map(Retired::Graph));
+                        self.active
+                            .as_ref()
+                            .expect("installed graph")
+                            .hosted_attach
+                            .as_ref()
+                            .expect("hosted attach outcome")
+                            .store(HostedAttachOutcome::Applied as u8, Release);
+                    }
+                    Ok(false) => {
+                        outcome.store(HostedAttachOutcome::Rejected as u8, Release);
+                        slot.fill_from_iter([Retired::Graph(graph)]);
+                    }
+                    Err(payload) => {
+                        slot.fill_from_iter([Retired::Graph(graph)]);
+                        self.renderer_panicked(payload);
+                        return;
+                    }
+                }
+                continue;
+            }
             self.midi_preview.restore(&mut current.renderer);
             current.renderer.clear_effect_parameter_previews();
             let outgoing_position = current.renderer.position();
@@ -2232,6 +2477,80 @@ mod tests {
         sanitize_and_measure(&mut frames, &mut peak);
         assert_eq!(frames, [[0.0, 0.75], [0.0, 0.0], [-0.5, 0.25]]);
         assert_eq!(peak, [0.5, 0.75]);
+    }
+
+    #[test]
+    fn hosted_attach_is_single_use_and_leaves_the_transport_running() {
+        let document = ndms_project::ProjectDocument::new();
+        let renderer = || Renderer::prepare(&document, 48_000).unwrap();
+        let stamp = GraphStamp {
+            generation: 3,
+            revision: 5,
+        };
+        let (mut control, mut audio) = connect(renderer(), stamp);
+        let (mut other, _) = connect(renderer(), stamp);
+        control.play();
+        audio.process(&mut [[0.0; 2]; 128]);
+        let before = control.snapshot().position;
+
+        assert_eq!(control.publish(stamp, renderer()), Err(PublishError::Stale));
+        let superseded = control.request_hosted_attach(stamp).unwrap();
+        let current = control.request_hosted_attach(stamp).unwrap();
+        assert!(matches!(
+            control.publish_hosted_attach(superseded, renderer()),
+            Err(PublishError::Stale)
+        ));
+        let wrong_output = control.request_hosted_attach(stamp).unwrap();
+        assert!(matches!(
+            other.publish_hosted_attach(wrong_output, renderer()),
+            Err(PublishError::Stale)
+        ));
+        assert!(matches!(
+            control.publish_hosted_attach(current, renderer()),
+            Err(PublishError::Stale)
+        ));
+
+        let capture = control
+            .start_bus_capture(stamp, NodeId::Master, 256)
+            .unwrap();
+        assert!(matches!(
+            control.request_hosted_attach(stamp),
+            Err(PublishError::Recording)
+        ));
+        drop(capture);
+        let first_route = GraphStamp {
+            revision: 3,
+            ..stamp
+        };
+        audio.active.as_mut().unwrap().external_routes_from = Some(first_route);
+        let attach = control.request_hosted_attach(stamp).unwrap();
+        control.publish_hosted_attach(attach, renderer()).unwrap();
+        assert!(matches!(
+            control.request_hosted_attach(stamp),
+            Err(PublishError::Stale)
+        ));
+        audio.process(&mut [[0.0; 2]; 128]);
+        let active = control.snapshot();
+        assert!(active.playing);
+        assert_eq!(active.stamp, stamp);
+        assert_eq!(active.position, before + 128);
+        assert_eq!(
+            audio.active.as_ref().unwrap().external_routes_from,
+            Some(first_route)
+        );
+
+        let old = control.request_hosted_attach(stamp).unwrap();
+        let newer = GraphStamp {
+            revision: 6,
+            ..stamp
+        };
+        control.publish(newer, renderer()).unwrap();
+        audio.process(&mut [[0.0; 2]; 128]);
+        assert_eq!(control.snapshot().stamp, newer);
+        assert!(matches!(
+            control.publish_hosted_attach(old, renderer()),
+            Err(PublishError::Stale)
+        ));
     }
 
     #[test]

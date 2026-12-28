@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use eframe::egui::{self, Ui};
-use ndms_assistant::{AssistantError, Cancellation, LocalModel, act_prompt};
+use ndms_assistant::{AssistantError, Cancellation, LocalModel, LocalModelProtocol, act_prompt};
 use ndms_session::{ProjectSession, Stamp, TrackId};
 
 use super::{Mode, history::Turn};
@@ -23,8 +23,11 @@ pub(super) struct Context<'a> {
 
 #[derive(Default)]
 pub(super) struct LocalPanel {
+    protocol: LocalModelProtocol,
     address: String,
     name: String,
+    discovery: Option<Discovery>,
+    models: Vec<String>,
     question: String,
     enabled: bool,
     model: Option<LocalModel>,
@@ -37,6 +40,17 @@ pub(super) struct LocalPanel {
 pub(super) enum Reply {
     Ask(Turn),
     Act(Target, String),
+}
+
+struct Discovery {
+    cancellation: Cancellation,
+    response: Receiver<Result<Vec<String>, AssistantError>>,
+}
+
+impl Drop for Discovery {
+    fn drop(&mut self) {
+        self.cancellation.cancel();
+    }
 }
 
 struct Pending {
@@ -54,10 +68,23 @@ impl Drop for Pending {
 
 impl LocalPanel {
     pub fn cancel(&mut self) {
-        self.pending = None;
+        self.cancel_request();
+        self.cancel_discovery();
         self.answer = None;
         self.status = None;
         self.manual_query = None;
+    }
+
+    pub fn cancel_request(&mut self) {
+        if self.pending.take().is_some() {
+            self.status = Some("Request cancelled.");
+        }
+    }
+
+    pub fn cancel_discovery(&self) {
+        if let Some(discovery) = &self.discovery {
+            discovery.cancellation.cancel();
+        }
     }
 
     pub fn enabled(&self) -> bool {
@@ -76,6 +103,7 @@ impl LocalPanel {
     pub fn reset(&mut self) {
         self.clear_question();
         self.enabled = false;
+        self.models.clear();
     }
 
     pub fn show_unsaved_answer(&mut self, answer: String) {
@@ -92,6 +120,11 @@ impl LocalPanel {
         chat_full: bool,
         script_context: Option<&str>,
     ) -> Option<Reply> {
+        self.poll_discovery();
+        if self.discovery.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+        }
         let target = context.as_ref().map(|context| context.target);
         if let Some(pending) = &self.pending
             && pending.target.is_some()
@@ -104,10 +137,7 @@ impl LocalPanel {
             .default_open(false)
             .show(ui, |ui| {
                 if !self.enabled {
-                    ui.label(theme::secondary(
-                        "Use an OpenAI-compatible server you started on this computer.",
-                    ));
-                    self.settings(ui);
+                    self.settings(ui, recording);
                     if ui.add(theme::quiet_button("Enable local model")).clicked() {
                         self.enable();
                     }
@@ -120,7 +150,13 @@ impl LocalPanel {
                         }
                     });
                     if self.enabled {
-                        self.request_ui(ui, mode, context, recording, chat_full, script_context);
+                        if recording {
+                            ui.label(theme::secondary(
+                                "Recording is active. Use manual search in Ask.",
+                            ));
+                        } else {
+                            self.request_ui(ui, mode, context, chat_full, script_context);
+                        }
                     }
                 }
                 if mode == Mode::Ask
@@ -146,16 +182,70 @@ impl LocalPanel {
         self.poll()
     }
 
-    fn settings(&mut self, ui: &mut Ui) {
+    fn settings(&mut self, ui: &mut Ui, recording: bool) {
         let busy = self.model.as_ref().is_some_and(LocalModel::is_busy);
         ui.add_enabled_ui(!busy, |ui| {
+            let protocol = self.protocol;
+            egui::ComboBox::from_id_salt("local-model-protocol")
+                .selected_text(protocol_label(protocol))
+                .show_ui(ui, |ui| {
+                    for protocol in [LocalModelProtocol::OpenAi, LocalModelProtocol::Ollama] {
+                        ui.selectable_value(&mut self.protocol, protocol, protocol_label(protocol));
+                    }
+                });
+            let (hint, setup) = match self.protocol {
+                LocalModelProtocol::OpenAi => (
+                    "127.0.0.1:1234",
+                    "Start an OpenAI-compatible server on this computer and load a model. Enter its numeric loopback socket.",
+                ),
+                LocalModelProtocol::Ollama => (
+                    "127.0.0.1:11434",
+                    "Start Ollama on this computer and install a model there. Enter its numeric loopback socket.",
+                ),
+            };
+            ui.label(theme::secondary(setup));
             ui.label("Loopback socket");
-            theme::text_edit(
+            let address = theme::text_edit(
                 ui,
                 egui::TextEdit::singleline(&mut self.address)
-                    .hint_text("127.0.0.1:8080")
+                    .hint_text(hint)
                     .char_limit(96),
             );
+            if address.changed() || self.protocol != protocol {
+                self.cancel_discovery();
+                self.models.clear();
+                self.status = None;
+            }
+            if let Some(discovery) = &self.discovery {
+                let cancelled = discovery.cancellation.is_cancelled();
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    if cancelled {
+                        ui.label("Waiting for model discovery to finish.");
+                    } else if ui.add(theme::quiet_button("Cancel model discovery")).clicked() {
+                        self.cancel_discovery();
+                        self.status = Some("Model discovery cancelled.");
+                    }
+                });
+            } else if ui
+                .add_enabled(!recording, theme::quiet_button("List models"))
+                .on_hover_text("Request model names from this socket. No chat or project data is sent.")
+                .clicked()
+            {
+                self.discover();
+            }
+            if !self.models.is_empty() {
+                egui::ScrollArea::vertical()
+                    .id_salt("local-model-list")
+                    .max_height(120.0)
+                    .show(ui, |ui| {
+                        for model in &self.models {
+                            if ui.selectable_label(self.name == *model, model).clicked() {
+                                self.name.clone_from(model);
+                            }
+                        }
+                    });
+            }
             ui.label("Model name");
             theme::text_edit(
                 ui,
@@ -169,6 +259,69 @@ impl LocalPanel {
         }
     }
 
+    fn discover(&mut self) {
+        let Ok(address) = self.address.trim().parse::<SocketAddr>() else {
+            self.status = Some("Enter the server's numeric loopback socket.");
+            return;
+        };
+        self.models.clear();
+        self.status = None;
+        let protocol = self.protocol;
+        let cancellation = Cancellation::default();
+        let request = cancellation.clone();
+        let (send, response) = mpsc::channel();
+        if std::thread::Builder::new()
+            .name("ndms-model-discovery".into())
+            .spawn(move || {
+                let _ = send.send(protocol.discover(address, &request));
+            })
+            .is_ok()
+        {
+            self.discovery = Some(Discovery {
+                cancellation,
+                response,
+            });
+        } else {
+            self.status = Some("Could not start model discovery. Try again.");
+        }
+    }
+
+    fn poll_discovery(&mut self) {
+        let Some(discovery) = &self.discovery else {
+            return;
+        };
+        let result = match discovery.response.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(AssistantError::ModelUnavailable),
+        };
+        let cancelled = discovery.cancellation.is_cancelled();
+        self.discovery = None;
+        if cancelled {
+            return;
+        }
+        self.status = match result {
+            Ok(models) if models.is_empty() => Some(match self.protocol {
+                LocalModelProtocol::OpenAi => {
+                    "No models found. Load a model in your server, then list models again."
+                }
+                LocalModelProtocol::Ollama => {
+                    "No models found. Install a model in Ollama, then list models again."
+                }
+            }),
+            Ok(models) => {
+                self.models = models;
+                None
+            }
+            Err(AssistantError::InvalidModel) => {
+                Some("Enter the server's numeric loopback socket.")
+            }
+            Err(_) => {
+                Some("Could not list models. Check the server and protocol, or enter a model name.")
+            }
+        };
+    }
+
     fn enable(&mut self) {
         if self.model.as_ref().is_some_and(LocalModel::is_busy) {
             return;
@@ -178,9 +331,10 @@ impl LocalPanel {
             .trim()
             .parse::<SocketAddr>()
             .ok()
-            .and_then(|address| LocalModel::openai_compatible(address, self.name.trim()).ok());
+            .and_then(|address| self.protocol.model(address, self.name.trim()).ok());
         match connection {
             Some(model) => {
+                self.cancel_discovery();
                 self.model = Some(model);
                 self.enabled = true;
                 self.status = None;
@@ -194,7 +348,6 @@ impl LocalPanel {
         ui: &mut Ui,
         mode: Mode,
         context: Option<Context<'_>>,
-        recording: bool,
         chat_full: bool,
         script_context: Option<&str>,
     ) {
@@ -227,7 +380,7 @@ impl LocalPanel {
         let request = self.question.trim();
         let submission = match (mode, context) {
             (Mode::Ask, _) => Some((None, ask_prompt(request, script_context))),
-            (Mode::Act, Some(context)) if !recording => {
+            (Mode::Act, Some(context)) => {
                 act_prompt(request, context.session, context.target.track)
                     .map(|prompt| (Some(context.target), prompt))
             }
@@ -255,7 +408,7 @@ impl LocalPanel {
             }
             _ => false,
         };
-        if submission.is_none() && mode == Mode::Act && !recording {
+        if submission.is_none() && mode == Mode::Act {
             ui.label(theme::secondary(
                 "Choose a target track or finish reviewing the current preview.",
             ));
@@ -346,6 +499,13 @@ impl LocalPanel {
                 None
             }
         }
+    }
+}
+
+fn protocol_label(protocol: LocalModelProtocol) -> &'static str {
+    match protocol {
+        LocalModelProtocol::OpenAi => "OpenAI-compatible",
+        LocalModelProtocol::Ollama => "Ollama",
     }
 }
 

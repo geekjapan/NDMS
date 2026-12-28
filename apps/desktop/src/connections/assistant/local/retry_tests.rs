@@ -20,6 +20,167 @@ const REPLY: &str = r#"{"bpm":170}"#;
 const DEADLINE: Duration = Duration::from_secs(5);
 
 #[test]
+fn explicit_model_discovery_lists_selectable_names_and_discards_stale_responses() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let mut panel = LocalPanel {
+        address: address.clone(),
+        ..Default::default()
+    };
+    let ctx = egui::Context::default();
+    crate::theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    ctx.style_mut(|style| style.animation_time = 0.0);
+    let frame = |panel: &mut LocalPanel, events| {
+        ctx.run(
+            egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(480.0, 640.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    assert!(
+                        panel
+                            .show(ui, Mode::Ask, None, false, false, None)
+                            .is_none()
+                    );
+                });
+            },
+        )
+    };
+    let initial = frame(&mut panel, vec![]);
+    let settings = frame(
+        &mut panel,
+        vec![activate(&initial, "Local model", Action::Click)],
+    );
+    assert_no_request(&listener);
+    frame(
+        &mut panel,
+        vec![activate(&settings, "List models", Action::Click)],
+    );
+    reply_to_list_request(&listener, r#"{"data":[]}"#);
+    let empty = wait_for(
+        &mut |events| frame(&mut panel, events),
+        "No models found. Load a model in your server, then list models again.",
+    );
+    frame(
+        &mut panel,
+        vec![activate(&empty, "List models", Action::Click)],
+    );
+    reply_to_list_request(&listener, r#"{"data":[{"id":"fixture"}]}"#);
+    let listed = wait_for(&mut |events| frame(&mut panel, events), "fixture");
+    let chosen = frame(
+        &mut panel,
+        vec![activate(&listed, "fixture", Action::Click)],
+    );
+    assert_eq!(panel.name, "fixture");
+    assert!(!panel.enabled());
+    assert_no_request(&listener);
+
+    let waiting = frame(
+        &mut panel,
+        vec![activate(&chosen, "List models", Action::Click)],
+    );
+    let mut in_flight = accept_request(&listener);
+    read_list_headers(&mut in_flight);
+    let edited = frame(
+        &mut panel,
+        vec![
+            activate(&waiting, "127.0.0.1:1234", Action::Focus),
+            egui::Event::Text("0".into()),
+        ],
+    );
+    assert_ne!(panel.address, address);
+    assert!(control(&edited, "Cancel model discovery").is_none());
+    write_list_response(&mut in_flight, r#"{"data":[{"id":"obsolete"}]}"#);
+    let after = wait_for(&mut |events| frame(&mut panel, events), "List models");
+    assert!(control(&after, "obsolete").is_none());
+    assert_eq!(panel.name, "fixture");
+    assert!(!panel.enabled());
+    assert_no_request(&listener);
+}
+
+fn reply_to_list_request(listener: &TcpListener, body: &str) {
+    let mut stream = accept_request(listener);
+    read_list_headers(&mut stream);
+    write_list_response(&mut stream, body);
+}
+
+fn read_list_headers(stream: &mut TcpStream) {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line.trim_end(), "GET /v1/models HTTP/1.1");
+    loop {
+        line.clear();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        if line.trim_end().is_empty() {
+            return;
+        }
+        let (name, _) = line.split_once(':').unwrap();
+        assert!(!name.eq_ignore_ascii_case("authorization"));
+        assert!(!name.eq_ignore_ascii_case("content-length"));
+    }
+}
+
+fn write_list_response(stream: &mut TcpStream, body: &str) {
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_ready_act_reply_is_discarded_after_the_project_revision_changes() {
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "transport": {"bpm": 120},
+                "tracks": [{"type": 0, "name": "Synthetic", "volume": 0.5}],
+            }))
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let stamp = session.stamp();
+    let mut panel = LocalPanel {
+        enabled: true,
+        ..Default::default()
+    };
+    let request = panel.stage_reply(Some(Target { stamp, track }), None, Ok(REPLY.into()));
+    let changed = session
+        .apply(stamp, &[ndms_session::Command::SetTempo { bpm: 130.0 }])
+        .unwrap();
+    let ctx = egui::Context::default();
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let context = Context {
+                target: Target {
+                    stamp: changed,
+                    track,
+                },
+                session: &session,
+            };
+            assert!(
+                panel
+                    .show(ui, Mode::Act, Some(context), false, false, None)
+                    .is_none()
+            );
+        });
+    });
+    assert!(request.is_cancelled());
+    assert_eq!(session.stamp(), changed);
+    assert_eq!(session.document().manifest()["transport"]["bpm"], 130.0);
+}
+
+#[test]
 fn dropped_approved_connection_preserves_input_for_manual_search_and_explicit_retry() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -384,9 +545,9 @@ fn read_ask_request(listener: &TcpListener) -> TcpStream {
     stream
 }
 
-fn read_model_request(listener: &TcpListener) -> (TcpStream, serde_json::Value) {
+fn accept_request(listener: &TcpListener) -> TcpStream {
     let deadline = Instant::now() + DEADLINE;
-    let mut stream = loop {
+    let stream = loop {
         match listener.accept() {
             Ok((stream, _)) => break stream,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -399,6 +560,11 @@ fn read_model_request(listener: &TcpListener) -> (TcpStream, serde_json::Value) 
     stream.set_nonblocking(false).unwrap();
     stream.set_read_timeout(Some(DEADLINE)).unwrap();
     stream.set_write_timeout(Some(DEADLINE)).unwrap();
+    stream
+}
+
+fn read_model_request(listener: &TcpListener) -> (TcpStream, serde_json::Value) {
+    let mut stream = accept_request(listener);
     let mut reader = BufReader::new(&mut stream);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();

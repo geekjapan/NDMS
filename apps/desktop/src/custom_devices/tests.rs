@@ -1278,7 +1278,7 @@ fn f2356_master_approval_applies_only_to_the_reviewed_insert_and_revokes_prepare
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         while !playback.studio_ready(&session) {
-            playback.tick(&ctx, &mut session, &tempo, 4.0, false, |_| {});
+            playback.tick(&ctx, &mut session, &tempo, 4.0, Default::default(), |_| {});
             assert!(playback.error.is_none(), "{:?}", playback.error);
             assert!(
                 Instant::now() < deadline,

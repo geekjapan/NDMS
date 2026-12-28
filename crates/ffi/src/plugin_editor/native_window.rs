@@ -43,7 +43,17 @@ pub(super) fn open() -> bool {
                 window.center();
                 window
             });
-            window.orderFrontRegardless();
+            if ndms_plugins::transparent_editor_probe() {
+                window.setHasShadow(false);
+                window.setIgnoresMouseEvents(true);
+                window.setAlphaValue(0.0);
+                if window.alphaValue() != 0.0 || !window.ignoresMouseEvents() {
+                    return false;
+                }
+                window.orderBack(None);
+            } else {
+                window.orderFrontRegardless();
+            }
             window.isVisible() && window.windowNumber() > 0
         })
     })

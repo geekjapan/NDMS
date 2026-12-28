@@ -190,6 +190,43 @@ impl Desktop {
         Ok(())
     }
 
+    fn begin_factory_sample(
+        &mut self,
+        ctx: &Context,
+        drop: crate::browser::kit_samples::Drop,
+    ) -> Result<(), String> {
+        self.check_card_file_edit()?;
+        if self.card_job.is_some()
+            || self.strata_capture.is_some()
+            || self.browser.importing_audio()
+        {
+            return Err("Another audio file is still being processed.".into());
+        }
+        let session = &self
+            .workspace
+            .as_ref()
+            .ok_or("The project has closed.")?
+            .session;
+        let stamp = drop.source.stamp;
+        let sound = drop.source.sound;
+        let assignment = session
+            .prepare_sample_assignment(stamp, drop.target, sound.note(), "Sample 1")
+            .map_err(|error| error.to_string())?;
+        self.start_card_job(ctx, false, move || {
+            let (edit, _) = assignment
+                .prepare(sound.prepare()?)
+                .map_err(|error| error.to_string())?;
+            Ok(Completed::Edit {
+                expected: stamp,
+                applied_to: None,
+                label: "factory sample",
+                edit: Box::new(edit),
+            })
+        })?;
+        self.status(format!("Preparing {}…", sound.name()));
+        Ok(())
+    }
+
     pub(super) fn card_request(
         &mut self,
         ctx: &Context,
@@ -303,6 +340,11 @@ impl Desktop {
             && let Err(error) = self.begin_clip_sample(ctx, drop)
         {
             self.error("Could not use the clip as a sample", error);
+        }
+        if let Some(drop) = crate::browser::kit_samples::Drop::take(ctx)
+            && let Err(error) = self.begin_factory_sample(ctx, drop)
+        {
+            self.error("Could not use the factory sample", error);
         }
         let Some(job) = &self.card_job else { return };
         let result = match job.result.try_recv() {

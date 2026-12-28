@@ -1,0 +1,217 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# English labels and compatible keys from Nota ea4778c2, Copyright (c) 2026 Nota DAW Team and contributors.
+common.cancel	Cancel
+common.clip	Clip
+common.close	Close
+common.documentation	Documentation
+common.edit	Edit
+common.file	File
+common.gain	Gain
+common.grid	Grid
+common.length	Length
+common.mixer	Mixer
+common.modular	Modular
+common.new_project	New project
+common.pan	Pan
+common.piano_roll	Piano roll
+common.rename	Rename
+common.settings	Settings
+common.stop	Stop
+common.track	Track
+common.transport	Transport
+common.undo	Undo
+common.whats_new	What's New
+about.audio_engine	Audio engine
+about.contributors	Contributors
+about.library	Library
+app.settings	Settings…
+arrangement.add_audio_track	Add audio track
+arrangement.lane_control.edit_selected_clips_together	Edit selected clips together
+arrangement.lane_control.fade_at_splits	Fade at splits
+arrangement.loop_apply	Apply
+arrangement.meter.apply	Apply
+arrangement.meter.meter	Meter
+arrangement.meter.track	Time signature
+arrangement.zoom_in	Zoom in
+arrangement.zoom_out	Zoom out
+articulations.manager.save	Save
+articulations.manager.unsaved	Unsaved changes
+assistant.model.stop	Stop
+audio_clip_editor.gain	Gain
+audio_clip_editor.playback	Playback
+audio_clip_editor.tempo	Tempo
+automation.chip.reenable	Re-enable automation
+automation.menu.reenable	Re-enable automation
+browser.file	File
+browser.modular	Modular
+browser.project	Project
+clip_editor.fit	Fit
+clip_envelope.apply	Apply
+clip_envelope.replace	Replace
+clip_tools.cut_grid	Grid
+clip_tools.length	Length
+commands.auto_arm_selected_track	Auto-arm selected track
+commands.clip_editor_fills_the_window	Clip editor fills the window
+commands.command_palette	Command palette
+commands.device_import_saved	Import custom device…
+commands.discard_and_retry_take	Discard and retry take
+commands.edit_selected_clips_together	Edit selected clips together
+commands.export_audio	Export audio…
+commands.fade_at_splits	Fade at splits
+commands.help	Help
+commands.import_audio	Import audio…
+commands.open_project	Open project…
+commands.redo	Redo
+commands.session	Session
+commands.show_devices	Show devices
+commands.show_menu_bar	Show menu bar
+commands.show_playhead	Show playhead
+commands.show_scripts	Show scripts
+commands.tap_tempo	Tap tempo
+commands.toggle_automation_mode	Toggle automation mode
+commands.toggle_clip_editor_track_mode	Toggle clip editor track mode
+commands.toggle_full_screen	Toggle full screen
+commands.track_headers_on_the_right	Track headers on the right
+commands.view	View
+controllers.control.play	Play
+controllers.control.stop	Stop
+controllers.mode.pan	Pan
+controllers.pages.save	Save
+controllers.setup.pair_devices_name	Devices
+controllers.setup.pair_tempo_name	Tempo
+controllers.setup.pair_tracks_name	Tracks
+controllers.setup.tab_session	Session
+controllers.setup.tab_transport	Transport
+custom.card.edit	Edit
+custom.editor.apply	Apply
+device.color.midi	MIDI
+device.delay.tap_tempo	Tap tempo
+device.fusion.length	Length
+device.rack.macros.rename	Rename
+device.sampler.midi_short	MIDI
+device.shifter.midi	MIDI
+device.twin.edit	Edit
+device_chain.move.plug_ins	Plug-ins
+device_chain.save_device	Save
+device_chain.save_device_as	Save as…
+export.sample_rate	Sample rate
+keys.group.arrangement	Arrangement
+keys.group.devices	Devices
+keys.group.modular	Modular
+keys.scope.arrangement	Arrangement
+keys.scope.session	Session grid
+keys.ui.replace	Replace
+main.arrangement	Arrangement
+main.articulation_maps	Articulation maps…
+main.auto_arm_selected_track	Auto-arm selected track
+main.clip_editor_fills_the_window	Clip editor fills the window
+main.command_palette	Command palette…
+main.devices	Devices
+main.export_audio	Export audio…
+main.files.untitled	Untitled
+main.flatten_track	Flatten track
+main.help	Help
+main.import_audio	Import audio…
+main.menu	Menu
+main.new	New
+main.open	Open…
+main.recent_menu.no_recent_projects	No recent projects
+main.recent_menu.open_recent	Open recent
+main.recovery.unsaved_changes	Unsaved changes
+main.redo	Redo
+main.remote	Remote
+main.save	Save
+main.save_as	Save as…
+main.session	Session
+main.settings	Settings…
+main.show_menu_bar	Show menu bar
+main.show_playhead	Show playhead
+main.tap_the_beat_to_set	Tap the beat to set the tempo
+main.toggle_full_screen	Toggle full screen
+main.track_headers_on_the_right	Track headers on the right
+main.transport_overflow.automation	Automation
+main.transport_overflow.reenable_automation	Re-enable automation
+main.transport_overflow.tap_tempo	Tap tempo
+main.transport_overflow.time_signature	Time signature
+main.updates.later	Later
+main.view	View
+midi_map.play	Play
+midi_tools.apply	Apply
+midi_tools.replace	Replace
+modular.fit	Fit
+modular.gain	Gain
+modular.global_midi	MIDI
+modular.tracks	Tracks
+monitor.pause	Pause
+monitor.rate	Sample rate
+ndms.could_not_load_translation	Could not load translation.
+ndms.load_translation_file	Load translation file
+ndms.missing_translations_appear_in_english	Missing translations appear in English.
+ndms.translated_labels	translated labels
+ndms.undo_language_changes	Undo language changes
+ndms.unused_translations	Unused translations
+palette.search.devices	Devices
+palette.search.tracks	Tracks
+patch.box.gain	Gain
+patch.card.type_meter	Meter
+patch.formula.inputs	Inputs
+patch.inspect.inputs	Inputs
+patch.redo	Redo
+patch.track	Track
+patch.undo	Undo
+pattern.rename	Rename
+preferences.add_note_with	Add a note with
+preferences.ai_control_mcp	AI control (MCP)
+preferences.appearance	Appearance
+preferences.arrangement	Arrangement
+preferences.assistant.tools_yes	Tools
+preferences.command_palette	Command palette
+preferences.detail_panel	Detail panel
+preferences.devices_settings	Devices
+preferences.double_click	Double click
+preferences.editing	Editing
+preferences.fade_audio_clips_when_splitting	Fade audio clips when splitting
+preferences.gamepads	Gamepads
+preferences.general	General
+preferences.inputs	Inputs
+preferences.interface_scale	Interface scale
+preferences.label_every_note_in_the	Label every note in the piano roll
+preferences.language	Language
+preferences.language.load_file	Load file…
+preferences.language.remove	Remove translation
+preferences.language.restart	Apply and restart
+preferences.layout	Layout
+preferences.layout.detail_panel	Detail panel
+preferences.library	Library
+preferences.look_new	New
+preferences.open_the_detail_panel_when	Open the detail panel when you select a track or clip
+preferences.plug_ins	Plug-ins
+preferences.remote	Remote
+preferences.remote_control	Remote control
+preferences.restore_defaults	Restore defaults
+preferences.sample_rate	Sample rate
+preferences.scenes_across	Scenes across
+preferences.scenes_down	Scenes down
+preferences.session	Session
+preferences.session_grid	Session grid
+preferences.shortcuts	Shortcuts
+preferences.single_click	Single click
+preferences.skills.devices	Devices
+record_mode.replace	Replace
+save_changes.save	Save
+scripts.library	Library
+scripts.param.clip	Clip
+scripts.param.track	Track
+scripts.stop	Stop
+scripts.tab	Scripts
+session.grid.add_audio_track	Add audio track
+session.inspector.rename	Rename
+session.inspector.tempo	Tempo
+session.toolbar.follow	Follow
+session.toolbar.inspector	Inspector
+tempo.target	Tempo
+welcome.later	Later
+welcome.no_recent_projects	No recent projects
+welcome.open_project	Open project…
+welcome.recent_projects	Recent projects
+welcome.whats_new	What's New

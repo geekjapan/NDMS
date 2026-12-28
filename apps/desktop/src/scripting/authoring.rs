@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use eframe::egui::{self, ScrollArea, Ui};
 use ndms_scripts::{
-    BundleScript, BundleScriptKind, CheckedJavaScript, ImportedTool, new_script_id,
+    BundleScript, BundleScriptKind, CallableTool, CheckedJavaScript, ImportedTool, new_script_id,
     review_session_script,
 };
 use ndms_session::{Command, ProjectSession, ScriptAsset, ScriptAssetKind, Stamp};
@@ -62,6 +63,10 @@ fn kind_label(kind: &ScriptAssetKind) -> &'static str {
 }
 
 impl Draft {
+    pub(super) fn tools_changed(&mut self) {
+        self.patch_graph.tools_changed();
+    }
+
     fn new() -> Self {
         Self {
             asset: ScriptAsset {
@@ -168,7 +173,12 @@ impl Draft {
         draft
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, library_available: bool) -> Option<Intent> {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        library_available: bool,
+        tools: &[Arc<CallableTool>],
+    ) -> Option<Intent> {
         let mut intent = None;
         let is_existing = self.original.is_some();
         let mcp_review = self.mcp_review.as_ref();
@@ -224,7 +234,8 @@ impl Draft {
                 ui.selectable_value(&mut self.patch_graph.raw, true, "JSON source");
             });
             if !self.patch_graph.raw {
-                self.patch_graph.show(ui, &mut asset.source, &asset.name);
+                self.patch_graph
+                    .show(ui, &mut asset.source, &asset.name, tools);
             }
         }
         let hint = if asset.kind == ScriptAssetKind::ToolPatch {
@@ -375,7 +386,12 @@ impl Draft {
         Ok(())
     }
 
-    fn command(&self, session: &ProjectSession, remove: bool) -> Result<Command, String> {
+    fn command(
+        &self,
+        session: &ProjectSession,
+        remove: bool,
+        tools: Option<&[Arc<CallableTool>]>,
+    ) -> Result<Command, String> {
         if let Some(review) = &self.mcp_review {
             if remove {
                 return Err("An MCP draft cannot remove a script.".into());
@@ -418,8 +434,13 @@ impl Draft {
         if self.asset.kind == ScriptAssetKind::ToolPatch
             && (self.patch_graph.edited || self.mcp_review.is_some())
         {
-            ndms_scripts::validate_tool_patch(&self.asset.source)
-                .map_err(|error| error.to_string())?;
+            match tools {
+                Some(tools) => {
+                    ndms_scripts::preview_tool_patch_with_tools(&self.asset.source, tools)
+                }
+                None => ndms_scripts::validate_reviewable_tool_patch(&self.asset.source),
+            }
+            .map_err(|error| error.to_string())?;
         }
         Ok(Command::PutScript {
             asset: self.asset.clone(),
@@ -569,7 +590,8 @@ impl ScriptPanel {
         {
             return Err("Review or discard the current MCP draft first.".into());
         }
-        let name = ndms_scripts::validate_tool_patch(patch).map_err(|error| error.to_string())?;
+        let name = ndms_scripts::validate_reviewable_tool_patch(patch)
+            .map_err(|error| error.to_string())?;
         let mut draft = if let Some(id) = id {
             let mut matches = entries(session.document())
                 .iter()
@@ -709,7 +731,7 @@ impl ScriptPanel {
         if draft.mcp_review.is_none()
             && let Some(original) = &draft.original
         {
-            Self::withdraw_kept(&mut self.kept, original);
+            Self::withdraw_kept(&mut self.kept, &mut self.script_calls, original);
             if let Some(review) = &mut self.review
                 && review.bundle.same_item(original)
             {
@@ -790,7 +812,7 @@ impl ScriptPanel {
                 if draft.mcp_review.is_some() || draft.updating_project_from_library {
                     return Err("Finish reviewing this draft before sharing it.".into());
                 }
-                let Command::PutScript { mut asset } = draft.command(session, false)? else {
+                let Command::PutScript { mut asset } = draft.command(session, false, None)? else {
                     unreachable!("sharing uses a saved script asset")
                 };
                 match intent {
@@ -825,7 +847,7 @@ impl ScriptPanel {
             }
             Intent::UseLibraryVersion => {
                 let draft = self.draft.as_mut().ok_or("Open a script editor first.")?;
-                draft.command(session, false)?;
+                draft.command(session, false, None)?;
                 draft.copy_library_into_project(session, &self.library)?;
                 self.authoring_notice =
                     Some("Review this library version, then save it to the project.");
@@ -855,14 +877,14 @@ impl ScriptPanel {
                         .ok_or("There is no library version.")?;
                     self.library.recheck(entry)?;
                 }
-                let command = draft.command(session, remove)?;
+                let command = draft.command(session, remove, Some(&self.script_calls))?;
                 session
                     .apply(session.stamp(), &[command])
                     .map_err(|error| error.to_string())?;
                 if let Some(original) = &draft.original
                     && original.verify_session(session).is_err()
                 {
-                    Self::withdraw_kept(&mut self.kept, original);
+                    Self::withdraw_kept(&mut self.kept, &mut self.script_calls, original);
                 }
                 if let Some(review) = &mut self.review
                     && review.verify(session).is_err()
@@ -1121,7 +1143,7 @@ mod tests {
         let mut panel = ScriptPanel::default();
         create_tool(&mut panel, &mut session);
         let other = ProjectSession::new(session.document().clone());
-        let review = Review::load(&session, 0).unwrap();
+        let review = Review::load(&session, 0, &[]).unwrap();
         assert!(review.verify(&session).is_ok());
         assert!(review.verify(&other).is_err());
         assert!(review_bundle_script(session.document(), 0).is_err());
@@ -1153,7 +1175,7 @@ mod tests {
         asset.source = r#"{"format":"nota.patch","formatVersion":1,"kind":"tool","blocks":[{"id":"start","type":"event.run"}],"wires":[]}"#.into();
         let source = asset.source.clone();
         assert!(dispatch(&mut panel, &mut session, Intent::SaveDraft));
-        let review = Review::load(&session, 0).unwrap();
+        let review = Review::load(&session, 0, &[]).unwrap();
         assert!(review.bundle.reference().ends_with(".patch.json"));
         assert_eq!(review.bundle.source(), source);
         assert!(review.validation_error.is_none());
@@ -1194,6 +1216,67 @@ mod tests {
 
     #[test]
     #[ignore = "requires sibling ndms-script-host"]
+    fn withdrawing_a_dependency_invalidates_patch_grants_and_open_review() {
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let mut panel = ScriptPanel::default();
+        dispatch(&mut panel, &mut session, Intent::New);
+        let asset = &mut panel.draft.as_mut().unwrap().asset;
+        asset.name = "Origin".into();
+        asset.kind = ScriptAssetKind::Tool;
+        asset.source = "tool({name:'Origin',run(){return 1;}});".into();
+        assert!(dispatch(&mut panel, &mut session, Intent::SaveDraft));
+        for (index, name, target) in [(0, "First", "origin"), (1, "Second", "first")] {
+            approve_and_inspect(&mut panel, &mut session, index);
+            dispatch(&mut panel, &mut session, Intent::Publish);
+            dispatch(&mut panel, &mut session, Intent::KeepPublished);
+            let source = json!({
+                "format":"nota.patch", "formatVersion":1, "kind":"tool", "meta":{"name":name},
+                "blocks":[{"id":"event","type":"event.run"},{"id":"call","type":format!("user.{target}")}],
+                "wires":[{"from":"event.fired","to":"call.run"}]
+            }).to_string();
+            panel
+                .stage_mcp_patch(&session, None, &source, "Synthetic")
+                .unwrap();
+            dispatch(&mut panel, &mut session, Intent::ReviewMcpDraft);
+            let draft = panel.draft.as_ref().unwrap();
+            assert!(draft.command(&session, false, None).is_ok());
+            assert!(!dispatch(&mut panel, &mut session, Intent::SaveDraft));
+            let published = panel.kept[index].clone();
+            dispatch(
+                &mut panel,
+                &mut session,
+                Intent::SetCallable(published, true),
+            );
+            assert!(dispatch(&mut panel, &mut session, Intent::SaveDraft));
+        }
+        let origin = panel.kept[0].clone();
+        let first = panel.kept[1].clone();
+        let old_grant = Arc::downgrade(&panel.script_calls[1]);
+        dispatch(&mut panel, &mut session, Intent::Review(2));
+        assert!(panel.review.as_ref().unwrap().validation_error.is_none());
+        dispatch(
+            &mut panel,
+            &mut session,
+            Intent::SetCallable(origin.clone(), false),
+        );
+        assert!(panel.script_calls.is_empty());
+        assert!(old_grant.upgrade().is_none());
+        assert!(panel.review.as_ref().unwrap().validation_error.is_some());
+        dispatch(
+            &mut panel,
+            &mut session,
+            Intent::SetCallable(first.clone(), true),
+        );
+        assert!(panel.script_calls.is_empty());
+        dispatch(&mut panel, &mut session, Intent::SetCallable(origin, true));
+        assert_eq!(panel.script_calls.len(), 1);
+        assert!(panel.review.as_ref().unwrap().validation_error.is_some());
+        dispatch(&mut panel, &mut session, Intent::SetCallable(first, true));
+        assert!(panel.review.as_ref().unwrap().validation_error.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires sibling ndms-script-host"]
     fn kept_tools_are_individually_granted_routed_and_withdrawn() {
         let mut session = ProjectSession::new(ProjectDocument::new());
         let mut panel = ScriptPanel::default();
@@ -1202,7 +1285,7 @@ mod tests {
             (
                 "Write tempo",
                 "change",
-                "nota.set_tempo({ bpm: 151 }); return 151;",
+                "const bpm = nota.user_read_tempo({}) + 31; nota.set_tempo({ bpm }); return bpm;",
             ),
         ] {
             dispatch(&mut panel, &mut session, Intent::New);
@@ -1284,6 +1367,27 @@ mod tests {
         dispatch(&mut panel, &mut session, Intent::Publish);
         dispatch(&mut panel, &mut session, Intent::KeepPublished);
         scripts.sync(&mut server, &mut panel, &session).unwrap();
+        let reader = panel.kept[0].clone();
+        assert!(panel.script_calls.is_empty());
+        dispatch(
+            &mut panel,
+            &mut session,
+            Intent::SetCallable(reader.clone(), true),
+        );
+        assert_eq!(panel.script_calls.len(), 1);
+        assert_eq!(
+            panel.tools_for(&reader.bundle)[0].id(),
+            panel.script_calls[0].id()
+        );
+        let grant = Arc::downgrade(&panel.script_calls[0]);
+        dispatch(
+            &mut panel,
+            &mut session,
+            Intent::SetCallable(reader.clone(), false),
+        );
+        assert!(grant.upgrade().is_none());
+        assert!(reader.host.is_approved(reader.bundle.fingerprint()));
+        dispatch(&mut panel, &mut session, Intent::SetCallable(reader, true));
         let stamp = session.stamp();
         for (name, expected) in [("user_read_tempo", "120"), ("user_write_tempo", "151")] {
             server.poll(&mut session);
@@ -1303,7 +1407,7 @@ mod tests {
                     &mut session,
                     TransportView::default(),
                     |session, call| {
-                        scripts.submit(session, call, &ctx);
+                        scripts.submit(session, call, &ctx, &panel);
                     },
                 );
                 scripts.finish(&mut session);
@@ -1325,6 +1429,7 @@ mod tests {
             Intent::WithdrawKept(reader.clone()),
         );
         assert!(!reader.host.is_approved(reader.bundle.fingerprint()));
+        assert!(panel.script_calls.is_empty());
         scripts.sync(&mut server, &mut panel, &session).unwrap();
         assert_eq!(names(), ["user_write_tempo"]);
         dispatch(&mut panel, &mut session, Intent::Edit(0));
@@ -1437,7 +1542,7 @@ mod tests {
                 "old tool call did not reach the owner"
             );
             server.poll_with_user_tools(&mut session, TransportView::default(), |session, call| {
-                scripts.submit(session, call, &ctx);
+                scripts.submit(session, call, &ctx, &panel);
                 submitted = true;
             });
             std::thread::sleep(Duration::from_millis(2));
@@ -1470,7 +1575,7 @@ mod tests {
         while !current.is_finished() {
             assert!(Instant::now() < limit, "replacement tool did not finish");
             server.poll_with_user_tools(&mut session, TransportView::default(), |session, call| {
-                scripts.submit(session, call, &ctx);
+                scripts.submit(session, call, &ctx, &panel);
             });
             scripts.finish(&mut session);
             std::thread::sleep(Duration::from_millis(2));

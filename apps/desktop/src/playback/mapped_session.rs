@@ -286,7 +286,7 @@ mod tests {
         let end = Instant::now() + Duration::from_secs(3);
         let mut launches = Vec::new();
         loop {
-            playback.tick(ctx, session, &tempo, 64.0, false, |action| {
+            playback.tick(ctx, session, &tempo, 64.0, Default::default(), |action| {
                 launches.push(action)
             });
             if condition(playback, &launches) {

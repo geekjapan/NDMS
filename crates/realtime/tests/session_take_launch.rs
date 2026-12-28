@@ -2,7 +2,7 @@
 
 use ndms_engine::Renderer;
 use ndms_project::ProjectDocument;
-use ndms_realtime::{GraphStamp, SessionOutcome, connect};
+use ndms_realtime::{GraphStamp, PublishError, SessionEventKind, SessionOutcome, connect};
 use serde_json::json;
 
 #[test]
@@ -67,7 +67,6 @@ fn newly_recorded_slot_relaunches_now_and_follows_at_its_own_quantum() {
 #[test]
 fn retake_boundary_stops_only_at_the_reserved_quantum() {
     use ndms_engine::SceneError;
-    use ndms_realtime::SessionEventKind;
 
     let project = ProjectDocument::new()
         .with_manifest(json!({
@@ -141,4 +140,94 @@ fn retake_boundary_stops_only_at_the_reserved_quantum() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn hosted_attach_resumes_after_a_recording_boundary_receipt() {
+    let project = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "sceneCount": 1,
+            "tracks": [{"type": 1, "armed": true, "instrument": {"kind": 0}}]
+        }))
+        .unwrap();
+    let renderer = || Renderer::prepare(&project, 48_000).unwrap();
+    let stamp = GraphStamp {
+        generation: 1,
+        revision: 0,
+    };
+    let (mut control, mut audio) = connect(renderer(), stamp);
+    let mut block = [[0.0; 2]; 64];
+    control.play();
+    audio.process(&mut block);
+
+    let request = control.queue_recording_boundary(stamp, 0, 0, None).unwrap();
+    assert!(matches!(
+        control.request_hosted_attach(stamp),
+        Err(PublishError::Recording)
+    ));
+    audio.process(&mut block);
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, request);
+    assert!(matches!(
+        receipt.outcome,
+        SessionOutcome::SlotQueued {
+            track: 0,
+            scene: 0,
+            ..
+        }
+    ));
+
+    let attach = control.request_hosted_attach(stamp).unwrap();
+    control.publish_hosted_attach(attach, renderer()).unwrap();
+    audio.process(&mut block);
+    assert!(
+        std::iter::from_fn(|| control.poll_session_event()).any(|event| {
+            matches!(event.kind, SessionEventKind::GraphReplaced { next, .. } if next == stamp)
+        })
+    );
+    assert_eq!(
+        control.recording_boundary_outcome(request),
+        Some(receipt.outcome)
+    );
+}
+
+#[test]
+fn hosted_attach_cannot_interrupt_a_session_pass() {
+    let project = ProjectDocument::new();
+    let renderer = || Renderer::prepare(&project, 48_000).unwrap();
+    let stamp = GraphStamp {
+        generation: 1,
+        revision: 0,
+    };
+    let (mut control, mut audio) = connect(renderer(), stamp);
+    let attach = control.request_hosted_attach(stamp).unwrap();
+    let pass = control.start_session_pass(stamp).unwrap();
+
+    assert!(matches!(
+        control.request_hosted_attach(stamp),
+        Err(PublishError::Recording)
+    ));
+    let mut block = [[0.0; 2]; 64];
+    audio.process(&mut block);
+    assert_eq!(control.poll_session_receipt().unwrap().id, pass.id());
+    assert!(matches!(
+        control.poll_session_event().unwrap().kind,
+        SessionEventKind::PassStarted { request, .. } if request == pass.id()
+    ));
+    assert!(matches!(
+        control.publish_hosted_attach(attach, renderer()),
+        Err(PublishError::Recording)
+    ));
+    audio.process(&mut block);
+    assert!(control.poll_session_event().is_none());
+
+    drop(pass);
+    let attach = control.request_hosted_attach(stamp).unwrap();
+    control.publish_hosted_attach(attach, renderer()).unwrap();
+    audio.process(&mut block);
+    assert!(matches!(
+        control.poll_session_event().unwrap().kind,
+        SessionEventKind::GraphReplaced { next, .. } if next == stamp
+    ));
 }

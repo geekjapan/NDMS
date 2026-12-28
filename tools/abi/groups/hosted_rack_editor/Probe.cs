@@ -112,7 +112,7 @@ static void Retired(Engine engine, int pid, string label)
 {
     int changes = engine.ServicePluginLoads();
     int remaining = OwnChild(label);
-    Require(changes == 1 && remaining == 0,
+    Require(changes == 1 && remaining == 0 && engine.ServicePluginLoads() == 0,
         $"{label}: removing target left worker {remaining}, expected retirement of {pid}, changes {changes}");
 }
 

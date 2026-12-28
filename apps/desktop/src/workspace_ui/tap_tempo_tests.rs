@@ -274,3 +274,219 @@ fn f2090_transport_menu_scale_applies_and_round_trips_the_appearance_preference(
         assert_eq!(reopened.appearance.scale, 150);
     }
 }
+
+#[test]
+fn f1952_transport_overflow_fits_and_executes_shed_controls() {
+    let mut ui = TransportUi::new(ProjectDocument::new());
+    ui.ctx.data_mut(|data| {
+        data.insert_temp(egui::Id::new("app-menu-test-platform"), true);
+    });
+    let open = "More transport controls";
+    fn bounds(output: &FullOutput, label: &str) -> Option<Rect> {
+        output
+            .platform_output
+            .accesskit_update
+            .as_ref()?
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                let rect = node.bounds()?;
+                (node.label().or(node.value()) == Some(label)).then(|| {
+                    Rect::from_min_max(
+                        pos2(rect.x0 as f32, rect.y0 as f32),
+                        pos2(rect.x1 as f32, rect.y1 as f32),
+                    )
+                })
+            })
+    }
+    for width in [420.0, 470.0, 655.0, 940.0, 2200.0] {
+        ui.width = width;
+        ui.frame(f64::from(width), vec![]);
+        let output = ui.frame(f64::from(width) + 0.1, vec![]);
+        for label in [
+            open,
+            "Stop",
+            "Switch between bars and time",
+            "Tempo in BPM",
+            "Click",
+        ] {
+            let rect = bounds(&output, label).unwrap_or_else(|| panic!("{width}: missing {label}"));
+            assert!(
+                rect.left() >= 0.0 && rect.right() <= width && rect.bottom() <= 86.0,
+                "{width}: clipped {label} {rect:?}"
+            );
+        }
+        assert_eq!(bounds(&output, "Tap tempo").is_some(), width >= 940.0);
+    }
+
+    ui.width = 470.0;
+    ui.frame(2201.0, vec![]);
+    let output = ui.frame(2201.1, vec![]);
+    let click = |ui: &mut TransportUi, time, pos| {
+        ui.frame(time, vec![Event::PointerMoved(pos), pointer(pos, true)]);
+        ui.frame(time + 0.01, vec![pointer(pos, false)])
+    };
+    click(&mut ui, 2201.2, bounds(&output, open).unwrap().center());
+    let output = ui.frame(2201.3, vec![]);
+    let tap = bounds(&output, "Tap tempo").unwrap().center();
+    click(&mut ui, 2201.4, tap);
+    click(&mut ui, 2202.0, tap);
+    assert_eq!(ui.bpm(), 100.0);
+    assert!(egui::Popup::is_any_open(&ui.ctx));
+
+    let output = ui.frame(2202.1, vec![]);
+    let meter = bounds(&output, "Time signature · 4/4").unwrap().center();
+    click(&mut ui, 2202.2, meter);
+    let output = ui.frame(2202.3, vec![]);
+    let three = bounds(&output, "3/4").unwrap().center();
+    click(&mut ui, 2202.4, three);
+    let workspace = ui.app.workspace.as_ref().unwrap();
+    assert_eq!(workspace.song.meter.at_beat(0.0).marker.numerator, 3);
+    assert!(!egui::Popup::is_any_open(&ui.ctx));
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    let workspace = ui.app.workspace.as_ref().unwrap();
+    assert_eq!(workspace.song.meter.at_beat(0.0).marker.numerator, 4);
+
+    let output = ui.frame(2202.5, vec![]);
+    click(&mut ui, 2202.6, bounds(&output, open).unwrap().center());
+    let output = ui.frame(2202.7, vec![]);
+    let tree = output.platform_output.accesskit_update.unwrap();
+    let (master, _) = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| {
+            node.label() == Some("Master") && node.supports_action(AccessAction::SetValue)
+        })
+        .expect("accessible Master fader");
+    ui.frame(
+        2202.8,
+        vec![Event::AccessKitActionRequest(ActionRequest {
+            action: AccessAction::SetValue,
+            target: *master,
+            data: Some(egui::accesskit::ActionData::NumericValue(0.5)),
+        })],
+    );
+    let master = |ui: &TransportUi| {
+        ui.app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["transport"]["masterVolume"]
+            .as_f64()
+            .unwrap_or(1.0)
+    };
+    assert_eq!(master(&ui), 0.5);
+    assert!(egui::Popup::is_any_open(&ui.ctx));
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(master(&ui), 1.0);
+
+    ui.app.browser_visible = false;
+    let output = ui.frame(2202.9, vec![]);
+    click(
+        &mut ui,
+        2203.0,
+        bounds(&output, "MIDI Learn").unwrap().center(),
+    );
+    assert!(ui.app.browser_visible);
+    assert!(!egui::Popup::is_any_open(&ui.ctx));
+
+    ui.width = 2200.0;
+    ui.frame(2203.1, vec![]);
+    let output = ui.frame(2203.2, vec![]);
+    click(&mut ui, 2203.3, bounds(&output, open).unwrap().center());
+    let output = ui.frame(2203.4, vec![]);
+    assert!(bounds(&output, "Time signature · 4/4").is_none());
+    assert!(bounds(&output, "Interface scale 100%").is_some());
+}
+
+#[test]
+fn f0120_session_transport_displays_scene_clock_and_pauses_on_the_followed_beat() {
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["session"] = serde_json::json!({
+        "launchQuant": 0.0,
+        "scenes": [{"index": 0, "tempo": 160.0, "sigNum": 7, "sigDen": 8}]
+    });
+    manifest["tracks"] = serde_json::json!([{
+        "type": 1,
+        "instrument": {"kind": 0},
+        "sessionSlots": [{"scene": 0, "lengthBeats": 4, "loop": true, "notes": []}]
+    }]);
+    let mut ui = TransportUi::new(document.with_manifest(manifest).unwrap());
+    ui.app.view = View::Session;
+    let workspace = ui.app.workspace.as_mut().unwrap();
+    workspace.assets.validation = Some(Ok(0));
+    ui.app
+        .playback
+        .connect_recording_test_clock(&workspace.session);
+    ui.app.dispatch(Action::Seek(2.0), &ui.ctx);
+    ui.app.dispatch(
+        Action::Studio(crate::studio::StudioPlayback::LaunchScene(0)),
+        &ui.ctx,
+    );
+    let deadline = Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let workspace = ui.app.workspace.as_mut().unwrap();
+        ui.app.playback.tick(
+            &ui.ctx,
+            &mut workspace.session,
+            &workspace.song.tempo,
+            workspace.song.end_beat,
+            Default::default(),
+            |_| {},
+        );
+        if ui
+            .app
+            .playback
+            .listener_session_clock()
+            .is_some_and(|snapshot| snapshot.active_scene == Some(0) && snapshot.session_beat > 2.0)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "synthetic Session scene did not launch"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let before_pause = ui.app.playback.beat;
+    let output = ui.frame(0.0, vec![]);
+    let tree = output.platform_output.accesskit_update.unwrap();
+    for (label, expected) in [
+        ("Tempo in BPM", 160.0),
+        ("Time signature numerator", 7.0),
+        ("Time signature denominator", 8.0),
+    ] {
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some(label)
+                    && node.numeric_value() == Some(expected)),
+            "{label} did not show {expected}"
+        );
+    }
+    let shift_space = Event::Key {
+        key: Key::Space,
+        physical_key: Some(Key::Space),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::SHIFT,
+    };
+    ui.frame(0.1, vec![shift_space]);
+    assert!(!ui.app.playback.playing);
+    assert!(ui.app.playback.beat >= before_pause);
+    #[cfg(not(target_os = "linux"))]
+    {
+        ui.app.dispatch(Action::PlayStop, &ui.ctx);
+        assert!(
+            ui.app.playback.playing,
+            "validated Session should resume on the silent output"
+        );
+        assert!(ui.app.playback.beat >= before_pause);
+        ui.app.dispatch(Action::Stop, &ui.ctx);
+        assert!(!ui.app.playback.playing);
+        assert!(ui.app.playback.beat >= before_pause);
+    }
+}

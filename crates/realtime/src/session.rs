@@ -278,6 +278,7 @@ pub(crate) struct SessionControl {
     events: Consumer<SessionEvent>,
     event_loss: Arc<AtomicU64>,
     closed_through: Arc<AtomicU64>,
+    latest_pass: Option<SessionRequestId>,
 }
 
 pub(crate) struct SessionAudio {
@@ -305,6 +306,7 @@ pub(crate) fn connect() -> (SessionControl, SessionAudio) {
             events: event_in,
             event_loss: Arc::clone(&event_loss),
             closed_through: Arc::clone(&closed_through),
+            latest_pass: None,
         },
         SessionAudio {
             requests: request_in,
@@ -319,11 +321,17 @@ pub(crate) fn connect() -> (SessionControl, SessionAudio) {
 }
 
 impl SessionControl {
-    pub fn pass(&self, id: SessionRequestId) -> SessionPass {
+    pub fn pass(&mut self, id: SessionRequestId) -> SessionPass {
+        self.latest_pass = Some(id);
         SessionPass {
             id,
             closed_through: Arc::clone(&self.closed_through),
         }
+    }
+
+    pub fn has_active_pass(&self) -> bool {
+        self.latest_pass
+            .is_some_and(|id| id.0 > self.closed_through.load(Ordering::Acquire))
     }
 
     pub fn submit(

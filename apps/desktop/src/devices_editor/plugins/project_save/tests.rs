@@ -51,6 +51,7 @@ impl Fixture {
             request,
             events,
             phase: Phase::EditorOpen,
+            preparation: None,
             capture: None,
             snapshot: None,
             mcp: None,

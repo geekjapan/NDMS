@@ -83,6 +83,7 @@ mod tests {
                 ..Default::default()
             },
             new_track_ids: None,
+            user_tools: Vec::new(),
             arrangement: Arrangement::default(),
         };
         let mut response = Vec::new();

@@ -61,8 +61,34 @@ pub fn scan_binary(
     approval: &ApprovedBinary,
     timeout: Duration,
 ) -> Result<Vec<PluginDescriptor>, PluginError> {
+    scan_approved_binary(worker, approval, timeout, None)
+}
+
+/// Scans an existing approval with a fresh cancellation handle for this operation.
+pub fn scan_binary_cancellable(
+    worker: &Path,
+    approval: &ApprovedBinary,
+    timeout: Duration,
+    cancellation: &OpenCancellation,
+) -> Result<Vec<PluginDescriptor>, PluginError> {
+    scan_approved_binary(worker, approval, timeout, Some(cancellation))
+}
+
+fn scan_approved_binary(
+    worker: &Path,
+    approval: &ApprovedBinary,
+    timeout: Duration,
+    cancellation: Option<&OpenCancellation>,
+) -> Result<Vec<PluginDescriptor>, PluginError> {
+    if let Some(cancellation) = cancellation {
+        cancellation.check()?;
+    }
     let format = approval.format();
     let (mut process, path) = Worker::spawn_binary(worker, approval, timeout, false)?;
+    if let Some(cancellation) = cancellation {
+        // Register before sending the only request that loads the approved binary.
+        cancellation.register(&process)?;
+    }
     let Reply::Catalog(catalog) = process.request(&Request::ScanBinary { format, path })? else {
         return Err(PluginError::Protocol("expected a catalog"));
     };
@@ -148,6 +174,11 @@ impl OpenCancellation {
 
     pub fn cancel(&self) {
         self.interrupt(false);
+    }
+
+    /// Stop a host that is still preparing, including after the initial open reply.
+    pub fn cancel_preparation(&self) {
+        self.interrupt(true);
     }
 
     pub(crate) fn interrupt(&self, include_open_host: bool) {
@@ -257,6 +288,34 @@ impl PluginHost {
             false,
             Some(cancellation),
         )
+    }
+
+    /// Open for an explicit native-editor request, allowing the preparing host to be cancelled.
+    pub fn open_editor_cancellable(
+        worker: &Path,
+        id: PluginId,
+        approval: &ApprovedBinary,
+        sample_rate: impl Into<f64>,
+        timeout: Duration,
+        cancellation: &OpenCancellation,
+    ) -> Result<Self, PluginError> {
+        Self::open_approved(
+            worker,
+            id,
+            Some(approval),
+            sample_rate.into(),
+            timeout,
+            true,
+            Some(cancellation),
+        )
+    }
+
+    pub fn set_request_timeout(&mut self, timeout: Duration) -> Result<(), PluginError> {
+        if timeout.is_zero() || Instant::now().checked_add(timeout).is_none() {
+            return Err(PluginError::InvalidRequest("invalid worker timeout"));
+        }
+        self.process.timeout = timeout;
+        Ok(())
     }
 
     fn open_approved(
@@ -758,6 +817,10 @@ impl Drop for Worker {
 #[cfg(unix)]
 fn launch_unix(command: &mut Command, _editor: bool) -> io::Result<(UnixStream, Child)> {
     command.env_clear();
+    #[cfg(target_os = "macos")]
+    if crate::transparent_editor_probe() {
+        command.env("NDMS_ABI_TRANSPARENT_EDITORS", "1");
+    }
     #[cfg(target_os = "linux")]
     if _editor {
         for key in ["DISPLAY", "XAUTHORITY"] {

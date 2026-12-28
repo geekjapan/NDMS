@@ -16,6 +16,7 @@ use ndms_io::SamplePreview;
 use serde::{Deserialize, Serialize};
 
 use super::sample_index::{Signature, signature};
+use super::{audition, is_midi, kit_samples};
 use crate::{playback::Playback, theme};
 
 const MAX_PREVIEW_FRAMES: usize = 16 * 1024 * 1024;
@@ -70,7 +71,7 @@ impl Drop for Load {
 }
 
 struct Sample {
-    signature: Signature,
+    signature: Option<Signature>,
     samples: Arc<Vec<[f32; 2]>>,
     rate: u32,
     channels: u16,
@@ -79,21 +80,42 @@ struct Sample {
 
 impl Sample {
     fn decode(source: PathBuf, cancelled: &AtomicBool) -> Result<Self, String> {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("Audition cancelled.".into());
+        }
+        if let Some(sound) = kit_samples::Sound::find(&source) {
+            let (audio, channels) = sound.render();
+            return Self::from_audio(audio, channels, None);
+        }
         let before = signature(&source).ok_or("The selected sample's location changed.")?;
-        let DecodedAudio { audio, metadata } =
-            ndms_import::decode_preview(&source, MAX_PREVIEW_FRAMES, || {
-                cancelled.load(Ordering::Relaxed)
-            })
-            .map_err(|error| error.to_string())?;
-        let waveform = Waveform::analyze(&audio).map_err(|error| error.to_string())?;
+        let (audio, channels) = if is_midi(&source) {
+            (audition::render_midi(&source, cancelled)?, 2)
+        } else {
+            let DecodedAudio { audio, metadata } =
+                ndms_import::decode_preview(&source, MAX_PREVIEW_FRAMES, || {
+                    cancelled.load(Ordering::Relaxed)
+                })
+                .map_err(|error| error.to_string())?;
+            (audio, metadata.channels)
+        };
+        let sample = Self::from_audio(audio, channels, Some(before))?;
         if signature(&source) != Some(before) {
             return Err("The selected sample changed while loading.".into());
         }
+        Ok(sample)
+    }
+
+    fn from_audio(
+        audio: ndms_media::Audio,
+        channels: u16,
+        signature: Option<Signature>,
+    ) -> Result<Self, String> {
+        let waveform = Waveform::analyze(&audio).map_err(|error| error.to_string())?;
         Ok(Self {
-            signature: before,
+            signature,
             samples: Arc::new(audio.frames),
             rate: audio.sample_rate,
-            channels: metadata.channels,
+            channels,
             waveform,
         })
     }
@@ -117,6 +139,11 @@ impl Player {
         self.play_from = None;
     }
 
+    pub(super) fn suspend(&mut self) {
+        self.stop();
+        self.load = None;
+    }
+
     fn position(&self) -> Option<f64> {
         self.voice
             .as_ref()
@@ -138,7 +165,8 @@ impl Player {
     fn play_at(&mut self, fraction: f64) {
         self.error = None;
         if let (Some(sample), Some(source)) = (&self.sample, &self.source)
-            && signature(source) != Some(sample.signature)
+            && let Some(before) = sample.signature
+            && signature(source) != Some(before)
         {
             self.sample = None;
             self.voice = None;
@@ -391,6 +419,74 @@ mod tests {
     use std::time::Instant;
 
     const PREVIOUS_PREVIEW_SECONDS: u32 = 6;
+
+    #[test]
+    fn midi_selection_renders_the_file_tempo_without_editing_the_project() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path().canonicalize().unwrap();
+        let source = dir.join("events.MID");
+        // 480 ticks per quarter. At 60 BPM the note begins one second into the preview.
+        let track: &[u8] = &[
+            0, 0xff, 0x51, 3, 0x0f, 0x42, 0x40, // tempo
+            0x83, 0x60, 0x90, 61, 80, // note on at beat 1
+            0x81, 0x70, 0x80, 61, 0, // note off at beat 1.5
+            0, 0xff, 0x2f, 0, // end
+        ];
+        let mut bytes = b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0MTrk".to_vec();
+        bytes.extend_from_slice(&(track.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(track);
+        std::fs::write(&source, &bytes).unwrap();
+        let ctx = Context::default();
+        let mut browser = super::super::BrowserState::default();
+        let mut playback = Playback::default();
+        let preferences = Preferences {
+            auto: false,
+            ..Preferences::default()
+        };
+        let mut session = ndms_session::ProjectSession::new(ndms_project::ProjectDocument::new());
+        let stamp = session.stamp();
+        browser.preferences.roots.push(dir.clone());
+        browser.preferences.sample_player.auto = false;
+        browser.select_sample(Some(source.clone()));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let player = &mut browser.sample_player;
+        while player.sample.is_none() {
+            player.update(&ctx, &preferences, &mut playback).unwrap();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "MIDI preview timed out"
+            );
+            std::thread::yield_now();
+        }
+        let sample = player.sample.as_ref().unwrap();
+        assert!(
+            sample.samples[..48_000]
+                .iter()
+                .flatten()
+                .all(|&value| value == 0.0)
+        );
+        assert!(
+            sample.samples[48_000..54_000]
+                .iter()
+                .flatten()
+                .any(|value| value.abs() > 0.001)
+        );
+        assert!(
+            sample
+                .samples
+                .iter()
+                .flatten()
+                .all(|value| value.is_finite())
+        );
+        assert!(!player.playing());
+        browser.pump(&ctx, &mut session, None, 0.).unwrap();
+        assert_eq!(session.stamp(), stamp);
+
+        std::fs::write(&source, b"MThd").unwrap();
+        assert!(Sample::decode(source.clone(), &AtomicBool::new(false)).is_err());
+        std::fs::write(&source, bytes).unwrap();
+        assert!(Sample::decode(source, &AtomicBool::new(true)).is_err());
+    }
 
     fn write_sample(sample_rate: u32, seconds: u32) -> (tempfile::TempDir, PathBuf) {
         let scratch = tempfile::tempdir().unwrap();

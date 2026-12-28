@@ -78,7 +78,8 @@ fn hosted_card_pages_and_filters_the_same_editor_with_its_window_closed() {
                 ..Default::default()
             },
             |ctx| {
-                CentralPanel::default().show(ctx, |ui| inspector.show(ui, &session, track, card));
+                CentralPanel::default()
+                    .show(ctx, |ui| inspector.show(ui, &session, track, card, None));
             },
         )
         .platform_output
@@ -103,6 +104,7 @@ fn hosted_card_pages_and_filters_the_same_editor_with_its_window_closed() {
         request,
         events: receiver,
         phase: Phase::Opening,
+        preparation: None,
         capture: None,
         snapshot: None,
         mcp: None,
@@ -463,5 +465,129 @@ fn f1016_hosted_parameter_touch_and_menu_use_the_loaded_card_without_opening_a_p
     assert_eq!(
         session.document().manifest()["tracks"][0]["automation"][1]["points"][0]["value"],
         0.3
+    );
+}
+
+#[test]
+fn hosted_card_can_extend_skip_and_retry_only_the_loading_device() {
+    use super::super::{LOAD_WAIT, Preparation};
+    use std::{sync::Arc, time::Instant};
+
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut session = ProjectSession::new(crate::project_template::new());
+    let track = session.track_id(1).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::InsertHostedPlugin {
+                    track,
+                    index: 0,
+                    plugin_id: APPROVED,
+                },
+                Command::InsertHostedPlugin {
+                    track,
+                    index: 1,
+                    plugin_id: APPROVED,
+                },
+            ],
+        )
+        .unwrap();
+    let card = |slot| {
+        let id = session.device_id(track, DeviceKind::Audio, slot).unwrap();
+        let (_, value) = session.hosted_device(track, id, APPROVED).unwrap();
+        Card {
+            id,
+            stage: DeviceKind::Audio,
+            slot,
+            value,
+        }
+    };
+    let active = card(1);
+    let mut inspector = PluginInspector::default();
+    let (request, commands) = mpsc::sync_channel(1);
+    let (events, receiver) = mpsc::sync_channel(16);
+    inspector.editor = Some(ActiveEditor {
+        target: Target::from_card(&session, track, active, APPROVED, None).unwrap(),
+        request,
+        events: receiver,
+        phase: Phase::Opening,
+        preparation: Some(Preparation {
+            native: false,
+            deadline: Instant::now() - LOAD_WAIT,
+            cancellation: Some(Arc::default()),
+        }),
+        capture: None,
+        snapshot: None,
+        mcp: None,
+        parameters: ParameterCard::default(),
+        claims: Vec::new(),
+        claim_version: 0,
+        keys: Vec::new(),
+    });
+    let frame = |inspector: &mut PluginInspector, slot, events| {
+        ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    inspector.show(ui, &session, track, card(slot), None)
+                });
+            },
+        )
+        .platform_output
+        .accesskit_update
+        .unwrap()
+    };
+    let timeout = frame(&mut inspector, 1, vec![]);
+    frame(
+        &mut inspector,
+        1,
+        vec![action(&timeout, "Keep waiting", Action::Click, None)],
+    );
+    let waiting = frame(&mut inspector, 1, vec![]);
+    assert!(visible(&waiting, "Loading plug-in…"));
+    assert!(matches!(
+        commands.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+
+    inspector
+        .editor
+        .as_mut()
+        .unwrap()
+        .preparation
+        .as_mut()
+        .unwrap()
+        .deadline = Instant::now() - LOAD_WAIT;
+    let timeout = frame(&mut inspector, 1, vec![]);
+    frame(
+        &mut inspector,
+        1,
+        vec![action(&timeout, "Give up", Action::Click, None)],
+    );
+    assert!(events.send(HostEvent::Closed).is_err());
+    assert!(matches!(
+        commands.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
+    let unrelated = frame(&mut inspector, 0, vec![]);
+    assert!(!visible(&unrelated, "Try again"));
+    let skipped = frame(&mut inspector, 1, vec![]);
+    assert!(visible(&skipped, "Plug-in couldn't load."));
+    frame(
+        &mut inspector,
+        1,
+        vec![action(&skipped, "Try again", Action::Click, None)],
+    );
+    let (retry, native) = inspector.pending_open.take().unwrap();
+    assert_eq!(retry.device, active.id);
+    assert!(!native);
+    assert_eq!(
+        retry.reference,
+        active.value["state"].as_str().map(str::to_owned)
     );
 }

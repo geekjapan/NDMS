@@ -134,7 +134,7 @@ fn explicit_mcp_publication_runs_the_sandbox_and_applies_one_undo_step() {
                 playing: true,
                 position_beats: 9.5,
             },
-            |session, call| scripts.submit(session, call, &ctx),
+            |session, call| scripts.submit(session, call, &ctx, &panel),
         );
         scripts.finish(&mut session);
         std::thread::sleep(Duration::from_millis(2));

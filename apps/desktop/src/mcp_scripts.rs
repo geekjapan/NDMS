@@ -210,6 +210,7 @@ impl McpScripts {
         session: &ProjectSession,
         invocation: UserToolInvocation,
         ctx: &Context,
+        panel: &ScriptPanel,
     ) {
         let Some(publication) = self
             .published
@@ -222,7 +223,7 @@ impl McpScripts {
             );
             return;
         };
-        match self.start(session, publication, &invocation, ctx) {
+        match self.start(session, publication, &invocation, ctx, panel) {
             Ok((cancel, result)) => {
                 self.run = Some(Pending {
                     publication: Arc::clone(publication),
@@ -241,6 +242,7 @@ impl McpScripts {
         publication: &ScriptPublication,
         invocation: &UserToolInvocation,
         ctx: &Context,
+        panel: &ScriptPanel,
     ) -> Result<(Cancellation, ToolResult), String> {
         if invocation.is_cancelled() || invocation.expected_stamp() != session.stamp() {
             return Err("This user tool request is no longer current.".into());
@@ -251,11 +253,12 @@ impl McpScripts {
         let host = publication.host.clone();
         let (transport, loop_record_replace) = invocation.transport();
         let script = host
-            .prepare_published_tool(
+            .prepare_published_tool_with_tools(
                 session,
                 &publication.bundle,
                 &publication.declaration,
                 invocation.arguments().clone(),
+                &panel.tools_for(&publication.bundle),
             )
             .and_then(|run| {
                 run.with_transport(

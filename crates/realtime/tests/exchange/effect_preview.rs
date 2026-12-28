@@ -91,3 +91,58 @@ fn f1022_effect_touches_override_live_audio_and_restore_without_callback_memory_
         assert!((settled_audio(&mut audio, &mut reference_audio) - 1.0).abs() < 1e-4);
     }
 }
+
+#[test]
+fn hosted_attach_preserves_active_and_pending_previews_in_the_first_block() {
+    use ndms_realtime::HostedAttachOutcome;
+
+    let master = MixTarget::Volume(NodeId::Master);
+    let effect = EffectId {
+        node: NodeId::Track(0),
+        slot: Some(0),
+    };
+    let set_previews = |control: &mut Control, reference: &mut Control| {
+        assert!(control.preview_mix(FIRST, &[(master, 0.5)]));
+        assert!(control.preview_effect_parameters(FIRST, &[(effect, 0, -24.0)]));
+        assert!(reference.preview_effect_parameters(FIRST, &[(effect, 0, -24.0)]));
+    };
+    let ratio = 10.0_f32.powf((-24.0 + 6.0) / 20.0);
+    for already_rendered in [true, false] {
+        let (mut control, mut audio) = connect(graph(false), FIRST);
+        let (mut reference_control, mut reference_audio) = connect(graph(false), FIRST);
+        control.play();
+        reference_control.play();
+        assert_eq!(settled_audio(&mut audio, &mut reference_audio), 1.0);
+        if already_rendered {
+            set_previews(&mut control, &mut reference_control);
+            assert!((settled_audio(&mut audio, &mut reference_audio) - 0.5).abs() < 1e-4);
+        }
+
+        let request = control.request_hosted_attach(FIRST).unwrap();
+        let receipt = control
+            .publish_hosted_attach(request, graph(false))
+            .unwrap();
+        if !already_rendered {
+            set_previews(&mut control, &mut reference_control);
+        }
+        let mut actual = [[0.0; 2]; 128];
+        let mut expected = [[0.0; 2]; 128];
+        assert_eq!(memory_operations(|| audio.process(&mut actual)), (0, 0));
+        assert_eq!(receipt.outcome(), Some(HostedAttachOutcome::Applied));
+        assert_eq!(control.snapshot().master_controls[1], 0.5);
+        reference_audio.process(&mut expected);
+        assert!(expected.iter().flatten().any(|sample| sample.abs() > 0.001));
+        for (actual, expected) in actual
+            .into_iter()
+            .flatten()
+            .zip(expected.into_iter().flatten())
+        {
+            assert!((actual - expected * 0.5).abs() < 1e-6);
+        }
+
+        control.clear_mix_previews();
+        assert!((settled_audio(&mut audio, &mut reference_audio) - 1.0).abs() < 1e-4);
+        control.clear_effect_parameter_previews();
+        assert!((settled_audio(&mut audio, &mut reference_audio) * ratio - 1.0).abs() < 1e-4);
+    }
+}

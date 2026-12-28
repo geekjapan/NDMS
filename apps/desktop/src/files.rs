@@ -22,23 +22,32 @@ pub(crate) fn save_copy(
     }
 }
 
-pub fn initial_path() -> Result<Option<PathBuf>, String> {
-    let mut args = std::env::args_os().skip(1);
-    let first = args.next();
-    if first.as_deref() == Some(std::ffi::OsStr::new("--help")) {
-        println!(
-            "Usage: ndms-desktop [PROJECT.nota]\n\nSet NDMS_DESKTOP_STATE_DIR to use a separate directory for recent projects and crash recovery."
-        );
-        std::process::exit(0);
+pub fn initial_path() -> Result<(Option<PathBuf>, bool), String> {
+    let mut args = std::env::args_os().skip(1).peekable();
+    let mut safe = false;
+    let mut path = None;
+    const USAGE: &str = "Usage: ndms-desktop [--safe-graphics] [PROJECT.nota]";
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--safe-graphics") => safe = true,
+            Some("--help") => {
+                println!(
+                    "{USAGE}\n\n--safe-graphics (or NDMS_SAFE_GRAPHICS=1) requests default frame presentation for this launch.\n\nSet NDMS_DESKTOP_STATE_DIR to use a separate directory for recent projects and crash recovery."
+                );
+                std::process::exit(0);
+            }
+            Some("--version") => {
+                println!("ndms-desktop {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            Some("--") if path.is_none() && args.len() == 1 => {
+                path = args.next().map(PathBuf::from);
+            }
+            _ if path.is_none() => path = Some(PathBuf::from(arg)),
+            _ => return Err(USAGE.into()),
+        }
     }
-    if first.as_deref() == Some(std::ffi::OsStr::new("--version")) {
-        println!("ndms-desktop {}", env!("CARGO_PKG_VERSION"));
-        std::process::exit(0);
-    }
-    if args.next().is_some() {
-        return Err("Usage: ndms-desktop [PROJECT.nota]".into());
-    }
-    Ok(first.map(PathBuf::from))
+    Ok((path, safe))
 }
 
 pub fn title(path: &Path) -> String {

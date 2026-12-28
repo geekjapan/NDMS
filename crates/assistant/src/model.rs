@@ -14,51 +14,90 @@ use crate::{AssistantError, Cancellation};
 const MAX_PROMPT_BYTES: usize = 4096;
 const MAX_REPLY_BYTES: usize = 16 * 1024;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_DISCOVERED_MODELS: usize = 64;
 
 /// Explicit opt-in to an already running model service on numeric loopback.
 /// The adapter sends only the supplied prompt. It has no project, tool or credential access.
 #[derive(Clone)]
 pub struct LocalModel {
     address: SocketAddr,
-    protocol: Protocol,
+    protocol: LocalModelProtocol,
     name: String,
     active: Arc<AtomicBool>,
 }
 
-#[derive(Clone, Copy)]
-enum Protocol {
-    Ollama,
+/// Wire protocol of an already running local server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LocalModelProtocol {
+    #[default]
     OpenAi,
+    Ollama,
+}
+
+impl LocalModelProtocol {
+    /// Fetch model names from an explicitly requested server. Run this off the UI thread.
+    pub fn discover(
+        self,
+        address: SocketAddr,
+        cancel: &Cancellation,
+    ) -> Result<Vec<String>, AssistantError> {
+        cancel.check()?;
+        validate_address(address)?;
+        let (path, list_key) = match self {
+            Self::OpenAi => ("/v1/models", "data"),
+            Self::Ollama => ("/api/tags", "models"),
+        };
+        let response = local_agent().get(format!("http://{address}{path}")).call();
+        cancel.check()?;
+        let body = read_response(response)?;
+        cancel.check()?;
+        let payload: serde_json::Value =
+            serde_json::from_slice(&body).map_err(|_| AssistantError::InvalidModelResponse)?;
+        let entries = payload[list_key]
+            .as_array()
+            .ok_or(AssistantError::InvalidModelResponse)?;
+        let mut names = Vec::new();
+        for entry in entries {
+            let name = match self {
+                Self::OpenAi => entry["id"].as_str(),
+                Self::Ollama => entry["name"].as_str().or_else(|| entry["model"].as_str()),
+            };
+            if let Some(name) = name.filter(|name| valid_name(name))
+                && !names.iter().any(|existing| existing == name)
+            {
+                names.push(name.to_owned());
+                if names.len() == MAX_DISCOVERED_MODELS {
+                    break;
+                }
+            }
+        }
+        Ok(names)
+    }
+
+    /// Configure a named model. Configuration makes no network request.
+    pub fn model(self, address: SocketAddr, name: &str) -> Result<LocalModel, AssistantError> {
+        validate_address(address)?;
+        if !valid_name(name) {
+            return Err(AssistantError::InvalidModel);
+        }
+        Ok(LocalModel {
+            address,
+            protocol: self,
+            name: name.to_owned(),
+            active: Arc::default(),
+        })
+    }
 }
 
 impl LocalModel {
     /// Configure the adapter. Configuration makes no network request.
     pub fn ollama(address: SocketAddr, name: &str) -> Result<Self, AssistantError> {
-        Self::new(address, name, Protocol::Ollama)
+        LocalModelProtocol::Ollama.model(address, name)
     }
 
     /// Configure a local OpenAI-compatible chat endpoint without making a request.
     pub fn openai_compatible(address: SocketAddr, name: &str) -> Result<Self, AssistantError> {
-        Self::new(address, name, Protocol::OpenAi)
-    }
-
-    fn new(address: SocketAddr, name: &str, protocol: Protocol) -> Result<Self, AssistantError> {
-        if !address.ip().is_loopback()
-            || address.port() == 0
-            || name.is_empty()
-            || name.len() > 128
-            || !name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._:/-".contains(&byte))
-        {
-            return Err(AssistantError::InvalidModel);
-        }
-        Ok(Self {
-            address,
-            protocol,
-            name: name.to_owned(),
-            active: Arc::default(),
-        })
+        LocalModelProtocol::OpenAi.model(address, name)
     }
 
     /// Whether a request is still using this connection, including after local cancellation.
@@ -114,51 +153,32 @@ impl LocalModel {
     }
 
     fn request(&self, prompt: &str) -> Result<String, AssistantError> {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .proxy(None)
-            .max_redirects(0)
-            .timeout_connect(Some(Duration::from_secs(1)))
-            .timeout_global(Some(Duration::from_secs(20)))
-            .build()
-            .into();
         let mut request = json!({
             "model": self.name,
             "messages": [{"role": "user", "content": prompt}],
             "stream": false,
         });
         let path = match self.protocol {
-            Protocol::Ollama => {
+            LocalModelProtocol::Ollama => {
                 request["options"] = json!({"num_predict": 1024});
                 "/api/chat"
             }
-            Protocol::OpenAi => {
+            LocalModelProtocol::OpenAi => {
                 request["max_tokens"] = json!(48);
                 request["temperature"] = json!(0);
                 "/v1/chat/completions"
             }
         };
-        let mut response = agent
-            .post(format!("http://{}{path}", self.address))
-            .send_json(&request)
-            .map_err(|_| AssistantError::ModelUnavailable)?;
-        if !response.status().is_success() {
-            return Err(AssistantError::ModelUnavailable);
-        }
-        let mut bytes = Vec::new();
-        response
-            .body_mut()
-            .as_reader()
-            .take(MAX_RESPONSE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| AssistantError::InvalidModelResponse)?;
-        if bytes.len() > MAX_RESPONSE_BYTES {
-            return Err(AssistantError::Limit("local model response bytes"));
-        }
+        let bytes = read_response(
+            local_agent()
+                .post(format!("http://{}{path}", self.address))
+                .send_json(&request),
+        )?;
         let content = match self.protocol {
-            Protocol::Ollama => serde_json::from_slice::<Reply>(&bytes)
+            LocalModelProtocol::Ollama => serde_json::from_slice::<Reply>(&bytes)
                 .ok()
                 .map(|reply| reply.message.content),
-            Protocol::OpenAi => serde_json::from_slice::<OpenAiReply>(&bytes)
+            LocalModelProtocol::OpenAi => serde_json::from_slice::<OpenAiReply>(&bytes)
                 .ok()
                 .and_then(|reply| reply.choices.into_iter().next())
                 .map(|choice| choice.message)
@@ -177,6 +197,51 @@ impl LocalModel {
         }
         Ok(content)
     }
+}
+
+fn validate_address(address: SocketAddr) -> Result<(), AssistantError> {
+    if !address.ip().is_loopback() || address.port() == 0 {
+        return Err(AssistantError::InvalidModel);
+    }
+    Ok(())
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:/-".contains(&byte))
+}
+
+fn local_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_connect(Some(Duration::from_secs(1)))
+        .timeout_global(Some(Duration::from_secs(20)))
+        .build()
+        .into()
+}
+
+fn read_response(
+    response: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> Result<Vec<u8>, AssistantError> {
+    let mut response = response.map_err(|_| AssistantError::ModelUnavailable)?;
+    if !response.status().is_success() {
+        return Err(AssistantError::ModelUnavailable);
+    }
+    let mut bytes = Vec::new();
+    response
+        .body_mut()
+        .as_reader()
+        .take(MAX_RESPONSE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| AssistantError::InvalidModelResponse)?;
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        return Err(AssistantError::Limit("local model response bytes"));
+    }
+    Ok(bytes)
 }
 
 struct ActiveCall(Arc<AtomicBool>);

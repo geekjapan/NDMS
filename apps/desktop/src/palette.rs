@@ -131,14 +131,15 @@ pub(crate) enum PaletteCommand {
     EditSelectedClips,
     FadeAtSplits,
     ShowScripts,
+    GraphicsSettings,
     ImportCustomDevice,
 }
 
 enum ResultItem<'a> {
     Command {
         command: PaletteCommand,
-        name: &'static str,
-        category: &'static str,
+        name: &'a str,
+        category: &'a str,
         aliases: &'static str,
         enabled: bool,
         shortcut: String,
@@ -369,7 +370,8 @@ impl Desktop {
         } else {
             Vec::new()
         };
-        let language = self.settings.preview().language;
+        let translation = self.settings.preview().translation();
+        let tr = |label: &'static str| translation.text(label);
         let workspace = self.workspace.as_ref().expect("palette requires a project");
         let plugins: Vec<_> = if can_insert {
             self.device_editor
@@ -391,40 +393,40 @@ impl Desktop {
         let commands = [
             ResultItem::Command {
                 command: PaletteCommand::TapTempo,
-                category: "Transport",
-                name: language.text("Tap tempo"),
+                category: tr("Transport"),
+                name: tr("Tap tempo"),
                 aliases: "Tap tempo bpm beat tap",
                 enabled: self.can_tap_tempo(),
                 shortcut: String::new(),
             },
             ResultItem::Command {
                 command: PaletteCommand::RetryTake,
-                category: "Transport",
-                name: language.text("Discard and retry take"),
+                category: tr("Transport"),
+                name: tr("Discard and retry take"),
                 aliases: "Discard and retry take undo restart retry discard take again redo record over punch retake",
                 enabled: self.recording.can_retry_take() && !self.ime_active && !self.ime_input,
                 shortcut: self.settings.current.label(ctx, Shortcut::RetryTake),
             },
             ResultItem::Command {
                 command: PaletteCommand::ToggleAutomationMode,
-                name: language.text("Toggle automation mode"),
-                category: "View",
+                name: tr("Toggle automation mode"),
+                category: tr("View"),
                 aliases: "Toggle automation mode envelopes lanes",
                 enabled: true,
                 shortcut: self.settings.current.label(ctx, Shortcut::AutomationMode),
             },
             ResultItem::Command {
                 command: PaletteCommand::ToggleClipTrackMode,
-                name: language.text("Toggle clip editor track mode"),
-                category: "Piano roll",
+                name: tr("Toggle clip editor track mode"),
+                category: tr("Piano roll"),
                 aliases: "Track mode whole track all clips every clip piano roll",
                 enabled: arrangement,
                 shortcut: String::new(),
             },
             ResultItem::Command {
                 command: PaletteCommand::EditSelectedClips,
-                name: language.text("Edit selected clips together"),
-                category: "Piano roll",
+                name: tr("Edit selected clips together"),
+                category: tr("Piano roll"),
                 aliases: "Multi clip editing arrangement selected MIDI clips",
                 enabled: arrangement
                     && midi_selection
@@ -436,8 +438,8 @@ impl Desktop {
             },
             ResultItem::Command {
                 command: PaletteCommand::FadeAtSplits,
-                category: "Arrangement",
-                name: "Fade at splits",
+                category: tr("Arrangement"),
+                name: tr("Fade at splits"),
                 aliases: "fade crossfade declick",
                 enabled: arrangement
                     && can_edit
@@ -449,16 +451,24 @@ impl Desktop {
             },
             ResultItem::Command {
                 command: PaletteCommand::ImportCustomDevice,
-                category: "Devices",
-                name: "Import custom device…",
+                category: tr("Devices"),
+                name: tr("Import custom device…"),
                 aliases: "Import custom DSP notadevice patch saved device library",
                 enabled: can_insert && self.browser.saved_devices.available(),
                 shortcut: String::new(),
             },
             ResultItem::Command {
+                command: PaletteCommand::GraphicsSettings,
+                category: tr("Settings"),
+                name: tr("Settings: Graphics"),
+                aliases: "graphics rendering opengl frame presentation vsync fps",
+                enabled: true,
+                shortcut: String::new(),
+            },
+            ResultItem::Command {
                 command: PaletteCommand::ShowScripts,
-                category: "View",
-                name: language.text("Show scripts"),
+                category: tr("View"),
+                name: tr("Show scripts"),
                 aliases: "Show scripts scripting panel dock",
                 enabled: true,
                 shortcut: String::new(),
@@ -481,7 +491,7 @@ impl Desktop {
             let width = (ui.ctx().content_rect().width() - 36.0).clamp(0.0, 640.0);
             ui.set_width(width);
             ui.set_max_width(width);
-            ui.heading("Command palette");
+            ui.heading(tr("Command palette"));
             if let Some(form) = &mut palette.form {
                 let current = tools.iter().find(|tool| **tool == form.tool);
                 let outcome = form.show(ui, current, workspace);
@@ -1014,6 +1024,7 @@ impl Palette {
                     PaletteCommand::ToggleAutomationMode => Action::ToggleAutomationMode,
                     PaletteCommand::ToggleClipTrackMode => Action::ToggleClipTrackMode,
                     PaletteCommand::ShowScripts => Action::OpenScripts,
+                    PaletteCommand::GraphicsSettings => Action::OpenGraphicsSettings,
                     PaletteCommand::ImportCustomDevice => Action::ImportCustomDevice,
                     PaletteCommand::FadeAtSplits => {
                         let workspace = workspace?;

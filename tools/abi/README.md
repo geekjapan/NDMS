@@ -29,6 +29,25 @@ python3 tools/abi/groups.py \
 
 以下の監査で `--evidence "$checks/tested.json"` を指定すると、実際に呼び出した分だけを集計できます。無効なハンドルを渡す検査では、編集窓の表示や操作を確認できません。
 
+### macOS arm64 で編集窓を表示せずに検査する
+
+`--transparent-editors` は AppKit の編集窓を透明にし、マウス入力を受け取らない状態で生成、状態確認、終了まで行います。画面の見た目やユーザー操作は検証対象外です。`--no-editor-windows` と同時に指定できません。ライブラリとホストには同じソースからビルドした信頼済みのものを使ってください。古いバイナリの混在を検出すると、窓を作る前に停止します。検査には自作の VST3 と macOS 標準の AU を使います。
+
+```bash
+fixture_dir=$(mktemp -d)
+checks=$(mktemp -d)
+sh apps/plugin-host/tests/fixtures/build-macos.sh "$fixture_dir" --editor
+export NDMS_TEST_HOSTED_WORKER="$PWD/target/release/ndms-plugin-host"
+export NDMS_TEST_MANAGED_STOCK_EDITOR="$NDMS_TEST_HOSTED_WORKER"
+export NDMS_TEST_VST3_GUI_WORKER="$NDMS_TEST_HOSTED_WORKER"
+export NDMS_TEST_VST3_GUI_FIXTURE="$fixture_dir/NDMS Editor.vst3"
+python3 tools/abi/groups.py \
+  --source ../nota --library target/release/libnota_engine.dylib \
+  --managed "$nota_managed_dll" --base-evidence "$out/tested.json" \
+  --group plugin_editor --group managed_device_editor --group hosted_rack_editor \
+  --transparent-editors --output "$checks"
+```
+
 Linux と Windows で実際の窓を検査するときは、[C と .NET の編集窓プローブ](portable_editor_probe.md) を隔離環境で実行する。ヘッドレス検査での無効なスロットの拒否と、窓を開閉できた記録は別々に残す。
 
 ## 未実装と未検証を数える

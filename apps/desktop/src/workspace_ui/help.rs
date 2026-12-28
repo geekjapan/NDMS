@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::{documentation, project_focus, quiet_button, strong};
-use crate::{Action, settings::Language};
+use crate::{Action, settings::Translation};
 use eframe::egui::{self, Context, Id, Key, Modifiers, Ui, vec2};
+
+mod release_notes;
 
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 const RETURN_FOCUS: &str = "help-return-focus";
 const AUTHORS: &str = include_str!("../../../../AUTHORS");
-const CHANGELOG: &str = include_str!("../../../../CHANGELOG.md");
 const STRETCH_NOTICE: &str =
     include_str!("../../../../crates/clip/vendor/signalsmith-stretch/LICENSE.txt");
 const LINEAR_NOTICE: &str =
@@ -34,16 +35,28 @@ impl Page {
 
 pub(crate) struct Dialog {
     page: Page,
-    source: Id,
+    source: Option<Id>,
+    releases: release_notes::Range,
     initial_focus: bool,
 }
 
 impl Dialog {
-    pub(crate) fn shows_whats_new(&self) -> bool {
-        self.page == Page::WhatsNew
+    pub(crate) fn startup(seen: Option<&str>) -> Option<Self> {
+        release_notes::Range::unseen(seen).map(|releases| Self {
+            page: Page::WhatsNew,
+            source: None,
+            releases,
+            initial_focus: true,
+        })
     }
 
-    pub(super) fn show(&mut self, ctx: &Context, language: Language, ime: bool) -> bool {
+    pub(crate) fn acknowledge(&self, seen: &mut Option<String>) {
+        if self.page == Page::WhatsNew && release_notes::Range::unseen(seen.as_deref()).is_some() {
+            *seen = Some(VERSION.to_owned());
+        }
+    }
+
+    pub(super) fn show(&mut self, ctx: &Context, language: &Translation, ime: bool) -> bool {
         let tr = |text: &'static str| language.text(text);
         let width = (ctx.content_rect().width() - 40.0).clamp(120.0, 504.0);
         let height = (ctx.content_rect().height() - 130.0).clamp(36.0, 360.0);
@@ -89,7 +102,7 @@ impl Dialog {
                         }
                     }
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                    content(ui, page, language);
+                    content(ui, page, language, self.releases);
                 });
             self.page = page;
             ui.separator();
@@ -101,7 +114,9 @@ impl Dialog {
         });
         let closed = result.is_top_modal && (result.inner || (!ime && result.should_close()));
         if closed {
-            ctx.data_mut(|data| data.insert_temp(Id::new(RETURN_FOCUS), self.source));
+            if let Some(source) = self.source {
+                ctx.data_mut(|data| data.insert_temp(Id::new(RETURN_FOCUS), source));
+            }
             ctx.request_repaint();
         }
         closed
@@ -110,14 +125,14 @@ impl Dialog {
 
 pub(super) fn menu(
     ui: &mut Ui,
-    language: Language,
+    language: &Translation,
     actions: &mut Vec<Action>,
     return_focus: Option<Id>,
 ) -> Id {
     let mut page = None;
     let mut opened_docs = false;
     let menu = ui.menu_button(language.text("Help"), |ui| {
-        let docs = ui.button(documentation::label(language));
+        let docs = ui.button(language.text("Documentation"));
         if project_focus(ui, docs).clicked() {
             documentation::Page::Home.open(ui.ctx());
             opened_docs = true;
@@ -134,7 +149,8 @@ pub(super) fn menu(
     if let Some(page) = page {
         actions.push(Action::OpenHelp(Dialog {
             page,
-            source: return_focus.unwrap_or(menu.response.id),
+            source: Some(return_focus.unwrap_or(menu.response.id)),
+            releases: release_notes::Range::History,
             initial_focus: true,
         }));
     } else if opened_docs
@@ -147,11 +163,11 @@ pub(super) fn menu(
 
 pub(super) fn version_button(
     ui: &mut Ui,
-    language: Language,
+    language: &Translation,
     last_seen: Option<&str>,
     actions: &mut Vec<Action>,
 ) {
-    let unseen = last_seen != Some(VERSION);
+    let unseen = release_notes::Range::unseen(last_seen).is_some();
     let tooltip = language.text(Page::WhatsNew.title());
     let caption = if unseen {
         format!("v{VERSION} · {}", language.text("New"))
@@ -170,7 +186,8 @@ pub(super) fn version_button(
     if response.clicked() {
         actions.push(Action::OpenHelp(Dialog {
             page: Page::WhatsNew,
-            source: response.id,
+            source: Some(response.id),
+            releases: release_notes::Range::History,
             initial_focus: true,
         }));
     }
@@ -190,7 +207,7 @@ pub(super) fn opener_focus(ui: &Ui, response: egui::Response) -> egui::Response 
     project_focus(ui, response)
 }
 
-fn content(ui: &mut Ui, page: Page, language: Language) {
+fn content(ui: &mut Ui, page: Page, language: &Translation, releases: release_notes::Range) {
     let tr = |text: &'static str| language.text(text);
     match page {
         Page::About => {
@@ -219,23 +236,7 @@ fn content(ui: &mut Ui, page: Page, language: Language) {
             ui.label(strong("Signalsmith Linear", 14.0));
             ui.label(LINEAR_NOTICE.trim());
         }
-        Page::WhatsNew => {
-            ui.label(strong(format!("NDMS v{VERSION}"), 17.0));
-            for line in CHANGELOG
-                .lines()
-                .skip_while(|line| !line.starts_with("## "))
-            {
-                if let Some(heading) = line.strip_prefix("## ") {
-                    ui.label(strong(tr(heading), 14.0));
-                } else if let Some(bullet) = line.strip_prefix("- ") {
-                    ui.label(format!("• {bullet}"));
-                } else if line.is_empty() {
-                    ui.add_space(5.0);
-                } else {
-                    ui.label(line);
-                }
-            }
-        }
+        Page::WhatsNew => release_notes::show(ui, language, releases),
     }
 }
 

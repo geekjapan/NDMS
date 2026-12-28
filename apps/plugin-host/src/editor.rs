@@ -93,10 +93,21 @@ impl Editor {
                 self.embedded = true;
             }
             window.center();
-            window.orderFrontRegardless();
             self.window = Some(window);
-        } else if let Some(window) = &self.window {
-            window.orderFrontRegardless();
+        }
+        if let Some(window) = &self.window {
+            if ndms_plugins::transparent_editor_probe() {
+                window.setHasShadow(false);
+                window.setIgnoresMouseEvents(true);
+                window.setAlphaValue(0.0);
+                if window.alphaValue() != 0.0 || !window.ignoresMouseEvents() {
+                    self.close(backend);
+                    return Err(PluginError::Protocol("cannot isolate the editor probe"));
+                }
+                window.orderBack(None);
+            } else {
+                window.orderFrontRegardless();
+            }
         }
         if let Some(info) = self.status() {
             Ok(info)

@@ -58,7 +58,7 @@ fn frame(
         |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let right = ui.max_rect().right();
-                show(ui, card, chain, effect, live, false, &mut commands);
+                show(ui, card, chain, effect, live, (false, None), &mut commands);
                 assert!(
                     ui.min_rect().right() <= right + 1.0,
                     "{effect:?} overflowed a 206px dock: {} > {right}",

@@ -219,13 +219,14 @@ fn files_count_visible_tree_rows_and_keep_keyboard_and_pointer_results_reachable
     assert_count(
         &output,
         "Search files and tags",
-        "0",
+        "1",
         "Matching files and folders",
         "0 files",
     );
+    assert!(visible_text(&output, "Nota Kits").is_some());
     assert!(node_description(
         &output,
-        "No samples yet",
+        "No local folders",
         "Choose Add folder to browse a local folder containing audio or MIDI files."
     ));
 
@@ -250,7 +251,7 @@ fn files_count_visible_tree_rows_and_keep_keyboard_and_pointer_results_reachable
     assert_count(
         &output,
         "Search files and tags",
-        "1",
+        "2",
         "Matching files and folders",
         "0 files",
     );

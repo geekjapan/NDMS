@@ -187,6 +187,7 @@ fn checked_image(bytes: &[u8]) -> Result<format::Image, Error> {
 /// Control-side metadata for an independently validated program. It is not an execution grant.
 pub struct ProgramDescription {
     pub kind: Kind,
+    pub voices: usize,
     pub digest: ProgramDigest,
     pub source_fingerprint: [u8; 32],
     pub parameters: Vec<Parameter>,
@@ -197,6 +198,7 @@ pub fn inspect_bytes(bytes: &[u8]) -> Result<ProgramDescription, Error> {
     let image = checked_image(bytes)?;
     Ok(ProgramDescription {
         kind: image.kind,
+        voices: image.voices,
         digest: ProgramDigest::of(bytes),
         source_fingerprint: image.fingerprint,
         parameters: image.params,

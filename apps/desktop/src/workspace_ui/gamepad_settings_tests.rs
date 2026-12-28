@@ -171,7 +171,7 @@ fn gamepad_learn_and_map_work_without_midi_and_settings_names_the_mapped_control
                     &mut workspace.session,
                     &workspace.song.tempo,
                     0.0,
-                    false,
+                    Default::default(),
                     |_| {},
                 );
                 if app.settings.is_open() {

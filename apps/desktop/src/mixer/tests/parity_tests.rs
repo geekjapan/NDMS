@@ -101,7 +101,14 @@ fn compact_meter_is_the_fader_and_cancels_a_stale_drag() {
         .as_f64()
         .unwrap();
     assert!(gain > 0.1 && gain < 1.5, "{gain}");
-    dock.frame(vec![click(&edited, "Undo")]);
+    let overflow = pointer_click(&mut dock, point(&edited, "More transport controls"));
+    assert!(egui::Popup::is_any_open(&dock.ctx));
+    let shortcut = dock
+        .app
+        .settings
+        .current
+        .label(&dock.ctx, crate::settings::Shortcut::Undo);
+    dock.frame(vec![click(&overflow, &format!("Undo {shortcut}"))]);
     assert_eq!(
         dock.session().document().manifest()["tracks"][0]["volume"],
         0.1

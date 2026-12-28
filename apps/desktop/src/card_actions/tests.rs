@@ -241,7 +241,7 @@ mod capture {
                 &mut workspace.session,
                 &workspace.song.tempo,
                 256.0,
-                false,
+                Default::default(),
                 |_| {},
             );
             assert_eq!(app.playback.error, None);

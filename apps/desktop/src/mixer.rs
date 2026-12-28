@@ -951,7 +951,7 @@ pub(crate) fn pointer_touch(
     active.then_some((value, false))
 }
 
-fn finish_gesture(
+pub(crate) fn finish_gesture(
     ui: &Ui,
     key: Id,
     original: f64,

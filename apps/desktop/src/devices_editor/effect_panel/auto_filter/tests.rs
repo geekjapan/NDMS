@@ -134,6 +134,7 @@ fn observed_frame(
                     &params,
                     &mut commands,
                     Some((rate, observer)),
+                    None,
                 );
                 assert!(commands.is_empty());
                 assert!(ui.min_rect().right() <= ui.max_rect().right() + 1.0);

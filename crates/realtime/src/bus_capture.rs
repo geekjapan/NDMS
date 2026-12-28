@@ -174,6 +174,10 @@ pub(super) struct Commands {
 }
 
 impl Commands {
+    pub(super) fn has_active_capture(&self) -> bool {
+        self.active.as_ref().is_some_and(|active| active.open())
+    }
+
     pub(super) fn start(
         &mut self,
         endpoint: &Arc<Shared>,
@@ -185,7 +189,7 @@ impl Commands {
         if source.is_some_and(|(_, capacity)| !(1..=MAX_CAPTURE_FRAMES).contains(&capacity)) {
             return Err(BusCaptureStartError::InvalidCapacity);
         }
-        if self.active.as_ref().is_some_and(|active| active.open()) {
+        if self.has_active_capture() {
             return Err(BusCaptureStartError::Busy);
         }
         let slot = self

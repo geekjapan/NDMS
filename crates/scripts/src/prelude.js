@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Tool declaration and helper conventions adapted from Nota DAW Team and contributors (2026).
-(({stage, definition, reference, getTracks, getTransport, getSend, getOverviewTracks, getClipData, getSession, getSessionNotes, getDeviceList, getDeviceParameters, getTwinPattern, getRhythm, getProjectKey, getTrackFlag, getTrackInput, getSections, getAutomation, listRackChainMidiFx, getRackLayout, readInsertMacros, getInstrumentMacros, getSidechain, getSampleInfo, getPresetState, historyShared}, logLine, declare, register, operations, inspectOnly) => {
+(({stage, callUserTool, useUserToolCatalog, definition, reference, getTracks, getTransport, getSend, getOverviewTracks, getClipData, getSession, getSessionNotes, getDeviceList, getDeviceParameters, getTwinPattern, getRhythm, getProjectKey, getTrackFlag, getTrackInput, getSections, getAutomation, listRackChainMidiFx, getRackLayout, readInsertMacros, getInstrumentMacros, getSidechain, getSampleInfo, getPresetState, historyShared}, logLine, declare, register, operations, inspectOnly) => {
   const nota = Object.create(null);
   const create = Object.create;
   const assign = Object.assign;
   const PromiseType = Promise;
-  const [edits, reads, destructive] = operations;
+  const [edits, reads, destructive, userTools] = operations;
   // Preserve explicit nulls without silently treating NaN or infinity as omitted fields.
   const finite = Number.isFinite, InvalidNumber = TypeError, stringify = JSON.stringify;
   const checkNumber = (_, value) => {
@@ -14,6 +14,9 @@
   };
   for (const [operation, fields] of [...edits, ...destructive]) {
     nota[operation] = args => stage(operation, fields.length === 0 ? args ?? {} : args, checkNumber);
+  }
+  for (const [name] of userTools) {
+    nota[name] = args => callUserTool(name, args ?? {}, checkNumber);
   }
   const freeze = Object.freeze;
   const define = Object.defineProperty;
@@ -124,10 +127,12 @@
   nota.get_session_notes = getSessionNotes;
   nota.get_clip_controllers = args => getClipData(args, true);
   nota.list = () => {
+    useUserToolCatalog?.();
     const catalog = [];
     for (const [items, safety] of [[edits, 'change'], [destructive, 'destroy'], [reads, 'read']]) {
       for (const [name] of items) push(catalog, { name, description: definition(name).description, safety });
     }
+    for (const [name, description, safety] of userTools) push(catalog, { name, description, safety });
     return catalog;
   };
   nota.describe = name => definition(String(name)).inputSchema;

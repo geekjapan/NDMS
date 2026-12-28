@@ -3,23 +3,27 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Weak},
     time::Duration,
 };
 
 use eframe::egui::{self, Align2, Rect, Sense, Stroke, Ui};
 use ndms_engine::{SCOPE_CAPACITY, ScopeSample, scope_trace};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{Jack, Language, Node, NodeId};
 use crate::{playback::cv_monitors::CvReadback, theme};
 
 const BEATS: [f64; 8] = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
 const ZOOMS: [u32; 4] = [1, 2, 4, 8];
+pub(super) const TRACE_MARGIN: f32 = 62.0;
+pub(super) const MAX_NODE_HEIGHT: f32 = TRACE_MARGIN + 320.0;
+pub(super) const MIN_NODE_HEIGHT: f32 = TRACE_MARGIN + 76.0;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Config {
+    pub(super) height: f32,
     milliseconds: f64,
     beat_step: usize,
     sync: bool,
@@ -38,6 +42,7 @@ impl Config {
         let beat = field("scopeWindowBeats", 4.0);
         let zoom = field("scopeZoom", 1.0);
         Self {
+            height: field("scopeHeight", 84.0).clamp(76.0, 320.0) as f32,
             milliseconds: field("scopeWindowMs", 1000.0).clamp(50.0, 8000.0),
             beat_step: BEATS
                 .iter()
@@ -51,6 +56,17 @@ impl Config {
                 .count(),
             trigger: flag("scopeTrigger"),
         }
+    }
+
+    pub(super) fn to_json(self) -> Value {
+        json!({
+            "scopeHeight": self.height,
+            "scopeWindowMs": self.milliseconds,
+            "scopeWindowBeats": BEATS[self.beat_step],
+            "scopeSync": self.sync,
+            "scopeZoom": ZOOMS[self.zoom],
+            "scopeTrigger": self.trigger,
+        })
     }
 
     pub(super) fn seconds(self, bpm: f64) -> f64 {
@@ -69,7 +85,10 @@ struct State {
 
 #[derive(Default)]
 pub(super) struct Editor {
+    generation: u64,
     nodes: BTreeMap<NodeId, State>,
+    detached: BTreeSet<NodeId>,
+    pub(super) changed_configs: BTreeMap<NodeId, Config>,
     stream: Weak<()>,
     history: Vec<ScopeSample>,
     x: Vec<f64>,
@@ -88,8 +107,12 @@ impl Editor {
     }
 
     pub(super) fn retain(&mut self, nodes: &[Node]) {
-        self.nodes
-            .retain(|id, _| nodes.iter().any(|node| node.id == *id));
+        self.nodes.retain(|id, _| {
+            nodes
+                .iter()
+                .any(|node| node.id == *id && node.scope.is_some())
+        });
+        self.detached.retain(|id| self.nodes.contains_key(id));
     }
 
     pub(super) fn draw(
@@ -99,7 +122,7 @@ impl Editor {
         rect: Rect,
         wired: bool,
         cv: Option<CvReadback<'_>>,
-        language: Language,
+        (language, saved_config): (Language, Option<Config>),
     ) {
         let NodeId::Modulator(track, modulator) = node.id else {
             return;
@@ -122,6 +145,92 @@ impl Editor {
             }
             return;
         };
+        let rect = Rect::from_min_max(
+            egui::pos2(rect.left() + 8.0, rect.top() + 54.0),
+            rect.right_bottom() - egui::vec2(18.0, 8.0),
+        );
+        self.trace_ui(
+            ui,
+            node,
+            rect,
+            (wired, cv),
+            (saved_config.unwrap_or(config), language),
+            false,
+        );
+    }
+
+    pub(super) fn show_windows(
+        &mut self,
+        ctx: &egui::Context,
+        graph: &super::Graph,
+        cv: Option<CvReadback<'_>>,
+        language: Language,
+        generation: u64,
+    ) {
+        self.generation = generation;
+        for id in self.detached.iter().copied().collect::<Vec<_>>() {
+            let Some(node) = graph.nodes.iter().find(|node| node.id == id) else {
+                continue;
+            };
+            let Some(config) = node.scope else { continue };
+            let wired = graph.wires.iter().any(|wire| wire.to == (id, Jack::CvA));
+            let title = format!("{} · NDMS", node.title);
+            let key = ("detached-cv-scope", generation, id);
+            let open = ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of(key),
+                egui::ViewportBuilder::default()
+                    .with_title(&title)
+                    .with_inner_size([440.0, 235.0])
+                    .with_min_inner_size([250.0, 136.0]),
+                |ctx, class| {
+                    let show = |ui: &mut Ui| {
+                        let size = if class == egui::ViewportClass::Embedded {
+                            egui::vec2(440.0, 235.0).min(ui.ctx().content_rect().size())
+                        } else {
+                            ui.available_size()
+                        }
+                        .max(egui::vec2(235.0, 110.0));
+                        let (_, rect) = ui.allocate_space(size);
+                        self.trace_ui(ui, node, rect, (wired, cv), (config, language), true);
+                    };
+                    if class == egui::ViewportClass::Embedded {
+                        let mut open = true;
+                        egui::Window::new(node.title.as_str())
+                            .id(egui::Id::new(key))
+                            .default_size([440.0, 235.0])
+                            .open(&mut open)
+                            .show(ctx, show);
+                        open
+                    } else if ctx.input(|input| input.viewport().close_requested()) {
+                        false
+                    } else {
+                        egui::CentralPanel::default().show(ctx, show);
+                        true
+                    }
+                },
+            );
+            if !open {
+                self.detached.remove(&id);
+            }
+        }
+    }
+
+    fn trace_ui(
+        &mut self,
+        ui: &mut Ui,
+        node: &Node,
+        rect: Rect,
+        (wired, cv): (bool, Option<CvReadback<'_>>),
+        (config, language): (Config, Language),
+        detached: bool,
+    ) {
+        let NodeId::Modulator(track, modulator) = node.id else {
+            return;
+        };
+        let observer = cv.and_then(|cv| cv.node(track, modulator));
+        let value = observer
+            .map(|observer| observer.value.get())
+            .filter(|value| value.is_finite());
         let state = self
             .nodes
             .entry(node.id)
@@ -163,10 +272,6 @@ impl Editor {
                 "縦方向の拡大",
             ],
         };
-        let rect = Rect::from_min_max(
-            egui::pos2(rect.left() + 8.0, rect.top() + 54.0),
-            rect.right_bottom() - egui::vec2(18.0, 8.0),
-        );
         let scope = observer
             .and_then(|observer| observer.scope.as_ref())
             .filter(|_| wired);
@@ -282,9 +387,28 @@ impl Editor {
             );
         }
 
+        let previous = state.config;
         egui::Popup::menu(&response)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
+                if !detached {
+                    let label = match language {
+                        Language::English => "Open Scope window",
+                        Language::Japanese => "スコープを別ウィンドウで開く",
+                    };
+                    if ui.button(label).clicked() {
+                        if !self.detached.insert(node.id) {
+                            let id = egui::ViewportId::from_hash_of((
+                                "detached-cv-scope",
+                                self.generation,
+                                node.id,
+                            ));
+                            ui.ctx()
+                                .send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
+                        }
+                        ui.close();
+                    }
+                }
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut state.config.sync, false, "ms");
                     ui.selectable_value(&mut state.config.sync, true, "beats");
@@ -323,5 +447,8 @@ impl Editor {
                     state.held = Some(self.history.clone());
                 }
             });
+        if previous != state.config {
+            self.changed_configs.insert(node.id, state.config);
+        }
     }
 }

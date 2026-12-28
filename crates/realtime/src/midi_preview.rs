@@ -97,6 +97,10 @@ impl Control {
 }
 
 impl Audio {
+    pub(super) fn original_schedule(&self) -> Option<&MidiPreview> {
+        self.original.as_ref().map(|original| &original.schedule)
+    }
+
     pub(super) fn restore(&mut self, renderer: &mut Renderer) {
         if let Some(original) = &mut self.original {
             assert!(renderer.swap_midi_preview(&mut original.schedule));

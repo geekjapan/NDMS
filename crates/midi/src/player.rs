@@ -362,11 +362,21 @@ impl MidiPlayer {
         self.rebind(old, next, replacement, None, Some(slot))
     }
 
-    fn rebind(
-        &mut self,
+    /// Check whether the current Session can be transferred to a prepared player.
+    pub fn can_rebind_session(
+        &self,
         old: &MidiTimeline,
         next: &MidiTimeline,
-        replacement: &mut Self,
+        replacement: &Self,
+    ) -> bool {
+        self.can_rebind(old, next, replacement, None, None)
+    }
+
+    fn can_rebind(
+        &self,
+        old: &MidiTimeline,
+        next: &MidiTimeline,
+        replacement: &Self,
         inserted_row: Option<usize>,
         resized_slot: Option<(usize, usize)>,
     ) -> bool {
@@ -404,6 +414,25 @@ impl MidiPlayer {
                 }
             }
         }
+        true
+    }
+
+    fn rebind(
+        &mut self,
+        old: &MidiTimeline,
+        next: &MidiTimeline,
+        replacement: &mut Self,
+        inserted_row: Option<usize>,
+        resized_slot: Option<(usize, usize)>,
+    ) -> bool {
+        if !self.can_rebind(old, next, replacement, inserted_row, resized_slot) {
+            return false;
+        }
+        let scene_after = |scene| scene + usize::from(inserted_row.is_some_and(|at| scene >= at));
+        let slot_after = |track: usize, slot: usize| {
+            let before = old.tracks[track].slots.get(slot)?;
+            slot_index(&next.tracks[track], scene_after(before.scene))
+        };
         for (track, source) in self.sources.iter_mut().enumerate() {
             if let Source::Slot {
                 index, follow_at, ..

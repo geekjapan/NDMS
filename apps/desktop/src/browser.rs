@@ -9,6 +9,7 @@ mod factory_presets;
 mod folders;
 #[cfg(test)]
 mod import_progress_tests;
+pub(crate) mod kit_samples;
 mod library;
 mod modular;
 mod navigation;
@@ -81,9 +82,12 @@ impl ClipSample {
     pub(crate) fn drop_on(ui: &Ui, rect: egui::Rect, target: PreparedSampleTarget) {
         if let Some(source) = Self::take(ui, rect) {
             ClipSampleDrop { source, target }.enqueue(ui.ctx());
+        } else if let Some(source) = kit_samples::Drag::take(ui, rect) {
+            kit_samples::Drop { source, target }.enqueue(ui.ctx());
         } else if ui.is_enabled()
             && ui.rect_contains_pointer(rect)
-            && egui::DragAndDrop::has_payload_of_type::<Self>(ui.ctx())
+            && (egui::DragAndDrop::has_payload_of_type::<Self>(ui.ctx())
+                || egui::DragAndDrop::has_payload_of_type::<kit_samples::Drag>(ui.ctx()))
         {
             ui.painter().rect_stroke(
                 rect,
@@ -112,6 +116,7 @@ impl ClipSampleDrop {
 
 pub(crate) enum AudioDrop {
     Clip(ClipSample),
+    Factory(kit_samples::Drag),
     Library(PathBuf),
     File(PathBuf),
 }
@@ -122,11 +127,18 @@ pub(crate) fn take_audio_drop(ui: &Ui, rect: egui::Rect) -> Option<(AudioDrop, e
     }
     if ui.rect_contains_pointer(rect)
         && ui.input(|input| input.pointer.button_released(egui::PointerButton::Primary))
-        && let Some(path) = egui::DragAndDrop::payload::<BrowserAudio>(ui.ctx())
         && let Some(point) = ui.input(|input| input.pointer.latest_pos())
     {
-        egui::DragAndDrop::clear_payload(ui.ctx());
-        return Some((AudioDrop::Library(path.0.clone()), point));
+        let drop = egui::DragAndDrop::payload::<kit_samples::Drag>(ui.ctx())
+            .map(|source| AudioDrop::Factory(*source))
+            .or_else(|| {
+                egui::DragAndDrop::payload::<BrowserAudio>(ui.ctx())
+                    .map(|path| AudioDrop::Library(path.0.clone()))
+            });
+        if let Some(drop) = drop {
+            egui::DragAndDrop::clear_payload(ui.ctx());
+            return Some((drop, point));
+        }
     }
     let has_audio = ui.input(|input| match input.raw.dropped_files.as_slice() {
         [file] => file.path.as_deref().is_some_and(supported),
@@ -535,7 +547,11 @@ impl BrowserState {
         let approved = |path: &Path| roots.iter().any(|root| path.starts_with(root));
         self.library.retain(|entry| approved(&entry.path));
         self.rebuild_files();
-        if self.selected.as_deref().is_some_and(|path| !approved(path)) {
+        if self
+            .selected
+            .as_deref()
+            .is_some_and(|path| !approved(path) && kit_samples::Sound::find(path).is_none())
+        {
             self.select_sample(None);
         }
     }
@@ -614,7 +630,7 @@ impl BrowserState {
         let (source, from_library) = match drop {
             AudioDrop::Library(path) => (path, true),
             AudioDrop::File(path) => (path, false),
-            AudioDrop::Clip(_) => return,
+            AudioDrop::Clip(_) | AudioDrop::Factory(_) => return,
         };
         self.requests.push(Request::Prepare {
             source,
@@ -724,7 +740,7 @@ impl BrowserState {
     }
 
     pub(crate) fn stop_sample_player(&mut self) {
-        self.sample_player.stop();
+        self.sample_player.suspend();
         self.requests.retain(|request| {
             !matches!(
                 request,
@@ -1126,7 +1142,7 @@ impl BrowserState {
         let query = normalize(&self.query);
         let query = query.trim();
         let terms: Vec<_> = query.split_whitespace().collect();
-        let entries = if self.files.mode == Mode::Browse && self.index.similar().is_none() {
+        let mut entries = if self.files.mode == Mode::Browse && self.index.similar().is_none() {
             self.files.browse_rows(
                 &self.library,
                 |path| folders::matches(&self.preferences, path, query),
@@ -1151,6 +1167,19 @@ impl BrowserState {
                     folders::matches(&self.preferences, path, query)
                 })
         };
+        if !self.index.filtered() {
+            let favorites_only = self.files.mode == Mode::Tree && self.preferences.favorites_only;
+            kit_samples::rows(
+                &mut entries,
+                &self.files,
+                !terms.is_empty(),
+                favorites_only,
+                |entry| {
+                    (!favorites_only || self.preferences.favorites.contains(&entry.path))
+                        && self.sample_matches(entry, &terms)
+                },
+            );
+        }
         results::count(ui, count_rect, entries.len(), "Matching files and folders");
         let count = entries.iter().filter(|row| row.file.is_some()).count();
         let prefix = if self.scans.is_empty() {
@@ -1159,6 +1188,21 @@ impl BrowserState {
             "Scanning folders…  "
         };
         results::status(ui, count, "file", "files", prefix);
+        if count == 0
+            && !entries.is_empty()
+            && self.files.roots.is_empty()
+            && self.files.location.is_none()
+            && query.is_empty()
+        {
+            results::empty(
+                ui,
+                20.0,
+                (
+                    "No local folders",
+                    "Choose Add folder to browse a local folder containing audio or MIDI files.",
+                ),
+            );
+        }
         let empty = entries.is_empty().then(|| {
             if self.index.filtered() && self.index.analysing() {
                 (
@@ -1196,11 +1240,11 @@ impl BrowserState {
         });
 
         let available = results::height(ui);
-        let current = self
-            .files
-            .cursor
-            .as_deref()
-            .and_then(|path| entries.iter().position(|row| row.path == path));
+        let current = self.files.cursor.as_deref().and_then(|path| {
+            entries
+                .iter()
+                .position(|row| row.path == path && row.selectable())
+        });
         let project_file = self
             .files
             .project_source
@@ -1256,9 +1300,7 @@ impl BrowserState {
                     insert = Some(row.path.to_owned());
                 }
                 Some(KeyAction::Audition)
-                    if row.file.is_some()
-                        && Some(row.path) != project_file
-                        && !is_midi(row.path) =>
+                    if row.file.is_some() && Some(row.path) != project_file =>
                 {
                     audition = Some(row.path.to_owned())
                 }
@@ -1285,9 +1327,11 @@ impl BrowserState {
         let default_folder = self.default_folder();
         let mut folder_action = None;
         let mut reveal_file = None;
+        let mut dragging_kit = false;
         let show_rows = |ui: &mut Ui, rows: std::ops::Range<usize>| {
             for index in rows {
                 let row = &entries[index];
+                let kit_sound = kit_samples::Sound::find(row.path);
                 ui.push_id(row.path, |ui| {
                     ui.horizontal(|ui| {
                         let tree =
@@ -1327,10 +1371,12 @@ impl BrowserState {
                         } else {
                             egui::RichText::new(name)
                         };
-                        if self.folders.unavailable.contains(row.path) {
+                        if !row.selectable() || self.folders.unavailable.contains(row.path) {
                             name = name.color(theme::MUTED);
                         }
-                        let button = if row.file.is_some() {
+                        let button = if !row.selectable() {
+                            egui::Button::new(name).sense(Sense::hover())
+                        } else if row.file.is_some() {
                             egui::Button::new(name)
                                 .sense(Sense::click_and_drag() - Sense::focusable_noninteractive())
                         } else {
@@ -1389,6 +1435,7 @@ impl BrowserState {
                                 ui.close();
                             }
                             if row.file.is_some()
+                                && kit_sound.is_none()
                                 && Some(row.path) != project_file
                                 && ui
                                     .button(format!(
@@ -1400,7 +1447,9 @@ impl BrowserState {
                                 reveal_file = Some(row.path.to_owned());
                                 ui.close();
                             }
-                            if let Some(path) = row.path.to_str()
+                            if kit_sound.is_none()
+                                && !kit_samples::is_folder(row.path)
+                                && let Some(path) = row.path.to_str()
                                 && ui.button("Copy path").clicked()
                             {
                                 ui.ctx().copy_text(path.to_owned());
@@ -1408,8 +1457,14 @@ impl BrowserState {
                             }
                         });
                         if let Some(entry) = row.file {
-                            if Some(row.path) != project_file {
-                                if is_midi(&entry.path) {
+                            if row.selectable() && Some(row.path) != project_file {
+                                if let Some(sound) = kit_sound {
+                                    dragging_kit |= response.drag_started();
+                                    response.dnd_set_drag_payload(kit_samples::Drag {
+                                        sound,
+                                        stamp: session.stamp(),
+                                    });
+                                } else if is_midi(&entry.path) {
                                     response.dnd_set_drag_payload(BrowserMidi(entry.path.clone()));
                                 } else {
                                     response.dnd_set_drag_payload(BrowserAudio(entry.path.clone()));
@@ -1471,6 +1526,9 @@ impl BrowserState {
             }
         }
 
+        if dragging_kit {
+            self.stop_sample_player();
+        }
         if let Some(action) = folder_action {
             self.requests.push(Request::Folder(action));
         }
@@ -1511,11 +1569,7 @@ impl BrowserState {
                 self.midi_open = Some(path);
             } else if let Some(destination) = self.destination(session, selected_track, start_beat)
             {
-                self.request_drop(
-                    AudioDrop::Library(path),
-                    destination.stamp,
-                    destination.target,
-                );
+                self.insert_sample(ui.ctx(), path, destination);
             }
         }
 
@@ -1533,11 +1587,31 @@ impl BrowserState {
         }
     }
 
+    fn insert_sample(&mut self, ctx: &Context, path: PathBuf, destination: Destination) {
+        if let Some(sound) = kit_samples::Sound::find(&path) {
+            self.stop_sample_player();
+            kit_samples::Drag {
+                sound,
+                stamp: destination.stamp,
+            }
+            .import(ctx, destination.target);
+        } else {
+            self.request_drop(
+                AudioDrop::Library(path),
+                destination.stamp,
+                destination.target,
+            );
+        }
+    }
+
     fn reload_sample(&mut self, auto: bool) {
         let selection = self
             .selected
             .as_ref()
-            .filter(|path| supported(path) && self.in_approved_folder(path))
+            .filter(|path| {
+                kit_samples::Sound::find(path).is_some()
+                    || (supported(path) || is_midi(path)) && self.in_approved_folder(path)
+            })
             .cloned();
         self.sample_player.select(selection, auto);
     }
@@ -1612,6 +1686,7 @@ impl BrowserState {
                 action = Some(KeyAction::EditPath);
             }
             if let Some(path) = &self.files.location
+                && !kit_samples::is_folder(path)
                 && let Some(path) = path.to_str()
                 && ui.small_button("Copy").on_hover_text("Copy path").clicked()
             {
@@ -1751,7 +1826,11 @@ impl BrowserState {
                 .filter(matches)
                 .collect()
         } else {
-            self.library.iter().filter(matches).collect()
+            self.library
+                .iter()
+                .filter(|entry| entry.playable())
+                .filter(matches)
+                .collect()
         }
     }
 
@@ -1771,13 +1850,11 @@ impl BrowserState {
             .truncate(),
         )
         .on_hover_text(path.display().to_string());
-        if !is_midi(&path) {
-            self.dirty |= self.sample_player.show(
-                ui,
-                &mut self.preferences.sample_player,
-                self.preferences.show_waveform != Some(false),
-            );
-        }
+        self.dirty |= self.sample_player.show(
+            ui,
+            &mut self.preferences.sample_player,
+            self.preferences.show_waveform != Some(false),
+        );
         ui.horizontal_wrapped(|ui| {
             if is_midi(&path) {
                 if ui.add(theme::primary_button("Add MIDI track")).clicked() {
@@ -1787,11 +1864,7 @@ impl BrowserState {
                 if ui.add(theme::primary_button("Add to track")).clicked()
                     && let Some(destination) = self.destination(session, selected_track, start_beat)
                 {
-                    self.request_drop(
-                        AudioDrop::Library(path.clone()),
-                        destination.stamp,
-                        destination.target,
-                    );
+                    self.insert_sample(ui.ctx(), path.clone(), destination);
                 }
             }
             let position = self
@@ -2305,7 +2378,8 @@ impl BrowserState {
                     self.notice = None;
                     self.check_existing_folders();
                     if self.selected.as_deref().is_some_and(|path| {
-                        supported(path)
+                        kit_samples::Sound::find(path).is_none()
+                            && (supported(path) || is_midi(path))
                             && (!self.in_approved_folder(path)
                                 || sample_index::signature(path).is_none())
                     }) {
@@ -2346,6 +2420,7 @@ impl BrowserState {
             match receiver.try_recv() {
                 Ok(Ok(Scan {
                     mut files,
+                    mut other_files,
                     directories,
                     unreadable,
                 })) => {
@@ -2354,6 +2429,7 @@ impl BrowserState {
                     self.scanned_directories.insert(root.clone(), directories);
                     self.library.retain(|entry| !entry.path.starts_with(&root));
                     self.library.append(&mut files);
+                    self.library.append(&mut other_files);
                     self.library.sort_by(|a, b| a.path.cmp(&b.path));
                     self.library.dedup_by(|a, b| a.path == b.path);
                     if unreadable > 0 {
@@ -2523,7 +2599,13 @@ impl BrowserState {
         from_library: bool,
         intent: Intent,
     ) -> Result<(), String> {
-        if !supported(&source) {
+        if matches!(intent, Intent::Audition) && kit_samples::Sound::find(&source).is_some() {
+            if self.tab == Tab::Files && self.selected.as_ref() == Some(&source) {
+                self.sample_player.toggle();
+            }
+            return Ok(());
+        }
+        if !(supported(&source) || matches!(intent, Intent::Audition) && is_midi(&source)) {
             return Err("Choose a WAV, AIFF, FLAC or MP3 file.".into());
         }
         let canonical = source
@@ -2609,10 +2691,18 @@ fn next_row(
         return None;
     }
     match key? {
-        KeyAction::PreviousRow => {
-            Some(current.map_or(rows.len() - 1, |index| index.saturating_sub(1)))
+        KeyAction::PreviousRow => rows[..current.unwrap_or(rows.len())]
+            .iter()
+            .rposition(Row::selectable)
+            .or(current),
+        KeyAction::NextRow => {
+            let start = current.map_or(0, |index| index + 1);
+            rows[start..]
+                .iter()
+                .position(Row::selectable)
+                .map(|offset| start + offset)
+                .or(current)
         }
-        KeyAction::NextRow => Some(current.map_or(0, |index| (index + 1).min(rows.len() - 1))),
         KeyAction::Left if files.mode == Mode::Tree => {
             let index = current?;
             let row = &rows[index];
@@ -3185,6 +3275,7 @@ mod tests {
                     Entry::new(first, String::new()),
                     Entry::new(latest.clone(), String::new()),
                 ]),
+                other_files: vec![],
                 directories: vec![folder, root],
                 unreadable: 0,
             }))
@@ -3285,6 +3376,138 @@ mod tests {
     }
 
     #[test]
+    fn factory_sound_drag_publishes_one_pad_as_audio_and_sampler_input() {
+        let ctx = Context::default();
+        theme::install_offscreen(&ctx, false);
+        let mut desktop = crate::Desktop::empty(None, Vec::new());
+        desktop.browser_visible = true;
+        desktop.browser.preferences.sample_player.auto = false;
+        desktop.browser.query = "volta kick".into();
+        let document = ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion": 39,
+                "tracks": [{"type": 0, "name": "Audio"}, {"type": 1, "name": "Sampler", "instrument": {"kind": 1}}]
+            }))
+            .unwrap();
+        desktop.workspace = Some(crate::Workspace::new(document, &ctx, false));
+        let session = &desktop.workspace.as_ref().unwrap().session;
+        let audio = session.track_id(0).unwrap();
+        let sampler = session.track_id(1).unwrap();
+        let initial = session.stamp();
+        let pad_drag = |desktop: &mut crate::Desktop| {
+            let output = desktop_frame(&ctx, desktop, vec![]);
+            assert!(label_position(&output, "Nota Kits").is_some());
+            assert!(label_position(&output, "Volta").is_some());
+            let pad = label_position(&output, "Kick.wav").expect("Volta's kick");
+            desktop_frame(
+                &ctx,
+                desktop,
+                vec![egui::Event::PointerMoved(pad), pointer_button(pad, true)],
+            );
+            desktop_frame(
+                &ctx,
+                desktop,
+                vec![egui::Event::PointerMoved(pad + vec2(35.0, 0.0))],
+            );
+            let drag = egui::DragAndDrop::payload::<kit_samples::Drag>(&ctx)
+                .expect("factory sound payload");
+            assert_eq!(drag.sound.name(), "Kick");
+            assert_eq!(drag.sound.note(), 36);
+            assert_eq!(
+                drag.stamp,
+                desktop.workspace.as_ref().unwrap().session.stamp()
+            );
+        };
+        let release = |target: &mut dyn FnMut(&Ui, Rect)| {
+            let point = pos2(45.0, 45.0);
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 650.0))),
+                    events: vec![
+                        egui::Event::PointerMoved(point),
+                        pointer_button(point, false),
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        target(ui, Rect::from_center_size(point, vec2(70., 70.)));
+                    });
+                },
+            );
+        };
+        let finish = |desktop: &mut crate::Desktop| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while desktop.card_job.is_some() {
+                desktop.tick_card_job(&ctx);
+                assert!(Instant::now() < deadline, "factory sample import timed out");
+                std::thread::yield_now();
+            }
+        };
+
+        pad_drag(&mut desktop);
+        assert_eq!(desktop.workspace.as_ref().unwrap().session.stamp(), initial);
+        let mut drop = None;
+        release(&mut |ui, rect| drop = take_audio_drop(ui, rect).map(|(drop, _)| drop));
+        desktop.dispatch(
+            crate::Action::ImportAt {
+                drop: drop.expect("sample lane drop"),
+                stamp: initial,
+                target: AudioImportTarget::Arrangement {
+                    track: audio,
+                    beat: 2.0,
+                },
+            },
+            &ctx,
+        );
+        desktop.tick_card_job(&ctx);
+        finish(&mut desktop);
+        let session = &desktop.workspace.as_ref().unwrap().session;
+        let clip = &session.document().manifest()["tracks"][0]["audioClips"][0];
+        assert_eq!(clip["name"], "Kick");
+        assert_eq!(clip["startBeat"], 2.0);
+        assert!(clip["source"].is_null());
+        let reference = clip["sample"].as_str().unwrap();
+        let path = session.document().resolve_sample(reference).unwrap();
+        let pcm = Audio::read(&path).unwrap();
+        assert_eq!(pcm.sample_rate, 48_000);
+        assert!(pcm.frames.iter().flatten().any(|value| value.abs() > 0.1));
+
+        pad_drag(&mut desktop);
+        release(&mut |ui, rect| {
+            ClipSample::drop_on(
+                ui,
+                rect,
+                PreparedSampleTarget::Instrument {
+                    track: sampler,
+                    kind: ndms_session::SampleInstrumentKind::Sampler,
+                },
+            )
+        });
+        desktop.tick_card_job(&ctx);
+        finish(&mut desktop);
+        let session = &mut desktop.workspace.as_mut().unwrap().session;
+        let sample = session
+            .sample_instrument_info(sampler, ndms_session::SampleInstrumentKind::Sampler)
+            .unwrap()
+            .expect("sampler has the dropped pad");
+        assert_eq!(sample.root, 36);
+        assert_eq!(sample.frames, pcm.frames.len());
+        session.undo(session.stamp()).unwrap();
+        assert!(
+            session
+                .sample_instrument_info(sampler, ndms_session::SampleInstrumentKind::Sampler)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["audioClips"][0]["name"],
+            "Kick"
+        );
+        assert!(desktop.browser.preferences.roots.is_empty());
+    }
+
+    #[test]
     fn files_tree_browse_history_and_focused_keys() {
         let temp = tempfile::tempdir().unwrap();
         let temp = fs::canonicalize(temp.path()).unwrap();
@@ -3295,6 +3518,7 @@ mod tests {
         fs::write(root.join("Root.wav"), []).unwrap();
         let file = drums.join("Snare.wav");
         fs::write(&file, []).unwrap();
+        fs::write(drums.join("Readme.txt"), b"synthetic").unwrap();
         let outside = temp.join("Outside");
         fs::create_dir(&outside).unwrap();
         fs::write(outside.join("Forbidden.wav"), []).unwrap();
@@ -3347,7 +3571,13 @@ mod tests {
         click_label(&ctx, &mut desktop, "Browse");
         let output = desktop_frame(&ctx, &mut desktop, vec![]);
         assert!(label_position(&output, "Snare.wav").is_some());
+        assert!(label_position(&output, "Readme.txt").is_some());
         assert!(label_position(&output, "▸ Empty").is_some());
+        click_label(&ctx, &mut desktop, "Readme.txt");
+        assert!(desktop.browser.selected.is_none());
+        desktop_frame(&ctx, &mut desktop, vec![key(egui::Key::ArrowDown, plain)]);
+        desktop_frame(&ctx, &mut desktop, vec![key(egui::Key::ArrowDown, plain)]);
+        assert_eq!(desktop.browser.selected.as_deref(), Some(file.as_path()));
         assert!(label_position(&output, "Root.wav").is_none());
         click_label(&ctx, &mut desktop, "▸ Empty");
         let output = desktop_frame(&ctx, &mut desktop, vec![]);

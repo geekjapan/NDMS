@@ -246,6 +246,12 @@ pub(crate) fn renderer(
                 automation,
                 prepare_midi_clip_volume(track, &tempo, sample_rate)?,
             );
+            if instrument.bypassed
+                && track["instrument"]["kind"].as_i64() == Some(-1)
+                && track["instrument"]["pluginId"].is_string()
+            {
+                instrument.loading_midi = Some(crate::instrument::LoadingMidi::new()?);
+            }
             if chases_external_routes {
                 instrument.wire = Some(crate::instrument::SourceWire::new(matches!(
                     instrument.instrument,

@@ -1132,3 +1132,38 @@ fn p08_dismiss_snapshot_persists_after_restart_and_preserves_both_bundles()
     );
     Ok(())
 }
+
+#[test]
+fn f0109_welcome_backdrop_press_preserves_project_and_respects_modal() {
+    let ctx = desktop_context();
+    let mut app = Desktop::initialize(&ctx, Vec::new(), None, None, Default::default());
+    let start = desktop_frame(&ctx, &mut app, Default::default());
+    assert!(paints_text(&start, "Open a project"));
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    let click = |pos| egui::RawInput {
+        events: std::iter::once(Event::PointerMoved(pos))
+            .chain([true, false].map(|pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }))
+            .collect(),
+        ..Default::default()
+    };
+    let heading = painted_text_rect(&start, |label| label == "Open a project").unwrap();
+    desktop_frame(&ctx, &mut app, click(heading.center()));
+    assert!(app.show_welcome);
+
+    let outside = egui::pos2(24.0, 710.0);
+    app.modal = Some(Modal::Recovery);
+    desktop_frame(&ctx, &mut app, click(outside));
+    assert!(app.show_welcome);
+    app.modal = None;
+    desktop_frame(&ctx, &mut app, Default::default());
+    desktop_frame(&ctx, &mut app, click(outside));
+
+    assert!(!app.show_welcome);
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+    assert!(!app.dirty());
+}

@@ -14,7 +14,10 @@ use ndms_instruments::aurora_authoring::{
 use ndms_session::{Command, DeviceId, Stamp, TrackId};
 
 use super::{Card, Chain, envelope, filter_graph, parameters::Parameter};
-use crate::{browser::BrowserAudio, mixer, theme};
+use crate::{
+    browser::{BrowserAudio, kit_samples},
+    mixer, theme,
+};
 
 pub(super) use ndms_instruments::aurora_authoring::KIND;
 
@@ -171,7 +174,13 @@ impl Editor {
                 live_position.unwrap_or(position),
                 controls.value(ON[osc]) >= 0.5,
             );
-            let dropped = drop_path(ui, &response);
+            let factory = kit_samples::Drag::take(ui, response.rect)
+                .filter(|source| source.stamp == controls.chain.session.stamp());
+            let dropped = if factory.is_none() {
+                drop_path(ui, &response)
+            } else {
+                None
+            };
             let name = if preview.active && preview.frames > 0 {
                 &preview.name
             } else {
@@ -253,9 +262,14 @@ impl Editor {
             if let Some(error) = &self.errors[osc] {
                 ui.colored_label(theme::color(theme::WARNING), error);
             }
-            if let Some(result) = dropped {
+            if let Some(source) = factory {
+                self.start_import(ui, osc, move || {
+                    let asset = source.sound.prepare()?;
+                    import_named_table(asset.path(), format!("{}.wav", source.sound.name()))
+                });
+            } else if let Some(result) = dropped {
                 match result {
-                    Ok(path) => self.start_import(ui, osc, path),
+                    Ok(path) => self.start_import(ui, osc, move || import_table(&path)),
                     Err(error) => self.errors[osc] = Some(error),
                 }
             } else if import
@@ -268,7 +282,7 @@ impl Editor {
                     .add_filter("Wavetable audio", AUDIO_EXTENSIONS)
                     .pick_file()
             {
-                self.start_import(ui, osc, path);
+                self.start_import(ui, osc, move || import_table(&path));
             }
             controls.toggle(ui, ON[osc], "Enabled");
             controls.number(ui, POSITION[osc], "Position");
@@ -292,7 +306,12 @@ impl Editor {
         });
     }
 
-    fn start_import(&mut self, ui: &Ui, osc: usize, path: PathBuf) {
+    fn start_import(
+        &mut self,
+        ui: &Ui,
+        osc: usize,
+        import: impl FnOnce() -> Result<Arc<ImportedTable>, String> + Send + 'static,
+    ) {
         if self.jobs.iter().any(Option::is_some) {
             self.errors[osc] = Some("Wait for the current wavetable import to finish.".into());
             return;
@@ -303,7 +322,7 @@ impl Editor {
         match std::thread::Builder::new()
             .name("aurora-wavetable".into())
             .spawn(move || {
-                if sender.send(import_table(&path)).is_ok() {
+                if sender.send(import()).is_ok() {
                     ctx.request_repaint();
                 }
             }) {
@@ -331,12 +350,16 @@ impl Editor {
 }
 
 fn import_table(path: &Path) -> Result<Arc<ImportedTable>, String> {
-    let decoded = ndms_import::aurora::read_wavetable(path).map_err(|error| error.to_string())?;
     let name = path
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
+    import_named_table(path, name)
+}
+
+fn import_named_table(path: &Path, name: String) -> Result<Arc<ImportedTable>, String> {
+    let decoded = ndms_import::aurora::read_wavetable(path).map_err(|error| error.to_string())?;
     ImportedTable::new(
         name,
         decoded.samples,

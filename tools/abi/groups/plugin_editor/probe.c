@@ -37,6 +37,11 @@ static void close_test_window(void) {
         if (name && strcmp(name, "NDMS Plugin Host Test") == 0) {
             assert(flag(window, selector("isVisible")));
             assert(!flag(window, selector("isKeyWindow")));
+            if (getenv("NDMS_ABI_TRANSPARENT_EDITORS")) {
+                double (*number)(void *, void *) = message;
+                assert(number(window, selector("alphaValue")) == 0.0);
+                assert(flag(window, selector("ignoresMouseEvents")));
+            }
             action(window, selector("close"));
             assert(!flag(window, selector("isVisible")));
             ++matching;

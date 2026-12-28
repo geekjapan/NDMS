@@ -384,11 +384,33 @@ fn cue_edit_is_a_stamped_command_and_not_repeated_on_redraw() {
     ctx.enable_accesskit();
     let mut panel = StudioState::default();
     let (_, tree) = frame(&ctx, vec![], |ui| {
-        panel.show_modular(ui, &session, Some(track), None, Language::English, None)
+        panel.show_modular(
+            ui,
+            &session,
+            Some(track),
+            None,
+            Language::English,
+            ModularCards {
+                editor: &mut Default::default(),
+                editable: true,
+                cv_readback: None,
+            },
+        )
     });
     let (cue, _) = control(&tree, "Cue this track");
     let (clicked, _) = frame(&ctx, activate(cue), |ui| {
-        panel.show_modular(ui, &session, Some(track), None, Language::English, None)
+        panel.show_modular(
+            ui,
+            &session,
+            Some(track),
+            None,
+            Language::English,
+            ModularCards {
+                editor: &mut Default::default(),
+                editable: true,
+                cv_readback: None,
+            },
+        )
     });
     assert_eq!(
         clicked.commands,
@@ -397,7 +419,18 @@ fn cue_edit_is_a_stamped_command_and_not_repeated_on_redraw() {
     session.apply(session.stamp(), &clicked.commands).unwrap();
     assert_eq!(session.document().manifest()["tracks"][0]["cue"], true);
     let (idle, _) = frame(&ctx, vec![], |ui| {
-        panel.show_modular(ui, &session, Some(track), None, Language::English, None)
+        panel.show_modular(
+            ui,
+            &session,
+            Some(track),
+            None,
+            Language::English,
+            ModularCards {
+                editor: &mut Default::default(),
+                editable: true,
+                cv_readback: None,
+            },
+        )
     });
     assert!(idle.commands.is_empty());
     session.undo(session.stamp()).unwrap();
@@ -484,7 +517,18 @@ fn timing_sixty_four_tracks_eight_scenes_observes_real_changes() {
         session_recording: false,
     };
     let (_, tree) = frame(&ctx, vec![], |ui| {
-        panel.show_modular(ui, &session, Some(track), None, Language::English, None)
+        panel.show_modular(
+            ui,
+            &session,
+            Some(track),
+            None,
+            Language::English,
+            ModularCards {
+                editor: &mut Default::default(),
+                editable: true,
+                cv_readback: None,
+            },
+        )
     });
     let (depth_id, before) = control(&tree, DEPTH);
     assert_eq!(before.numeric_value(), Some(0.0));
@@ -507,7 +551,20 @@ fn timing_sixty_four_tracks_eight_scenes_observes_real_changes() {
                     data: Some(accesskit::ActionData::NumericValue(value)),
                 },
             )],
-            |ui| panel.show_modular(ui, &session, Some(track), None, Language::English, None),
+            |ui| {
+                panel.show_modular(
+                    ui,
+                    &session,
+                    Some(track),
+                    None,
+                    Language::English,
+                    ModularCards {
+                        editor: &mut Default::default(),
+                        editable: true,
+                        cv_readback: None,
+                    },
+                )
+            },
         );
         assert!(
             matches!(edit.commands.as_slice(), [Command::SetCvDepth { depth, .. }] if *depth == value)
@@ -515,7 +572,18 @@ fn timing_sixty_four_tracks_eight_scenes_observes_real_changes() {
         session.apply(session.stamp(), &edit.commands).unwrap();
         assert!(before_routing.matches(&session));
         let (_, updated) = frame(&ctx, vec![], |ui| {
-            panel.show_modular(ui, &session, Some(track), None, Language::English, None)
+            panel.show_modular(
+                ui,
+                &session,
+                Some(track),
+                None,
+                Language::English,
+                ModularCards {
+                    editor: &mut Default::default(),
+                    editable: true,
+                    cv_readback: None,
+                },
+            )
         });
         assert_eq!(control(&updated, DEPTH).1.numeric_value(), Some(value));
         propagation[pass] = started.elapsed();
@@ -532,7 +600,18 @@ fn timing_sixty_four_tracks_eight_scenes_observes_real_changes() {
         });
         assert_eq!(launch.playback, Some(StudioPlayback::LaunchScene(7)));
         let (_, _) = frame(&ctx, vec![], |ui| {
-            panel.show_modular(ui, &session, Some(track), None, Language::English, None)
+            panel.show_modular(
+                ui,
+                &session,
+                Some(track),
+                None,
+                Language::English,
+                ModularCards {
+                    editor: &mut Default::default(),
+                    editable: true,
+                    cv_readback: None,
+                },
+            )
         });
     }
     propagation.sort_unstable();

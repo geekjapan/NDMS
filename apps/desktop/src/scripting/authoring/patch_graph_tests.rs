@@ -3,6 +3,7 @@
 use eframe::egui::accesskit::{Action, ActionRequest, NodeId};
 use eframe::egui::{self, Context, Shape};
 use ndms_project::ProjectDocument;
+use ndms_scripts::ScriptHost;
 use serde_json::json;
 
 use super::super::ScriptTransport;
@@ -185,6 +186,111 @@ fn patch_review_renders_diff_rejects_bad_wires_and_generates_without_running() {
     assert_eq!(saved["layout"]["tempo"], json!([40, 80]));
     assert_eq!(session.playback_tempo().unwrap().bpm_at(0.0), bpm);
     assert!(app.panel.review.is_none());
+}
+
+#[test]
+fn callable_run_parameter_is_separate_from_its_event_input() {
+    let mut app = Headless::new();
+    app.session
+        .apply(
+            app.session.stamp(),
+            &[Command::PutScript {
+                asset: ScriptAsset {
+                    id: "00000000-0000-4000-8000-000000000020".into(),
+                    kind: ScriptAssetKind::Tool,
+                    name: "Measure".into(),
+                    source: "tool({name:'Measure',params:{run:number()},run(){}});".into(),
+                    version: 1,
+                    enabled: true,
+                    author: None,
+                    description: None,
+                },
+            }],
+        )
+        .unwrap();
+    let bundle = review_session_script(&app.session, 0).unwrap();
+    let host = ScriptHost::new(&std::env::current_exe().unwrap()).unwrap();
+    host.approve(bundle.fingerprint());
+    let declaration = serde_json::from_value(json!({
+        "name":"Measure", "params":{"run":{"type":"number"}}
+    }))
+    .unwrap();
+    let tool = host
+        .callable_tool(&app.session, &bundle, &declaration)
+        .unwrap();
+    let mut patch = json!({
+        "format":"nota.patch","formatVersion":1,"kind":"tool",
+        "meta":{"name":"Measure patch"},
+        "blocks":[
+            {"id":"start","type":"event.run"},
+            {"id":"measure","type":"user.measure","params":{"run":1}},
+            {"id":"amount","type":"value.number","params":{"value":7}}
+        ],
+        "wires":[{"from":"start.fired","to":"measure.run"}],
+    });
+    let event_only = patch.to_string();
+    patch["wires"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"from":"amount.out","to":"measure.run"}));
+    let proposal = patch.to_string();
+    app.panel
+        .stage_mcp_patch(&app.session, None, &proposal, "")
+        .unwrap();
+    app.click("Review tool patch");
+    let draft = app.panel.draft.as_ref().unwrap();
+    assert_eq!(draft.asset.source, proposal);
+    assert!(draft.command(&app.session, false, None).is_ok());
+    app.click("Cancel");
+
+    app.panel
+        .stage_mcp_patch(&app.session, None, &event_only, "")
+        .unwrap();
+    app.panel
+        .kept
+        .push(std::sync::Arc::new(super::super::ScriptPublication {
+            host,
+            bundle,
+            declaration,
+        }));
+    app.panel.script_calls.push(tool);
+    app.click("Review tool patch");
+    app.click("measure\nuser.measure");
+    assert!(!app.control("Set run").1.is_disabled());
+    app.click("amount\nvalue.number");
+    app.click("Output out");
+    app.click("measure\nuser.measure");
+    app.click("Input run (event)");
+    assert!(app.sees("Connect an event output to an event input"));
+    app.click("Input run (value)");
+    assert!(app.control("Set run").1.is_disabled());
+    app.click("Show as script");
+    assert!(app.sees("nota.user_measure({[\"run\"]:7})"));
+    app.mouse_click("Undo patch edit");
+    app.click("measure\nuser.measure");
+    assert!(!app.control("Set run").1.is_disabled());
+    app.click("Show as script");
+    assert!(app.sees("nota.user_measure({[\"run\"]:1})"));
+    app.mouse_click("Redo patch edit");
+    app.click("measure\nuser.measure");
+    assert!(app.control("Set run").1.is_disabled());
+    app.click("Connections");
+    app.click("Remove connection");
+    let draft = &app.panel.draft.as_ref().unwrap().asset;
+    let disconnected: Value = serde_json::from_str(&draft.source).unwrap();
+    let remaining = disconnected["wires"].as_array().unwrap();
+    assert_eq!(remaining.len(), 1);
+    let value_wired = remaining[0]["from"] == "amount.out";
+    assert_eq!(app.control("Set run").1.is_disabled(), value_wired);
+    app.mouse_click("Undo patch edit");
+    app.click("measure\nuser.measure");
+    assert!(app.control("Set run").1.is_disabled());
+    app.click("Save to project");
+    let saved = review_session_script(&app.session, 1).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(saved.source()).unwrap(),
+        patch
+    );
 }
 
 #[test]

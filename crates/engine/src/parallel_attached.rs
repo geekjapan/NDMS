@@ -231,13 +231,6 @@ impl Renderer {
         {
             return Ok(None);
         }
-        #[cfg(any(
-            unix,
-            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-        ))]
-        if self.effects.has_realtime_hosted() {
-            return Ok(None);
-        }
 
         let mut receives = vec![false; tracks.len()];
         for track in tracks {
@@ -248,6 +241,7 @@ impl Renderer {
                 *target = true;
             }
         }
+        // Cache source audio only so the mixer retains ownership of every insert.
         let eligible = self
             .tracks
             .iter()

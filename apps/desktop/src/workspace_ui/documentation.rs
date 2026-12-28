@@ -2,11 +2,20 @@
 // Manual destinations from Nota's NotaDocs.cs, ManualLanguage.cs and DeviceSlugs.cs.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use crate::settings::Language;
-use eframe::egui::{Context, OpenUrl};
+use crate::settings::{Language, Translation};
+use eframe::egui::{Context, Id, OpenUrl};
 use ndms_session::DeviceKind;
 
 const MANUAL: &str = "https://nota-daw.github.io/nota-docs/";
+
+pub(crate) fn set_language(ctx: &Context, translation: &Translation) {
+    ctx.data_mut(|data| {
+        data.insert_temp(
+            Id::new("manual-language-folder"),
+            translation.manual_folder(),
+        )
+    });
+}
 
 const INSTRUMENTS: &[&str] = &[
     "instruments/synth",
@@ -76,10 +85,7 @@ const MIDI_EFFECTS: &[&str] = &[
 ];
 
 pub(crate) fn label(language: Language) -> &'static str {
-    match language {
-        Language::English => "Documentation",
-        Language::Japanese => "ドキュメント",
-    }
+    language.text("Documentation")
 }
 
 pub(crate) fn reference_url(target: &str) -> Option<String> {
@@ -127,10 +133,16 @@ pub(crate) enum Page {
 
 impl Page {
     pub(crate) fn open(self, ctx: &Context) {
-        // The manual translates only into French and Russian, so both NDMS languages use its root.
-        let url = match self {
-            Self::Home => MANUAL.to_owned(),
-            Self::FirstTrack => format!("{MANUAL}start-here/first-track/"),
+        let folder = ctx
+            .data(|data| data.get_temp::<&'static str>(Id::new("manual-language-folder")))
+            .unwrap_or_default();
+        ctx.open_url(OpenUrl::same_tab(self.url(folder)));
+    }
+
+    fn url(self, folder: &str) -> String {
+        match self {
+            Self::Home => format!("{MANUAL}{folder}"),
+            Self::FirstTrack => format!("{MANUAL}{folder}start-here/first-track/"),
             Self::Device(stage, kind) => {
                 let pages = match stage {
                     DeviceKind::Instrument => INSTRUMENTS,
@@ -141,11 +153,10 @@ impl Page {
                     .and_then(|id| usize::try_from(id).ok())
                     .and_then(|id| pages.get(id))
                 {
-                    Some(page) => format!("{MANUAL}devices/{page}/"),
-                    None => format!("{MANUAL}plugins/"),
+                    Some(page) => format!("{MANUAL}{folder}devices/{page}/"),
+                    None => format!("{MANUAL}{folder}plugins/"),
                 }
             }
-        };
-        ctx.open_url(OpenUrl::same_tab(url));
+        }
     }
 }

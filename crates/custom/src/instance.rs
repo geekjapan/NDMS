@@ -59,6 +59,7 @@ impl ProcessContext {
 
 #[derive(Clone, Copy, Default)]
 struct Note {
+    id: u64,
     pitch: u8,
     velocity: f32,
     release: bool,
@@ -67,6 +68,10 @@ struct Note {
 }
 
 impl Note {
+    fn matches(self, pitch: u8, id: u64) -> bool {
+        self.pitch == pitch && (id == 0 || self.id == id)
+    }
+
     fn fields(self) -> [f64; 8] {
         let pitch = f64::from(self.pitch);
         [
@@ -145,6 +150,19 @@ impl Instrument {
             })
     }
 
+    fn express(&mut self, target: Option<(u8, u64)>, dimension: usize, value: f64) {
+        if target.is_none() {
+            self.channel[dimension] = value;
+        }
+        for voice in &mut self.voices {
+            if let Some(note) = &mut voice.note
+                && target.is_none_or(|(pitch, id)| note.matches(pitch, id))
+            {
+                note.expression[dimension] = value;
+            }
+        }
+    }
+
     fn event(
         &mut self,
         machine: &mut Machine,
@@ -155,11 +173,14 @@ impl Instrument {
     ) -> Result<(), Error> {
         match event {
             MidiEventKind::NoteOn {
-                pitch, velocity, ..
+                note_id,
+                pitch,
+                velocity,
             } if pitch <= 127 && velocity > 0.0 => {
                 let index = self.pick(pitch);
                 self.age = self.age.wrapping_add(1);
                 let note = Note {
+                    id: note_id,
                     pitch,
                     velocity: velocity.min(1.0),
                     expression: self.channel,
@@ -184,15 +205,15 @@ impl Instrument {
                     )?;
                 }
             }
-            MidiEventKind::NoteOff { pitch, .. }
+            MidiEventKind::NoteOff { note_id, pitch, .. }
             | MidiEventKind::NoteOn {
+                note_id,
                 pitch,
                 velocity: 0.0,
-                ..
             } => {
                 for voice in &mut self.voices {
                     if let Some(note) = &mut voice.note
-                        && note.pitch == pitch
+                        && note.matches(pitch, note_id)
                         && !note.release
                     {
                         note.release = true;
@@ -212,44 +233,37 @@ impl Instrument {
                 }
             }
             MidiEventKind::Expression {
+                note_id,
                 pitch,
                 dimension,
                 value,
-                ..
             } if value.is_finite() => {
-                let dimension = match dimension {
-                    ExpressionDimension::Pitch => 0,
-                    ExpressionDimension::Pressure => 1,
-                    ExpressionDimension::Timbre => 2,
+                let value = f64::from(value);
+                let (dimension, value) = match dimension {
+                    ExpressionDimension::Pitch => (0, value.clamp(-96.0, 96.0)),
+                    ExpressionDimension::Pressure => (1, value.clamp(0.0, 1.0)),
+                    ExpressionDimension::Timbre => (2, value.clamp(0.0, 1.0)),
                 };
-                let limit = if dimension == 0 {
-                    (-96.0, 96.0)
-                } else {
-                    (0.0, 1.0)
-                };
-                for voice in &mut self.voices {
-                    if let Some(note) = &mut voice.note
-                        && note.pitch == pitch
-                    {
-                        note.expression[dimension] = f64::from(value).clamp(limit.0, limit.1);
-                    }
-                }
+                self.express(Some((pitch, note_id)), dimension, value);
             }
             MidiEventKind::PitchBend { value } => {
-                self.channel[0] = (f64::from(value.min(16_383)) - 8192.0) / 8192.0 * 2.0;
-                for voice in &mut self.voices {
-                    if let Some(note) = &mut voice.note {
-                        note.expression[0] = self.channel[0];
-                    }
-                }
+                self.express(
+                    None,
+                    0,
+                    (f64::from(value.min(16_383)) - 8192.0) / 8192.0 * 2.0,
+                );
+            }
+            MidiEventKind::PolyPressure { pitch, value } => {
+                self.express(Some((pitch, 0)), 1, f64::from(value.min(127)) / 127.0);
             }
             MidiEventKind::ChannelPressure { value } => {
-                self.channel[1] = f64::from(value.min(127)) / 127.0;
-                for voice in &mut self.voices {
-                    if let Some(note) = &mut voice.note {
-                        note.expression[1] = self.channel[1];
-                    }
-                }
+                self.express(None, 1, f64::from(value.min(127)) / 127.0);
+            }
+            MidiEventKind::ControlChange {
+                controller: 74,
+                value,
+            } => {
+                self.express(None, 2, f64::from(value.min(127)) / 127.0);
             }
             MidiEventKind::AllNotesOff => self.silence(),
             _ => {}

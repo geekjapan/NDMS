@@ -55,49 +55,61 @@ pub(super) fn show(
     });
     popup.show(|ui| {
         let mut minor = current.map_or(draft.is_some_and(|(_, minor)| minor), ProjectKey::is_minor);
-        let mut edit = None;
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                if let Some(key) = current {
-                    let relative = key_at((key.tonic() + if minor { 3 } else { 9 }) % 12, !minor);
-                    ui.strong(long_name(key, language));
-                    ui.label(secondary(format!(
-                        "{} · {}",
-                        tr("Relative key"),
-                        long_name(relative, language)
-                    )));
-                } else {
-                    ui.strong(tr("No key"));
-                    ui.label(secondary(tr("Pick a tonic")));
-                }
-            });
-            for (mode, label) in [(false, tr("Major")), (true, tr("Minor"))] {
-                let choice = ui.selectable_label(minor == mode, label);
-                if project_focus(ui, choice).clicked() && minor != mode {
-                    minor = mode;
-                    edit = current.map(|key| Some(key_at(key.tonic(), mode)));
-                }
-            }
-        });
-        if let Some(key) = keyboard(ui, minor, current, language) {
-            edit = Some(Some(key));
-            ui.close();
-        }
-        let clear = ui.add(quiet_button(tr("No key")));
-        if project_focus(ui, clear).clicked() {
-            edit = Some(None);
-            ui.close();
-        }
+        pick(ui, session, language, &mut minor, actions);
         ui.data_mut(|data| data.insert_temp(id, (stamp.generation, minor)));
-        if let Some(key) = edit {
-            actions.push(Action::PanelCommands(
-                stamp,
-                vec![Command::SetProjectKey { key }],
-            ));
-        }
     });
     if !Popup::is_id_open(ui.ctx(), id) {
         ui.data_mut(|data| data.remove::<(u64, bool)>(id));
+    }
+}
+
+pub(super) fn pick(
+    ui: &mut Ui,
+    session: &ProjectSession,
+    language: Language,
+    minor: &mut bool,
+    actions: &mut Vec<Action>,
+) {
+    let tr = |text| language.text(text);
+    let current = session.document().project_key();
+    let mut edit = None;
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            if let Some(key) = current {
+                let relative = key_at((key.tonic() + if *minor { 3 } else { 9 }) % 12, !*minor);
+                ui.strong(long_name(key, language));
+                ui.label(secondary(format!(
+                    "{} · {}",
+                    tr("Relative key"),
+                    long_name(relative, language)
+                )));
+            } else {
+                ui.strong(tr("No key"));
+                ui.label(secondary(tr("Pick a tonic")));
+            }
+        });
+        for (mode, label) in [(false, tr("Major")), (true, tr("Minor"))] {
+            let choice = ui.selectable_label(*minor == mode, label);
+            if project_focus(ui, choice).clicked() && *minor != mode {
+                *minor = mode;
+                edit = current.map(|key| Some(key_at(key.tonic(), mode)));
+            }
+        }
+    });
+    if let Some(key) = keyboard(ui, *minor, current, language) {
+        edit = Some(Some(key));
+        ui.close();
+    }
+    let clear = ui.add(quiet_button(tr("No key")));
+    if project_focus(ui, clear).clicked() {
+        edit = Some(None);
+        ui.close();
+    }
+    if let Some(key) = edit {
+        actions.push(Action::PanelCommands(
+            session.stamp(),
+            vec![Command::SetProjectKey { key }],
+        ));
     }
 }
 

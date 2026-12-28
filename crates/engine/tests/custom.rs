@@ -104,12 +104,16 @@ fn custom_midi_and_instrument_render_in_normal_arrangement() {
     }]);
     let doc = doc.with_manifest(manifest).unwrap();
     let mut grants = CustomPrograms::default();
-    grant(&mut grants, 1, VOICE);
+    let (_, voice) = grant(&mut grants, 1, VOICE);
+    assert_eq!(voice.active_voices(), 0);
     let (_, midi) = grant(&mut grants, 2, TRANSPOSE);
     let mut with_midi = Renderer::prepare_with_custom(&doc, RATE, &grants).unwrap();
     let mut shifted = [[0.0; 2]; 128];
     with_midi.process(&mut shifted);
     assert_eq!(midi.fault().0, 0);
+    assert_eq!(voice.active_voices(), 1);
+    with_midi.seek(0);
+    assert_eq!(voice.active_voices(), 0);
 
     let mut manifest = doc.manifest().clone();
     manifest["tracks"][0]["midiEffects"][0]["ndmsCustomDisabled"] = json!(true);

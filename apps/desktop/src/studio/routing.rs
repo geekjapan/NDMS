@@ -43,80 +43,131 @@ pub(super) fn show(
     selected_track: Option<TrackId>,
     cue_output: Option<&str>,
     language: Language,
-    cv_readback: Option<crate::playback::cv_monitors::CvReadback<'_>>,
+    mut cards: super::ModularCards<'_>,
 ) -> StudioInput {
     let tr = |s: &'static str| language.text(s);
     let mut input = StudioInput::default();
     let strips = strips(session);
     let selected = selected_track.and_then(|id| strips.iter().find(|strip| strip.id == id));
-    theme::panel(PANEL, 10, 7).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(theme::strong(tr("Modular"), 16.0));
-            if !strips.is_empty() {
-                let picker = ui.label(theme::secondary(tr("Track")));
-                track_picker(ui, picker.id, &strips, selected, &mut input);
-            }
-            for (view, label) in [
-                (View::Global, tr("Routing graph")),
-                (
-                    View::Track,
+    let mut content = |editor: &mut RoutingEditor, ui: &mut Ui, input: &mut StudioInput| {
+        theme::panel(PANEL, 10, 7).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(theme::strong(tr("Modular"), 16.0));
+                if !strips.is_empty() {
+                    let picker = ui.label(theme::secondary(tr("Track")));
+                    track_picker(ui, picker.id, &strips, selected, input);
+                }
+                for (view, label) in [
+                    (View::Global, tr("Routing graph")),
+                    (
+                        View::Track,
+                        match language {
+                            Language::English => "Track diagram",
+                            Language::Japanese => "トラックの配線図",
+                        },
+                    ),
+                ] {
+                    if ui.selectable_label(editor.view == view, label).clicked() {
+                        editor.toggle(view);
+                    }
+                }
+                let toggle = if editor.detached {
                     match language {
-                        Language::English => "Track diagram",
-                        Language::Japanese => "トラックの配線図",
-                    },
-                ),
-            ] {
-                if ui.selectable_label(editor.view == view, label).clicked() {
-                    editor.toggle(view);
+                        Language::English => "Dock Modular",
+                        Language::Japanese => "Modular を戻す",
+                    }
+                } else {
+                    match language {
+                        Language::English => "Open Modular window",
+                        Language::Japanese => "Modular を別ウィンドウで開く",
+                    }
+                };
+                if ui.button(toggle).clicked() {
+                    editor.detached = !editor.detached;
+                    ui.ctx().request_repaint();
+                }
+            });
+        });
+
+        match editor.view {
+            View::Track => {
+                if let Some(strip) = selected {
+                    ui.push_id(("track-diagram", strip.id), |ui| {
+                        editor.show(
+                            ui,
+                            session,
+                            &strips,
+                            (selected_track, language),
+                            &mut cards,
+                            input,
+                        );
+                    });
+                } else {
+                    ui.label(theme::secondary(tr("Select a track to edit its routing.")));
                 }
             }
-        });
-    });
-
-    match editor.view {
-        View::Track => {
-            if let Some(strip) = selected {
-                ui.push_id(("track-diagram", strip.id), |ui| {
-                    editor.show(
-                        ui,
-                        session,
-                        &strips,
-                        (selected_track, language),
-                        cv_readback,
-                        &mut input,
-                    );
-                });
-            } else {
-                ui.label(theme::secondary(tr("Select a track to edit its routing.")));
+            View::Global => editor.show(
+                ui,
+                session,
+                &strips,
+                (selected_track, language),
+                &mut cards,
+                input,
+            ),
+            View::Routes => {
+                egui::ScrollArea::vertical()
+                    .id_salt("modular-routing")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if let Some(strip) = selected {
+                            ui.push_id(strip.id, |ui| {
+                                main_route(ui, session, strip, &strips, input);
+                                send_routes(ui, strip, &strips, input);
+                                sidechain_routes(ui, session, strip, input);
+                            });
+                        } else {
+                            ui.label(theme::secondary(tr("Select a track to edit its routing.")));
+                        }
+                        super::cv::show(ui, session, selected.map(|strip| strip.id), input);
+                        cue_routes(ui, session, selected, cue_output, input);
+                    });
             }
         }
-        View::Global => editor.show(
-            ui,
-            session,
-            &strips,
-            (selected_track, language),
-            cv_readback,
-            &mut input,
-        ),
-        View::Routes => {
-            egui::ScrollArea::vertical()
-                .id_salt("modular-routing")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if let Some(strip) = selected {
-                        ui.push_id(strip.id, |ui| {
-                            main_route(ui, session, strip, &strips, &mut input);
-                            send_routes(ui, strip, &strips, &mut input);
-                            sidechain_routes(ui, session, strip, &mut input);
-                        });
-                    } else {
-                        ui.label(theme::secondary(tr("Select a track to edit its routing.")));
-                    }
-                    super::cv::show(ui, session, selected.map(|strip| strip.id), &mut input);
-                    cue_routes(ui, session, selected, cue_output, &mut input);
-                });
+    };
+    if editor.detached {
+        let ctx = ui.ctx().clone();
+        ui.label(theme::secondary(tr("Modular")));
+        let key = ("modular-window", session.stamp().generation);
+        let mut open = true;
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of(key),
+            egui::ViewportBuilder::default()
+                .with_title("Modular · NDMS")
+                .with_inner_size([1000.0, 630.0])
+                .with_min_inner_size([440.0, 290.0]),
+            |ctx, class| {
+                if class == egui::ViewportClass::Embedded {
+                    egui::Window::new(tr("Modular"))
+                        .id(egui::Id::new(key))
+                        .default_size([780.0, 490.0])
+                        .min_size([440.0, 290.0])
+                        .open(&mut open)
+                        .show(ctx, |ui| content(editor, ui, &mut input));
+                } else if ctx.input(|input| input.viewport().close_requested()) {
+                    open = false;
+                } else {
+                    egui::CentralPanel::default().show(ctx, |ui| content(editor, ui, &mut input));
+                }
+            },
+        );
+        editor.detached &= open;
+        if !editor.detached {
+            ctx.request_repaint();
         }
+    } else {
+        content(editor, ui, &mut input);
     }
+    editor.show_scope_windows(ui.ctx(), session.stamp(), cards.cv_readback, language);
     input
 }
 

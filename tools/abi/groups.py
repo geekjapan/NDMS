@@ -4,6 +4,7 @@
 
 import argparse
 import json
+import mmap
 import os
 import platform
 import re
@@ -193,7 +194,24 @@ def managed_probe(source, group, assembly, digest, library, env):
     )
 
 
-def collect(source, library, original_managed, output, groups, base=None, *, no_editor_windows=False):
+def require_transparent_editors(library, env):
+    # Older binaries silently ignore the opt-in and would show a window.
+    paths = {library}
+    for key in ("NDMS_TEST_HOSTED_WORKER", "NDMS_TEST_MANAGED_STOCK_EDITOR",
+                "NDMS_TEST_VST3_GUI_WORKER", "NDMS_P29_STOCK_HOST"):
+        if env.get(key):
+            paths.add(Path(env[key]))
+    for path in paths:
+        if path.is_file() and path.stat().st_size:
+            with path.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                if data.find(b"NDMS_ABI_TRANSPARENT_EDITORS") >= 0:
+                    continue
+        raise ValueError(f"no transparent editor support in {path.name}")
+
+
+def collect(source, library, original_managed, output, groups, base=None, *, no_editor_windows=False, transparent_editors=False):
+    if no_editor_windows and transparent_editors:
+        raise ValueError("choose either no editor windows or transparent editors")
     if no_editor_windows and "hosted_rack_editor" in groups:
         raise ValueError("hosted_rack_editor requires visible editor windows")
     if platform.system() != "Darwin" or platform.machine() != "arm64":
@@ -275,6 +293,10 @@ def collect(source, library, original_managed, output, groups, base=None, *, no_
         CARGO_BUILD_JOBS="2",
     )
     env.pop("NDMS_ABI_NO_EDITOR_WINDOWS", None)
+    env.pop("NDMS_ABI_TRANSPARENT_EDITORS", None)
+    if transparent_editors:
+        require_transparent_editors(library, env)
+        env["NDMS_ABI_TRANSPARENT_EDITORS"] = "1"
     if no_editor_windows:
         env["NDMS_ABI_NO_EDITOR_WINDOWS"] = "1"
         env.pop("NDMS_TEST_MANAGED_STOCK_EDITOR", None)
@@ -317,6 +339,7 @@ def collect(source, library, original_managed, output, groups, base=None, *, no_
         "layouts": observed,
         "groups": traces,
         "no_editor_windows": no_editor_windows,
+        "transparent_editors": transparent_editors,
     }
     if base:
         if contract.sha256(base) != base_digest:
@@ -343,6 +366,10 @@ def main(argv=None):
         "--no-editor-windows", action="store_true",
         help="run only non-window checks in plugin_editor and managed_device_editor",
     )
+    parser.add_argument(
+        "--transparent-editors", action="store_true",
+        help="use transparent, mouse-ignoring AppKit windows with matching NDMS binaries",
+    )
     args = parser.parse_args(argv)
     try:
         print(
@@ -354,6 +381,7 @@ def main(argv=None):
                 args.group,
                 args.base_evidence.resolve() if args.base_evidence else None,
                 no_editor_windows=args.no_editor_windows,
+                transparent_editors=args.transparent_editors,
             )
         )
     except (OSError, ValueError, subprocess.SubprocessError) as error:

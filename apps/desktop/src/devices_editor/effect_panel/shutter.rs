@@ -70,23 +70,25 @@ fn small_view(value: &serde_json::Value) -> bool {
         .is_some_and(|view| view >= 0.5)
 }
 
-pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
-    let small = small_view(panel.card.value);
-    ui.set_width(ui.available_width().min(preferred_width(panel.card.value)));
-    ui.horizontal(|ui| {
-        for (selected, title, tip) in [
-            (true, "S", "Small Shutter view"),
-            (false, "L", "Large Shutter view"),
-        ] {
-            if ui
-                .selectable_label(selected == small, title)
-                .on_hover_text(tip)
-                .clicked()
-            {
-                panel.set(VIEW, f64::from(selected));
+pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, modular_small: Option<bool>) {
+    let small = modular_small.unwrap_or_else(|| small_view(panel.card.value));
+    ui.set_width(ui.available_width().min(if small { 260.0 } else { 700.0 }));
+    if modular_small.is_none() {
+        ui.horizontal(|ui| {
+            for (selected, title, tip) in [
+                (true, "S", "Small Shutter view"),
+                (false, "L", "Large Shutter view"),
+            ] {
+                if ui
+                    .selectable_label(selected == small, title)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    panel.set(VIEW, f64::from(selected));
+                }
             }
-        }
-    });
+        });
+    }
 
     let controls = Controls {
         track: (0..super::super::array(&panel.session.document().manifest()["tracks"]).len())
@@ -1150,6 +1152,7 @@ mod tests {
                         &params,
                         &mut Vec::new(),
                         Some((48_000.0, &observer)),
+                        None,
                     );
                     assert!(ui.min_rect().right() <= right + 1.0);
                 });

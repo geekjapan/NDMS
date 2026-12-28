@@ -243,6 +243,7 @@ pub(super) mod tests {
                         &params,
                         &mut Vec::new(),
                         observer.map(|observer| (48_000.0, observer)),
+                        None,
                     );
                     assert!(ui.min_rect().right() <= right + 1.0);
                 });

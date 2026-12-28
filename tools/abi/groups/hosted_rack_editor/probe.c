@@ -48,7 +48,10 @@ static pid_t opened(NotaEngine *engine, const char *label) {
 static void retired(NotaEngine *engine, pid_t pid, const char *label) {
     int changes = nota_engine_plugin_loads_service(engine);
     pid_t remaining = own_child();
-    if (changes == 1 && remaining == 0) return;
+    if (changes == 1 && remaining == 0) {
+        assert(nota_engine_plugin_loads_service(engine) == 0);
+        return;
+    }
     fprintf(stderr, "%s: removing target left worker %d, expected retirement of %d, changes %d\n",
         label, remaining, pid, changes);
     abort();

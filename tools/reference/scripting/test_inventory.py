@@ -73,6 +73,8 @@ class InventoryTest(unittest.TestCase):
     def test_rejects_changed_guards_and_duplicate_registrations(self):
         for file, before, after in (
             ("prelude.js", "operation === name", "true"),
+            ("prelude.js", "callUserTool(name, args", "reference(name, args"),
+            ("worker.rs", "reads, DESTROY_OPERATIONS, user_operations", "reads, DESTROY_OPERATIONS"),
             ("prelude.js", "name === 'get_session_selection'", "true"),
             ("prelude.js", "nota.get_theme_catalogue =", "nota.get_theme ="),
             ("worker.rs", "let local_run = state.borrow().local_run", "let local_run = true"),

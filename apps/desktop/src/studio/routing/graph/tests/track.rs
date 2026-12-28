@@ -237,3 +237,113 @@ fn track_diagram_names_new_midi_effect_controls_using_their_registered_kind() {
     assert_eq!(effects[0]["bypassed"], false);
     assert_eq!(effects[1]["bypassed"], true);
 }
+
+#[test]
+fn modular_card_size_and_position_survive_reopen_without_changing_detail() {
+    let root = tempfile::tempdir().unwrap();
+    let bundle = root.path().canonicalize().unwrap().join("Cards.nota");
+    let saved = ndms_storage::save_as(
+        &project(json!([{
+            "type": 0,
+            "name": "Track",
+            "devices": [{"builtinKind": 19, "name": "Shutter"}]
+        }])),
+        &bundle,
+    )
+    .unwrap();
+    let mut session = ProjectSession::new(saved);
+    let initial = session.document().manifest().clone();
+    let mut canvas = Surface::new(&session);
+    canvas.click(&session, "Track diagram");
+    canvas.frame(&session, vec![]);
+    assert_eq!(
+        canvas.node("Shutter · S").1.toggled(),
+        Some(accesskit::Toggled::True)
+    );
+    let small = canvas.bounds("Shutter");
+    canvas.click(&session, "Shutter · L");
+    canvas.frame(&session, vec![]);
+    assert!(canvas.bounds("Shutter").width() > small.width());
+    assert_eq!(canvas.node("Pattern").1.role(), accesskit::Role::Button);
+
+    canvas.click(&session, "Shutter · XS");
+    canvas.frame(&session, vec![]);
+    canvas.click(&session, "Parameters");
+    canvas.frame(&session, vec![]);
+    canvas.frame(&session, vec![]);
+    let control = canvas.node("Floor").0;
+    let edit = canvas.frame(
+        &session,
+        vec![super::egui::Event::AccessKitActionRequest(
+            accesskit::ActionRequest {
+                action: accesskit::Action::SetValue,
+                target: control,
+                data: Some(accesskit::ActionData::NumericValue(0.5)),
+            },
+        )],
+    );
+    assert_eq!(edit.commands.len(), 1);
+    session.apply(session.stamp(), &edit.commands).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["devices"][0]["params"][5],
+        0.5
+    );
+    session.undo(session.stamp()).unwrap();
+
+    canvas.frame(&session, vec![]);
+    let header = canvas.bounds("Shutter");
+    let from = header.left_center() + super::egui::vec2(20.0, 0.0);
+    assert!(
+        canvas
+            .drag(&session, from, from + super::egui::vec2(10.0, 28.0))
+            .is_empty()
+    );
+    let moved = canvas.bounds("Shutter");
+    assert!(moved.top() > header.top());
+    assert_eq!(session.document().manifest(), &initial);
+    canvas.studio.save_routing_layout(&session).unwrap();
+
+    let reopened = ProjectSession::new(super::ProjectDocument::open(&bundle).unwrap());
+    let mut canvas = Surface::new(&reopened);
+    canvas.click(&reopened, "Track diagram");
+    canvas.frame(&reopened, vec![]);
+    assert_eq!(
+        canvas.node("Shutter · XS").1.toggled(),
+        Some(accesskit::Toggled::True)
+    );
+    assert_eq!(canvas.bounds("Shutter"), moved);
+}
+
+#[test]
+fn modular_node_actions_duplicate_and_remove_through_session_history() {
+    let mut session = ProjectSession::new(project(json!([{
+        "type": 0,
+        "devices": [{"builtinKind": 4, "name": "Utility", "params": [3.0]}]
+    }])));
+    let original = session.document().manifest().clone();
+    let track = session.track_id(0).unwrap();
+    let id = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let mut canvas = Surface::new(&session);
+    canvas.click(&session, "Track diagram");
+    canvas.frame(&session, vec![]);
+    canvas.click(&session, "Actions Utility");
+    canvas.frame(&session, vec![]);
+    let duplicate = canvas.click(&session, "Duplicate");
+    session.apply(session.stamp(), &duplicate.commands).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["devices"][1]["params"][0],
+        3.0
+    );
+    assert_ne!(session.device_id(track, DeviceKind::Audio, 1), Some(id));
+    session.undo(session.stamp()).unwrap();
+    canvas.frame(&session, vec![]);
+
+    canvas.click(&session, "Actions Utility");
+    canvas.frame(&session, vec![]);
+    let remove = canvas.click(&session, "Remove");
+    session.apply(session.stamp(), &remove.commands).unwrap();
+    assert!(session.device_id(track, DeviceKind::Audio, 0).is_none());
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.device_id(track, DeviceKind::Audio, 0), Some(id));
+    assert_eq!(session.document().manifest(), &original);
+}

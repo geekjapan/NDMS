@@ -84,6 +84,10 @@ impl Entry {
         }
     }
 
+    pub(super) fn playable(&self) -> bool {
+        supported(&self.path) || is_midi(&self.path)
+    }
+
     pub(super) fn matches(&self, terms: &[&str], tags: &[String]) -> bool {
         let mut normalized_tags = None;
         terms.iter().all(|term| {
@@ -110,6 +114,7 @@ pub(super) fn supported(path: &Path) -> bool {
 
 pub(super) struct Scan {
     pub(super) files: Vec<Entry>,
+    pub(super) other_files: Vec<Entry>,
     pub(super) directories: Vec<PathBuf>,
     pub(super) unreadable: usize,
 }
@@ -123,6 +128,7 @@ pub(super) fn scan(root: &Path) -> io::Result<Scan> {
     }
     let root = root.to_owned();
     let mut files = Vec::new();
+    let mut other_files = Vec::new();
     let mut directories = Vec::new();
     let mut folders = vec![root.clone()];
     let mut unreadable = 0;
@@ -152,7 +158,7 @@ pub(super) fn scan(root: &Path) -> io::Result<Scan> {
             let path = item.path();
             if kind.is_dir() {
                 folders.push(path);
-            } else if kind.is_file() && (supported(&path) || is_midi(&path)) {
+            } else if kind.is_file() {
                 let detail = folder.strip_prefix(&root).unwrap_or(&folder);
                 let detail = if detail.as_os_str().is_empty() {
                     root.file_name()
@@ -162,7 +168,12 @@ pub(super) fn scan(root: &Path) -> io::Result<Scan> {
                 } else {
                     detail.display().to_string()
                 };
-                files.push(Entry::new(path, detail));
+                let entry = Entry::new(path, detail);
+                if entry.playable() {
+                    files.push(entry);
+                } else if !entry.name.starts_with('.') {
+                    other_files.push(entry);
+                }
             }
         }
     }
@@ -173,6 +184,7 @@ pub(super) fn scan(root: &Path) -> io::Result<Scan> {
     });
     Ok(Scan {
         files,
+        other_files,
         directories,
         unreadable,
     })

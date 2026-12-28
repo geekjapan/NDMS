@@ -138,7 +138,7 @@ impl Desktop {
 
     pub(super) fn menu_key(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let ctx = &ui.ctx().clone();
-        let language = self.settings.preview().language;
+        let translation = self.settings.preview().translation();
         let available = self.menu_key_available(ctx);
         let mut state = MenuKey::load(ctx);
         let before = ctx.memory(|memory| memory.focused());
@@ -158,15 +158,15 @@ impl Desktop {
                     .label(ctx, Shortcut::OpenMenu)
                     .as_str()
                 {
-                    "" => format!("{} · Alt", language.text("Open menu")),
-                    shortcut => format!("{} · Alt / {shortcut}", language.text("Open menu")),
+                    "" => format!("{} · Alt", translation.text("Open menu")),
+                    shortcut => format!("{} · Alt / {shortcut}", translation.text("Open menu")),
                 },
             );
         button.widget_info(|| {
             egui::WidgetInfo::labeled(
                 egui::WidgetType::Button,
                 button.enabled(),
-                language.text("Menu"),
+                translation.text("Menu"),
             )
         });
         let center = button.rect.center();
@@ -225,8 +225,8 @@ impl Desktop {
     ) {
         let ctx = &ui.ctx().clone();
         let grid_target = self.grid_target(ctx);
-        let language = self.settings.preview().language;
-        let tr = |s: &'static str| language.text(s);
+        let translation = self.settings.preview().translation();
+        let tr = |s: &'static str| translation.text(s);
         let before = actions.len();
         let file = ui.menu_button(tr("File"), |ui| self.file_menu(ui, actions));
         if initial_focus {
@@ -426,7 +426,7 @@ impl Desktop {
                 actions,
             );
         });
-        let help = help::menu(ui, language, actions, return_focus);
+        let help = help::menu(ui, &translation, actions, return_focus);
         let mut categories = [
             file.id,
             view.response.id,

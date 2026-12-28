@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::BTreeMap;
+
 use eframe::egui::{self, Button, ComboBox, RichText, ScrollArea, Ui};
 pub(crate) use ndms_session::pristine_instrument;
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
@@ -64,6 +66,27 @@ use compare::Compare;
 pub(crate) use compare::CompareEdit;
 use parameters::{AutomationEditor, parameter_groups, parameters};
 use racks::{RackInspector, rack_kind};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModularCardSize {
+    Xs,
+    Small,
+    Large,
+}
+
+impl ModularCardSize {
+    pub(crate) fn has_small(stage: DeviceKind, value: &Value) -> bool {
+        let card = |kind| builtin_kind(stage, value) == Some(kind);
+        if value["pluginId"].is_string() || card(-1) {
+            return true;
+        }
+        match stage {
+            DeviceKind::Audio => card(19),
+            DeviceKind::Midi => builtin_kind(stage, value).and_then(midi_kind).is_some(),
+            DeviceKind::Instrument => card(volt::KIND),
+        }
+    }
+}
 
 const EXTERNAL_MIDI_KIND: i32 = 19;
 
@@ -139,6 +162,8 @@ pub(crate) struct DeviceEditor {
     automation_support: Option<AutomationSupport>,
     automation: AutomationEditor,
     racks: RackInspector,
+    modular_racks: BTreeMap<DeviceId, RackInspector>,
+    modular_track: Option<(Stamp, TrackId)>,
     custom: custom::Inspector,
     #[cfg(any(
         target_os = "macos",
@@ -206,6 +231,13 @@ struct InstrumentValues {
     stamp: Stamp,
     track: Option<TrackId>,
     values: Option<Result<Vec<f32>, String>>,
+}
+
+struct CardLayout {
+    dock: Option<window::DockControls>,
+    in_window: bool,
+    volt_view: Option<(usize, bool)>,
+    modular_small: Option<bool>,
 }
 
 struct AutomationSupport {
@@ -447,6 +479,28 @@ impl DeviceEditor {
         let _ = approval;
     }
 
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    pub(crate) fn sync_hosted_loading(
+        &mut self,
+        ctx: &egui::Context,
+        session: Option<&ProjectSession>,
+        playback: &mut crate::playback::Playback,
+    ) {
+        let action = self.plugins.playback_load_action.take();
+        self.plugins.playback_loads = session.map_or_else(Default::default, |session| {
+            if let Some((stamp, track, device, action)) = action {
+                playback.hosted_load_action(ctx, session, stamp, track, device, action);
+            }
+            playback.hosted_load_status(session)
+        });
+    }
+
     pub(crate) fn poll_runtime_approval(&mut self) -> Option<HostedApproval> {
         #[cfg(any(
             target_os = "macos",
@@ -531,6 +585,9 @@ impl DeviceEditor {
         &mut self,
         ui: &mut egui::Ui,
         session: &ProjectSession,
+        lang: crate::settings::Language,
+        roots: impl FnOnce() -> crate::settings::plugin_scan::Roots,
+        log_dir: Option<std::path::PathBuf>,
     ) {
         #[cfg(any(
             target_os = "macos",
@@ -539,7 +596,19 @@ impl DeviceEditor {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         ))]
-        self.plugins.review_discovered_plugins(ui, session);
+        self.plugins
+            .review_discovered_plugins(ui, session, lang, roots, log_dir);
+    }
+
+    pub(crate) fn cancel_plugin_inventory(&mut self) {
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        self.plugins.cancel_plugin_inventory();
     }
 
     #[cfg(any(
@@ -1116,294 +1185,471 @@ impl DeviceEditor {
                     }
                 });
 
-                #[cfg(any(
-                    target_os = "macos",
-                    all(
-                        any(windows, target_os = "linux"),
-                        any(target_arch = "x86_64", target_arch = "aarch64")
-                    )
-                ))]
-                if plugins::supported(card) {
-                    self.plugins.show(ui, chain.session, chain.track, card);
-                    return;
-                }
-                if let Some(kind) = crate::custom_devices::kind(card.stage, card.value) {
-                    self.custom.show(
-                        ui,
-                        chain.session,
-                        crate::custom_devices::Device {
-                            track: chain.track,
-                            id: card.id,
-                            stage: card.stage,
-                        },
-                        kind,
-                        card.value["state"].is_string(),
-                        commands,
-                    );
-                    return;
-                }
-                if let Some(rack_kind) = rack_kind(card) {
-                    let plugins = if rack_kind == ndms_racks::RackKind::Audio {
-                        self.browser_plugin_catalog(chain.session.stamp().generation)
-                    } else {
-                        Vec::new()
-                    };
-                    if let Some(address) = self.racks.show(
-                        ui,
-                        chain,
-                        card,
-                        commands,
-                        racks::RackSurface {
-                            dock,
-                            meters: self.device_meters.as_ref(),
-                            drum_audition: !in_window,
-                            plugins: &plugins,
-                            plugin_visibility: &self.rack_plugin_visibility,
-                        },
-                    ) {
-                        self.open_child(ui.ctx(), card, chain, address);
-                    }
-                    return;
-                }
-                if external_midi(card) {
-                    show_external_midi(ui, card, chain, commands);
-                    return;
-                }
-                if let Some(reason) = unsupported(card) {
-                    ui.label(RichText::new(reason).color(WARNING).size(12.0));
-                    return;
-                }
-                if card.stage == DeviceKind::Audio
-                    && kind(card)
-                        .is_some_and(|kind| kind != 19 && DeviceKind::builtin_sidechain(kind))
-                {
-                    let label = ui.label(theme::secondary("Sidechain source"));
-                    commands.extend(sidechain::effect(
-                        ui,
-                        chain.session,
-                        chain.track,
-                        card.id,
-                        card.slot,
-                        card.value,
-                        (label.id, "Internal"),
-                    ));
-                }
-                if card.stage == DeviceKind::Instrument && kind(card) == Some(11) {
-                    let label = ui.label(theme::secondary("React source"));
-                    if let Some(change) = sidechain::picker(
-                        ui,
-                        chain.session,
-                        chain.track,
-                        sidechain::Route::track(card.value),
-                        (label.id, "No source"),
-                        true,
-                        false,
-                    ) {
-                        commands.push(Command::SetInstrumentSidechain {
-                            device: card.id,
-                            source: change.source,
-                            part: change.part,
-                        });
-                    }
-                }
+                self.card_body(
+                    ui,
+                    card,
+                    chain,
+                    commands,
+                    CardLayout {
+                        dock,
+                        in_window,
+                        volt_view,
+                        modular_small: None,
+                    },
+                );
+            });
+    }
+    pub(crate) fn refresh_modular(&mut self, session: &ProjectSession, track: TrackId) {
+        let stamp = session.stamp();
+        if self.modular_track != Some((stamp, track)) {
+            if self
+                .modular_track
+                .is_some_and(|(old, owner)| old.generation == stamp.generation && owner == track)
+            {
+                self.modular_racks
+                    .retain(|id, _| session.device_order().any(|device| device == *id));
+            } else {
+                self.modular_racks.clear();
+            }
+            self.modular_track = Some((stamp, track));
+        }
+        self.refresh(session, Some(track));
+    }
 
+    pub(crate) fn modular_card(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        (track, id, stage, slot): (TrackId, DeviceId, DeviceKind, usize),
+        language: Language,
+        (size, remove): (ModularCardSize, bool),
+        commands: &mut Vec<Command>,
+    ) {
+        let tracks = array(&session.document().manifest()["tracks"]);
+        let Some(node) = session
+            .track_index(track)
+            .and_then(|index| tracks.get(index))
+        else {
+            return;
+        };
+        let values = stage_values(node, stage);
+        let Some(value) = values
+            .get(slot)
+            .filter(|_| session.device_id(track, stage, slot) == Some(id))
+        else {
+            return;
+        };
+        let card = Card {
+            id,
+            stage,
+            slot,
+            value,
+        };
+        let chain = Chain {
+            session,
+            track,
+            tracks,
+            node,
+            len: values.len(),
+            language,
+        };
+        let rack = rack_kind(card).is_some();
+        if rack {
+            std::mem::swap(&mut self.racks, self.modular_racks.entry(id).or_default());
+            self.racks
+                .refresh(session.document(), session.stamp(), Some(card));
+        }
+        if remove {
+            self.remove_cards(chain, &[card], commands);
+        }
+        self.modular_body(ui, card, chain, size, commands);
+        if rack {
+            if ui.is_enabled() {
+                self.racks
+                    .show_confirmation(ui.ctx(), session, track, commands);
+            }
+            std::mem::swap(
+                &mut self.racks,
+                self.modular_racks.get_mut(&id).expect("rack exists"),
+            );
+        }
+    }
+
+    fn modular_body(
+        &mut self,
+        ui: &mut Ui,
+        card: Card<'_>,
+        chain: Chain<'_>,
+        size: ModularCardSize,
+        commands: &mut Vec<Command>,
+    ) {
+        let Card {
+            id, stage, value, ..
+        } = card;
+        let Chain { session, track, .. } = chain;
+        if size == ModularCardSize::Xs && !is_plugin(card) {
+            ui.collapsing("Parameters", |ui| {
                 let instrument = self
                     .instrument_values
                     .as_ref()
-                    .filter(|cached| {
-                        cached.stamp == chain.session.stamp() && cached.track == Some(chain.track)
-                    })
+                    .filter(|cached| cached.stamp == session.stamp() && cached.track == Some(track))
                     .and_then(|cached| cached.values.as_ref());
-                match parameters(card.stage, card.value, instrument) {
+                match parameters(stage, value, instrument) {
                     Ok(params) if !params.is_empty() => {
-                        ui.separator();
-                        if card.stage == DeviceKind::Audio {
-                            let live = self.device_meters.as_ref().and_then(|meters| {
-                                meters.effect(chain.session, chain.track, card.slot)
+                        parameter_groups(ui, &params, Some((card, chain, &[])), |index, value| {
+                            commands.push(Command::SetDeviceParameter {
+                                device: id,
+                                index,
+                                value,
                             });
-                            if let Some(request) =
-                                effect_panel::show(ui, card, chain.session, &params, commands, live)
-                            {
-                                self.effect_request = Some(EffectTarget {
-                                    stamp: chain.session.stamp(),
-                                    track: chain.track,
-                                    device: card.id,
-                                    slot: card.slot,
-                                    request,
-                                });
-                            }
-                        }
-                        let instrument_kind = (card.stage == DeviceKind::Instrument)
-                            .then(|| kind(card))
-                            .flatten();
-                        if instrument_kind == Some(grain::KIND) {
-                            if let Some(path) = self.grain.show(
-                                ui,
-                                card,
-                                chain,
-                                &params,
-                                self.device_meters.as_ref(),
-                                commands,
-                            ) {
-                                self.effect_request = Some(EffectTarget {
-                                    stamp: chain.session.stamp(),
-                                    track: chain.track,
-                                    device: card.id,
-                                    slot: card.slot,
-                                    request: EffectRequest::LoadGrain(path),
-                                });
-                            }
-                        } else if instrument_kind == Some(pendulum::KIND) {
-                            let (live, actions) =
-                                self.device_meters.as_ref().map_or((None, None), |meters| {
-                                    meters.pendulum(chain.session, chain.track)
-                                });
-                            pendulum::show(ui, card, chain, &params, commands, live, actions);
-                        } else if card.stage == DeviceKind::Instrument {
-                            let mut scope = [0.0; ndms_instruments::GRAIN_SCOPE_VALUES];
-                            let mut audio = [0.0; filter_graph::SPECTRUM_SAMPLES];
-                            let live = self.device_meters.as_ref().and_then(|meters| {
-                                meters.read(chain.session, chain.track, &mut scope, &mut audio)
-                            });
-                            match instrument_kind {
-                                Some(0) => synth::show(ui, card, chain, &params, commands, live),
-                                Some(1) => {
-                                    self.sampler.show(ui, card, chain, &params, commands, live)
-                                }
-                                Some(aurora::KIND) => {
-                                    self.aurora.show(ui, card, chain, &params, commands, live);
-                                }
-                                Some(volt::KIND) => {
-                                    volt::show(ui, card, chain, &params, commands, live, volt_view);
-                                }
-                                Some(2) => physical::show(ui, card, chain, &params, commands, live),
-                                Some(9) => operator::show(ui, card, chain, &params, commands, live),
-                                Some(rhythm::KIND) => {
-                                    if let Some(address) =
-                                        rhythm::show(ui, card, chain, &params, commands, live, dock)
-                                    {
-                                        self.open_child(ui.ctx(), card, chain, address);
-                                    }
-                                }
-                                Some(consort::KIND) => {
-                                    consort::show(ui, card, chain, &params, commands, live)
-                                }
-                                Some(flux::KIND) => flux::show(
-                                    ui,
-                                    card,
-                                    chain,
-                                    &params,
-                                    commands,
-                                    live.map(|(values, _, _)| values),
-                                ),
-                                Some(keys::KIND) => {
-                                    keys::show(ui, card, chain, &params, commands, live)
-                                }
-                                Some(mosaic::KIND) => self.mosaic.show(
-                                    ui,
-                                    card,
-                                    chain,
-                                    &params,
-                                    commands,
-                                    live.map_or(&[][..], |(scope, _, _)| scope),
-                                ),
-                                Some(18) => twin::show(ui, card, chain, &params, commands, live),
-                                _ => {}
-                            }
-                            if !matches!(
-                                instrument_kind,
-                                Some(0 | 1 | aurora::KIND | flux::KIND | volt::KIND)
-                            ) {
-                                let stamp = chain.session.stamp();
-                                envelope::show(
-                                    ui,
-                                    card,
-                                    stamp,
-                                    &params,
-                                    commands,
-                                    live.map_or(&[][..], |(values, _, _)| values),
-                                );
-                                if kind(card) != Some(9) {
-                                    filter_graph::show(
-                                        ui,
-                                        card,
-                                        stamp,
-                                        &params,
-                                        commands,
-                                        live.map(|(_, rate, audio)| (rate, audio)),
-                                    );
-                                }
-                            }
-                        }
-                        if let Some(midi) = (card.stage == DeviceKind::Midi)
-                            .then(|| kind(card).and_then(midi_kind))
-                            .flatten()
-                        {
-                            let live = self.device_meters.as_ref().and_then(|meters| {
-                                meters.midi_effect(chain.session, chain.track, card.slot)
-                            });
-                            midi_panel::show(ui, card, chain, midi, live, in_window, commands);
-                        }
-                        let automation_support =
-                            self.automation_support.as_ref().filter(|cached| {
-                                cached.stamp == chain.session.stamp() && cached.device == card.id
-                            });
-                        if let Some(support) = automation_support {
-                            match &support.parameters {
-                                Ok(eligible) => self.automation.show(
-                                    ui,
-                                    card,
-                                    &chain.node["automation"],
-                                    &params,
-                                    eligible,
-                                    commands,
-                                ),
-                                Err(error) => {
-                                    ui.collapsing("Automation", |ui| {
-                                        ui.label(RichText::new(error).color(WARNING).size(12.0));
-                                    });
-                                }
-                            }
-                        }
-                        if card.stage != DeviceKind::Midi
-                            && !(card.stage == DeviceKind::Audio && kind(card) == Some(19))
-                            && !matches!(
-                                instrument_kind,
-                                Some(
-                                    0 | 1
-                                        | grain::KIND
-                                        | pendulum::KIND
-                                        | aurora::KIND
-                                        | flux::KIND
-                                        | volt::KIND
-                                )
-                            )
-                        {
-                            let automation = automation_support
-                                .and_then(|support| support.parameters.as_ref().ok())
-                                .map(|eligible| (card, chain, eligible.as_slice()))
-                                .or_else(|| {
-                                    (card.stage == DeviceKind::Instrument).then_some((
-                                        card,
-                                        chain,
-                                        &[][..],
-                                    ))
-                                });
-                            parameter_groups(ui, &params, automation, |index, value| {
-                                commands.push(Command::SetDeviceParameter {
-                                    device: card.id,
-                                    index,
-                                    value,
-                                });
-                            });
-                        }
+                        })
                     }
-                    Ok(_) => {}
-                    Err(reason) => {
-                        ui.label(RichText::new(reason).color(WARNING).size(12.0));
+                    Ok(_) => {
+                        ui.label(theme::secondary("No built-in parameters"));
+                    }
+                    Err(error) => {
+                        ui.label(error);
                     }
                 }
             });
+            return;
+        }
+        let small = size != ModularCardSize::Large;
+        let volt_view = (stage == DeviceKind::Instrument && kind(card) == Some(volt::KIND))
+            .then(|| {
+                window::controls::instrument_view(
+                    volt::KIND,
+                    self.instrument_values
+                        .as_ref()?
+                        .values
+                        .as_ref()?
+                        .as_ref()
+                        .ok()
+                        .map(Vec::as_slice),
+                )
+            })
+            .flatten()
+            .map(|(index, _)| (index, small));
+        self.card_body(
+            ui,
+            card,
+            chain,
+            commands,
+            CardLayout {
+                dock: None,
+                in_window: false,
+                volt_view,
+                modular_small: Some(small),
+            },
+        );
+    }
+
+    fn card_body(
+        &mut self,
+        ui: &mut Ui,
+        card: Card<'_>,
+        chain: Chain<'_>,
+        commands: &mut Vec<Command>,
+        CardLayout {
+            dock,
+            in_window,
+            volt_view,
+            modular_small,
+        }: CardLayout,
+    ) {
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        if plugins::supported(card) {
+            self.plugins
+                .show(ui, chain.session, chain.track, card, modular_small);
+            return;
+        }
+        if let Some(kind) = crate::custom_devices::kind(card.stage, card.value) {
+            self.custom.show(
+                ui,
+                chain.session,
+                crate::custom_devices::Device {
+                    track: chain.track,
+                    id: card.id,
+                    stage: card.stage,
+                },
+                kind,
+                card.value["state"].is_string(),
+                commands,
+            );
+            return;
+        }
+        if let Some(rack_kind) = rack_kind(card) {
+            let plugins = if rack_kind == ndms_racks::RackKind::Audio {
+                self.browser_plugin_catalog(chain.session.stamp().generation)
+            } else {
+                Vec::new()
+            };
+            if let Some(address) = self.racks.show(
+                ui,
+                chain,
+                card,
+                commands,
+                racks::RackSurface {
+                    dock,
+                    meters: self.device_meters.as_ref(),
+                    drum_audition: !in_window,
+                    plugins: &plugins,
+                    plugin_visibility: &self.rack_plugin_visibility,
+                },
+            ) {
+                self.open_child(ui.ctx(), card, chain, address);
+            }
+            return;
+        }
+        if external_midi(card) {
+            show_external_midi(ui, card, chain, commands);
+            return;
+        }
+        if let Some(reason) = unsupported(card) {
+            ui.label(RichText::new(reason).color(WARNING).size(12.0));
+            return;
+        }
+        if card.stage == DeviceKind::Audio
+            && kind(card).is_some_and(|kind| kind != 19 && DeviceKind::builtin_sidechain(kind))
+        {
+            let label = ui.label(theme::secondary("Sidechain source"));
+            commands.extend(sidechain::effect(
+                ui,
+                chain.session,
+                chain.track,
+                card.id,
+                card.slot,
+                card.value,
+                (label.id, "Internal"),
+            ));
+        }
+        if card.stage == DeviceKind::Instrument && kind(card) == Some(11) {
+            let label = ui.label(theme::secondary("React source"));
+            if let Some(change) = sidechain::picker(
+                ui,
+                chain.session,
+                chain.track,
+                sidechain::Route::track(card.value),
+                (label.id, "No source"),
+                true,
+                false,
+            ) {
+                commands.push(Command::SetInstrumentSidechain {
+                    device: card.id,
+                    source: change.source,
+                    part: change.part,
+                });
+            }
+        }
+
+        let instrument = self
+            .instrument_values
+            .as_ref()
+            .filter(|cached| {
+                cached.stamp == chain.session.stamp() && cached.track == Some(chain.track)
+            })
+            .and_then(|cached| cached.values.as_ref());
+        match parameters(card.stage, card.value, instrument) {
+            Ok(params) if !params.is_empty() => {
+                ui.separator();
+                if card.stage == DeviceKind::Audio {
+                    let live = self
+                        .device_meters
+                        .as_ref()
+                        .and_then(|meters| meters.effect(chain.session, chain.track, card.slot));
+                    if let Some(request) = effect_panel::show(
+                        ui,
+                        card,
+                        chain.session,
+                        &params,
+                        commands,
+                        live,
+                        modular_small,
+                    ) {
+                        self.effect_request = Some(EffectTarget {
+                            stamp: chain.session.stamp(),
+                            track: chain.track,
+                            device: card.id,
+                            slot: card.slot,
+                            request,
+                        });
+                    }
+                }
+                let instrument_kind = (card.stage == DeviceKind::Instrument)
+                    .then(|| kind(card))
+                    .flatten();
+                if instrument_kind == Some(grain::KIND) {
+                    if let Some(path) = self.grain.show(
+                        ui,
+                        card,
+                        chain,
+                        &params,
+                        self.device_meters.as_ref(),
+                        commands,
+                    ) {
+                        self.effect_request = Some(EffectTarget {
+                            stamp: chain.session.stamp(),
+                            track: chain.track,
+                            device: card.id,
+                            slot: card.slot,
+                            request: EffectRequest::LoadGrain(path),
+                        });
+                    }
+                } else if instrument_kind == Some(pendulum::KIND) {
+                    let (live, actions) =
+                        self.device_meters.as_ref().map_or((None, None), |meters| {
+                            meters.pendulum(chain.session, chain.track)
+                        });
+                    pendulum::show(ui, card, chain, &params, commands, live, actions);
+                } else if card.stage == DeviceKind::Instrument {
+                    let mut scope = [0.0; ndms_instruments::GRAIN_SCOPE_VALUES];
+                    let mut audio = [0.0; filter_graph::SPECTRUM_SAMPLES];
+                    let live = self.device_meters.as_ref().and_then(|meters| {
+                        meters.read(chain.session, chain.track, &mut scope, &mut audio)
+                    });
+                    match instrument_kind {
+                        Some(0) => synth::show(ui, card, chain, &params, commands, live),
+                        Some(1) => self.sampler.show(ui, card, chain, &params, commands, live),
+                        Some(aurora::KIND) => {
+                            self.aurora.show(ui, card, chain, &params, commands, live);
+                        }
+                        Some(volt::KIND) => {
+                            volt::show(ui, card, chain, &params, commands, live, volt_view);
+                        }
+                        Some(2) => physical::show(ui, card, chain, &params, commands, live),
+                        Some(9) => operator::show(ui, card, chain, &params, commands, live),
+                        Some(rhythm::KIND) => {
+                            if let Some(address) =
+                                rhythm::show(ui, card, chain, &params, commands, live, dock)
+                            {
+                                self.open_child(ui.ctx(), card, chain, address);
+                            }
+                        }
+                        Some(consort::KIND) => {
+                            consort::show(ui, card, chain, &params, commands, live)
+                        }
+                        Some(flux::KIND) => flux::show(
+                            ui,
+                            card,
+                            chain,
+                            &params,
+                            commands,
+                            live.map(|(values, _, _)| values),
+                        ),
+                        Some(keys::KIND) => keys::show(ui, card, chain, &params, commands, live),
+                        Some(mosaic::KIND) => self.mosaic.show(
+                            ui,
+                            card,
+                            chain,
+                            &params,
+                            commands,
+                            live.map_or(&[][..], |(scope, _, _)| scope),
+                        ),
+                        Some(18) => twin::show(ui, card, chain, &params, commands, live),
+                        _ => {}
+                    }
+                    if !matches!(
+                        instrument_kind,
+                        Some(0 | 1 | aurora::KIND | flux::KIND | volt::KIND)
+                    ) {
+                        let stamp = chain.session.stamp();
+                        envelope::show(
+                            ui,
+                            card,
+                            stamp,
+                            &params,
+                            commands,
+                            live.map_or(&[][..], |(values, _, _)| values),
+                        );
+                        if kind(card) != Some(9) {
+                            filter_graph::show(
+                                ui,
+                                card,
+                                stamp,
+                                &params,
+                                commands,
+                                live.map(|(_, rate, audio)| (rate, audio)),
+                            );
+                        }
+                    }
+                }
+                if let Some(midi) = (card.stage == DeviceKind::Midi)
+                    .then(|| kind(card).and_then(midi_kind))
+                    .flatten()
+                {
+                    let live = self.device_meters.as_ref().and_then(|meters| {
+                        meters.midi_effect(chain.session, chain.track, card.slot)
+                    });
+                    midi_panel::show(
+                        ui,
+                        card,
+                        chain,
+                        midi,
+                        live,
+                        (in_window, modular_small),
+                        commands,
+                    );
+                }
+                let automation_support = self.automation_support.as_ref().filter(|cached| {
+                    cached.stamp == chain.session.stamp() && cached.device == card.id
+                });
+                if let Some(support) = automation_support {
+                    match &support.parameters {
+                        Ok(eligible) => self.automation.show(
+                            ui,
+                            card,
+                            &chain.node["automation"],
+                            &params,
+                            eligible,
+                            commands,
+                        ),
+                        Err(error) => {
+                            ui.collapsing("Automation", |ui| {
+                                ui.label(RichText::new(error).color(WARNING).size(12.0));
+                            });
+                        }
+                    }
+                }
+                if card.stage != DeviceKind::Midi
+                    && !(card.stage == DeviceKind::Audio && kind(card) == Some(19))
+                    && !matches!(
+                        instrument_kind,
+                        Some(
+                            0 | 1
+                                | grain::KIND
+                                | pendulum::KIND
+                                | aurora::KIND
+                                | flux::KIND
+                                | volt::KIND
+                        )
+                    )
+                {
+                    let automation = automation_support
+                        .and_then(|support| support.parameters.as_ref().ok())
+                        .map(|eligible| (card, chain, eligible.as_slice()))
+                        .or_else(|| {
+                            (card.stage == DeviceKind::Instrument).then_some((card, chain, &[][..]))
+                        });
+                    parameter_groups(ui, &params, automation, |index, value| {
+                        commands.push(Command::SetDeviceParameter {
+                            device: card.id,
+                            index,
+                            value,
+                        });
+                    });
+                }
+            }
+            Ok(_) => {}
+            Err(reason) => {
+                ui.label(RichText::new(reason).color(WARNING).size(12.0));
+            }
+        }
     }
 }
 

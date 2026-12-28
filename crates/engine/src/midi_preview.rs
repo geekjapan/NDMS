@@ -41,6 +41,13 @@ pub(crate) struct MidiSchedule {
 }
 
 impl MidiPreview {
+    pub(crate) fn midi_schedule(&self) -> Option<&MidiSchedule> {
+        match &self.edit {
+            PreviewEdit::Midi(schedule) => Some(schedule),
+            _ => None,
+        }
+    }
+
     pub fn prepare(document: &ProjectDocument, sample_rate: f64) -> Result<Self, RenderError> {
         let tempo = TempoMap::from_manifest(document.manifest())?;
         Self::prepare_at_tempo(document, sample_rate, &tempo)

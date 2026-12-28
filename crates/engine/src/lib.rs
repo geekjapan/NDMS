@@ -115,8 +115,9 @@ type HostedInserts = ();
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 pub use hosted::{
-    HostedInsertError, HostedNode, HostedOfflineRenderer, HostedTelemetry, PreparedHostedInsert,
-    PreparedOfflineHostedInsert, PreparedOfflineRackEffect, PreparedOfflineRackInstrument,
+    HostedContinuation, HostedInsertError, HostedNode, HostedOfflineRenderer, HostedTelemetry,
+    PreparedHostedInsert, PreparedOfflineHostedInsert, PreparedOfflineRackEffect,
+    PreparedOfflineRackInstrument,
 };
 use instrument::{MidiRender, PlayedInstrument, SessionClip};
 use ndms_instruments::InstrumentError;

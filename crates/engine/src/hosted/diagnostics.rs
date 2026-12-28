@@ -139,6 +139,717 @@ mod tests {
     }
 
     #[test]
+    fn hosted_attach_releases_rolled_back_midi_preview_on_the_continued_worker() {
+        use crate::{MidiPreview, Renderer, StreamingPolicy};
+        use ndms_plugins::{ParameterTiming, PluginDescriptor, PluginId, PluginInfo};
+        use ndms_project::ProjectDocument;
+        use serde_json::json;
+
+        const RATE: u32 = 48_000;
+        let id = PluginId::Vst2(42);
+        let track = json!({"type":1,"instrument":{"kind":-1,"pluginId":id.to_string()}});
+        let mut loading = track.clone();
+        loading["instrument"]["bypassed"] = true.into();
+        let original = ProjectDocument::new()
+            .with_manifest(json!({"formatVersion":39,"tempo":120,"tracks":[track,loading]}))
+            .unwrap();
+        let mut preview = original.manifest().clone();
+        preview["tracks"][0]["midiClips"] = json!([{
+            "startBeat":0,"lengthBeats":2,"active":true,
+            "notes":[{"pitch":60,"start":0,"length":1,"velocity":1.0}],
+            "controllers":[{"ctl":64,"beats":[0,1],"values":[1,0]}]
+        }]);
+        let preview = original.clone().with_manifest(preview).unwrap();
+        let mut preview = MidiPreview::prepare(&preview, f64::from(RATE)).unwrap();
+
+        let prepare = |document, hosts| {
+            Renderer::prepare_hosted(
+                document,
+                RATE,
+                hosts,
+                &Default::default(),
+                StreamingPolicy::Memory,
+                [],
+            )
+            .unwrap()
+        };
+        let owner = EffectId {
+            node: NodeId::Track(0),
+            slot: None,
+        };
+        let (mut hosts, worker) = instrument(RATE).unwrap();
+        let identity = Arc::new(());
+        hosts.processors.get_mut(&owner).unwrap().identity = Some(identity.clone());
+        let mut previous = prepare(&original, hosts);
+        assert!(previous.swap_midi_preview(&mut preview));
+        let mut frames = [[0.0; 2]; BLOCK_FRAMES];
+        previous.process(&mut frames);
+        let started = worker.blocks().unwrap();
+        assert!(started[0].iter().any(|event| event.data == [0x90, 60, 127]));
+        assert!(started[0].iter().any(|event| event.data == [0xb0, 64, 127]));
+
+        let continuation = super::super::HostedContinuation {
+            binding: super::super::Binding {
+                insert: owner,
+                plugin: id,
+                rate: f64::from(RATE),
+                latency: BLOCK_FRAMES,
+            },
+            info: Arc::new(PluginInfo {
+                descriptor: PluginDescriptor {
+                    instrument: true,
+                    id,
+                    name: "Synthetic instrument".into(),
+                    vendor: None,
+                    category: None,
+                    version: 1,
+                },
+                sample_rate: f64::from(RATE),
+                latency_frames: 0,
+                parameter_timing: ParameterTiming::SampleOffset,
+                supports_offline_info: false,
+                instrument: true,
+                parameters: vec![],
+            }),
+            identity,
+        };
+        let mut loaded = original.manifest().clone();
+        loaded["tracks"][1]["instrument"]["bypassed"] = false.into();
+        let loaded = original.with_manifest(loaded).unwrap();
+        let mut hosts =
+            HostedInserts::bind(&loaded, f64::from(RATE), vec![continuation.prepare()]).unwrap();
+        let (new_host, new_worker) = processor(RATE).unwrap();
+        hosts.processors.insert(
+            EffectId {
+                node: NodeId::Track(1),
+                slot: None,
+            },
+            new_host,
+        );
+        let mut next = prepare(&loaded, hosts);
+
+        assert!(next.can_continue_hosted_attach_from(&previous, Some(&preview)));
+        assert!(previous.swap_midi_preview(&mut preview));
+        assert!(next.continue_hosted_attach_from(&mut previous, true));
+        next.process(&mut frames);
+
+        let released = worker.blocks().unwrap();
+        let messages: Vec<_> = released[1].iter().map(|event| event.data).collect();
+        assert_eq!(messages, [[0xb0, 64, 0], [0x80, 60, 0], [0xb0, 123, 0]]);
+        assert_eq!(new_worker.blocks().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn hosted_attach_continues_held_notes_without_restarting_the_worker() {
+        use crate::{Renderer, StreamingPolicy};
+        use ndms_plugins::{ParameterTiming, PluginDescriptor, PluginId, PluginInfo};
+        use ndms_project::ProjectDocument;
+        use serde_json::json;
+
+        const RATE: u32 = 48_000;
+        let id = PluginId::Vst2(42);
+        let effect_id = PluginId::Vst2(43);
+        let note = json!({"pitch":60,"start":0,"length":0.004,"velocity":1.0});
+        let installed = json!({
+            "type":1,
+            "instrument":{"kind":-1,"pluginId":id.to_string()},
+            "midiClips":[{"startBeat":0,"lengthBeats":2,"active":true,"notes":[note.clone()]}],
+            "sessionSlots":[{"scene":0,"lengthBeats":1,"notes":[note]}],
+        });
+        let mut pending = installed.clone();
+        pending["instrument"]["bypassed"] = true.into();
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"tempo":120,
+                "tracks":[installed.clone(),pending],
+                "master":{"devices":[{"builtinKind":-1,"pluginId":effect_id.to_string()}]},
+                "session":{"launchQuantBeats":0,"scenes":[{"name":"Synthetic"}]},
+            }))
+            .unwrap();
+        let mut loaded = doc.manifest().clone();
+        loaded["tracks"][1] = installed;
+        let loaded = doc.with_manifest(loaded).unwrap();
+
+        for session in [false, true] {
+            let prepared = |doc, hosts| {
+                Renderer::prepare_hosted(
+                    doc,
+                    RATE,
+                    hosts,
+                    &Default::default(),
+                    StreamingPolicy::Memory,
+                    [],
+                )
+                .unwrap()
+            };
+            let owner = EffectId {
+                node: NodeId::Track(0),
+                slot: None,
+            };
+            let effect = EffectId {
+                node: NodeId::Master,
+                slot: Some(0),
+            };
+            let (mut old_hosts, old_worker) = instrument(RATE).unwrap();
+            let (mut old_effect, effect_worker) = processor(RATE).unwrap();
+            old_effect.midi = None;
+            let effect_identity = Arc::new(());
+            old_effect.identity = Some(effect_identity.clone());
+            old_hosts.processors.insert(effect, old_effect);
+            let identity = Arc::new(());
+            old_hosts.processors.get_mut(&owner).unwrap().identity = Some(identity.clone());
+            let mut old = prepared(&doc, old_hosts);
+            if session {
+                for track in 0..2 {
+                    old.queue_slot_immediate(track, 0).unwrap();
+                }
+            }
+            old.process(&mut [[0.0; 2]; 80]);
+            assert!(
+                old_worker.blocks().unwrap()[0]
+                    .iter()
+                    .any(|event| event.data == [0x90, 60, 127])
+            );
+
+            let continuation = super::super::HostedContinuation {
+                binding: super::super::Binding {
+                    insert: owner,
+                    plugin: id,
+                    rate: f64::from(RATE),
+                    latency: BLOCK_FRAMES,
+                },
+                info: Arc::new(PluginInfo {
+                    descriptor: PluginDescriptor {
+                        instrument: true,
+                        id,
+                        name: "Synthetic instrument".into(),
+                        vendor: None,
+                        category: None,
+                        version: 1,
+                    },
+                    sample_rate: f64::from(RATE),
+                    latency_frames: 0,
+                    parameter_timing: ParameterTiming::SampleOffset,
+                    supports_offline_info: false,
+                    instrument: true,
+                    parameters: vec![],
+                }),
+                identity,
+            };
+            let mut effect_info = (*continuation.info).clone();
+            effect_info.instrument = false;
+            effect_info.descriptor.instrument = false;
+            effect_info.descriptor.id = effect_id;
+            let existing_effect = super::super::HostedContinuation {
+                binding: super::super::Binding {
+                    insert: effect,
+                    plugin: effect_id,
+                    rate: f64::from(RATE),
+                    latency: BLOCK_FRAMES,
+                },
+                info: Arc::new(effect_info),
+                identity: effect_identity,
+            };
+            let mut next_hosts = HostedInserts::bind(
+                &loaded,
+                f64::from(RATE),
+                vec![continuation.prepare(), existing_effect.prepare()],
+            )
+            .unwrap();
+            let (new_host, new_worker) = processor(RATE).unwrap();
+            next_hosts.processors.insert(
+                EffectId {
+                    node: NodeId::Track(1),
+                    slot: None,
+                },
+                new_host,
+            );
+            let mut next = prepared(&loaded, next_hosts);
+            assert!(next.continue_hosted_attach_from(&mut old, true));
+            assert_eq!(next.position(), 80);
+            assert_eq!(next.active_slot(0), session.then_some(0));
+            next.process(&mut [[0.0; 2]; 128]);
+            assert_eq!(effect_worker.blocks().unwrap().len(), 3);
+            let old_blocks = old_worker.blocks().unwrap();
+            assert_eq!(
+                old_blocks.len(),
+                3,
+                "the original worker stopped receiving blocks"
+            );
+            assert_eq!(old_blocks[1][0].frame_offset, 32);
+            let is_note = |data: &[u8; 3]| matches!(data[0] & 0xf0, 0x80 | 0x90);
+            assert!(
+                old_blocks
+                    .iter()
+                    .flatten()
+                    .map(|event| event.data)
+                    .filter(is_note)
+                    .eq([[0x90, 60, 127], [0x80, 60, 0],])
+            );
+            assert!(
+                old_blocks[1..]
+                    .iter()
+                    .flatten()
+                    .all(|event| event.data != [0xb0, 123, 0])
+            );
+            let new_blocks = new_worker.blocks().unwrap();
+            assert!(
+                new_blocks
+                    .iter()
+                    .flatten()
+                    .map(|event| event.data)
+                    .filter(is_note)
+                    .eq([[0x90, 60, 127], [0x80, 60, 0],])
+            );
+        }
+    }
+
+    #[test]
+    fn hosted_attach_replays_only_keys_still_held_on_the_loading_track() {
+        use crate::{LiveMidiEvent, Renderer, StreamingPolicy};
+        use ndms_project::ProjectDocument;
+        use serde_json::json;
+
+        const RATE: u32 = 48_000;
+        let mut track = json!({"type":1,"instrument":{"kind":-1,"pluginId":"vst2:42"}});
+        let receiver = json!({"type":1,"instrument":{"kind":0},"midiFrom":0});
+        let loaded = ProjectDocument::new()
+            .with_manifest(
+                json!({"formatVersion":39,"tempo":120,"tracks":[track.clone(),receiver.clone()]}),
+            )
+            .unwrap();
+        track["instrument"]["bypassed"] = true.into();
+        let loading = loaded
+            .with_manifest(json!({"formatVersion":39,"tempo":120,"tracks":[track,receiver]}))
+            .unwrap();
+        let prepare = |doc, hosts| {
+            Renderer::prepare_hosted(
+                doc,
+                RATE,
+                hosts,
+                &Default::default(),
+                StreamingPolicy::Memory,
+                [],
+            )
+            .unwrap()
+        };
+        let mut previous = prepare(&loading, HostedInserts::default());
+        let previous_notes = previous.observe_instruments().unwrap().unwrap();
+        let press = |note_id, pitch, channel| {
+            LiveMidiEvent::new(Event {
+                channel,
+                ..event(
+                    0,
+                    MidiEventKind::NoteOn {
+                        note_id,
+                        pitch,
+                        velocity: 1.0,
+                    },
+                )
+            })
+            .at_graph_revision(3)
+        };
+        let release = |note_id, pitch, channel| {
+            LiveMidiEvent::new(Event {
+                channel,
+                ..event(
+                    0,
+                    MidiEventKind::NoteOff {
+                        note_id,
+                        pitch,
+                        velocity: 0,
+                    },
+                )
+            })
+            .at_graph_revision(3)
+        };
+        let held = 1 << 63;
+        previous
+            .queue_live_midi(&[
+                press(held, 60, 1),
+                press(held + 1, 61, 2),
+                press(held, 60, 2),
+                press(held + 2, 62, 3),
+                press(held + 3, 63, 4),
+                LiveMidiEvent::new(Event {
+                    channel: 1,
+                    ..event(
+                        0,
+                        MidiEventKind::PolyPressure {
+                            pitch: 60,
+                            value: 73,
+                        },
+                    )
+                }),
+            ])
+            .unwrap();
+        let mut block = [[0.0; 2]; BLOCK_FRAMES];
+        previous.process_live_preview(&mut block, None);
+        previous
+            .queue_live_midi(&[release(held + 1, 61, 2), release(held, 60, 2)])
+            .unwrap();
+        previous.process_live_preview(&mut block, None);
+        assert_eq!(previous_notes.sounding_notes(0), Some([0, 0]));
+        assert_eq!(
+            previous_notes.sounding_notes(1),
+            Some([(1 << 60) | (1 << 62) | (1 << 63), 0])
+        );
+        previous
+            .queue_live_midi(&[release(held + 2, 62, 3)])
+            .unwrap();
+
+        let (hosts, trace) = instrument(RATE).unwrap();
+        let mut next = prepare(&loaded, hosts);
+        let next_notes = next.observe_instruments().unwrap().unwrap();
+        assert!(next.continue_hosted_attach_from(&mut previous, false));
+        next.queue_live_midi(&[release(held + 3, 63, 4)]).unwrap();
+        next.process_live_preview(&mut block, None);
+        next.process_live_preview(&mut block, None);
+        assert_eq!(
+            next.continued_live_release(release(held, 60, 1), 3),
+            Some(true)
+        );
+        next.queue_live_midi(&[release(held, 60, 1)]).unwrap();
+        next.process_live_preview(&mut block, None);
+        assert_eq!(next.continued_live_release(release(held, 60, 1), 3), None);
+        assert_eq!(next_notes.sounding_notes(1), Some([0, 0]));
+        let blocks = trace.blocks().unwrap();
+        assert_eq!(blocks.len(), 3);
+        assert!(
+            blocks[0]
+                .iter()
+                .map(|e| e.data)
+                .eq([[0x91, 60, 127], [0xa1, 60, 73]])
+        );
+        assert!(blocks[1].is_empty());
+        assert!(blocks[2].iter().map(|e| e.data).eq([[0x81, 60, 0]]));
+    }
+
+    #[test]
+    fn hosted_attach_keeps_prepared_midi_effect_readers_live() {
+        use crate::{LiveMidiEvent, Renderer, StreamingPolicy};
+        use ndms_project::ProjectDocument;
+        use serde_json::json;
+
+        const RATE: u32 = 48_000;
+        let master = EffectId {
+            node: NodeId::Master,
+            slot: Some(0),
+        };
+        let prepare = |doc: &ProjectDocument, hosts| {
+            Renderer::prepare_hosted(
+                doc,
+                RATE,
+                hosts,
+                &Default::default(),
+                StreamingPolicy::Memory,
+                [],
+            )
+            .unwrap()
+        };
+        let play = |renderer: &mut Renderer, pitch| {
+            renderer
+                .queue_live_midi(&[LiveMidiEvent::new(event(
+                    0,
+                    MidiEventKind::NoteOn {
+                        note_id: (1 << 63) + u64::from(pitch),
+                        pitch,
+                        velocity: 1.0,
+                    },
+                ))])
+                .unwrap();
+            renderer.process_live_preview(&mut [[0.0; 2]; BLOCK_FRAMES], None);
+        };
+
+        for attach_instrument in [false, true] {
+            let mut manifest = json!({
+                "formatVersion":39,"tempo":120,
+                "tracks":[{
+                    "type":1,"instrument":{"kind":0},
+                    "midiEffects":[{"kind":5},{"kind":0}]
+                }]
+            });
+            if attach_instrument {
+                manifest["tracks"][0]["instrument"] =
+                    json!({"kind":-1,"pluginId":"vst2:42","bypassed":true});
+            } else {
+                manifest["master"] = json!({
+                    "devices":[{"builtinKind":-1,"pluginId":"vst2:42","bypassed":true}]
+                });
+            }
+            let loading = ProjectDocument::new()
+                .with_manifest(manifest.clone())
+                .unwrap();
+            let mut previous = prepare(&loading, HostedInserts::default());
+            let previous_readers = previous.observe_midi_effects();
+            play(&mut previous, 60);
+            let mut scope = [0.0; 36];
+            assert_eq!(previous_readers[0].observer.last_in(), 60);
+            assert_eq!(previous_readers[1].observer.scope(&mut scope), 5);
+            assert_eq!(scope[2], 1.0);
+
+            let hosts = if attach_instrument {
+                manifest["tracks"][0]["instrument"]["bypassed"] = false.into();
+                instrument(RATE).unwrap().0
+            } else {
+                manifest["master"]["devices"][0]["bypassed"] = false.into();
+                let (mut effect, _) = processor(RATE).unwrap();
+                effect.midi = None;
+                let mut hosts = HostedInserts::default();
+                hosts.processors.insert(master, effect);
+                hosts
+            };
+            let loaded = loading.with_manifest(manifest).unwrap();
+            let mut next = prepare(&loaded, hosts);
+            let next_readers = next.observe_midi_effects();
+            assert!(next.continue_hosted_attach_from(&mut previous, false));
+            assert_eq!(
+                next_readers[0].observer.last_in(),
+                60,
+                "attach instrument {attach_instrument}"
+            );
+            assert_eq!(next_readers[1].observer.scope(&mut scope), 5);
+            assert_eq!(scope[2], 1.0);
+            play(&mut next, 64);
+            assert_eq!(next_readers[0].observer.last_in(), 64);
+            assert_eq!(next_readers[1].observer.scope(&mut scope), 6);
+            assert_eq!(scope[2], 2.0);
+        }
+    }
+
+    #[test]
+    fn hosted_attach_restores_sustain_and_channel_controls() {
+        use crate::{LiveMidiEvent, Renderer, StreamingPolicy};
+        use ndms_project::ProjectDocument;
+        use serde_json::json;
+
+        const RATE: u32 = 48_000;
+        let mut track = json!({"type":1,"instrument":{"kind":-1,"pluginId":"vst2:42"}});
+        let loaded = ProjectDocument::new()
+            .with_manifest(json!({"formatVersion":39,"tempo":120,"tracks":[track.clone()]}))
+            .unwrap();
+        track["instrument"]["bypassed"] = true.into();
+        let loading = loaded
+            .with_manifest(json!({"formatVersion":39,"tempo":120,"tracks":[track]}))
+            .unwrap();
+        let prepare = |doc, hosts| {
+            Renderer::prepare_hosted(
+                doc,
+                RATE,
+                hosts,
+                &Default::default(),
+                StreamingPolicy::Memory,
+                [],
+            )
+            .unwrap()
+        };
+        let live = |channel, kind| {
+            LiveMidiEvent::new(Event {
+                channel,
+                ..event(0, kind)
+            })
+        };
+        let pedal = |value| MidiEventKind::ControlChange {
+            controller: 64,
+            value,
+        };
+        let addressed_pedal = |value| {
+            LiveMidiEvent::addressed_controller(Event {
+                channel: 0,
+                ..event(0, pedal(value))
+            })
+        };
+        let press = |channel, pitch, note_id| {
+            live(
+                channel,
+                MidiEventKind::NoteOn {
+                    note_id,
+                    pitch,
+                    velocity: 1.0,
+                },
+            )
+        };
+        let release = live(
+            0,
+            MidiEventKind::NoteOff {
+                note_id: 1 << 63,
+                pitch: 60,
+                velocity: 27,
+            },
+        );
+
+        for (release_before_attach, pedal_up_before_attach) in
+            [(false, false), (true, false), (true, true)]
+        {
+            let mut previous = prepare(&loading, HostedInserts::default());
+            let mut block = [[0.0; 2]; BLOCK_FRAMES];
+            previous
+                .queue_live_midi(&[
+                    addressed_pedal(127),
+                    live(0, pedal(127)),
+                    live(0, MidiEventKind::PitchBend { value: 8193 }),
+                    live(0, MidiEventKind::PitchBend { value: 8194 }),
+                    live(2, MidiEventKind::ChannelPressure { value: 40 }),
+                    press(0, 60, 1 << 63),
+                    press(1, 61, (1 << 63) + 1),
+                    press(2, 62, (1 << 63) + 2),
+                    press(3, 63, (1 << 63) + 3),
+                ])
+                .unwrap();
+            previous.process_live_preview(&mut block, None);
+            previous
+                .queue_live_midi(&[live(1, MidiEventKind::AllNotesOff)])
+                .unwrap();
+            if release_before_attach {
+                previous.queue_live_midi(&[release]).unwrap();
+            }
+            previous.process_live_preview(&mut block, None);
+            if pedal_up_before_attach {
+                previous
+                    .queue_live_midi(&[live(0, pedal(0)), addressed_pedal(0)])
+                    .unwrap();
+                previous.process_live_preview(&mut block, None);
+            }
+
+            let (hosts, sink) = instrument(RATE).unwrap();
+            let mut next = prepare(&loaded, hosts);
+            assert!(next.continue_hosted_attach_from(&mut previous, false));
+            next.queue_live_midi(&[live(3, MidiEventKind::AllNotesOff)])
+                .unwrap();
+            next.process_live_preview(&mut block, None);
+            if !release_before_attach {
+                next.queue_live_midi(&[release]).unwrap();
+            }
+            next.process_live_preview(&mut block, None);
+            next.queue_live_midi(&[live(0, pedal(0))]).unwrap();
+            next.process_live_preview(&mut block, None);
+            next.queue_live_midi(&[addressed_pedal(0)]).unwrap();
+            next.process_live_preview(&mut block, None);
+
+            let blocks = sink.blocks().unwrap();
+            let data = |index: usize| {
+                blocks[index]
+                    .iter()
+                    .map(|event| event.data)
+                    .collect::<Vec<_>>()
+            };
+            let first = data(0);
+            assert!(first.contains(&[0xe0, 2, 64]));
+            assert!(!first.contains(&[0xe0, 1, 64]));
+            assert!(first.contains(&[0xd2, 40, 0]));
+            assert!(first.contains(&[0x92, 62, 127]));
+            assert!(first.contains(&[0xb3, 123, 0]));
+            assert!(!first.iter().any(|event| matches!(event[0], 0x91 | 0x93)));
+            if pedal_up_before_attach {
+                assert!(!first.contains(&[0xb0, 64, 127]));
+                assert!(!first.contains(&[0x90, 60, 127]));
+                assert!(!first.contains(&[0x80, 60, 27]));
+                assert!(data(1).is_empty());
+                continue;
+            }
+
+            let note_on = first
+                .iter()
+                .position(|event| *event == [0x90, 60, 127])
+                .unwrap();
+            assert!(first[..note_on].contains(&[0xb0, 64, 127]));
+            if release_before_attach {
+                assert!(first[note_on + 1..].contains(&[0x80, 60, 27]));
+                assert!(data(1).is_empty());
+            } else {
+                assert!(!first.contains(&[0x80, 60, 27]));
+                assert_eq!(data(1), [[0x80, 60, 27]]);
+            }
+            assert!(data(2).is_empty());
+            assert_eq!(data(3), [[0xb0, 64, 0]]);
+        }
+    }
+
+    #[test]
+    fn hosted_attach_preserves_an_in_progress_strum_on_existing_midi_routes() {
+        use crate::{LiveMidiEvent, Renderer, StreamingPolicy};
+        use ndms_midi_effects::MidiEffectKind;
+        use ndms_project::ProjectDocument;
+        use serde_json::json;
+
+        const RATE: u32 = 48_000;
+        let chord = MidiEffectKind::Chord;
+        let mut params: Vec<_> = (0..chord.param_count())
+            .map(|index| chord.param(index).unwrap().default)
+            .collect();
+        params[6] = 2.0;
+        let mut manifest = json!({"formatVersion":39,"tempo":120,"tracks":[{
+            "type":1,"instrument":{"kind":-1,"pluginId":"vst2:42"},
+            "midiEffects":[{"kind":1,"params":params}],
+        }, {"type":1,"instrument":{"kind":0},"midiFrom":0}]});
+        let loaded = ProjectDocument::new()
+            .with_manifest(manifest.clone())
+            .unwrap();
+        manifest["tracks"][0]["instrument"]["bypassed"] = true.into();
+        let loading = loaded.with_manifest(manifest).unwrap();
+        let prepare = |doc, hosts| {
+            Renderer::prepare_hosted(
+                doc,
+                RATE,
+                hosts,
+                &Default::default(),
+                StreamingPolicy::Memory,
+                [],
+            )
+            .unwrap()
+        };
+        let mut previous = prepare(&loading, HostedInserts::default());
+        let prior_notes = previous.observe_instruments().unwrap().unwrap();
+        let held = 1 << 63;
+        previous
+            .queue_live_midi(&[LiveMidiEvent::new(event(
+                0,
+                MidiEventKind::NoteOn {
+                    note_id: held,
+                    pitch: 60,
+                    velocity: 1.0,
+                },
+            ))])
+            .unwrap();
+        let mut block = [[0.0; 2]; BLOCK_FRAMES];
+        previous.process_live_preview(&mut block, None);
+        assert_eq!(prior_notes.sounding_notes(1), Some([1 << 60, 0]));
+
+        let (hosts, trace) = instrument(RATE).unwrap();
+        let mut next = prepare(&loaded, hosts);
+        let notes = next.observe_instruments().unwrap().unwrap();
+        assert!(next.continue_hosted_attach_from(&mut previous, false));
+        next.process_live_preview(&mut block, None);
+        assert_eq!(notes.sounding_notes(1), Some([1 << 60, 1]));
+        next.queue_live_midi(&[LiveMidiEvent::new(event(
+            0,
+            MidiEventKind::NoteOff {
+                note_id: held,
+                pitch: 60,
+                velocity: 0,
+            },
+        ))])
+        .unwrap();
+        next.process_live_preview(&mut block, None);
+        next.process_live_preview(&mut block, None);
+        assert_eq!(notes.sounding_notes(1), Some([0, 0]));
+        let blocks = trace.blocks().unwrap();
+        assert!(
+            blocks[0]
+                .iter()
+                .map(|e| (e.frame_offset, e.data))
+                .eq([(0, [0x90, 60, 127]), (32, [0x90, 64, 127])])
+        );
+        assert!(
+            blocks[1]
+                .iter()
+                .map(|e| e.data)
+                .eq([[0x80, 60, 0], [0x80, 64, 0]])
+        );
+        assert!(blocks[2].is_empty());
+    }
+
+    #[test]
     fn saturated_host_packet_defers_accepted_releases_and_drops_new_switches() {
         let (mut processor, sink) = processor(48_000).unwrap();
         let mut output = [[0.0; 2]; BLOCK_FRAMES];

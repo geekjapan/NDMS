@@ -8,10 +8,13 @@ use std::{
 };
 
 mod appearance;
+pub(crate) mod graphics;
 pub(crate) mod input_setup;
-mod plugin_scan;
+pub(crate) mod plugin_scan;
 pub(crate) mod plugin_visibility;
 mod shortcuts;
+mod translations;
+pub(crate) use translations::Translation;
 #[cfg(test)]
 mod user_theme_tests;
 use shortcuts::Slot;
@@ -90,7 +93,7 @@ use Shortcut::*;
 
 impl Shortcut {
     fn is_fixed(self) -> bool {
-        self == Quit
+        self == Quit && cfg!(target_os = "macos")
     }
 }
 
@@ -309,6 +312,10 @@ impl Language {
             "Hidden" => "非表示",
             "Shown" => "表示",
             "Toggle full screen" => "全画面表示を切り替え",
+            "Minimize window" => "ウィンドウを最小化",
+            "Maximize window" => "ウィンドウを最大化",
+            "Restore window" => "ウィンドウを元のサイズに戻す",
+            "Close window" => "ウィンドウを閉じる",
             "Clip editor fills the window" => "クリップエディターをウィンドウいっぱいに表示",
             "Restore split view" => "分割表示に戻す",
             "Project key" => "プロジェクトキー",
@@ -332,6 +339,7 @@ impl Language {
             "Help" => "ヘルプ",
             "About NDMS" => "NDMS について",
             "What's New" => "新着情報",
+            "Changelog source" => "変更履歴の原文",
             "Contributors" => "貢献者",
             "Third-party notices" => "第三者ソフトウェアの告知",
             "Desktop version" => "デスクトップ版",
@@ -349,6 +357,29 @@ impl Language {
             }
             "Settings…" => "設定…",
             "Settings" => "設定",
+            "Graphics" => "グラフィックス",
+            "Settings: Graphics" => "設定：グラフィックス",
+            "In use" => "使用中",
+            "Renderer details unavailable" => "描画器の詳細を取得できません",
+            "This build uses OpenGL. CPU and GPU selection is unavailable." => {
+                "このビルドは OpenGL を使用します。CPU や GPU の選択には対応していません。"
+            }
+            "Safe graphics startup requested the default presentation." => {
+                "セーフ起動で既定のフレーム表示方式を要求しました。"
+            }
+            "Graphics preferences could not be read. This run uses the default presentation." => {
+                "グラフィックス設定を読み込めなかったため、既定のフレーム表示方式を使用します。"
+            }
+            "Frame presentation" => "フレーム表示",
+            "This run requests vertical sync." => "この起動では垂直同期を要求しています。",
+            "This run requests immediate presentation." => "この起動では即時表示を要求しています。",
+            "Vertical sync (default)" => "垂直同期（既定）",
+            "Immediate" => "即時表示",
+            "Applies after restarting. The display driver controls swap timing." => {
+                "再起動後に適用されます。表示のタイミングはディスプレイドライバーが制御します。"
+            }
+            "Show desktop frame rate" => "デスクトップのフレームレートを表示",
+            "Could not save graphics settings" => "グラフィックス設定を保存できませんでした",
             "Editing" => "編集",
             "Session grid" => "セッショングリッド",
             "Scenes down" => "シーンを縦に並べる",
@@ -465,6 +496,16 @@ impl Language {
             "Current" => "標準",
             "Classic" => "クラシック",
             "Language" => "表示言語",
+            "Documentation" => "ドキュメント",
+            "Load file…" => "ファイルを読み込む…",
+            "Load translation file" => "翻訳ファイルを読み込む",
+            "Remove translation" => "翻訳を削除",
+            "Undo language changes" => "言語の変更を取り消す",
+            "Apply and restart" => "適用して再起動",
+            "Could not load translation." => "翻訳を読み込めませんでした。",
+            "Missing translations appear in English." => "未翻訳の項目は英語で表示されます。",
+            "Unused translations" => "未使用の翻訳",
+            "translated labels" => "項目を翻訳済み",
             "Browser: Back" => "ブラウザーで戻る",
             "Browser: Forward" => "ブラウザーで進む",
             "Browser: Up" => "ブラウザーで上へ",
@@ -561,6 +602,10 @@ impl Language {
             "Unavailable MIDI input" => "利用できない MIDI 入力",
             "Selected MIDI input" => "選択済みの MIDI 入力",
             "No MIDI inputs found." => "MIDI 入力が見つかりません。",
+            "Not connected ({limit} MIDI input limit)" => "未接続（MIDI 入力の上限は {limit} 台）",
+            "Turn off another MIDI input to use this one." => {
+                "この入力を使うには、別の MIDI 入力をオフにしてください。"
+            }
             "Connect audio output to play armed instrument tracks." => {
                 "録音待機中のインストゥルメントトラックを演奏するには、オーディオ出力を接続します。"
             }
@@ -760,6 +805,9 @@ impl Language {
             "Automation Record" => "オートメーション録音",
             "Undo palette insertion" => "パレットからの挿入を取り消す",
             "Record automation during playback" => "再生中のオートメーション操作を記録",
+            "Start the selected inputs from the arrangement playhead" => {
+                "アレンジメントの再生位置から、選択した入力の録音を開始"
+            }
             "Tempo automation recording needs Arrangement playback without loop or count-in." => {
                 "テンポの記録には、ループやカウントインのないアレンジメント再生が必要です。"
             }
@@ -781,7 +829,25 @@ impl Language {
             "Remove scan folder" => "検索フォルダーを削除",
             "Choose a plug-in scan folder" => "プラグインの検索フォルダーを選択",
             "Restore scan defaults" => "既定の検索フォルダーを復元",
-            "Rescan plug-ins" => "プラグインを再検索",
+            "Find plug-in candidates" => "プラグインの候補を探す",
+            "Cancel folder search" => "フォルダー検索をキャンセル",
+            "The folder search was cancelled." => "フォルダー検索をキャンセルしました。",
+            "Approved rescans use the saved scan folders." => {
+                "承認済みプラグインの再スキャンには保存済みの検索フォルダーを使います。"
+            }
+            "Rescan approved plug-ins" => "承認済みプラグインを再スキャン",
+            "Cancel approved scan" => "承認済みプラグインのスキャンをキャンセル",
+            "Approved binaries checked" => "確認済みの承認済みバイナリー",
+            "The approved plug-in scan was cancelled." => {
+                "承認済みプラグインのスキャンをキャンセルしました。"
+            }
+            "The approved plug-in scan finished." => "承認済みプラグインのスキャンが完了しました。",
+            "The approved plug-in scan stopped." => "承認済みプラグインのスキャンが停止しました。",
+            "The scan log could not be saved." => "スキャンログを保存できませんでした。",
+            "Refreshed" => "更新",
+            "Removed" => "削除",
+            "Failed" => "失敗",
+            "Timed out" => "時間切れ",
             "The folder scan stopped." => "フォルダーの検索が停止しました。",
             "Some folders could not be searched within the scan limits." => {
                 "一部のフォルダーを検索できませんでした。"
@@ -1193,6 +1259,8 @@ impl Default for MpeInputPreferences {
 #[serde(default)]
 pub struct Preferences {
     pub language: Language,
+    #[serde(skip_serializing_if = "translations::Packs::is_empty")]
+    translations: translations::Packs,
     pub(crate) last_seen_version: Option<String>,
     pub classic: bool,
     pub(crate) appearance: theme::Appearance,
@@ -1209,6 +1277,10 @@ pub struct Preferences {
     pub open_detail_on_select: bool,
     pub(crate) detail_tab_text: bool,
     pub(crate) show_menu_bar: bool,
+    pub(crate) show_graphics_fps: bool,
+    // The presentation preference is loaded separately before eframe initializes.
+    #[serde(skip)]
+    graphics_presentation: graphics::Presentation,
     pub arrangement_show_meter_track: bool,
     pub transport_show_time: bool,
     pub(crate) arm_on_select: bool,
@@ -1248,6 +1320,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             language: Language::default(),
+            translations: translations::Packs::default(),
             last_seen_version: None,
             classic: false,
             appearance: Default::default(),
@@ -1262,6 +1335,8 @@ impl Default for Preferences {
             open_detail_on_select: false,
             detail_tab_text: false,
             show_menu_bar: false,
+            show_graphics_fps: false,
+            graphics_presentation: Default::default(),
             arrangement_show_meter_track: false,
             transport_show_time: false,
             arm_on_select: false,
@@ -1294,6 +1369,10 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    pub(crate) fn translation(&self) -> Translation {
+        self.translations.translation(self.language)
+    }
+
     pub(crate) fn gamepad_input_enabled(&self) -> bool {
         cfg!(target_os = "macos") && self.gamepad_enabled
     }
@@ -1312,6 +1391,7 @@ impl Preferences {
         let mut prefs: Self = storage
             .and_then(|s| eframe::get_value(s, "preferences"))
             .unwrap_or_default();
+        prefs.translations.normalize();
         prefs.gamepad_octave = prefs.gamepad_octave.clamp(-4, 4);
         prefs.controller_lanes.normalize();
         prefs.appearance.normalize();
@@ -1436,13 +1516,14 @@ impl Preferences {
             let matches = matches!(event, Event::Key { key, pressed: true, modifiers, .. }
             if bindings.into_iter().flatten().any(|binding| {
                 (!text_focused || binding.modifiers.command)
+                    && (command != Quit || !cfg!(target_os = "macos") || !modifiers.ctrl)
                     && *key == binding.logical_key
                     && modifiers.matches_exact(binding.modifiers)
             }));
             found |= matches
                 && !(matches!(
                     command,
-                    Fullscreen
+                    Quit | Fullscreen
                         | OpenMenu
                         | AutomationMode
                         | MaximizeClip
@@ -1511,11 +1592,13 @@ fn valid_replacement(command: Shortcut, binding: KeyboardShortcut) -> bool {
     }
     if m.command {
         if cfg!(target_os = "macos")
-            && !m.alt
-            && matches!(
-                (m.shift, key),
-                (false, Key::Space | Key::Backtick) | (true, Key::Num3 | Key::Num4 | Key::Num5)
-            )
+            && (key == Key::Q
+                || !m.alt
+                    && matches!(
+                        (m.shift, key),
+                        (false, Key::Space | Key::Backtick)
+                            | (true, Key::Num3 | Key::Num4 | Key::Num5)
+                    ))
         {
             return false;
         }
@@ -1542,7 +1625,7 @@ fn valid_replacement(command: Shortcut, binding: KeyboardShortcut) -> bool {
         }
         return !matches!(
             key,
-            Key::A | Key::C | Key::V | Key::X | Key::Q | Key::W | Key::H | Key::M
+            Key::A | Key::C | Key::V | Key::X | Key::W | Key::H | Key::M
         );
     }
     if m.alt && !m.shift && key == Key::F4 && !cfg!(target_os = "macos") {
@@ -1579,6 +1662,7 @@ enum Page {
     Appearance,
     Layout,
     Language,
+    Graphics,
     Editing,
     Library,
     Shortcuts,
@@ -1594,6 +1678,7 @@ impl Page {
             Self::Appearance => "Appearance",
             Self::Layout => "Layout",
             Self::Language => "Language",
+            Self::Graphics => "Graphics",
             Self::Editing => "Editing",
             Self::Library => "Library",
             Self::Shortcuts => "Shortcuts",
@@ -1616,7 +1701,8 @@ impl Page {
         connection_panel: impl FnOnce(ConnectionPage, &mut egui::Ui, &mut Preferences),
     ) {
         let lang = draft.language;
-        let tr = |s: &'static str| lang.text(s);
+        let translation = draft.translation();
+        let tr = |s: &'static str| translation.text(s);
         match self {
             Page::Appearance => appearance_editor.show(ui, draft),
             Page::Midi => {
@@ -1651,13 +1737,7 @@ impl Page {
             }
             Page::Connection(page) => connection_panel(page, ui, draft),
             Page::Layout => draft.dock_placement.show(ui, lang),
-            Page::Language => {
-                ui.horizontal(|ui| {
-                    ui.label(tr("Language"));
-                    ui.selectable_value(&mut draft.language, Language::English, "English");
-                    ui.selectable_value(&mut draft.language, Language::Japanese, "日本語");
-                });
-            }
+            Page::Language => unreachable!("Language uses the translation library"),
             Page::AudioEngine => {
                 ui.add_enabled(
                     can_change_storage,
@@ -1731,6 +1811,7 @@ impl Page {
             }
             Page::Shortcuts => shortcut_editor.show(ui, draft, tools),
             Page::Plugins => unreachable!("Plug-ins use the live catalog"),
+            Page::Graphics => unreachable!("Graphics uses the active renderer"),
         }
     }
 }
@@ -1739,11 +1820,16 @@ impl Page {
 pub struct Settings {
     pub current: Preferences,
     draft: Option<Preferences>,
+    startup_translation: Translation,
+    translation_error: Option<String>,
+    restart_for_translation: bool,
     page: Page,
+    graphics: graphics::Graphics,
     appearance_editor: appearance::Editor,
     shortcut_editor: shortcuts::Editor,
     plugin_visibility_editor: plugin_visibility::Editor,
     plugin_scan_editor: plugin_scan::Editor,
+    plugin_scan_root: Option<PathBuf>,
     midi_inventory: Option<Result<ndms_io::MidiInventory, String>>,
     mcp_preview: Option<theme::SkinPreview>,
     user_skin: Option<theme::SkinPreview>,
@@ -1792,13 +1878,25 @@ fn midi_input_choices(
         .collect();
     let mut choose = |ui: &mut egui::Ui, id, label: &str, available| {
         let mut selected = draft.performance_midi_inputs.contains(&id);
+        let over_limit = available
+            && if selected {
+                draft.performance_midi_inputs.range(..id).count() >= MAX_PERFORMANCE_MIDI_INPUTS
+            } else {
+                draft.performance_midi_inputs.len() >= MAX_PERFORMANCE_MIDI_INPUTS
+            };
+        let label = if over_limit {
+            let reason = tr("Not connected ({limit} MIDI input limit)")
+                .replace("{limit}", &MAX_PERFORMANCE_MIDI_INPUTS.to_string());
+            format!("{label} · {reason}")
+        } else {
+            label.to_owned()
+        };
         if ui
             .add_enabled(
-                selected
-                    || (available
-                        && draft.performance_midi_inputs.len() < MAX_PERFORMANCE_MIDI_INPUTS),
+                selected || (available && !over_limit),
                 egui::Checkbox::new(&mut selected, label),
             )
+            .on_disabled_hover_text(tr("Turn off another MIDI input to use this one."))
             .changed()
         {
             if selected {
@@ -1820,8 +1918,17 @@ fn midi_input_choices(
 }
 
 impl Settings {
+    pub(crate) fn remember_startup_translation(&mut self) {
+        self.startup_translation = self.current.translation();
+    }
+
+    pub(crate) fn take_translation_restart(&mut self) -> bool {
+        std::mem::take(&mut self.restart_for_translation)
+    }
+
     pub(crate) fn with_state_root(root: Option<&Path>) -> Self {
         Self {
+            plugin_scan_root: root.and_then(|root| std::path::absolute(root).ok()),
             themes_root: root
                 .and_then(|root| std::path::absolute(root).ok())
                 .map(|root| root.join("Themes")),
@@ -1870,9 +1977,36 @@ impl Settings {
             .find(id, light)
     }
 
+    pub(crate) fn initialize_graphics(
+        &mut self,
+        startup: graphics::Startup,
+        creation: &eframe::CreationContext<'_>,
+    ) {
+        self.current.graphics_presentation = self.graphics.initialize(startup, creation);
+    }
+
+    pub(crate) fn sample_graphics_frame_rate(&mut self, ctx: &Context) {
+        self.graphics
+            .frame_rate
+            .update(ctx, self.current.show_graphics_fps);
+    }
+
+    pub(crate) fn graphics_fps_label(&self) -> Option<String> {
+        self.graphics
+            .frame_rate
+            .label(self.current.show_graphics_fps)
+    }
+
+    pub(crate) fn open_graphics(&mut self) {
+        self.open();
+        self.page = Page::Graphics;
+    }
+
     pub fn open(&mut self) {
         self.revert_mcp_theme();
+        self.graphics.save_error = None;
         self.draft = Some(self.current.clone());
+        self.translation_error = None;
         self.appearance_editor = appearance::Editor::new(self.themes_root.as_deref());
         self.shortcut_editor = shortcuts::Editor::default();
         self.plugin_visibility_editor = plugin_visibility::Editor::default();
@@ -1978,10 +2112,12 @@ impl Settings {
             draft.user_light_theme.clone(),
         );
         let mut apply = false;
+        let mut restart = false;
         let mut cancel = false;
         let modal = egui::Modal::new("ndms.settings".into()).show(ctx, |ui| {
             let lang = draft.language;
-            let tr = |s: &'static str| lang.text(s);
+            let translation = draft.translation();
+            let tr = |s: &'static str| translation.text(s);
             let width = (ctx.content_rect().width() - 48.0).clamp(330., 590.);
             ui.set_width(width);
             ui.heading(tr("Settings"));
@@ -2005,6 +2141,7 @@ impl Settings {
                                 Page::Appearance,
                                 Page::Layout,
                                 Page::Language,
+                                Page::Graphics,
                                 Page::Editing,
                                 Page::Library,
                                 Page::Shortcuts,
@@ -2032,7 +2169,7 @@ impl Settings {
                     ui.set_width(width - 132.);
                     ui.heading(tr(self.page.label()));
                     egui::ScrollArea::vertical()
-                        .id_salt(tr(self.page.label()))
+                        .id_salt(self.page.label())
                         .max_height((ctx.content_rect().height() - 168.).clamp(100., 425.))
                         .show(ui, |ui| {
                             if self.page == Page::Plugins {
@@ -2056,14 +2193,35 @@ impl Settings {
                                     lang,
                                     &mut draft.plugin_scan_paths,
                                     plugin_target.as_ref().is_some_and(|(editor, session)| editor.can_review_discovered_plugins(session)),
+                                    self.plugin_scan_root.as_deref(),
                                 );
                                 if let Some((editor, session)) = plugin_target.as_mut() {
                                     if let Some((format, path)) = selected {
                                         editor.select_discovered_plugin(session, format, path);
                                         ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
                                     }
-                                    editor.review_discovered_plugins(ui, session);
+                                    editor.review_discovered_plugins(
+                                        ui,
+                                        session,
+                                        lang,
+                                        || self.current.plugin_scan_paths.roots(self.plugin_scan_root.as_deref()),
+                                        self.plugin_scan_root.as_ref().map(|root| root.join("logs")),
+                                    );
                                 }
+                            } else if self.page == Page::Language {
+                                draft.translations.show(
+                                    ui,
+                                    &mut draft.language,
+                                    (&self.current.translations, self.current.language),
+                                    &mut self.translation_error,
+                );
+                            } else if self.page == Page::Graphics {
+                                self.graphics.show(
+                                    ui,
+                                    lang,
+                                    &mut draft.graphics_presentation,
+                                    &mut draft.show_graphics_fps,
+                                );
                             } else {
                                 self.page.show(
                                     ui,
@@ -2088,9 +2246,16 @@ impl Settings {
                 ui.visuals().widgets.noninteractive.bg_stroke,
             );
             ui.separator();
-            ui.horizontal(|ui| {
+            if let Some(error) = &self.graphics.save_error {
+                ui.label(format!("{}: {error}", tr("Could not save graphics settings")));
+            }
+            ui.horizontal_wrapped(|ui| {
                 if ui.button(tr("Restore defaults")).clicked() {
+                    let translations = std::mem::take(&mut draft.translations);
                     *draft = Preferences::default();
+                    draft.translations = translations;
+                    draft.translations.use_builtin();
+                    self.translation_error = None;
                     self.appearance_editor.reset_accent();
                     self.shortcut_editor = shortcuts::Editor::default();
                     self.plugin_visibility_editor = plugin_visibility::Editor::default();
@@ -2103,6 +2268,13 @@ impl Settings {
                         theme::primary_button(tr("Apply")),
                     )
                     .clicked();
+                if self.page == Page::Language
+                    && self.startup_translation != draft.translation()
+                    && ui.button(tr("Apply and restart")).clicked()
+                {
+                    apply = true;
+                    restart = true;
+                }
             });
         });
         let changed = before.0 != draft.classic
@@ -2113,6 +2285,22 @@ impl Settings {
         if !can_change_storage {
             draft.stream_wav = self.current.stream_wav;
             draft.lookahead = self.current.lookahead;
+        }
+        if apply
+            && (draft.graphics_presentation != self.current.graphics_presentation
+                || self.page == Page::Graphics && self.graphics.needs_repair())
+            && let Err(error) = self.graphics.save(draft.graphics_presentation)
+        {
+            self.graphics.save_error = Some(error.to_string());
+            ctx.request_repaint();
+            return;
+        }
+        let close = apply || cancel || modal.should_close();
+        if close {
+            self.plugin_scan_editor = plugin_scan::Editor::default();
+            if let Some((editor, _)) = plugin_target {
+                editor.cancel_plugin_inventory();
+            }
         }
         if apply {
             draft.audio_input_setups.retain(|_, setup| {
@@ -2126,13 +2314,14 @@ impl Settings {
                 recent_instruments: std::mem::take(&mut self.current.recent_instruments),
                 ..self.draft.take().unwrap()
             };
+            self.restart_for_translation = restart;
             if let Some(catalog) = self.appearance_editor.take_catalog() {
                 self.themes = catalog;
             }
             if changed || refreshed {
                 self.render_appearance(ctx);
             }
-        } else if cancel || modal.should_close() {
+        } else if close {
             self.draft = None;
             self.appearance_editor.take_catalog();
             self.render_appearance(ctx);
@@ -2275,6 +2464,89 @@ mod tests {
         );
         assert!(reopened.classic);
         assert_eq!(reopened.performance_midi_inputs, BTreeSet::from([-35]));
+    }
+
+    #[test]
+    fn f2070_midi_settings_identify_the_input_blocked_by_the_connection_limit() {
+        use egui::{Event, RawInput, accesskit};
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        theme::install_offscreen(&ctx, false);
+        let mut draft = Preferences {
+            language: Language::English,
+            performance_midi_inputs: (1..=16).collect(),
+            ..Default::default()
+        };
+        let mut inventory = Some(Ok(ndms_io::MidiInventory {
+            backend: Some("synthetic"),
+            inputs: (1..=17)
+                .map(|id| ndms_io::MidiPortInfo {
+                    id,
+                    name: format!("Keyboard {id}"),
+                })
+                .collect(),
+            outputs: Vec::new(),
+            error: None,
+        }));
+        let mut frame = |draft: &mut Preferences, events| {
+            ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        midi_input_choices(ui, draft, &mut inventory);
+                    });
+                },
+            )
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+        };
+        fn checkbox(
+            nodes: &[(accesskit::NodeId, accesskit::Node)],
+            label: &str,
+        ) -> (accesskit::NodeId, bool) {
+            let (id, node) = nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.role() == accesskit::Role::CheckBox && node.label() == Some(label)
+                })
+                .unwrap_or_else(|| panic!("missing MIDI checkbox {label}"));
+            (*id, node.is_disabled())
+        }
+        let click = |target| {
+            vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target,
+                data: None,
+            })]
+        };
+
+        let nodes = frame(&mut draft, vec![]);
+        let blocked = "Keyboard 17 · Not connected (16 MIDI input limit)";
+        let (keyboard17, disabled) = checkbox(&nodes, blocked);
+        assert!(disabled);
+        frame(&mut draft, click(keyboard17));
+        assert!(!draft.performance_midi_inputs.contains(&17));
+
+        let (keyboard1, disabled) = checkbox(&nodes, "Keyboard 1");
+        assert!(!disabled);
+        frame(&mut draft, click(keyboard1));
+        let nodes = frame(&mut draft, vec![]);
+        let (keyboard17, disabled) = checkbox(&nodes, "Keyboard 17");
+        assert!(!disabled);
+        frame(&mut draft, click(keyboard17));
+        assert_eq!(draft.performance_midi_inputs, (2..=17).collect());
+
+        draft.performance_midi_inputs.insert(1);
+        let nodes = frame(&mut draft, vec![]);
+        let (keyboard17, disabled) = checkbox(&nodes, blocked);
+        assert!(!disabled);
+        frame(&mut draft, click(keyboard17));
+        assert_eq!(draft.performance_midi_inputs, (1..=16).collect());
     }
 
     #[test]

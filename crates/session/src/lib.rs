@@ -32,7 +32,7 @@ mod launch_mapping;
 pub mod live_freeze;
 pub use launch_mapping::{LaunchMapping, LaunchSource, LaunchTarget};
 mod midi_import;
-pub use midi_import::{MidiImportTarget, MidiImportWork, PreparedMidiImport};
+pub use midi_import::{MidiImportTarget, MidiImportWork, PreparedMidiImport, read_midi_audition};
 mod midi_input;
 pub use midi_input::{MidiInputPort, MidiInputRouting};
 mod midi_output_role;
@@ -128,7 +128,7 @@ pub struct AudioImportOptions<'a> {
     pub transpose: i8,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AudioImportTarget {
     Arrangement {
         track: TrackId,

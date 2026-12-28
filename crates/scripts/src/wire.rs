@@ -20,6 +20,7 @@ pub(crate) const MAX_SOURCE: usize = 256 * 1024;
 pub(crate) const MAX_ARGUMENTS: usize = 16 * 1024;
 pub(crate) const MAX_TRACKS: usize = 1024;
 pub(crate) const MAX_EDITS: usize = 256;
+pub(crate) const MAX_USER_TOOLS: usize = 16;
 pub(crate) const MAX_REQUEST: usize = 3 * 1024 * 1024;
 pub(crate) const MAX_RESPONSE: usize = 512 * 1024;
 
@@ -59,6 +60,18 @@ pub(crate) struct Request {
     pub project: ProjectView,
     pub new_track_ids: Option<Vec<u32>>,
     pub arrangement: Arrangement,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_tools: Vec<UserTool>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UserTool {
+    pub id: [u8; 16],
+    #[serde(default)]
+    pub root: bool,
+    pub source: String,
+    pub declaration: ToolDeclaration,
 }
 
 pub(crate) type Outcome<E = String> = Result<Output, E>;
@@ -98,11 +111,23 @@ impl Failure {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Output {
     pub edits: Vec<Edit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub granted_edits: Vec<GrantedEdit>,
+    // An absent list requires retaining the entire original catalogue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_user_tools: Option<Vec<[u8; 16]>>,
     pub result: Value,
     pub log: Vec<String>,
     pub declaration: Option<ToolDeclaration>,
     pub listeners: Vec<ListenerSpec>,
     pub stop_mode: Option<StopMode>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GrantedEdit {
+    pub index: usize,
+    pub tool_id: [u8; 16],
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]

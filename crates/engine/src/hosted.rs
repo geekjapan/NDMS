@@ -58,6 +58,7 @@ pub enum HostedInsertError {
     Plugin(#[from] PluginError),
 }
 
+#[derive(Clone, Copy)]
 struct Binding {
     insert: EffectId,
     plugin: PluginId,
@@ -69,8 +70,28 @@ struct Binding {
 pub struct PreparedHostedInsert {
     binding: Binding,
     rack: Option<rack::Target>,
-    endpoint: PluginEffect,
-    control: Arc<Mutex<PluginControl>>,
+    host: Host,
+    identity: Option<Arc<()>>,
+}
+
+/// An installed top-level host's metadata for preparing an additive graph.
+#[derive(Clone)]
+pub struct HostedContinuation {
+    binding: Binding,
+    info: Arc<PluginInfo>,
+    identity: Arc<()>,
+}
+
+impl HostedContinuation {
+    /// Reserve the installed host's graph position without opening another worker.
+    pub fn prepare(&self) -> PreparedHostedInsert {
+        PreparedHostedInsert {
+            binding: self.binding,
+            rack: None,
+            host: Host::Pending(self.info.clone()),
+            identity: Some(self.identity.clone()),
+        }
+    }
 }
 
 impl PreparedHostedInsert {
@@ -178,8 +199,19 @@ impl PreparedHostedInsert {
         Ok(Self {
             binding,
             rack,
-            endpoint,
-            control,
+            host: Host::Realtime(Box::new(RealtimeHost {
+                endpoint,
+                _control: control,
+            })),
+            identity: rack.is_none().then(|| Arc::new(())),
+        })
+    }
+
+    pub fn continuation(&self) -> Option<HostedContinuation> {
+        Some(HostedContinuation {
+            binding: self.binding,
+            info: Arc::new(self.host.info()?.clone()),
+            identity: self.identity.clone()?,
         })
     }
 }
@@ -606,21 +638,22 @@ impl HostedInserts {
         for PreparedHostedInsert {
             binding,
             rack,
-            endpoint,
-            control,
+            host,
+            identity,
         } in inserts
         {
-            if !endpoint.is_ready() {
+            if matches!(&host, Host::Realtime(host) if !host.endpoint.is_ready()) {
                 return Err(HostedInsertError::NotReady.into());
             }
-            let host = Host::Realtime(Box::new(RealtimeHost {
-                endpoint,
-                _control: control,
-            }));
             if let Some(target) = rack {
                 rack::bind_realtime(&mut bindings, document, rate, &clock, binding, target, host)?;
             } else {
                 bindings.insert(document, rate, &clock, binding, host, false)?;
+                bindings
+                    .processors
+                    .get_mut(&binding.insert)
+                    .expect("inserted hosted processor")
+                    .identity = identity;
             }
         }
         Ok(bindings)
@@ -801,6 +834,7 @@ impl OfflineHost {
 }
 
 enum Host {
+    Pending(Arc<PluginInfo>),
     Realtime(Box<RealtimeHost>),
     Offline(Box<OfflineHost>),
     Trace(diagnostics::TraceSink),
@@ -809,6 +843,7 @@ enum Host {
 impl Host {
     fn info(&self) -> Option<&PluginInfo> {
         match self {
+            Self::Pending(info) => Some(info),
             Self::Realtime(host) => host.endpoint.info(),
             Self::Offline(host) => Some(host.host.info()),
             Self::Trace(_) => None,
@@ -818,6 +853,7 @@ impl Host {
 
 pub(crate) struct HostedProcessor {
     host: Host,
+    identity: Option<Arc<()>>,
     input: AudioBlock,
     wet: Option<AudioBlock>,
     tile_offset: usize,
@@ -845,6 +881,7 @@ impl HostedProcessor {
         };
         Ok(Self {
             host,
+            identity: None,
             input: [[0.0; 2]; BLOCK_FRAMES],
             wet: None,
             tile_offset: 0,
@@ -862,6 +899,29 @@ impl HostedProcessor {
 
     pub(crate) fn latency_frames(&self) -> usize {
         self.dry.samples.len()
+    }
+
+    pub(crate) fn is_prepared_live(&self) -> bool {
+        !matches!(self.host, Host::Pending(_))
+    }
+
+    pub(crate) fn can_continue_live_from(&self, old: &Self) -> bool {
+        matches!(self.host, Host::Pending(_))
+            && old.is_prepared_live()
+            && self.latency_frames() == old.latency_frames()
+            && self
+                .identity
+                .as_ref()
+                .zip(old.identity.as_ref())
+                .is_some_and(|(next, old)| Arc::ptr_eq(next, old))
+    }
+
+    pub(crate) fn move_live_from(next: &mut Box<Self>, old: &mut Box<Self>) {
+        debug_assert!(next.can_continue_live_from(old));
+        std::mem::swap(next, old);
+        // Keep the open tile and worker state while adopting the incoming graph's clock.
+        std::mem::swap(&mut next.clock, &mut old.clock);
+        std::mem::swap(&mut next.automation, &mut old.automation);
     }
 
     pub(crate) fn reset(&mut self) {
@@ -884,7 +944,7 @@ impl HostedProcessor {
                     host.fail(error);
                 }
             }
-            Host::Trace(_) => {}
+            Host::Trace(_) | Host::Pending(_) => {}
         }
     }
 
@@ -896,7 +956,7 @@ impl HostedProcessor {
                 self.wet = match &mut self.host {
                     Host::Realtime(host) => host.endpoint.take_previous_wet(),
                     Host::Offline(host) => host.output.take(),
-                    Host::Trace(_) => None,
+                    Host::Trace(_) | Host::Pending(_) => None,
                 };
             }
             let offset = self.tile_offset;
@@ -995,7 +1055,7 @@ impl HostedProcessor {
                     Err(error) => host.fail(error),
                 }
             }
-            Host::Offline(_) => {}
+            Host::Offline(_) | Host::Pending(_) => {}
             Host::Trace(sink) if !self.invalid_tile => sink.submit(midi),
             Host::Trace(_) => self.dropped_events = true,
         }
@@ -1035,6 +1095,11 @@ impl HostedProcessor {
                 underruns: host.endpoint.underruns(),
                 late_blocks: host.endpoint.late_blocks(),
                 minimum_pipeline_frames: u64::from(host.endpoint.pipeline_latency_frames()),
+            },
+            Host::Pending(_) => HostedTelemetry {
+                inserts: 1,
+                unavailable: 1,
+                ..HostedTelemetry::default()
             },
             _ => HostedTelemetry::default(),
         }

@@ -167,6 +167,7 @@ fn worker_reports_owned_source_lines_for_parse_and_runtime_errors() {
             arguments: serde_json::json!({}),
             project: ProjectView::default(),
             new_track_ids: None,
+            user_tools: Vec::new(),
             arrangement: Arrangement::default(),
         };
         let mut reply = Vec::new();

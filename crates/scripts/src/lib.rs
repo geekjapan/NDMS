@@ -22,7 +22,8 @@ mod mosaic;
 mod patch;
 pub use patch::{
     MAX_TOOL_PATCH_BLOCKS, MAX_TOOL_PATCH_WIRES, ToolPatchPorts, preview_tool_patch,
-    tool_patch_block_kinds, tool_patch_ports, validate_reviewable_tool_patch, validate_tool_patch,
+    preview_tool_patch_with_tools, tool_patch_block_kinds, tool_patch_ports,
+    tool_patch_value_wire_error, validate_reviewable_tool_patch, validate_tool_patch,
 };
 mod process;
 #[cfg(all(windows, feature = "worker"))]
@@ -63,11 +64,11 @@ pub mod worker;
 #[cfg(feature = "worker")]
 mod worker_heap;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use ndms_session::{
     Command, CommandSnapshot, EditPreview, ProjectSession, SessionError, Stamp, TrackId,
@@ -197,6 +198,62 @@ impl ApprovalLease {
     }
 }
 
+/// One explicitly published, exact-source grant, owned by its local publication.
+pub struct CallableTool {
+    id: [u8; 16],
+    review: BundleScript,
+    declaration: ToolDeclaration,
+    approvals: Arc<Mutex<HashMap<Fingerprint, Arc<Approval>>>>,
+    approval: Arc<Approval>,
+    generation: u64,
+}
+
+impl CallableTool {
+    pub fn id(&self) -> [u8; 16] {
+        self.id
+    }
+
+    pub fn declaration(&self) -> &ToolDeclaration {
+        &self.declaration
+    }
+
+    fn verify_session(&self, session: &ProjectSession) -> Result<(), ScriptError> {
+        if session.stamp().generation != self.generation
+            || self.review.unambiguous_id(session) != Some(self.id)
+        {
+            return Err(ScriptError::Input(
+                "user tool belongs to another session or has an ambiguous ID",
+            ));
+        }
+        self.review.verified_relocation(session)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ToolGrants(Vec<Weak<CallableTool>>);
+
+impl ToolGrants {
+    fn upgrade(&self) -> Result<Vec<Arc<CallableTool>>, ScriptError> {
+        self.0
+            .iter()
+            .map(|tool| {
+                tool.upgrade()
+                    .ok_or(ScriptError::Input("a user tool publication ended"))
+            })
+            .collect()
+    }
+
+    fn check(&self) -> Result<(), ScriptError> {
+        for tool in self.upgrade()? {
+            if tool.approval.revoked() {
+                return Err(ScriptError::Revoked(tool.review.fingerprint()));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Local, in-memory approvals. Construct with the trusted installed worker path.
 #[derive(Clone)]
 pub struct ScriptHost {
@@ -240,6 +297,7 @@ impl ScriptHost {
             project: ProjectView::default(),
             arrangement: Arrangement::default(),
             new_track_ids: None,
+            user_tools: Vec::new(),
         };
         let result = process::evaluate(&self.executable, &request, || {
             if cancel.is_cancelled() {
@@ -256,6 +314,7 @@ impl ScriptHost {
         })?;
         if !output.result.is_null()
             || !output.edits.is_empty()
+            || !output.granted_edits.is_empty()
             || !output.log.is_empty()
             || output.declaration.is_some()
             || !output.listeners.is_empty()
@@ -288,6 +347,34 @@ impl ScriptHost {
         if let Some(approval) = self.approvals.lock().unwrap().remove(&fingerprint) {
             approval.0.store(true, Ordering::Release);
         }
+    }
+
+    /// Capture a grant only after the local owner explicitly publishes a reviewed tool.
+    pub fn callable_tool(
+        &self,
+        session: &ProjectSession,
+        review: &BundleScript,
+        declaration: &ToolDeclaration,
+    ) -> Result<Arc<CallableTool>, ScriptError> {
+        declaration.validate(true).map_err(ScriptError::Input)?;
+        if declaration.can == ToolAccess::Destroy {
+            return Err(ScriptError::Input(
+                "destroy tools cannot be called by scripts",
+            ));
+        }
+        let id = review.unambiguous_id(session).ok_or(ScriptError::Input(
+            "user tools require an unambiguous stable ID",
+        ))?;
+        let grant = CallableTool {
+            id,
+            review: review.clone(),
+            declaration: declaration.clone(),
+            approvals: self.approvals.clone(),
+            approval: self.require_approval(review.fingerprint())?,
+            generation: session.stamp().generation,
+        };
+        grant.verify_session(session)?;
+        Ok(Arc::new(grant))
     }
 
     pub fn prepare(
@@ -339,7 +426,17 @@ impl ScriptHost {
         review: &BundleScript,
         arguments: Value,
     ) -> Result<ScriptRun, ScriptError> {
-        self.prepare_reviewed(session, review, arguments, RunMode::Run)
+        self.prepare_bundle_with_tools(session, review, arguments, &[])
+    }
+
+    pub fn prepare_bundle_with_tools(
+        &self,
+        session: &ProjectSession,
+        review: &BundleScript,
+        arguments: Value,
+        tools: &[Arc<CallableTool>],
+    ) -> Result<ScriptRun, ScriptError> {
+        self.prepare_reviewed(session, review, arguments, RunMode::Run, tools)
     }
 
     pub fn prepare_bundle_inspection(
@@ -347,7 +444,22 @@ impl ScriptHost {
         session: &ProjectSession,
         review: &BundleScript,
     ) -> Result<ScriptRun, ScriptError> {
-        self.prepare_reviewed(session, review, serde_json::json!({}), RunMode::Inspect)
+        self.prepare_bundle_inspection_with_tools(session, review, &[])
+    }
+
+    pub fn prepare_bundle_inspection_with_tools(
+        &self,
+        session: &ProjectSession,
+        review: &BundleScript,
+        tools: &[Arc<CallableTool>],
+    ) -> Result<ScriptRun, ScriptError> {
+        self.prepare_reviewed(
+            session,
+            review,
+            serde_json::json!({}),
+            RunMode::Inspect,
+            tools,
+        )
     }
 
     pub fn prepare_published_tool(
@@ -356,6 +468,17 @@ impl ScriptHost {
         review: &BundleScript,
         declaration: &ToolDeclaration,
         arguments: Value,
+    ) -> Result<ScriptRun, ScriptError> {
+        self.prepare_published_tool_with_tools(session, review, declaration, arguments, &[])
+    }
+
+    pub fn prepare_published_tool_with_tools(
+        &self,
+        session: &ProjectSession,
+        review: &BundleScript,
+        declaration: &ToolDeclaration,
+        arguments: Value,
+        tools: &[Arc<CallableTool>],
     ) -> Result<ScriptRun, ScriptError> {
         declaration.validate(true).map_err(ScriptError::Input)?;
         if declaration.can == ToolAccess::Destroy {
@@ -374,6 +497,7 @@ impl ScriptHost {
             RunMode::Published {
                 expected: declaration.clone(),
             },
+            tools,
         )
     }
 
@@ -403,6 +527,7 @@ impl ScriptHost {
             tool: staged.declaration,
             listeners: staged.listeners,
             approval: staged.approval,
+            tool_grants: staged.tool_grants,
         })
     }
 
@@ -426,8 +551,15 @@ impl ScriptHost {
             review.fingerprint(),
             &inspection.approval,
         )?;
+        let tool_grants = if review.kind() == BundleScriptKind::ToolPatch {
+            inspection.tool_grants.check()?;
+            inspection.tool_grants.clone()
+        } else {
+            ToolGrants::default()
+        };
         Ok(ListenerSession {
             review: review.clone(),
+            tool_grants,
             generation: session.stamp().generation,
             cancel: Cancellation::default(),
             preview: None,
@@ -437,18 +569,84 @@ impl ScriptHost {
         })
     }
 
+    fn lower(review: &BundleScript, tools: &[Arc<CallableTool>]) -> Result<String, ScriptError> {
+        if review.kind() == BundleScriptKind::ToolPatch && !tools.is_empty() {
+            patch::preview_tool_patch_with_tools(review.source(), tools)
+        } else {
+            Ok(review.javascript()?.into_owned())
+        }
+    }
+
+    fn lower_tools(
+        root: Option<&BundleScript>,
+        tools: &[Arc<CallableTool>],
+    ) -> Result<Vec<wire::UserTool>, ScriptError> {
+        tools
+            .iter()
+            .map(|tool| {
+                Ok(wire::UserTool {
+                    id: tool.id,
+                    root: root.and_then(BundleScript::stable_id) == Some(tool.id),
+                    source: Self::lower(&tool.review, tools)?,
+                    declaration: tool.declaration.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Check the whole proposed list before it can prevent unrelated scripts from running.
+    pub fn check_callable_tools(
+        &self,
+        session: &ProjectSession,
+        review: &BundleScript,
+        tools: &[Arc<CallableTool>],
+    ) -> Result<(), ScriptError> {
+        let mut request = self
+            .prepare_bundle_inspection_with_tools(session, review, tools)?
+            .request;
+        request.user_tools = Self::lower_tools(None, tools)?;
+        // Leave room for a caller, its arguments and track IDs without reserving session IDs.
+        request.source.clear();
+        request.new_track_ids = Some(vec![u32::MAX; MAX_EDITS]);
+        // A control byte in a valid JS comment can become six JSON bytes (\\u00xx).
+        if serde_json::to_vec(&request)?.len() + 6 * MAX_SOURCE + MAX_ARGUMENTS > wire::MAX_REQUEST
+        {
+            return Err(ScriptError::Input(
+                "callable tools exceed the script request budget; disable another tool first",
+            ));
+        }
+        Ok(())
+    }
+
     fn prepare_reviewed(
         &self,
         session: &ProjectSession,
         review: &BundleScript,
         arguments: Value,
         mode: RunMode,
+        tools: &[Arc<CallableTool>],
     ) -> Result<ScriptRun, ScriptError> {
         let fingerprint = review.fingerprint();
         let approval = self.require_approval(fingerprint)?;
         review.verify_session(session)?;
-        let code = review.javascript()?.into_owned();
-        self.prepare_run(
+        if tools.len() > wire::MAX_USER_TOOLS {
+            return Err(ScriptError::Input("too many callable user tools"));
+        }
+        let mut ids = HashSet::new();
+        let mut names = HashSet::new();
+        for tool in tools {
+            if !ids.insert(tool.id) || !names.insert(tool.declaration.mcp_name()) {
+                return Err(ScriptError::Input(
+                    "duplicate callable user tool ID or name",
+                ));
+            }
+            tool.verify_session(session)?;
+        }
+        let grants = ToolGrants(tools.iter().map(Arc::downgrade).collect());
+        grants.check()?;
+        let callable = matches!(mode, RunMode::Run | RunMode::Published { .. });
+        let code = Self::lower(review, tools)?;
+        let mut run = self.prepare_run(
             session,
             RunSource {
                 code,
@@ -458,7 +656,12 @@ impl ScriptHost {
             },
             arguments,
             mode,
-        )
+        )?;
+        if callable {
+            run.request.user_tools = Self::lower_tools(Some(review), tools)?;
+        }
+        run.tool_grants = grants;
+        Ok(run)
     }
 
     fn require_approval(&self, fingerprint: Fingerprint) -> Result<Arc<Approval>, ScriptError> {
@@ -649,6 +852,7 @@ impl ScriptHost {
         let midi_roles = midi_roles::MidiRoles::capture(session, &views);
         Ok(ScriptRun {
             sample_import: None,
+            tool_grants: ToolGrants::default(),
             command_source: matches!(mode, RunMode::Run).then(|| session.command_snapshot()),
             request: Request {
                 mode,
@@ -685,6 +889,7 @@ impl ScriptHost {
                 },
                 arrangement,
                 new_track_ids,
+                user_tools: Vec::new(),
             },
             stamp: session.stamp(),
             fingerprint,
@@ -720,6 +925,7 @@ impl ScriptHost {
             if cancel.is_cancelled() {
                 return Err(ScriptError::Cancelled);
             }
+            run.tool_grants.check()?;
             project_history::check(run.version_publication.as_deref())?;
             theme::check(run.appearance_publication.as_deref())?;
             live::check(run.live_publication.as_deref(), false)?;
@@ -749,32 +955,8 @@ impl ScriptHost {
         if output.edits.len() > MAX_EDITS {
             return Err(ScriptError::Input("too many staged edits"));
         }
-        let destructive_operations: Vec<_> = output
-            .edits
-            .iter()
-            .filter_map(wire::Edit::destructive_operation)
-            .collect();
-        let destructive = !destructive_operations.is_empty();
-        let validate_clip_edits =
-            destructive || output.edits.iter().any(wire::Edit::requires_change_tool);
-        if validate_clip_edits {
-            let allowed = match &run.request.mode {
-                RunMode::Run => match output.declaration.as_ref().map(|tool| tool.can) {
-                    Some(ToolAccess::Destroy) => true,
-                    Some(ToolAccess::Change) => !destructive,
-                    _ => false,
-                },
-                RunMode::Published { expected } => {
-                    !destructive
-                        && expected.can == ToolAccess::Change
-                        && output.declaration.as_ref() == Some(expected)
-                }
-                _ => false,
-            };
-            if !allowed {
-                return Err(ScriptError::Input("edits exceed the tool capability"));
-            }
-        }
+        let (destructive_operations, validate_clip_edits) =
+            validate_edit_access(&run.request, &output)?;
         let mut arrangement = run.request.arrangement;
         let mut project = run.request.project;
         let mut ids = run.ids;
@@ -1244,6 +1426,24 @@ impl ScriptHost {
             check()?;
             Some(preview)
         };
+        let tool_grants = if !destructive_operations.is_empty()
+            && let Some(used) = output.used_user_tools
+        {
+            if run.tool_grants.0.len() != run.request.user_tools.len() {
+                return Err(ScriptError::Input("inconsistent user tool grants"));
+            }
+            // Preparation preserves grant order so an unused weak lease need not be upgraded.
+            ToolGrants(
+                run.tool_grants
+                    .0
+                    .into_iter()
+                    .zip(&run.request.user_tools)
+                    .filter_map(|(grant, tool)| used.contains(&tool.id).then_some(grant))
+                    .collect(),
+            )
+        } else {
+            run.tool_grants
+        };
         Ok(StagedRun {
             prepared,
             destructive_operations,
@@ -1252,6 +1452,7 @@ impl ScriptHost {
             fingerprint: run.fingerprint,
             approval: run.approval,
             review: run.review,
+            tool_grants,
             event_permit: run.event_permit,
             version_publication: run.version_publication,
             appearance_publication: run.appearance_publication,
@@ -1414,6 +1615,10 @@ impl ScriptHost {
         if let Some(review) = &staged.review {
             review.verify_session(session)?;
         }
+        let tools = staged.tool_grants.upgrade()?;
+        for tool in &tools {
+            tool.verify_session(session)?;
+        }
         let preview = match staged.prepared.take() {
             Some(preview) => preview,
             None => session.preview(staged.stamp, &staged.commands)?,
@@ -1422,8 +1627,25 @@ impl ScriptHost {
         if *cancelled {
             return Err(ScriptError::Cancelled);
         }
-        let approvals = self.approvals.lock().unwrap();
-        check_approval(&approvals, staged.fingerprint, &staged.approval)?;
+        let mut registries: Vec<_> = std::iter::once(&self.approvals)
+            .chain(tools.iter().map(|tool| &tool.approvals))
+            .collect();
+        registries.sort_unstable_by_key(|registry| Arc::as_ptr(registry));
+        registries.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        let approvals: Vec<_> = registries
+            .iter()
+            .map(|registry| registry.lock().unwrap())
+            .collect();
+        let check = |registry: &Arc<_>, fingerprint, approval: &Arc<Approval>| {
+            let index = registries
+                .binary_search_by_key(&Arc::as_ptr(registry), |registry| Arc::as_ptr(registry))
+                .expect("approval registry is locked");
+            check_approval(&approvals[index], fingerprint, approval)
+        };
+        check(&self.approvals, staged.fingerprint, &staged.approval)?;
+        for tool in &tools {
+            check(&tool.approvals, tool.review.fingerprint(), &tool.approval)?;
+        }
         theme::check(staged.appearance_publication.as_deref())?;
         live::check(staged.live_publication.as_deref(), needs_port)?;
         source_reads::check(staged.source_publication.as_deref())?;
@@ -1452,6 +1674,7 @@ impl ScriptHost {
             return Err(ScriptError::Cancelled);
         }
         sample_info::publication::check(staged.sample_publication.as_deref())?;
+        staged.tool_grants.check()?;
         check_approval(
             &self.approvals.lock().unwrap(),
             staged.fingerprint,
@@ -1468,6 +1691,75 @@ enum CommitKind {
 
 fn script_track_id(id: TrackId) -> Option<u32> {
     u32::try_from(u64::from(id)).ok()
+}
+
+fn validate_edit_access(
+    request: &Request,
+    output: &wire::Output,
+) -> Result<(Vec<&'static str>, bool), ScriptError> {
+    let (direct_change, direct_destroy, granted_change) = match &request.mode {
+        RunMode::Run => {
+            let access = output.declaration.as_ref().map(|tool| tool.can);
+            let change = access == Some(ToolAccess::Change);
+            let destroy = access == Some(ToolAccess::Destroy);
+            (change || destroy, destroy, access != Some(ToolAccess::Read))
+        }
+        RunMode::Published { expected } => {
+            let change =
+                expected.can == ToolAccess::Change && output.declaration.as_ref() == Some(expected);
+            (change, false, change)
+        }
+        _ => (false, false, false),
+    };
+    if let Some(used) = &output.used_user_tools
+        && (used.len() > request.user_tools.len()
+            || used.iter().enumerate().any(|(index, id)| {
+                used[..index].contains(id)
+                    || !request
+                        .user_tools
+                        .iter()
+                        .any(|tool| tool.id == *id && !tool.root)
+            })
+            || output
+                .granted_edits
+                .iter()
+                .any(|edit| !used.contains(&edit.tool_id)))
+    {
+        return Err(ScriptError::Input("invalid user tool usage"));
+    }
+    let denied = || ScriptError::Input("edits exceed the tool capability");
+    let mut provenance = output.granted_edits.iter().peekable();
+    let mut destructive = Vec::new();
+    let mut validate_clip_edits = false;
+    for (index, edit) in output.edits.iter().enumerate() {
+        let operation = edit.destructive_operation();
+        let requires_change = edit.requires_change_tool();
+        if let Some(grant) = provenance.next_if(|grant| grant.index == index) {
+            if !granted_change
+                || !requires_change
+                || operation.is_some()
+                || !request.user_tools.iter().any(|tool| {
+                    tool.id == grant.tool_id
+                        && !tool.root
+                        && tool.declaration.can == ToolAccess::Change
+                })
+            {
+                return Err(denied());
+            }
+        } else if let Some(operation) = operation {
+            if !direct_destroy {
+                return Err(denied());
+            }
+            destructive.push(operation);
+        } else if requires_change && !direct_change {
+            return Err(denied());
+        }
+        validate_clip_edits |= requires_change || operation.is_some();
+    }
+    if provenance.next().is_some() {
+        return Err(denied());
+    }
+    Ok((destructive, validate_clip_edits))
 }
 
 fn check_approval(
@@ -1509,6 +1801,7 @@ pub enum ScriptSessionSelection {
 }
 
 pub struct ScriptRun {
+    tool_grants: ToolGrants,
     command_source: Option<CommandSnapshot>,
     sample_import: Option<sample_info::import::Grant>,
     request: Request,
@@ -1573,6 +1866,7 @@ impl ScriptRun {
 }
 
 pub struct StagedRun {
+    tool_grants: ToolGrants,
     prepared: Option<EditPreview>,
     destructive_operations: Vec<&'static str>,
     commands: Vec<Command>,
@@ -1620,4 +1914,88 @@ pub struct RunResult {
     pub fingerprint: Fingerprint,
     pub result: Value,
     pub log: Vec<String>,
+}
+
+#[cfg(test)]
+mod edit_access_tests {
+    use super::*;
+    use crate::wire::{Edit, GrantedEdit, Output, UserTool};
+    use serde_json::json;
+
+    #[test]
+    fn worker_edit_provenance_must_match_a_change_grant_and_its_edit() {
+        let id = [1; 16];
+        let mut request = Request {
+            mode: RunMode::Run,
+            source: String::new(),
+            arguments: json!({}),
+            project: ProjectView::default(),
+            new_track_ids: None,
+            arrangement: Arrangement::default(),
+            user_tools: vec![UserTool {
+                id,
+                root: false,
+                source: String::new(),
+                declaration: serde_json::from_value(json!({"can":"change"})).unwrap(),
+            }],
+        };
+        let clip = |scene| Edit::AddSessionMidiClip {
+            track_id: 1,
+            scene,
+            length_beats: 4.0,
+        };
+        let mut output = Output {
+            edits: vec![clip(0)],
+            granted_edits: vec![GrantedEdit {
+                index: 0,
+                tool_id: id,
+            }],
+            ..Output::default()
+        };
+        assert!(validate_edit_access(&request, &output).is_ok());
+
+        for used in [vec![], vec![[2; 16]], vec![id, id]] {
+            output.used_user_tools = Some(used);
+            assert!(validate_edit_access(&request, &output).is_err());
+        }
+        output.used_user_tools = Some(vec![id]);
+        assert!(validate_edit_access(&request, &output).is_ok());
+
+        output.edits.push(clip(1));
+        assert!(validate_edit_access(&request, &output).is_err());
+        output.edits.pop();
+
+        output.granted_edits[0].tool_id = [2; 16];
+        assert!(validate_edit_access(&request, &output).is_err());
+        output.granted_edits[0].tool_id = id;
+
+        output.granted_edits[0].index = 1;
+        assert!(validate_edit_access(&request, &output).is_err());
+        output.granted_edits[0].index = 0;
+        output.granted_edits.push(GrantedEdit {
+            index: 0,
+            tool_id: id,
+        });
+        assert!(validate_edit_access(&request, &output).is_err());
+        output.granted_edits.pop();
+
+        request.user_tools[0].root = true;
+        assert!(validate_edit_access(&request, &output).is_err());
+        request.user_tools[0].root = false;
+        request.user_tools[0].declaration.can = ToolAccess::Read;
+        assert!(validate_edit_access(&request, &output).is_err());
+        request.user_tools[0].declaration.can = ToolAccess::Change;
+
+        output.edits[0] = Edit::ClearSessionSlot {
+            track_id: 1,
+            scene: 0,
+        };
+        output.declaration = Some(serde_json::from_value(json!({"can":"destroy"})).unwrap());
+        assert!(validate_edit_access(&request, &output).is_err());
+        output.granted_edits.clear();
+        assert_eq!(
+            validate_edit_access(&request, &output).unwrap().0,
+            ["clear_session_slot"]
+        );
+    }
 }

@@ -1,18 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Context, Ui};
 use ndms_mcp::{HostRequest, HostRequestError};
 use ndms_plugins::PluginDescriptor;
-use ndms_plugins::{ApprovedBinary, PluginError, PluginHost, PluginId, PluginInfo, StagedBinary};
+use ndms_plugins::{
+    ApprovedBinary, OpenCancellation, PluginError, PluginHost, PluginId, PluginInfo, StagedBinary,
+};
 use ndms_project::ProjectDocument;
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, TrackId};
 
 use super::{BinarySelection, Card, DeviceEditorEdit, HostedApproval, read_hosted_state};
-use crate::{midi_monitor::hosted, playback::installed_worker as worker, theme};
+use crate::{
+    midi_monitor::hosted,
+    playback::{hosted_loading, installed_worker as worker},
+    theme,
+};
 
 mod binaries;
 mod card;
@@ -27,6 +34,8 @@ use hosted::ParameterReading;
 
 const APPROVED: PluginId = PluginId::AppleLowPass;
 const WORKER_TIMEOUT: Duration = Duration::from_secs(5);
+const LOAD_WAIT: Duration = Duration::from_secs(30);
+const PREPARATION_WATCHDOG: Duration = Duration::from_secs(24 * 60 * 60);
 const POLL: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
@@ -44,6 +53,14 @@ pub(super) struct PluginInspector {
     allowed: HashMap<(u64, DeviceId), Option<ApprovedBinary>>,
     binaries: BinaryInspector,
     notice: Option<(DeviceId, String)>,
+    failed_loads: HashMap<DeviceId, FailedLoad>,
+    pub(super) playback_loads: HashMap<(TrackId, DeviceId), hosted_loading::Status>,
+    pub(super) playback_load_action: Option<(
+        ndms_session::Stamp,
+        TrackId,
+        DeviceId,
+        hosted_loading::Action,
+    )>,
 }
 
 struct ActiveEditor {
@@ -51,6 +68,7 @@ struct ActiveEditor {
     request: SyncSender<HostCommand>,
     events: Receiver<HostEvent>,
     phase: Phase,
+    preparation: Option<Preparation>,
     capture: Option<Capture>,
     snapshot: Option<Snapshot>,
     mcp: Option<HostRequest>,
@@ -58,6 +76,26 @@ struct ActiveEditor {
     claims: Vec<i32>,
     claim_version: u64,
     keys: Vec<ndms_plugins::EditorKeyEvent>,
+}
+
+struct Preparation {
+    native: bool,
+    deadline: Instant,
+    cancellation: Option<Arc<OpenCancellation>>,
+}
+
+impl Drop for Preparation {
+    fn drop(&mut self) {
+        if let Some(cancellation) = &self.cancellation {
+            cancellation.cancel_preparation();
+        }
+    }
+}
+
+struct FailedLoad {
+    target: Target,
+    native: bool,
+    reason: String,
 }
 
 #[derive(Clone)]
@@ -292,10 +330,22 @@ impl PluginInspector {
         self.binaries.select_discovered(session, format, path);
     }
 
-    pub(super) fn review_discovered_plugins(&mut self, ui: &mut Ui, session: &ProjectSession) {
+    pub(super) fn review_discovered_plugins(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        lang: crate::settings::Language,
+        roots: impl FnOnce() -> crate::settings::plugin_scan::Roots,
+        log_dir: Option<std::path::PathBuf>,
+    ) {
         if let Some(track) = session.track_id(0) {
             self.binaries.review(ui, track, None, true);
         }
+        self.binaries.show_inventory(ui, lang, roots, log_dir);
+    }
+
+    pub(super) fn cancel_plugin_inventory(&mut self) {
+        self.binaries.cancel_inventory();
     }
 
     pub(super) fn set_binary_candidate(
@@ -339,17 +389,20 @@ impl PluginInspector {
             }
         }
 
+        self.failed_loads.retain(|_, failure| {
+            session.is_some_and(|session| failure.target.matches(session, &self.binaries))
+        });
         if let Some((target, native_first)) = self.pending_open.take()
             && self.editor.is_none()
             && let Some(session) = session.filter(|session| target.matches(session, &self.binaries))
         {
-            let device = target.device;
-            match start_editor(session, target, native_first) {
+            self.failed_loads.remove(&target.device);
+            match start_editor(session, target.clone(), native_first) {
                 Ok(editor) => {
                     self.editor = Some(editor);
                     self.notice = None;
                 }
-                Err(error) => self.notice = Some((device, error)),
+                Err(reason) => self.record_load_failure(target, native_first, reason),
             }
         }
 
@@ -418,6 +471,9 @@ impl PluginInspector {
                 info,
                 parameter_only,
             }) => {
+                if let Some(mut preparation) = editor.preparation.take() {
+                    preparation.cancellation = None;
+                }
                 editor.parameters.info = Some(info);
                 if parameter_only && editor.phase == Phase::Opening {
                     editor.phase = if cfg!(target_os = "linux") {
@@ -488,7 +544,41 @@ impl PluginInspector {
         }
     }
 
+    fn record_load_failure(&mut self, target: Target, native: bool, reason: String) {
+        self.failed_loads.insert(
+            target.device,
+            FailedLoad {
+                target,
+                native,
+                reason,
+            },
+        );
+    }
+
+    fn give_up_loading(&mut self, stamp: ndms_session::Stamp) {
+        let Some(mut editor) = self.editor.take() else {
+            return;
+        };
+        let Some(preparation) = editor.preparation.take() else {
+            self.editor = Some(editor);
+            return;
+        };
+        editor.finish_mcp(Err(HostRequestError::Failed), stamp);
+        self.record_load_failure(
+            editor.target,
+            preparation.native,
+            "The plug-in load was skipped. Saved settings were retained.".into(),
+        );
+    }
+
     fn editor_failed(&mut self, device: DeviceId, error: String) {
+        if let Some(editor) = &self.editor
+            && let Some(preparation) = &editor.preparation
+        {
+            self.record_load_failure(editor.target.clone(), preparation.native, error);
+            self.editor = None;
+            return;
+        }
         self.notice = Some((device, error));
         if let Some(editor) = self
             .editor
@@ -569,6 +659,7 @@ impl PluginInspector {
         session: &ProjectSession,
         track: TrackId,
         card: Card<'_>,
+        modular_small: Option<bool>,
     ) {
         let Some(plugin) = plugin_id(card) else {
             return;
@@ -637,8 +728,39 @@ impl PluginInspector {
         {
             ui.label(egui::RichText::new(message).color(theme::WARNING));
         }
+        if let Some(status) = self.playback_loads.get(&(track, card.id)) {
+            if let Some(action) = status.show(ui, card.stage == DeviceKind::Instrument) {
+                self.playback_load_action = Some((session.stamp(), track, card.id, action));
+                ui.ctx().request_repaint();
+            }
+            // Keep an already-open editor's controls accessible while playback prepares.
+            if current.is_none() {
+                return;
+            }
+        }
+        if let Some(failure) = self
+            .failed_loads
+            .get(&card.id)
+            .filter(|failure| failure.target.matches(session, &self.binaries))
+        {
+            ui.colored_label(theme::WARNING, "Plug-in couldn't load.");
+            ui.label(theme::secondary(&failure.reason));
+            if ui
+                .add_enabled(
+                    self.editor.is_none() && self.pending_open.is_none(),
+                    egui::Button::new("Try again"),
+                )
+                .clicked()
+                && self.queue_editor(session, track, card.id, plugin, failure.native)
+            {
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
         let mut view = ViewState::load(ui);
-        if ui
+        if let Some(small) = modular_small {
+            view.full = !small;
+        } else if ui
             .button(if view.full {
                 "Compact card"
             } else {
@@ -669,6 +791,29 @@ impl PluginInspector {
                     {
                         self.editor = None;
                         self.notice = None;
+                    }
+                }
+                Phase::Opening if editor.preparation.is_some() => {
+                    let preparation = editor.preparation.as_mut().expect("loading editor");
+                    let now = Instant::now();
+                    if now >= preparation.deadline {
+                        ui.colored_label(theme::WARNING, "Plug-in isn't responding.");
+                        if ui.button("Keep waiting").clicked() {
+                            preparation.deadline = now + LOAD_WAIT;
+                            ui.ctx().request_repaint();
+                        }
+                    } else {
+                        ui.spinner();
+                        ui.label(theme::secondary("Loading plug-in…"));
+                    }
+                    let label = if now >= preparation.deadline {
+                        "Give up"
+                    } else {
+                        "Cancel"
+                    };
+                    if ui.button(label).clicked() {
+                        self.give_up_loading(session.stamp());
+                        ui.ctx().request_repaint();
                     }
                 }
                 Phase::Opening => {
@@ -907,12 +1052,20 @@ fn start_editor(
     let launch = target.clone();
     let (request, requests) = mpsc::sync_channel(1);
     let (event, events) = mpsc::sync_channel(16);
+    let cancellation = Arc::new(OpenCancellation::default());
+    let prepare = cancellation.clone();
     std::thread::Builder::new()
         .name("ndms-plugin-editor-ui".into())
         .spawn(move || {
-            if let Err(error) =
-                run_editor(&doc, &launch, native_first, &parameters, requests, &event)
-            {
+            if let Err(error) = run_editor(
+                &doc,
+                &launch,
+                native_first,
+                &parameters,
+                requests,
+                &event,
+                &prepare,
+            ) {
                 let _ = event.send(HostEvent::Failed(error));
             }
         })
@@ -922,6 +1075,11 @@ fn start_editor(
         request,
         events,
         phase: Phase::Opening,
+        preparation: Some(Preparation {
+            native: native_first,
+            deadline: Instant::now() + LOAD_WAIT,
+            cancellation: Some(cancellation),
+        }),
         capture: None,
         snapshot: None,
         mcp: None,
@@ -975,6 +1133,7 @@ fn run_editor(
     automated_parameters: &[u32],
     commands: Receiver<HostCommand>,
     event: &SyncSender<HostEvent>,
+    cancellation: &OpenCancellation,
 ) -> Result<(), String> {
     let plugin = target.plugin;
     let binary = target.binary.as_ref();
@@ -989,16 +1148,29 @@ fn run_editor(
     }
     let worker = editor_worker()?;
     let mut host = match binary {
-        Some(binary) if native_first => {
-            PluginHost::open_binary_for_editor(&worker, plugin, binary, 48_000, WORKER_TIMEOUT)
-        }
-        Some(binary) => PluginHost::open_binary(&worker, plugin, binary, 48_000, WORKER_TIMEOUT),
-        None if plugin == APPROVED => PluginHost::open(&worker, plugin, 48_000, WORKER_TIMEOUT),
-        None => {
+        Some(binary) if native_first => PluginHost::open_editor_cancellable(
+            &worker,
+            plugin,
+            binary,
+            48_000,
+            PREPARATION_WATCHDOG,
+            cancellation,
+        ),
+        None if plugin != APPROVED => {
             return Err("Select and approve the plug-in binary before opening its editor.".into());
         }
+        _ => PluginHost::open_cancellable(
+            &worker,
+            plugin,
+            binary,
+            48_000,
+            PREPARATION_WATCHDOG,
+            cancellation,
+        ),
     }
     .map_err(|error| error.to_string())?;
+    host.set_request_timeout(WORKER_TIMEOUT)
+        .map_err(|error| error.to_string())?;
     if let Some(state) = &initial {
         host.restore_state(state)
             .map_err(|error| error.to_string())?;
@@ -1030,6 +1202,11 @@ fn run_editor(
         return host.close().map_err(|error| error.to_string());
     }
     if native_first {
+        if open_cancelled(&commands) {
+            host.close().map_err(|error| error.to_string())?;
+            let _ = event.send(HostEvent::Closed);
+            return Ok(());
+        }
         let initial_event = match host.open_editor() {
             Ok(_) => {
                 open = true;

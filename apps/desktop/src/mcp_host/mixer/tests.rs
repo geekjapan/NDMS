@@ -315,7 +315,7 @@ fn desktop_mixer_mcp_publishes_current_engine_levels_with_the_mixer_hidden() {
                 &mut workspace.session,
                 &workspace.song.tempo,
                 end,
-                false,
+                Default::default(),
                 |_| {},
             );
             if app

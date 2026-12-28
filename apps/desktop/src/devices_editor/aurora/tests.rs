@@ -133,6 +133,59 @@ fn drop_file(path: &Path) -> Vec<DroppedFile> {
 }
 
 #[test]
+fn oscillator_factory_sound_drop_uses_the_same_wavetable_import() {
+    let mut session = session();
+    let track = session.track_id(0).unwrap();
+    let stamp = session.stamp();
+    let mut devices = DeviceEditor::default();
+    let ctx = editor::test_context();
+    let initial = open(&ctx, &mut devices, &session, track, 940.0);
+    let point = plot_rects(&initial)[1].center();
+    let sound = kit_samples::Sound::find(Path::new("Nota Kits/Volta/Kick.wav")).unwrap();
+    egui::DragAndDrop::set_payload(&ctx, kit_samples::Drag { sound, stamp });
+    let (_, edits) = frame(
+        &ctx,
+        &mut devices,
+        &session,
+        track,
+        940.0,
+        vec![
+            Event::PointerMoved(point),
+            Event::PointerButton {
+                pos: point,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        vec![],
+    );
+    assert!(edits.is_empty());
+    assert!(egui::DragAndDrop::payload::<kit_samples::Drag>(&ctx).is_none());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, edits) = frame(&ctx, &mut devices, &session, track, 940.0, vec![], vec![]);
+        if !edits.is_empty() {
+            session.apply(stamp, &edits).unwrap();
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "factory wavetable did not commit"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let [first, second] = preview(&session);
+    assert!(!first.active);
+    assert!(second.active);
+    assert!(second.frames > 0);
+    assert_eq!(second.name, "Kick.wav");
+    assert_ne!(second.plots(0), WavetablePreview::default().plots(0));
+    session.undo(session.stamp()).unwrap();
+    assert!(!preview(&session)[1].active);
+}
+
+#[test]
 fn oscillator_drop_targets_each_split_plot_and_survives_undo_and_project_reload() {
     let dir = tempfile::tempdir().unwrap();
     let right = dir.path().join("right.WAV");

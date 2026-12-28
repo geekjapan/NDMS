@@ -468,6 +468,7 @@ mod tests {
             project: Default::default(),
             arrangement: Default::default(),
             new_track_ids: None,
+            user_tools: Vec::new(),
         };
         let finished = super::super::evaluate(&executable, &request, || Ok(()))
             .unwrap()

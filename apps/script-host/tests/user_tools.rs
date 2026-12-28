@@ -1,0 +1,850 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+#![cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )
+))]
+
+use std::path::Path;
+use std::sync::Arc;
+
+use ndms_project::ProjectDocument;
+use ndms_scripts::{
+    BundleScript, CallableTool, Cancellation, ScriptError, ScriptHost, preview_tool_patch,
+    preview_tool_patch_with_tools, review_session_script, validate_reviewable_tool_patch,
+};
+use ndms_session::{Command, ProjectSession, ScriptAsset, ScriptAssetKind};
+use serde_json::json;
+
+const SET_TEMPO: &str = r#"export default tool({
+    name: "Set Tempo",
+    params: { bpm: int(20, 200, 125) },
+    run({ bpm }) {
+        if (typeof callerSecret !== "undefined" || nota.read_user_tool || nota.list_versions) {
+            throw new Error("ambient caller state");
+        }
+        const before = nota.get_transport().bpm;
+        nota.set_tempo({ bpm });
+        return { before, after: nota.get_transport().bpm };
+    }
+});"#;
+
+fn host() -> ScriptHost {
+    ScriptHost::new(Path::new(env!("CARGO_BIN_EXE_ndms-script-host"))).unwrap()
+}
+
+fn put(
+    session: &mut ProjectSession,
+    n: usize,
+    kind: ScriptAssetKind,
+    source: &str,
+) -> BundleScript {
+    session
+        .apply(
+            session.stamp(),
+            &[Command::PutScript {
+                asset: ScriptAsset {
+                    id: format!("00000000-0000-4000-8000-{n:012}"),
+                    kind,
+                    name: format!("Synthetic tool {n}"),
+                    source: source.into(),
+                    version: 1,
+                    enabled: true,
+                    author: None,
+                    description: None,
+                },
+            }],
+        )
+        .unwrap();
+    review_session_script(session, n - 1).unwrap()
+}
+
+fn grant(host: &ScriptHost, session: &ProjectSession, bundle: &BundleScript) -> Arc<CallableTool> {
+    host.approve(bundle.fingerprint());
+    let cancel = Cancellation::default();
+    let run = host.prepare_bundle_inspection(session, bundle).unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    let inspection = host.finish_inspection(staged, &cancel).unwrap();
+    host.callable_tool(session, bundle, inspection.tool.as_ref().unwrap())
+        .unwrap()
+}
+
+#[test]
+fn callable_budget_counts_json_escaping_and_leaves_a_working_catalog() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let host = host();
+    let mut tools = Vec::new();
+    let mut rejected = false;
+    for n in 1..=8 {
+        let source = format!(
+            "/*{}*/{}",
+            "\\".repeat(240 * 1024),
+            SET_TEMPO.replace("Set Tempo", &format!("Tempo {n}"))
+        );
+        let bundle = put(&mut session, n, ScriptAssetKind::Tool, &source);
+        let mut proposed = tools.clone();
+        proposed.push(grant(&host, &session, &bundle));
+        match host.check_callable_tools(&session, &bundle, &proposed) {
+            Ok(()) => tools = proposed,
+            Err(ScriptError::Input(reason)) if reason.contains("request budget") => {
+                rejected = true;
+                break;
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+    assert!(rejected && !tools.is_empty());
+    let index = tools.len() + 2;
+    let source = format!("/*{}*/{SET_TEMPO}", "\x01".repeat(252 * 1024));
+    let caller = put(&mut session, index, ScriptAssetKind::Tool, &source);
+    host.approve(caller.fingerprint());
+    let run = host
+        .prepare_bundle_with_tools(&session, &caller, json!({}), &tools)
+        .unwrap();
+    host.execute(run, &Cancellation::default()).unwrap();
+}
+
+fn bpm(session: &ProjectSession) -> f64 {
+    session.document().manifest()["transport"]["bpm"]
+        .as_f64()
+        .unwrap_or(120.0)
+}
+
+#[test]
+fn javascript_calls_share_staged_edits_and_one_undo_step() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let target = put(&mut session, 1, ScriptAssetKind::Tool, SET_TEMPO);
+    let caller = put(
+        &mut session,
+        2,
+        ScriptAssetKind::Tool,
+        r#"globalThis.callerSecret = true;
+        tool({ name: "Caller", run() {
+            const schema = nota.describe("user_set_tempo");
+            if (schema.properties.bpm.maximum !== 200 ||
+                !nota.list().some(item => item.name === "user_set_tempo" && item.safety === "change")) {
+                throw new Error("missing tool metadata");
+            }
+            nota.set_tempo({bpm: 130});
+            const first = nota.user_set_tempo({bpm: 141});
+            const second = nota.user_set_tempo();
+            return [first, second, nota.user_read_tempo()];
+        }});"#,
+    );
+    let reader = put(
+        &mut session,
+        3,
+        ScriptAssetKind::Tool,
+        "tool({name:'Read Tempo',can:'read',run(){return nota.get_transport().bpm;}});",
+    );
+    let caller_host = host();
+    let target_host = host();
+    let tools = [
+        grant(&target_host, &session, &target),
+        grant(&target_host, &session, &reader),
+    ];
+    let caller_grant = grant(&caller_host, &session, &caller);
+    let cancel = Cancellation::default();
+    let initial = bpm(&session);
+    for published in [false, true] {
+        let run = if published {
+            caller_host.prepare_published_tool_with_tools(
+                &session,
+                &caller,
+                caller_grant.declaration(),
+                json!({}),
+                &tools,
+            )
+        } else {
+            caller_host.prepare_bundle_with_tools(&session, &caller, json!({}), &tools)
+        }
+        .unwrap();
+        let staged = caller_host.execute(run, &cancel).unwrap();
+        assert_eq!(bpm(&session), initial);
+        let result = caller_host.commit(&mut session, staged, &cancel).unwrap();
+        assert_eq!(
+            result.result,
+            json!([{"before":130,"after":141}, {"before":141,"after":125}, 125])
+        );
+        assert_eq!(bpm(&session), 125.0);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(bpm(&session), initial);
+    }
+}
+
+#[test]
+fn patch_calls_use_wired_arguments_and_produce_a_result() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let target = put(&mut session, 1, ScriptAssetKind::Tool, SET_TEMPO);
+    let patch = json!({
+        "format":"nota.patch","formatVersion":1,"kind":"tool",
+        "meta":{"name":"  Wired tempo  "},
+        "blocks":[
+            {"id":"start","type":"event.run"},
+            {"id":"tempo","type":"value.number","params":{"value":147}},
+            {"id":"call","type":"user.set_tempo"},
+            {"id":"result","type":"value.get","params":{"path":"after"}},
+            {"id":"log","type":"logic.print"}
+        ],
+        "wires":[
+            {"from":"start.fired","to":"call.run"},
+            {"from":"tempo.out","to":"call.bpm"},
+            {"from":"call.done","to":"log.run"},
+            {"from":"call.result","to":"result.from"},
+            {"from":"result.out","to":"log.value"}
+        ]
+    });
+    let source = patch.to_string();
+    let caller_host = host();
+    let target_host = host();
+    let tool = grant(&target_host, &session, &target);
+    let tools = std::slice::from_ref(&tool);
+    let caller = put(&mut session, 2, ScriptAssetKind::ToolPatch, &source);
+    caller_host.approve(caller.fingerprint());
+    assert!(
+        caller_host
+            .prepare_bundle(&session, &caller, json!({}))
+            .is_err()
+    );
+    assert_eq!(
+        validate_reviewable_tool_patch(&source).unwrap(),
+        "Wired tempo"
+    );
+
+    let mut invalid = patch.clone();
+    invalid["wires"][1]["to"] = json!("call.unknown");
+    assert!(preview_tool_patch_with_tools(&invalid.to_string(), tools).is_err());
+
+    let mut wrong_type = patch.clone();
+    wrong_type["blocks"][1]["type"] = json!("value.text");
+    wrong_type["blocks"][1]["params"]["value"] = json!("147");
+    let error = preview_tool_patch_with_tools(&wrong_type.to_string(), tools).unwrap_err();
+    assert!(error.to_string().contains("this input needs a number"));
+
+    let mut too_early = patch;
+    too_early["wires"][2]["from"] = json!("start.fired");
+    too_early["wires"].as_array_mut().unwrap().swap(0, 2);
+    let error = preview_tool_patch_with_tools(&too_early.to_string(), tools).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("result is used before this block runs")
+    );
+
+    let cancel = Cancellation::default();
+    let run = caller_host
+        .prepare_bundle_with_tools(&session, &caller, json!({}), tools)
+        .unwrap();
+    let staged = caller_host.execute(run, &cancel).unwrap();
+    let result = caller_host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(result.log, ["147"]);
+    assert_eq!(bpm(&session), 147.0);
+}
+
+#[test]
+fn mixed_patch_watches_and_runs_with_revocable_user_tool_grant() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let host = host();
+    let target = put(&mut session, 1, ScriptAssetKind::Tool, SET_TEMPO);
+    let tool = grant(&host, &session, &target);
+    let tools = std::slice::from_ref(&tool);
+    let mut patch = json!({
+        "format":"nota.patch","formatVersion":1,"kind":"tool",
+        "blocks":[
+            {"id":"start","type":"event.run"},
+            {"id":"beat","type":"event.beat"},
+            {"id":"call","type":"user.set_tempo","params":{"bpm":147}},
+            {"id":"tempo","type":"op.set_tempo","params":{"bpm":132}}
+        ],
+        "wires":[
+            {"from":"start.fired","to":"call.run"},
+            {"from":"beat.fired","to":"tempo.run"}
+        ]
+    });
+    let review = put(
+        &mut session,
+        2,
+        ScriptAssetKind::ToolPatch,
+        &patch.to_string(),
+    );
+    patch["wires"][0]["from"] = json!("beat.fired");
+    assert!(matches!(
+        preview_tool_patch_with_tools(&patch.to_string(), tools),
+        Err(ScriptError::Rejected(reason)) if reason.contains("user tools require an On run block")
+    ));
+
+    host.approve(review.fingerprint());
+    let cancel = Cancellation::default();
+    let run = host
+        .prepare_bundle_with_tools(&session, &review, json!({}), tools)
+        .unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(bpm(&session), 147.0);
+
+    let run = host
+        .prepare_bundle_inspection_with_tools(&session, &review, tools)
+        .unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    let inspection = host.finish_inspection(staged, &cancel).unwrap();
+    let mut watch = host
+        .start_listeners(&session, &review, &inspection)
+        .unwrap();
+    let run = watch
+        .prepare_event(&host, &session, "beat", json!({"beat":1}))
+        .unwrap()
+        .unwrap();
+    let staged = host.execute(run, watch.cancellation()).unwrap();
+    watch.apply_event(&host, &mut session, staged).unwrap();
+    assert_eq!(
+        watch.preview(&session).unwrap().manifest()["transport"]["bpm"],
+        132.0
+    );
+    watch.stop();
+    assert!(watch.preview(&session).is_none());
+    assert_eq!(bpm(&session), 147.0);
+    assert!(matches!(
+        watch.prepare_event(&host, &session, "beat", json!({"beat":2})),
+        Err(ScriptError::Cancelled)
+    ));
+
+    let mut watch = host
+        .start_listeners(&session, &review, &inspection)
+        .unwrap();
+    let run = watch
+        .prepare_event(&host, &session, "beat", json!({"beat":3}))
+        .unwrap()
+        .unwrap();
+    let staged = host.execute(run, watch.cancellation()).unwrap();
+    host.revoke(target.fingerprint());
+    assert!(matches!(
+        watch.apply_event(&host, &mut session, staged),
+        Err(ScriptError::Revoked(fingerprint)) if fingerprint == target.fingerprint()
+    ));
+    assert!(matches!(
+        host.prepare_bundle_with_tools(&session, &review, json!({}), tools),
+        Err(ScriptError::Revoked(fingerprint)) if fingerprint == target.fingerprint()
+    ));
+    assert_eq!(bpm(&session), 147.0);
+}
+
+#[test]
+fn patch_user_tool_converts_known_boolean_and_validates_dynamic_result_at_runtime() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let target = put(
+        &mut session,
+        1,
+        ScriptAssetKind::Tool,
+        "tool({name:'Measure',can:'read',params:{amount:int(0,1,0)},run({amount}){return amount;}});",
+    );
+    let host = host();
+    let tool = grant(&host, &session, &target);
+    let tools = std::slice::from_ref(&tool);
+    let mut patch = json!({
+        "format":"nota.patch","formatVersion":1,"kind":"tool",
+        "blocks":[
+            {"id":"start","type":"event.run"},
+            {"id":"flag","type":"value.yesNo","params":{"value":true}},
+            {"id":"read","type":"op.get_transport"},
+            {"id":"call","type":"user.measure"},
+            {"id":"print","type":"logic.print"}
+        ],
+        "wires":[
+            {"from":"start.fired","to":"call.run"},
+            {"from":"flag.out","to":"call.amount"},
+            {"from":"call.done","to":"print.run"},
+            {"from":"call.result","to":"print.value"}
+        ]
+    });
+    let caller = put(
+        &mut session,
+        2,
+        ScriptAssetKind::ToolPatch,
+        &patch.to_string(),
+    );
+    host.approve(caller.fingerprint());
+    let run = host
+        .prepare_bundle_with_tools(&session, &caller, json!({}), tools)
+        .unwrap();
+    let cancel = Cancellation::default();
+    let staged = host.execute(run, &cancel).unwrap();
+    let result = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(result.log, ["1"]);
+
+    patch["wires"][0]["to"] = json!("read.run");
+    patch["wires"][1]["from"] = json!("read.result");
+    patch["wires"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"from":"read.done","to":"call.run"}));
+    let caller = put(
+        &mut session,
+        3,
+        ScriptAssetKind::ToolPatch,
+        &patch.to_string(),
+    );
+    host.approve(caller.fingerprint());
+    let run = host
+        .prepare_bundle_with_tools(&session, &caller, json!({}), tools)
+        .unwrap();
+    assert!(
+        host.execute(run, &cancel)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("unknown tool argument or invalid value")
+    );
+}
+
+#[test]
+fn patch_builtin_results_follow_order_and_conditional_scope() {
+    let mut patch = json!({
+        "format":"nota.patch","formatVersion":1,"kind":"tool",
+        "blocks":[
+            {"id":"start","type":"event.run"},
+            {"id":"read","type":"op.get_transport"},
+            {"id":"branch","type":"logic.if","params":{"value":true}},
+            {"id":"result","type":"value.get","params":{"path":"bpm"}},
+            {"id":"print","type":"logic.print"}
+        ],
+        "wires":[
+            {"from":"start.fired","to":"branch.run"},
+            {"from":"start.fired","to":"print.run"},
+            {"from":"branch.yes","to":"read.run"},
+            {"from":"read.result","to":"result.from"},
+            {"from":"result.out","to":"print.value"}
+        ]
+    });
+    let error = preview_tool_patch(&patch.to_string()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("result is used before this block runs")
+    );
+
+    patch["blocks"][2]["type"] = json!("logic.print");
+    patch["blocks"][2]["params"]["value"] = json!("between");
+    patch["wires"][0]["to"] = json!("read.run");
+    patch["wires"][1]["to"] = json!("branch.run");
+    patch["wires"][2]["from"] = json!("branch.done");
+    patch["wires"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"from":"read.done","to":"print.run"}));
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let caller = put(
+        &mut session,
+        1,
+        ScriptAssetKind::ToolPatch,
+        &patch.to_string(),
+    );
+    let host = host();
+    host.approve(caller.fingerprint());
+    let run = host.prepare_bundle(&session, &caller, json!({})).unwrap();
+    let cancel = Cancellation::default();
+    let staged = host.execute(run, &cancel).unwrap();
+    let result = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(result.log, ["120", "between", "120"]);
+}
+
+#[test]
+fn nested_failures_discard_all_edits_even_when_javascript_catches_them() {
+    for (body, access, expected) in [
+        (
+            "try { nota.user_set_tempo({bpm: 999}); } catch {}",
+            "change",
+            "unknown tool argument",
+        ),
+        (
+            "try { nota.user_set_tempo({bpm: 140}); } catch {}",
+            "read",
+            "run capability",
+        ),
+        (
+            "try { nota.user_set_tempo({bpm: 140}); } catch {}",
+            "change",
+            "call failed",
+        ),
+        (
+            "for (let i = 0; i < 65; i++) nota.user_set_tempo();",
+            "change",
+            "limit reached",
+        ),
+    ] {
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let target_source = if expected == "call failed" {
+            SET_TEMPO.replace(
+                "return { before, after: nota.get_transport().bpm };",
+                "throw new Error('child failure');",
+            )
+        } else if expected == "limit reached" {
+            SET_TEMPO.replace("nota.set_tempo({ bpm });", "")
+        } else {
+            SET_TEMPO.into()
+        };
+        let target = put(&mut session, 1, ScriptAssetKind::Tool, &target_source);
+        let before = if access == "change" {
+            "nota.set_tempo({bpm: 130});"
+        } else {
+            ""
+        };
+        let caller = put(
+            &mut session,
+            2,
+            ScriptAssetKind::Tool,
+            &format!("tool({{name:'Caller',can:'{access}',run(){{{before}{body}}}}});"),
+        );
+        let host = host();
+        let tool = grant(&host, &session, &target);
+        host.approve(caller.fingerprint());
+        let initial = session.stamp();
+        let cancel = Cancellation::default();
+        let tools = std::slice::from_ref(&tool);
+        let run = host
+            .prepare_bundle_with_tools(&session, &caller, json!({}), tools)
+            .unwrap();
+        let error = host.execute(run, &cancel).err().expect("run must fail");
+        assert!(error.to_string().contains(expected), "{error}");
+        assert_eq!(session.stamp(), initial);
+    }
+}
+
+#[test]
+fn unavailable_ambiguous_and_stale_grants_fail_closed() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let target = put(&mut session, 1, ScriptAssetKind::Tool, SET_TEMPO);
+    let caller = put(
+        &mut session,
+        2,
+        ScriptAssetKind::Tool,
+        "tool({name:'Caller',run(){return nota.user_set_tempo({bpm:144});}});",
+    );
+    let initial_bpm = bpm(&session);
+    let host = host();
+    let tool = grant(&host, &session, &target);
+    host.approve(caller.fingerprint());
+    let cancel = Cancellation::default();
+
+    let run = host.prepare_bundle(&session, &caller, json!({})).unwrap();
+    assert!(host.execute(run, &cancel).is_err());
+    assert!(
+        host.prepare_bundle_with_tools(&session, &caller, json!({}), &[tool.clone(), tool.clone()])
+            .is_err()
+    );
+
+    let run = host
+        .prepare_bundle_with_tools(&session, &caller, json!({}), std::slice::from_ref(&tool))
+        .unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    host.revoke(target.fingerprint());
+    host.approve(target.fingerprint());
+    assert!(matches!(
+        host.commit(&mut session, staged, &cancel),
+        Err(ScriptError::Revoked(_))
+    ));
+    assert_eq!(bpm(&session), initial_bpm);
+
+    let tool = grant(&host, &session, &target);
+    let run = host
+        .prepare_bundle_with_tools(&session, &caller, json!({}), std::slice::from_ref(&tool))
+        .unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    drop(tool);
+    assert!(host.commit(&mut session, staged, &cancel).is_err());
+    assert_eq!(bpm(&session), initial_bpm);
+
+    let tool = grant(&host, &session, &target);
+    let run = host
+        .prepare_bundle_with_tools(&session, &caller, json!({}), std::slice::from_ref(&tool))
+        .unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    let replacement = put(
+        &mut session,
+        1,
+        ScriptAssetKind::Tool,
+        &SET_TEMPO.replace("125", "126"),
+    );
+    assert!(host.commit(&mut session, staged, &cancel).is_err());
+    assert_eq!(bpm(&session), initial_bpm);
+
+    let replacement = grant(&host, &session, &replacement);
+    let run = host
+        .prepare_bundle_with_tools(
+            &session,
+            &caller,
+            json!({}),
+            std::slice::from_ref(&replacement),
+        )
+        .unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    session.replace(session.document().clone());
+    assert!(host.commit(&mut session, staged, &cancel).is_err());
+    assert_eq!(bpm(&session), initial_bpm);
+}
+
+#[test]
+fn local_tool_with_the_same_title_as_a_granted_tool_is_not_recursion() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let target = put(&mut session, 1, ScriptAssetKind::Tool, SET_TEMPO);
+    let caller = put(
+        &mut session,
+        2,
+        ScriptAssetKind::Tool,
+        "tool({name:'Set Tempo',run(){return nota.user_set_tempo({bpm:146});}});",
+    );
+    let host = host();
+    let grants = [grant(&host, &session, &target)];
+    host.approve(caller.fingerprint());
+    let run = host
+        .prepare_bundle_with_tools(&session, &caller, json!({}), &grants)
+        .unwrap();
+    let cancel = Cancellation::default();
+    let staged = host.execute(run, &cancel).unwrap();
+    host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(bpm(&session), 146.0);
+}
+
+#[test]
+fn published_tools_can_call_another_tool_but_cycles_fail_atomically() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let first = put(
+        &mut session,
+        1,
+        ScriptAssetKind::Tool,
+        "tool({name:'First',run(){nota.set_tempo({bpm:146}); return nota.user_second();}});",
+    );
+    let second = put(
+        &mut session,
+        2,
+        ScriptAssetKind::Tool,
+        "tool({name:'Second',run(){return nota.user_first();}});",
+    );
+    let first_host = host();
+    let second_host = host();
+    let grants = [
+        grant(&first_host, &session, &first),
+        grant(&second_host, &session, &second),
+    ];
+    let cancel = Cancellation::default();
+    let stamp = session.stamp();
+    let run = first_host
+        .prepare_published_tool_with_tools(
+            &session,
+            &first,
+            grants[0].declaration(),
+            json!({}),
+            &grants,
+        )
+        .unwrap();
+    let error = first_host
+        .execute(run, &cancel)
+        .err()
+        .expect("cycles must fail");
+    assert!(
+        error.to_string().contains("recursive user tool call"),
+        "{error}"
+    );
+    assert_eq!(session.stamp(), stamp);
+}
+
+const MAKE_CLIP: &str = r#"tool({
+    name: 'Make Clip', can: 'change',
+    params: {trackId: int(1, 2147483647), scene: int(0, 3, 0)},
+    run({trackId, scene}) {
+        nota.add_session_midi_clip({trackId, scene});
+    }
+});"#;
+
+fn clip_session() -> ProjectSession {
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{"type":1}]);
+    manifest["sceneCount"] = json!(4);
+    ProjectSession::new(document.with_manifest(manifest).unwrap())
+}
+
+#[test]
+fn destructive_confirmation_revalidates_only_its_tool_dependencies() {
+    let mut session = clip_session();
+    let edit = put(&mut session, 1, ScriptAssetKind::Tool, MAKE_CLIP);
+    let wrapper = put(
+        &mut session,
+        2,
+        ScriptAssetKind::Tool,
+        "tool({name:'Wrap Read',can:'read',run(){return nota.user_read_tempo();}});",
+    );
+    let reader = put(
+        &mut session,
+        3,
+        ScriptAssetKind::Tool,
+        "tool({name:'Read Tempo',can:'read',run(){return 146;}});",
+    );
+    let unused = put(
+        &mut session,
+        4,
+        ScriptAssetKind::Tool,
+        "tool({name:'Unused',can:'read',run(){return 99;}});",
+    );
+    let caller = put(
+        &mut session,
+        5,
+        ScriptAssetKind::Tool,
+        r#"tool({name:'Replace Clip',can:'destroy',params:{metadata:int(0,2,0)},run({metadata}){
+            if (metadata === 1) nota.list();
+            if (metadata === 2) nota.describe('user_unused');
+            const {id:trackId} = nota.get_overview().tracks[0];
+            nota.user_make_clip({trackId});
+            nota.clear_session_slot({trackId,scene:0});
+            nota.set_tempo({bpm:nota.user_wrap_read()});
+        }});"#,
+    );
+    let host = host();
+    host.approve(caller.fingerprint());
+    let before = session.document().manifest().clone();
+    let stamp = session.stamp();
+    let dependencies = [&edit, &wrapper, &reader, &unused];
+    for (withdrawn, metadata, ends_publication) in [
+        (0, 0, false),
+        (1, 0, true),
+        (2, 0, false),
+        (3, 1, true),
+        (3, 2, true),
+        (3, 0, true),
+    ] {
+        let mut grants: Vec<_> = dependencies
+            .iter()
+            .map(|bundle| grant(&host, &session, bundle))
+            .collect();
+        let cancel = Cancellation::default();
+        let run = host
+            .prepare_bundle_with_tools(&session, &caller, json!({"metadata":metadata}), &grants)
+            .unwrap();
+        let staged = host.execute(run, &cancel).unwrap();
+        assert_eq!(staged.destructive_operations(), ["clear_session_slot"]);
+        assert_eq!(session.stamp(), stamp);
+
+        let fingerprint = dependencies[withdrawn].fingerprint();
+        if ends_publication {
+            drop(grants.remove(withdrawn));
+        } else {
+            host.revoke(fingerprint);
+            host.approve(fingerprint);
+        }
+        let result = host.commit_with_destroy_confirmation(&mut session, staged, &cancel);
+        if withdrawn == 3 && metadata == 0 {
+            result.unwrap();
+            assert_eq!(bpm(&session), 146.0);
+        } else {
+            if ends_publication {
+                assert!(matches!(
+                    result,
+                    Err(ScriptError::Input("a user tool publication ended"))
+                ));
+            } else {
+                assert!(matches!(result, Err(ScriptError::Revoked(id)) if id == fingerprint));
+            }
+            assert_eq!(session.stamp(), stamp);
+            assert_eq!(session.document().manifest(), &before);
+        }
+    }
+}
+
+#[test]
+fn plain_javascript_can_commit_granted_clip_edits_with_one_undo() {
+    let mut session = clip_session();
+    let target = put(&mut session, 1, ScriptAssetKind::Tool, MAKE_CLIP);
+    let caller = put(
+        &mut session,
+        2,
+        ScriptAssetKind::Script,
+        r#"const {id:trackId} = nota.get_overview().tracks[0];
+        nota.user_make_clip({trackId});
+        nota.set_tempo({bpm:137});
+        nota.user_make_clip({trackId, scene:2});"#,
+    );
+    let host = host();
+    host.approve(caller.fingerprint());
+    let grants = [grant(&host, &session, &target)];
+    let run = |session: &ProjectSession| {
+        host.prepare_bundle_with_tools(session, &caller, json!({}), &grants)
+            .unwrap()
+    };
+    let before = session.document().manifest().clone();
+    let stamp = session.stamp();
+
+    let cancel = Cancellation::default();
+    let staged = host.execute(run(&session), &cancel).unwrap();
+    assert_eq!(session.stamp(), stamp);
+    cancel.cancel();
+    assert!(matches!(
+        host.commit(&mut session, staged, &cancel),
+        Err(ScriptError::Cancelled)
+    ));
+    assert_eq!(session.document().manifest(), &before);
+    assert_eq!(session.stamp(), stamp);
+
+    let cancel = Cancellation::default();
+    let staged = host.execute(run(&session), &cancel).unwrap();
+    let result = host.commit(&mut session, staged, &cancel).unwrap();
+    let slots = session.document().manifest()["tracks"][0]["sessionSlots"]
+        .as_array()
+        .unwrap();
+    assert_eq!(slots.len(), 2);
+    assert_eq!(slots[0]["scene"], 0);
+    assert_eq!(slots[1]["scene"], 2);
+    assert_eq!(bpm(&session), 137.0);
+    session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+}
+
+#[test]
+fn a_granted_clip_call_cannot_authorize_raw_or_destructive_edits() {
+    for (target_source, body) in [
+        (
+            MAKE_CLIP.to_owned(),
+            "nota.user_make_clip({trackId}); nota.add_session_midi_clip({trackId, scene:2});",
+        ),
+        (
+            MAKE_CLIP.to_owned(),
+            "nota.user_make_clip({get trackId() {
+                nota.add_session_midi_clip({trackId, scene:2}); return trackId;
+            }});",
+        ),
+        (
+            MAKE_CLIP.replace(
+                "nota.add_session_midi_clip({trackId, scene});",
+                "nota.add_session_midi_clip({trackId, scene});
+                 try { nota.clear_session_slot({trackId, scene}); } catch {}",
+            ),
+            "nota.user_make_clip({trackId});",
+        ),
+    ] {
+        let mut session = clip_session();
+        let target = put(&mut session, 1, ScriptAssetKind::Tool, &target_source);
+        let caller = put(
+            &mut session,
+            2,
+            ScriptAssetKind::Script,
+            &format!("const {{id:trackId}} = nota.get_overview().tracks[0]; {body}"),
+        );
+        let host = host();
+        host.approve(caller.fingerprint());
+        let grants = [grant(&host, &session, &target)];
+        let run = host
+            .prepare_bundle_with_tools(&session, &caller, json!({}), &grants)
+            .unwrap();
+        let before = session.document().manifest().clone();
+        let stamp = session.stamp();
+        assert!(matches!(
+            host.execute(run, &Cancellation::default()),
+            Err(ScriptError::Rejected(_))
+        ));
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &before);
+    }
+}

@@ -781,7 +781,7 @@ mod tests {
                     &mut ws.session,
                     &ws.song.tempo,
                     64.0,
-                    false,
+                    Default::default(),
                     |action| {
                         launches.push(action);
                     },

@@ -1115,7 +1115,10 @@ mod tests {
             session,
             &workspace.song.tempo,
             0.001,
-            app.recording.holds_transport(),
+            crate::playback::RecordingActivity {
+                transport: app.recording.holds_transport(),
+                strata: false,
+            },
             |_| {},
         );
         assert!(app.playback.playing);
@@ -1169,7 +1172,10 @@ mod tests {
                 &mut workspace.session,
                 &workspace.song.tempo,
                 end,
-                app.recording.holds_transport(),
+                crate::playback::RecordingActivity {
+                    transport: app.recording.holds_transport(),
+                    strata: false,
+                },
                 |_| {},
             );
             app.recording_tick(&ctx);

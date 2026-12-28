@@ -1201,6 +1201,11 @@ impl Capture {
         }
         // Events queued while opening the journal precede the acknowledged capture boundary.
         if session.waiting_for_snapshot
+            && matches!(event.kind, SessionEventKind::GraphReplaced { next, .. } if next == event.stamp)
+        {
+            return;
+        }
+        if session.waiting_for_snapshot
             && !matches!(event.kind, SessionEventKind::PassStarted { request, .. }
                 if session.pass.as_ref().is_some_and(|pass| pass.id() == request))
             && !matches!(
@@ -3836,6 +3841,65 @@ mod tests {
                 assert_eq!(clips[1]["notes"][0]["pitch"], 64);
             }
         }
+    }
+
+    #[test]
+    fn session_pass_starts_after_an_already_queued_hosted_attach() {
+        use ndms_engine::Renderer;
+        use ndms_project::ProjectDocument;
+        use ndms_realtime::connect;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion": 39,
+                    "sceneCount": 1,
+                    "tracks": [{"type": 1, "instrument": {"kind": 0}, "sessionSlots": [
+                        {"scene": 0, "lengthBeats": 1, "notes": [{"pitch": 60, "length": 0.2}]}
+                    ]}]
+                }))
+                .unwrap(),
+        );
+        let origin = Origin::from_session(&session);
+        let stamp = GraphStamp {
+            generation: origin.stamp.generation,
+            revision: origin.stamp.revision,
+        };
+        let renderer = || Renderer::prepare(session.document(), 48_000).unwrap();
+        let (mut control, mut audio) = connect(renderer(), stamp);
+        control.play();
+        control.queue_slot_immediate(stamp, 0, 0).unwrap();
+        audio.process(&mut [[0.0; 2]; 64]);
+        while control.poll_session_event().is_some() {}
+
+        let attach = control.request_hosted_attach(stamp).unwrap();
+        control.publish_hosted_attach(attach, renderer()).unwrap();
+        let start = control.snapshot().position;
+        let mut capture = Capture::start_session(
+            scratch.path(),
+            origin,
+            48_000,
+            start,
+            control.session_event_loss(),
+        )
+        .unwrap();
+        capture.expect_session_snapshot(control.start_session_pass(stamp).unwrap());
+        audio.process(&mut [[0.0; 2]; 128]);
+        while let Some(event) = control.poll_session_event() {
+            capture.session_event(event);
+        }
+        capture.session_position(Some((48_000, start + 128)), Some(0));
+        assert!(!capture.stopping());
+        capture.request_stop();
+        assert!(capture.tick());
+        let finished = capture.stop_streams().finish();
+        assert!(finished.report.problem.is_none());
+        let recording = finished.recording.unwrap();
+        let [take] = recording.takes() else {
+            panic!("one complete pass")
+        };
+        assert_eq!((take.start_frame, take.frame_count), (start, 128));
     }
 
     #[test]

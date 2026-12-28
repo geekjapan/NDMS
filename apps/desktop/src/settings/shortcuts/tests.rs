@@ -137,7 +137,10 @@ fn cleared_primary_and_alternative_survive_storage_and_reset_leaves_other_settin
 fn reserved_and_duplicate_chords_cannot_change_dispatch() {
     let mut prefs = Preferences::default();
     let mut editor = Editor::default();
-    for refused in [command(Key::Q), command(Key::O)] {
+    for refused in [command(Key::O)]
+        .into_iter()
+        .chain(cfg!(target_os = "macos").then_some(command(Key::Q)))
+    {
         propose(&mut editor, &mut prefs, Open, Slot::Alternative, refused);
         editor.confirm(&mut prefs);
         assert!(!prefs.is_edited(Open));
@@ -337,9 +340,10 @@ fn settings_buttons_apply_and_reload_a_secondary_binding_and_conflict_replacemen
         egui::accesskit::Role::Label
     );
     let quit_key = pane.ctx.format_shortcut(&command(Key::Q));
-    assert!(
+    assert_eq!(
         pane.node(&format!("Quit NDMS · Primary shortcut · {quit_key}"))
-            .is_none()
+            .is_none(),
+        cfg!(target_os = "macos")
     );
 
     pane.click("Open project… · Alternative shortcut · —");
@@ -497,4 +501,94 @@ fn f0120_pause_binding_can_be_remapped_and_round_tripped_independently() {
     assert!(!loaded.consume(&mut input(shift_space), PlayPause));
     assert!(loaded.consume(&mut input(space), Play));
     assert!(loaded.consume(&mut input(command(Key::Q)), Quit));
+}
+
+#[test]
+fn f2043_quit_is_rebindable_off_macos_and_still_uses_the_dirty_exit_guard() {
+    let mut prefs = Preferences::default();
+    let mut editor = Editor::default();
+    let quit = command(Key::Q);
+    let save = command(Key::S);
+    let alternate = command(Key::F8);
+
+    propose(&mut editor, &mut prefs, Quit, Slot::Primary, save);
+    assert_eq!(
+        prefs.conflicts_for(Quit, Slot::Primary, save),
+        [(Save, Slot::Primary)]
+    );
+    assert!(prefs.consume(&mut input(save), Save));
+    assert!(!prefs.consume(&mut input(save), Quit));
+    editor.confirm(&mut prefs);
+    propose(&mut editor, &mut prefs, Quit, Slot::Alternative, alternate);
+    editor.confirm(&mut prefs);
+
+    if !cfg!(target_os = "macos") {
+        let os_close = KeyboardShortcut::new(Modifiers::ALT, Key::F4);
+        propose(&mut editor, &mut prefs, Quit, Slot::Alternative, os_close);
+        editor.confirm(&mut prefs);
+        assert!(prefs.consume(&mut input(alternate), Quit));
+        assert!(!prefs.consume(&mut input(os_close), Quit));
+    }
+    let mut storage = super::super::tests::Store::default();
+    eframe::set_value(&mut storage, "preferences", &prefs);
+    let restored = Preferences::load(Some(&storage));
+
+    let active = if cfg!(target_os = "macos") {
+        assert!(restored.consume(&mut input(save), Save));
+        assert!(!restored.consume(&mut input(alternate), Quit));
+        let lock_screen = KeyboardShortcut::new(
+            Modifiers::COMMAND | Modifiers::MAC_CMD | Modifiers::CTRL,
+            Key::Q,
+        );
+        assert!(!restored.consume(&mut input(lock_screen), Quit));
+        quit
+    } else {
+        assert!(!restored.consume(&mut input(quit), Quit));
+        assert!(!restored.consume(&mut input(save), Save));
+        assert!(restored.consume(&mut input(alternate), Quit));
+        save
+    };
+
+    let ctx = Context::default();
+    theme::install_offscreen(&ctx, false);
+    let mut app = crate::Desktop::empty(None, vec![]);
+    app.settings.current = restored;
+    let mut workspace = crate::Workspace::new(ndms_project::ProjectDocument::new(), &ctx, false);
+    workspace.session.mark_recovered();
+    app.workspace = Some(workspace);
+
+    let platform_modifiers = if cfg!(target_os = "macos") {
+        Modifiers::COMMAND | Modifiers::MAC_CMD
+    } else {
+        Modifiers::COMMAND | Modifiers::CTRL
+    };
+    let output = ctx.run(
+        egui::RawInput {
+            events: input(KeyboardShortcut::new(
+                platform_modifiers,
+                active.logical_key,
+            ))
+            .events,
+            ..Default::default()
+        },
+        |ctx| {
+            assert_eq!(
+                app.settings.current.label(ctx, Quit),
+                ctx.format_shortcut(&active)
+            );
+            let mut actions = Vec::new();
+            app.shortcuts(ctx, &mut actions);
+            assert_eq!(actions.len(), 1);
+            app.dispatch(actions.pop().unwrap(), ctx);
+        },
+    );
+    assert!(matches!(
+        app.modal,
+        Some(crate::Modal::Changes(crate::Transition::Quit))
+    ));
+    assert!(
+        !output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::Close)
+    );
 }

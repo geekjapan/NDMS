@@ -282,6 +282,49 @@ fn text_positions<'a>(
 }
 
 #[test]
+fn custom_instrument_card_counts_sounding_voices() {
+    let folder = tempfile::tempdir().unwrap();
+    let song = folder.path().canonicalize().unwrap().join("Voices.nota");
+    project(&song);
+    let mut editor = Editor::open(&song);
+    editor.click("Custom Instrument");
+    editor.click("Inspect saved source");
+    assert!(
+        text_positions(&editor.frame(vec![]), "Voices 0/8")
+            .next()
+            .is_some()
+    );
+
+    editor.click("Approve this version");
+    let approve = editor.app.device_editor.poll_custom_action().unwrap();
+    let session = editor.session();
+    let mut approvals = super::Approvals::default();
+    let notice = approvals.apply(session, approve).unwrap();
+    assert!(matches!(notice, Notice::Approved { .. }));
+    let plan = approvals.plan(session).unwrap();
+    let document = plan.prepare_document(session.document()).unwrap();
+    let mut renderer =
+        ndms_engine::Renderer::prepare_with_custom(&document, RATE, plan.programs()).unwrap();
+    editor
+        .app
+        .device_editor
+        .receive_custom_notice(Ok(Some(notice)));
+    renderer.process(&mut [[0.0; 2]; 128]);
+    assert!(
+        text_positions(&editor.frame(vec![]), "Voices 1/8")
+            .next()
+            .is_some()
+    );
+
+    renderer.seek(0);
+    assert!(
+        text_positions(&editor.frame(vec![]), "Voices 0/8")
+            .next()
+            .is_some()
+    );
+}
+
+#[test]
 fn custom_editor_save_as_checkout_and_restart_restore_content_without_new_grants() {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();

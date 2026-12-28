@@ -112,11 +112,14 @@ pub(crate) fn probe_sandbox(executable: &Path) -> Result<(), ScriptError> {
         project: Default::default(),
         arrangement: Default::default(),
         new_track_ids: None,
+        user_tools: Vec::new(),
     };
     match evaluate(executable, &request, || Ok(())) {
         Ok(Ok(output))
             if output.result.is_null()
                 && output.edits.is_empty()
+                && output.granted_edits.is_empty()
+                && output.used_user_tools.is_none()
                 && output.log.is_empty()
                 && output.declaration.is_none()
                 && output.listeners.is_empty()

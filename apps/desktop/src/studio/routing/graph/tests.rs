@@ -152,7 +152,18 @@ fn frame(
         },
         |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                input = studio.show_modular(ui, session, selected, None, Language::English, cv);
+                input = studio.show_modular(
+                    ui,
+                    session,
+                    selected,
+                    None,
+                    Language::English,
+                    crate::studio::ModularCards {
+                        editor: &mut Default::default(),
+                        editable: true,
+                        cv_readback: cv,
+                    },
+                );
             });
         },
     );
@@ -414,4 +425,29 @@ fn invalid_layout_does_not_prevent_save_or_replace_the_original_sidecar() {
     assert_eq!(fs::read(source.join(sidecar)).unwrap(), invalid);
     assert_eq!(fs::read(destination.join(sidecar)).unwrap(), invalid);
     assert!(ProjectDocument::open(&destination).is_ok());
+}
+
+#[test]
+fn modular_view_can_detach_and_dock_without_leaving_the_selected_track() {
+    let session = ProjectSession::new(project(json!([
+        {"type": 0, "name": "Synth", "devices": [{"builtinKind": 4, "name": "Wide"}]}
+    ])));
+    let mut graph = Surface::new(&session);
+    graph.ctx.set_embed_viewports(true);
+    graph.click(&session, "Track diagram");
+    graph.frame(&session, vec![]);
+    assert!(
+        graph
+            .click(&session, "Open Modular window")
+            .commands
+            .is_empty()
+    );
+    graph.frame(&session, vec![]);
+    graph.frame(&session, vec![]);
+    graph.node("Wide");
+    assert!(graph.click(&session, "Dock Modular").commands.is_empty());
+    graph.frame(&session, vec![]);
+    graph.frame(&session, vec![]);
+    graph.node("Wide");
+    graph.node("Open Modular window");
 }

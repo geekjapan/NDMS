@@ -375,7 +375,7 @@ pub fn start_playback_for_callback(
     config: PlaybackConfig,
     max_callback_frames: usize,
 ) -> Result<(PluginControl, PluginEffect), PluginError> {
-    start_worker(config, None, max_callback_frames)
+    start_worker(config, None, max_callback_frames, None)
 }
 
 /// Starts playback for the exact binary or bundle approved by the caller.
@@ -389,13 +389,29 @@ pub fn start_binary_playback_for_callback(
             "plugin ID and approved binary format do not match",
         ));
     }
-    start_worker(config, Some(approval.clone()), max_callback_frames)
+    start_worker(config, Some(approval.clone()), max_callback_frames, None)
+}
+
+/// Let the caller manage a long preparation independently of ordinary IPC requests.
+pub fn prepare_playback_for_callback(
+    config: PlaybackConfig,
+    approval: Option<ApprovedBinary>,
+    max_callback_frames: usize,
+    startup_timeout: Duration,
+) -> Result<(PluginControl, PluginEffect), PluginError> {
+    if config.id.binary_format() != approval.as_ref().map(ApprovedBinary::format) {
+        return Err(PluginError::InvalidRequest(
+            "plugin ID and approved binary format do not match",
+        ));
+    }
+    start_worker(config, approval, max_callback_frames, Some(startup_timeout))
 }
 
 fn start_worker(
     config: PlaybackConfig,
     approval: Option<ApprovedBinary>,
     max_callback_frames: usize,
+    startup_timeout: Option<Duration>,
 ) -> Result<(PluginControl, PluginEffect), PluginError> {
     if config.id.binary_format().is_some() && approval.is_none() {
         return Err(PluginError::InvalidRequest(
@@ -441,7 +457,7 @@ fn start_worker(
                 commands: control_input,
                 events: events_out,
             };
-            let result = worker.run(config, approval.as_ref(), &async_cancel);
+            let result = worker.run(config, approval.as_ref(), &async_cancel, startup_timeout);
             worker.status.revision.store(0, Ordering::Release);
             if let Err(error) = result {
                 let _ = worker.events.push(PluginEvent::Failed(error));
@@ -490,18 +506,20 @@ impl PlaybackWorker {
         config: PlaybackConfig,
         approval: Option<&ApprovedBinary>,
         cancellation: &OpenCancellation,
+        startup_timeout: Option<Duration>,
     ) -> Result<(), PluginError> {
         let mut host = PluginHost::open_cancellable(
             &config.worker,
             config.id,
             approval,
             config.sample_rate,
-            config.timeout,
+            startup_timeout.unwrap_or(config.timeout),
             cancellation,
         )?;
         if let Some(state) = config.initial_state {
             host.restore_state(&state)?;
         }
+        host.set_request_timeout(config.timeout)?;
         let mut revision = 1;
         self.status
             .latency_frames

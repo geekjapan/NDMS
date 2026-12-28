@@ -292,7 +292,7 @@ fn device_preview_respects_a_silent_output_and_leaves_the_song_clock_stopped() {
             &mut workspace.session,
             &workspace.song.tempo,
             0.0,
-            false,
+            Default::default(),
             |launch| desktop.scripts.launched(&ctx, launch),
         );
         assert!(

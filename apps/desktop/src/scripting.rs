@@ -10,9 +10,9 @@ use eframe::egui::{self, Context, ScrollArea, Ui};
 use ndms_mcp::{McpServer, SamplePublication, ThemeReadPublication};
 use ndms_project::ProjectDocument;
 use ndms_scripts::{
-    BundleScript, BundleScriptKind, Cancellation, Fingerprint, ListenerSession, RunResult,
-    ScriptError, ScriptHost, ScriptInspection, ScriptRun, ScriptTransport, StagedRun, ToolAccess,
-    ToolDeclaration, review_session_script,
+    BundleScript, BundleScriptKind, CallableTool, Cancellation, Fingerprint, ListenerSession,
+    RunResult, ScriptError, ScriptHost, ScriptInspection, ScriptRun, ScriptTransport, StagedRun,
+    ToolAccess, ToolDeclaration, review_session_script,
 };
 use ndms_session::{DeviceId, ProjectSession, Stamp};
 use serde_json::Value;
@@ -42,6 +42,7 @@ pub(crate) struct ScriptPanel {
     scope: Option<(u64, PathBuf)>,
     review: Option<Review>,
     kept: Vec<Arc<ScriptPublication>>,
+    script_calls: Vec<Arc<CallableTool>>,
     pending_approval: Option<PendingApproval>,
     pending: Option<Pending>,
     confirmation: Option<DestroyConfirmation>,
@@ -152,6 +153,7 @@ enum Intent {
     Unpublish,
     KeepPublished,
     WithdrawKept(Arc<ScriptPublication>),
+    SetCallable(Arc<ScriptPublication>, bool),
     ToggleSourceShare,
     Run,
     RunWithSources(Option<DeviceId>),
@@ -389,15 +391,27 @@ fn entries(document: &ProjectDocument) -> &[Value] {
 }
 
 impl Review {
-    fn load(session: &ProjectSession, index: usize) -> Result<Self, String> {
+    fn load(
+        session: &ProjectSession,
+        index: usize,
+        tools: &[Arc<CallableTool>],
+    ) -> Result<Self, String> {
         let bundle = review_session_script(session, index).map_err(|error| error.to_string())?;
-        Ok(Self::new(bundle))
+        Ok(Self::new(bundle, tools))
     }
 
-    fn new(bundle: BundleScript) -> Self {
-        let validation_error = (bundle.kind() == BundleScriptKind::ToolPatch)
-            .then(|| bundle.javascript().err().map(|error| error.to_string()))
-            .flatten();
+    fn patch_error(bundle: &BundleScript, tools: &[Arc<CallableTool>]) -> Option<String> {
+        (bundle.kind() == BundleScriptKind::ToolPatch)
+            .then(|| {
+                ndms_scripts::preview_tool_patch_with_tools(bundle.source(), tools)
+                    .err()
+                    .map(|error| error.to_string())
+            })
+            .flatten()
+    }
+
+    fn new(bundle: BundleScript, tools: &[Arc<CallableTool>]) -> Self {
+        let validation_error = Self::patch_error(&bundle, tools);
         Self {
             bundle,
             validation_error,
@@ -666,6 +680,33 @@ impl ScriptPanel {
             .ok_or_else(|| "The kept tool changed or its approval ended.".into())
     }
 
+    pub(crate) fn tools_for(&self, bundle: &BundleScript) -> Vec<Arc<CallableTool>> {
+        if bundle.project_index().is_none() {
+            return Vec::new();
+        }
+        self.script_calls.clone()
+    }
+
+    fn tools_changed(&mut self) {
+        // Drop dependent patch grants too, so they cannot break unrelated runs or revive later.
+        while let Some(index) = self.script_calls.iter().position(|tool| {
+            self.kept
+                .iter()
+                .find(|p| p.bundle.stable_id() == Some(tool.id()))
+                .is_none_or(|p| Review::patch_error(&p.bundle, &self.script_calls).is_some())
+        }) {
+            self.script_calls.remove(index);
+        }
+        if let Some(review) = &mut self.review
+            && review.bundle.project_index().is_some()
+        {
+            review.validation_error = Review::patch_error(&review.bundle, &self.script_calls);
+        }
+        if let Some(draft) = &mut self.draft {
+            draft.tools_changed();
+        }
+    }
+
     pub(crate) fn mcp_publications(&self) -> impl Iterator<Item = &Arc<ScriptPublication>> + Clone {
         self.kept
             .iter()
@@ -686,6 +727,15 @@ impl ScriptPanel {
             }
             true
         });
+        let previous = self.script_calls.len();
+        self.script_calls.retain(|tool| {
+            self.kept
+                .iter()
+                .any(|p| p.bundle.unambiguous_id(session) == Some(tool.id()))
+        });
+        if previous != self.script_calls.len() {
+            self.tools_changed();
+        }
         if let Some(review) = &self.review
             && review.publication.is_some()
             && let Err(error) = review.verify(session)
@@ -696,11 +746,16 @@ impl ScriptPanel {
         result
     }
 
-    fn withdraw_kept(kept: &mut Vec<Arc<ScriptPublication>>, item: &BundleScript) {
+    fn withdraw_kept(
+        kept: &mut Vec<Arc<ScriptPublication>>,
+        calls: &mut Vec<Arc<CallableTool>>,
+        item: &BundleScript,
+    ) {
         kept.retain(|p| {
             if !p.bundle.same_item(item) {
                 return true;
             }
+            calls.retain(|c| Some(c.id()) != p.bundle.stable_id());
             p.host.revoke(p.bundle.fingerprint());
             false
         });
@@ -730,6 +785,10 @@ impl ScriptPanel {
     }
 
     pub(crate) fn clear_mcp_publication(&mut self) {
+        if !self.script_calls.is_empty() {
+            self.script_calls.clear();
+            self.tools_changed();
+        }
         for p in self.kept.drain(..) {
             p.host.revoke(p.bundle.fingerprint());
         }
@@ -848,6 +907,14 @@ impl ScriptPanel {
                             "read and change"
                         };
                         ui.label(format!("{} ({access})", p.declaration.mcp_name()));
+                        let id = p.bundle.unambiguous_id(session);
+                        let mut allowed = self.script_calls.iter().any(|call| Some(call.id()) == id);
+                        if ui.add_enabled(allowed || (id.is_some() && !self.busy()), egui::Checkbox::new(&mut allowed, "Allow calls from approved project scripts"))
+                            .on_hover_text("Includes approved project tools invoked through local MCP. Withdraw to end access.")
+                            .changed()
+                        {
+                            withdraw = Some(Intent::SetCallable(p.clone(), allowed));
+                        }
                         if ui.add(theme::quiet_button("Withdraw")).clicked() {
                             withdraw = Some(Intent::WithdrawKept(p.clone()));
                         }
@@ -864,7 +931,9 @@ impl ScriptPanel {
         let mut intent = None;
         self.show_mcp_draft(ui, session, &mut intent);
         if let Some(draft) = &mut self.draft {
-            let intent = draft.show(ui, self.library.available()).or(intent);
+            let intent = draft
+                .show(ui, self.library.available(), &self.script_calls)
+                .or(intent);
             if let Some(Err(error)) = &self.feedback {
                 ui.colored_label(theme::DANGER, display_source(error));
             }
@@ -1406,6 +1475,7 @@ impl ScriptPanel {
                     Intent::Cancel
                         | Intent::Revoke
                         | Intent::Unpublish
+                        | Intent::SetCallable(_, false)
                         | Intent::WithdrawKept(_)
                         | Intent::StopWatch
                 ))
@@ -1416,10 +1486,14 @@ impl ScriptPanel {
         let previous = session.stamp();
         self.feedback = None;
         self.authoring_notice = None;
+        let grant_count = self.script_calls.len();
         if let Err(error) =
             self.handle_with_capture(action.intent, session, ctx, transport, capture)
         {
             self.feedback = Some(Err(error));
+        }
+        if grant_count != self.script_calls.len() {
+            self.tools_changed();
         }
         session.stamp() != previous
     }
@@ -1475,9 +1549,9 @@ impl ScriptPanel {
                 self.revoke_review();
                 self.review = None;
                 self.review = Some(match intent {
-                    Intent::Review(index) => Review::load(session, index)?,
+                    Intent::Review(index) => Review::load(session, index, &self.script_calls)?,
                     Intent::ReviewLibrary(entry) => {
-                        Review::new(self.library.review(session, &entry)?)
+                        Review::new(self.library.review(session, &entry)?, &[])
                     }
                     _ => unreachable!(),
                 });
@@ -1486,7 +1560,7 @@ impl ScriptPanel {
                 if let Some(review) = &self.review
                     && review.approval.is_some()
                 {
-                    Self::withdraw_kept(&mut self.kept, &review.bundle);
+                    Self::withdraw_kept(&mut self.kept, &mut self.script_calls, &review.bundle);
                 }
                 self.revoke_review();
             }
@@ -1531,7 +1605,40 @@ impl ScriptPanel {
                     review.publication = None;
                 }
             }
-            Intent::WithdrawKept(tool) => Self::withdraw_kept(&mut self.kept, &tool.bundle),
+            Intent::WithdrawKept(tool) => {
+                Self::withdraw_kept(&mut self.kept, &mut self.script_calls, &tool.bundle)
+            }
+            Intent::SetCallable(tool, allowed) => {
+                if !self.kept.iter().any(|p| Arc::ptr_eq(p, &tool)) {
+                    return Err("This publication has ended.".into());
+                }
+                if allowed {
+                    if self.busy() {
+                        return Err("Stop the current run or watch before allowing calls.".into());
+                    }
+                    let bundle = tool
+                        .palette_bundle(session)
+                        .ok_or("Review this tool again.")?;
+                    if let Some(error) = Review::patch_error(&bundle, &self.script_calls) {
+                        return Err(error);
+                    }
+                    let call = tool
+                        .host
+                        .callable_tool(session, &bundle, &tool.declaration)
+                        .map_err(|error| error.to_string())?;
+                    if !self.script_calls.iter().any(|c| c.id() == call.id()) {
+                        let mut proposed = self.script_calls.clone();
+                        proposed.push(call);
+                        tool.host
+                            .check_callable_tools(session, &bundle, &proposed)
+                            .map_err(|error| error.to_string())?;
+                        self.script_calls = proposed;
+                    }
+                } else {
+                    self.script_calls
+                        .retain(|c| Some(c.id()) != tool.bundle.stable_id());
+                }
+            }
             Intent::KeepPublished => {
                 if self.busy() {
                     return Err(
@@ -1598,11 +1705,12 @@ impl ScriptPanel {
                 let (publication, bundle) = self.kept_palette_publication(&tool, session)?;
                 let host = publication.host.clone();
                 let run = host
-                    .prepare_published_tool(
+                    .prepare_published_tool_with_tools(
                         session,
                         &bundle,
                         &publication.declaration,
                         Value::Object(arguments),
+                        &self.tools_for(&bundle),
                     )
                     .and_then(|run| {
                         run.with_transport(
@@ -1673,6 +1781,11 @@ impl ScriptPanel {
                 } else {
                     (None, None)
                 };
+                let tools = self
+                    .review
+                    .as_ref()
+                    .map(|r| self.tools_for(&r.bundle))
+                    .unwrap_or_default();
                 let review = self.verified_review(session)?;
                 let host = review
                     .approval
@@ -1682,13 +1795,13 @@ impl ScriptPanel {
                     review.inspection = None;
                     review.publication = None;
                     review.share_source = false;
-                    host.prepare_bundle_inspection(session, &review.bundle)
+                    host.prepare_bundle_inspection_with_tools(session, &review.bundle, &tools)
                 } else if let Some(arguments) = supplied_arguments {
-                    host.prepare_bundle(session, &review.bundle, arguments)
+                    host.prepare_bundle_with_tools(session, &review.bundle, arguments, &tools)
                 } else {
                     let arguments = serde_json::from_str(&review.arguments)
                         .map_err(|error| format!("Invalid script arguments. {error}"))?;
-                    host.prepare_bundle(session, &review.bundle, arguments)
+                    host.prepare_bundle_with_tools(session, &review.bundle, arguments, &tools)
                         .and_then(|run| samples::attach(run, review.share_samples.as_ref()))
                         .and_then(|run| match review.sample_import.take() {
                             Some(selection) => selection.attach(run),

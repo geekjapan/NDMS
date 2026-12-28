@@ -3,12 +3,13 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use eframe::egui::{self, Color32, Pos2, Rect, Shape, Stroke, Ui, vec2};
 use ndms_scripts::{
-    Fingerprint, MAX_TOOL_PATCH_BLOCKS, MAX_TOOL_PATCH_WIRES, preview_tool_patch,
-    tool_patch_block_kinds, tool_patch_ports,
+    CallableTool, Fingerprint, MAX_TOOL_PATCH_BLOCKS, MAX_TOOL_PATCH_WIRES, ToolDeclaration,
+    ToolPatchPorts, preview_tool_patch_with_tools, tool_patch_block_kinds, tool_patch_ports,
+    tool_patch_value_wire_error,
 };
 use serde_json::{Value, json};
 
@@ -28,14 +29,66 @@ static BLOCK_KINDS: LazyLock<Vec<String>> = LazyLock::new(|| {
     kinds
 });
 
+const USER_TOOL_PORTS: ToolPatchPorts = ToolPatchPorts {
+    event_input: true,
+    event_outputs: &["done"],
+    value_inputs: &[],
+    value_outputs: &["result"],
+    inline_fields: &[],
+};
+
+fn block_ports<'a>(
+    kind: &str,
+    tools: &'a [Arc<CallableTool>],
+) -> Option<(ToolPatchPorts, Vec<&'a str>)> {
+    if let Some(schema) = tool_patch_ports(kind) {
+        return Some((schema, schema.value_inputs.to_vec()));
+    }
+    let params = user_tool_declaration(kind, tools)?
+        .params
+        .keys()
+        .map(String::as_str)
+        .collect();
+    Some((USER_TOOL_PORTS, params))
+}
+
+fn user_tool_declaration<'a>(
+    kind: &str,
+    tools: &'a [Arc<CallableTool>],
+) -> Option<&'a ToolDeclaration> {
+    let name = format!("user_{}", kind.strip_prefix("user.")?);
+    tools
+        .iter()
+        .map(|tool| tool.declaration())
+        .find(|declaration| declaration.mcp_name() == name)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WireKind {
+    Event,
+    Value,
+}
+
+fn output_kind(block: &str, port: &str) -> Option<WireKind> {
+    let schema = tool_patch_ports(block)
+        .or_else(|| block.starts_with("user.").then_some(USER_TOOL_PORTS))?;
+    if schema.event_outputs.contains(&port) {
+        return Some(WireKind::Event);
+    }
+    schema
+        .value_outputs
+        .contains(&port)
+        .then_some(WireKind::Value)
+}
+
 #[derive(Default)]
 pub(super) struct Editor {
     pub(super) raw: bool,
     pub(super) edited: bool,
-    palette: usize,
+    palette: String,
     selected: Option<String>,
     output: Option<(String, &'static str)>,
-    field: Option<(&'static str, String)>,
+    field: Option<(String, String)>,
     error: Option<&'static str>,
     preview: Option<Result<String, String>>,
     undo: VecDeque<Snapshot>,
@@ -104,6 +157,23 @@ impl Graph {
         self.0["wires"].as_array().expect("checked wires")
     }
 
+    fn connections(&self) -> impl Iterator<Item = (Endpoint<'_>, Endpoint<'_>, Option<WireKind>)> {
+        let blocks: HashMap<_, _> = self
+            .blocks()
+            .iter()
+            .filter_map(|block| Some((block["id"].as_str()?, block["type"].as_str()?)))
+            .collect();
+        self.wires()
+            .iter()
+            .filter_map(endpoints)
+            .map(move |(from, to)| {
+                let kind = blocks
+                    .get(from.0)
+                    .and_then(|block| output_kind(block, from.1));
+                (from, to, kind)
+            })
+    }
+
     fn add(&mut self, kind: &str) -> Result<String, &'static str> {
         if self.blocks().len() >= MAX_TOOL_PATCH_BLOCKS {
             return Err("Patch exceeds its block limit.");
@@ -136,31 +206,55 @@ impl Graph {
         }
     }
 
-    fn connect(&mut self, from: (&str, &str), to: (&str, &str)) -> Result<(), &'static str> {
-        let schema = |id| tool_patch_ports(self.block(id)?["type"].as_str()?);
-        let output = schema(from.0).ok_or("Choose an output on a supported block.")?;
-        let input = schema(to.0).ok_or("Choose an input on a supported block.")?;
-        let event = output.event_outputs.contains(&from.1) && input.event_input && to.1 == "run";
-        let value = output.value_outputs.contains(&from.1) && input.value_inputs.contains(&to.1);
-        if !event && !value {
+    fn connect(
+        &mut self,
+        from: (&str, &str),
+        to: (&str, &str),
+        kind: WireKind,
+        tools: &[Arc<CallableTool>],
+    ) -> Result<(), &'static str> {
+        let output_error = "Choose an output on a supported block.";
+        let input_error = "Choose an input on a supported block.";
+        let source = self.block(from.0).ok_or(output_error)?;
+        let from_kind = source["type"].as_str().ok_or(output_error)?;
+        let to_kind = self
+            .block(to.0)
+            .and_then(|block| block["type"].as_str())
+            .ok_or(input_error)?;
+        block_ports(from_kind, tools).ok_or(output_error)?;
+        let (input, inputs) = block_ports(to_kind, tools).ok_or(input_error)?;
+        let accepts_input = match kind {
+            WireKind::Event => input.event_input && to.1 == "run",
+            WireKind::Value => inputs.contains(&to.1),
+        };
+        if !accepts_input || output_kind(from_kind, from.1) != Some(kind) {
             return Err(
                 "Connect an event output to an event input or a value output to a value input.",
             );
         }
+        if kind == WireKind::Value
+            && let Some(tool) = user_tool_declaration(to_kind, tools)
+            && let Some(reason) = tool_patch_value_wire_error(
+                from_kind,
+                from.1,
+                source["params"].as_object(),
+                to.1,
+                tool,
+            )
+        {
+            return Err(reason);
+        }
         if self.wires().len() >= MAX_TOOL_PATCH_WIRES {
             return Err("Patch exceeds its wire limit.");
         }
-        if self
-            .wires()
-            .iter()
-            .filter_map(endpoints)
-            .any(|(a, b)| b == to && (a == from || value))
-        {
-            return Err("This connection already exists or the value input is already connected.");
-        }
         let mut links: HashMap<&str, Vec<&str>> = HashMap::new();
-        for (a, b) in self.wires().iter().filter_map(endpoints) {
-            if (b.1 == "run") == event {
+        for (a, b, existing_kind) in self.connections() {
+            if b == to && (a == from || kind == WireKind::Value && existing_kind == Some(kind)) {
+                return Err(
+                    "This connection already exists or the value input is already connected.",
+                );
+            }
+            if existing_kind == Some(kind) {
                 links.entry(a.0).or_default().push(b.0);
             }
         }
@@ -215,6 +309,10 @@ impl Editor {
         self.undo.clear();
         self.redo.clear();
         self.reset_transient();
+    }
+
+    pub(super) fn tools_changed(&mut self) {
+        self.preview = None;
     }
 
     fn reset_transient(&mut self) {
@@ -289,11 +387,17 @@ impl Editor {
         }
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, source: &mut String, name: &str) {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        source: &mut String,
+        name: &str,
+        tools: &[Arc<CallableTool>],
+    ) {
         let area = ui
             .scope_builder(
                 egui::UiBuilder::new().sense(egui::Sense::focusable_noninteractive()),
-                |ui| self.show_graph(ui, source, name),
+                |ui| self.show_graph(ui, source, name, tools),
             )
             .response;
         self.focus_area = Some(area.id);
@@ -311,7 +415,13 @@ impl Editor {
         }
     }
 
-    fn show_graph(&mut self, ui: &mut Ui, source: &mut String, name: &str) {
+    fn show_graph(
+        &mut self,
+        ui: &mut Ui,
+        source: &mut String,
+        name: &str,
+        tools: &[Arc<CallableTool>],
+    ) {
         ui.horizontal(|ui| {
             for (redo, label, enabled, modifiers) in [
                 (
@@ -349,15 +459,26 @@ impl Editor {
         };
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
+            let users: Vec<_> = tools
+                .iter()
+                .map(|t| t.declaration().mcp_name().replacen("user_", "user.", 1))
+                .collect();
+            if self.palette.is_empty()
+                || (self.palette.starts_with("user.") && !users.contains(&self.palette))
+            {
+                self.palette.clone_from(&BLOCK_KINDS[0]);
+            }
             egui::ComboBox::from_id_salt("tool-patch-block-kind")
-                .selected_text(&BLOCK_KINDS[self.palette])
+                .selected_text(&self.palette)
                 .show_ui(ui, |ui| {
-                    for (index, kind) in BLOCK_KINDS.iter().enumerate() {
-                        ui.selectable_value(&mut self.palette, index, kind);
+                    for kind in BLOCK_KINDS.iter().chain(&users) {
+                        if ui.selectable_label(&self.palette == kind, kind).clicked() {
+                            self.palette.clone_from(kind);
+                        }
                     }
                 });
             if ui.button("Add block").clicked() {
-                match graph.add(&BLOCK_KINDS[self.palette]) {
+                match graph.add(&self.palette) {
                     Ok(id) => {
                         self.selected = Some(id);
                         self.field = None;
@@ -384,7 +505,7 @@ impl Editor {
         }
         self.board(ui, &graph);
         if let Some(id) = self.selected.clone() {
-            changed |= self.inspector(ui, &mut graph, &id);
+            changed |= self.inspector(ui, &mut graph, &id, tools);
         }
         if !graph.wires().is_empty() {
             ui.collapsing("Connections", |ui| {
@@ -431,7 +552,9 @@ impl Editor {
             ui.colored_label(theme::DANGER, error);
         }
         if ui.button("Show as script").clicked() {
-            self.preview = Some(preview_tool_patch(source).map_err(|error| error.to_string()));
+            self.preview = Some(
+                preview_tool_patch_with_tools(source, tools).map_err(|error| error.to_string()),
+            );
         }
         match &self.preview {
             Some(Ok(script)) => {
@@ -482,12 +605,14 @@ impl Editor {
                         }
                     });
                 let mut shapes = Vec::new();
-                for (from, to) in graph.wires().iter().filter_map(endpoints) {
+                for (from, to, kind) in graph.connections() {
                     let (Some(from), Some(to_box)) = (rects.get(from.0), rects.get(to.0)) else {
                         continue;
                     };
-                    let points = wire_points(*from, *to_box);
-                    if to.1 == "run" {
+                    let event = kind == Some(WireKind::Event);
+                    let offset = vec2(0.0, if event { -3.0 } else { 3.0 });
+                    let points = wire_points(from.translate(offset), to_box.translate(offset));
+                    if event {
                         shapes.extend(Shape::dashed_line(
                             &points,
                             Stroke::new(1.5, theme::GREEN),
@@ -505,7 +630,13 @@ impl Editor {
             });
     }
 
-    fn inspector(&mut self, ui: &mut Ui, graph: &mut Graph, id: &str) -> bool {
+    fn inspector(
+        &mut self,
+        ui: &mut Ui,
+        graph: &mut Graph,
+        id: &str,
+        tools: &[Arc<CallableTool>],
+    ) -> bool {
         let block = graph.block(id).expect("selected block");
         let kind = block["type"].as_str().expect("checked block type");
         ui.horizontal_wrapped(|ui| {
@@ -518,7 +649,7 @@ impl Editor {
             graph.remove(id);
             return true;
         }
-        let Some(schema) = tool_patch_ports(kind) else {
+        let Some((schema, inputs)) = block_ports(kind, tools) else {
             ui.colored_label(
                 theme::DANGER,
                 "This block is unavailable in the tool patch compiler.",
@@ -544,27 +675,36 @@ impl Editor {
                     self.error = None;
                 }
             }
-            for port in schema
+            for (port, wire_kind) in schema
                 .event_input
-                .then_some("run")
+                .then_some(("run", WireKind::Event))
                 .into_iter()
-                .chain(schema.value_inputs.iter().copied())
+                .chain(inputs.iter().map(|port| (*port, WireKind::Value)))
             {
+                let label = match (port, wire_kind) {
+                    ("run", WireKind::Event) if inputs.contains(&"run") => {
+                        "Input run (event)".into()
+                    }
+                    ("run", WireKind::Value) => "Input run (value)".into(),
+                    _ => format!("Input {port}"),
+                };
                 if ui
-                    .add_enabled(
-                        self.output.is_some(),
-                        egui::Button::new(format!("Input {port}")),
-                    )
+                    .add_enabled(self.output.is_some(), egui::Button::new(label))
                     .clicked()
                 {
-                    input = Some(port);
+                    input = Some((port, wire_kind));
                 }
             }
         });
-        if let (Some(port), Some((origin, output))) = (input, &self.output) {
-            match graph.connect((origin, output), (id, port)) {
+        if let (Some((port, wire_kind)), Some((origin, output))) = (input, &self.output) {
+            match graph.connect((origin, output), (id, port), wire_kind, tools) {
                 Ok(()) => {
                     self.output = None;
+                    if wire_kind == WireKind::Value
+                        && self.field.as_ref().is_some_and(|(field, _)| field == port)
+                    {
+                        self.field = None;
+                    }
                     return true;
                 }
                 Err(error) => self.error = Some(error),
@@ -572,22 +712,26 @@ impl Editor {
         }
 
         let block = graph.block(id).expect("selected block");
+        let wired: HashSet<_> = graph
+            .connections()
+            .filter_map(|(_, (target, port), kind)| {
+                (target == id && kind == Some(WireKind::Value)).then_some(port)
+            })
+            .collect();
         ui.horizontal_wrapped(|ui| {
-            for field in schema.value_inputs.iter().chain(schema.inline_fields) {
-                let wired = graph
-                    .wires()
-                    .iter()
-                    .filter_map(endpoints)
-                    .any(|(_, to)| to == (id, *field));
+            for field in inputs.iter().chain(schema.inline_fields) {
                 if ui
-                    .add_enabled(!wired, egui::Button::new(format!("Set {field}")))
+                    .add_enabled(
+                        !wired.contains(field),
+                        egui::Button::new(format!("Set {field}")),
+                    )
                     .clicked()
                 {
                     let value = block["params"]
                         .get(*field)
                         .map(Value::to_string)
                         .unwrap_or_default();
-                    self.field = Some((field, value));
+                    self.field = Some(((*field).to_owned(), value));
                 }
             }
         });
@@ -598,19 +742,19 @@ impl Editor {
                 ui.add(egui::TextEdit::singleline(text).char_limit(32 * 1024));
                 if ui.button("Apply value").clicked() {
                     match serde_json::from_str(text) {
-                        Ok(value) => update = Some((*field, Some(value))),
+                        Ok(value) => update = Some((field.clone(), Some(value))),
                         Err(_) => self.error = Some("Enter a JSON value, using quotes for text."),
                     }
                 }
                 if ui.button("Clear value").clicked() {
-                    update = Some((*field, None));
+                    update = Some((field.clone(), None));
                 }
             });
         }
         if let Some((field, value)) = update {
             self.field = None;
             self.error = None;
-            return graph.set_field(id, field, value);
+            return graph.set_field(id, &field, value);
         }
         false
     }
@@ -627,6 +771,94 @@ mod tests {
     use super::*;
 
     #[test]
+    fn editing_graph_checks_known_user_tool_value_types() {
+        use ndms_project::ProjectDocument;
+        use ndms_scripts::{ScriptHost, review_session_script};
+        use ndms_session::{Command, ProjectSession, ScriptAsset, ScriptAssetKind};
+
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        session
+            .apply(
+                session.stamp(),
+                &[Command::PutScript {
+                    asset: ScriptAsset {
+                        id: "00000000-0000-4000-8000-000000000001".into(),
+                        kind: ScriptAssetKind::Tool,
+                        name: "Measure".into(),
+                        source:
+                            "tool({name:'Measure',params:{amount:number(),run:number()},run(){}});"
+                                .into(),
+                        version: 1,
+                        enabled: true,
+                        author: None,
+                        description: None,
+                    },
+                }],
+            )
+            .unwrap();
+        let review = review_session_script(&session, 0).unwrap();
+        let declaration = serde_json::from_value(json!({
+            "name":"Measure", "params":{"amount":{"type":"number"},"run":{"type":"number"}}
+        }))
+        .unwrap();
+        let host = ScriptHost::new(&std::env::current_exe().unwrap()).unwrap();
+        host.approve(review.fingerprint());
+        let tools = [host.callable_tool(&session, &review, &declaration).unwrap()];
+
+        let mut graph = Graph::parse("", "Synthetic").unwrap();
+        let text = graph.add("value.text").unwrap();
+        let callable = graph.add("user.measure").unwrap();
+        assert!(
+            graph
+                .connect(
+                    (&text, "out"),
+                    (&callable, "amount"),
+                    WireKind::Value,
+                    &tools
+                )
+                .is_err()
+        );
+        assert!(graph.wires().is_empty());
+        let number = graph.add("value.number").unwrap();
+        graph
+            .connect(
+                (&number, "out"),
+                (&callable, "amount"),
+                WireKind::Value,
+                &tools,
+            )
+            .unwrap();
+
+        let another_call = graph.add("user.measure").unwrap();
+        graph
+            .connect(
+                (&callable, "result"),
+                (&another_call, "run"),
+                WireKind::Value,
+                &tools,
+            )
+            .unwrap();
+
+        graph
+            .connect(
+                (&another_call, "done"),
+                (&callable, "run"),
+                WireKind::Event,
+                &tools,
+            )
+            .unwrap();
+        assert_eq!(
+            graph.connect(
+                (&another_call, "result"),
+                (&callable, "run"),
+                WireKind::Value,
+                &tools,
+            ),
+            Err("This connection would create a cycle.")
+        );
+    }
+
+    #[test]
     fn editing_graph_rejects_duplicate_and_cyclic_wires_and_removes_incident_connections() {
         let mut graph = Graph::parse("", "Synthetic").unwrap();
         let run = graph.add("event.run").unwrap();
@@ -635,14 +867,26 @@ mod tests {
         graph.set_field(&first, "value", Some(json!("first")));
         graph.set_field(&last, "value", Some(json!("last")));
         assert!(graph.add("event.run").is_err());
-        graph.connect((&run, "fired"), (&first, "run")).unwrap();
-        graph.connect((&first, "done"), (&last, "run")).unwrap();
-        assert!(graph.connect((&run, "fired"), (&first, "run")).is_err());
-        assert!(graph.connect((&last, "done"), (&first, "run")).is_err());
-        let preview = preview_tool_patch(&graph.0.to_string()).unwrap();
+        graph
+            .connect((&run, "fired"), (&first, "run"), WireKind::Event, &[])
+            .unwrap();
+        graph
+            .connect((&first, "done"), (&last, "run"), WireKind::Event, &[])
+            .unwrap();
+        assert!(
+            graph
+                .connect((&run, "fired"), (&first, "run"), WireKind::Event, &[])
+                .is_err()
+        );
+        assert!(
+            graph
+                .connect((&last, "done"), (&first, "run"), WireKind::Event, &[])
+                .is_err()
+        );
+        let preview = preview_tool_patch_with_tools(&graph.0.to_string(), &[]).unwrap();
         assert!(preview.contains("log(\"first\");\nlog(\"last\");"));
         graph.remove(&first);
-        let preview = preview_tool_patch(&graph.0.to_string()).unwrap();
+        let preview = preview_tool_patch_with_tools(&graph.0.to_string(), &[]).unwrap();
         assert!(!preview.contains("log("));
         assert!(graph.wires().is_empty());
         assert!(graph.block(&last).is_some());

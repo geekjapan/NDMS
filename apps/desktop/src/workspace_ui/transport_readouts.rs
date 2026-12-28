@@ -7,25 +7,76 @@ use ndms_session::{Command, Stamp};
 use ndms_transport::MeterMarker;
 
 use super::project_focus;
-use crate::{record::tempo::Gesture, settings::Language, song::Song, theme::*};
+use crate::{
+    Workspace, playback::Playback, record::tempo::Gesture, settings::Language, song::Song, theme::*,
+};
+
+pub(super) struct Clock {
+    pub beat: f64,
+    pub bpm: f64,
+    pub meter: MeterMarker,
+    pub meter_locked: bool,
+    scene_meter: Option<MeterMarker>,
+    seconds: f64,
+}
+
+impl Clock {
+    pub fn read(workspace: &Workspace, playback: &Playback) -> Self {
+        let song = &workspace.song;
+        let beat = playback.beat;
+        let stamp = workspace.session.stamp();
+        let session = playback.listener_session_clock().filter(|snapshot| {
+            snapshot.stamp.generation == stamp.generation
+                && snapshot.stamp.revision == stamp.revision
+        });
+        let meter_locked = !crate::song::array(
+            &workspace.session.document().manifest()["transport"]["meterMarkers"],
+        )
+        .is_empty();
+        let scene_meter = session
+            .filter(|_| !meter_locked)
+            .and_then(|snapshot| snapshot.session_meter)
+            .map(|meter| MeterMarker::new(0, meter.numerator.into(), meter.denominator.into()));
+        let bpm = if song.automated_tempo {
+            song.tempo.bpm_at(beat)
+        } else {
+            session.map_or(song.base_bpm, |snapshot| snapshot.session_bpm)
+        };
+        let seconds = if song.automated_tempo || session.is_none() {
+            song.tempo.seconds_at(beat)
+        } else {
+            beat * 60.0 / bpm
+        };
+        Self {
+            beat,
+            bpm,
+            meter: scene_meter.unwrap_or_else(|| song.meter.at_beat(beat).marker),
+            meter_locked,
+            scene_meter,
+            seconds,
+        }
+    }
+}
 
 pub(super) fn position(
     ui: &mut Ui,
     song: &Song,
-    beat: f64,
+    clock: &Clock,
     show_time: &mut bool,
     language: Language,
 ) {
     let (text, unit) = if *show_time {
-        (
-            super::time_ruler::time_text(song.tempo.seconds_at(beat), 3),
-            "time",
-        )
+        (super::time_ruler::time_text(clock.seconds, 3), "time")
     } else {
-        let bar = song.meter.bar_at_beat(beat);
-        let marker = song.meter.at_beat(beat).marker;
-        let pulses =
-            (beat - song.meter.beat_at_bar(bar)).max(0.0) * f64::from(marker.denominator) / 4.0;
+        let (bar, bar_start) = if let Some(meter) = clock.scene_meter {
+            let length = meter.beats_per_bar();
+            let bar = (clock.beat / length).floor() as u32;
+            (bar, f64::from(bar) * length)
+        } else {
+            let bar = song.meter.bar_at_beat(clock.beat);
+            (bar, song.meter.beat_at_bar(bar))
+        };
+        let pulses = (clock.beat - bar_start).max(0.0) * f64::from(clock.meter.denominator) / 4.0;
         let pulse = (pulses.floor() as u32).saturating_add(1);
         let ticks = (pulses.fract() * 100.0) as u32;
         (

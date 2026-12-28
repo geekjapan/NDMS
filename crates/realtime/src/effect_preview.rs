@@ -42,6 +42,10 @@ pub(super) fn connect(renderer: &Renderer) -> (Writer, Arc<Previews>) {
 }
 
 impl Writer {
+    pub(super) fn previews(&self) -> Arc<Previews> {
+        Arc::clone(&self.shared)
+    }
+
     pub(super) fn replace(&mut self, values: &[(EffectId, u32, f32)]) {
         if !self.active && values.is_empty() {
             return;
@@ -70,6 +74,11 @@ impl Writer {
 }
 
 impl Previews {
+    pub(super) fn refresh(&self) {
+        // Preserve the release sequence from the control thread's latest write.
+        self.changed.fetch_or(true, Relaxed);
+    }
+
     pub(super) fn apply(&self, renderer: &mut Renderer) {
         if !self.changed.load(Relaxed) || !self.changed.swap(false, Acquire) {
             return;

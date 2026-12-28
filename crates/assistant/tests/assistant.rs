@@ -8,8 +8,8 @@ use std::{
 };
 
 use ndms_assistant::{
-    AssistantError, Cancellation, Decision, LocalModel, Mode, act_prompt, preview_model_act,
-    propose_act, search_manual,
+    AssistantError, Cancellation, Decision, LocalModel, LocalModelProtocol, Mode, act_prompt,
+    preview_model_act, propose_act, search_manual,
 };
 use ndms_project::ProjectDocument;
 use ndms_session::{Command, ProjectSession, SessionError};
@@ -195,6 +195,119 @@ fn read_request_at(stream: &mut TcpStream, path: &str) -> Value {
     let mut bytes = vec![0; length];
     reader.read_exact(&mut bytes).unwrap();
     serde_json::from_slice(&bytes).unwrap()
+}
+
+#[test]
+fn discovers_bounded_local_models_without_chat_data() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let cancelled = Cancellation::default();
+    cancelled.cancel();
+    assert!(matches!(
+        LocalModelProtocol::Ollama.discover(address, &cancelled),
+        Err(AssistantError::Cancelled)
+    ));
+    assert!(matches!(
+        LocalModelProtocol::OpenAi
+            .discover("192.0.2.1:1".parse().unwrap(), &Cancellation::default()),
+        Err(AssistantError::InvalidModel)
+    ));
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    listener.set_nonblocking(false).unwrap();
+
+    let mut entries = vec![
+        json!({"id": "demo"}),
+        json!({"id": "demo"}),
+        json!({"id": "bad name"}),
+    ];
+    entries.extend((0..70).map(|n| json!({"id": format!("model-{n}")})));
+    let mock = thread::spawn(move || {
+        for (path, body) in [
+            ("/v1/models", json!({"data": entries}).to_string()),
+            (
+                "/api/tags",
+                json!({"models": [{"name": "demo:4b"}, {"model": "other"}]}).to_string(),
+            ),
+            ("/api/tags", json!({"models": []}).to_string()),
+            ("/v1/models", " ".repeat(64 * 1024 + 1)),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_discovery_request(&mut stream, path);
+            write_model_reply(&mut stream, &body);
+        }
+    });
+    let cancel = Cancellation::default();
+    let names = LocalModelProtocol::OpenAi
+        .discover(address, &cancel)
+        .unwrap();
+    assert_eq!(names.len(), 64);
+    assert_eq!(names[0], "demo");
+    assert_eq!(names[63], "model-62");
+    assert_eq!(
+        LocalModelProtocol::Ollama
+            .discover(address, &cancel)
+            .unwrap(),
+        ["demo:4b", "other"]
+    );
+    assert!(
+        LocalModelProtocol::Ollama
+            .discover(address, &cancel)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        LocalModelProtocol::OpenAi.discover(address, &cancel),
+        Err(AssistantError::Limit(_))
+    ));
+    mock.join().unwrap();
+}
+
+#[test]
+fn model_discovery_does_not_follow_redirects() {
+    let receiver = TcpListener::bind("127.0.0.1:0").unwrap();
+    receiver.set_nonblocking(true).unwrap();
+    let redirected = receiver.local_addr().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let redirect = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        read_discovery_request(&mut stream, "/v1/models");
+        write!(stream, "HTTP/1.1 302 Found\r\nLocation: http://{redirected}/v1/models\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+    });
+    assert!(matches!(
+        LocalModelProtocol::OpenAi.discover(address, &Cancellation::default()),
+        Err(AssistantError::ModelUnavailable)
+    ));
+    redirect.join().unwrap();
+    assert_eq!(
+        receiver.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+fn read_discovery_request(stream: &mut TcpStream, path: &str) {
+    let timeout = std::time::Duration::from_secs(3);
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    stream.set_write_timeout(Some(timeout)).unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line.trim_end(), format!("GET {path} HTTP/1.1"));
+    loop {
+        line.clear();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        if line.trim_end().is_empty() {
+            break;
+        }
+        let (name, _) = line.split_once(':').unwrap();
+        assert!(!name.eq_ignore_ascii_case("authorization"));
+        assert!(!name.eq_ignore_ascii_case("content-length"));
+        assert!(!name.eq_ignore_ascii_case("transfer-encoding"));
+    }
 }
 
 #[test]

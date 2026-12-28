@@ -3,14 +3,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::ScriptError;
 use crate::wire::{
     DESTROY_OPERATIONS, EDIT_OPERATIONS, MAX_EDITS, MAX_SOURCE, READ_OPERATIONS, operation_fields,
 };
+use crate::{CallableTool, ParameterKind, ScriptError, ToolDeclaration};
 
 pub const MAX_TOOL_PATCH_BLOCKS: usize = 512;
 pub const MAX_TOOL_PATCH_WIRES: usize = 2048;
@@ -126,6 +127,82 @@ pub fn tool_patch_ports(kind: &str) -> Option<ToolPatchPorts> {
         .map(|fields| ports(true, &["done"], fields, &["result"], &[]))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValueKind {
+    Number,
+    Bool,
+    Text,
+    List,
+}
+
+impl From<ParameterKind> for ValueKind {
+    fn from(kind: ParameterKind) -> Self {
+        match kind {
+            ParameterKind::Number
+            | ParameterKind::Int
+            | ParameterKind::Track
+            | ParameterKind::Clip
+            | ParameterKind::Device => Self::Number,
+            ParameterKind::Bool => Self::Bool,
+            ParameterKind::Text | ParameterKind::Choice => Self::Text,
+        }
+    }
+}
+
+fn output_kind(kind: &str, port: &str, params: Option<&Map<String, Value>>) -> Option<ValueKind> {
+    use ValueKind::*;
+    Some(match (kind, port) {
+        ("value.number" | "value.track" | "logic.math", "out") => Number,
+        ("value.yesNo" | "logic.compare" | "logic.and" | "logic.or" | "logic.not", "out") => Bool,
+        ("value.text", "out") => Text,
+        ("value.param", "out") => match params
+            .and_then(|params| params.get("kind"))
+            .and_then(Value::as_str)
+            .unwrap_or("number")
+        {
+            "number" | "int" | "track" => Number,
+            "yesNo" => Bool,
+            "text" => Text,
+            _ => return None,
+        },
+        ("event.section", "name") => Text,
+        ("event.section", "entering") | ("event.midiNote", "on") => Bool,
+        ("event.selection", "tracks" | "clips") => List,
+        (event, _)
+            if event
+                .strip_prefix("event.")
+                .and_then(crate::listeners::event_fields)
+                .is_some_and(|fields| fields.contains(&port)) =>
+        {
+            Number
+        }
+        _ => return None,
+    })
+}
+
+/// Check a known output against the callable user's parameter declaration.
+/// Dynamic values (such as action results) are checked by the called tool.
+pub fn tool_patch_value_wire_error(
+    from_kind: &str,
+    from_port: &str,
+    from_params: Option<&Map<String, Value>>,
+    to_port: &str,
+    to_tool: &ToolDeclaration,
+) -> Option<&'static str> {
+    use ValueKind::*;
+    let from = output_kind(from_kind, from_port, from_params)?;
+    let to = ValueKind::from(to_tool.params.get(to_port)?.kind);
+    if from == to || (from == Bool && to == Number) {
+        return None;
+    }
+    Some(match to {
+        Number => "this input needs a number or Yes/No value",
+        Bool => "this input needs a Yes/No value",
+        Text => "this input needs a text value",
+        List => "this input needs a list value",
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Patch {
@@ -164,36 +241,72 @@ type Endpoint<'a> = (&'a str, &'a str);
 
 struct Graph<'a> {
     blocks: BTreeMap<&'a str, &'a Block>,
+    tools: BTreeMap<String, &'a ToolDeclaration>,
     flow: BTreeMap<Endpoint<'a>, Vec<&'a str>>,
     values: BTreeMap<Endpoint<'a>, Endpoint<'a>>,
     visit_budget: usize,
     destructive: bool,
 }
 
+#[derive(Clone)]
+struct FlowScope<'a> {
+    event: &'a str,
+    path: Vec<&'a str>,
+    ran: BTreeSet<&'a str>,
+}
+
+impl<'a> FlowScope<'a> {
+    fn new(event: &'a str) -> Self {
+        Self {
+            event,
+            path: Vec::new(),
+            ran: BTreeSet::new(),
+        }
+    }
+
+    fn binding(&mut self, id: &'a str) -> String {
+        let declaration = if self.ran.insert(id) { "let " } else { "" };
+        format!("{declaration}{}", result_id(id))
+    }
+}
+
 pub(crate) fn compile(source: &str) -> Result<String, ScriptError> {
-    let (script, _) = lower(source, false)?;
+    let (script, _) = lower(source, false, &[])?;
     script.ok_or(ScriptError::Input("patch requires unsupported user tools"))
 }
 
 /// Check and name an inert tool patch without loading or evaluating JavaScript.
 pub fn validate_tool_patch(source: &str) -> Result<String, ScriptError> {
-    check(source, false).map(|(_, name)| name)
+    check(source, false, &[]).map(|(_, name)| name)
 }
 
 /// Check a saved patch for inert review, including unresolved Nota user tool blocks.
-pub fn validate_reviewable_tool_patch(source: &str) -> Result<(), ScriptError> {
-    check(source, true).map(|_| ())
+pub fn validate_reviewable_tool_patch(source: &str) -> Result<String, ScriptError> {
+    check(source, true, &[]).map(|(_, name)| name)
 }
 
 /// Lower a validated tool patch to JavaScript for display without running it.
 pub fn preview_tool_patch(source: &str) -> Result<String, ScriptError> {
-    let (script, _) = check(source, false)?;
+    let (script, _) = check(source, false, &[])?;
     script.ok_or(ScriptError::Input("patch requires unsupported user tools"))
 }
 
-fn check(source: &str, review: bool) -> Result<(Option<String>, String), ScriptError> {
+/// Lower a tool patch using the exact declarations from explicit local publications.
+pub fn preview_tool_patch_with_tools(
+    source: &str,
+    tools: &[Arc<CallableTool>],
+) -> Result<String, ScriptError> {
+    let (script, _) = check(source, false, tools)?;
+    script.ok_or(ScriptError::Input("patch requires unavailable user tools"))
+}
+
+fn check(
+    source: &str,
+    review: bool,
+    tools: &[Arc<CallableTool>],
+) -> Result<(Option<String>, String), ScriptError> {
     crate::Fingerprint::of(source)?;
-    let (script, meta) = lower(source, review)?;
+    let (script, meta) = lower(source, review, tools)?;
     let name = meta.name.trim();
     if name.encode_utf16().count() > 48
         || name.chars().any(char::is_control)
@@ -207,7 +320,11 @@ fn check(source: &str, review: bool) -> Result<(Option<String>, String), ScriptE
     ))
 }
 
-fn lower(source: &str, review: bool) -> Result<(Option<String>, Meta), ScriptError> {
+fn lower(
+    source: &str,
+    review: bool,
+    tools: &[Arc<CallableTool>],
+) -> Result<(Option<String>, Meta), ScriptError> {
     let patch: Patch = serde_json::from_str(source)?;
     if patch.format != "nota.patch" || patch.format_version != 1 || patch.kind != "tool" {
         return Err(ScriptError::Input("expected a Nota v1 tool patch"));
@@ -217,11 +334,21 @@ fn lower(source: &str, review: bool) -> Result<(Option<String>, Meta), ScriptErr
     }
     let mut graph = Graph {
         blocks: BTreeMap::new(),
+        tools: BTreeMap::new(),
         flow: BTreeMap::new(),
         values: BTreeMap::new(),
         visit_budget: MAX_EDITS * 4,
         destructive: false,
     };
+    for tool in tools {
+        if graph
+            .tools
+            .insert(tool.declaration().mcp_name(), tool.declaration())
+            .is_some()
+        {
+            return Err(ScriptError::Input("duplicate callable user tool name"));
+        }
+    }
     let mut events = Vec::new();
     let mut parameters = Map::new();
     let mut run = None;
@@ -251,7 +378,15 @@ fn lower(source: &str, review: bool) -> Result<(Option<String>, Meta), ScriptErr
                 }
             }
             other if tool_patch_ports(other).is_some() => (),
-            other if review && user_tool_block(other) => unresolved = true,
+            other if user_tool_block(other) => {
+                if graph.user_tool(other).is_none() {
+                    if review {
+                        unresolved = true;
+                    } else {
+                        return Err(invalid(&block.id, "user tool is unavailable"));
+                    }
+                }
+            }
             _ => return Err(invalid(&block.id, "unsupported block type")),
         }
     }
@@ -269,6 +404,7 @@ fn lower(source: &str, review: bool) -> Result<(Option<String>, Meta), ScriptErr
         }
         let outputs = tool_patch_ports(&from.kind);
         let inputs = tool_patch_ports(&to.kind);
+        let user_input = graph.user_tool(&to.kind);
         if outputs.map_or(source.1 == "done", |ports| {
             ports.event_outputs.contains(&source.1)
         }) && target.1 == "run"
@@ -277,14 +413,43 @@ fn lower(source: &str, review: bool) -> Result<(Option<String>, Meta), ScriptErr
             graph.flow.entry(source).or_default().push(target.0);
         } else if outputs.map_or(source.1 == "result", |ports| {
             ports.value_outputs.contains(&source.1)
-        }) && inputs.map_or(target.1 != "run", |ports| {
-            ports.value_inputs.contains(&target.1)
-        }) {
+        }) && match (inputs, user_input) {
+            (Some(ports), _) => ports.value_inputs.contains(&target.1),
+            (None, Some(tool)) => tool.params.contains_key(target.1),
+            (None, None) => true,
+        } {
+            if let Some(tool) = user_input
+                && let Some(reason) = tool_patch_value_wire_error(
+                    &from.kind,
+                    source.1,
+                    Some(&from.params),
+                    target.1,
+                    tool,
+                )
+            {
+                return Err(invalid(target.0, reason));
+            }
             if graph.values.insert(target, source).is_some() {
                 return Err(invalid(target.0, "a value input has more than one wire"));
             }
         } else {
             return Err(invalid(target.0, "unsupported or incompatible wire ports"));
+        }
+    }
+    for block in &patch.blocks {
+        if let Some(tool) = graph.user_tool(&block.kind) {
+            let inline = block
+                .params
+                .iter()
+                .filter(|(name, _)| {
+                    !graph
+                        .values
+                        .contains_key(&(block.id.as_str(), name.as_str()))
+                })
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect();
+            tool.validate_arguments(&inline)
+                .map_err(|reason| invalid(&block.id, reason))?;
         }
     }
     if unresolved {
@@ -298,7 +463,7 @@ fn lower(source: &str, review: bool) -> Result<(Option<String>, Meta), ScriptErr
             &patch.meta.name
         };
         let mut body = String::new();
-        graph.follow((run, "fired"), run, &mut Vec::new(), &mut body)?;
+        graph.follow((run, "fired"), &mut FlowScope::new(run), &mut body)?;
         let access = if graph.destructive {
             "destroy"
         } else {
@@ -320,8 +485,7 @@ fn lower(source: &str, review: bool) -> Result<(Option<String>, Meta), ScriptErr
         writeln!(output, "on({}, function(ev) {{", json!(kind)).unwrap();
         graph.follow(
             (&event.id, "fired"),
-            &event.id,
-            &mut Vec::new(),
+            &mut FlowScope::new(&event.id),
             &mut output,
         )?;
         writeln!(output, "}}, {});", Value::Object(event.params.clone())).unwrap();
@@ -333,6 +497,11 @@ fn lower(source: &str, review: bool) -> Result<(Option<String>, Meta), ScriptErr
 }
 
 impl<'a> Graph<'a> {
+    fn user_tool(&self, kind: &str) -> Option<&'a ToolDeclaration> {
+        let slug = kind.strip_prefix("user.")?;
+        self.tools.get(&format!("user_{slug}")).copied()
+    }
+
     fn block(&self, id: &str) -> Result<&'a Block, ScriptError> {
         self.blocks
             .get(id)
@@ -354,25 +523,24 @@ impl<'a> Graph<'a> {
     fn follow(
         &mut self,
         from: Endpoint<'a>,
-        event: &'a str,
-        path: &mut Vec<&'a str>,
+        scope: &mut FlowScope<'a>,
         out: &mut String,
     ) -> Result<(), ScriptError> {
         for id in self.flow.get(&from).cloned().unwrap_or_default() {
-            self.charge(id, path.len())?;
-            if path.contains(&id) {
+            self.charge(id, scope.path.len())?;
+            if scope.path.contains(&id) {
                 return Err(invalid(id, "event wires form a cycle"));
             }
-            path.push(id);
+            scope.path.push(id);
             let block = self.block(id)?;
             match block.kind.as_str() {
                 "logic.print" => {
-                    let value = self.expr(id, "value", event, &mut Vec::new(), json!(""))?;
+                    let value = self.expr(id, "value", scope, &mut Vec::new(), json!(""))?;
                     writeln!(out, "log({value});").unwrap();
-                    self.follow((id, "done"), event, path, out)?;
+                    self.follow((id, "done"), scope, out)?;
                 }
                 "logic.if" => {
-                    let value = self.expr(id, "value", event, &mut Vec::new(), json!(false))?;
+                    let value = self.expr(id, "value", scope, &mut Vec::new(), json!(false))?;
                     let condition = if block
                         .params
                         .get("op")
@@ -382,14 +550,52 @@ impl<'a> Graph<'a> {
                     {
                         value
                     } else {
-                        let than = self.expr(id, "than", event, &mut Vec::new(), json!(0))?;
+                        let than = self.expr(id, "than", scope, &mut Vec::new(), json!(0))?;
                         compare(block, &value, &than)?
                     };
                     writeln!(out, "if({condition}){{").unwrap();
-                    self.follow((id, "yes"), event, path, out)?;
+                    self.follow((id, "yes"), &mut scope.clone(), out)?;
                     out.push_str("}else{\n");
-                    self.follow((id, "no"), event, path, out)?;
+                    self.follow((id, "no"), &mut scope.clone(), out)?;
                     out.push_str("}\n");
+                }
+                kind if user_tool_block(kind) => {
+                    if self.block(scope.event)?.kind != "event.run" {
+                        return Err(invalid(id, "user tools require an On run block"));
+                    }
+                    let tool = self
+                        .user_tool(kind)
+                        .ok_or_else(|| invalid(id, "user tool is unavailable"))?;
+                    let mut arguments = Vec::new();
+                    for (field, parameter) in &tool.params {
+                        if block.params.contains_key(field)
+                            || self.values.contains_key(&(id, field.as_str()))
+                        {
+                            let mut value =
+                                self.expr(id, field, scope, &mut Vec::new(), Value::Null)?;
+                            if ValueKind::from(parameter.kind) == ValueKind::Number
+                                && let Some(&(source, port)) =
+                                    self.values.get(&(id, field.as_str()))
+                            {
+                                let source = self.block(source)?;
+                                if output_kind(&source.kind, port, Some(&source.params))
+                                    == Some(ValueKind::Bool)
+                                {
+                                    value = format!("Number({value})");
+                                }
+                            }
+                            arguments.push(format!("[{}]:{value}", json!(field)));
+                        }
+                    }
+                    writeln!(
+                        out,
+                        "{} = nota.{}({{{}}});",
+                        scope.binding(id),
+                        tool.mcp_name(),
+                        arguments.join(",")
+                    )
+                    .unwrap();
+                    self.follow((id, "done"), scope, out)?;
                 }
                 operation => {
                     let operation = operation
@@ -413,7 +619,7 @@ impl<'a> Graph<'a> {
                             && block.params.get("chain").and_then(Value::as_str)
                                 == Some("instrument"));
                     self.destructive |= destructive;
-                    if self.block(event)?.kind != "event.run" {
+                    if self.block(scope.event)?.kind != "event.run" {
                         let issue = match operation {
                             _ if crate::mosaic::is_edit(operation) => {
                                 Some("Mosaic edits require an On run block")
@@ -616,20 +822,20 @@ impl<'a> Graph<'a> {
                             }
                             return Err(invalid(id, "missing operation input"));
                         }
-                        let result = self.expr(id, field, event, &mut Vec::new(), Value::Null)?;
+                        let result = self.expr(id, field, scope, &mut Vec::new(), Value::Null)?;
                         arguments.push(format!("{}:{result}", json!(field)));
                     }
                     writeln!(
                         out,
-                        "const {} = nota.{operation}({{{}}});",
-                        result_id(id),
+                        "{} = nota.{operation}({{{}}});",
+                        scope.binding(id),
                         arguments.join(",")
                     )
                     .unwrap();
-                    self.follow((id, "done"), event, path, out)?;
+                    self.follow((id, "done"), scope, out)?;
                 }
             }
-            path.pop();
+            scope.path.pop();
             if out.len() > MAX_SOURCE {
                 return Err(invalid(id, "compiled source exceeds its size limit"));
             }
@@ -641,12 +847,12 @@ impl<'a> Graph<'a> {
         &mut self,
         id: &'a str,
         port: &str,
-        event: &'a str,
+        scope: &FlowScope<'a>,
         path: &mut Vec<&'a str>,
         default: Value,
     ) -> Result<String, ScriptError> {
         if let Some((source, output)) = self.values.get(&(id, port)).copied() {
-            self.value(source, output, event, path)
+            self.value(source, output, scope, path)
         } else {
             Ok(self
                 .block(id)?
@@ -661,7 +867,7 @@ impl<'a> Graph<'a> {
         &mut self,
         id: &'a str,
         output: &'a str,
-        event: &'a str,
+        scope: &FlowScope<'a>,
         path: &mut Vec<&'a str>,
     ) -> Result<String, ScriptError> {
         self.charge(id, path.len())?;
@@ -671,21 +877,21 @@ impl<'a> Graph<'a> {
         path.push(id);
         let block = self.block(id)?;
         let result = match block.kind.as_str() {
-            "value.number" => self.expr(id, "value", event, path, json!(0))?,
-            "value.text" => self.expr(id, "value", event, path, json!(""))?,
-            "value.yesNo" => self.expr(id, "value", event, path, json!(true))?,
-            "value.track" => self.expr(id, "value", event, path, json!(1))?,
-            "value.param" if self.block(event)?.kind == "event.run" => {
+            "value.number" => self.expr(id, "value", scope, path, json!(0))?,
+            "value.text" => self.expr(id, "value", scope, path, json!(""))?,
+            "value.yesNo" => self.expr(id, "value", scope, path, json!(true))?,
+            "value.track" => self.expr(id, "value", scope, path, json!(1))?,
+            "value.param" if self.block(scope.event)?.kind == "event.run" => {
                 format!("args[{}]", json!(parameter(block)?.0))
             }
             "value.get" => {
-                let value = self.expr(id, "from", event, path, Value::Null)?;
-                let key = self.expr(id, "path", event, path, json!(""))?;
+                let value = self.expr(id, "from", scope, path, Value::Null)?;
+                let key = self.expr(id, "path", scope, path, json!(""))?;
                 format!("String({key}).split('.').reduce((value,key)=>value?.[key],{value})")
             }
             "logic.math" | "logic.compare" | "logic.and" | "logic.or" | "logic.not" => {
-                let a = self.expr(id, "a", event, path, json!(0))?;
-                let b = self.expr(id, "b", event, path, json!(0))?;
+                let a = self.expr(id, "a", scope, path, json!(0))?;
+                let b = self.expr(id, "b", scope, path, json!(0))?;
                 match block.kind.as_str() {
                     "logic.compare" => compare(block, &a, &b)?,
                     "logic.and" => format!("(!!({a})&&!!({b}))"),
@@ -707,11 +913,21 @@ impl<'a> Graph<'a> {
                 }
             }
             event_kind
-                if id == event && event_kind != "event.run" && event_kind.starts_with("event.") =>
+                if id == scope.event
+                    && event_kind != "event.run"
+                    && event_kind.starts_with("event.") =>
             {
                 format!("ev[{}]", json!(output))
             }
-            action if action.starts_with("op.") => result_id(id),
+            action if action.starts_with("op.") || user_tool_block(action) => {
+                if !scope.ran.contains(id) {
+                    return Err(invalid(
+                        id,
+                        "result is used before this block runs on this path",
+                    ));
+                }
+                result_id(id)
+            }
             _ => return Err(invalid(id, "value is not available in this handler")),
         };
         path.pop();

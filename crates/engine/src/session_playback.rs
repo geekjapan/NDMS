@@ -45,6 +45,13 @@ impl<F: FnMut(SessionTransition)> SessionObserver for F {
     fn tempo(&mut self, _frame: u64, _beat: f64, _bpm: f64) {}
 }
 
+#[derive(Clone, Copy)]
+enum ReplacementVoices {
+    Leave,
+    Chase,
+    HostedAttach { playing: bool },
+}
+
 impl Renderer {
     pub fn arrangement_active(&self) -> bool {
         self.arrangement_running
@@ -466,17 +473,22 @@ impl Renderer {
         {
             return;
         }
-        self.continue_session_wires_at_beat(previous, keep_native_voices, false);
+        self.continue_session_wires_at_beat(previous, keep_native_voices, ReplacementVoices::Leave);
     }
 
     fn continue_session_wires_at_beat(
         &mut self,
         previous: &mut Self,
         keep_native_voices: bool,
-        chase_replacement_voices: bool,
+        replacement: ReplacementVoices,
     ) {
         use crate::rack::TrackInstrument;
 
+        let hosted_attach = matches!(replacement, ReplacementVoices::HostedAttach { .. });
+        let chase_replacement_voices = matches!(
+            replacement,
+            ReplacementVoices::Chase | ReplacementVoices::HostedAttach { playing: true }
+        );
         for (track, (next, old)) in self.tracks.iter_mut().zip(&mut previous.tracks).enumerate() {
             let (TrackSource::Instrument(next), TrackSource::Instrument(old)) = (next, old) else {
                 continue;
@@ -492,22 +504,115 @@ impl Renderer {
             };
             let native_chain = next.chain.is_native() && old.chain.is_native();
             let continued_voice = same_external_route
-                || keep_native_voices
-                    && native_chain
-                    && next.instrument.continue_unchanged(&mut old.instrument);
-            if native_chain && (continued_voice || !chase_replacement_voices) {
+                || if hosted_attach {
+                    next.instrument
+                        .continue_hosted_attachment(&mut old.instrument)
+                } else {
+                    keep_native_voices
+                        && native_chain
+                        && next.instrument.continue_unchanged(&mut old.instrument)
+                };
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            let joins_from_loading = hosted_attach
+                && !continued_voice
+                && old.bypassed
+                && !next.bypassed
+                && old.loading_midi.is_some()
+                && matches!(next.instrument, TrackInstrument::Hosted(_));
+            #[cfg(not(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            )))]
+            let joins_from_loading = false;
+            if hosted_attach && (continued_voice || joins_from_loading) {
+                next.chain.continue_hosted_attachment(&mut old.chain);
+                std::mem::swap(&mut next.loading_midi, &mut old.loading_midi);
+            } else if native_chain && (continued_voice || !chase_replacement_voices) {
                 next.chain.continue_midi_routing_from(&mut old.chain);
             }
-            if continued_voice {
+            if continued_voice || joins_from_loading {
                 // A later cable change chases already-sounding notes from the source wire.
                 std::mem::swap(&mut next.wire, &mut old.wire);
                 if let (Some(midi), Some(previous_midi)) = (&mut self.midi, &mut previous.midi) {
                     midi.continue_track_notes(previous_midi, track);
                 }
             } else if chase_replacement_voices && let Some(midi) = &mut self.midi {
-                midi.player.chase_track(track);
+                if hosted_attach {
+                    midi.chase_replacement_track(track, self.position, self.tempo.sample_phase());
+                } else {
+                    midi.player.chase_track(track);
+                }
             }
         }
+    }
+
+    /// Check the Session and worker bindings before changing either renderer.
+    pub fn can_continue_hosted_attach_from(
+        &self,
+        previous: &Self,
+        restored_preview: Option<&crate::MidiPreview>,
+    ) -> bool {
+        if self.sample_rate != previous.sample_rate || self.tracks.len() != previous.tracks.len() {
+            return false;
+        }
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        if !self.effects.can_attach_hosted_from(&previous.effects)
+            || !self
+                .tracks
+                .iter()
+                .zip(&previous.tracks)
+                .all(|(next, old)| match (next, old) {
+                    (TrackSource::Instrument(next), TrackSource::Instrument(old)) => {
+                        next.instrument.can_attach_hosted_from(&old.instrument)
+                    }
+                    _ => std::mem::discriminant(next) == std::mem::discriminant(old),
+                })
+        {
+            return false;
+        }
+        match (&self.midi, &previous.midi) {
+            (Some(next), Some(old)) => next.can_continue_hosted_attach_from(
+                old,
+                restored_preview.and_then(crate::MidiPreview::midi_schedule),
+            ),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    /// Continue a same-stamp graph that only adds freshly prepared hosted workers.
+    pub fn continue_hosted_attach_from(&mut self, previous: &mut Self, playing: bool) -> bool {
+        if !self.can_continue_hosted_attach_from(previous, None) {
+            return false;
+        }
+        self.set_sample_phase(previous.tempo.sample_phase());
+        if let (Some(next), Some(old)) = (&mut self.midi, &mut previous.midi) {
+            if !old.uses_player() {
+                next.continue_unchanged_schedule(old);
+            } else if !next.continue_session_from(old) {
+                return false;
+            }
+        }
+        self.continue_playhead_from(previous);
+        self.continue_live_preview(previous);
+        self.continue_gate_audio(previous);
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        self.effects.continue_hosted_from(&mut previous.effects);
+        self.continue_session_wires_at_beat(
+            previous,
+            true,
+            ReplacementVoices::HostedAttach { playing },
+        );
+        true
     }
 
     /// Rebind an External MIDI cable edit on the same track layout and sample clock.
@@ -616,7 +721,7 @@ impl Renderer {
             && midi.continue_session_tempo(old, position)
         {
             self.arrangement_running = previous.arrangement_running;
-            self.continue_session_wires_at_beat(previous, true, true);
+            self.continue_session_wires_at_beat(previous, true, ReplacementVoices::Chase);
         }
         self.effects.continue_all_strata(&mut previous.effects);
         true

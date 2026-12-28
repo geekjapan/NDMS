@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use super::Entry;
+use super::{Entry, kit_samples};
 
 const HISTORY_CAP: usize = 100;
 type Location = Option<PathBuf>;
@@ -67,7 +67,11 @@ impl<'a> Row<'a> {
         }
     }
 
-    fn folder(path: &'a Path, depth: usize) -> Self {
+    pub(super) fn selectable(&self) -> bool {
+        self.file.is_none_or(Entry::playable)
+    }
+
+    pub(super) fn folder(path: &'a Path, depth: usize) -> Self {
         Self {
             path,
             file: None,
@@ -112,21 +116,23 @@ impl Files {
                 self.files.entry(parent.to_owned()).or_default().push(index);
             }
         }
-        self.back
-            .retain(|p| p.as_ref().is_none_or(|p| self.directories.contains_key(p)));
-        self.forward
-            .retain(|p| p.as_ref().is_none_or(|p| self.directories.contains_key(p)));
-        self.expanded.retain(|p| self.directories.contains_key(p));
+        let listed =
+            |path: &Path| kit_samples::is_folder(path) || self.directories.contains_key(path);
+        self.back.retain(|p| p.as_deref().is_none_or(listed));
+        self.forward.retain(|p| p.as_deref().is_none_or(listed));
+        self.expanded.retain(|p| listed(p));
         if self.location.as_ref().is_some_and(|p| !self.can_browse(p)) {
             self.set_location(None);
         }
     }
 
     pub(super) fn has_children(&self, path: &Path) -> bool {
-        self.directories
-            .get(path)
-            .is_some_and(|dirs| !dirs.is_empty())
-            || self.files.contains_key(path)
+        kit_samples::is_folder(path)
+            || self
+                .directories
+                .get(path)
+                .is_some_and(|dirs| !dirs.is_empty())
+            || self.files.get(path).is_some_and(|files| !files.is_empty())
     }
 
     pub(super) fn change_mode(&mut self, mode: Mode, default: Location) {
@@ -137,11 +143,7 @@ impl Files {
         self.edit_path = None;
         self.scroll_to_top = true;
         if self.mode == Mode::Browse {
-            let folder = self
-                .cursor
-                .as_ref()
-                .filter(|p| self.directories.contains_key(*p))
-                .cloned();
+            let folder = self.cursor.as_ref().filter(|p| self.can_browse(p)).cloned();
             if !self.started {
                 self.started = true;
                 self.set_location(folder.or(default));
@@ -155,7 +157,7 @@ impl Files {
         (!self.roots.iter().any(|root| root == folder))
             .then(|| folder.parent())
             .flatten()
-            .filter(|p| self.directories.contains_key(*p))
+            .filter(|p| self.can_browse(p))
             .map(Path::to_owned)
     }
 
@@ -164,7 +166,9 @@ impl Files {
         let mut current = self.location.as_deref();
         while let Some(folder) = current {
             segments.push(folder);
-            if self.roots.iter().any(|root| root == folder) {
+            if self.roots.iter().any(|root| root == folder)
+                || kit_samples::is_folder(folder) && folder.parent() == Some(Path::new(""))
+            {
                 break;
             }
             current = folder.parent();
@@ -174,7 +178,8 @@ impl Files {
     }
 
     fn can_browse(&self, path: &Path) -> bool {
-        self.directories.contains_key(path)
+        kit_samples::is_folder(path)
+            || self.directories.contains_key(path)
             || self
                 .project_source
                 .as_ref()
@@ -262,7 +267,11 @@ impl Files {
         let index = library
             .binary_search_by(|entry| entry.path.cmp(&path))
             .ok()?;
-        let file = &library[index].path;
+        let entry = &library[index];
+        if !entry.playable() {
+            return None;
+        }
+        let file = &entry.path;
         let folder = file
             .parent()
             .filter(|folder| self.directories.contains_key(*folder))?;
@@ -304,7 +313,9 @@ impl Files {
                         files
                             .iter()
                             .rev()
-                            .map(|&index| Row::file(&library[index], row.depth + 1)),
+                            .map(|&index| &library[index])
+                            .filter(|entry| entry.playable())
+                            .map(|entry| Row::file(entry, row.depth + 1)),
                     );
                 }
                 if let Some(children) = self.directories.get(row.path) {

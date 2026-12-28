@@ -38,7 +38,7 @@ fn quote_shell(path: &Path) -> String {
     format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''"))
 }
 
-fn fixture(root: &Path) -> (PathBuf, ProjectDocument) {
+fn synthetic_worker_command(root: &Path) -> PathBuf {
     let worker = root.join("worker");
     let exe = quote_shell(&std::env::current_exe().unwrap());
     let gate = quote_shell(&root.join("run-dsp"));
@@ -51,7 +51,11 @@ fn fixture(root: &Path) -> (PathBuf, ProjectDocument) {
     )
     .unwrap();
     fs::set_permissions(&worker, Permissions::from_mode(0o700)).unwrap();
+    worker
+}
 
+fn fixture(root: &Path) -> (PathBuf, ProjectDocument) {
+    let worker = synthetic_worker_command(root);
     for (name, impulse) in [("hosted", [0.5, 0.0]), ("direct", [0.0, 0.25])] {
         let mut frames = vec![[0.0; 2]; 2_048];
         frames[IMPULSE] = impulse;
@@ -119,6 +123,9 @@ fn synthetic_worker(gate: &Path) {
                 Reply::Info(info.clone())
             }
             Request::Process { input, .. } => {
+                if !gate.is_file() {
+                    fs::write(gate.with_file_name("entered-dsp"), []).unwrap();
+                }
                 let deadline = Instant::now() + TIMEOUT;
                 while !gate.is_file() {
                     assert!(Instant::now() < deadline, "synthetic DSP gate timed out");
@@ -260,6 +267,98 @@ fn realtime_impulse_stays_aligned_when_callback_has_to_use_dry_fallback() {
         [(
             IMPULSE + latency,
             [0.5, 0.25].map(|sample| sample * FRAC_1_SQRT_2)
+        )]
+    );
+}
+
+#[test]
+fn independent_hosted_workers_and_clip_lookahead_share_the_device_graph() {
+    const CALLBACK: usize = 512;
+    let root = tempfile::tempdir().unwrap();
+    let (first, document) = fixture(root.path());
+    let second_root = root.path().join("second");
+    fs::create_dir(&second_root).unwrap();
+    let second = synthetic_worker_command(&second_root);
+
+    let mut manifest = document.manifest().clone();
+    let tracks = manifest["tracks"].as_array_mut().unwrap();
+    tracks[0]["armed"] = json!(true);
+    let mut third = tracks[0].clone();
+    third["armed"] = json!(false);
+    third["audioClips"] = tracks[1]["audioClips"].clone();
+    tracks.push(third);
+    let document = document.with_manifest(manifest).unwrap();
+
+    let inserts = [(0, first), (2, second)]
+        .into_iter()
+        .map(|(track, worker)| {
+            let (mut control, endpoint) = start_playback_for_callback(
+                PlaybackConfig {
+                    worker,
+                    id: ID,
+                    sample_rate: RATE,
+                    initial_state: None,
+                    timeout: TIMEOUT,
+                },
+                CALLBACK,
+            )
+            .unwrap();
+            let event = next_event(&mut control);
+            assert!(matches!(event, PluginEvent::Ready(_)), "{event:?}");
+            PreparedHostedInsert::new(
+                HostedNode::Track(track),
+                0,
+                endpoint,
+                Arc::new(Mutex::new(control)),
+            )
+            .unwrap()
+        })
+        .collect();
+    let mut renderer = Renderer::prepare_with_hosted_inserts(&document, RATE, inserts).unwrap();
+    let observer = renderer
+        .enable_device_hybrid(&document, 0, Default::default())
+        .unwrap()
+        .expect("hosted processing can coexist with arrangement clip workers");
+    assert_eq!(renderer.main_latency(), CALLBACK + INTRINSIC);
+
+    let mut rendered = [[0.0; 2]; 2 * CALLBACK];
+    renderer.process(&mut rendered[..CALLBACK]);
+    let stats = observer.stats(true);
+    assert_eq!(stats.anticipative_tracks, 2);
+    assert_eq!(stats.live_tracks, 1);
+    assert!(stats.cache_hits > 0);
+
+    let worker_roots = [root.path(), second_root.as_path()];
+    let deadline = Instant::now() + TIMEOUT;
+    while !worker_roots
+        .iter()
+        .all(|root| root.join("entered-dsp").is_file())
+    {
+        assert!(
+            Instant::now() < deadline,
+            "both hosted DSP workers must start before release"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    for root in worker_roots {
+        fs::write(root.join("run-dsp"), []).unwrap();
+    }
+    renderer
+        .wait_for_pending_hosted_insert_wet(Instant::now() + TIMEOUT)
+        .unwrap();
+    renderer.process(&mut rendered[CALLBACK..]);
+
+    let telemetry = renderer.hosted_telemetry();
+    assert_eq!(telemetry.inserts, 2);
+    assert_eq!(telemetry.underruns, 0);
+    assert_eq!(
+        impulses(&rendered),
+        [(
+            IMPULSE + CALLBACK + INTRINSIC,
+            [
+                0.25 * FRAC_1_SQRT_2,
+                0.25 * FRAC_1_SQRT_2 + 0.125 * FRAC_1_SQRT_2
+            ]
         )]
     );
 }

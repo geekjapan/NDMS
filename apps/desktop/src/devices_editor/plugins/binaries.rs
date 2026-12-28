@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -12,7 +12,12 @@ use ndms_session::{Command, ProjectSession, TrackId};
 
 use super::{POLL, WORKER_TIMEOUT, worker};
 use crate::devices_editor::BinarySelection;
+use crate::settings::{Language, plugin_scan::Roots};
 use crate::theme;
+
+mod inventory;
+
+use inventory::{Counts, Event, Job, Outcome, Scan};
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "native_focus_test.rs"]
@@ -30,6 +35,9 @@ pub(super) struct BinaryInspector {
     approval_revision: u64,
     scanner: Option<(BinarySelection, String, Receiver<ScanResult>)>,
     approved: HashMap<PluginId, (PluginDescriptor, ApprovedBinary)>,
+    from_settings: HashSet<PluginId>,
+    inventory: Option<Scan>,
+    inventory_report: Option<(Counts, &'static str, bool)>,
     notice: Option<(BinarySelection, String)>,
 }
 
@@ -44,6 +52,7 @@ impl BinaryInspector {
         self.request.is_none()
             && self.awaiting.is_none()
             && self.scanner.is_none()
+            && self.inventory.is_none()
             && !self.confirmed
     }
 
@@ -161,6 +170,7 @@ impl BinaryInspector {
                 ..Self::default()
             };
         }
+        self.poll_inventory(ctx);
         self.awaiting = self
             .awaiting
             .filter(|request| session.is_some_and(|session| matches_selection(session, *request)));
@@ -207,6 +217,11 @@ impl BinaryInspector {
                 Ok((binary, descriptors)) if matches_selection(session, request) => {
                     self.approval_revision += 1;
                     for descriptor in descriptors {
+                        if request.from_settings {
+                            self.from_settings.insert(descriptor.id);
+                        } else {
+                            self.from_settings.remove(&descriptor.id);
+                        }
                         self.approved
                             .insert(descriptor.id, (descriptor, binary.clone()));
                     }
@@ -215,6 +230,161 @@ impl BinaryInspector {
                 Ok(_) => {}
                 Err(error) => self.notice = Some((request, error)),
             }
+        }
+    }
+
+    pub(super) fn show_inventory(
+        &mut self,
+        ui: &mut Ui,
+        lang: Language,
+        roots: impl FnOnce() -> Roots,
+        log_dir: Option<PathBuf>,
+    ) {
+        let tr = |text| lang.text(text);
+        let start = ui.add_enabled(
+            self.can_choose() && self.candidate.is_none() && !self.approved.is_empty(),
+            egui::Button::new(tr("Rescan approved plug-ins")),
+        );
+        ui.weak(tr("Approved rescans use the saved scan folders."));
+        if start.clicked() {
+            let jobs = self.inventory_jobs();
+            self.inventory_report = None;
+            match Scan::start(jobs, roots(), log_dir) {
+                Ok(scan) => self.inventory = Some(scan),
+                Err(_) => {
+                    self.inventory_report = Some((
+                        Counts::default(),
+                        "The approved plug-in scan stopped.",
+                        false,
+                    ))
+                }
+            }
+            ui.ctx().request_repaint_after(POLL);
+        }
+        if let Some(scan) = &self.inventory {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "{} {} / {}",
+                    tr("Approved binaries checked"),
+                    scan.counts.done,
+                    scan.counts.total
+                ));
+                if ui
+                    .add_enabled(
+                        !scan.cancelling(),
+                        egui::Button::new(tr("Cancel approved scan")),
+                    )
+                    .clicked()
+                {
+                    scan.cancel();
+                }
+            });
+        }
+        if let Some((counts, status, log_failed)) = &self.inventory_report {
+            ui.label(tr(status));
+            ui.label(format!(
+                "{} {} / {} · {} {} · {} {} · {} {} · {} {}",
+                tr("Approved binaries checked"),
+                counts.done,
+                counts.total,
+                tr("Refreshed"),
+                counts.refreshed,
+                tr("Removed"),
+                counts.removed,
+                tr("Failed"),
+                counts.failed,
+                tr("Timed out"),
+                counts.timed_out,
+            ));
+            if *log_failed {
+                ui.weak(tr("The scan log could not be saved."));
+            }
+        }
+    }
+
+    pub(super) fn cancel_inventory(&mut self) {
+        if let Some(scan) = &self.inventory {
+            scan.cancel();
+        }
+    }
+
+    fn inventory_jobs(&self) -> Vec<Job> {
+        let mut artifacts: HashMap<_, Vec<Job>> = HashMap::new();
+        for (id, (_, approval)) in &self.approved {
+            let jobs = artifacts.entry(approval.source_path()).or_default();
+            if let Some(job) = jobs
+                .iter_mut()
+                .find(|job| job.approval.same_approval(approval))
+            {
+                job.ids.push(*id);
+            } else {
+                jobs.push(Job {
+                    approval: approval.clone(),
+                    from_settings: self.from_settings.contains(id),
+                    ids: vec![*id],
+                });
+            }
+        }
+        artifacts.into_values().flatten().collect()
+    }
+
+    fn poll_inventory(&mut self, ctx: &Context) {
+        for _ in 0..64 {
+            let Some(scan) = &mut self.inventory else {
+                return;
+            };
+            let (status, log_failed) = match scan.events.try_recv() {
+                Ok(Event::Completed(job, outcome)) => {
+                    scan.counts.record(&outcome);
+                    self.apply_inventory_result(job, outcome);
+                    continue;
+                }
+                Ok(Event::Finished {
+                    cancelled: true,
+                    log_failed,
+                }) => ("The approved plug-in scan was cancelled.", log_failed),
+                Ok(Event::Finished {
+                    cancelled: false,
+                    log_failed,
+                }) => ("The approved plug-in scan finished.", log_failed),
+                Err(TryRecvError::Disconnected) => ("The approved plug-in scan stopped.", false),
+                Err(TryRecvError::Empty) => {
+                    ctx.request_repaint_after(POLL);
+                    return;
+                }
+            };
+            let mut scan = self.inventory.take().unwrap();
+            self.inventory_report = Some((std::mem::take(&mut scan.counts), status, log_failed));
+            return;
+        }
+        ctx.request_repaint();
+    }
+
+    fn apply_inventory_result(&mut self, job: Job, outcome: Outcome) {
+        let mut refreshed: HashMap<_, _> = match outcome {
+            Outcome::Found(descriptors) => descriptors
+                .into_iter()
+                .map(|info| (info.id, info))
+                .collect(),
+            Outcome::OutOfScope | Outcome::Expired => HashMap::new(),
+            Outcome::Failed | Outcome::Timeout => return,
+        };
+        let mut changed = false;
+        for id in job.ids {
+            if let Some((descriptor, approved)) = self.approved.get_mut(&id)
+                && approved.same_approval(&job.approval)
+            {
+                changed = true;
+                if let Some(info) = refreshed.remove(&id) {
+                    *descriptor = info;
+                } else {
+                    self.approved.remove(&id);
+                    self.from_settings.remove(&id);
+                }
+            }
+        }
+        if changed {
+            self.approval_revision += 1;
         }
     }
 
@@ -608,6 +778,68 @@ mod tests {
         assert!(native);
         assert!(target.matches(&session, &inspector.binaries));
         assert!(inspector.allowed.is_empty());
+    }
+
+    #[test]
+    fn plugin_scan_reconciles_only_classes_of_the_exact_existing_approval() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join(if cfg!(windows) {
+            "receipt.dll"
+        } else {
+            "receipt.so"
+        });
+        std::fs::write(&path, b"synthetic receipt bytes").unwrap();
+        let approve = || {
+            StagedBinary::stage(BinaryFormat::Vst2, &path)
+                .unwrap()
+                .approve()
+        };
+        let receipt = approve();
+        let first = PluginId::Vst2(1);
+        let second = PluginId::Vst2(2);
+        let unknown = PluginId::Vst2(3);
+        let info = |id, name: &str| PluginDescriptor {
+            id,
+            name: name.into(),
+            vendor: None,
+            category: None,
+            version: 0,
+            instrument: false,
+        };
+        let mut inspector = BinaryInspector {
+            generation: Some(1),
+            ..BinaryInspector::default()
+        };
+        inspector
+            .approved
+            .insert(first, (info(first, "First"), receipt.clone()));
+        inspector
+            .approved
+            .insert(second, (info(second, "Second"), receipt));
+        let mut jobs = inspector.inventory_jobs();
+        assert_eq!(jobs.len(), 1);
+        let job = jobs.pop().unwrap();
+        assert_eq!(job.ids.len(), 2);
+        inspector.apply_inventory_result(
+            job.clone(),
+            Outcome::Found(vec![info(first, "Updated"), info(unknown, "Unapproved")]),
+        );
+        let names: Vec<_> = inspector
+            .browser_catalog(1)
+            .map(|info| info.name.as_str())
+            .collect();
+        assert_eq!(names, ["Updated"]);
+        inspector
+            .approved
+            .insert(first, (info(first, "Reapproved"), approve()));
+        inspector.apply_inventory_result(job.clone(), Outcome::Expired);
+        assert_eq!(
+            inspector.browser_catalog(1).next().unwrap().name,
+            "Reapproved"
+        );
+        let replacement_job = inspector.inventory_jobs().pop().unwrap();
+        inspector.apply_inventory_result(replacement_job, Outcome::OutOfScope);
+        assert!(inspector.browser_catalog(1).next().is_none());
     }
 
     #[test]

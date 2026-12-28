@@ -28,6 +28,11 @@ pub use approval::{ApprovedBinary, StagedBinary};
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 mod client;
+
+#[cfg(target_os = "macos")]
+pub fn transparent_editor_probe() -> bool {
+    std::env::var_os("NDMS_ABI_TRANSPARENT_EDITORS").is_some_and(|flag| flag == "1")
+}
 #[cfg(any(
     unix,
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
@@ -37,14 +42,17 @@ mod playback;
     unix,
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
-pub use client::{OpenCancellation, PluginHost, probe, probe_binary, scan, scan_binary};
+pub use client::{
+    OpenCancellation, PluginHost, probe, probe_binary, scan, scan_binary, scan_binary_cancellable,
+};
 #[cfg(any(
     unix,
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 pub use playback::{
     PlaybackConfig, PluginCommand, PluginControl, PluginEffect, PluginEvent,
-    start_binary_playback_for_callback, start_playback, start_playback_for_callback,
+    prepare_playback_for_callback, start_binary_playback_for_callback, start_playback,
+    start_playback_for_callback,
 };
 
 #[doc(hidden)]

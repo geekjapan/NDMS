@@ -29,6 +29,10 @@ mod effect_preview;
 #[path = "exchange/group_slots.rs"]
 mod group_slots;
 
+#[cfg(target_os = "macos")]
+#[path = "exchange/hosted_attach.rs"]
+mod hosted_attach;
+
 #[path = "exchange/pan_law.rs"]
 mod pan_law;
 
@@ -1195,6 +1199,47 @@ fn hosted_telemetry_identifies_an_oversized_device_callback_and_graph_retirement
     assert!(original.upgrade().is_some());
     assert_eq!(control.reclaim(), 1);
     assert!(original.upgrade().is_none());
+}
+
+#[test]
+fn hosted_attach_rejects_incompatible_active_session_without_interrupting_it() {
+    use ndms_realtime::HostedAttachOutcome;
+
+    let render = |length| {
+        let document = ProjectDocument::new().with_manifest(json!({
+            "formatVersion": 39,
+            "sceneCount": 1,
+            "tracks": [{
+                "type": 1,
+                "instrument": { "kind": 0 },
+                "sessionSlots": [{ "scene": 0, "lengthBeats": length, "notes": [{ "pitch": 60, "length": 0.5 }] }]
+            }]
+        })).unwrap();
+        Renderer::prepare(&document, RATE).unwrap()
+    };
+    let (mut control, mut audio) = connect(render(1), FIRST);
+    control.play();
+    control.queue_slot_immediate(FIRST, 0, 0).unwrap();
+    let mut frames = [[0.0; 2]; 128];
+    audio.process(&mut frames);
+    let before = control.snapshot();
+    assert!(before.session_slots_active);
+    while control.poll_session_event().is_some() {}
+
+    let request = control.request_hosted_attach(FIRST).unwrap();
+    let receipt = control.publish_hosted_attach(request, render(2)).unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
+    let after = control.snapshot();
+    assert_eq!(receipt.outcome(), Some(HostedAttachOutcome::Rejected));
+    assert_eq!(after.position, before.position + frames.len() as u64);
+    assert!(after.session_slots_active);
+    assert!(control.poll_session_event().is_none());
+
+    let request = control.request_hosted_attach(FIRST).unwrap();
+    let pending = control.publish_hosted_attach(request, render(1)).unwrap();
+    drop(audio);
+    assert_eq!(pending.outcome(), Some(HostedAttachOutcome::Closed));
+    assert_eq!(receipt.outcome(), Some(HostedAttachOutcome::Rejected));
 }
 
 #[test]
@@ -2551,6 +2596,95 @@ fn a_routing_edit_moves_an_already_held_session_voice_and_its_meter() {
 }
 
 #[test]
+fn hosted_attach_keeps_the_external_midi_voice_and_its_original_destination() {
+    use ndms_engine::{ExternalMidiEvent, ExternalMidiOutput, MidiEventKind};
+
+    struct Sink(rtrb::Producer<Option<MidiEventKind>>);
+    impl ExternalMidiOutput for Sink {
+        fn submit(&mut self, events: &[ExternalMidiEvent], _: f64) {
+            for event in events {
+                if matches!(
+                    event.kind,
+                    MidiEventKind::NoteOn { .. } | MidiEventKind::NoteOff { .. }
+                ) {
+                    self.0.push(Some(event.kind)).unwrap();
+                }
+            }
+        }
+
+        fn flush(&mut self) {
+            self.0.push(None).unwrap();
+        }
+    }
+
+    let note = json!([{"pitch":60,"start":0,"length":0.02,"velocity":0.8}]);
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39, "sceneCount": 1, "transport": {"bpm": 120},
+            "tracks": [{
+                "type": 1, "instrument": {"kind": 19},
+                "midiClips": [{"startBeat":0,"lengthBeats":1,"active":true,"notes":note}],
+                "sessionSlots": [{"scene":0,"lengthBeats":1,"notes":note}]
+            }]
+        }))
+        .unwrap();
+    for session in [false, true] {
+        let prepare = |rate| Renderer::prepare(&document, rate).unwrap();
+        let (send, mut events) = rtrb::RingBuffer::new(16);
+        let mut old = prepare(RATE);
+        assert!(old.connect_external_midi(0, Box::new(Sink(send))));
+        let (mut control, mut audio) = connect(old, FIRST);
+        control.play();
+        if session {
+            control.queue_slot_immediate(FIRST, 0, 0).unwrap();
+        }
+        audio.process(&mut [[0.0; 2]; 64]);
+        let Some(MidiEventKind::NoteOn {
+            note_id, pitch: 60, ..
+        }) = events.pop().unwrap()
+        else {
+            panic!("one sounding note before attach");
+        };
+        assert!(events.is_empty());
+
+        let rejected = control.request_hosted_attach(FIRST).unwrap();
+        assert!(matches!(
+            control.publish_hosted_attach(rejected, prepare(44_100)),
+            Err(PublishError::SampleRateMismatch)
+        ));
+        audio.process(&mut [[0.0; 2]; 32]);
+        assert!(
+            events.is_empty(),
+            "a rejected attach must leave the note sounding"
+        );
+
+        let accepted = control.request_hosted_attach(FIRST).unwrap();
+        let receipt = control
+            .publish_hosted_attach(accepted, prepare(RATE))
+            .unwrap();
+        assert_eq!(receipt.outcome(), None);
+        assert_eq!(
+            memory_operations(|| audio.process(&mut [[0.0; 2]; 512])),
+            (0, 0)
+        );
+        assert_eq!(
+            receipt.outcome(),
+            Some(ndms_realtime::HostedAttachOutcome::Applied)
+        );
+        assert!(control.snapshot().playing);
+        assert_eq!(control.snapshot().stamp, FIRST);
+        assert!(matches!(
+            events.pop().unwrap(),
+            Some(MidiEventKind::NoteOff { note_id: released, pitch: 60, .. }) if released == note_id
+        ));
+        assert!(
+            events.is_empty(),
+            "no flush or replay on the original destination"
+        );
+    }
+}
+
+#[test]
 fn an_external_midi_cable_edit_chases_sounded_voices_and_keeps_pending_strum_time() {
     check_cable_chase(false);
 }
@@ -2929,6 +3063,54 @@ fn folding_a_device_keeps_the_wet_tail_sample_exact_without_callback_heap_activi
         heard_tail |= output.iter().flatten().any(|sample| sample.abs() > 1e-4);
     }
     assert!(heard_tail);
+}
+
+#[test]
+fn hosted_attach_preserves_stopped_track_and_master_tails_without_callback_heap_activity() {
+    for on_master in [false, true] {
+        let source = impulse();
+        let mut manifest = source.manifest().clone();
+        let strip = if on_master {
+            &mut manifest["master"]
+        } else {
+            &mut manifest["tracks"][0]
+        };
+        strip["devices"] = json!([{"builtinKind": 2}]);
+        let document = source.with_manifest(manifest).unwrap();
+        let prepare = || Renderer::prepare(&document, RATE).unwrap();
+        let (mut control, mut audio) = connect(prepare(), FIRST);
+        let (mut reference_control, mut reference) = connect(prepare(), FIRST);
+        let mut output = [[0.0; 2]; 512];
+        let mut expected = output;
+        for (control, audio) in [
+            (&mut control, &mut audio),
+            (&mut reference_control, &mut reference),
+        ] {
+            control.play();
+            audio.process(&mut output);
+            control.stop_at_beat(0.25);
+            audio.process(&mut []);
+        }
+
+        let attach = control.request_hosted_attach(FIRST).unwrap();
+        let receipt = control.publish_hosted_attach(attach, prepare()).unwrap();
+        let mut heard_tail = false;
+        for block in 0..16 {
+            assert_eq!(memory_operations(|| audio.process(&mut output)), (0, 0));
+            reference.process(&mut expected);
+            heard_tail |= expected.iter().flatten().any(|sample| sample.abs() > 1e-4);
+            assert!(
+                output == expected,
+                "tail changed in block {block} (master {on_master})"
+            );
+        }
+        assert_eq!(
+            receipt.outcome(),
+            Some(ndms_realtime::HostedAttachOutcome::Applied)
+        );
+        assert!(heard_tail, "reference tail was silent (master {on_master})");
+        assert!(!control.snapshot().playing);
+    }
 }
 
 #[test]

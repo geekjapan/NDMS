@@ -39,6 +39,10 @@ pub(super) fn connect(renderer: &Renderer) -> (Writer, Arc<Previews>) {
 }
 
 impl Writer {
+    pub(super) fn previews(&self) -> Arc<Previews> {
+        Arc::clone(&self.shared)
+    }
+
     pub(super) fn replace(&mut self, values: &[(MixTarget, f32)]) -> bool {
         if !self.active && values.is_empty() {
             return true;
@@ -81,6 +85,11 @@ impl Writer {
 }
 
 impl Previews {
+    pub(super) fn refresh(&self) {
+        // Preserve the release sequence from the control thread's latest write.
+        self.dirty.fetch_or(true, Relaxed);
+    }
+
     pub(super) fn apply(&self, renderer: &mut Renderer) {
         if !self.dirty.load(Relaxed) || !self.dirty.swap(false, Acquire) {
             return;

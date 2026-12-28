@@ -13,7 +13,7 @@ use ndms_session::{
 use ndms_transport::{MeterMap, TempoMap};
 
 use crate::browser::device_drop;
-use crate::browser::{AudioDrop, ClipSample, ClipSampleDrop, take_audio_drop};
+use crate::browser::{AudioDrop, ClipSample, ClipSampleDrop, kit_samples, take_audio_drop};
 use crate::devices_editor::factory_kits::KitDrop;
 use crate::edit_grid::{EditGrid, GridLines, GridSettings, GridTarget, PhraseBars};
 use crate::editor::{audio_tools, audio_view, warp};
@@ -1543,7 +1543,9 @@ impl Arrangement {
             },
         );
         let sample_target = egui::DragAndDrop::payload::<ClipSample>(ui.ctx())
-            .filter(|source| ui.is_enabled() && source.stamp == session.stamp())
+            .map(|source| source.stamp)
+            .or_else(|| egui::DragAndDrop::payload::<kit_samples::Drag>(ui.ctx()).map(|source| source.stamp))
+            .filter(|stamp| ui.is_enabled() && *stamp == session.stamp())
             .and_then(|_| {
                 let pointer = ui.input(|input| input.pointer.latest_pos())?;
                 if !ui.rect_contains_pointer(scroll.inner_rect) {
@@ -1575,10 +1577,17 @@ impl Arrangement {
                     StrokeKind::Inside,
                 );
             }
-            if let Some(target) = target
-                && let Some(source) = ClipSample::take(ui, rect)
-            {
-                ClipSampleDrop { source, target }.enqueue(ui.ctx());
+            let mut dropped = false;
+            if let Some(target) = target {
+                if let Some(source) = ClipSample::take(ui, rect) {
+                    ClipSampleDrop { source, target }.enqueue(ui.ctx());
+                    dropped = true;
+                } else if let Some(source) = kit_samples::Drag::take(ui, rect) {
+                    kit_samples::Drop { source, target }.enqueue(ui.ctx());
+                    dropped = true;
+                }
+            }
+            if dropped {
                 result.sample_peek = Some(track);
             } else if ui.input(|input| input.pointer.primary_down()) {
                 let now = ui.input(|input| input.time);

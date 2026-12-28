@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use eframe::egui::{self, Ui};
-use ndms_session::{Command, DeviceId, DeviceKind};
+use ndms_session::{
+    Command, DeviceClipboardDestination, DeviceClipboardSource, DeviceId, DeviceKind,
+    ProjectSession, TrackId,
+};
 use serde_json::Value;
 
+use crate::devices_editor::ModularCardSize;
 use crate::settings::Language;
 use crate::studio::StudioInput;
 
 pub(in crate::studio::routing::graph) struct Controls {
+    pub(in crate::studio::routing::graph) stage: DeviceKind,
+    pub(in crate::studio::routing::graph) slot: usize,
+    pub(in crate::studio::routing::graph) has_small: bool,
     bypassed: bool,
     hosted: bool,
     previous: Option<usize>,
@@ -22,6 +29,9 @@ impl Controls {
             "kind"
         };
         Self {
+            stage: kind,
+            slot,
+            has_small: ModularCardSize::has_small(kind, node),
             bypassed: node["bypassed"].as_bool().unwrap_or(false),
             hosted: !node["pluginId"].is_null() || node[kind_field].as_i64() == Some(-1),
             previous: slot.checked_sub(1),
@@ -32,10 +42,11 @@ impl Controls {
     pub(in crate::studio::routing::graph) fn show(
         &self,
         ui: &mut Ui,
-        device: DeviceId,
+        session: &ProjectSession,
+        (track, device): (TrackId, DeviceId),
         (title, language): (&str, Language),
         input: &mut StudioInput,
-    ) {
+    ) -> bool {
         let [bypass, order, previous, next, activation] = match language {
             Language::English => [
                 "Bypass",
@@ -52,6 +63,7 @@ impl Controls {
                 "プラグインの有効化はデバイスチェーンで行います。",
             ],
         };
+        let mut remove_clicked = false;
         ui.horizontal(|ui| {
             let mut bypassed = self.bypassed;
             let response = ui
@@ -73,7 +85,7 @@ impl Controls {
                     .commands
                     .push(Command::SetDeviceBypass { device, bypassed });
             }
-            if self.previous.is_some() || self.next.is_some() {
+            if self.stage != DeviceKind::Instrument {
                 let button = ui.small_button(order);
                 button.widget_info(|| {
                     egui::WidgetInfo::labeled(
@@ -95,6 +107,52 @@ impl Controls {
                     }
                 });
             }
+            let actions = match language {
+                Language::English => "Actions",
+                Language::Japanese => "操作",
+            };
+            let menu = ui.small_button(actions);
+            menu.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    menu.enabled(),
+                    format!("{actions} {title}"),
+                )
+            });
+            egui::Popup::menu(&menu).show(|ui| {
+                let (duplicate, remove) = match language {
+                    Language::English => ("Duplicate", "Remove"),
+                    Language::Japanese => ("複製", "削除"),
+                };
+                if self.stage != DeviceKind::Instrument && ui.button(duplicate).clicked() {
+                    match session.snapshot_device(DeviceClipboardSource::Track(device)) {
+                        Ok(snapshot) => {
+                            input.commands.push(Command::PasteDeviceClipboard {
+                                destination: DeviceClipboardDestination::Track {
+                                    track,
+                                    index: self.slot + 1,
+                                },
+                                snapshot,
+                            });
+                            ui.close();
+                        }
+                        Err(error) => ui.ctx().data_mut(|data| {
+                            data.insert_temp(menu.id.with("duplicate-error"), error.to_string());
+                        }),
+                    }
+                }
+                if let Some(error) = ui
+                    .ctx()
+                    .data(|data| data.get_temp::<String>(menu.id.with("duplicate-error")))
+                {
+                    ui.label(error);
+                }
+                if ui.button(remove).clicked() {
+                    remove_clicked = true;
+                    ui.close();
+                }
+            });
         });
+        remove_clicked
     }
 }

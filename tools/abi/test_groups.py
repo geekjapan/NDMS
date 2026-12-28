@@ -13,6 +13,24 @@ import groups
 
 
 class GroupTests(unittest.TestCase):
+    def test_transparent_editor_checks_require_real_windows(self):
+        with self.assertRaisesRegex(ValueError, "choose either"):
+            groups.collect(None, None, None, None, [], no_editor_windows=True, transparent_editors=True)
+
+    def test_transparent_editors_reject_mismatched_workers_and_libraries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old = Path(tmp) / "old"
+            current = Path(tmp) / "current"
+            old.write_bytes(b"previous")
+            current.write_bytes(b"binary\0NDMS_ABI_TRANSPARENT_EDITORS\0")
+            with self.assertRaisesRegex(ValueError, "no transparent editor support in old"):
+                groups.require_transparent_editors(old, {})
+            for key in ("NDMS_TEST_HOSTED_WORKER", "NDMS_TEST_MANAGED_STOCK_EDITOR",
+                        "NDMS_TEST_VST3_GUI_WORKER", "NDMS_P29_STOCK_HOST"):
+                with self.assertRaisesRegex(ValueError, "no transparent editor support in old"):
+                    groups.require_transparent_editors(current, {key: str(old)})
+                groups.require_transparent_editors(current, {key: str(current)})
+
     def test_no_editor_windows_refuses_the_rack_probe_before_launch(self):
         with self.assertRaisesRegex(ValueError, "requires visible editor windows"):
             groups.collect(None, None, None, None, ["hosted_rack_editor"], no_editor_windows=True)

@@ -23,6 +23,12 @@ pub(crate) struct SessionLayout {
     pub(crate) track_headers: TrackHeadersSide,
 }
 
+pub(crate) struct ModularCards<'a> {
+    pub(crate) editor: &'a mut crate::devices_editor::DeviceEditor,
+    pub(crate) editable: bool,
+    pub(crate) cv_readback: Option<crate::playback::cv_monitors::CvReadback<'a>>,
+}
+
 #[derive(Default)]
 pub(crate) struct StudioState {
     grid: Option<(Stamp, launcher::SessionGrid)>,
@@ -531,7 +537,7 @@ impl StudioState {
         selected_track: Option<TrackId>,
         cue_output: Option<&str>,
         language: Language,
-        cv_readback: Option<crate::playback::cv_monitors::CvReadback<'_>>,
+        cards: ModularCards<'_>,
     ) -> StudioInput {
         let stamp = session.stamp();
         ui.push_id(("modular", stamp.generation), |ui| {
@@ -542,7 +548,7 @@ impl StudioState {
                 selected_track,
                 cue_output,
                 language,
-                cv_readback,
+                cards,
             )
         })
         .inner

@@ -162,7 +162,7 @@ fn group_playback_dispatch_cancels_queued_children_and_stops_only_its_members() 
                     &mut workspace.session,
                     &workspace.song.tempo,
                     256.0,
-                    false,
+                    Default::default(),
                     |launch| app.scripts.launched(&ctx, launch),
                 );
                 assert_eq!(app.playback.error, None);

@@ -126,6 +126,42 @@ fn builtin_actions_reanchor_live_arp_at_the_next_block() {
 }
 
 #[test]
+fn hosted_attach_activates_prepared_midi_observers_without_callback_heap_activity() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,"tempo":120,
+            "tracks":[{
+                "type":1,"instrument":{"kind":0},
+                "midiEffects":[{"kind":5},{"kind":0}],
+                "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[
+                    {"pitch":60,"start":0,"length":0.5,"velocity":1.0},
+                    {"pitch":64,"start":0.008,"length":0.5,"velocity":1.0}
+                ]}]
+            }]
+        }))
+        .unwrap();
+    let prepare = || Renderer::prepare(&document, RATE).unwrap();
+    let (mut control, mut audio) = connect(prepare(), FIRST);
+    control.play();
+    let mut output = [[0.0; 2]; 128];
+    audio.process(&mut output);
+
+    let mut next = prepare();
+    let readers = next.observe_midi_effects();
+    let request = control.request_hosted_attach(FIRST).unwrap();
+    let receipt = control.publish_hosted_attach(request, next).unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut output)), (0, 0));
+    assert_eq!(
+        receipt.outcome(),
+        Some(ndms_realtime::HostedAttachOutcome::Applied)
+    );
+    assert_eq!(readers[0].observer.last_in(), 64);
+    let mut scope = [0.0; 36];
+    assert_eq!(readers[1].observer.scope(&mut scope), 6);
+    assert_eq!(scope[2], 2.0);
+}
+
+#[test]
 fn builtin_actions_clear_the_delay_history_at_the_acknowledged_boundary() {
     let (mut control, mut audio) = connect(renderer(), FIRST);
     let (mut baseline_control, mut baseline) = connect(renderer(), FIRST);

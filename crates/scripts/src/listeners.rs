@@ -98,11 +98,13 @@ pub struct ScriptInspection {
     pub tool: Option<ToolDeclaration>,
     pub listeners: Vec<ListenerSpec>,
     pub(crate) approval: Arc<crate::Approval>,
+    pub(crate) tool_grants: crate::ToolGrants,
 }
 
 /// One explicitly started listener. Its Restore edits are a disposable session preview.
 pub struct ListenerSession {
     pub(crate) review: BundleScript,
+    pub(crate) tool_grants: crate::ToolGrants,
     pub(crate) generation: u64,
     pub(crate) cancel: Cancellation,
     pub(crate) preview: Option<overlay::Overlay>,
@@ -128,7 +130,11 @@ impl ListenerSession {
     pub fn preview<'a>(&'a self, session: &ProjectSession) -> Option<&'a ProjectDocument> {
         self.preview
             .as_ref()
-            .filter(|_| !self.cancel.is_cancelled() && !self.approval.revoked())
+            .filter(|_| {
+                !self.cancel.is_cancelled()
+                    && !self.approval.revoked()
+                    && self.tool_grants.check().is_ok()
+            })
             .and_then(|overlay| overlay.document(session))
     }
 
@@ -205,6 +211,8 @@ impl ListenerSession {
             return Ok(None);
         }
         let permit = EventPermit(self.in_flight.clone());
+        // Lowering also validates the On run branch, which may depend on published tools.
+        let tools = self.tool_grants.upgrade()?;
         let mut run = host.prepare_reviewed(
             session,
             &self.review,
@@ -213,6 +221,7 @@ impl ListenerSession {
                 event: event.into(),
                 target,
             },
+            &tools,
         )?;
         if !Arc::ptr_eq(&self.approval, &run.approval) {
             return Err(ScriptError::Revoked(self.review.fingerprint()));

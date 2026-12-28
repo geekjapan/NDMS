@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::io::{self, Read, Write};
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ndms_session::TrackKind;
 use rquickjs::{
@@ -19,14 +19,16 @@ use crate::sample_info::{library as project_samples, publication as sample_publi
 use crate::track_inputs::{self, InputChange};
 use crate::track_order::TrackOrder;
 use crate::wire::{
-    DESTROY_OPERATIONS, DeviceAddress, EDIT_OPERATIONS, Edit, Failure, MAX_ARGUMENTS, MAX_EDITS,
-    MAX_REQUEST, MAX_RESPONSE, MAX_TRACKS, Outcome, Output, READ_OPERATIONS, Request, RunMode,
+    DESTROY_OPERATIONS, DeviceAddress, EDIT_OPERATIONS, Edit, Failure, GrantedEdit, MAX_ARGUMENTS,
+    MAX_EDITS, MAX_REQUEST, MAX_RESPONSE, MAX_TRACKS, Outcome, Output, READ_OPERATIONS, Request,
+    RunMode,
 };
 use crate::{Fingerprint, ListenerSpec, StopMode, ToolAccess, ToolDeclaration};
 
 use crate::worker_heap::LimitedHeap;
 
 mod syntax;
+mod user_tools;
 
 const STACK_BYTES: usize = 128 * 1024;
 const MAX_METADATA_BYTES: usize = 16 * 1024;
@@ -52,7 +54,7 @@ pub fn serve(input: impl Read, mut output: impl Write) -> io::Result<()> {
     output.write_all(&response)
 }
 
-fn evaluate(request: Request) -> Outcome<Failure> {
+fn evaluate(mut request: Request) -> Outcome<Failure> {
     Fingerprint::of(&request.source).map_err(|err| err.to_string())?;
     if !request.arguments.is_object()
         || request
@@ -110,27 +112,20 @@ fn evaluate(request: Request) -> Outcome<Failure> {
         return Err("tool arguments exceeded their size limit".into());
     }
     let listener = matches!(request.mode, RunMode::Event { .. });
-    let started = Instant::now();
-    let timeout = request.mode.execution_limit();
-    let max_polls = if listener { 50 } else { 1000 };
-    let heap = LimitedHeap::new((if listener { 16 } else { 64 }) * 1024 * 1024);
-    let heap_exceeded = heap.exceeded.clone();
-    let runtime = Runtime::new_with_alloc(heap).map_err(|error| error.to_string())?;
-    runtime.set_max_stack_size(STACK_BYTES);
-    let limit = Rc::new(Cell::new(None));
-    runtime.set_interrupt_handler(Some(Box::new({
-        let limit = limit.clone();
-        let mut polls = 0;
-        move || {
-            polls += 1;
-            if started.elapsed() >= timeout {
-                limit.set(Some("time limit reached"));
-            } else if polls >= max_polls {
-                limit.set(Some("interpreter work limit reached"));
-            }
-            limit.get().is_some()
-        }
-    })));
+    let budget = Rc::new(ExecutionBudget {
+        started: Instant::now(),
+        timeout: request.mode.execution_limit(),
+        max_polls: if listener { 50 } else { 1000 },
+        polls: Cell::new(0),
+        exceeded: Cell::new(None),
+        heap: LimitedHeap::new((if listener { 16 } else { 64 }) * 1024 * 1024),
+    });
+    let user_tools = user_tools::Catalog::from_request(
+        std::mem::take(&mut request.user_tools),
+        &request.mode,
+        budget.clone(),
+    )?;
+    let runtime = budget.runtime().map_err(|error| error.to_string())?;
     let context = Context::full(&runtime).map_err(|error| error.to_string())?;
     if matches!(request.mode, RunMode::CheckSyntax) {
         context.with(|ctx| syntax::compile(&ctx, &request.source))?;
@@ -141,6 +136,7 @@ fn evaluate(request: Request) -> Outcome<Failure> {
         local_run: matches!(request.mode, RunMode::Run),
         accepting_declarations: true,
         listener,
+        user_tools,
         ..Staging::default()
     }));
     let max_line = syntax::source_line_limit(&request.source);
@@ -153,13 +149,13 @@ fn evaluate(request: Request) -> Outcome<Failure> {
     if runtime.is_job_pending() {
         return Err("asynchronous jobs are unsupported".into());
     }
-    if heap_exceeded.get() {
+    if budget.heap.exceeded.get() {
         return Err("memory limit reached".into());
     }
-    if let Some(reason) = limit.get() {
+    if let Some(reason) = budget.exceeded.get() {
         return Err(reason.into());
     }
-    if started.elapsed() >= timeout {
+    if budget.started.elapsed() >= budget.timeout {
         return Err("time limit reached".into());
     }
     let mut state = state.borrow_mut();
@@ -168,6 +164,12 @@ fn evaluate(request: Request) -> Outcome<Failure> {
     }
     Ok(Output {
         edits: std::mem::take(&mut state.edits),
+        granted_edits: std::mem::take(&mut state.granted_edits),
+        used_user_tools: state
+            .user_tools
+            .used
+            .take()
+            .map(|used| used.into_iter().collect()),
         result: result?,
         log: std::mem::take(&mut state.log),
         declaration: state.declaration.take(),
@@ -176,9 +178,40 @@ fn evaluate(request: Request) -> Outcome<Failure> {
     })
 }
 
+struct ExecutionBudget {
+    started: Instant,
+    timeout: Duration,
+    max_polls: usize,
+    polls: Cell<usize>,
+    exceeded: Cell<Option<&'static str>>,
+    heap: LimitedHeap,
+}
+
+impl ExecutionBudget {
+    fn charge_poll(&self) -> bool {
+        let polls = self.polls.get() + 1;
+        self.polls.set(polls);
+        if self.started.elapsed() >= self.timeout {
+            self.exceeded.set(Some("time limit reached"));
+        } else if polls >= self.max_polls {
+            self.exceeded.set(Some("interpreter work limit reached"));
+        }
+        self.exceeded.get().is_some()
+    }
+
+    fn runtime(self: &Rc<Self>) -> rquickjs::Result<Runtime> {
+        let runtime = Runtime::new_with_alloc(self.heap.clone())?;
+        runtime.set_max_stack_size(STACK_BYTES);
+        let budget = self.clone();
+        runtime.set_interrupt_handler(Some(Box::new(move || budget.charge_poll())));
+        Ok(runtime)
+    }
+}
+
 #[derive(Default)]
 struct Staging {
     edits: Vec<Edit>,
+    granted_edits: Vec<GrantedEdit>,
     arrangement: Arrangement,
     project: ProjectView,
     new_track_ids: Option<std::vec::IntoIter<u32>>,
@@ -195,6 +228,7 @@ struct Staging {
     declaration: Option<ToolDeclaration>,
     listeners: Vec<ListenerSpec>,
     stop_mode: Option<StopMode>,
+    user_tools: user_tools::Catalog,
 }
 
 impl Staging {
@@ -840,6 +874,7 @@ fn install_bridge<'js>(
     ctx: &Ctx<'js>,
     state: &Rc<RefCell<Staging>>,
     inspect_only: bool,
+    tool_id: Option<[u8; 16]>,
 ) -> rquickjs::Result<Function<'js>> {
     let stage = Function::new(ctx.clone(), {
         let state = state.clone();
@@ -898,7 +933,28 @@ fn install_bridge<'js>(
                     "expected plain edit arguments"
                 });
             })?;
-            stage_operation(ctx, &mut state.borrow_mut(), operation, &arguments)
+            // Argument getters can stage edits before this bridge call finishes serialization.
+            let mut state = state.borrow_mut();
+            let start = state.edits.len();
+            let result = stage_operation(ctx, &mut state, operation, &arguments);
+            if let Some(tool_id) = tool_id
+                && result.is_ok()
+            {
+                let Staging {
+                    edits,
+                    granted_edits,
+                    ..
+                } = &mut *state;
+                granted_edits.extend(
+                    edits
+                        .iter()
+                        .enumerate()
+                        .skip(start)
+                        .filter(|(_, edit)| edit.requires_change_tool())
+                        .map(|(index, _)| GrantedEdit { index, tool_id }),
+                );
+            }
+            result
         }
     })?;
     let write_log = Function::new(ctx.clone(), {
@@ -931,7 +987,7 @@ fn install_bridge<'js>(
                 return Err(state.reject(&ctx, reason));
             }
             if declaration.can == ToolAccess::Read {
-                if !state.edits.is_empty() {
+                if state.local_run && !state.edits.is_empty() {
                     return Err(state.reject(&ctx, "edit needs change capability"));
                 }
                 state.allow_edits = false;
@@ -1110,7 +1166,12 @@ fn install_bridge<'js>(
         .chain(local_run.then_some(&crate::mosaic::LOAD_OPERATION))
         .chain(imports)
         .collect();
-    let operations = serialize(&(edits, reads, DESTROY_OPERATIONS))?;
+    let catalog = state.borrow().user_tools.tools.clone();
+    let user_operations: Vec<_> = catalog
+        .iter()
+        .map(|(name, tool)| (name, &tool.declaration.description, tool.declaration.can))
+        .collect();
+    let operations = serialize(&(edits, reads, DESTROY_OPERATIONS, user_operations))?;
     let read_insert_macros = Function::new(ctx.clone(), {
         let state = state.clone();
         move |ctx: Ctx<'js>, operation: String, args: Value<'js>| {
@@ -1540,7 +1601,15 @@ fn install_bridge<'js>(
     })?;
     let live_names: Vec<_> = live_reads.map(|(name, _)| *name).collect();
     let source_tool_names: Vec<_> = source_operations.map(|(name, _)| *name).collect();
+    let tool_state = state.clone();
     let definition = Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: String| {
+        if let Some(tool) = catalog.get(&name) {
+            tool_state.borrow_mut().user_tools.record_use(tool);
+            return ctx.json_parse(serialize(&serde_json::json!({
+                "description": tool.declaration.description,
+                "inputSchema": tool.declaration.input_schema(),
+            }))?);
+        }
         if !available(&name)
             || (!local_run && name == crate::mosaic::LOAD_OPERATION.0)
             || (!history_shared && name == "list_versions")
@@ -1682,6 +1751,22 @@ fn install_bridge<'js>(
     commands.set("historyShared", history_shared)?;
     commands.set("definition", definition)?;
     commands.set("stage", stage)?;
+    if !state.borrow().user_tools.tools.is_empty() {
+        let tool_state = state.clone();
+        commands.set(
+            "useUserToolCatalog",
+            Function::new(ctx.clone(), move || {
+                tool_state.borrow_mut().user_tools.used = None;
+            })?,
+        )?;
+        let state = state.clone();
+        commands.set(
+            "callUserTool",
+            Function::new(ctx.clone(), move |ctx, name, value, check_number| {
+                user_tools::invoke(ctx, &state, name, value, check_number)
+            })?,
+        )?;
+    }
     commands.set("getTracks", get_tracks)?;
     commands.set("getInstrumentMacros", get_instrument_macros)?;
     commands.set("listRackChainMidiFx", list_rack_chain_midi_fx)?;
@@ -1844,7 +1929,7 @@ fn execute<'js>(
         state.project = request.project;
         state.new_track_ids = request.new_track_ids.map(Vec::into_iter);
     }
-    let finish = install_bridge(ctx, &state, matches!(request.mode, RunMode::Inspect))?;
+    let finish = install_bridge(ctx, &state, matches!(request.mode, RunMode::Inspect), None)?;
     let mut options = EvalOptions::default();
     options.filename = Some(syntax::SOURCE_FILE.into());
     let _: Value = ctx.eval_with_options(strip_export(&request.source).as_ref(), options)?;
@@ -1929,6 +2014,10 @@ fn execute<'js>(
         serialize(&arguments)?
     };
     let value: Value = finish.call((ctx.json_parse(arguments)?, handlers))?;
+    result_json(ctx, value)
+}
+
+fn result_json<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<serde_json::Value> {
     if value.is_promise() {
         return Err(Exception::throw_type(
             ctx,

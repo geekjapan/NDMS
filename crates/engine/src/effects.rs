@@ -748,14 +748,6 @@ impl Effects {
         unix,
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
     ))]
-    pub(crate) fn has_realtime_hosted(&self) -> bool {
-        self.hosted_telemetry().inserts != 0
-    }
-
-    #[cfg(any(
-        unix,
-        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-    ))]
     pub(crate) fn take_hosted_error(&mut self) -> Option<ndms_plugins::PluginError> {
         self.tracks
             .iter_mut()
@@ -809,6 +801,51 @@ impl Effects {
             matches!((next, old), (Some(Insert::Leaf(next)), Some(Insert::Leaf(old)))
                 if next.id() == Some("strata") && old.id() == Some("strata"))
         });
+    }
+
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    pub(crate) fn can_attach_hosted_from(&self, previous: &Self) -> bool {
+        self.tracks.len() == previous.tracks.len()
+            && self
+                .tracks
+                .iter()
+                .chain([&self.master])
+                .zip(previous.tracks.iter().chain([&previous.master]))
+                .all(|(next, old)| {
+                    next.len() == old.len()
+                        && next.iter().zip(old).all(|(next, old)| match (next, old) {
+                            (Some(Insert::Hosted(next)), Some(Insert::Hosted(old))) => {
+                                next.can_continue_live_from(old)
+                            }
+                            (Some(Insert::Hosted(next)), None) => next.is_prepared_live(),
+                            (Some(Insert::Hosted(_)), _) | (_, Some(Insert::Hosted(_))) => false,
+                            (Some(next), Some(old)) => {
+                                std::mem::discriminant(next) == std::mem::discriminant(old)
+                            }
+                            (None, None) => true,
+                            _ => false,
+                        })
+                })
+    }
+
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    pub(crate) fn continue_hosted_from(&mut self, previous: &mut Self) {
+        let next = self.tracks.iter_mut().chain([&mut self.master]);
+        let old = previous.tracks.iter_mut().chain([&mut previous.master]);
+        for (next, old) in next
+            .zip(old)
+            .flat_map(|(next, old)| next.iter_mut().zip(old))
+        {
+            if let (Some(Insert::Hosted(next)), Some(Insert::Hosted(old))) = (next, old) {
+                HostedProcessor::move_live_from(next, old);
+            }
+        }
     }
 
     pub(crate) fn continue_unchanged(&mut self, previous: &mut Self) {

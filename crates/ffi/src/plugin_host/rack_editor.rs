@@ -100,13 +100,22 @@ pub(super) struct Editors {
 }
 
 impl Editors {
+    fn retain(&mut self, keep: impl Fn(u64, &Editor) -> bool) {
+        self.active.retain(|identity, editor| {
+            let retained = keep(*identity, editor);
+            if !retained && editor.announced {
+                self.pending_changes = self.pending_changes.saturating_add(1);
+            }
+            retained
+        });
+    }
+
     pub(super) fn retain_current(&mut self, keep: impl Fn(u64, PluginId) -> bool) {
-        self.active
-            .retain(|identity, editor| keep(*identity, editor.id));
+        self.retain(|identity, editor| keep(identity, editor.id));
     }
 
     pub(super) fn discard_instruments(&mut self) {
-        self.active.retain(|_, editor| editor.target.slot.is_some());
+        self.retain(|_, editor| editor.target.slot.is_some());
     }
 
     #[cfg(any(
@@ -115,7 +124,7 @@ impl Editors {
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
     ))]
     pub(super) fn discard_binary_effects(&mut self) {
-        self.active.retain(|_, editor| {
+        self.retain(|_, editor| {
             editor.target.slot.is_none() || editor.id == PluginId::AppleLowPass
         });
     }

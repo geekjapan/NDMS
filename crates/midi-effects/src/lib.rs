@@ -568,6 +568,25 @@ impl MidiChain {
         }
     }
 
+    /// Retain the destination graph's prepared readers when carrying the whole chain.
+    pub fn adopt_observers_from(&mut self, prepared: &mut Self) {
+        for (active, prepared) in self.devices.iter_mut().zip(&mut prepared.devices) {
+            if prepared.observer.is_none() || active.settings.kind != prepared.settings.kind {
+                continue;
+            }
+            if let Some(observer) = &active.observer {
+                active.restart_pending |= observer.take_restart();
+            }
+            std::mem::swap(&mut active.observer, &mut prepared.observer);
+            if let (Effect::Random(active), Effect::Random(prepared)) =
+                (&mut active.effect, &mut prepared.effect)
+            {
+                active.continue_observation(prepared);
+            }
+            active.publish();
+        }
+    }
+
     pub fn kind(&self, index: usize) -> Option<MidiEffectKind> {
         self.devices.get(index).map(|device| device.settings.kind)
     }

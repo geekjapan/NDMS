@@ -31,11 +31,15 @@ mod record;
 mod scripting;
 mod settings;
 mod song;
+mod startup;
 mod studio;
 mod theme;
+mod window_chrome;
 mod workspace_ui;
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Context, Event, ImeEvent, ViewportCommand};
@@ -54,27 +58,49 @@ const APP_ID: &str = "ndms.desktop";
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
 
 fn main() -> eframe::Result {
-    let path = match files::initial_path() {
-        Ok(path) => path,
+    let (path, cli_safe_graphics) = match files::initial_path() {
+        Ok(args) => args,
         Err(error) => {
             eprintln!("{error}");
             std::process::exit(2);
         }
     };
     let state_root = std::env::var_os("NDMS_DESKTOP_STATE_DIR").map(PathBuf::from);
+    let graphics_root = state_root.clone().or_else(|| eframe::storage_dir(APP_ID));
+    let safe_graphics = cli_safe_graphics
+        || std::env::var_os("NDMS_SAFE_GRAPHICS").is_some_and(|value| value == "1");
+    let graphics = settings::graphics::Startup::load(graphics_root.as_deref(), safe_graphics);
     let options = eframe::NativeOptions {
+        vsync: graphics.vsync(),
         persistence_path: state_root.as_ref().map(|path| path.join("desktop.ron")),
-        viewport: egui::ViewportBuilder::default()
-            .with_app_id(APP_ID)
-            .with_inner_size([1352.0, 872.0])
-            .with_min_inner_size([940.0, 620.0]),
+        viewport: window_chrome::MAIN_CHROME.viewport(
+            egui::ViewportBuilder::default()
+                .with_app_id(APP_ID)
+                .with_inner_size([1352.0, 872.0])
+                .with_min_inner_size([940.0, 620.0]),
+        ),
         ..Default::default()
     };
+    let restart = Rc::new(RefCell::new(None));
+    let restart_signal = restart.clone();
     eframe::run_native(
         "NDMS",
         options,
-        Box::new(move |creation| Ok(Box::new(Desktop::new(creation, path, state_root)?))),
-    )
+        Box::new(move |creation| {
+            let mut desktop = Desktop::new(creation, path, state_root, graphics)?;
+            desktop.restart = restart_signal;
+            Ok(Box::new(desktop))
+        }),
+    )?;
+    if let Some(restart) = restart.take() {
+        let result = std::env::current_exe().and_then(|exe| {
+            startup::restart_command(exe, restart.project, cli_safe_graphics).spawn()
+        });
+        if let Err(error) = result {
+            eprintln!("Could not restart NDMS: {error}");
+        }
+    }
+    Ok(())
 }
 
 struct Workspace {
@@ -171,6 +197,11 @@ enum Transition {
     Checkout { id: String, destination: PathBuf },
     Restore(PathBuf),
     Quit,
+    RestartForLanguage,
+}
+
+struct Restart {
+    project: Option<PathBuf>,
 }
 
 enum SaveDestination {
@@ -266,6 +297,19 @@ enum Action {
             any(target_arch = "x86_64", target_arch = "aarch64")
         )
     ))]
+    MasterHostedLoad {
+        stamp: ndms_session::Stamp,
+        slot: usize,
+        plugin: ndms_plugins::PluginId,
+        action: playback::hosted_loading::Action,
+    },
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
     MasterHostedApproval {
         stamp: ndms_session::Stamp,
         slot: usize,
@@ -275,6 +319,7 @@ enum Action {
     Studio(studio::StudioPlayback),
     Recording(record::RecordingAction),
     OpenScripts,
+    OpenGraphicsSettings,
     ImportCustomDevice,
     TogglePalette,
     InsertPaletteItem(palette::Insert),
@@ -415,6 +460,8 @@ struct Desktop {
     settings: settings::Settings,
     workspace: Option<Workspace>,
     show_welcome: bool,
+    startup: Option<startup::Launch>,
+    startup_notes_pending: bool,
     consolidation: Option<PendingConsolidation>,
     card_job: Option<card_actions::Job>,
     strata_capture: Option<card_actions::Capture>,
@@ -483,6 +530,7 @@ struct Desktop {
     show_mixer: bool,
     show_inspector: bool,
     exit_approved: bool,
+    restart: Rc<RefCell<Option<Restart>>>,
     #[cfg(target_os = "macos")]
     mac_quit: Option<mac_quit::QuitMenu>,
     maximized_before_fullscreen: Option<bool>,
@@ -509,6 +557,7 @@ impl Desktop {
         creation: &eframe::CreationContext<'_>,
         path: Option<PathBuf>,
         state_root: Option<PathBuf>,
+        graphics: settings::graphics::Startup,
     ) -> std::io::Result<Self> {
         let recent = creation
             .storage
@@ -516,14 +565,21 @@ impl Desktop {
             .unwrap_or_default();
         #[cfg(target_os = "macos")]
         let quit = mac_quit::QuitMenu::install(&creation.egui_ctx)?;
-        let mut app = Self::initialize_with_storage(
+        let state_root = state_root.or_else(|| eframe::storage_dir(APP_ID));
+        let mut app = Self::initialize_preferences(
             &creation.egui_ctx,
-            recent,
-            path,
-            state_root.or_else(|| eframe::storage_dir(APP_ID)),
+            state_root.as_deref(),
             settings::Preferences::load(creation.storage),
             creation.storage,
         );
+        app.settings.initialize_graphics(graphics, creation);
+        app.startup = Some(startup::Launch::start(
+            &creation.egui_ctx,
+            recent,
+            path,
+            state_root,
+        )?);
+        app.startup_notes_pending = true;
         app.midi_monitor = midi_monitor::Monitor::load(creation.storage);
         app.recording.restore_loop_record_mode(creation.storage);
         app.settings.apply_stored_appearance(&creation.egui_ctx);
@@ -543,19 +599,19 @@ impl Desktop {
         state_root: Option<PathBuf>,
         preferences: settings::Preferences,
     ) -> Self {
-        Self::initialize_with_storage(ctx, recent, path, state_root, preferences, None)
+        let mut app = Self::initialize_preferences(ctx, state_root.as_deref(), preferences, None);
+        app.finish_startup(startup::Prepared::read(recent, path), state_root, ctx);
+        app
     }
 
-    fn initialize_with_storage(
+    fn initialize_preferences(
         ctx: &Context,
-        recent: Vec<PathBuf>,
-        path: Option<PathBuf>,
-        state_root: Option<PathBuf>,
+        state_root: Option<&Path>,
         preferences: settings::Preferences,
         storage: Option<&dyn eframe::Storage>,
     ) -> Self {
         theme::install(ctx);
-        let mut app = Self::empty(state_root.as_deref(), recent);
+        let mut app = Self::empty(state_root, Vec::new());
         app.playback.load_custom_approvals(storage);
         app.playback.load_output_pairs(storage);
         app.articulation.load(storage);
@@ -564,32 +620,56 @@ impl Desktop {
             app.mcp.toolsets.clone_from(&listener.toolsets);
         }
         app.settings.current = preferences;
+        app.settings.remember_startup_translation();
         app.playback.set_streaming(app.settings.current.stream_wav);
         app.playback.set_lookahead(app.settings.current.lookahead);
-        app.browser.configure(state_root.clone());
-        if let Some(path) = path {
-            app.perform(Transition::Open(files::bundle_from_path(path)), ctx);
+        app
+    }
+
+    fn finish_startup(
+        &mut self,
+        prepared: startup::Prepared,
+        state_root: Option<PathBuf>,
+        ctx: &Context,
+    ) {
+        self.browser.configure(state_root.clone());
+        self.recent = prepared.recent;
+        if let Some(project) = prepared.project {
+            self.finish_open_project(project, ctx);
         } else {
-            app.replace(project_template::new(), ctx);
-            app.show_welcome = true;
+            self.replace(project_template::new(), ctx);
+            self.show_welcome = true;
         }
-        #[cfg(target_os = "linux")]
-        app.playback.probe_startup_output(ctx);
+        #[cfg(all(target_os = "linux", not(test)))]
+        self.playback.probe_startup_output(ctx);
         if let Some(root) = state_root {
+            #[cfg(any(
+                target_os = "macos",
+                all(
+                    any(windows, target_os = "linux"),
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            ))]
+            match self.playback.recover_hosted_loads(&root) {
+                Ok(names) if !names.is_empty() => {
+                    self.status(format!("NDMS stopped while loading {}.", names.join(", ")))
+                }
+                Ok(_) => {}
+                Err(error) => self.error("Plug-in load recovery unavailable", error),
+            }
             let store = RecoveryStore::new(&root.join("recovery"));
             let initialized = store
                 .discover()
                 .and_then(|offer| store.begin_session().map(|session| (offer, session)));
             match initialized {
                 Ok((offer, session)) => {
-                    app.modal = offer.as_ref().map(|_| Modal::Recovery);
-                    app.recovery_offer = offer;
-                    app.recovery = Some(session);
+                    self.modal = offer.as_ref().map(|_| Modal::Recovery);
+                    self.recovery_offer = offer;
+                    self.recovery = Some(session);
                 }
-                Err(error) => app.error("Crash recovery unavailable", error),
+                Err(error) => self.error("Crash recovery unavailable", error),
             }
         }
-        app
     }
     fn empty(state_root: Option<&std::path::Path>, recent: Vec<PathBuf>) -> Self {
         Self {
@@ -600,6 +680,8 @@ impl Desktop {
             settings: settings::Settings::with_state_root(state_root),
             workspace: None,
             show_welcome: false,
+            startup: None,
+            startup_notes_pending: false,
             playback: Playback::default(),
             tap_tempo: ndms_transport::TapTempo::default(),
             tempo_recording: Default::default(),
@@ -667,6 +749,7 @@ impl Desktop {
             show_mixer: true,
             show_inspector: true,
             exit_approved: false,
+            restart: Default::default(),
             #[cfg(target_os = "macos")]
             mac_quit: None,
             maximized_before_fullscreen: None,
@@ -847,7 +930,10 @@ impl Desktop {
             return;
         }
         if self.dirty() || self.device_editor.has_plugin_editor() {
-            if matches!(transition, Transition::Quit) {
+            if matches!(
+                transition,
+                Transition::Quit | Transition::RestartForLanguage
+            ) {
                 ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Focus);
             }
             self.modal = Some(Modal::Changes(transition));
@@ -873,6 +959,22 @@ impl Desktop {
             && !egui::Popup::is_any_open(ctx)
     }
 
+    fn finish_open_project(&mut self, project: startup::Project, ctx: &Context) {
+        match project.contents {
+            Ok((document, history)) => {
+                self.replace(document, ctx);
+                self.restore_custom_approvals();
+                match history {
+                    Ok(()) => self.status(format!("Opened {}", files::title(&project.path))),
+                    Err(error) => {
+                        self.error("Opened project, but could not read version history", error)
+                    }
+                }
+            }
+            Err(error) => self.error("Could not open project", error),
+        }
+    }
+
     fn perform(&mut self, transition: Transition, ctx: &Context) {
         match transition {
             Transition::New => {
@@ -886,19 +988,7 @@ impl Desktop {
                     self.error("Could not open project", "The project location changed.");
                 }
             }
-            Transition::Open(path) => match ProjectDocument::open(&path) {
-                Ok(document) => {
-                    self.replace(document, ctx);
-                    self.restore_custom_approvals();
-                    match ndms_history::read_history(&path) {
-                        Ok(_) => self.status(format!("Opened {}", files::title(&path))),
-                        Err(error) => {
-                            self.error("Opened project, but could not read version history", error)
-                        }
-                    }
-                }
-                Err(error) => self.error("Could not open project", error),
-            },
+            Transition::Open(path) => self.finish_open_project(startup::Project::read(path), ctx),
             Transition::Checkout { id, destination } => {
                 let Some(bundle) = self.path() else { return };
                 match ndms_history::checkout_version(bundle, &id, &destination) {
@@ -935,7 +1025,12 @@ impl Desktop {
                     }
                 }
             }
-            Transition::Quit => {
+            Transition::Quit | Transition::RestartForLanguage => {
+                if matches!(transition, Transition::RestartForLanguage) {
+                    self.restart.replace(Some(Restart {
+                        project: self.path().map(Path::to_path_buf),
+                    }));
+                }
                 self.analysis.discard_conversion();
                 self.browser.cancel_or_reset();
                 self.reset_connections();
@@ -1456,7 +1551,7 @@ impl Desktop {
             Ok(stamp) if stamp != previous => {
                 let change = match routing {
                     Some(before) if before.presentation_only(&workspace.session) => {
-                        GraphChange::PreserveRender
+                        GraphChange::Presentation
                     }
                     Some(before)
                         if (self.playback.playing || route_while_stopped)
@@ -1787,7 +1882,7 @@ impl Desktop {
                     Ok(())
                 },
                 |session, invocation| {
-                    scripts.submit(session, invocation, ctx);
+                    scripts.submit(session, invocation, ctx, &self.scripts);
                 },
                 |_, request| host_requests.push(request),
             );
@@ -2303,10 +2398,6 @@ impl Desktop {
                     && !self.settings.is_open()
                     && !self.operation_modal_active()
                 {
-                    if dialog.shows_whats_new() {
-                        self.settings.current.last_seen_version =
-                            Some(workspace_ui::help::VERSION.to_owned());
-                    }
                     self.modal = Some(Modal::Help(dialog));
                     ctx.request_repaint();
                 }
@@ -2457,6 +2548,7 @@ impl Desktop {
                     },
                 }
                 .enqueue(ctx),
+                (browser::AudioDrop::Factory(source), target) => source.import(ctx, target),
                 (drop, target) => self.browser.request_drop(drop, stamp, target),
             },
             Action::ImportMidi(stamp, target, drop) => {
@@ -2506,11 +2598,35 @@ impl Desktop {
                                 job.cancel();
                             }
                             self.device_editor.confirm_hosted_processing(&approval);
-                            self.playback.update_graph(ctx, &workspace.session);
+                            self.playback.hosted_approved(ctx, &workspace.session);
                             self.status(format!("Plug-in approved for this session: {plugin}"));
                         }
                         Err(error) => self.error("Could not approve plug-in playback", error),
                     }
+                }
+            }
+            #[cfg(any(
+                target_os = "macos",
+                all(
+                    any(windows, target_os = "linux"),
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            ))]
+            Action::MasterHostedLoad {
+                stamp,
+                slot,
+                plugin,
+                action,
+            } => {
+                if let Some(workspace) = &self.workspace {
+                    self.playback.master_hosted_load_action(
+                        ctx,
+                        &workspace.session,
+                        stamp,
+                        slot,
+                        plugin,
+                        action,
+                    );
                 }
             }
             #[cfg(any(
@@ -2526,9 +2642,11 @@ impl Desktop {
                 plugin,
                 enabled,
             } => {
-                if let Some(workspace) = &self.workspace
-                    && !self.recording.busy()
-                {
+                if self.recording.busy() || (!enabled && self.recording.holds_transport()) {
+                    self.status("Finish recording before changing master plug-in approval.");
+                    return;
+                }
+                if let Some(workspace) = &self.workspace {
                     let binary = self.device_editor.master_effect_approval(plugin);
                     let result = self.playback.set_master_hosted(
                         &workspace.session,
@@ -2539,11 +2657,22 @@ impl Desktop {
                         enabled,
                     );
                     match result {
-                        Ok(()) => {
-                            if let Some(job) = &self.freeze {
-                                job.cancel();
+                        Ok(released_output) => {
+                            self.cancel_freeze();
+                            if enabled {
+                                self.playback.hosted_approved(ctx, &workspace.session);
+                            } else if released_output {
+                                self.tempo_recording.cancel();
+                                let message =
+                                    "Master plug-in approval revoked. Audio output stopped.";
+                                if !self.finish_parameter_recording(ctx)
+                                    && let Some(notice) = &mut self.notice
+                                {
+                                    notice.message = format!("{message} {}", notice.message);
+                                } else {
+                                    self.status(message);
+                                }
                             }
-                            self.playback.update_graph(ctx, &workspace.session);
                         }
                         Err(error) => self.error("Could not change master plug-in approval", error),
                     }
@@ -2562,8 +2691,13 @@ impl Desktop {
                     self.error("Session playback request failed", error);
                 }
             }
-            Action::Recording(action) => self.recording_action(action, ctx),
+            Action::Recording(action) => {
+                self.recording_action(action, ctx);
+                self.assistant
+                    .sync_manual_search(self.recording.capturing());
+            }
             Action::OpenScripts => self.scripts_visible = true,
+            Action::OpenGraphicsSettings => self.settings.open_graphics(),
             Action::ImportCustomDevice => self.browser.request_device_import(),
             Action::TogglePalette => self.toggle_palette(ctx),
             Action::InsertPaletteItem(insert) => self.insert_palette_item(insert, ctx),
@@ -2739,6 +2873,7 @@ impl Desktop {
                 }
             }
             Action::Undo => {
+                self.assistant.cancel_turn();
                 if self.parameter_recording_pending() {
                     let before = self.workspace.as_ref().map(|ws| ws.session.stamp());
                     if !self.finish_parameter_recording(ctx) {
@@ -2757,6 +2892,7 @@ impl Desktop {
                 }
             }
             Action::Redo => {
+                self.assistant.cancel_turn();
                 if self.parameter_recording_pending() {
                     self.status("Finish the automation recording before redoing a project edit.");
                     return;
@@ -3231,12 +3367,12 @@ impl Desktop {
         if !self.controller_launch_available() || self.recording.busy() {
             self.scripts.cancel_midi_tools();
         }
-        if self.pending_project_save.is_some() {
-            return;
-        }
         // A collapsed Assistant skips its egui body when recording starts.
         self.assistant
             .sync_manual_search(self.recording.capturing());
+        if self.pending_project_save.is_some() {
+            return;
+        }
         if !self.scripts_visible
             || self.modal.is_some()
             || self.exit_approved
@@ -3476,6 +3612,10 @@ impl Desktop {
             self.playback.withdraw_device_action();
         }
         let was_playing = self.playback.playing;
+        let recording = playback::RecordingActivity {
+            transport: self.recording.holds_transport(),
+            strata: self.strata_busy(),
+        };
         if let Some(workspace) = &mut self.workspace {
             if workspace.assets.poll() {
                 workspace.refresh();
@@ -3487,7 +3627,7 @@ impl Desktop {
                 &mut workspace.session,
                 &workspace.song.tempo,
                 end_beat,
-                self.recording.holds_transport(),
+                recording,
                 |launch| self.scripts.launched(ctx, launch),
             );
             if previous != workspace.session.stamp() {
@@ -3608,7 +3748,7 @@ impl Desktop {
     }
 
     fn defer_quit(
-        &self,
+        &mut self,
         ctx: &Context,
         close_requested: bool,
         menu_requested: bool,
@@ -3621,6 +3761,11 @@ impl Desktop {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         }
         if close_requested || menu_requested {
+            // Read-only help must not swallow the system's quit request.
+            if let Some(Modal::Help(dialog)) = &self.modal {
+                dialog.acknowledge(&mut self.settings.current.last_seen_version);
+                self.modal = None;
+            }
             if self.modal.is_none() {
                 if let Some(id) = focused_text(ctx) {
                     ctx.memory_mut(|memory| memory.surrender_focus(id));
@@ -3819,6 +3964,7 @@ impl Desktop {
             .and_then(|id| ctx.read_response(id))
             .is_some_and(|response| response.enabled() && response.sense.senses_click());
         let popup_open = egui::Popup::is_any_open(ctx);
+        let transport_overflow_open = workspace_ui::transport_overflow::is_open(ctx);
         let can_dismiss_welcome = self.show_welcome && !popup_open;
         if !self.show_welcome && browser_visible && self.workspace.is_some() && !popup_open {
             self.browser.handle_shortcuts(ctx, shortcuts);
@@ -3954,7 +4100,8 @@ impl Desktop {
                         }
                     }
                 }
-                if !(project_control_focused && input.key_pressed(egui::Key::Space))
+                if !(transport_overflow_open
+                    || project_control_focused && input.key_pressed(egui::Key::Space))
                     && shortcuts.consume(input, Play)
                 {
                     actions.push(Action::PlayStop);
@@ -4061,6 +4208,9 @@ impl eframe::App for Desktop {
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         self.settings.sync_os_appearance(ctx);
         let interface_scale = self.settings.current.appearance.scale;
+        let seen_version = self.settings.current.last_seen_version.clone();
+        let showed_fps = self.settings.current.show_graphics_fps;
+        self.settings.sample_graphics_frame_rate(ctx);
         let mut deferred = Vec::new();
         let close_requested = ctx.input(|input| input.viewport().close_requested());
         #[cfg(target_os = "macos")]
@@ -4071,6 +4221,70 @@ impl eframe::App for Desktop {
         #[cfg(not(target_os = "macos"))]
         let menu_requested = false;
         self.defer_quit(ctx, close_requested, menu_requested, &mut deferred);
+        if let Some(launch) = &self.startup {
+            if deferred.is_empty()
+                && !self.exit_approved
+                && ctx.input_mut(|input| {
+                    self.settings.current.consume_file_command(
+                        input,
+                        settings::Shortcut::Quit,
+                        false,
+                    )
+                })
+            {
+                deferred.push(Action::Transition(Transition::Quit));
+            }
+            if !deferred.is_empty() {
+                for action in deferred {
+                    self.dispatch(action, ctx);
+                }
+                return;
+            }
+            if self.exit_approved {
+                return;
+            }
+            let Some(prepared) = launch.poll() else {
+                launch.show(ctx, self.settings.current.language, &self.title);
+                return;
+            };
+            let launch = self.startup.take().expect("polled startup");
+            match prepared {
+                Ok(prepared) => self.finish_startup(prepared, launch.state_root, ctx),
+                Err(error) => {
+                    self.finish_startup(
+                        startup::Prepared::read(Vec::new(), None),
+                        launch.state_root,
+                        ctx,
+                    );
+                    self.error("Could not finish preparing startup", error);
+                }
+            }
+        }
+        if self.startup_notes_pending
+            && self.modal.is_none()
+            && !self.settings.is_open()
+            && !self.operation_modal_active()
+            && !self.exit_approved
+            && deferred.is_empty()
+        {
+            self.startup_notes_pending = false;
+            self.modal = workspace_ui::help::Dialog::startup(
+                self.settings.current.last_seen_version.as_deref(),
+            )
+            .map(Modal::Help);
+        }
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        if !self.recording.capturing() && !self.strata_busy() && !self.exit_approved {
+            let session = self.workspace.as_ref().map(|workspace| &workspace.session);
+            self.device_editor
+                .sync_hosted_loading(ctx, session, &mut self.playback);
+        }
         let recording_after_typing = self.tick(ctx);
         if !self.recording.capturing() && !self.strata_busy() && !self.exit_approved {
             if let Some(action) = self.device_editor.poll_custom_action() {
@@ -4089,16 +4303,11 @@ impl eframe::App for Desktop {
                 deferred.push(Action::HostedApproval(approval));
             }
         }
-        let title = self.workspace.as_ref().map_or_else(
-            || "NDMS".to_owned(),
-            |workspace| {
-                format!(
-                    "{}{} · NDMS",
-                    workspace.title(),
-                    if self.dirty() { " *" } else { "" }
-                )
-            },
-        );
+        let language = self.settings.preview().language;
+        let project = self
+            .path()
+            .map_or_else(|| language.text("Untitled").to_owned(), files::title);
+        let title = window_chrome::native_title(&project, self.dirty());
         if title != self.title {
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
             self.title = title;
@@ -4112,7 +4321,13 @@ impl eframe::App for Desktop {
         );
         self.prepare_script_midi_learn(ctx);
         self.publish_graph_recording(ctx);
+        window_chrome::MAIN_CHROME.show(ctx, &project, &self.title, language, || {
+            window_chrome::mac_zoom(ctx);
+        });
         self.draw(ctx, &mut actions);
+        if self.settings.current.show_graphics_fps != showed_fps {
+            ctx.request_repaint();
+        }
         self.record_parameter_drags(ctx);
         if let Some(edit) = self.device_editor.take_compare_edit() {
             actions.push(Action::DeviceEditorEdit(edit));
@@ -4132,11 +4347,13 @@ impl eframe::App for Desktop {
         }
         self.follow_arm_selection(ctx);
         if let Some(storage) = frame.storage_mut() {
-            let changed_scale = self.settings.current.appearance.scale != interface_scale;
-            if changed_scale {
+            let changed_preferences = self.settings.current.appearance.scale != interface_scale
+                || self.settings.current.last_seen_version != seen_version
+                || self.settings.current.show_graphics_fps != showed_fps;
+            if changed_preferences {
                 eframe::set_value(storage, "preferences", &self.settings.current);
             }
-            if self.playback.save_custom_approvals(storage) || changed_scale {
+            if self.playback.save_custom_approvals(storage) || changed_preferences {
                 storage.flush();
             }
         }
@@ -4206,8 +4423,10 @@ impl eframe::App for Desktop {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        let recent: Vec<_> = self.recent.iter().map(|project| &project.path).collect();
-        eframe::set_value(storage, "recent", &recent);
+        if self.startup.is_none() {
+            let recent: Vec<_> = self.recent.iter().map(|project| &project.path).collect();
+            eframe::set_value(storage, "recent", &recent);
+        }
         eframe::set_value(storage, "preferences", &self.settings.current);
         eframe::set_value(
             storage,
@@ -4776,6 +4995,32 @@ mod tests {
     }
 
     #[test]
+    fn translation_pack_restart_waits_for_unsaved_project_decision() {
+        let ctx = Context::default();
+        let mut app = Desktop::empty(None, Vec::new());
+        app.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
+        app.workspace.as_mut().unwrap().session.mark_recovered();
+        app.request_transition(Transition::RestartForLanguage, &ctx);
+
+        assert!(!app.exit_approved);
+        assert!(app.restart.borrow().is_none());
+        let Some(Modal::Changes(transition @ Transition::RestartForLanguage)) = app.modal.take()
+        else {
+            panic!("restart must wait for unsaved project changes");
+        };
+
+        app.perform(transition, &ctx);
+        assert!(app.exit_approved);
+        assert!(app.restart.borrow().is_some());
+        let output = ctx.run(egui::RawInput::default(), |_| {});
+        assert!(
+            output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&ViewportCommand::Close)
+        );
+    }
+
+    #[test]
     fn native_quit_and_window_close_require_an_explicit_dirty_decision()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = tempfile::tempdir()?;
@@ -4796,6 +5041,8 @@ mod tests {
             Action::Commands(vec![Command::SetVolume { track, value: 0.25 }]),
             &ctx,
         );
+        app.modal = workspace_ui::help::Dialog::startup(None).map(Modal::Help);
+        assert!(app.modal.is_some());
         let mut intents = Vec::new();
         app.defer_quit(&ctx, false, true, &mut intents);
         app.dispatch(intents.pop().expect("native Quit request"), &ctx);

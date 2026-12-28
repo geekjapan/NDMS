@@ -12,7 +12,8 @@ use ndms_io::SamplePreview;
 use ndms_media::Audio;
 use ndms_project::{PreparedAudio, ProjectDocument};
 use ndms_session::preset::{PresetPatch, PresetTarget};
-use ndms_session::{ClipKind, Command, DeviceKind, ProjectSession, TrackKind};
+use ndms_session::{ClipKind, Command, DeviceKind, ProjectSession, RhythmEdit, TrackKind};
+use serde_json::json;
 
 use crate::{playback::Playback, theme, workspace_ui::project_focus};
 
@@ -480,13 +481,91 @@ fn render_excerpt(patch: PresetPatch, name: &str, cancelled: &AtomicBool) -> Res
 
 const SAMPLE_RATE: u32 = 48_000;
 
+pub(super) fn render_midi(path: &std::path::Path, cancelled: &AtomicBool) -> Result<Audio, String> {
+    const MAX_MIDI_PREVIEW_FRAMES: u64 = 60 * SAMPLE_RATE as u64;
+    if cancelled.load(Relaxed) {
+        return Err("Audition cancelled.".into());
+    }
+    let document = ndms_session::read_midi_audition(path).map_err(|error| error.to_string())?;
+    let document = with_midi_audition_drums(document).map_err(|error| error.to_string())?;
+    let renderer = ndms_engine::Renderer::prepare(&document, SAMPLE_RATE)
+        .map_err(|error| error.to_string())?;
+    let frames = renderer.duration_frames().min(MAX_MIDI_PREVIEW_FRAMES) as usize;
+    render_pcm(renderer, frames, cancelled)
+}
+
+fn with_midi_audition_drums(
+    document: ProjectDocument,
+) -> Result<ProjectDocument, ndms_session::SessionError> {
+    let tracks = document.manifest()["tracks"]
+        .as_array()
+        .expect("SMF tracks");
+    let drums: Vec<_> = tracks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, track)| {
+            (track["instrument"]["kind"].as_i64() == Some(12)).then_some(index)
+        })
+        .collect();
+    if drums.is_empty() {
+        return Ok(document);
+    }
+
+    let mut session = ProjectSession::new(document);
+    let clear_patterns: Vec<_> = drums
+        .iter()
+        .map(|&index| Command::EditRhythm {
+            track: session.track_id(index).expect("SMF percussion track"),
+            edit: RhythmEdit::ClearBank { bank: 0 },
+        })
+        .collect();
+    session.apply(session.stamp(), &clear_patterns)?;
+
+    let mut manifest = session.document().manifest().clone();
+    for index in drums {
+        let notes = manifest["tracks"][index]["midiClips"][0]["notes"]
+            .as_array_mut()
+            .expect("SMF percussion notes");
+        for note in notes {
+            let pitch = note["pitch"].as_u64().expect("SMF note pitch");
+            // Approximate the GM cymbals and toms with the closest Rhythm pads.
+            note["pitch"] = json!(match pitch {
+                35 | 36 => 36,
+                38 | 40 => 38,
+                39 => 39,
+                42 | 44 => 42,
+                46 | 49 | 51..=53 | 55 | 57 | 59 => 46,
+                45 | 47 | 48 | 50 => 45,
+                41 | 43 => 41,
+                _ => 37,
+            });
+        }
+    }
+    Ok(session.document().with_manifest(manifest)?)
+}
+
 fn render(excerpt: Excerpt, cancelled: &AtomicBool) -> Result<Audio, String> {
     if cancelled.load(Relaxed) {
         return Err("Audition cancelled.".into());
     }
-    let mut renderer = ndms_engine::Renderer::prepare(&excerpt.document, SAMPLE_RATE)
+    let renderer = ndms_engine::Renderer::prepare(&excerpt.document, SAMPLE_RATE)
         .map_err(|error| error.to_string())?;
     let frame_count = (excerpt.duration.as_secs_f64() * f64::from(SAMPLE_RATE)) as usize;
+    let audio = render_pcm(renderer, frame_count, cancelled)?;
+    if !audio.frames.iter().flatten().any(|&sample| sample != 0.0) {
+        return Err("This device or preset produced no preview audio.".into());
+    }
+    Ok(audio)
+}
+
+fn render_pcm(
+    mut renderer: ndms_engine::Renderer,
+    frame_count: usize,
+    cancelled: &AtomicBool,
+) -> Result<Audio, String> {
+    if cancelled.load(Relaxed) {
+        return Err("Audition cancelled.".into());
+    }
     let mut frames = vec![[0.0; 2]; frame_count];
     for block in frames.chunks_mut(128) {
         if cancelled.load(Relaxed) {
@@ -498,9 +577,6 @@ fn render(excerpt: Excerpt, cancelled: &AtomicBool) -> Result<Audio, String> {
     }
     if !frames.iter().flatten().all(|sample| sample.is_finite()) {
         return Err("Preview audio contains invalid samples.".into());
-    }
-    if !frames.iter().flatten().any(|&sample| sample != 0.0) {
-        return Err("This device or preset produced no preview audio.".into());
     }
     Ok(Audio {
         sample_rate: SAMPLE_RATE,
@@ -755,6 +831,44 @@ mod tests {
             Subject::Preset(patch) => patch,
             Subject::Kit { .. } => unreachable!(),
         }
+    }
+
+    #[test]
+    fn midi_audition_plays_a_single_delayed_channel_ten_hit() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("crash.mid");
+        let track = [
+            0, 0xff, 0x51, 3, 0x0f, 0x42, 0x40, // 60 BPM
+            0x83, 0x60, 0x99, 49, 100, // GM crash cymbal at beat 1 (480 ticks)
+            0x81, 0x70, 0x89, 49, 0, // note off at beat 1.5
+            0, 0xff, 0x2f, 0,
+        ];
+        let mut smf = b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0MTrk".to_vec();
+        smf.extend_from_slice(&(track.len() as u32).to_be_bytes());
+        smf.extend_from_slice(&track);
+        std::fs::write(&path, smf).unwrap();
+
+        let audio = render_midi(&path, &AtomicBool::new(false)).unwrap();
+        let hit = audio.sample_rate as usize;
+        let first_sound = audio.frames.iter().position(|frame| *frame != [0.0; 2]);
+        assert!(
+            first_sound.is_some_and(|frame| (hit..hit + 128).contains(&frame)),
+            "expected the first sound at the MIDI note, got {first_sound:?}"
+        );
+        assert!(
+            audio.frames[hit..hit + 6000]
+                .iter()
+                .flatten()
+                .any(|sample| sample.abs() > 0.001),
+            "the crash must be audible"
+        );
+        assert!(
+            audio.frames[hit * 3..]
+                .iter()
+                .flatten()
+                .all(|sample| sample.abs() < 1e-5),
+            "the instrument must not add an automatic beat"
+        );
     }
 
     #[test]

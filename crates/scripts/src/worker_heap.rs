@@ -6,8 +6,9 @@ use std::rc::Rc;
 
 use rquickjs::allocator::{Allocator, RustAllocator};
 
+#[derive(Clone)]
 pub(super) struct LimitedHeap {
-    allocated: usize,
+    allocated: Rc<Cell<usize>>,
     limit: usize,
     pub exceeded: Rc<Cell<bool>>,
 }
@@ -15,7 +16,7 @@ pub(super) struct LimitedHeap {
 impl LimitedHeap {
     pub fn new(limit: usize) -> Self {
         Self {
-            allocated: 0,
+            allocated: Rc::default(),
             limit,
             exceeded: Rc::default(),
         }
@@ -23,7 +24,7 @@ impl LimitedHeap {
 
     fn admit(&self, old_size: usize, size: usize) -> bool {
         let rounded_size = size.saturating_add(7) & !7;
-        let fits = rounded_size <= self.limit - (self.allocated - old_size);
+        let fits = rounded_size <= self.limit - (self.allocated.get() - old_size);
         if !fits {
             self.exceeded.set(true);
         }
@@ -35,7 +36,8 @@ impl LimitedHeap {
             self.exceeded.set(true);
         } else {
             // Only a successful RustAllocator allocation reaches this branch.
-            self.allocated = self.allocated - old_size + unsafe { RustAllocator::usable_size(ptr) };
+            self.allocated
+                .set(self.allocated.get() - old_size + unsafe { RustAllocator::usable_size(ptr) });
         }
         ptr
     }
@@ -59,7 +61,8 @@ unsafe impl Allocator for LimitedHeap {
 
     unsafe fn dealloc(&mut self, ptr: *mut u8) {
         unsafe {
-            self.allocated -= RustAllocator::usable_size(ptr);
+            self.allocated
+                .set(self.allocated.get() - RustAllocator::usable_size(ptr));
             RustAllocator.dealloc(ptr);
         }
     }

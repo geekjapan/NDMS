@@ -205,6 +205,7 @@ fn render_graph(
                         &params,
                         &mut commands,
                         live.map(|o| (16_000.0, o)),
+                        None,
                     );
                 }
                 assert!(

@@ -55,6 +55,7 @@ pub(super) fn show(
     params: &[Parameter],
     commands: &mut Vec<Command>,
     live: Option<(f64, &EffectObserver)>,
+    modular_small: Option<bool>,
 ) -> Option<Request> {
     let kind = kind(card).and_then(|code| u32::try_from(code).ok())?;
     let draw: fn(&mut Ui, &mut Panel<'_>) = match kind {
@@ -75,7 +76,7 @@ pub(super) fn show(
         16 => eq3::show,
         17 => forge::show,
         18 => levels::level,
-        19 => shutter::show,
+        19 => |ui, panel| shutter::show(ui, panel, None),
         20 => chamber::show,
         21 => prism::show,
         22 => lens::show,
@@ -109,7 +110,11 @@ pub(super) fn show(
     ui.push_id(("effect-panel", kind, stamp.generation, card.id), |ui| {
         let response = ui
             .scope(|ui| {
-                draw(ui, &mut panel);
+                if kind == 19 {
+                    shutter::show(ui, &mut panel, modular_small);
+                } else {
+                    draw(ui, &mut panel);
+                }
                 live_actions(ui, kind, &mut panel);
             })
             .response;

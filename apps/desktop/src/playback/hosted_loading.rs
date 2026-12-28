@@ -1,0 +1,1436 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::time::Instant;
+
+use ndms_plugins::{PluginEffect, prepare_playback_for_callback};
+
+use super::*;
+
+mod journal;
+use journal::{Journal, Marker};
+
+const LOAD_WAIT: Duration = Duration::from_secs(30);
+const LOAD_WATCHDOG: Duration = Duration::from_secs(24 * 60 * 60);
+
+pub(crate) enum Status {
+    Loading,
+    TimedOut,
+    Attaching,
+    Failed(String),
+}
+
+pub(crate) enum Action {
+    KeepWaiting,
+    GiveUp,
+    Retry,
+}
+
+pub(super) struct Ready {
+    pub binding: HostedBinding,
+    pub host: PluginControl,
+    pub effect: PluginEffect,
+    pub info: PluginInfo,
+}
+
+impl Status {
+    pub(crate) fn show(&self, ui: &mut Ui, instrument: bool) -> Option<Action> {
+        let action = match self {
+            Self::Loading => {
+                ui.spinner();
+                ui.label(secondary("Loading plug-in for playback…"));
+                ui.button("Cancel").clicked().then_some(Action::GiveUp)
+            }
+            Self::TimedOut => {
+                ui.colored_label(WARNING, "Plug-in isn't responding.");
+                match ui.button("Keep waiting").clicked() {
+                    true => Some(Action::KeepWaiting),
+                    false => ui.button("Give up").clicked().then_some(Action::GiveUp),
+                }
+            }
+            Self::Attaching => {
+                ui.spinner();
+                ui.label(secondary("Connecting plug-in to playback…"));
+                None
+            }
+            Self::Failed(reason) => {
+                ui.colored_label(WARNING, "Plug-in couldn't load for playback.");
+                ui.label(secondary(reason));
+                ui.button("Try again").clicked().then_some(Action::Retry)
+            }
+        };
+        ui.label(secondary(if instrument {
+            "Instrument is silent until it loads."
+        } else {
+            "Effect passes audio through until it loads."
+        }));
+        action
+    }
+}
+
+struct Launch {
+    receiver: mpsc::Receiver<Result<Starting, String>>,
+    cancel: CancelPreparation,
+}
+
+struct Starting {
+    control: PluginControl,
+    effect: PluginEffect,
+    _marker: Option<Marker>,
+}
+
+enum Phase {
+    Preparing(Launch),
+    Loading(Box<Starting>),
+    Ready(Box<Ready>),
+    Submitted(GraphStamp),
+    Failed(String),
+}
+
+struct Entry {
+    binding: HostedBinding,
+    rate: u32,
+    frames: usize,
+    deadline: Instant,
+    phase: Phase,
+}
+
+#[derive(Default)]
+pub(super) struct Loads {
+    entries: Vec<Entry>,
+    pub(super) refresh: bool,
+    journal: Journal,
+}
+
+impl HostedBinding {
+    pub(super) fn same_instance(&self, other: &Self) -> bool {
+        self.owner == other.owner
+            && self.id == other.id
+            && self.state == other.state
+            && same_binary(self.binary.as_ref(), other.binary.as_ref())
+    }
+
+    fn owner_mut<'a>(&self, manifest: &'a mut serde_json::Value) -> &'a mut serde_json::Value {
+        match self.track {
+            Some(track) => &mut manifest["tracks"][track],
+            None => &mut manifest["master"],
+        }
+    }
+
+    pub(super) fn bypass_pending(&self, manifest: &mut serde_json::Value) {
+        let owner = self.owner_mut(manifest);
+        match self.slot {
+            Some(slot) => owner["devices"][slot]["bypassed"] = serde_json::Value::Bool(true),
+            None => {
+                owner["instrument"]["bypassed"] = serde_json::Value::Bool(true);
+                // Hosted instrument lanes are reattached with the worker.
+                if let Some(lanes) = owner["automation"].as_array_mut() {
+                    lanes.retain(|lane| {
+                        !(lane["target"].as_i64() == Some(3)
+                            && lane["deviceIndex"].as_i64().is_none_or(|slot| slot < 0))
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl Loads {
+    pub(super) fn clear(&mut self) {
+        self.refresh = false;
+        self.entries.clear();
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        !self.refresh && self.entries.is_empty()
+    }
+
+    pub(super) fn revoke(&mut self, owner: HostedOwner) {
+        self.entries.retain(|entry| entry.binding.owner != owner);
+    }
+
+    pub(super) fn disconnect(&mut self) {
+        self.entries
+            .retain(|entry| matches!(entry.phase, Phase::Failed(_)));
+    }
+
+    pub(super) fn advance_submitted(&mut self, old: GraphStamp, target: GraphStamp) {
+        for entry in &mut self.entries {
+            if let Phase::Submitted(submitted) = &mut entry.phase
+                && *submitted == old
+            {
+                *submitted = target;
+            }
+        }
+    }
+
+    pub(super) fn sync(
+        &mut self,
+        ctx: &Context,
+        session: &ProjectSession,
+        plan: &HostedPlan,
+        previous: &[HostedWorker],
+        rate: u32,
+        frames: usize,
+    ) {
+        self.refresh = false;
+        let installed = |binding: &HostedBinding| {
+            previous
+                .iter()
+                .any(|worker| worker.binding.same_instance(binding))
+        };
+        let target = stamp(session);
+        self.entries.retain(|entry| {
+            !matches!(entry.phase, Phase::Submitted(old) if old != target)
+                && (matches!(entry.phase, Phase::Failed(_))
+                    || (entry.rate == rate && entry.frames == frames))
+                && !installed(&entry.binding)
+                && plan
+                    .inserts
+                    .iter()
+                    .any(|binding| binding.same_instance(&entry.binding))
+        });
+        for entry in &mut self.entries {
+            entry.rate = rate;
+            entry.frames = frames;
+        }
+        for binding in &plan.inserts {
+            if !installed(binding)
+                && !self
+                    .entries
+                    .iter()
+                    .any(|entry| entry.binding.same_instance(binding))
+            {
+                let entry = if self.journal.contains(binding.id) {
+                    Entry {
+                        binding: binding.clone(),
+                        rate,
+                        frames,
+                        deadline: Instant::now(),
+                        phase: Phase::Failed("NDMS stopped while this plug-in was loading.".into()),
+                    }
+                } else {
+                    Entry::start(
+                        ctx,
+                        session,
+                        binding.clone(),
+                        rate,
+                        frames,
+                        self.journal.root.clone(),
+                    )
+                };
+                self.entries.push(entry);
+            }
+        }
+    }
+
+    pub(super) fn poll(&mut self, ctx: &Context, stamp: GraphStamp, graph_pending: bool) -> bool {
+        let mut ready = false;
+        for entry in &mut self.entries {
+            let phase = match &mut entry.phase {
+                Phase::Preparing(launch) => match launch.receiver.try_recv() {
+                    Ok(Ok(worker)) => Some(Phase::Loading(Box::new(worker))),
+                    Ok(Err(reason)) => Some(Phase::Failed(reason)),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        Some(Phase::Failed("Plug-in preparation stopped.".into()))
+                    }
+                    Err(mpsc::TryRecvError::Empty) => None,
+                },
+                Phase::Loading(worker) => match worker.control.poll_event() {
+                    Some(PluginEvent::Ready(info))
+                        if info.instrument == entry.binding.slot.is_none() =>
+                    {
+                        let Phase::Loading(worker) =
+                            std::mem::replace(&mut entry.phase, Phase::Submitted(stamp))
+                        else {
+                            unreachable!()
+                        };
+                        Some(Phase::Ready(Box::new(Ready {
+                            binding: entry.binding.clone(),
+                            host: worker.control,
+                            effect: worker.effect,
+                            info,
+                        })))
+                    }
+                    Some(PluginEvent::Ready(_)) => Some(Phase::Failed(
+                        "The plug-in has a different device type.".into(),
+                    )),
+                    Some(PluginEvent::Failed(error)) => Some(Phase::Failed(error.to_string())),
+                    _ => None,
+                },
+                Phase::Submitted(target) if !graph_pending && *target == stamp => Some(
+                    Phase::Failed("The prepared plug-in could not join playback.".into()),
+                ),
+                _ => None,
+            };
+            if let Some(phase) = phase {
+                if matches!(phase, Phase::Ready(_)) {
+                    self.journal.loaded(entry.binding.id);
+                }
+                entry.phase = phase;
+                ctx.request_repaint();
+            }
+            ready |= matches!(entry.phase, Phase::Ready(_));
+            if matches!(entry.phase, Phase::Preparing(_) | Phase::Loading(_)) {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+        ready
+    }
+
+    pub(super) fn stage_graph(
+        &mut self,
+        session: &ProjectSession,
+        mut plan: HostedPlan,
+        include_ready: bool,
+    ) -> LiveHostedPlan {
+        let mut ready = Vec::new();
+        let mut unavailable = Vec::new();
+        plan.inserts.retain(|binding| {
+            let Some(entry) = self
+                .entries
+                .iter_mut()
+                .find(|entry| entry.binding.same_instance(binding))
+            else {
+                return true;
+            };
+            if include_ready && matches!(entry.phase, Phase::Ready(_)) {
+                let Phase::Ready(worker) =
+                    std::mem::replace(&mut entry.phase, Phase::Submitted(stamp(session)))
+                else {
+                    unreachable!()
+                };
+                ready.push(*worker);
+                return true;
+            }
+            unavailable.push(binding.clone());
+            false
+        });
+        LiveHostedPlan {
+            plan,
+            ready,
+            unavailable,
+            attach: false,
+        }
+    }
+
+    pub(super) fn statuses(
+        &self,
+        session: &ProjectSession,
+    ) -> HashMap<(TrackId, DeviceId), Status> {
+        self.entries
+            .iter()
+            .filter_map(|entry| {
+                let HostedOwner::Track { track, device } = entry.binding.owner else {
+                    return None;
+                };
+                entry
+                    .matches(session)
+                    .then(|| ((track, device), entry.status()))
+            })
+            .collect()
+    }
+
+    pub(super) fn master_status(
+        &self,
+        session: &ProjectSession,
+        slot: usize,
+        plugin: PluginId,
+    ) -> Option<Status> {
+        self.entries
+            .iter()
+            .find(|entry| {
+                entry.binding.owner == HostedOwner::Master(slot)
+                    && entry.binding.id == plugin
+                    && entry.matches(session)
+            })
+            .map(Entry::status)
+    }
+
+    pub(super) fn act(
+        &mut self,
+        ctx: &Context,
+        session: &ProjectSession,
+        owner: HostedOwner,
+        plugin: Option<PluginId>,
+        action: Action,
+    ) {
+        let Some(entry) = self.entries.iter_mut().find(|entry| {
+            entry.binding.owner == owner
+                && plugin.is_none_or(|plugin| plugin == entry.binding.id)
+                && entry.matches(session)
+        }) else {
+            return;
+        };
+        match (&entry.phase, action) {
+            (Phase::Preparing(_) | Phase::Loading(_), Action::KeepWaiting) => {
+                entry.deadline = Instant::now() + LOAD_WAIT;
+            }
+            (Phase::Preparing(_) | Phase::Loading(_) | Phase::Ready(_), Action::GiveUp) => {
+                if let Phase::Preparing(launch) = &entry.phase {
+                    launch.cancel.0.store(true, Ordering::Release);
+                }
+                let retired = std::mem::replace(
+                    &mut entry.phase,
+                    Phase::Failed("The plug-in load was skipped.".into()),
+                );
+                // PluginControl joins its worker on drop.
+                std::thread::spawn(move || drop(retired));
+            }
+            (Phase::Failed(_), Action::Retry) => {
+                *entry = Entry::start(
+                    ctx,
+                    session,
+                    entry.binding.clone(),
+                    entry.rate,
+                    entry.frames,
+                    self.journal.root.clone(),
+                );
+            }
+            _ => {}
+        }
+        ctx.request_repaint();
+    }
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        if let Phase::Preparing(launch) = &self.phase {
+            launch.cancel.0.store(true, Ordering::Release);
+        }
+        if matches!(
+            self.phase,
+            Phase::Preparing(_) | Phase::Loading(_) | Phase::Ready(_)
+        ) {
+            let retiring = std::mem::replace(&mut self.phase, Phase::Failed(String::new()));
+            std::thread::spawn(move || drop(retiring));
+        }
+    }
+}
+
+impl Entry {
+    fn matches(&self, session: &ProjectSession) -> bool {
+        let row = match self.binding.owner {
+            HostedOwner::Track { track, device } => session
+                .hosted_device(track, device, self.binding.id)
+                .map(|(_, row)| row),
+            HostedOwner::Master(slot) => session
+                .hosted_effect(HostedEffect::Master(slot), self.binding.id)
+                .map(|(_, _, row)| row),
+        };
+        row.is_some_and(|row| {
+            row["bypassed"] != true && row["state"].as_str() == self.binding.state.as_deref()
+        })
+    }
+
+    fn status(&self) -> Status {
+        match &self.phase {
+            Phase::Preparing(_) | Phase::Loading(_) if Instant::now() >= self.deadline => {
+                Status::TimedOut
+            }
+            Phase::Failed(reason) => Status::Failed(reason.clone()),
+            Phase::Submitted(_) => Status::Attaching,
+            _ => Status::Loading,
+        }
+    }
+
+    fn start(
+        ctx: &Context,
+        session: &ProjectSession,
+        binding: HostedBinding,
+        rate: u32,
+        frames: usize,
+        journal: Option<std::path::PathBuf>,
+    ) -> Self {
+        let (tx, receiver) = mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel = CancelPreparation(cancelled.clone());
+        let ctx = ctx.clone();
+        let document = session.document().clone();
+        let launch = binding.clone();
+        let thread = std::thread::Builder::new()
+            .name("ndms-hosted-prepare".into())
+            .spawn(move || {
+                let result = (|| {
+                    let config = PlaybackConfig {
+                        worker: installed_worker("ndms-plugin-host")?,
+                        id: launch.id,
+                        sample_rate: rate,
+                        initial_state: initial_state(&document, &launch)?,
+                        timeout: HOST_WAIT,
+                    };
+                    let owner = match launch.track {
+                        Some(track) => &document.manifest()["tracks"][track],
+                        None => &document.manifest()["master"],
+                    };
+                    let device = match launch.slot {
+                        Some(slot) => &owner["devices"][slot],
+                        None => &owner["instrument"],
+                    };
+                    let identifier = launch.id.to_string();
+                    let marker = journal.as_deref().and_then(|root| {
+                        let name = device["name"]
+                            .as_str()
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or(&identifier);
+                        Marker::begin(root, launch.id, name).ok()
+                    });
+                    if cancelled.load(Ordering::Acquire) {
+                        return Err("Plug-in preparation cancelled.".into());
+                    }
+                    let (control, effect) =
+                        prepare_playback_for_callback(config, launch.binary, frames, LOAD_WATCHDOG)
+                            .map_err(|error| error.to_string())?;
+                    Ok(Starting {
+                        control,
+                        effect,
+                        _marker: marker,
+                    })
+                })();
+                if tx.send(result).is_ok() {
+                    ctx.request_repaint();
+                }
+            });
+        let phase = match thread {
+            Ok(_) => Phase::Preparing(Launch { receiver, cancel }),
+            Err(error) => Phase::Failed(error.to_string()),
+        };
+        Self {
+            binding,
+            rate,
+            frames,
+            deadline: Instant::now() + LOAD_WAIT,
+            phase,
+        }
+    }
+}
+
+impl Playback {
+    pub(crate) fn recover_hosted_loads(
+        &mut self,
+        state_root: &std::path::Path,
+    ) -> std::io::Result<Vec<String>> {
+        let (journal, interrupted) = Journal::open(state_root)?;
+        self.hosted_loads.journal = journal;
+        Ok(interrupted)
+    }
+
+    pub(crate) fn hosted_load_status(
+        &self,
+        session: &ProjectSession,
+    ) -> HashMap<(TrackId, DeviceId), Status> {
+        if self.output.is_none() && self.pending.is_none() {
+            HashMap::new()
+        } else {
+            self.hosted_loads.statuses(session)
+        }
+    }
+
+    pub(crate) fn hosted_load_action(
+        &mut self,
+        ctx: &Context,
+        session: &ProjectSession,
+        checked: ndms_session::Stamp,
+        track: TrackId,
+        device: DeviceId,
+        action: Action,
+    ) {
+        if checked == session.stamp() {
+            self.hosted_loads.act(
+                ctx,
+                session,
+                HostedOwner::Track { track, device },
+                None,
+                action,
+            );
+        }
+    }
+
+    pub(crate) fn master_hosted_load_action(
+        &mut self,
+        ctx: &Context,
+        session: &ProjectSession,
+        checked: ndms_session::Stamp,
+        slot: usize,
+        plugin: PluginId,
+        action: Action,
+    ) {
+        if checked == session.stamp() {
+            self.hosted_loads.act(
+                ctx,
+                session,
+                HostedOwner::Master(slot),
+                Some(plugin),
+                action,
+            );
+        }
+    }
+
+    pub(super) fn poll_hosted_loads(
+        &mut self,
+        ctx: &Context,
+        session: &ProjectSession,
+        hold_hosted_attach: bool,
+    ) {
+        if self.hosted_loads.is_empty() || self.hosted_install.is_some() {
+            return;
+        }
+        let target = stamp(session);
+        // A pending graph was built against its own workers, possibly before an older attach won.
+        if self.pending.is_some() {
+            self.hosted_loads.poll(ctx, target, true);
+            return;
+        }
+        let Some(output) = self.output.as_ref() else {
+            return;
+        };
+        let config = output.config();
+        let rate = config.sample_rate;
+        let frames = config
+            .buffer_frames
+            .into_iter()
+            .chain(output.status().callback_frames)
+            .max();
+        let Some(frames) = frames else { return };
+        let Ok(plan) = self.hosted_insert_plan(session) else {
+            return;
+        };
+        self.hosted_loads.sync(
+            ctx,
+            session,
+            &plan,
+            &self.hosted_workers,
+            rate,
+            frames as usize,
+        );
+        let ready = self.hosted_loads.poll(ctx, target, false);
+        if !ready
+            || !self.studio_ready(session)
+            || hold_hosted_attach
+            || self.device_action.is_some()
+            || !self.studio_requests.is_empty()
+        {
+            return;
+        }
+        let Ok(plan) = self.hosted_plan(session) else {
+            return;
+        };
+        let control = self.output.as_mut().expect("checked output").control();
+        let Ok(request) = control.request_hosted_attach(target) else {
+            return;
+        };
+        let mut plan = self.hosted_loads.stage_graph(session, plan, true);
+        plan.attach = true;
+        let result = prepare_graph(
+            ctx,
+            session,
+            plan,
+            rate,
+            Some(frames),
+            self.hosted_workers.clone(),
+            GraphDestination::Publish {
+                beat: self.beat,
+                change: GraphChange::Routing,
+            },
+        );
+        match result {
+            Ok(mut job) => {
+                job.hosted_attach = Some(request);
+                self.pending = Some(job);
+            }
+            Err(error) => self.setup_failed(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndms_engine::LiveMidiEvent;
+    use ndms_midi::{MidiEvent, MidiEventKind};
+    use ndms_session::{Command, DeviceKind};
+
+    use crate::{Action as DesktopAction, Desktop, Workspace};
+    use serde_json::json;
+
+    #[test]
+    fn replacing_an_output_does_not_wait_for_an_unresponsive_attach() {
+        let ctx = Context::default();
+        let session = ProjectSession::new(ProjectDocument::new());
+        let tempo = session.playback_tempo().unwrap();
+        let target = stamp(&session);
+        let mut playback = Playback::default();
+        playback.connect_recording_test_clock(&session);
+        queue_prepared_attach(&mut playback, &session);
+        playback.poll_graph(&ctx, &session, &tempo, false);
+
+        // A failed device no longer drives the old endpoint, even while it remains alive.
+        let render = || Renderer::prepare(session.document(), 48_000).unwrap();
+        let (mut stalled, _endpoint) = ndms_realtime::connect(render(), target);
+        let request = stalled.request_hosted_attach(target).unwrap();
+        let receipt = stalled.publish_hosted_attach(request, render()).unwrap();
+        playback.hosted_install.as_mut().unwrap().0 = receipt.clone();
+        playback.prepare_test_output(&ctx, &session, None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while playback.connecting_output() {
+            playback.poll_graph(&ctx, &session, &tempo, false);
+            assert!(
+                Instant::now() < deadline,
+                "replacement waited for the old device"
+            );
+            std::thread::yield_now();
+        }
+        assert!(playback.error.is_none(), "{:?}", playback.error);
+        assert!(playback.hosted_install.is_none());
+        assert_eq!(receipt.outcome(), None);
+    }
+
+    fn start_test_load(
+        playback: &mut Playback,
+    ) -> (mpsc::Sender<Result<Starting, String>>, Arc<AtomicBool>) {
+        let (send, receiver) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        playback.hosted_loads.entries.push(Entry {
+            binding: HostedBinding {
+                track: None,
+                slot: Some(0),
+                owner: HostedOwner::Master(0),
+                id: PluginId::Vst2(42),
+                state: None,
+                binary: None,
+            },
+            rate: 96_000,
+            frames: 64,
+            deadline: Instant::now() + LOAD_WAIT,
+            phase: Phase::Preparing(Launch {
+                receiver,
+                cancel: CancelPreparation(cancelled.clone()),
+            }),
+        });
+        (send, cancelled)
+    }
+
+    #[test]
+    fn cancelling_or_failing_the_first_open_retires_only_its_unfinished_loads() {
+        let ctx = Context::default();
+        let session = ProjectSession::new(ProjectDocument::new());
+        let tempo = session.playback_tempo().unwrap();
+        for cancel in [false, true] {
+            let mut playback = Playback::default();
+            playback.prepare_test_output(&ctx, &session, None).unwrap();
+            let (_send, cancelled) = start_test_load(&mut playback);
+            if cancel {
+                playback.stop();
+            } else {
+                playback.pending.as_mut().unwrap().result = mpsc::channel().1;
+                playback.poll_graph(&ctx, &session, &tempo, false);
+                assert!(playback.error.is_some());
+            }
+            assert!(playback.pending.is_none());
+            assert!(playback.hosted_loads.is_empty());
+            assert!(cancelled.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn newer_graph_retains_its_own_loads_until_publication() {
+        let ctx = Context::default();
+        let session = ProjectSession::new(ProjectDocument::new());
+        let mut playback = Playback::default();
+        playback.connect_recording_test_clock(&session);
+        playback.prepare_test_output(&ctx, &session, None).unwrap();
+        // The new stream cannot use the installed stream's rate or frames for reconciliation.
+        let (_send, cancelled) = start_test_load(&mut playback);
+        playback.poll_hosted_loads(&ctx, &session, false);
+        assert!(!cancelled.load(Ordering::Acquire));
+        playback.pending = None;
+        playback.poll_hosted_loads(&ctx, &session, false);
+        assert!(cancelled.load(Ordering::Acquire));
+    }
+
+    fn queue_prepared_attach(playback: &mut Playback, session: &ProjectSession) {
+        let target = stamp(session);
+        let output = playback.output.as_mut().unwrap();
+        let attach = output.control().request_hosted_attach(target).unwrap();
+        let renderer = Renderer::prepare(session.document(), output.sample_rate()).unwrap();
+        let (sender, result) = mpsc::channel();
+        sender
+            .send((
+                target,
+                Ok((
+                    PreparedGraph {
+                        renderer,
+                        workers: Vec::new(),
+                    },
+                    None,
+                )),
+            ))
+            .unwrap();
+        playback.pending = Some(GraphRequest {
+            result,
+            target,
+            destination: GraphDestination::Publish {
+                beat: 0.0,
+                change: GraphChange::Routing,
+            },
+            hosted_attach: Some(attach),
+            _cancel: CancelPreparation(Arc::default()),
+        });
+    }
+
+    #[test]
+    fn hosted_approval_keeps_the_live_graph_until_the_callback_accepts_its_replacement() {
+        let ctx = Context::default();
+        let session = ProjectSession::new(ProjectDocument::new());
+        let tempo = session.playback_tempo().unwrap();
+        let mut playback = Playback::default();
+        playback.connect_recording_test_clock(&session);
+        playback.hosted_approved(&ctx, &session);
+        assert!(playback.pending.is_none());
+        let before = playback.stereo.clone();
+        queue_prepared_attach(&mut playback, &session);
+        playback.poll_graph(&ctx, &session, &tempo, false);
+        let (_, candidate) = playback.hosted_install.as_ref().unwrap();
+        let next = candidate.stereo.as_ref().unwrap().1.clone();
+        assert_eq!(playback.stereo.is_some(), before.is_some());
+        if let Some((_, old)) = before {
+            assert!(Arc::ptr_eq(&old, &playback.stereo.as_ref().unwrap().1));
+            assert!(!Arc::ptr_eq(&old, &next));
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while playback.hosted_install.is_some() {
+            playback.poll_graph(&ctx, &session, &tempo, false);
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(playback.error.is_none(), "{:?}", playback.error);
+        assert!(Arc::ptr_eq(&next, &playback.stereo.as_ref().unwrap().1));
+    }
+
+    #[test]
+    fn prepared_hosted_attach_waits_for_recording_and_resumes_on_the_same_output() {
+        let ctx = Context::default();
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let tempo = session.playback_tempo().unwrap();
+        let target = stamp(&session);
+        let mut playback = Playback::default();
+        playback.connect_recording_test_clock(&session);
+        queue_prepared_attach(&mut playback, &session);
+
+        playback.allow_external_midi(Some((target.generation, 999)));
+
+        playback.tick(
+            &ctx,
+            &mut session,
+            &tempo,
+            16.0,
+            RecordingActivity {
+                transport: true,
+                strata: false,
+            },
+            |_| {},
+        );
+        assert!(
+            playback.pending.is_some(),
+            "transport is still held for recording"
+        );
+        let pass = playback.capture_active_session_slots().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            playback.tick(&ctx, &mut session, &tempo, 16.0, Default::default(), |_| {});
+            assert!(playback.pending.is_some(), "the Session pass is still live");
+            assert!(playback.error.is_none());
+            if let Some(event) = playback.recording_session_event() {
+                assert!(matches!(
+                    event.kind,
+                    ndms_realtime::SessionEventKind::PassStarted { request, .. } if request == pass.id()
+                ));
+                break;
+            }
+            assert!(Instant::now() < deadline, "Session pass did not start");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        drop(pass);
+        playback.tick(&ctx, &mut session, &tempo, 16.0, Default::default(), |_| {});
+        assert!(playback.pending.is_none());
+        assert!(
+            playback.external_midi.graph_dirty,
+            "a hosted attach must leave a separately requested MIDI route change pending"
+        );
+        assert!(playback.error.is_none());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(event) = playback.recording_session_event() {
+                assert!(matches!(
+                    event.kind,
+                    ndms_realtime::SessionEventKind::GraphReplaced { next, .. } if next == target
+                ));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the deferred graph did not reach the callback"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn prepared_hosted_attach_waits_during_a_strata_take() {
+        use crate::devices_editor::{EffectRequest, EffectTarget};
+
+        let ctx = Context::default();
+        let mut app = crate::Desktop::empty(None, vec![]);
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "transport": {"bpm": 120},
+                "tracks": [{
+                    "type": 1, "instrument": {"kind": 0},
+                    "devices": [{"builtinKind": 15, "params": [100, 0, 1, 0, 0, 0, 0, 0]}],
+                    "midiClips": [{"startBeat": 0, "lengthBeats": 64, "notes": [
+                        {"pitch": 60, "start": 0, "length": 32, "velocity": 0.8}
+                    ]}]
+                }]
+            }))
+            .unwrap();
+        app.workspace = Some(crate::Workspace::new(document, &ctx, false));
+        let session = &app.workspace.as_ref().unwrap().session;
+        let track = session.track_id(0).unwrap();
+        let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let checked = session.stamp();
+        app.playback
+            .prepare_test_output(&ctx, session, Some(0.0))
+            .unwrap();
+        let wait = |app: &mut crate::Desktop, ready: &dyn Fn(&crate::Desktop) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                app.tick(&ctx);
+                assert!(app.playback.error.is_none(), "{:?}", app.playback.error);
+                if ready(app) {
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        wait(&mut app, &|app| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            app.playback.playing && app.playback.device_meters(session).is_some()
+        });
+        let strata = |id| EffectTarget {
+            stamp: checked,
+            track,
+            device,
+            slot: 0,
+            request: EffectRequest::DeviceAction(ndms_effects::DeviceAction {
+                id,
+                index: 0,
+                value: 0.0,
+            }),
+        };
+        app.card_request(&ctx, strata(0)).unwrap();
+        wait(&mut app, &|app| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            app.playback.studio_requests.is_empty()
+                && app
+                    .playback
+                    .device_meters(session)
+                    .and_then(|m| m.effect(session, track, 0)?.1.strata_status())
+                    .is_some_and(|status| status.recording)
+        });
+        assert!(app.strata_busy());
+        assert!(!app.recording.holds_transport());
+        let session = &app.workspace.as_ref().unwrap().session;
+        queue_prepared_attach(&mut app.playback, session);
+        app.tick(&ctx);
+        assert!(
+            app.playback.pending.is_some(),
+            "attach replaced the graph during a Strata take"
+        );
+        assert!(app.strata_busy());
+        std::thread::sleep(Duration::from_millis(60));
+        app.card_request(&ctx, strata(2)).unwrap();
+        wait(&mut app, &|app| !app.strata_busy());
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert!(session.strata_state(device).unwrap().is_some());
+    }
+
+    #[test]
+    fn ready_hosted_load_stays_deferred_across_a_session_gates_edit() {
+        let ctx = Context::default();
+        let plugin = PluginId::AppleLowPass;
+        let mut manifest = json!({
+            "formatVersion": 39,
+            "tracks": [{"type": 0, "devices": [{"builtinKind": -1, "pluginId": plugin}]}],
+        });
+        let mut session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(manifest.clone())
+                .unwrap(),
+        );
+        let track = session.track_id(0).unwrap();
+        let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let mut playback = Playback::default();
+        playback
+            .approve_hosted(
+                &session,
+                crate::devices_editor::HostedApproval {
+                    stamp: session.stamp(),
+                    track,
+                    device,
+                    plugin_id: plugin,
+                    binary: None,
+                },
+            )
+            .unwrap();
+        let target = stamp(&session);
+        let negotiation = Output::negotiate_silent();
+        let config = negotiation.config().clone();
+        manifest["tracks"][0]["devices"][0]["bypassed"] = json!(true);
+        let dry = ProjectDocument::new().with_manifest(manifest).unwrap();
+        let renderer = Renderer::prepare(&dry, config.sample_rate).unwrap();
+        playback.output = Some(negotiation.open_prepared(renderer, target).unwrap());
+        playback.graph_target = Some(target);
+
+        let missing_worker = tempfile::tempdir().unwrap();
+        let (host, effect) = ndms_plugins::start_playback(PlaybackConfig {
+            worker: missing_worker.path().join("absent-worker"),
+            id: plugin,
+            sample_rate: config.sample_rate,
+            initial_state: None,
+            timeout: Duration::from_millis(20),
+        })
+        .unwrap();
+        let binding = playback.hosted_plan(&session).unwrap().inserts.remove(0);
+        playback.hosted_loads.entries.push(Entry {
+            binding: binding.clone(),
+            rate: config.sample_rate,
+            frames: config.buffer_frames.unwrap() as usize,
+            deadline: Instant::now() + LOAD_WAIT,
+            phase: Phase::Ready(Box::new(Ready {
+                binding,
+                host,
+                effect,
+                info: PluginInfo {
+                    descriptor: ndms_plugins::PluginDescriptor {
+                        instrument: false,
+                        id: plugin,
+                        name: "Synthetic".into(),
+                        vendor: None,
+                        category: None,
+                        version: 0,
+                    },
+                    sample_rate: f64::from(config.sample_rate),
+                    latency_frames: 0,
+                    parameter_timing: ndms_plugins::ParameterTiming::BlockStart,
+                    supports_offline_info: false,
+                    instrument: false,
+                    parameters: vec![],
+                },
+            })),
+        });
+
+        let tempo = session.playback_tempo().unwrap();
+        playback.tick(
+            &ctx,
+            &mut session,
+            &tempo,
+            16.0,
+            RecordingActivity {
+                transport: false,
+                strata: true,
+            },
+            |_| {},
+        );
+        playback.tick(
+            &ctx,
+            &mut session,
+            &tempo,
+            16.0,
+            RecordingActivity {
+                transport: false,
+                strata: true,
+            },
+            |_| {},
+        );
+        assert!(
+            playback.pending.is_none(),
+            "a ready load scheduled during Strata capture"
+        );
+
+        let _pass = playback.capture_active_session_slots().unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[ndms_session::Command::SetMute { track, value: true }],
+            )
+            .unwrap();
+        playback.update_graph_for_change(&ctx, &session, GraphChange::SessionGates);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let target = stamp(&session);
+        loop {
+            playback.tick(
+                &ctx,
+                &mut session,
+                &tempo,
+                16.0,
+                RecordingActivity {
+                    transport: true,
+                    strata: false,
+                },
+                |_| {},
+            );
+            assert!(playback.error.is_none(), "{:?}", playback.error);
+            if playback
+                .snapshot
+                .is_some_and(|snapshot| snapshot.stamp == target)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Session gates did not reach the callback"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(playback.snapshot.unwrap().hosted_insert_count, 0);
+        assert!(matches!(
+            playback.hosted_loads.entries[0].phase,
+            Phase::Ready(_)
+        ));
+    }
+
+    #[test]
+    fn folding_during_hosted_attach_keeps_the_pending_graph_and_held_note() {
+        let ctx = Context::default();
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "tracks": [{"type": 1, "instrument": {"kind": 0}, "devices": [{"builtinKind": 4}]}]
+            }))
+            .unwrap();
+        let mut app = Desktop::empty(None, Vec::new());
+        app.workspace = Some(Workspace::new(document.clone(), &ctx, false));
+        let session = &app.workspace.as_ref().unwrap().session;
+        let original = stamp(session);
+        let device = session
+            .device_id_at_track_index(0, DeviceKind::Audio, 0)
+            .unwrap();
+        app.playback.connect_recording_test_clock(session);
+        app.playback.play_recording_test_clock();
+        let stage_attach = |playback: &mut Playback, target| {
+            let output = playback.output.as_mut().unwrap();
+            let request = output.control().request_hosted_attach(target).unwrap();
+            let renderer = Renderer::prepare(&document, output.sample_rate()).unwrap();
+            let (sender, result) = mpsc::channel();
+            playback.pending = Some(GraphRequest {
+                result,
+                target,
+                destination: GraphDestination::Publish {
+                    beat: 0.0,
+                    change: GraphChange::Routing,
+                },
+                hosted_attach: Some(request),
+                _cancel: CancelPreparation(Arc::default()),
+            });
+            (
+                sender,
+                (
+                    target,
+                    Ok((
+                        PreparedGraph {
+                            renderer,
+                            workers: Vec::new(),
+                        },
+                        None,
+                    )),
+                ),
+            )
+        };
+        let (sender, prepared) = stage_attach(&mut app.playback, original);
+        let plugin = PluginId::Vst2(42);
+        app.playback.hosted_loads.entries.push(Entry {
+            binding: HostedBinding {
+                track: None,
+                slot: Some(0),
+                owner: HostedOwner::Master(0),
+                id: plugin,
+                state: None,
+                binary: None,
+            },
+            rate: 48_000,
+            frames: 64,
+            deadline: Instant::now() + LOAD_WAIT,
+            phase: Phase::Submitted(original),
+        });
+
+        let pitch = 60;
+        let held = 1u128 << pitch;
+        let playback = &mut app.playback;
+        let control = playback.output.as_mut().unwrap().control();
+        control
+            .enqueue_live_midi(
+                original,
+                &[LiveMidiEvent::new(MidiEvent {
+                    frame_offset: 0,
+                    track: 0,
+                    role: 0,
+                    channel: 0,
+                    kind: MidiEventKind::NoteOn {
+                        note_id: 1,
+                        pitch,
+                        velocity: 0.8,
+                    },
+                })],
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while control.pressed_pitches(original, 0) != held {
+            assert!(
+                Instant::now() < deadline,
+                "the live note never reached playback"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        for action in [
+            DesktopAction::Commands(vec![Command::SetDeviceFolded {
+                device,
+                folded: true,
+            }]),
+            DesktopAction::Undo,
+            DesktopAction::Redo,
+        ] {
+            app.dispatch(action, &ctx);
+            let target = stamp(&app.workspace.as_ref().unwrap().session);
+            let control = app.playback.output.as_mut().unwrap().control();
+            assert_eq!(
+                control.requested_stamp(),
+                target,
+                "fold must update the live graph immediately"
+            );
+            assert_eq!(control.pressed_pitches(target, 0), held);
+            assert!(
+                matches!(app.playback.hosted_loads.entries[0].phase, Phase::Submitted(at) if at == target)
+            );
+        }
+
+        sender.send(prepared).unwrap();
+        let workspace = app.workspace.as_ref().unwrap();
+        let target = stamp(&workspace.session);
+        app.playback
+            .poll_graph(&ctx, &workspace.session, &workspace.song.tempo, false);
+        assert_eq!(app.playback.error, None);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(event) = app.playback.recording_session_event() {
+                assert!(
+                    matches!(event.kind, ndms_realtime::SessionEventKind::GraphReplaced { next, .. } if next == target)
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "rebased attachment did not reach the callback"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let control = app.playback.output.as_mut().unwrap().control();
+        while control.pressed_pitches(target, 0) != held {
+            assert!(Instant::now() < deadline, "attachment lost the held note");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let (stale_sender, stale_graph) = stage_attach(&mut app.playback, target);
+        app.dispatch(
+            DesktopAction::Commands(vec![Command::SetDeviceParameter {
+                device,
+                index: 0,
+                value: -18.0,
+            }]),
+            &ctx,
+        );
+        assert!(
+            stale_sender.send(stale_graph).is_err(),
+            "a routing edit must supersede the old attachment"
+        );
+        let edited = stamp(&app.workspace.as_ref().unwrap().session);
+        super::super::tempo_recording_tests::await_clock(&mut app, &ctx, |snapshot| {
+            snapshot.stamp == edited
+        });
+    }
+
+    #[test]
+    fn master_load_actions_only_target_the_displayed_slot_and_plugin() {
+        let first = PluginId::Vst2(24);
+        let second = PluginId::Vst2(42);
+        let session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion": 39,
+                    "master": {"devices": [
+                        {"builtinKind": -1, "pluginId": first.to_string(), "bypassed": false},
+                        {"builtinKind": -1, "pluginId": second.to_string(), "bypassed": false}
+                    ]}
+                }))
+                .unwrap(),
+        );
+        let mut loads = Loads::default();
+        let mut senders = Vec::new();
+        for (slot, id) in [first, second].into_iter().enumerate() {
+            let (sender, receiver) = mpsc::channel();
+            senders.push(sender);
+            loads.entries.push(Entry {
+                binding: HostedBinding {
+                    track: None,
+                    slot: Some(slot),
+                    owner: HostedOwner::Master(slot),
+                    id,
+                    state: None,
+                    binary: None,
+                },
+                rate: 48_000,
+                frames: 64,
+                deadline: Instant::now() - LOAD_WAIT,
+                phase: Phase::Preparing(Launch {
+                    receiver,
+                    cancel: CancelPreparation(Arc::default()),
+                }),
+            });
+        }
+        let ctx = Context::default();
+        assert!(matches!(
+            loads.master_status(&session, 1, second),
+            Some(Status::TimedOut)
+        ));
+        loads.act(
+            &ctx,
+            &session,
+            HostedOwner::Master(1),
+            Some(first),
+            Action::GiveUp,
+        );
+        assert!(loads.master_status(&session, 1, first).is_none());
+        assert!(matches!(
+            loads.master_status(&session, 1, second),
+            Some(Status::TimedOut)
+        ));
+        loads.act(
+            &ctx,
+            &session,
+            HostedOwner::Master(1),
+            Some(second),
+            Action::GiveUp,
+        );
+        assert!(matches!(
+            loads.master_status(&session, 1, second),
+            Some(Status::Failed(_))
+        ));
+        assert!(matches!(
+            loads.master_status(&session, 0, first),
+            Some(Status::TimedOut)
+        ));
+    }
+
+    #[test]
+    fn pending_hosted_effect_is_dry_and_pending_instrument_is_silent() {
+        let notes = json!([{"startBeat":0,"lengthBeats":4,"active":true,
+            "notes":[{"pitch":60,"start":0,"length":2,"velocity":0.8}]}]);
+        let effect = PluginId::AppleLowPass;
+        let instrument = PluginId::Vst3(*b"NDMSTESTNOTEV3T1");
+        let original = json!({
+            "formatVersion":39,
+            "tracks":[
+                {"type":1, "instrument":{"kind":18}, "midiClips":notes.clone(),
+                 "devices":[{"builtinKind":-1,"pluginId":effect.to_string(),"bypassed":false}]},
+                {"type":1, "instrument":{"kind":-1,"pluginId":instrument.to_string(),
+                 "bypassed":false}, "midiClips":notes}
+            ]
+        });
+        let doc = ProjectDocument::new()
+            .with_manifest(original.clone())
+            .unwrap();
+        let session = ProjectSession::new(doc);
+        let saved = session.document().manifest().clone();
+        let mut playback = Playback::default();
+        let approvals = [
+            (0, DeviceKind::Audio, Some(0), effect),
+            (1, DeviceKind::Instrument, None, instrument),
+        ];
+        let mut inserts = Vec::new();
+        for (index, kind, slot, id) in approvals {
+            let track = session.track_id(index).unwrap();
+            let device = session.device_id(track, kind, 0).unwrap();
+            inserts.push(HostedBinding {
+                track: Some(index),
+                slot,
+                owner: HostedOwner::Track { track, device },
+                id,
+                state: None,
+                binary: None,
+            });
+        }
+        let plan = HostedPlan {
+            inserts: inserts.clone(),
+            custom: Default::default(),
+            policy: StreamingPolicy::Memory,
+            lookahead: None,
+        };
+        let mut pending_senders = Vec::new();
+        for binding in inserts {
+            let (sender, receiver) = mpsc::channel();
+            pending_senders.push(sender);
+            playback.hosted_loads.entries.push(Entry {
+                binding,
+                rate: 48_000,
+                frames: 64,
+                deadline: Instant::now() + LOAD_WAIT,
+                phase: Phase::Preparing(Launch {
+                    receiver,
+                    cancel: CancelPreparation(Arc::default()),
+                }),
+            });
+        }
+        let ctx = Context::default();
+        let plan = playback.hosted_loads.stage_graph(&session, plan, true);
+        let job = prepare_graph(
+            &ctx,
+            &session,
+            plan,
+            48_000,
+            Some(64),
+            Vec::new(),
+            GraphDestination::Publish {
+                beat: 0.0,
+                change: GraphChange::Replace,
+            },
+        )
+        .unwrap();
+        let (_, result) = job.result.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (mut rendered, _observer) = result.unwrap();
+        assert!(rendered.workers.is_empty());
+        let mut expected = original.clone();
+        expected["tracks"][0]["devices"] = json!([]);
+        expected["tracks"][1]["instrument"] = json!({"kind":-2});
+        let reference = ProjectDocument::new().with_manifest(expected).unwrap();
+        let dry = Renderer::prepare(&reference, 48_000)
+            .unwrap()
+            .render(1024, 128)
+            .unwrap();
+        let mut actual = Vec::new();
+        for _ in 0..8 {
+            let mut block = [[0.0; 2]; 128];
+            let mut tap = [[1.0; 2]; 128];
+            rendered
+                .renderer
+                .process_track_tap(&mut block, 1, &mut tap)
+                .unwrap();
+            assert_eq!(tap, [[0.0; 2]; 128]);
+            actual.extend(block);
+        }
+        assert!(dry.frames.iter().any(|frame| frame[0] != 0.0));
+        assert_eq!(actual, dry.frames);
+        assert_eq!(session.document().manifest(), &saved);
+    }
+}

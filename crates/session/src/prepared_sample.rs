@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 
 use crate::edit::{Candidate, object};
 use crate::{
-    ClipKind, Command, DeviceId, DeviceKind, SampleInstrumentKind, SessionError, SessionNote,
-    TrackId, TrackKind, device, rack_edit,
+    AudioImportTarget, ClipKind, Command, DeviceId, DeviceKind, SampleInstrumentKind, SessionError,
+    SessionNote, TrackId, TrackKind, device, rack_edit,
 };
 
 const SAMPLE_METADATA: &str = "ndmsPreparedSample";
@@ -91,6 +91,10 @@ impl InstrumentSample {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PreparedSampleTarget {
+    ImportedAudio {
+        target: AudioImportTarget,
+        name: String,
+    },
     Chamber {
         device: DeviceId,
     },
@@ -308,6 +312,9 @@ pub(crate) fn assign(
         ));
     }
     match target {
+        PreparedSampleTarget::ImportedAudio { target, name } => {
+            import_audio(candidate, target, asset, &name)
+        }
         PreparedSampleTarget::Chamber { device } => load_chamber(candidate, device, &asset, name),
         PreparedSampleTarget::SessionAudioSlot { track, scene, beat } => {
             crate::session_slots::add_prepared_audio(candidate, track, scene, asset, beat)?;
@@ -520,6 +527,46 @@ fn load_chamber(
     staged["state"] = json!(reference);
     *device::get_mut(candidate, position)? = staged;
     Ok(candidate.ids.0[position.track].id)
+}
+
+fn import_audio(
+    candidate: &mut Candidate<'_>,
+    target: AudioImportTarget,
+    asset: PreparedAudio,
+    name: &str,
+) -> Result<TrackId, SessionError> {
+    crate::edit::validate_name(name)?;
+    let info = asset.info();
+    let mut clip = json!({
+        "sample": asset.path(),
+        "sourceOffsetFrames": 0,
+        "lengthFrames": info.frames,
+        "gain": 1
+    });
+    candidate.document = Cow::Owned(candidate.document.with_prepared_audio_asset(asset)?);
+    match target {
+        AudioImportTarget::Arrangement { track, beat } => {
+            crate::edit::validate_position(beat)?;
+            clip["startBeat"] = json!(beat);
+            clip["active"] = json!(true);
+            clip["name"] = json!(name);
+            candidate.insert_clip(candidate.track_index(track)?, ClipKind::Audio, clip)?;
+            Ok(track)
+        }
+        AudioImportTarget::Session { track, scene, beat } => {
+            crate::edit::validate_position(beat)?;
+            crate::session_slots::insert_imported_audio(
+                candidate,
+                track,
+                scene,
+                beat,
+                clip,
+                Some(name),
+                (info.frames as u64, info.sample_rate),
+            )?;
+            Ok(track)
+        }
+    }
 }
 
 fn assign_top(
