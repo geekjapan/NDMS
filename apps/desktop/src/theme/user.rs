@@ -7,6 +7,7 @@ use std::{
     fs::File,
     io::{self, Read},
     path::Path,
+    sync::Arc,
 };
 
 use ndms_mcp::ThemeDraft;
@@ -25,8 +26,9 @@ const BUILT_IN_IDS: [&str; 4] = [
 
 #[derive(Default)]
 pub(crate) struct UserThemes {
-    pub(crate) choices: Vec<ThemeDraft>,
+    pub(crate) choices: Arc<[ThemeDraft]>,
     pub(crate) problems: Vec<(String, String)>,
+    pub(crate) shared_problems: Arc<[&'static str]>,
 }
 
 impl UserThemes {
@@ -37,11 +39,14 @@ impl UserThemes {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return catalog,
             Err(error) => {
                 catalog.problems.push(("Themes".into(), error.to_string()));
+                catalog.shared_problems = ["The Themes folder could not be read"].into();
                 return catalog;
             }
         };
         names.sort_unstable();
         let mut ids = BTreeSet::from(BUILT_IN_IDS.map(str::to_owned));
+        let mut choices = Vec::new();
+        let mut shared_problems = Vec::new();
         for name in names {
             if !Path::new(&name)
                 .extension()
@@ -49,17 +54,25 @@ impl UserThemes {
             {
                 continue;
             }
-            match open(&name).map_err(|e| e.to_string()).and_then(parse) {
-                Ok(theme) if ids.insert(theme.id().to_owned()) => catalog.choices.push(theme),
-                Ok(theme) => catalog.problems.push((
-                    label(&name.to_string_lossy()),
-                    format!("Theme ID {} is already in use", label(theme.id())),
-                )),
-                Err(reason) => catalog
-                    .problems
-                    .push((label(&name.to_string_lossy()), reason)),
-            }
+            let (reason, shared_reason) =
+                match open(&name).map_err(|e| e.to_string()).and_then(parse) {
+                    Ok(theme) if ids.insert(theme.id().to_owned()) => {
+                        choices.push(theme);
+                        continue;
+                    }
+                    Ok(theme) => (
+                        format!("Theme ID {} is already in use", label(theme.id())),
+                        "Theme ID is already in use",
+                    ),
+                    Err(reason) => (reason, "Theme file could not be read or validated"),
+                };
+            catalog
+                .problems
+                .push((label(&name.to_string_lossy()), reason));
+            shared_problems.push(shared_reason);
         }
+        catalog.choices = choices.into();
+        catalog.shared_problems = shared_problems.into();
         catalog
     }
 

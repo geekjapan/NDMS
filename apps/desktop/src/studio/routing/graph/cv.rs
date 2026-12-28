@@ -44,6 +44,28 @@ fn source_patch(from: Port) -> Option<Patch> {
     }))
 }
 
+pub(super) fn direct_parameter(
+    graph: &Graph,
+    session: &ProjectSession,
+    from: Port,
+    node: NodeId,
+    parameter: usize,
+) -> Option<Command> {
+    let Patch::From(source) = source_patch(from)? else {
+        return None;
+    };
+    let &device = graph.cv_devices.get(&node)?;
+    session
+        .cv_parameters(device)
+        .any(|(index, _)| index == parameter)
+        .then_some(Command::EditCv {
+            edit: CvEdit::Connect {
+                source,
+                target: CvParameter { device, parameter },
+            },
+        })
+}
+
 fn owner(track: Option<TrackId>) -> CvOwner {
     track.map_or(CvOwner::Master, |track| CvOwner::Track { track })
 }

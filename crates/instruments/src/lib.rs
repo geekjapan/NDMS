@@ -767,6 +767,7 @@ impl Instrument {
     }
 }
 
+pub use sampler::validate_geometry as validate_sampler_geometry;
 pub use sampler_program::{
     LoopMode as SamplerLoopMode, Playback as SamplerPlayback, Policy as SamplerSlicePolicy,
     Program as SamplerProgram,

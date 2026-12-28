@@ -84,13 +84,22 @@ use std::{
 use crate::{custom::CustomPrograms, effects::Effects, modulation::Modulation};
 use ndms_clip::Clip;
 pub use ndms_mixer::{
-    AutomationError, MixTarget, NodeId, PanLaw, compensation_delay_selftest,
+    Automation as MixerAutomation, AutomationError, MixTarget, NodeId, PanLaw,
+    compensation_delay_selftest,
     modulation::{
         Kind as CvModulatorKind, Modulator as CvModulator, SCOPE_CAPACITY, ScopeObserver,
         ScopeSample, ScopeTrace, ValueObserver, scope_trace,
     },
 };
 use ndms_mixer::{Mixer, MixerError};
+
+/// Decode a fader curve without preparing audio or opening project assets.
+pub fn prepare_mixer_automation(
+    manifest: &serde_json::Value,
+    target: MixTarget,
+) -> Result<MixerAutomation, RenderError> {
+    Ok(Mixer::prepare_track_automation(manifest, target)?)
+}
 
 /// Upper bound for authored Master volume and transient Master fader touches.
 pub const MAX_MASTER_VOLUME: f64 = 4.0;

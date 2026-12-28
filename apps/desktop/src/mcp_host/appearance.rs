@@ -7,8 +7,8 @@ use std::{
 
 use eframe::egui::{self, Context};
 use ndms_mcp::{
-    AppearanceLook, HostAction, HostRequest, HostRequestError, McpServer, ThemeAction, ThemeDraft,
-    ThemeReceipt, theme_template,
+    AppearanceAction, AppearanceLook, HostAction, HostRequest, HostRequestError, McpServer,
+    ThemeAction, ThemeDraft, ThemeReceipt, theme_template,
 };
 use ndms_session::Stamp;
 
@@ -28,6 +28,9 @@ impl Reviews {
     pub(super) fn controls(&mut self, ui: &mut egui::Ui, server: &mut McpServer) {
         if ui
             .checkbox(&mut self.share, "Share the current desktop appearance")
+            .on_hover_text(
+                "Includes the desktop's loaded themes and their color, font, and radius settings.",
+            )
             .changed()
             && !self.share
         {
@@ -52,9 +55,14 @@ impl Reviews {
     }
 
     pub(super) fn sync_view(&self, server: &mut McpServer, settings: &Settings) {
-        server.set_appearance_view(self.share.then(|| settings.mcp_appearance_view()));
-        server.set_theme_templates(
-            self.share.then(theme::templates),
+        server.set_desktop_appearance(
+            self.share.then(|| {
+                (
+                    settings.mcp_appearance_view(),
+                    theme::templates(),
+                    settings.mcp_user_theme_view(),
+                )
+            }),
             settings.mcp_preview_id().map(str::to_owned),
         );
     }
@@ -107,11 +115,15 @@ impl Reviews {
         }
         let (message, button) = match request.action() {
             HostAction::Appearance(action) => (
-                format!(
-                    "From {} to {}",
-                    AppearanceLook::from_classic(settings.current.classic).label(),
-                    action.look().label()
-                ),
+                match action {
+                    AppearanceAction::SetLook(look) => format!("Set the look to {}", look.label()),
+                    AppearanceAction::ApplyTheme(look) => {
+                        format!("Wear and store {}", look.label())
+                    }
+                    AppearanceAction::ApplyUserTheme(draft) => {
+                        format!("Wear and store {} ({})", name(draft), draft.id())
+                    }
+                },
                 "Apply appearance",
             ),
             HostAction::Theme(ThemeAction::TryOn(draft)) => {
@@ -177,9 +189,12 @@ fn approve(
     }
     match request.action() {
         HostAction::Appearance(_) => {
-            let _ = request.commit_appearance(stamp, |look| {
-                if settings.apply_mcp_look(ctx, look) {
-                    Ok(settings.mcp_appearance_view())
+            let _ = request.commit_desktop_appearance(stamp, |action| {
+                if settings.apply_mcp_appearance(ctx, action) {
+                    Ok((
+                        settings.mcp_appearance_view(),
+                        Some(settings.mcp_user_theme_view()),
+                    ))
                 } else {
                     Err(HostRequestError::Unavailable)
                 }

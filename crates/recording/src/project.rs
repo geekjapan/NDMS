@@ -2,14 +2,15 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Take and MIDI pass semantics follow Nota ea4778c2.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use ndms_midi::{ExpressionDimension, MidiEventKind};
 use ndms_project::ProjectDocument;
 use ndms_session::{
-    Command, ProjectSession, RecordedParameters, RecordedPass, SessionTakeFollow, SessionTakeKind,
-    SessionTakeMaterial, SessionTakePlan, Stamp,
+    AutomationBreakpoint, Command, MAX_BUILTIN_AUTOMATION_POINTS, ProjectSession,
+    RecordedParameters, RecordedPass, SessionTakeFollow, SessionTakeKind, SessionTakeMaterial,
+    SessionTakePlan, Stamp,
 };
 use ndms_transport::TempoMap;
 use serde_json::{Value, json};
@@ -53,6 +54,7 @@ impl Recording {
         let length = plan
             .clip_length(&timeline.map, stop)
             .ok_or(RecordingError::Empty)?;
+        let mut pass = RecordedPass::default();
         let (material, audible) = match plan.kind {
             SessionTakeKind::Audio => {
                 let [audio] = selected.audio.as_slice() else {
@@ -88,6 +90,15 @@ impl Recording {
                     capture_start: selected.capture_start,
                     audio: Vec::new(),
                 };
+                let automation =
+                    &session.document().manifest()["tracks"][plan.track_index]["automation"];
+                let written = self.place_midi_automation(
+                    &mut pass,
+                    plan.track_index,
+                    automation,
+                    std::slice::from_ref(&span),
+                    &timeline,
+                )?;
                 let first = span.capture_start;
                 let events = self
                     .event_range(first, first + frame_count)
@@ -103,14 +114,23 @@ impl Recording {
                         _ => None,
                     });
                 let mut clip = json!({"notes":[]});
-                let placement =
+                let mut placement =
                     fold_midi(&mut MidiFold::default(), events, &span, &timeline, false);
+                placement
+                    .controllers
+                    .retain(|&(_, controller), _| !written.contains(&controller));
                 let audible = !placement.notes.is_empty();
                 placement.add_to_clip(&mut clip, 0.0, &timeline, None)?;
                 (SessionTakeMaterial::Midi { clip }, audible)
             }
         };
-        let stamp = session.commit_session_take_lane(plan, length, material, previous_landing)?;
+        let stamp = session.commit_session_take_lane_with_automation(
+            plan,
+            length,
+            material,
+            previous_landing,
+            &pass,
+        )?;
         Ok((stamp, if audible { plan.follow } else { None }))
     }
 
@@ -122,19 +142,25 @@ impl Recording {
         expected: Stamp,
         destination: &Path,
     ) -> Result<ProjectDocument, RecordingError> {
-        self.commit_with_opening_tempo(session, expected, destination)
+        self.save_for_adoption(session, expected, destination)
             .map(|(document, _)| document)
     }
 
-    /// Return the live opening tempo separately so adoption can validate and undo the pass.
+    /// For additive takes only. Use save_for_adoption for replacements and parameter or CC edits.
     pub fn commit_with_opening_tempo(
         &self,
         session: &ProjectSession,
         expected: Stamp,
         destination: &Path,
     ) -> Result<(ProjectDocument, Option<f64>), RecordingError> {
-        self.save_for_adoption(session, expected, destination)
-            .map(|(document, pass)| (document, pass.opening_bpm))
+        let (candidate, pass) = self.prepare_for_adoption(session, expected)?;
+        if pass.requires_full_adoption() {
+            return Err(RecordingError::RequiresFullAdoption);
+        }
+        Ok((
+            ndms_storage::save_as(&candidate, destination)?,
+            pass.opening_bpm,
+        ))
     }
 
     /// Retain the span edits needed to adopt a Session pass over an existing arrangement.
@@ -200,13 +226,18 @@ impl Recording {
             Some(parameters) => RecordedPass::with_parameters(parameters.clone()),
             None => RecordedPass::new(opening_bpm),
         };
-        let input = self.place_midi(array(&mut manifest["tracks"])?, selected, &timeline)?;
+        let input = self.place_midi(
+            array(&mut manifest["tracks"])?,
+            selected,
+            &timeline,
+            &mut pass,
+        )?;
         if self.config.session_slots {
             // Retained audio follows the final render clock. Only Undo uses the opening clock.
             let base = document.with_session_manifest(manifest.clone())?;
             self.place_session(&mut pass, selected, &timeline, &base, &input)?;
-            pass.apply_to(&mut manifest)?;
         }
+        pass.apply_to(&mut manifest)?;
         self.place_audio(array(&mut manifest["tracks"])?, selected, &timeline)?;
         if parameters.is_none() && &manifest == document.manifest() {
             return Err(RecordingError::Empty);
@@ -329,11 +360,139 @@ impl Recording {
         Ok(())
     }
 
+    fn place_midi_automation(
+        &self,
+        pass: &mut RecordedPass,
+        track: usize,
+        automation: &Value,
+        takes: &[Take],
+        timeline: &Timeline,
+    ) -> Result<BTreeSet<u8>, RecordingError> {
+        let mut lanes = BTreeMap::new();
+        let priority = |lane: &Value| {
+            (
+                lane["points"]
+                    .as_array()
+                    .is_some_and(|points| !points.is_empty()),
+                lane["suppressRead"] != true,
+            )
+        };
+        for (index, lane) in automation.as_array().into_iter().flatten().enumerate() {
+            if lane["target"].as_u64() != Some(7) {
+                continue;
+            }
+            let Some(controller) = lane["paramIndex"]
+                .as_u64()
+                .and_then(|number| u8::try_from(number).ok())
+                .filter(|number| !matches!(number, 6 | 38 | 96..=101 | 120..=127 | 130..))
+            else {
+                continue;
+            };
+            // Empty and suppressed duplicates can coexist with the lane that plays.
+            let chosen = lanes.entry(controller).or_insert(index);
+            if priority(lane) > priority(&automation[*chosen]) {
+                *chosen = index;
+            }
+        }
+        if lanes.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let mut sweeps = BTreeMap::<u8, ControllerSweep>::new();
+        for take in takes {
+            let start = take.capture_start;
+            let end = start + take.frame_count;
+            let mut moves: BTreeMap<u8, BTreeMap<u64, f64>> = sweeps
+                .iter()
+                .map(|(&controller, sweep)| {
+                    (controller, BTreeMap::from([(take.start_frame, sweep.held)]))
+                })
+                .collect();
+            for event in self.event_range(start, end) {
+                if let Event::Midi {
+                    frame,
+                    pickup_frames: None,
+                    event,
+                } = *event
+                    && event.track == track
+                    && let Some((controller, value)) = controller_value(event.kind)
+                    && lanes.contains_key(&controller)
+                {
+                    moves
+                        .entry(controller)
+                        .or_default()
+                        .insert(take.start_frame + (frame - start), value);
+                }
+            }
+            for (controller, moves) in moves {
+                sweeps
+                    .entry(controller)
+                    .or_default()
+                    .overdub(moves, take.start_frame + take.frame_count);
+            }
+        }
+
+        let mut written = BTreeSet::new();
+        for (controller, sweep) in sweeps {
+            let mut samples: Vec<AutomationBreakpoint> = Vec::new();
+            let mut previous = None;
+            let push = |samples: &mut Vec<AutomationBreakpoint>, frame, value| {
+                let beat = timeline.beat(frame);
+                let point = AutomationBreakpoint {
+                    beat,
+                    value,
+                    curve: 0.0,
+                };
+                if let Some(last) = samples.last_mut().filter(|last| last.beat == beat) {
+                    *last = point;
+                } else {
+                    samples.push(point);
+                }
+                if samples.len() > MAX_BUILTIN_AUTOMATION_POINTS {
+                    AutomationBreakpoint::simplify_recording(
+                        samples,
+                        MAX_BUILTIN_AUTOMATION_POINTS,
+                    );
+                }
+            };
+            let mut finish = |samples: &mut Vec<_>, end, value| -> Result<(), RecordingError> {
+                push(samples, end, value);
+                pass.overdub_midi_controller(track, automation, lanes[&controller], samples)?;
+                samples.clear();
+                Ok(())
+            };
+            for (frame, value) in sweep.moves {
+                let Some(value) = value else {
+                    if let Some((_, value)) = previous.take() {
+                        finish(&mut samples, frame - 1, value)?;
+                    }
+                    continue;
+                };
+                if let Some((last_frame, last_value)) = previous {
+                    if last_value == value {
+                        continue;
+                    }
+                    if frame > last_frame + 1 {
+                        // Hold the previous value until the next wire movement.
+                        push(&mut samples, frame - 1, last_value);
+                    }
+                }
+                push(&mut samples, frame, value);
+                previous = Some((frame, value));
+            }
+            if let Some((_, value)) = previous {
+                finish(&mut samples, u64::MAX, value)?;
+            }
+            written.insert(controller);
+        }
+        Ok(written)
+    }
+
     fn place_midi(
         &self,
         tracks: &mut [Value],
         selected: &Take,
         timeline: &Timeline,
+        pass: &mut RecordedPass,
     ) -> Result<BTreeMap<usize, Vec<MidiPlacement>>, RecordingError> {
         let mut input = BTreeMap::new();
         let midi_takes;
@@ -384,6 +543,13 @@ impl Recording {
         }
         for route in &self.config.midi {
             let track = track_as(tracks, route.track, 1)?;
+            let written = self.place_midi_automation(
+                pass,
+                route.track,
+                &track["automation"],
+                takes,
+                timeline,
+            )?;
             let cue = timeline.beat(if self.config.project_loop.is_some() {
                 self.config.begin()
             } else {
@@ -414,18 +580,9 @@ impl Recording {
                 let mut placement =
                     fold_midi(&mut fold, midi, take, timeline, index + 1 < takes.len());
                 if index >= first {
-                    // A track-level automation lane has priority over the matching clip controller.
-                    if let Some(lanes) = track["automation"].as_array() {
-                        placement.controllers.retain(|&(_, control), _| {
-                            !lanes.iter().any(|lane| {
-                                lane["target"].as_u64() == Some(7)
-                                    && lane["paramIndex"].as_u64() == Some(u64::from(control))
-                                    && lane["points"]
-                                        .as_array()
-                                        .is_some_and(|points| !points.is_empty())
-                            })
-                        });
-                    }
+                    placement
+                        .controllers
+                        .retain(|&(_, controller), _| !written.contains(&controller));
                     messages.push(placement);
                 }
             }
@@ -911,6 +1068,48 @@ struct MidiFold {
     articulation: [Option<u16>; 16],
 }
 
+#[derive(Default)]
+struct ControllerSweep {
+    // None marks the first unvisited frame after a written span.
+    moves: BTreeMap<u64, Option<f64>>,
+    held: f64,
+}
+
+impl ControllerSweep {
+    fn overdub(&mut self, moves: BTreeMap<u64, f64>, end: u64) {
+        let (&start, _) = moves.first_key_value().expect("controller movement");
+        self.held = *moves.last_key_value().expect("controller movement").1;
+        // A partial lap replaces only the frames it visited; resume the older sweep after it.
+        let mut replaced = self.moves.split_off(&start);
+        if let Some(after) = end.checked_add(1) {
+            let mut tail = replaced.split_off(&after);
+            let resume = replaced
+                .last_key_value()
+                .or_else(|| self.moves.last_key_value())
+                .and_then(|(_, value)| *value);
+            tail.entry(after).or_insert(resume);
+            self.moves.extend(tail);
+        }
+        self.moves
+            .extend(moves.into_iter().map(|(frame, value)| (frame, Some(value))));
+    }
+}
+
+fn controller_value(event: MidiEventKind) -> Option<(u8, f64)> {
+    match event {
+        MidiEventKind::ControlChange {
+            controller: 6 | 38 | 96..=101 | 120..=127,
+            ..
+        } => None,
+        MidiEventKind::ControlChange { controller, value } => {
+            Some((controller, f64::from(value) / 127.0))
+        }
+        MidiEventKind::ChannelPressure { value } => Some((129, f64::from(value) / 127.0)),
+        MidiEventKind::PitchBend { value } => Some((128, (f64::from(value) - 8192.0) / 8192.0)),
+        _ => None,
+    }
+}
+
 fn fold_midi(
     state: &mut MidiFold,
     events: impl Iterator<Item = (i128, u8, MidiEventKind)>,
@@ -968,13 +1167,6 @@ fn fold_midi(
             },
             event => event,
         };
-        let mut controller = |number, value| {
-            placement
-                .controllers
-                .entry((channel, number))
-                .or_default()
-                .insert(frame, value);
-        };
         match event {
             MidiEventKind::NoteOn { note_id, pitch, velocity } => {
                 let key = (channel, pitch, note_id);
@@ -1016,10 +1208,11 @@ fn fold_midi(
                     }
                 }
             }
-            MidiEventKind::ControlChange { controller: 6 | 38 | 96..=101 | 120..=127, .. } => {}
-            MidiEventKind::ControlChange { controller: ctl, value } => controller(ctl, f64::from(value) / 127.0),
-            MidiEventKind::ChannelPressure { value } => controller(129, f64::from(value) / 127.0),
-            MidiEventKind::PitchBend { value } => controller(128, (f64::from(value) - 8192.0) / 8192.0),
+            MidiEventKind::ControlChange { .. } | MidiEventKind::ChannelPressure { .. } | MidiEventKind::PitchBend { .. } => {
+                if let Some((number, value)) = controller_value(event) {
+                    placement.controllers.entry((channel, number)).or_default().insert(frame, value);
+                }
+            }
             MidiEventKind::ProgramChange { program } => placement.events.push(json!({
                 "beat": beat(frame) - start_beat, "channel": channel + 1, "program": program
             })),

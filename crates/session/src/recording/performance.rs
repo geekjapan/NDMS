@@ -9,9 +9,9 @@ use serde_json::{Value, json};
 
 use super::{validate_midi_clip, validate_recorded_audio};
 use crate::SessionMedia;
-use crate::edit::validate_span;
+use crate::edit::{validate_position, validate_span};
 use crate::identity::{ClipIdentity, Identities, items};
-use crate::{ClipKind, SessionError};
+use crate::{AutomationBreakpoint, ClipKind, SessionError, section_edit::overdub_automation};
 
 /// Prepared on the recording worker. Only unmodified clips inherit session identities.
 #[derive(Default)]
@@ -19,6 +19,12 @@ pub struct RecordedPass {
     pub opening_bpm: Option<f64>,
     pub(crate) parameters: Option<crate::RecordedParameters>,
     tracks: BTreeMap<usize, TrackPass>,
+    midi_automation: BTreeMap<usize, MidiAutomationPass>,
+}
+
+struct MidiAutomationPass {
+    original: Value,
+    recorded: Value,
 }
 
 struct TrackPass {
@@ -63,6 +69,19 @@ impl RecordedPass {
         }
     }
 
+    /// The tempo-only adoption API can recover appended clips, but not replacements or lane edits.
+    pub fn requires_full_adoption(&self) -> bool {
+        self.parameters.is_some()
+            || !self.midi_automation.is_empty()
+            || self.tracks.values().any(|track| {
+                let count = items(&track.original[track.kind.field()]).len();
+                track.clips.len() < count
+                    || track.clips.iter().take(count).enumerate().any(|(i, (_, origin))| {
+                        !matches!(origin, Origin::Original(index) if *index == i)
+                    })
+            })
+    }
+
     pub fn new(opening_bpm: Option<f64>) -> Self {
         Self {
             opening_bpm,
@@ -75,6 +94,50 @@ impl RecordedPass {
             parameters: Some(parameters),
             ..Self::default()
         }
+    }
+
+    /// Add a latched controller sweep to an existing track lane for this take.
+    pub fn overdub_midi_controller(
+        &mut self,
+        track: usize,
+        automation: &Value,
+        lane: usize,
+        samples: &[AutomationBreakpoint],
+    ) -> Result<(), SessionError> {
+        let original = &automation[lane];
+        let controller = original["paramIndex"]
+            .as_u64()
+            .filter(|&number| number < 130 && !matches!(number, 6 | 38 | 96..=101 | 120..=127));
+        if original["target"].as_u64() != Some(7) || controller.is_none() {
+            return Err(SessionError::InvalidEdit("invalid MIDI automation lane"));
+        }
+        let min = if controller == Some(128) { -1.0 } else { 0.0 };
+        if samples.is_empty()
+            || samples.windows(2).any(|pair| pair[0].beat >= pair[1].beat)
+            || samples.iter().any(|sample| {
+                !(min..=1.0).contains(&sample.value) || !(-1.0..=1.0).contains(&sample.curve)
+            })
+        {
+            return Err(SessionError::InvalidEdit("invalid MIDI automation samples"));
+        }
+        for sample in samples {
+            validate_position(sample.beat)?;
+        }
+        let pass = self
+            .midi_automation
+            .entry(track)
+            .or_insert_with(|| MidiAutomationPass {
+                original: automation.clone(),
+                recorded: automation.clone(),
+            });
+        if pass.original != *automation {
+            return Err(SessionError::SavedDocumentMismatch);
+        }
+        overdub_automation(&mut pass.recorded[lane]["points"], samples, 0.0)?;
+        if original["suppressRead"] == true {
+            pass.recorded[lane]["suppressRead"] = json!(false);
+        }
+        Ok(())
     }
 
     pub fn overwrite(
@@ -168,6 +231,23 @@ impl RecordedPass {
             manifest["tracks"][index][pass.kind.field()] =
                 Value::Array(pass.clips.iter().map(|(clip, _)| clip.clone()).collect());
         }
+        for &index in self.midi_automation.keys() {
+            self.apply_midi_automation_to_track(manifest, index)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_midi_automation_to_track(
+        &self,
+        manifest: &mut Value,
+        index: usize,
+    ) -> Result<(), SessionError> {
+        if let Some(pass) = self.midi_automation.get(&index) {
+            if manifest["tracks"][index]["automation"] != pass.original {
+                return Err(SessionError::SavedDocumentMismatch);
+            }
+            manifest["tracks"][index]["automation"] = pass.recorded.clone();
+        }
         Ok(())
     }
 
@@ -188,7 +268,7 @@ impl RecordedPass {
         saved: &ProjectDocument,
         ids: &mut Identities,
     ) -> Result<ProjectDocument, SessionError> {
-        if self.tracks.is_empty() {
+        if self.tracks.is_empty() && self.midi_automation.is_empty() {
             return Ok(before.clone());
         }
         let mut manifest = before.manifest().clone();

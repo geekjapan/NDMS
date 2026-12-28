@@ -310,6 +310,72 @@ pub struct Sampler {
     pedal: bool,
 }
 
+struct Geometry {
+    start: f64,
+    end: f64,
+    loop_start: f64,
+    loop_end: f64,
+    loop_mode: LoopMode,
+}
+
+impl Geometry {
+    fn read(
+        frames: usize,
+        [start, end, loop_start, loop_end, loop_mode]: [f32; 5],
+    ) -> Result<Self, InstrumentError> {
+        let frames = frames as f64;
+        let start = f64::from(start) * frames;
+        let mut end = f64::from(end) * frames;
+        if end <= start + 1.0 {
+            end = (start + 1.0).min(frames);
+        }
+        let loop_start = (f64::from(loop_start) * frames).clamp(start, end);
+        let mut loop_end = (f64::from(loop_end) * frames).clamp(start, end);
+        if loop_end <= loop_start + 1.0 {
+            loop_end = (loop_start + 1.0).min(end);
+        }
+        let loop_mode = LoopMode::from_index(steps(loop_mode, 2.0) as u32)?;
+        if loop_mode != LoopMode::Off && frames > 0.0 && loop_end <= loop_start {
+            return Err(InstrumentError::Invalid("empty sampler loop"));
+        }
+        Ok(Self {
+            start,
+            end,
+            loop_start,
+            loop_end,
+            loop_mode,
+        })
+    }
+}
+
+/// Validate normalized geometry. `None` means a sample exists with an unknown frame count.
+pub fn validate_geometry(frames: Option<usize>, controls: [f32; 5]) -> Result<(), InstrumentError> {
+    if controls.iter().any(|value| !(0.0..=1.0).contains(value)) {
+        return Err(InstrumentError::Invalid(
+            "sampler geometry controls must be normalized",
+        ));
+    }
+    if let Some(frames) = frames {
+        return Geometry::read(frames, controls).map(|_| ());
+    }
+
+    let [start, end, loop_start, _, loop_mode] = controls;
+    if steps(loop_mode, 2.0) == 0 {
+        return Ok(());
+    }
+    if start == 1.0 || loop_start == 1.0 {
+        return Err(InstrumentError::Invalid("empty sampler loop"));
+    }
+
+    // Playback extends a short region and loop by up to one frame.
+    if loop_start <= start || loop_start < end {
+        return Ok(());
+    }
+    Err(InstrumentError::Invalid(
+        "sampler loop requires owner-shared sample metadata",
+    ))
+}
+
 impl Sampler {
     fn loudest_voice(&self) -> Option<&Voice> {
         let mut strongest: Option<&Voice> = None;
@@ -352,21 +418,22 @@ impl Sampler {
             .clamp(0, 127) as f64;
         let (program, values) = read_program(sampler, state, sample.is_some())?;
         let params = Params::read(values);
-        let frames = sample.as_ref().map_or(0, |audio| audio.frames.len()) as f64;
-        let start = f64::from(params.start) * frames;
-        let mut end = f64::from(params.end) * frames;
-        if end <= start + 1.0 {
-            end = (start + 1.0).min(frames);
-        }
-        let loop_start = (f64::from(params.loopstart) * frames).clamp(start, end);
-        let mut loop_end = (f64::from(params.loopend) * frames).clamp(start, end);
-        if loop_end <= loop_start + 1.0 {
-            loop_end = (loop_start + 1.0).min(end);
-        }
-        let loop_mode = LoopMode::from_index(steps(params.loopmode, 2.0) as u32)?;
-        if loop_mode != LoopMode::Off && frames > 0.0 && loop_end <= loop_start {
-            return Err(InstrumentError::Invalid("empty sampler loop"));
-        }
+        let Geometry {
+            start,
+            end,
+            loop_start,
+            loop_end,
+            loop_mode,
+        } = Geometry::read(
+            sample.as_ref().map_or(0, |audio| audio.frames.len()),
+            [
+                params.start,
+                params.end,
+                params.loopstart,
+                params.loopend,
+                params.loopmode,
+            ],
+        )?;
         let crossfade =
             (f64::from(params.loopxfade) * 0.2 * sample_rate).min((loop_end - loop_start) * 0.5);
         let gain = params.volume

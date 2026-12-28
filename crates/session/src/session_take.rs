@@ -6,7 +6,7 @@ use std::{borrow::Cow, path::Path};
 use ndms_transport::{MeterMap, TempoMap};
 use serde_json::{Value, json};
 
-use crate::{ProjectSession, SessionError, Stamp, TrackId};
+use crate::{ProjectSession, RecordedPass, SessionError, Stamp, TrackId};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionTakeKind {
@@ -227,6 +227,24 @@ impl ProjectSession {
         material: SessionTakeMaterial<'_>,
         previous_landing: Option<Stamp>,
     ) -> Result<Stamp, SessionError> {
+        self.commit_session_take_lane_with_automation(
+            plan,
+            length,
+            material,
+            previous_landing,
+            &RecordedPass::default(),
+        )
+    }
+
+    /// Land the slot and any MIDI controller automation from its capture together.
+    pub fn commit_session_take_lane_with_automation(
+        &mut self,
+        plan: &SessionTakePlan,
+        length: f64,
+        material: SessionTakeMaterial<'_>,
+        previous_landing: Option<Stamp>,
+        pass: &RecordedPass,
+    ) -> Result<Stamp, SessionError> {
         self.check_stamp(plan.stamp)?;
         if previous_landing.is_some_and(|stamp| stamp != self.stamp() || !self.can_undo()) {
             return Err(SessionError::InvalidEdit("Session take history changed"));
@@ -261,6 +279,7 @@ impl ProjectSession {
                         candidate.document = Cow::Owned(approved);
                     }
                     (SessionTakeKind::Midi, SessionTakeMaterial::Midi { clip }) => {
+                        pass.apply_midi_automation_to_track(&mut candidate.manifest, track)?;
                         for key in ["notes", "controllers", "events"] {
                             if let Some(rows) = clip.get(key) {
                                 slot[key] = rows.clone();

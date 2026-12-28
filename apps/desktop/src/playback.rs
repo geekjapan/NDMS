@@ -3121,6 +3121,10 @@ impl Playback {
                     }
                 }
             }
+            StudioPlayback::ToggleSlot { track, scene } => {
+                start_on_submit = true;
+                control.toggle_slot(expected, map_track(track)?, scene)
+            }
             StudioPlayback::CancelScene(scene) => control.cancel_scene_if_pending(expected, scene),
             StudioPlayback::CancelSlot { track, scene } => {
                 control.cancel_slot_if_pending(expected, map_track(track)?, scene)
@@ -3527,7 +3531,8 @@ fn poll_studio(
                             SessionOutcome::Queued { .. }
                         ) | (
                             StudioPlayback::LaunchSlot { .. }
-                                | StudioPlayback::LaunchSlotWithVelocity { .. },
+                                | StudioPlayback::LaunchSlotWithVelocity { .. }
+                                | StudioPlayback::ToggleSlot { .. },
                             SessionOutcome::SlotQueued { .. }
                                 | SessionOutcome::SlotGroupQueued { .. }
                         )

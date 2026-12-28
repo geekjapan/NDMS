@@ -9,8 +9,7 @@ use std::time::{Duration, Instant};
 
 use super::abi::Buffer;
 use super::session::{
-    CALL_TIMEOUT, Channel, Device, FAILED, LATENCIES, OutputReady, RATE, RESET, RESYNC, Route,
-    Session,
+    CALL_TIMEOUT, Channel, Device, FAILED, LATENCIES, OutputReady, RATE, RESET, Route, Session,
 };
 
 struct MockLane {
@@ -340,7 +339,7 @@ fn failed_start_and_disabled_route_do_not_dispatch_stale_render() {
 
 #[test]
 fn generation_faults_silence_both_halves_and_freeze_callbacks() {
-    for fault in [RESET, RESYNC, LATENCIES, RATE, FAILED] {
+    for fault in [RESET, LATENCIES, RATE, FAILED] {
         let route = Route::new();
         route.allow_messages(true);
         let mut session = Session::new(Mock::new(), &route);
@@ -371,7 +370,6 @@ fn generation_faults_silence_both_halves_and_freeze_callbacks() {
         assert_eq!(route.faults(), 0);
         match fault {
             RESET => assert_eq!(route.message(3, 0), 1),
-            RESYNC => assert_eq!(route.message(5, 0), 1),
             LATENCIES => assert_eq!(route.message(6, 0), 1),
             RATE => route.rate_changed(96_000.0),
             FAILED => route.check_watchdog(observed + CALL_TIMEOUT, false),
@@ -413,7 +411,7 @@ fn driver_messages_respect_the_generation_and_quarantine() {
     assert_eq!(route.message(15, 0), 1);
     assert_eq!(route.message(6, 0), 1);
     route.rate_changed(96_000.0);
-    assert_eq!(route.faults(), RESET | RESYNC | LATENCIES | RATE);
+    assert_eq!(route.faults(), RESET | LATENCIES | RATE);
     assert!(route.take_reset());
     route.disable();
     assert_eq!(route.message(3, 0), 0);
@@ -423,4 +421,42 @@ fn driver_messages_respect_the_generation_and_quarantine() {
     route.reset();
     assert_eq!(route.faults(), 0);
     session.shutdown().unwrap();
+}
+
+#[test]
+fn asio_dropout_reports_count_without_interrupting_output_and_reset_on_reconnect() {
+    let route = Route::new();
+    route.allow_messages(true);
+    let mut session = Session::new(Mock::new(), &route);
+    session.prepare(None, 0, 0).unwrap();
+    assert_eq!(route.message(5, 0), 1);
+    assert_eq!(route.xrun_count(), 0);
+    session
+        .start(Box::new(|_, _, output| output.fill(0.5)))
+        .unwrap();
+
+    assert_eq!(route.message(1, 5), 1);
+    assert_eq!(route.message(1, 15), 1);
+    assert_eq!(route.xrun_count(), 0);
+    for selector in [5, 15, 15] {
+        assert_eq!(route.message(selector, 0), 1);
+    }
+    assert_eq!(route.xrun_count(), 3);
+    assert_eq!(route.faults(), 0);
+    route.switch(0, || None);
+    assert!(session.device.wire(0, 0).iter().any(|&byte| byte != 0));
+
+    session.shutdown().unwrap();
+    assert_eq!(route.message(15, 0), 0);
+    assert_eq!(route.xrun_count(), 3);
+    route.reset();
+
+    route.allow_messages(true);
+    let mut next = Session::new(Mock::new(), &route);
+    next.prepare(Some(48_000), 0, 0).unwrap();
+    next.start(Box::new(|_, _, _| {})).unwrap();
+    assert_eq!(route.xrun_count(), 0);
+    assert_eq!(route.message(15, 0), 1);
+    assert_eq!(route.xrun_count(), 1);
+    next.shutdown().unwrap();
 }

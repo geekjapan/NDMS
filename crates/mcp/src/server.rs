@@ -491,6 +491,31 @@ impl McpServer {
             .set_appearance_view(view);
     }
 
+    /// Publish an opted-in desktop appearance and its already loaded themes together.
+    pub fn set_desktop_appearance(
+        &mut self,
+        view: Option<(
+            crate::AppearanceView,
+            Arc<crate::ThemeTemplates>,
+            crate::UserThemeView,
+        )>,
+        preview: Option<String>,
+    ) {
+        let mut catalogs = self.catalogs.lock().expect("MCP catalog lock");
+        let host = &mut catalogs.host;
+        if let Some((appearance, templates, user_themes)) =
+            view.filter(|_| self.toolsets.includes("settings"))
+        {
+            host.set_appearance_view(Some(appearance));
+            host.set_theme_templates(Some(templates));
+            host.user_theme_view = Some(user_themes);
+        } else {
+            host.set_appearance_view(None);
+            host.set_theme_templates(None);
+        }
+        host.set_theme_preview(preview);
+    }
+
     /// Capture the already shared, built-in appearance view for an approved local script.
     pub fn script_appearance_publication(&self) -> Option<crate::ThemeReadPublication> {
         self.has_toolset("settings")

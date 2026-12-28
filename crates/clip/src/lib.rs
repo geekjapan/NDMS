@@ -28,7 +28,7 @@ use warp::{WarpPlayback, WarpSource};
 
 pub use pages::{ClipPages, PAGE_FRAMES, PageObserver, PageRequest, PageStats, PageWindow};
 pub use tempo::ClipTempo;
-pub use warp::{WarpActivation, WarpCache, WarpPcm, WarpRequest, WarpWork};
+pub use warp::{WarpActivation, WarpCache, WarpPcm, WarpRequest, WarpWork, warp_window_markers};
 
 const MAX_EXACT_FRAME: f64 = (1_u64 << 53) as f64;
 

@@ -370,7 +370,7 @@ fn trim_audio(
     set_number(edit.clip_mut(pos)?, "startBeat", start, 0.)
 }
 
-fn source_region(clip: &Value, available: u64) -> Result<(f64, u64), SessionError> {
+pub(crate) fn source_region(clip: &Value, available: u64) -> Result<(f64, u64), SessionError> {
     let offset = beat(clip, "sourceOffsetFrames", 0.)?;
     let length = match &clip["lengthFrames"] {
         Value::Null => 0,

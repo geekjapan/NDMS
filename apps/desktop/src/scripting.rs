@@ -1080,13 +1080,7 @@ impl ScriptPanel {
                     .max_height(152.0)
                     .show(ui, |ui| {
                         ui.set_min_height(92.0);
-                        code_editor::review(
-                            ui,
-                            &source[start..end],
-                            first_line,
-                            error_line,
-                            reveal,
-                        );
+                        code_editor::review(ui, source, start..end, first_line, error_line, reveal);
                     });
             });
             let enabled = review.bundle.enabled()

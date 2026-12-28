@@ -13,6 +13,38 @@ use serde_json::Value;
 use super::{Card, Chain, array, builtin_kind, midi_kind};
 use crate::{mixer, theme};
 
+type CvControl = (usize, egui::Rect);
+
+pub(super) fn capture_cv_control(ui: &mut Ui, draw: impl FnOnce(&mut Ui)) -> Option<CvControl> {
+    let key = egui::Id::new("modular-cv-control");
+    ui.data_mut(|data| data.insert_temp(key, None::<CvControl>));
+    draw(ui);
+    ui.data_mut(|data| data.remove_temp::<Option<CvControl>>(key).flatten())
+}
+
+pub(super) fn cv_control(ui: &Ui, response: &egui::Response, index: usize) {
+    cv_control_region(ui, response, index, response.rect);
+}
+
+pub(super) fn cv_control_region(
+    ui: &Ui,
+    response: &egui::Response,
+    index: usize,
+    region: egui::Rect,
+) {
+    let rect = region
+        .intersect(response.interact_rect)
+        .intersect(ui.clip_rect());
+    if response.enabled() && response.contains_pointer() && ui.rect_contains_pointer(rect) {
+        let key = egui::Id::new("modular-cv-control");
+        ui.data_mut(|data| {
+            if data.get_temp::<Option<CvControl>>(key).is_some() {
+                data.insert_temp(key, Some((index, rect)));
+            }
+        });
+    }
+}
+
 pub(super) struct Parameter {
     pub(super) index: usize,
     name: Cow<'static, str>,
@@ -63,7 +95,7 @@ impl Parameter {
         };
         ui.push_id(self.index, |ui| {
             ui.horizontal_wrapped(|ui| {
-                let (value, response, touch) = match self.control {
+                let (value, response, touch, label_response) = match self.control {
                     Control::Number { integral } => {
                         let control = mixer::number_response_with_touch(
                             ui,
@@ -77,9 +109,10 @@ impl Parameter {
                             if integral { 0 } else { 3 },
                             &self.name,
                         );
-                        ui.add(egui::Label::new(theme::secondary(label.as_ref())).truncate())
+                        let label = ui
+                            .add(egui::Label::new(theme::secondary(label.as_ref())).truncate())
                             .on_hover_text(label.as_ref());
-                        control
+                        (control.0, control.1, control.2, Some(label))
                     }
                     Control::Toggle => {
                         let mut checked = self.value >= 0.5;
@@ -87,6 +120,7 @@ impl Parameter {
                         (
                             response.changed().then_some(f64::from(checked)),
                             response,
+                            None,
                             None,
                         )
                     }
@@ -104,9 +138,14 @@ impl Parameter {
                             (selected != current).then_some(selected as f64),
                             response.labelled_by(label.id),
                             None,
+                            Some(label),
                         )
                     }
                 };
+                cv_control(ui, &response, self.index);
+                if let Some(label) = &label_response {
+                    cv_control(ui, label, self.index);
+                }
                 if let Some((card, chain, eligible)) = automation
                     && self.snapshot
                 {

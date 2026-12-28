@@ -8,8 +8,8 @@ use std::{
 use ndms_media::Audio;
 use ndms_project::PreparedAudio;
 use ndms_session::{
-    DeviceId, DeviceKind, EditPreview, PreparedSampleAssignment, PreparedSampleTarget,
-    ProjectSession, SampleInstrumentKind, Stamp, TrackId,
+    DeviceId, DeviceKind, EditPreview, PreparedSampleAssignment, PreparedSampleInfo,
+    PreparedSampleTarget, ProjectSession, SampleInstrumentKind, Stamp, TrackId,
 };
 use serde_json::{Value, json};
 
@@ -525,52 +525,47 @@ pub(crate) fn info(
     session: &ProjectSession,
     published: &crate::host_request::HostPublications,
 ) -> Result<Value, String> {
-    let denied = || METADATA_DENIED.to_owned();
-    if published.sample_generation != Some(session.stamp().generation) {
-        return Err(denied());
-    }
-    let track = tools::track_id(args).map_err(|_| denied())?;
+    let track = tools::track_id(args).map_err(|_| METADATA_DENIED.to_owned())?;
     let kind = if name == "get_sampler_info" {
         SampleInstrumentKind::Sampler
     } else {
         SampleInstrumentKind::Grain
     };
-    let grants = published.sample_receipts.get(&track).ok_or_else(denied)?;
-    if !grants
-        .iter()
-        .any(|grant| grant.kind == kind && published.sample_loads.contains_key(&grant.reference))
-    {
-        return Err(denied());
-    }
-
-    let instrument = session
-        .device_id(track, DeviceKind::Instrument, 0)
-        .ok_or_else(denied)?;
-    let index = session.track_index(track).ok_or_else(denied)?;
-    let document = session.document();
-    let reference = document.manifest()["tracks"][index]["instrument"]["sampler"]["sample"]
-        .as_str()
-        .map(Path::new)
-        .ok_or_else(denied)?;
-    let approved_name = grants
-        .iter()
-        .find_map(|grant| {
-            (grant.kind == kind
-                && grant.instrument == instrument
-                && grant.backing.matches(document, reference))
-            .then(|| published.sample_loads.get(&grant.reference))
-            .flatten()
-        })
-        .ok_or_else(denied)?;
-    let sample = session
-        .sample_instrument_info(track, kind)
-        .ok()
-        .flatten()
-        .filter(|sample| &sample.name == approved_name)
-        .ok_or_else(denied)?;
+    let (_, sample) = approved_sample(session, published, track, kind)
+        .ok_or_else(|| METADATA_DENIED.to_owned())?;
     Ok(
         json!({"hasSample":true,"sampleId":sample.sample_id,"rootNote":sample.root,
         "loop":sample.loop_enabled,"channels":sample.channels,"frames":sample.frames,
         "sampleRate":sample.sample_rate,"name":if name == "get_sampler_info" {sample.name} else {String::new()}}),
     )
+}
+
+pub(crate) fn approved_sample<'a>(
+    session: &'a ProjectSession,
+    published: &crate::host_request::HostPublications,
+    track: TrackId,
+    kind: SampleInstrumentKind,
+) -> Option<(&'a PreparedAudio, PreparedSampleInfo)> {
+    if !published.sample_info || published.sample_generation != Some(session.stamp().generation) {
+        return None;
+    }
+
+    let grants = published.sample_receipts.get(&track)?;
+    let instrument = session.device_id(track, DeviceKind::Instrument, 0)?;
+    let index = session.track_index(track)?;
+    let document = session.document();
+    let reference = document.manifest()["tracks"][index]["instrument"]["sampler"]["sample"]
+        .as_str()
+        .map(Path::new)?;
+    let approved_name = grants.iter().find_map(|grant| {
+        (grant.kind == kind
+            && grant.instrument == instrument
+            && grant.backing.matches(document, reference))
+        .then(|| published.sample_loads.get(&grant.reference))
+        .flatten()
+    })?;
+    let asset = document.prepared_audio(reference)?;
+    asset.check_backing().ok()?;
+    let sample = session.sample_instrument_info(track, kind).ok()??;
+    (&sample.name == approved_name).then_some((asset, sample))
 }

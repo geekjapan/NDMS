@@ -268,6 +268,14 @@ pub struct PreparedSampleAssignment {
 impl PreparedSampleAssignment {
     /// Validate the staged WAV and build the complete, stamp-bound candidate.
     pub fn prepare(self, asset: PreparedAudio) -> Result<(EditPreview, TrackId), SessionError> {
+        self.prepare_with_sampler_program(asset, None)
+    }
+
+    fn prepare_with_sampler_program(
+        self,
+        asset: PreparedAudio,
+        sampler: Option<(DeviceId, ndms_instruments::SamplerProgram)>,
+    ) -> Result<(EditPreview, TrackId), SessionError> {
         let mut track = None;
         let mut preview = self.snapshot.build_preview(
             self.expected,
@@ -279,6 +287,9 @@ impl PreparedSampleAssignment {
                     self.root,
                     &self.published_name,
                 )?);
+                if let Some((device, program)) = sampler {
+                    device::apply(candidate, &Command::SetSamplerProgram { device, program })?;
+                }
                 Ok(())
             },
             false,

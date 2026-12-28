@@ -404,41 +404,31 @@ impl WarpPlayback {
 
         let markers = markers(clip, source_region.clone(), audio.frames())?;
         let total = markers.last().unwrap().position;
-        let trim_end = finite(clip, "warpPlayEnd", 0.0)?;
-        let trim_start = finite(clip, "warpPlayStart", 0.0)?;
-        let window = &clip["warpSourceWindow"];
-        let preserve = clip["loop"].is_null() && !window.is_null();
-        let (from, to) =
-            if preserve && 0.0 <= trim_start && trim_start < trim_end && trim_end <= total {
-                (trim_start, trim_end)
-            } else if trim_end > 0.0 {
-                let minimum = total.min(1e-4);
-                let from = trim_start.clamp(0.0, total - minimum);
-                let to = trim_end.clamp((from + minimum).min(total), total);
-                (from, to)
-            } else {
-                (0.0, total)
-            };
+        let window = preserved_window(clip)?;
+        let Range {
+            start: from,
+            end: to,
+        } = play_window(clip, total, window.is_some())?;
         let length_beats = to - from;
         let mut source_window = None;
-        if preserve {
-            let low = finite(window, "playStart", -1.0)?;
-            let high = finite(window, "playEnd", -1.0)?;
-            let anchor = finite(window, "startBeat", -1.0)?;
-            if 0.0 <= low && low <= from && to <= high && high <= total {
-                let offset = if reversed { high - to } else { from - low };
-                let beat = if (start_beat - (anchor + offset)).abs() <= 1e-9 {
-                    anchor
-                } else {
-                    start_beat - offset
-                };
-                source_window = Some(RetainedWarpSource {
-                    beat,
-                    seconds: tempo.seconds_at(beat),
-                    from: low,
-                    to: high,
-                });
-            }
+        if let Some([low, high, anchor]) = window
+            && 0.0 <= low
+            && low <= from
+            && to <= high
+            && high <= total
+        {
+            let offset = if reversed { high - to } else { from - low };
+            let beat = if (start_beat - (anchor + offset)).abs() <= 1e-9 {
+                anchor
+            } else {
+                start_beat - offset
+            };
+            source_window = Some(RetainedWarpSource {
+                beat,
+                seconds: tempo.seconds_at(beat),
+                from: low,
+                to: high,
+            });
         }
         // Split pieces read the original stretch on its frame grid, even after repeated cuts.
         let source_window = retained_source
@@ -772,6 +762,54 @@ fn markers(
         ));
     }
     Ok(anchors)
+}
+
+fn preserved_window(clip: &Value) -> Result<Option<[f64; 3]>, ClipError> {
+    let window = &clip["warpSourceWindow"];
+    if !clip["loop"].is_null() || window.is_null() {
+        return Ok(None);
+    }
+    Ok(Some([
+        finite(window, "playStart", -1.0)?,
+        finite(window, "playEnd", -1.0)?,
+        finite(window, "startBeat", -1.0)?,
+    ]))
+}
+
+fn play_window(clip: &Value, total: f64, preserved: bool) -> Result<Range<f64>, ClipError> {
+    let end = finite(clip, "warpPlayEnd", 0.0)?;
+    let start = finite(clip, "warpPlayStart", 0.0)?;
+    if preserved && 0.0 <= start && start < end && end <= total {
+        return Ok(start..end);
+    }
+    if end <= 0.0 {
+        return Ok(0.0..total);
+    }
+    let minimum = total.min(1e-4);
+    let start = start.clamp(0.0, total - minimum);
+    Ok(start..end.clamp((start + minimum).min(total), total))
+}
+
+/// Absolute frame and beat pairs for the played window, including interpolated boundaries.
+pub fn warp_window_markers(
+    clip: &Value,
+    source_region: Range<f64>,
+    source_frames: usize,
+) -> Result<Vec<[f64; 2]>, ClipError> {
+    let anchors = markers(clip, source_region, source_frames)?;
+    let preserved = preserved_window(clip)?.is_some();
+    let window = play_window(clip, anchors.last().unwrap().position, preserved)?;
+    let first = [position_at(&anchors, window.start), window.start];
+    let last = [position_at(&anchors, window.end), window.end];
+    Ok(std::iter::once(first)
+        .chain(
+            anchors
+                .into_iter()
+                .filter(|a| window.start < a.position && a.position < window.end)
+                .map(|a| [a.source_frame, a.position]),
+        )
+        .chain(std::iter::once(last))
+        .collect())
 }
 
 fn position_at(anchors: &[Anchor], position: f64) -> f64 {

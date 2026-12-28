@@ -357,10 +357,14 @@ impl Editor {
                     }
                 }
 
+                let mut cv_control = None;
                 for (node, placement) in &nodes {
                     let rect = positioned[&node.id].1;
                     if !ui.is_rect_visible(rect.expand(JACK_RADIUS)) {
                         continue;
+                    }
+                    if cv_control.is_some() && ui.rect_contains_pointer(rect) {
+                        cv_control = None;
                     }
                     let device = scope.and_then(|track| {
                         let NodeId::Device(id) = node.id else {
@@ -521,7 +525,12 @@ impl Editor {
                                 .max_rect(area),
                         );
                         card.set_clip_rect(area.intersect(ui.clip_rect()));
-                        card.add_enabled_ui(device_edits, |ui| {
+                        let capture_cv = self.patch.is_some_and(|(_, (source, jack))| {
+                            matches!(source, NodeId::Modulator(..))
+                                && jack == Jack::Cv
+                                && graph.cv_devices.contains_key(&node.id)
+                        });
+                        let hit = card.add_enabled_ui(device_edits, |ui| {
                             let remove = controls.show(
                                 ui,
                                 session,
@@ -530,23 +539,28 @@ impl Editor {
                                 input,
                             );
                             let body_height = (area.bottom() - ui.cursor().top()).max(0.0);
-                            if body_height > 0.0 {
-                                egui::ScrollArea::both()
-                                    .id_salt(size as u8)
-                                    .max_height(body_height)
-                                    .auto_shrink([false, false])
-                                    .show(ui, |ui| {
-                                        devices.modular_card(
-                                            ui,
-                                            session,
-                                            (track, id, controls.stage, controls.slot),
-                                            language,
-                                            (size, remove),
-                                            &mut input.commands,
-                                        );
-                                    });
+                            if body_height <= 0.0 {
+                                return None;
                             }
+                            egui::ScrollArea::both()
+                                .id_salt(size as u8)
+                                .max_height(body_height)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    devices.modular_card(
+                                        ui,
+                                        session,
+                                        (track, id, controls.stage, controls.slot),
+                                        language,
+                                        (size, remove, capture_cv),
+                                        &mut input.commands,
+                                    )
+                                })
+                                .inner
                         });
+                        if let Some((parameter, rect)) = hit.inner {
+                            cv_control = Some((node.id, parameter, rect));
+                        }
                     }
 
                     if self.signals.cv && matches!(node.id, NodeId::Modulator(..)) {
@@ -805,8 +819,9 @@ impl Editor {
                             i.pointer.primary_down(),
                         )
                     });
-                    let cancelled =
-                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                    let cancelled = ui.input_mut(|i| {
+                        !i.focused || i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                    });
                     if let Some(pointer) = position {
                         if let Some(start) = anchor(from, true) {
                             cable(
@@ -816,7 +831,10 @@ impl Editor {
                                 Stroke::new(2.0, from.1.color()),
                             );
                         }
-                        if released && !cancelled && ui.clip_rect().contains(pointer) {
+                        if !cancelled
+                            && (released || cv_control.is_some())
+                            && ui.clip_rect().contains(pointer)
+                        {
                             let target = nodes.iter().rev().find_map(|(node, _)| {
                                 node.inputs.iter().find_map(|&jack| {
                                     let port = (node.id, jack);
@@ -824,26 +842,43 @@ impl Editor {
                                     (center.distance(pointer) <= JACK_RADIUS).then_some(port)
                                 })
                             });
-                            let target = target.or_else(|| {
-                                (from.1 == Jack::Cv)
-                                    .then(|| {
-                                        nodes.iter().rev().find_map(|(node, _)| {
-                                            let port = (node.id, Jack::Cv);
-                                            let (_, bounds) = positioned.get(&node.id)?;
-                                            (bounds.contains(pointer)
-                                                && cv::Editor::accepts_drag(graph, from, port))
-                                            .then_some(port)
-                                        })
+                            let direct = cv_control.filter(|_| target.is_none()).and_then(
+                                |(node, parameter, rect)| {
+                                    let command = cv::direct_parameter(
+                                        graph, session, from, node, parameter,
+                                    )?;
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        3.0,
+                                        Stroke::new(1.5, Jack::Cv.color()),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    Some(command)
+                                },
+                            );
+                            if released && let Some(command) = direct {
+                                input.commands.push(command);
+                            } else if released {
+                                let target = target.or_else(|| {
+                                    if from.1 != Jack::Cv {
+                                        return None;
+                                    }
+                                    nodes.iter().rev().find_map(|(node, _)| {
+                                        let port = (node.id, Jack::Cv);
+                                        let (_, bounds) = positioned.get(&node.id)?;
+                                        (bounds.contains(pointer)
+                                            && cv::Editor::accepts_drag(graph, from, port))
+                                        .then_some(port)
                                     })
-                                    .flatten()
-                            });
-                            if let Some(to) = target {
-                                if from.1 == Jack::Cv {
-                                    self.cv.drop_drag(graph, session, from, to, input);
-                                } else {
-                                    input
-                                        .commands
-                                        .extend(graph.command(session, strips, from, to, true));
+                                });
+                                if let Some(to) = target {
+                                    if from.1 == Jack::Cv {
+                                        self.cv.drop_drag(graph, session, from, to, input);
+                                    } else {
+                                        input
+                                            .commands
+                                            .extend(graph.command(session, strips, from, to, true));
+                                    }
                                 }
                             }
                         }

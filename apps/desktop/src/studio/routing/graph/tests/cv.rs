@@ -257,3 +257,217 @@ fn parameter_output_drag_picks_both_live_endpoints_before_creating_a_route() {
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &before_route);
 }
+
+#[track_caller]
+fn cv_drop(
+    graph: &mut Surface,
+    session: &ProjectSession,
+    to: egui::Pos2,
+    node: &str,
+) -> Vec<ndms_session::Command> {
+    let from = graph.bounds("Macro 3 · CV out").center();
+    let card = egui::Rect::from_min_max(
+        graph.bounds(node).min,
+        graph.bounds(&format!("Resize {node}")).max,
+    );
+    assert!(
+        card.contains(to),
+        "target {to:?} outside the {node} card {card:?}"
+    );
+    graph.drag(session, from, to)
+}
+
+#[test]
+fn modular_cv_drop_links_the_visible_xs_parameter_and_undoes_once() {
+    let mut session = ProjectSession::new(project(json!([{
+        "type": 0, "name": "Track", "modulators": [{"id": 3, "kind": 4}],
+        "devices": [{"name": "Utility", "builtinKind": 4, "params": [-7.0, 0.2]}]
+    }])));
+    let original = session.document().manifest().clone();
+    let mut graph = Surface::new(&session);
+    graph.ctx.style_mut(|style| style.animation_time = 0.0);
+    graph.click(&session, "Track diagram");
+    graph.frame(&session, vec![]);
+    graph.click(&session, "Utility · XS");
+    graph.frame(&session, vec![]);
+    let grip = graph.bounds("Resize Utility").center();
+    assert!(
+        graph
+            .drag(&session, grip, grip + egui::vec2(40.0, 136.0))
+            .is_empty()
+    );
+    graph.frame(&session, vec![]);
+    graph.click(&session, "Parameters");
+    graph.frame(&session, vec![]);
+    graph.frame(&session, vec![]);
+
+    let to = graph.bounds("Balance").center();
+    let commands = cv_drop(&mut graph, &session, to, "Utility");
+    assert_eq!(commands.len(), 1);
+    assert!(
+        !graph
+            .tree
+            .nodes
+            .iter()
+            .any(|(_, node)| { node.label() == Some("Filter parameters") })
+    );
+    session.apply(session.stamp(), &commands).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["cvLinks"],
+        json!([{"source":3,"targetTrack":-1,"device":0,"param":1,"base":0.2}])
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+}
+
+#[test]
+fn modular_cv_drop_uses_the_shutter_control_binding_and_rejects_stale_release() {
+    use ndms_session::Command;
+
+    let mut session = ProjectSession::new(project(json!([{
+        "type": 0, "name": "Track", "modulators": [{"id": 3, "kind": 4}],
+        "devices": [{"name": "Shutter", "builtinKind": 19, "params": [0.4]}]
+    }])));
+    let original = session.document().manifest().clone();
+    let mut graph = Surface::new(&session);
+    graph.ctx.style_mut(|style| style.animation_time = 0.0);
+    graph.click(&session, "Track diagram");
+    graph.frame(&session, vec![]);
+
+    let grip = graph.bounds("Resize Shutter").center();
+    assert!(
+        graph
+            .drag(&session, grip, grip + egui::vec2(0.0, 80.0))
+            .is_empty()
+    );
+    graph.frame(&session, vec![]);
+    let to = graph.bounds("Threshold dB").center();
+    let commands = cv_drop(&mut graph, &session, to, "Shutter");
+    assert_eq!(commands.len(), 1);
+    session.apply(session.stamp(), &commands).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["cvLinks"],
+        json!([{"source":3,"targetTrack":-1,"device":0,"param":0,"base":0.4}])
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    graph.frame(&session, vec![]);
+
+    let from = graph.bounds("Macro 3 · CV out").center();
+    let to = graph.bounds("Threshold dB").center();
+    for events in [
+        vec![egui::Event::PointerMoved(from)],
+        vec![super::pointer(from, true)],
+        vec![egui::Event::PointerMoved(to)],
+    ] {
+        assert!(graph.frame(&session, events).commands.is_empty());
+    }
+    assert!(graph.studio.routing.patch.is_some());
+    session
+        .apply(
+            session.stamp(),
+            &[Command::RenameTrack {
+                track: session.track_id(0).unwrap(),
+                name: "Renamed".into(),
+            }],
+        )
+        .unwrap();
+    assert!(
+        graph
+            .frame(&session, vec![super::pointer(to, false)])
+            .commands
+            .is_empty()
+    );
+    assert!(session.document().manifest()["tracks"][0]["cvLinks"].is_null());
+}
+
+#[test]
+fn modular_cv_drop_resolves_each_fusion_pad_region() {
+    let mut session = ProjectSession::new(project(json!([{
+        "type": 0, "name": "Track", "modulators": [{"id": 3, "kind": 4}],
+        "devices": [{"name": "Fusion", "builtinKind": 29, "params": [0.0, 0.0, 0.25, 0.75]}]
+    }])));
+    let original = session.document().manifest().clone();
+    let mut graph = Surface::new(&session);
+    graph.ctx.style_mut(|style| style.animation_time = 0.0);
+    graph.click(&session, "Track diagram");
+    graph.frame(&session, vec![]);
+    for (fraction, parameter) in [(0.25, 3), (0.75, 2)] {
+        let pad = graph.bounds("Fusion morph and crossfade pad").shrink(8.0);
+        let target = egui::pos2(egui::lerp(pad.x_range(), fraction), pad.top() + 16.0);
+        let commands = cv_drop(&mut graph, &session, target, "Fusion");
+        assert_eq!(commands.len(), 1);
+        session.apply(session.stamp(), &commands).unwrap();
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["cvLinks"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["param"],
+            parameter
+        );
+        graph.frame(&session, vec![]);
+    }
+    session.undo(session.stamp()).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+}
+
+#[test]
+fn modular_cv_drop_skips_hidden_and_disabled_controls_but_keeps_node_picker() {
+    let session = ProjectSession::new(project(json!([{
+        "type": 0, "name": "Track", "modulators": [{"id": 3, "kind": 4}],
+        "devices": [{"name": "Utility", "builtinKind": 4}]
+    }])));
+    let original = session.document().manifest().clone();
+    let mut graph = Surface::new(&session);
+    graph.ctx.style_mut(|style| style.animation_time = 0.0);
+    graph.click(&session, "Track diagram");
+    graph.frame(&session, vec![]);
+    graph.click(&session, "Utility · XS");
+    graph.frame(&session, vec![]);
+    let grip = graph.bounds("Resize Utility").center();
+    assert!(
+        graph
+            .drag(&session, grip, grip + egui::vec2(40.0, 136.0))
+            .is_empty()
+    );
+    graph.frame(&session, vec![]);
+    graph.click(&session, "Parameters");
+    graph.frame(&session, vec![]);
+    graph.frame(&session, vec![]);
+
+    let to = graph.bounds("Gain").center();
+    graph.editable = false;
+    graph.frame(&session, vec![]);
+    assert!(cv_drop(&mut graph, &session, to, "Utility").is_empty());
+    graph.frame(&session, vec![]);
+    graph.node("CV target parameter");
+
+    graph.frame(
+        &session,
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    graph.editable = true;
+    graph.frame(&session, vec![]);
+    graph.click(&session, "Parameters");
+    graph.frame(&session, vec![]);
+    graph.frame(&session, vec![]);
+    assert!(
+        !graph
+            .tree
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Gain"))
+    );
+    assert!(cv_drop(&mut graph, &session, to, "Utility").is_empty());
+    graph.frame(&session, vec![]);
+    graph.node("CV target parameter");
+    assert_eq!(session.document().manifest(), &original);
+}

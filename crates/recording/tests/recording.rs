@@ -1582,3 +1582,286 @@ fn recording_adopts_edited_pattern_rows_and_undo_keeps_the_original_layout() {
     source.undo(source.stamp()).unwrap();
     assert!(source.pattern_rows(track).unwrap().rows.is_none());
 }
+
+#[test]
+fn f0996_controller_lane_latches_to_stop_and_undoes_with_the_take() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39, "transport": {"bpm": 120},
+                "tracks": [
+                    {"type": 1, "automation": [
+                        {"target": 7, "paramIndex": 1, "points": [
+                            {"beat": 0.0, "value": 0.1}, {"beat": 1.0, "value": 0.2},
+                            {"beat": 2.0, "value": 0.3}, {"beat": 4.0, "value": 0.4}
+                        ]},
+                        {"target": 7, "paramIndex": 128, "suppressRead": true, "points": []},
+                        {"target": 7, "paramIndex": 1, "points": []}
+                    ]},
+                    {"type": 1, "automation": [{"target": 7, "paramIndex": 1, "points": [
+                        {"beat": 0.0, "value": 0.5}
+                    ]}]}
+                ]
+            }))
+            .unwrap(),
+    );
+    let original = session.document().manifest().clone();
+    let mut plan = config();
+    plan.audio.clear();
+    plan.midi.push(MidiRoute {
+        track: 0,
+        mode: MidiMode::Overdub,
+    });
+    let (mut input, recorder) = open(scratch.path(), plan).unwrap();
+    let control = |frame, controller, value| {
+        midi(frame, 0, MidiEventKind::ControlChange { controller, value })
+    };
+    let events = [
+        midi(6_000, 0, on(1, 54)),
+        control(12_000, 1, 127),
+        control(18_000, 11, 64),
+        midi(24_000, 0, MidiEventKind::PitchBend { value: 0 }),
+        control(36_000, 1, 64),
+        midi(42_000, 0, off(1, 54)),
+    ];
+    assert_eq!(input.midi.push(7, 0, &events), events.len());
+    let take = recorder.finish(72_000).unwrap();
+    let stamp = session.stamp();
+    let path = scratch.path().join("controller-lane.nota");
+    assert!(matches!(
+        take.commit_with_opening_tempo(&session, stamp, &path),
+        Err(RecordingError::RequiresFullAdoption)
+    ));
+    assert!(!path.exists());
+    let copy = take
+        .commit(&session, stamp, &scratch.path().join("separate.nota"))
+        .unwrap();
+    let (saved, pass) = take.save_for_adoption(&session, stamp, &path).unwrap();
+    assert_eq!(copy.manifest()["tracks"], saved.manifest()["tracks"]);
+    let reopened = ProjectDocument::open(&path).unwrap();
+    let tempo = TempoMap::from_manifest(reopened.manifest()).unwrap();
+    MidiTimeline::prepare(&reopened, &tempo, 48_000).unwrap();
+    let tracks = &reopened.manifest()["tracks"];
+    let lane = tracks[0]["automation"][0]["points"].as_array().unwrap();
+    let has = |beat: f64, value: f64| {
+        lane.iter().any(|point| {
+            point["beat"].as_f64() == Some(beat) && point["value"].as_f64() == Some(value)
+        })
+    };
+    assert!(has(0.0, 0.1) && has(0.5, 1.0) && has(1.5, 64.0 / 127.0));
+    assert!(
+        !lane
+            .iter()
+            .any(|point| point["beat"] == 1.0 || point["beat"] == 2.0)
+    );
+    assert!(has(3.0, 64.0 / 127.0) && has(4.0, 0.4));
+    assert_ne!(tracks[0]["automation"][1]["suppressRead"], true);
+    assert_eq!(tracks[0]["automation"][2]["points"], json!([]));
+    let bend = tracks[0]["automation"][1]["points"].as_array().unwrap();
+    assert_eq!(bend.last().unwrap()["beat"], 3.0);
+    assert_eq!(bend.last().unwrap()["value"], -1.0);
+    assert_eq!(tracks[1]["automation"], original["tracks"][1]["automation"]);
+    let clip = &tracks[0]["midiClips"][0];
+    assert_eq!(clip["notes"][0]["pitch"], 54);
+    let controllers = clip["controllers"].as_array().unwrap();
+    assert_eq!(controllers.len(), 1);
+    assert_eq!(controllers[0]["ctl"], 11);
+    assert_eq!(controllers[0]["channel"], 3);
+    assert_eq!(session.document().manifest(), &original);
+    let adopted = session.adopt_recorded_pass(stamp, saved, &pass).unwrap();
+    assert_eq!(&session.document().manifest()["tracks"], tracks);
+    session.undo(adopted).unwrap();
+    assert_eq!(session.document().manifest()["tracks"], original["tracks"]);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn f0996_mixed_loop_controller_follows_midi_transport_and_survives_adoption() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut source = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39, "transport": {"bpm": 120},
+                "tracks": [
+                    {"type": 0},
+                    {"type": 1, "automation": [
+                        {"target": 7, "paramIndex": 1, "points": [
+                            {"beat": 1.0, "value": 0.25}, {"beat": 9.0, "value": 0.75}
+                        ]},
+                        {"target": 7, "paramIndex": 11, "points": [
+                            {"beat": 6.0, "value": 0.5}
+                        ]}
+                    ]}
+                ]
+            }))
+            .unwrap(),
+    );
+    let original = source.document().manifest().clone();
+    let stamp = source.stamp();
+    let mut plan = project_loop_recording(100);
+    plan.generation = stamp.generation;
+    let (mut input, recorder) = open(scratch.path(), plan).unwrap();
+    assert_eq!(
+        input.audio[0].push(stamp.generation, 100, &[[0.2; 2]; 325]),
+        325
+    );
+    let control = |offset, value| {
+        midi(
+            offset,
+            1,
+            MidiEventKind::ControlChange {
+                controller: 1,
+                value,
+            },
+        )
+    };
+    let events = [
+        control(20, 32),
+        midi(20, 1, on(1, 60)),
+        midi(30, 1, off(1, 60)),
+        control(299, 64),
+        midi(
+            299,
+            1,
+            MidiEventKind::ControlChange {
+                controller: 11,
+                value: 127,
+            },
+        ),
+        control(300, 127),
+        control(325, 0),
+    ];
+    assert_eq!(
+        input.midi.push(stamp.generation, 100, &events),
+        events.len()
+    );
+    let mut recording = recorder.finish(425).unwrap();
+    let (candidate, _) = recording.prepare_for_adoption(&source, stamp).unwrap();
+    recording.select_take(0).unwrap();
+    let path = scratch.path().join("mixed-controller.nota");
+    let (saved, pass) = recording.save_for_adoption(&source, stamp, &path).unwrap();
+    let reopened = ProjectDocument::open(&path).unwrap();
+    let track = &reopened.manifest()["tracks"][1];
+    let points = track["automation"][0]["points"].as_array().unwrap();
+    let has = |beat, value| {
+        points.iter().any(|point| {
+            point["beat"].as_f64() == Some(beat) && point["value"].as_f64() == Some(value)
+        })
+    };
+    assert!(
+        has(2.4, 32.0 / 127.0),
+        "opening MIDI movement missing: {points:?}"
+    );
+    assert!(
+        has(7.98, 64.0 / 127.0),
+        "last frame before wrap missing: {points:?}"
+    );
+    assert!(
+        has(4.0, 1.0) && has(4.5, 1.0),
+        "wrapped latch geometry: {points:?}"
+    );
+    assert!(
+        has(4.52, 32.0 / 127.0),
+        "wrapped lap replaced the unplayed tail: {points:?}"
+    );
+    assert!(has(1.0, 0.25) && has(9.0, 0.75));
+    assert_eq!(
+        track["automation"],
+        candidate.manifest()["tracks"][1]["automation"]
+    );
+    let sparse = track["automation"][1]["points"].as_array().unwrap();
+    assert!(
+        sparse
+            .iter()
+            .any(|point| point["beat"] == 6.0 && point["value"] == 0.5),
+        "automation in the unvisited gap changed: {sparse:?}"
+    );
+    let clip = &track["midiClips"][0];
+    assert_eq!(clip["notes"][0]["pitch"], 60);
+    let note_beat =
+        clip["startBeat"].as_f64().unwrap() + clip["notes"][0]["start"].as_f64().unwrap();
+    assert_eq!(note_beat, 2.4);
+    assert_eq!(
+        reopened.manifest()["tracks"][0]["audioClips"][0]["startBeat"],
+        6.0
+    );
+    assert!(clip["controllers"].is_null());
+
+    let altered = source
+        .document()
+        .with_manifest({
+            let mut manifest = original.clone();
+            manifest["tracks"][1]["automation"][0]["points"][0]["value"] = json!(0.5);
+            manifest
+        })
+        .unwrap();
+    let mut stale = ProjectSession::new(altered);
+    let stale_manifest = stale.document().manifest().clone();
+    assert!(matches!(
+        stale.adopt_recorded_pass(stale.stamp(), saved.clone(), &pass),
+        Err(ndms_session::SessionError::SavedDocumentMismatch)
+    ));
+    assert_eq!(stale.document().manifest(), &stale_manifest);
+    assert!(!stale.can_undo());
+
+    let adopted = source.adopt_recorded_pass(stamp, saved, &pass).unwrap();
+    source.undo(adopted).unwrap();
+    assert_eq!(source.document().manifest()["tracks"], original["tracks"]);
+    assert!(!source.can_undo());
+}
+
+#[test]
+fn f0996_count_in_controller_without_a_lane_write_stays_in_the_clip() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39, "transport": {"bpm": 120},
+                "tracks": [{"type": 1, "automation": [
+                    {"target": 7, "paramIndex": 1, "points": []}
+                ]}]
+            }))
+            .unwrap(),
+    );
+    let stamp = source.stamp();
+    let mut plan = config();
+    plan.generation = stamp.generation;
+    plan.start_frame = 96_000;
+    plan.audio.clear();
+    plan.midi.push(MidiRoute {
+        track: 0,
+        mode: MidiMode::Overdub,
+    });
+    let (mut input, mut recorder) = open(scratch.path(), plan).unwrap();
+    let pickup = midi(
+        0,
+        0,
+        MidiEventKind::ControlChange {
+            controller: 1,
+            value: 64,
+        },
+    );
+    assert_eq!(
+        input.midi.push_pickup(stamp.generation, 12_000, &[pickup]),
+        1
+    );
+    recorder.complete_count_in().unwrap();
+    let notes = [midi(1_000, 0, on(1, 60)), midi(2_000, 0, off(1, 60))];
+    assert_eq!(
+        input.midi.push(stamp.generation, 96_000, &notes),
+        notes.len()
+    );
+    let recording = recorder.finish(100_000).unwrap();
+    let (saved, _) = recording.prepare_for_adoption(&source, stamp).unwrap();
+    let track = &saved.manifest()["tracks"][0];
+    assert_eq!(track["automation"][0]["points"], json!([]));
+    let clip = &track["midiClips"][0];
+    assert_eq!(clip["startBeat"], 3.5);
+    let run = &clip["controllers"][0];
+    assert_eq!(run["ctl"], 1);
+    assert_eq!(
+        ndms_recording::controller_value_at(run, 0.25).unwrap(),
+        64.0 / 127.0
+    );
+}

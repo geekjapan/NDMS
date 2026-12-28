@@ -682,10 +682,10 @@ static TOOLS: &[Tool] = &[
         "list_themes",
         ["settings"],
         AppearanceView,
-        "Read the desktop's published built-in appearance options and current look."
+        "List the published desktop themes, current look and available load problems. A user theme whose ID is also a built-in ID is listed with a user: prefix."
     ),
     tool!("set_look", ["settings"], HostChange, "Request owner approval to store the New or Classic desktop look.", "look":"string"),
-    tool!("apply_theme", ["settings"], HostChange, "Request owner approval to wear and store a built-in desktop appearance from list_themes.", "id":"string"),
+    tool!("apply_theme", ["settings"], HostChange, "Request owner approval to wear and store a desktop theme from list_themes in single-theme mode.", "id":"string"),
     tool!("preview_file", ["settings"], HostChange, "Audition an approved ndms-sample reference through the active output after owner confirmation, without adding it to the project.", "path":"string"),
     tool!(
         "stop_preview",
@@ -699,7 +699,7 @@ static TOOLS: &[Tool] = &[
         AppearanceView,
         "List installed font family names explicitly shared by the desktop owner."
     ),
-    tool!("get_theme", ["settings"], AppearanceView, "Read the owner-published NDMS built-in theme template as JSON.", "id":"string","look":"string?"),
+    tool!("get_theme", ["settings"], AppearanceView, "Read a published desktop theme as JSON using its selector from list_themes. Look selects a built-in palette. User theme documents retain their original ID and colors.", "id":"string","look":"string?"),
     tool!("preview_theme", ["settings"], AppearanceView, "Preview an inline theme as offscreen PNGs of NDMS using a synthetic project and library. Omit surfaces for all, or choose overview, top-bar, arrangement, mixer, device-rack, piano-roll, browser, preferences, menu, or dialog. Accent is user (default) or theme. Look is new or classic, or the owner's look when omitted.", "theme":"string","surfaces":"preview_surfaces?","accent":"string?","look":"string?"),
     tool!("try_on_theme", ["settings"], HostChange, "Request a temporary preview of supported desktop colours and radii. The owner reviews each change.", "theme":"string"),
     tool!(
@@ -1016,6 +1016,7 @@ pub(crate) fn query(
     session: &ProjectSession,
     state: TransportView,
     loop_record_replace: bool,
+    host: &crate::host_request::HostPublications,
 ) -> Result<Value, String> {
     let manifest = session.document().manifest();
     let prerecorded = &manifest["transport"];
@@ -1105,7 +1106,7 @@ pub(crate) fn query(
         "list_automation" | "get_automation_points" => automation::query(name, args, session),
         "get_clip_controllers" | "get_session_notes" | "list_sections" | "get_piano_fold" | "get_group_link" |
         "get_track_monitor" | "get_input_channels" | "get_record_input" => arrangement::query(name, args, session),
-        _ => device::query(name, args, session, state),
+        _ => device::query(name, args, session, state, host),
     }
 }
 

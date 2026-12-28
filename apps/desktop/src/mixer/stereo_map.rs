@@ -10,7 +10,7 @@ use ndms_engine::{NodeId, StereoMeasure, StereoReadback};
 use ndms_remote::Fader;
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 
-use super::{MixerInput, MixerSelection, Song};
+use super::{MixerInput, MixerSelection, Song, Track, track_faders::Values};
 use crate::{theme::*, workspace_ui::project_focus};
 
 const MAX_GAIN: f64 = 1.5;
@@ -168,6 +168,7 @@ pub(super) fn show(
     levels: &[Option<ndms_engine::MixerLevel>],
     playing: bool,
     master_position: [f64; 2],
+    track_values: impl Fn(&Track, usize) -> Values,
     input: &mut MixerInput,
 ) {
     let master_measure = stereo.and_then(|stereo| stereo.measure(NodeId::Master));
@@ -196,7 +197,10 @@ pub(super) fn show(
         .iter()
         .filter(|track| track.kind != "Group")
         .map(|track| {
-            let measure = session.track_index(track.id).and_then(|index| {
+            let index = session.track_index(track.id);
+            let values =
+                index.map_or_else(|| Values::base(track), |index| track_values(track, index));
+            let measure = index.and_then(|index| {
                 let peak = levels
                     .get(index)
                     .copied()
@@ -211,8 +215,8 @@ pub(super) fn show(
                 name: &track.title,
                 tone: track_color(track.color),
                 position: Position {
-                    pan: track.pan,
-                    volume: track.volume,
+                    pan: values.pan,
+                    volume: values.gain,
                 },
                 measure,
                 muted: track.mute,

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Format and matching adapted from Nota DAW. Copyright (c) 2026 Nota DAW Team and contributors.
-// The bundled X-Touch Mini profile comes from Nota ea4778c, src/managed/Nota.App/Controllers/Profiles.
+// Bundled profiles are adapted from Nota ea4778c2, src/managed/Nota.App/Controllers/Profiles.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -18,6 +18,7 @@ pub(super) use runtime::Runtime;
 
 pub(super) const MIXER_ID: &str = "midi-mixer";
 pub(super) const MIXER_NAME: &str = "MIDI Mixer";
+const LAUNCHKEY_ID: &str = "novation.launchkey-mk3";
 const MAX_FILES: usize = 16;
 const MAX_BYTES: u64 = 64 * 1024;
 const MAX_CONTROLS: usize = 128;
@@ -38,7 +39,24 @@ enum Role {
     MasterFader,
     Bank(isize),
     Mode(Mode),
+    Action(ProfileAction),
     Free,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProfileAction {
+    Play,
+    Stop,
+    Record,
+    Loop,
+    Bar(i8),
+    Track(i8),
+    Jog(i16),
+    ToggleSlot,
+    Undo,
+    Redo,
+    Metronome,
+    TapTempo,
 }
 
 #[derive(Clone, Copy)]
@@ -102,6 +120,14 @@ pub(super) struct Profile {
     pickup: bool,
     patterns: Vec<PortPattern>,
     controls: BTreeMap<Control, Declaration>,
+}
+
+impl Profile {
+    fn matches(&self, lowercase_name: &str) -> bool {
+        self.patterns
+            .iter()
+            .any(|pattern| pattern.matches(lowercase_name))
+    }
 }
 
 #[derive(Default)]
@@ -284,11 +310,26 @@ impl Catalog {
                 Err(error) => catalog.warnings.push(format!("{label}: {error}")),
             }
         }
-        catalog.add(
-            include_bytes!("profiles/behringer.x-touch-mini.json"),
-            "behringer.x-touch-mini.json",
-            false,
-        );
+        for (label, bytes) in [
+            (
+                "behringer.x-touch-mini.json",
+                include_bytes!("profiles/behringer.x-touch-mini.json").as_slice(),
+            ),
+            (
+                "arturia.minilab-3.json",
+                include_bytes!("profiles/arturia.minilab-3.json").as_slice(),
+            ),
+            (
+                "arturia.keylab-essential-61-mk3-daw.json",
+                include_bytes!("profiles/arturia.keylab-essential-61-mk3-daw.json").as_slice(),
+            ),
+            (
+                "novation.launchkey-mk3.json",
+                include_bytes!("profiles/novation.launchkey-mk3.json").as_slice(),
+            ),
+        ] {
+            catalog.add(bytes, label, false);
+        }
         catalog
     }
 
@@ -317,12 +358,7 @@ impl Catalog {
 
     pub fn matched(&self, name: &str) -> Option<&Arc<Profile>> {
         let name = name.to_ascii_lowercase();
-        self.profiles.iter().find(|profile| {
-            profile
-                .patterns
-                .iter()
-                .any(|pattern| pattern.matches(&name))
-        })
+        self.profiles.iter().find(|profile| profile.matches(&name))
     }
 
     pub fn show_assignment(&self, ui: &mut eframe::egui::Ui, runtime: &mut Runtime) {
@@ -429,7 +465,7 @@ fn parse(bytes: &[u8], user: bool, warn: &mut impl FnMut(&str)) -> Result<Profil
             return Err("Too many profile controls.");
         }
         for (index, entry) in entries.iter().enumerate() {
-            match declaration(entry) {
+            match declaration(entry, !user) {
                 Ok((control, decl)) => {
                     if let std::collections::btree_map::Entry::Vacant(slot) =
                         controls.entry(control)
@@ -479,7 +515,7 @@ fn text(value: &Value, max: usize) -> Option<&str> {
         .filter(|s| !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control))
 }
 
-fn declaration(entry: &Value) -> Result<(Control, Declaration), &'static str> {
+fn declaration(entry: &Value, shipped: bool) -> Result<(Control, Declaration), &'static str> {
     let index = |max| {
         entry["index"]
             .as_u64()
@@ -487,9 +523,10 @@ fn declaration(entry: &Value) -> Result<(Control, Declaration), &'static str> {
             .map(|i| i as usize - 1)
             .ok_or("Invalid one-based role index.")
     };
-    if entry.get("roleLeft").is_some()
-        || entry.get("command").is_some()
-        || entry.get("commandLeft").is_some()
+    if !shipped
+        && ["roleLeft", "command", "commandLeft"]
+            .iter()
+            .any(|key| entry.get(key).is_some())
     {
         return Err("Two-way and command roles are unsupported.");
     }
@@ -506,6 +543,26 @@ fn declaration(entry: &Value) -> Result<(Control, Declaration), &'static str> {
             index(128)?;
             Role::Free
         }
+        Some(role) if shipped => Role::Action(match role {
+            "play" => ProfileAction::Play,
+            "stop" => ProfileAction::Stop,
+            "record" => ProfileAction::Record,
+            "loop" => ProfileAction::Loop,
+            "rewind" => ProfileAction::Bar(-1),
+            "forward" => ProfileAction::Bar(1),
+            "track-prev" => ProfileAction::Track(-1),
+            "track-next" => ProfileAction::Track(1),
+            "jog" => ProfileAction::Jog(0),
+            "command" => match entry["command"].as_str() {
+                Some("edit.undo") => ProfileAction::Undo,
+                Some("edit.redo") => ProfileAction::Redo,
+                Some("transport.metronome") => ProfileAction::Metronome,
+                Some("transport.tapTempo") => ProfileAction::TapTempo,
+                Some("session.toggleSlot") => ProfileAction::ToggleSlot,
+                _ => return Err("Unsupported bundled controller command."),
+            },
+            _ => return Err("Unsupported mixer role."),
+        }),
         _ => return Err("Unsupported mixer role."),
     };
     let (kind, limit) = match entry["message"].as_str() {
@@ -569,7 +626,7 @@ mod tests {
         assert!(catalog.warnings.is_empty());
         assert_eq!(catalog.matched("x-TOUCH mini").unwrap().name, "Local");
         assert_eq!(catalog.matched("Other Mini").unwrap().name, "Overlap");
-        assert_eq!(catalog.response()["profiles"].as_array().unwrap().len(), 3);
+        assert_eq!(catalog.response()["profiles"].as_array().unwrap().len(), 6);
         files.select(vec![]);
         let catalog = Catalog::load(&files);
         assert_eq!(
@@ -577,6 +634,51 @@ mod tests {
             "Behringer X-Touch Mini"
         );
         assert!(catalog.matched("Other Mini").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn f1055_launchkey_routes_on_matched_daw_pair_only() -> io::Result<()> {
+        let catalog = Catalog::default();
+        for port in [
+            "MiniLab 3 MCU/HUI",
+            "MIDIIN3 (MiniLab3)",
+            "KL Essential 61 mk3 MCU/HUI",
+            "Launchkey MK3 49 LKMK3 MIDI Out",
+        ] {
+            assert!(catalog.matched(port).is_none(), "{port}");
+        }
+        let mut runtime = Runtime::default();
+        let input = "Launchkey MK3 49 LKMK3 DAW Out";
+        let output = "Launchkey MK3 49 LKMK3 DAW In";
+        assert!(runtime.rematch(&catalog, input));
+        assert!(runtime.launchkey_mode(input, output));
+        assert!(!runtime.launchkey_mode(input, "Launchkey MK3 49 LKMK3 MIDI In"));
+        assert!(!runtime.launchkey_mode(input, "Launchkey MK3 61 LKMK3 DAW In"));
+        assert!(!runtime.launchkey_mode(input, "Other"));
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("local.json");
+        std::fs::write(
+            &path,
+            json!({
+                "format":1,"id":LAUNCHKEY_ID,"name":"Local Launchkey",
+                "match":{"portNames":["^Launchkey MK3"]},
+                "controls":[{"role":"fader","index":1,"message":"cc","channel":1,"number":3}],
+                "init":["9F 0C 7F"]
+            })
+            .to_string(),
+        )?;
+        let mut files = ProfileFiles::default();
+        files.select(vec![path]);
+        let local = Catalog::load(&files);
+        assert_eq!(local.matched(input).unwrap().name, "Local Launchkey");
+        assert_eq!(
+            local.warnings,
+            ["local.json: Ignored unsupported init field."]
+        );
+        assert!(runtime.rematch(&local, input));
+        assert!(!runtime.launchkey_mode(input, output));
         Ok(())
     }
 

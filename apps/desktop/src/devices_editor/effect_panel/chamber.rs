@@ -202,7 +202,7 @@ fn convolution(ui: &mut Ui, panel: &mut Panel<'_>) {
         }
     });
 
-    let Some(Plot { rect, gesture }) = panel.plot(
+    let Some(Plot { rect, gesture, .. }) = panel.plot(
         ui,
         96.0,
         "Impulse response · Drag to trim · Double-click to reset",
@@ -353,7 +353,7 @@ const DECAY: [usize; 3] = [22, 16, 23];
 const LOW_EDGE: f64 = 250.0;
 
 fn decay(ui: &mut Ui, panel: &mut Panel<'_>) {
-    let Some(Plot { rect, gesture }) = panel.plot(
+    let Some(Plot { rect, gesture, .. }) = panel.plot(
         ui,
         96.0,
         "Decay time by frequency · Drag a band or the damping line",
@@ -463,7 +463,7 @@ const EQ: [[usize; 2]; 2] = [[32, 33], [35, 34]];
 const CUTS: [(f64, f64); 2] = [(20.0, 2000.0), (1000.0, 20_000.0)];
 
 fn tail_eq(ui: &mut Ui, panel: &mut Panel<'_>) {
-    let Some(Plot { rect, gesture }) =
+    let Some(Plot { rect, gesture, .. }) =
         panel.plot(ui, 96.0, "Tail EQ · Drag a handle to edit cut and shelf")
     else {
         return;

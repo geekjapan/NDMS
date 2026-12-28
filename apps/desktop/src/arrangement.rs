@@ -284,6 +284,10 @@ impl Arrangement {
 
     pub(crate) fn select_added_track(&mut self, track: TrackId) {
         self.select(track);
+        self.reveal_track(track);
+    }
+
+    pub(crate) fn reveal_track(&mut self, track: TrackId) {
         self.reveal_track = Some(track);
     }
 
@@ -1954,6 +1958,11 @@ impl Arrangement {
             pos2((rect.right() - controls).max(rect.left()), rect.bottom()),
         );
         let compact = rect.height() < 68.0;
+        let compact_override = compact
+            && session
+                .overridden_automation(Some(track.id))
+                .next()
+                .is_some();
         let tracks = crate::song::array(&session.document().manifest()["tracks"]);
         let route = &tracks[track.number - 1];
         let frozen = crate::freeze::Edit::of(route) == Some(crate::freeze::Edit::Unfreeze);
@@ -1967,11 +1976,14 @@ impl Arrangement {
             },
         );
         response.widget_info(|| {
-            let label = if compact && frozen {
+            let mut label = if compact && frozen {
                 format!("{} · {}", track.title, track_menu.language.text("Frozen"))
             } else {
                 track.title.clone()
             };
+            if compact_override {
+                label.push_str(" · Automation overridden");
+            }
             WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, label)
         });
         if track.kind != "Return" {
@@ -2127,7 +2139,7 @@ impl Arrangement {
             &track.title,
             title_right - rect.left() - title_x - 5.0 - indent,
             if compact { 11.0 } else { 13.0 },
-            themed(INK),
+            themed(if compact_override { AMBER } else { INK }),
         );
         let track_kind = if link_root(tracks, track.number - 1).is_some() {
             format!("{} · Linked", track.kind)

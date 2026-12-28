@@ -476,6 +476,11 @@ fn played_ranges_replace_old_material_but_stops_and_neighboring_ids_survive() {
     let before = session.document().manifest().clone();
     // Desktop saves on a worker with a separate set of in-memory IDs.
     let worker = ProjectSession::new(session.document().clone());
+    assert!(matches!(
+        take.commit_with_opening_tempo(&worker, worker.stamp(), &path),
+        Err(RecordingError::RequiresFullAdoption)
+    ));
+    assert!(!path.exists());
     let (saved, pass) = take
         .save_for_adoption(&worker, worker.stamp(), &path)
         .unwrap();

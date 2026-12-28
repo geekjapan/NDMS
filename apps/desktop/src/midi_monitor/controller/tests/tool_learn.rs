@@ -95,7 +95,7 @@ fn f2327_midi_run_context_menu_learns_midi_edges_and_keeps_tool_id_on_reopen() {
             (true, false),
             (None, None),
             &mut |_, _, _, _| {},
-            Some(&[]),
+            Some((&[], &mut { PACKET_LIMIT })),
         );
         assert!(commands.is_empty() && hosted.is_empty() && launches.is_empty());
         tools

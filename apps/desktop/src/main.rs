@@ -2313,10 +2313,11 @@ impl Desktop {
             self.recording_action(record::RecordingAction::Stop, ctx);
             return;
         }
-        let rolling_stop = self.recording.arrangement_rolling_transport()
+        let recording_stop = self.recording.arrangement_rolling_transport()
             && self.playback.playing
-            && stops_transport;
-        if rolling_stop {
+            && stops_transport
+            || self.recording.session_capture() && matches!(action, Action::Stop);
+        if recording_stop {
             self.recording_action(record::RecordingAction::Stop, ctx);
         }
         // The running processor owns the take until its complete loop has been copied.
@@ -2345,7 +2346,7 @@ impl Desktop {
             self.status("Finish the Strata recording before changing the project.");
             return;
         }
-        if !rolling_stop
+        if !recording_stop
             && self.recording.capturing()
             && !self.arrangement_parameter_action(&action)
             && matches!(
@@ -3700,38 +3701,65 @@ impl Desktop {
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn poll_midi_controller(&mut self, ctx: &Context) {
-        self.prepare_script_midi_learn(ctx);
-        self.publish_parameter_latches(ctx);
-        let workspace = self.workspace.as_ref();
         if !self.mcp.host.controllers.simulation_requested() {
             self.midi_monitor.clear_simulator();
         }
-        let selected = workspace.and_then(Workspace::selected_track);
-        let recording_slots = self.controller_recording_slots();
-        let allowed = self.controller_launch_available();
-        let editing = allowed && !self.recording.busy();
-        let writing_parameters =
-            allowed && self.recording.arrangement_parameter_position().is_some();
-        let (controls, launches, tools) = self.midi_monitor.poll_hosted(
-            ctx,
-            workspace.map(|ws| &ws.session),
-            selected,
-            (editing, writing_parameters, recording_slots.as_slice()),
-            &mut self.device_editor,
-            |note, channel, number, value| {
+        let mut budget = midi_monitor::Monitor::PACKET_LIMIT;
+        loop {
+            self.prepare_script_midi_learn(ctx);
+            self.publish_parameter_latches(ctx);
+            let workspace = self.workspace.as_ref();
+            let stamp = workspace.map(|ws| ws.session.stamp());
+            let selected = workspace.and_then(Workspace::selected_track);
+            let recording_slots = self.controller_recording_slots();
+            let allowed = self.controller_launch_available();
+            let editing = allowed && !self.recording.busy();
+            let writing_parameters =
+                allowed && self.recording.arrangement_parameter_position().is_some();
+            let (controls, launches, tools) = self.midi_monitor.poll_hosted(
+                ctx,
+                (workspace.map(|ws| &ws.session), selected),
+                (
+                    editing,
+                    writing_parameters,
+                    recording_slots.as_slice(),
+                    &mut budget,
+                ),
+                allowed,
+                &mut self.device_editor,
+                |note, channel, number, value| {
+                    self.scripts
+                        .midi_event(ctx, selected, note, channel, number, value)
+                },
+            );
+            let profile_action = self.midi_monitor.take_profile_action();
+            for launch in launches {
+                self.controller_launch(ctx, launch);
+            }
+            let current_stamp = self.workspace.as_ref().map(|ws| ws.session.stamp());
+            if !controls.is_empty()
+                && stamp == current_stamp
+                && self.controller_launch_available()
+                && (editing && !self.recording.busy()
+                    || writing_parameters
+                        && self.recording.arrangement_parameter_position().is_some())
+            {
+                self.dispatch(Action::ControllerCommands(controls), ctx);
+            }
+            if let Some((action, timestamp)) = profile_action
+                && stamp.map(|stamp| stamp.generation)
+                    == current_stamp.map(|stamp| stamp.generation)
+            {
+                self.dispatch_ordered_profile_action(ctx, action, timestamp);
+            }
+            if !writing_parameters && let Some(workspace) = &self.workspace {
                 self.scripts
-                    .midi_event(ctx, selected, note, channel, number, value)
-            },
-        );
-        for launch in launches {
-            self.controller_launch(ctx, launch);
-        }
-        if !controls.is_empty() && (editing || writing_parameters) && !self.strata_busy() {
-            self.dispatch(Action::ControllerCommands(controls), ctx);
-        }
-        if !writing_parameters && let Some(workspace) = &self.workspace {
-            self.scripts
-                .queue_midi_tools(&workspace.session, ctx, tools);
+                    .queue_midi_tools(&workspace.session, ctx, tools);
+            }
+            if profile_action.is_none() {
+                break;
+            }
+            // Resolve the remaining packets after the action changes the project's controls.
         }
     }
 

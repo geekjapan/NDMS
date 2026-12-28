@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::Range};
 
 use eframe::egui::{self, Align, Align2, Galley, Pos2, Rect, TextEdit, TextStyle, Ui, pos2};
 use ndms_scripts::javascript_line_breaks;
 
 use crate::theme;
+
+mod syntax;
 
 pub(super) fn edit(
     ui: &mut Ui,
@@ -16,15 +18,10 @@ pub(super) fn edit(
     let lines = javascript_line_breaks(source).count() + 1;
     let gutter = gutter_width(ui, lines);
     let mut layout = |ui: &Ui, buffer: &dyn egui::TextBuffer, width: f32| {
-        let format = TextStyle::Monospace.resolve(ui.style());
-        ui.fonts_mut(|fonts| {
-            fonts.layout(
-                display_editor_text(buffer.as_str()).into_owned(),
-                format,
-                egui::Color32::PLACEHOLDER,
-                width,
-            )
-        })
+        let text = buffer.as_str();
+        let mut job = syntax::job(ui, text, 0..text.len(), display_editor_text);
+        job.wrap.max_width = width;
+        ui.fonts_mut(|fonts| fonts.layout_job(job))
     };
     let output = TextEdit::multiline(source)
         .code_editor()
@@ -90,30 +87,33 @@ fn display_editor_text(source: &str) -> Cow<'_, str> {
 pub(super) fn review(
     ui: &mut Ui,
     source: &str,
+    range: Range<usize>,
     first_line: usize,
     error_line: Option<usize>,
     reveal: bool,
 ) {
-    let mut text = String::new();
-    let mut start = 0;
-    let mut lines = first_line;
-    for end in javascript_line_breaks(source) {
-        let line = &source[start..end];
-        text.push_str(&super::display_source(line));
-        if !line.ends_with('\n') {
-            text.push('\n');
-        }
-        start = end;
-        lines += 1;
-    }
-    text.push_str(&super::display_source(&source[start..]));
+    let page = &source[range.clone()];
+    let lines = javascript_line_breaks(page).count();
+    let mut job = syntax::job(ui, source, range, |text| display_review_text(text).into());
     // Keep an empty final line in the galley even when the editor ends at a line break.
-    if source.is_empty() || start == source.len() {
-        text.push(' ');
+    if page.is_empty() || page.ends_with(['\n', '\r', '\u{2028}', '\u{2029}']) {
+        job.append(
+            " ",
+            0.0,
+            egui::TextFormat::simple(
+                TextStyle::Monospace.resolve(ui.style()),
+                egui::Color32::PLACEHOLDER,
+            ),
+        );
     }
-    let gutter = gutter_width(ui, lines);
+    let gutter = gutter_width(ui, first_line + lines);
     let background = ui.painter().add(egui::Shape::Noop);
-    let mut display = text.as_str();
+    let mut layout = |ui: &Ui, _: &dyn egui::TextBuffer, width: f32| {
+        let mut job = job.clone();
+        job.wrap.max_width = width;
+        ui.fonts_mut(|fonts| fonts.layout_job(job))
+    };
+    let mut display = job.text.as_str();
     let output = TextEdit::multiline(&mut display)
         .font(TextStyle::Monospace)
         .desired_rows(1)
@@ -125,6 +125,7 @@ pub(super) fn review(
             bottom: 2,
         })
         .frame(false)
+        .layouter(&mut layout)
         .show(ui);
     if let Some(marked) = paint_gutter(
         ui,
@@ -143,6 +144,21 @@ pub(super) fn review(
             ui.scroll_to_rect(marked, Some(Align::Center));
         }
     }
+}
+
+fn display_review_text(source: &str) -> String {
+    let mut text = String::new();
+    let mut start = 0;
+    for end in javascript_line_breaks(source) {
+        let line = &source[start..end];
+        text.push_str(&super::display_source(line));
+        if !line.ends_with('\n') {
+            text.push('\n');
+        }
+        start = end;
+    }
+    text.push_str(&super::display_source(&source[start..]));
+    text
 }
 
 fn gutter_width(ui: &Ui, last_line: usize) -> f32 {
@@ -292,5 +308,113 @@ mod tests {
         };
         draw(vec![key(Key::Z, Modifiers::COMMAND)], &mut source);
         assert_eq!(source, original);
+    }
+
+    #[test]
+    fn f2310_editor_paints_tokens_without_changing_selection_or_source() {
+        let ctx = Context::default();
+        let original = "const 変数 = nota.describe(\"return\\\" //\");\r\n/* const\ncontinue */\n\
+                        const label = `日本\u{2028}false`; // \"if\"\u{2029}\
+                        return [.5e-2, 0xFF, 42];\nconstellation + const\u{301}";
+        let mut source = original.to_string();
+        let mut draw = |events| {
+            ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        let id = edit(ui, &mut source, "JavaScript source", None).id;
+                        ui.memory_mut(|memory| memory.request_focus(id));
+                    });
+                },
+            )
+        };
+
+        let output = draw(Vec::new());
+        let expected = original.replace(['\u{2028}', '\u{2029}'], "\n");
+        let galley = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(shape) if shape.galley.text() == expected => Some(&shape.galley),
+                _ => None,
+            })
+            .expect("painted source");
+        let job = &galley.job;
+        let color = |token: &str| {
+            let start = job.text.find(token).expect(token);
+            job.sections
+                .iter()
+                .find(|section| section.byte_range.contains(&start))
+                .expect(token)
+                .format
+                .color
+        };
+        let keyword = color("const");
+        let plain = color("変数");
+        let api = color("nota.describe");
+        let string = color("\"return");
+        let comment = color("/* const");
+        let number = color(".5e-2");
+        let colors = [keyword, plain, api, string, comment, number];
+        for (index, color) in colors.iter().enumerate() {
+            assert!(!colors[..index].contains(color));
+        }
+        assert_eq!(color("continue"), comment);
+        assert_eq!(color("//\""), string);
+        assert_eq!(color("日本"), string);
+        assert_eq!(color("false"), string);
+        assert_eq!(color("// \"if\""), comment);
+        assert_eq!(color("return ["), keyword);
+        assert_eq!(color("0xFF"), number);
+        assert_eq!(color("42"), number);
+        assert_eq!(color("constellation"), plain);
+        assert_eq!(color("const\u{301}"), plain);
+
+        let select_all = Event::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        let copied = draw(vec![select_all, Event::Copy]);
+        assert!(copied.platform_output.commands.iter().any(|command| {
+            matches!(command, egui::OutputCommand::CopyText(text) if text == original)
+        }));
+        assert_eq!(source, original);
+    }
+
+    #[test]
+    fn f2310_review_paints_escaped_page_inside_multiline_comment() {
+        let ctx = Context::default();
+        let source = "/* other page\r\nconst 日本\u{2028}*/\r\nnota.describe(\"\\\");\"";
+        let start = source.find("const").unwrap();
+        let output = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                review(ui, source, start..source.len(), 2, Some(3), true);
+            });
+        });
+        let expected = "const \\u{65e5}\\u{672c}\\u{2028}\n*/\\r\\n\nnota.describe(\"\\\\\");\"";
+        let galley = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(shape) if shape.galley.text() == expected => Some(&shape.galley),
+                _ => None,
+            })
+            .expect("escaped review text");
+        let sections = &galley.job.sections;
+        assert_eq!(
+            &galley.text()[sections[0].byte_range.clone()],
+            "const \\u{65e5}\\u{672c}\\u{2028}\n*/"
+        );
+        assert_eq!(
+            &galley.text()[sections[2].byte_range.clone()],
+            "nota.describe"
+        );
+        assert_ne!(sections[0].format.color, sections[2].format.color);
     }
 }

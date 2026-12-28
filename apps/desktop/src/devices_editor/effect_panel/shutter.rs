@@ -301,6 +301,7 @@ impl Controls {
     }
 
     fn automation(&self, ui: &Ui, panel: &Panel<'_>, index: usize, response: &egui::Response) {
+        super::super::parameters::cv_control(ui, response, index);
         if let Some(track) = self.track {
             crate::control_automation::Control {
                 session: panel.session,

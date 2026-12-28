@@ -119,6 +119,18 @@ impl Subscription {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn queued_for_test(packets: impl IntoIterator<Item = MidiEvent>) -> Self {
+        let input = Self::disconnected_for_test();
+        for packet in packets {
+            input
+                .reader
+                .borrow_mut()
+                .receive(MidiInputPoll::Event(packet));
+        }
+        input
+    }
+
     pub(crate) fn poll(&mut self) -> MidiInputPoll {
         let queued = self.reader.borrow_mut().poll();
         if queued != MidiInputPoll::Empty {

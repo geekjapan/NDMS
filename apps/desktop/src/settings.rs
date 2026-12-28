@@ -1369,6 +1369,14 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    fn user_theme_id(&self, light: bool) -> Option<&str> {
+        if light {
+            self.user_light_theme.as_deref()
+        } else {
+            self.user_dark_theme.as_deref()
+        }
+    }
+
     pub(crate) fn translation(&self) -> Translation {
         self.translations.translation(self.language)
     }
@@ -1833,6 +1841,7 @@ pub struct Settings {
     midi_inventory: Option<Result<ndms_io::MidiInventory, String>>,
     mcp_preview: Option<theme::SkinPreview>,
     user_skin: Option<theme::SkinPreview>,
+    system_theme: Option<egui::Theme>,
     themes_root: Option<PathBuf>,
     themes: theme::user::UserThemes,
 }
@@ -1937,21 +1946,20 @@ impl Settings {
     }
 
     pub(crate) fn apply_stored_appearance(&mut self, ctx: &Context) {
-        if (self.current.user_dark_theme.is_some() || self.current.user_light_theme.is_some())
-            && let Some(path) = &self.themes_root
-        {
+        if let Some(path) = &self.themes_root {
             self.themes = theme::user::UserThemes::scan(path);
         }
         self.render_appearance(ctx);
     }
 
     fn render_appearance(&mut self, ctx: &Context) {
+        self.system_theme = ctx.system_theme();
         self.user_skin = None;
         let prefs = self.draft.as_ref().unwrap_or(&self.current);
         theme::apply_appearance(ctx, prefs.classic, prefs.appearance);
         let light = prefs
             .appearance
-            .active(ctx.system_theme())
+            .active(self.system_theme)
             .is_some_and(theme::Palette::is_light);
         if let Some(theme) = self.user_theme(light) {
             self.user_skin = theme::SkinPreview::wear_user(
@@ -1964,17 +1972,41 @@ impl Settings {
     }
 
     pub(crate) fn user_theme(&self, light: bool) -> Option<&ndms_mcp::ThemeDraft> {
-        let prefs = self.preview();
-        let id = if light {
-            prefs.user_light_theme.as_deref()
-        } else {
-            prefs.user_dark_theme.as_deref()
-        }?;
+        let id = self.preview().user_theme_id(light)?;
+        self.loaded_themes().find(id, light)
+    }
+
+    fn loaded_themes(&self) -> &theme::user::UserThemes {
         self.appearance_editor
             .catalog()
             .filter(|_| self.draft.is_some())
             .unwrap_or(&self.themes)
-            .find(id, light)
+    }
+
+    pub(crate) fn mcp_user_theme_view(&self) -> ndms_mcp::UserThemeView {
+        let catalog = self.loaded_themes();
+        let worn = self.user_skin.as_ref().map(theme::SkinPreview::id);
+        let try_on = self.draft.as_ref().is_some_and(|draft| {
+            let stored_palette = self.current.appearance.active(self.system_theme);
+            let light = stored_palette.is_some_and(theme::Palette::is_light);
+            let stored_skin = self
+                .current
+                .user_theme_id(light)
+                .and_then(|id| self.themes.find(id, light))
+                .map(ndms_mcp::ThemeDraft::id);
+            worn != stored_skin
+                || (worn.is_none() && draft.appearance.active(self.system_theme) != stored_palette)
+        });
+        ndms_mcp::UserThemeView {
+            themes: catalog.choices.clone(),
+            problems: catalog.shared_problems.clone(),
+            stored_dark: self.current.user_dark_theme.clone(),
+            stored_light: self.current.user_light_theme.clone(),
+            worn: worn.map(str::to_owned),
+            follow_system: self.current.appearance.color_mode == theme::ColorMode::System,
+            light_mode: self.current.appearance.color_mode == theme::ColorMode::Light,
+            try_on,
+        }
     }
 
     pub(crate) fn initialize_graphics(
@@ -2048,6 +2080,43 @@ impl Settings {
         true
     }
 
+    pub(crate) fn apply_mcp_appearance(
+        &mut self,
+        ctx: &Context,
+        action: &ndms_mcp::AppearanceAction,
+    ) -> bool {
+        use ndms_mcp::AppearanceAction::{ApplyTheme, ApplyUserTheme, SetLook};
+
+        if self.is_open() {
+            return false;
+        }
+        match action {
+            SetLook(look) => return self.apply_mcp_look(ctx, *look),
+            ApplyTheme(look) => {
+                self.current.appearance.color_mode = theme::ColorMode::Dark;
+                self.current.appearance.dark = None;
+                self.current.user_dark_theme = None;
+                return self.apply_mcp_look(ctx, *look);
+            }
+            ApplyUserTheme(draft) => {
+                let light = theme::user::is_light(draft);
+                if self.themes.find(draft.id(), light) != Some(draft) {
+                    return false;
+                }
+                if light {
+                    self.current.appearance.color_mode = theme::ColorMode::Light;
+                    self.current.user_light_theme = Some(draft.id().to_owned());
+                } else {
+                    self.current.appearance.color_mode = theme::ColorMode::Dark;
+                    self.current.user_dark_theme = Some(draft.id().to_owned());
+                }
+            }
+        }
+        self.revert_mcp_theme();
+        self.render_appearance(ctx);
+        true
+    }
+
     pub(crate) fn mcp_preview_id(&self) -> Option<&str> {
         self.mcp_preview.as_ref().map(theme::SkinPreview::id)
     }
@@ -2071,11 +2140,12 @@ impl Settings {
     }
 
     pub(crate) fn sync_os_appearance(&mut self, ctx: &Context) {
+        self.system_theme = ctx.system_theme();
         let prefs = self.preview();
         if self.mcp_preview.is_none() && prefs.appearance.color_mode == theme::ColorMode::System {
             let light = prefs
                 .appearance
-                .active(ctx.system_theme())
+                .active(self.system_theme)
                 .is_some_and(theme::Palette::is_light);
             if light != (ctx.theme() == egui::Theme::Light) {
                 self.render_appearance(ctx);

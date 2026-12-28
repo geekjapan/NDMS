@@ -1222,23 +1222,17 @@ impl DeviceEditor {
         session: &ProjectSession,
         (track, id, stage, slot): (TrackId, DeviceId, DeviceKind, usize),
         language: Language,
-        (size, remove): (ModularCardSize, bool),
+        (size, remove, capture_cv): (ModularCardSize, bool, bool),
         commands: &mut Vec<Command>,
-    ) {
+    ) -> Option<(usize, egui::Rect)> {
         let tracks = array(&session.document().manifest()["tracks"]);
-        let Some(node) = session
+        let node = session
             .track_index(track)
-            .and_then(|index| tracks.get(index))
-        else {
-            return;
-        };
+            .and_then(|index| tracks.get(index))?;
         let values = stage_values(node, stage);
-        let Some(value) = values
+        let value = values
             .get(slot)
-            .filter(|_| session.device_id(track, stage, slot) == Some(id))
-        else {
-            return;
-        };
+            .filter(|_| session.device_id(track, stage, slot) == Some(id))?;
         let card = Card {
             id,
             stage,
@@ -1262,7 +1256,19 @@ impl DeviceEditor {
         if remove {
             self.remove_cards(chain, &[card], commands);
         }
-        self.modular_body(ui, card, chain, size, commands);
+        let mut draw = |ui: &mut Ui| self.modular_body(ui, card, chain, size, commands);
+        let cv_control = if capture_cv
+            && ui.is_enabled()
+            && stage == DeviceKind::Audio
+            && !rack
+            && !is_plugin(card)
+            && crate::custom_devices::kind(stage, value).is_none()
+        {
+            parameters::capture_cv_control(ui, draw)
+        } else {
+            draw(ui);
+            None
+        };
         if rack {
             if ui.is_enabled() {
                 self.racks
@@ -1273,6 +1279,7 @@ impl DeviceEditor {
                 self.modular_racks.get_mut(&id).expect("rack exists"),
             );
         }
+        cv_control
     }
 
     fn modular_body(

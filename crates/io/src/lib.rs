@@ -742,7 +742,12 @@ impl Output {
     }
 
     pub fn xrun_count(&self) -> u64 {
-        self.counters.xruns.load(Relaxed)
+        let count = self.counters.xruns.load(Relaxed);
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        if let Some(asio) = self.asio() {
+            return count.saturating_add(asio.xrun_count());
+        }
+        count
     }
 
     pub fn cpu_load(&self) -> f32 {
@@ -754,7 +759,7 @@ impl Output {
         self.counters.audio_thread_cpu_seconds()
     }
 
-    /// Inject one synthetic dropout notification into the same counter as the native callback.
+    /// Inject one synthetic dropout notification into the reported count.
     pub fn xrun_selftest(&self) -> bool {
         let before = self.xrun_count();
         self.counters.notify_xrun();

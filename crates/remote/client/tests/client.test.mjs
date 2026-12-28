@@ -64,8 +64,10 @@ test('remote gestures follow one connection and one project generation', { timeo
     host: 'Synthetic Host', tracks, you: selected, access, follow: following, ready: true, rev: revision,
     sections: [['Start', 0], ['Verse', 8], ['Outro', 28]],
   });
-  const macro = (ws, id, name, txt) => publish(ws, 'mac', {
-    id, di: 0, pg: 0, devs: ['Synth'], pgs: ['Main'], k: [{ n: name, v: 0.4, txt }],
+  const macro = (ws, id, name, txt, pg = 0) => publish(ws, 'mac', {
+    id, di: 0, pg, devs: ['Synth', 'Plate Reverb'], pgs: ['Main', 'Alternate'],
+    k: [{ n: name, v: 0.4, txt }, ...['Gain', 'Release', 'Attack', 'Width', 'Drive', 'Mix', 'Level']
+      .map((n, i) => ({ n, v: 0.5, txt: `${i + 1} dB` }))],
   });
 
   const xy = (ws, id, ok = true) => publish(ws, 'xy', {
@@ -468,7 +470,9 @@ test('remote gestures follow one connection and one project generation', { timeo
     await page.getByText('40%', { exact: true }).waitFor();
     const knob = page.locator('[data-macro="0"]');
     const display = page.locator('.macro-display');
+    const openFull = page.getByRole('button', { name: 'Full screen', exact: true });
     assert.ok(await display.isHidden());
+    assert.ok(await openFull.isDisabled());
     const dots = Buffer.alloc(128 * 48 / 16, 0xf0);
     dots[0] = 0xff;
     const led = { id: 5, di: 0, pg: 0, w: 128, h: 48, bpp: 4, enc: 'rle4', seq: 1, f: dots.toString('base64') };
@@ -480,16 +484,101 @@ test('remote gestures follow one connection and one project generation', { timeo
       const alpha = x => ctx.getImageData(x, 2, 1, 1).data[3];
       return canvas.width === 512 && canvas.height === 192 && alpha(2) > alpha(66);
     }));
-    publish(peer, 'led', { ...led, id: 8, seq: 2, f: 'AA==' });
+    const full = page.getByRole('dialog');
+    const device = page.getByLabel('Macro device');
+    const macroPage = page.getByLabel('Macro page');
+    const knobBoxes = () => page.getByRole('slider').evaluateAll(inputs => inputs.map(input => {
+      const { x, y, width, height } = input.getBoundingClientRect();
+      return { x, y, width, height };
+    }));
+    const portrait = await knobBoxes();
+    const portraitDisplayWidth = (await display.boundingBox()).width;
+    assert.equal(portrait.length, 8);
+    assert.equal(new Set(portrait.map(box => box.y)).size, 2);
+    assert.ok(portrait.every(box => box.width >= 44 && box.height >= 44));
+    assert.ok(await full.isHidden());
+    const beforeRotate = seen.length;
+    await knob.focus();
+    await pointer(knob, 'pointerdown', 61);
+    await until(() => seen.slice(beforeRotate).some(({ t, ph }) => t === 'mac' && ph === 1), 'macro gesture starts before rotation');
+    await page.setViewportSize({ width: 812, height: 375 });
+    const landscape = await knobBoxes();
+    assert.equal(new Set(landscape.map(box => box.y)).size, 1);
+    assert.ok(landscape.every((box, i) => box.width >= 44 && box.height >= 44 && (!i || box.x > landscape[i - 1].x)));
+    assert.ok((await display.boundingBox()).width > portraitDisplayWidth);
+    assert.equal(await device.inputValue(), '0');
+    assert.equal(await macroPage.inputValue(), '0');
+    assert.equal(await knob.inputValue(), '0.4');
+    assert.ok(await knobBeforeFrame.evaluate(input => input === document.activeElement));
+    assert.ok(await full.isHidden());
+    await pointer(knob, 'pointerup', 61);
+    await until(() => seen.slice(beforeRotate).some(({ t, ph }) => t === 'mac' && ph === 2), 'macro gesture releases after rotation');
+    assert.deepEqual(seen.slice(beforeRotate).filter(({ t }) => ['mac', 'nav', 'sub'].includes(t))
+      .map(({ t, ph, id, di, pg }) => [t, ph, id, di, pg]), [['mac', 1, 5, 0, 0], ['mac', 2, 5, 0, 0]]);
+
+    await page.setViewportSize({ width: 460, height: 320 });
+    await page.getByRole('slider', { name: 'Level', exact: true }).scrollIntoViewIfNeeded();
+    assert.ok((await knobBoxes()).every(box => box.width >= 44 && box.height >= 44));
+    assert.ok(await page.evaluate(() => document.body.scrollWidth <= innerWidth));
+
+    await page.locator('dialog').evaluate(dialog => {
+      dialog.showModal = () => { throw new DOMException('Unavailable', 'InvalidStateError'); };
+    });
+    await openFull.click();
+    await page.getByText('The device display could not open full screen.').waitFor();
+    assert.ok(await display.isVisible());
+    assert.ok(await full.isHidden());
+    await page.locator('dialog').evaluate(dialog => { delete dialog.showModal; });
+    await openFull.click();
+    await full.waitFor();
+    assert.equal(await full.evaluate(dialog => {
+      const rect = dialog.getBoundingClientRect();
+      return rect.x === 0 && rect.y === 0 && rect.width === innerWidth && rect.height === innerHeight;
+    }), true);
+    const fullDisplay = full.getByRole('img', { name: 'Device display' });
+    const firstDotAlpha = (canvas, x) => canvas.evaluate((element, dotX) =>
+      element.getContext('2d').getImageData(dotX, 2, 1, 1).data[3], x);
+    assert.equal(await firstDotAlpha(fullDisplay, 2), await firstDotAlpha(display, 2));
+    await page.setViewportSize({ width: 375, height: 812 });
+    assert.ok(await full.isVisible());
+    assert.equal(await full.getByRole('button', { name: 'Previous page' }).isDisabled(), true);
+    await full.getByRole('button', { name: 'Next page' }).click();
+    await until(() => seen.some(({ t, s, i }) => t === 'nav' && s === 'page' && i === 1), 'fullscreen advances the current device page');
+    macro(peer, 5, 'Tone', '40%', 1);
+    await full.getByText('Synth · Alternate', { exact: true }).waitFor();
+    await full.getByText('Waiting for the device display…').waitFor();
+    assert.ok(await fullDisplay.isHidden());
+    const alternateDots = Buffer.alloc(128 * 48 / 16, 0xf0);
+    alternateDots[1] = 0xff;
+    publish(peer, 'led', { ...led, pg: 1, seq: 2, f: alternateDots.toString('base64') });
+    await fullDisplay.waitFor();
+    assert.ok(await firstDotAlpha(fullDisplay, 66) > await firstDotAlpha(fullDisplay, 2));
+    assert.equal(await full.getByRole('button', { name: 'Next page' }).isDisabled(), true);
+    await full.getByRole('button', { name: 'Close', exact: true }).click();
+    await full.waitFor({ state: 'hidden' });
+    assert.equal(await macroPage.inputValue(), '1');
+    await page.locator('[aria-controls="macro-fullscreen"]:focus').waitFor();
+    await openFull.click();
+    await full.waitFor();
+    await page.keyboard.press('Escape');
+    await full.waitFor({ state: 'hidden' });
+    macro(peer, 5, 'Tone', '40%');
+    publish(peer, 'led', { ...led, seq: 3 });
+    await page.waitForFunction(() => document.querySelector('[aria-label="Macro page"]')?.value === '0');
+    await display.waitFor();
+    const currentKnob = await knob.elementHandle();
+
+    publish(peer, 'led', { ...led, id: 8, seq: 4, f: 'AA==' });
     publish(peer, 'tp', { bpm: 123 });
     await page.getByText('123.0 BPM').waitFor();
     assert.ok(await display.isVisible());
-    publish(peer, 'led', { ...led, seq: 3, f: 'AA==' });
+    publish(peer, 'led', { ...led, seq: 5, f: 'AA==' });
     await display.waitFor({ state: 'hidden' });
-    assert.ok(await knobBeforeFrame.evaluate(input => input.isConnected));
+    assert.ok(await currentKnob.evaluate(input => input.isConnected));
+    const beforeRelease = seen.length;
     await pointer(knob, 'pointerdown', 5);
     await pointer(knob, 'pointerup', 5);
-    await until(() => seen.some(({ t, ph, di, pg }) => t === 'mac' && ph === 2 && di === 0 && pg === 0), 'macro release includes device and page');
+    await until(() => seen.slice(beforeRelease).some(({ t, ph, di, pg }) => t === 'mac' && ph === 2 && di === 0 && pg === 0), 'macro release includes device and page');
 
     const staleKnob = await knob.elementHandle();
     const staleDevice = await page.getByLabel('Macro device').elementHandle();

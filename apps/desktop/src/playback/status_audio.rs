@@ -52,7 +52,15 @@ impl Playback {
             return audio;
         }
         audio.callback_frames = status.callback_frames.or(config.buffer_frames);
-        audio.dropouts = output.xrun_count().saturating_sub(self.dropout_baseline);
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        let reports_dropouts = output.asio().is_some();
+        #[cfg(all(windows, not(target_pointer_width = "64")))]
+        let reports_dropouts = false;
+        #[cfg(not(windows))]
+        let reports_dropouts = true;
+        if reports_dropouts {
+            audio.dropouts = output.xrun_count().saturating_sub(self.dropout_baseline);
+        }
         audio.owner = buffer_owner(output);
         audio.can_change = !self.preparing;
         audio

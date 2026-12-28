@@ -1943,6 +1943,130 @@ mod tests {
     }
 
     #[test]
+    fn f0996_stop_latches_routed_cc_and_discard_selects_the_previous_sweep() {
+        use crate::record::{Phase, RecordingAction, Saved};
+        use crate::{Action, Desktop, Workspace};
+        use eframe::egui::Context;
+        use ndms_midi::{MidiEvent, MidiEventKind};
+        use ndms_project::ProjectDocument;
+        use ndms_session::Command;
+
+        let ctx = Context::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39, "uid": "cefd396d-bee2-4646-823f-b9887ea9b376",
+                "transport": {"bpm": 120},
+                "tracks": [
+                    {"type": 1, "armed": true, "volume": 1.0, "automation": [
+                        {"target": 7, "paramIndex": 1, "points": [
+                            {"beat": 0.0, "value": 0.1}, {"beat": 2.0, "value": 0.2}
+                        ]}
+                    ]},
+                    {"type": 1, "armed": true}
+                ]
+            }))
+            .unwrap();
+        let before = document.manifest().clone();
+        let mut app = Desktop::empty(None, Vec::new());
+        app.workspace = Some(Workspace::new(document, &ctx, false));
+        let session = &app.workspace.as_ref().unwrap().session;
+        let stamp = session.stamp();
+        let track = session.track_id(0).unwrap();
+        let (mut capture, mut input) = Capture::synthetic_midi_preview(
+            tmp.path(),
+            session,
+            Range {
+                start: 0,
+                punch_in: None,
+                punch_out: None,
+                loop_frames: Some(24_000),
+                project_loop: None,
+            },
+            &[0, 1],
+            true,
+        );
+        let cc = |frame_offset, track, channel, value| MidiEvent {
+            frame_offset,
+            track,
+            channel,
+            role: 0,
+            kind: MidiEventKind::ControlChange {
+                controller: 1,
+                value,
+            },
+        };
+        let events = [
+            cc(6_000, 0, 1, 127),
+            cc(12_000, 1, 7, 32),
+            cc(36_000, 0, 4, 63),
+        ];
+        assert_eq!(input.push(stamp.generation, 0, &events), events.len());
+        capture.preview_test_clock(36_000);
+        app.recording.phase = Phase::Capturing(Box::new(capture));
+        app.dispatch(
+            Action::ControllerCommands(vec![Command::SetVolume { track, value: 0.5 }]),
+            &ctx,
+        );
+        let Phase::Capturing(capture) = &mut app.recording.phase else {
+            panic!("expected capturing take");
+        };
+        capture.preview_test_clock(42_000);
+        app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.recording.capturing() {
+            app.recording_tick(&ctx);
+            assert!(Instant::now() < deadline, "{:?}", app.recording.message);
+            std::thread::yield_now();
+        }
+
+        let Phase::Review(review) = &app.recording.phase else {
+            panic!("expected take review: {:?}", app.recording.message);
+        };
+        assert_eq!(review.recording.selected_take(), Some(1));
+        let (latest, _) = review
+            .save_to(&tmp.path().join("latest.nota"), false)
+            .unwrap();
+        let latest = &latest.manifest()["tracks"][0];
+        let points = latest["automation"][0]["points"].as_array().unwrap();
+        assert_eq!(points[0]["value"], 1.0);
+        assert!(
+            points
+                .iter()
+                .any(|p| p["beat"] == 0.75 && p["value"] == 63.0 / 127.0)
+        );
+        assert!(latest["midiClips"].is_null());
+        assert_eq!(latest["volume"], 0.5);
+
+        app.dispatch(Action::Recording(RecordingAction::DiscardLatest), &ctx);
+        let Phase::Review(review) = std::mem::take(&mut app.recording.phase) else {
+            panic!("expected take review after discarding");
+        };
+        assert_eq!(review.recording.selected_take(), Some(0));
+        let saved = review.save_to(&tmp.path().join("retained.nota"), false);
+        app.finish_recording_save(
+            &ctx,
+            Saved {
+                review,
+                document: saved,
+            },
+        );
+        let session = &app.workspace.as_ref().unwrap().session;
+        let tracks = &session.document().manifest()["tracks"];
+        let points = tracks[0]["automation"][0]["points"].as_array().unwrap();
+        assert!(points.iter().any(|p| p["beat"] == 1.0 && p["value"] == 1.0));
+        assert_eq!(tracks[0]["volume"], 1.0);
+        assert!(tracks[0]["midiClips"].is_null());
+        let controllers = &tracks[1]["midiClips"][0]["controllers"];
+        assert_eq!(controllers[0]["ctl"], 1);
+        assert_eq!(controllers[0]["channel"], 8);
+        app.dispatch(Action::Undo, &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.document().manifest(), &before);
+        assert!(!session.can_undo());
+    }
+
+    #[test]
     fn f1022_arrangement_midi_take_keeps_released_pointer_and_latched_controller_together() {
         use crate::record::{Phase, RecordingAction, Saved, parameters};
         use crate::{Action, Desktop, Workspace};

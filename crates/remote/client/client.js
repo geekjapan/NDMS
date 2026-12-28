@@ -5,6 +5,7 @@
 const byId = id => document.getElementById(id);
 const status = byId('status');
 const surface = byId('surface');
+const macroFullscreen = byId('macro-fullscreen');
 const tracks = byId('tracks');
 const noteNames = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B'];
 const title = pitch => noteNames[pitch % 12] + (Math.floor(pitch / 12) - 1);
@@ -586,6 +587,7 @@ function refresh() {
     tab.setAttribute('aria-pressed', String(tab.dataset.screen === model.screen));
   }
   updateTransport(project);
+  if (macroFullscreen.open && (!live() || model.screen !== 'Macros')) macroFullscreen.close();
   if (!live()) return;
 
   const mixShape = model.mix?.ch.map(row => row[0]);
@@ -2061,7 +2063,19 @@ function buildScenes() {
 const macroWidth = 128;
 const macroHeight = 48;
 const macroPitch = 4;
-let paintedMacro;
+const paintedMacros = new WeakMap();
+const fullscreenCanvas = makeMacroDisplay('macro-fullscreen-display');
+byId('macro-fullscreen-picture').append(fullscreenCanvas);
+
+function makeMacroDisplay(className) {
+  const canvas = node('canvas', undefined, className);
+  canvas.width = macroWidth * macroPitch;
+  canvas.height = macroHeight * macroPitch;
+  canvas.setAttribute('role', 'img');
+  canvas.setAttribute('aria-label', 'Device display');
+  canvas.hidden = true;
+  return canvas;
+}
 
 function matchesMacroPage(frame) {
   const macro = macros();
@@ -2092,13 +2106,23 @@ function readMacroFrame(packet) {
 
 function updateMacroDisplay() {
   const canvas = surface.querySelector('.macro-display');
-  if (!canvas) return;
+  const open = surface.querySelector('.macro-fullscreen-open');
+  if (canvas) paintMacroDisplay(canvas);
+  if (open) open.disabled = canvas.hidden;
+  if (macroFullscreen.open) {
+    paintMacroDisplay(fullscreenCanvas);
+    byId('macro-fullscreen-empty').hidden = !fullscreenCanvas.hidden;
+  }
+}
+
+function paintMacroDisplay(canvas) {
   const frame = model.macroFrame;
   canvas.hidden = !matchesMacroPage(frame);
   if (canvas.hidden) return;
   const trackColor = track()?.color;
   const color = validColor(trackColor) ? trackColor : getComputedStyle(canvas).getPropertyValue('--accent').trim();
-  if (paintedMacro?.canvas === canvas && paintedMacro.frame === frame && paintedMacro.color === color) return;
+  const painted = paintedMacros.get(canvas);
+  if (painted?.frame === frame && painted.color === color) return;
   const ctx = canvas.getContext('2d');
   if (!ctx) {
     canvas.hidden = true;
@@ -2118,23 +2142,59 @@ function updateMacroDisplay() {
     ctx.globalAlpha = level === 0 ? 0.08 : 0.16 + 0.84 * level / 15;
     ctx.fill(path);
   }
-  paintedMacro = { canvas, frame, color };
+  paintedMacros.set(canvas, { frame, color });
 }
 
+function updateMacroFullscreenNavigation() {
+  const macro = macros();
+  const device = macro?.devs?.[macro.di];
+  const page = macro?.pgs?.[macro.pg];
+  byId('macro-fullscreen-title').textContent = [device, page].filter(Boolean).join(' · ') || 'Device display';
+  byId('macro-fullscreen-prev').disabled = !canControl() || !(macro?.pg > 0);
+  byId('macro-fullscreen-next').disabled = !canControl() || !(macro?.pg < macro?.pgs?.length - 1);
+}
+
+for (const [id, step] of [['macro-fullscreen-prev', -1], ['macro-fullscreen-next', 1]]) {
+  byId(id).addEventListener('click', () => {
+    if (macroFullscreen.open && model.screen === 'Macros') edit({ t: 'nav', s: 'page', i: step });
+  });
+}
+macroFullscreen.addEventListener('close', () => {
+  if (!macroFullscreen.open && live() && model.screen === 'Macros' &&
+      (document.activeElement === document.body || macroFullscreen.contains(document.activeElement))) {
+    surface.querySelector('.macro-fullscreen-open')?.focus({ preventScroll: true });
+  }
+});
+
 function buildMacros() {
-  surface.append(node('h2', 'Macros'));
-  const display = node('canvas', undefined, 'macro-display');
-  display.width = macroWidth * macroPitch;
-  display.height = macroHeight * macroPitch;
-  display.setAttribute('role', 'img');
-  display.setAttribute('aria-label', 'Device display');
-  display.hidden = true;
+  const heading = node('div', undefined, 'section-bar');
+  heading.append(node('h2', 'Macros'));
+  surface.append(heading);
   const macro = macros();
   if (!macro || !macro.k.length) {
-    surface.append(display, node('p', 'No macro controls on this track.', 'empty'));
+    surface.append(node('p', 'No macro controls on this track.', 'empty'));
     return;
   }
-  const row = node('div', undefined, 'section-bar');
+  const display = makeMacroDisplay('macro-display');
+  if (typeof macroFullscreen.showModal === 'function') {
+    const open = button('Full screen', () => {
+      if (!live() || display.hidden || macroFullscreen.open) return;
+      try {
+        macroFullscreen.showModal();
+      } catch {
+        notice('The device display could not open full screen.');
+        return;
+      }
+      updateMacroFullscreenNavigation();
+      updateMacroDisplay();
+    });
+    open.className = 'macro-fullscreen-open';
+    open.setAttribute('aria-haspopup', 'dialog');
+    open.setAttribute('aria-controls', 'macro-fullscreen');
+    open.disabled = true;
+    heading.append(open);
+  }
+  const row = node('div', undefined, 'section-bar macro-nav');
   const device = document.createElement('select');
   device.setAttribute('aria-label', 'Macro device');
   device.disabled = !canControl();
@@ -2155,7 +2215,8 @@ function buildMacros() {
     });
     row.append(page);
   }
-  surface.append(row, display);
+  const bank = node('div', undefined, 'macro-bank');
+  surface.append(row, display, bank);
   for (const [i, knob] of macro.k.entries()) {
     if (!knob.n) continue;
     const row = node('div', undefined, 'macro-row');
@@ -2164,7 +2225,7 @@ function buildMacros() {
     });
     range.dataset.macro = i;
     row.append(label, node('output'));
-    surface.append(row);
+    bank.append(row);
   }
 }
 
@@ -2213,6 +2274,7 @@ function updateSurface(themeChanged = false) {
     updateXy();
   } else if (model.screen === 'Macros') {
     updateMacroDisplay();
+    if (macroFullscreen.open) updateMacroFullscreenNavigation();
     const macro = macros();
     for (const control of surface.querySelectorAll('[data-macro]')) {
       const knob = macro.k[Number(control.dataset.macro)];

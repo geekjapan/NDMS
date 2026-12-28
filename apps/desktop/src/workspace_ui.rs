@@ -19,6 +19,8 @@ use crate::{
 
 pub(super) mod app_menu;
 #[cfg(test)]
+mod automation_override_tests;
+#[cfg(test)]
 mod clip_maximized_tests;
 mod detached_keys;
 mod detail;
@@ -638,7 +640,7 @@ impl Desktop {
         let clock = transport_readouts::Clock::read(workspace, &self.playback);
         let beat = clock.beat;
         let stamp = workspace.session.stamp();
-        let overrides = workspace.session.has_automation_overrides();
+        let overrides = workspace.session.automation_override_count();
         let writing = self.parameter_recording_pending();
         let collapsed = self.collapsed_app_menu(ctx);
         let menu_width = if collapsed {
@@ -646,14 +648,16 @@ impl Desktop {
         } else {
             0.0
         };
-        let quick_width = 32.0;
-        let controls_width = ctx.available_rect().width()
-            - menu_width
-            - quick_width
-            - ctx.style().spacing.item_spacing.x;
+        let spacing = ctx.style().spacing.item_spacing.x;
+        let controls_width = ctx.available_rect().width() - menu_width - 32.0 - spacing;
         let compact = controls_width < 800.0;
-        let split_primary = controls_width < 570.0;
-        let stacked = controls_width < if overrides { 2040.0 } else { 1840.0 };
+        let quick_width = if compact && overrides > 0 {
+            64.0 + spacing
+        } else {
+            32.0
+        };
+        let split_primary = controls_width - (quick_width - 32.0) < 570.0;
+        let stacked = controls_width < if overrides > 0 { 2040.0 } else { 1840.0 };
         let height = if stacked { 86.0 } else { 68.0 };
         let fits = Self::mixer_fits(detail_docked, ctx.available_rect().height() - height);
         let mut reveal_mixer = false;
@@ -692,7 +696,19 @@ impl Desktop {
                                 blocked: click_disabled,
                             },
                             &mut reveal_mixer,
-                        )
+                        );
+                        if compact
+                            && overrides > 0
+                            && reenable_automation_button(
+                                ui,
+                                tr("Re-enable automation"),
+                                overrides,
+                                true,
+                                !click_disabled,
+                            )
+                        {
+                            actions.push(Action::ReenableAutomation);
+                        }
                     },
                 );
                 let mut controls = ui.new_child(egui::UiBuilder::new().max_rect(controls_rect));
@@ -892,7 +908,15 @@ impl Desktop {
                         if stacked {
                             ui.end_row();
                         }
-                        if overrides && ui.button(tr("Re-enable automation")).clicked() {
+                        if overrides > 0
+                            && reenable_automation_button(
+                                ui,
+                                tr("Re-enable automation"),
+                                overrides,
+                                false,
+                                !click_disabled,
+                            )
+                        {
                             actions.push(Action::ReenableAutomation);
                         }
                         well(ui, |ui| {
@@ -2011,7 +2035,10 @@ impl Desktop {
                         self.playback.mixer_meters(&workspace.session),
                         self.playback.playing,
                         self.playback.mixer_stereo(&workspace.session),
-                        self.playback.mixer_master_controls(&workspace.session),
+                        Some(mixer::Readback {
+                            beat: self.playback.beat,
+                            master: self.playback.mixer_master_controls(&workspace.session),
+                        }),
                         mixer::CueOutput::read(&self.playback),
                     );
                     take_mixer(result, workspace.session.stamp(), actions);
@@ -2073,7 +2100,10 @@ impl Desktop {
                     self.playback.mixer_meters(&workspace.session),
                     self.playback.playing,
                     self.playback.mixer_stereo(&workspace.session),
-                    self.playback.mixer_master_controls(&workspace.session),
+                    Some(mixer::Readback {
+                        beat: self.playback.beat,
+                        master: self.playback.mixer_master_controls(&workspace.session),
+                    }),
                     mixer::CueOutput::read(&self.playback),
                 ),
                 workspace.session.stamp(),
@@ -3526,6 +3556,20 @@ fn menu(
         actions.push(action);
         ui.close();
     }
+}
+
+fn reenable_automation_button(
+    ui: &mut Ui,
+    label: &str,
+    count: usize,
+    compact: bool,
+    enabled: bool,
+) -> bool {
+    let button = primary_button(if compact { "↺" } else { label });
+    let caption = format!("{label} ({count})");
+    let response = ui.add_enabled(enabled, button).on_hover_text(&caption);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, &caption));
+    response.clicked()
 }
 
 fn tap_tempo_button(ui: &mut Ui, enabled: bool, taps: usize, language: Language) -> bool {

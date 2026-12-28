@@ -168,6 +168,8 @@ pub enum RecordingError {
     TakeSize,
     #[error("recording worker panicked")]
     Worker,
+    #[error("use save_for_adoption to retain recording edits for Undo")]
+    RequiresFullAdoption,
     #[error("nothing was recorded")]
     Empty,
     #[error("recording dropped MIDI or Session events ({0:?})")]

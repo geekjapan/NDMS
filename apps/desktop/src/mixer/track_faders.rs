@@ -2,11 +2,86 @@
 // The compact meter and fader interaction follow Nota's Controls/MeterFader.cs.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use std::sync::Arc;
+
 use eframe::egui::accesskit::{Action, ActionData};
+
+use ndms_engine::{MixTarget, MixerAutomation, NodeId, prepare_mixer_automation};
 
 use super::*;
 use crate::control_automation::Control;
 use ndms_session::{AutomationLaneKey, AutomationTarget};
+
+pub(super) struct Values {
+    pub(super) gain: f64,
+    pub(super) pan: f64,
+}
+
+impl Values {
+    pub(super) fn base(track: &Track) -> Self {
+        Self {
+            gain: track.volume,
+            pan: track.pan,
+        }
+    }
+}
+
+pub(super) struct TrackCurves {
+    gain: MixerAutomation,
+    pan: MixerAutomation,
+}
+
+impl TrackCurves {
+    pub(super) fn at(&self, beat: f64, track: &Track) -> Values {
+        let sample = |curve: &MixerAutomation, base| {
+            if curve.points().is_empty() {
+                base
+            } else {
+                f64::from(curve.value_at(beat))
+            }
+        };
+        Values {
+            gain: sample(&self.gain, track.volume),
+            pan: sample(&self.pan, track.pan).clamp(-1.0, 1.0),
+        }
+    }
+}
+
+pub(super) fn curves(ui: &Ui, session: &ProjectSession) -> Arc<[TrackCurves]> {
+    let key = Id::new("mixer-track-curves");
+    let stamp = session.stamp();
+    if let Some((_, curves)) = ui
+        .data(|data| data.get_temp::<(Stamp, Arc<[TrackCurves]>)>(key))
+        .filter(|(previous, _)| *previous == stamp)
+    {
+        return curves;
+    }
+    let curves: Arc<[TrackCurves]> = session
+        .playback_document()
+        .ok()
+        .map(|document| {
+            let manifest = document.manifest();
+            let read = |target| prepare_mixer_automation(manifest, target).unwrap_or_default();
+            (0..array(&manifest["tracks"]).len())
+                .map(|index| {
+                    let track = NodeId::Track(index);
+                    TrackCurves {
+                        gain: read(MixTarget::Volume(track)),
+                        pan: read(MixTarget::Pan(track)),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    ui.data_mut(|data| data.insert_temp(key, (stamp, Arc::clone(&curves))));
+    curves
+}
+
+#[derive(Clone, Copy)]
+struct Drag {
+    start: f64,
+    value: f64,
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Target {
@@ -60,16 +135,18 @@ pub(super) fn slider(
     track: &Track,
     stamp: Stamp,
     target: Target,
+    reading: f64,
     session: &ProjectSession,
     input: &mut MixerInput,
 ) {
-    let (original, default, range, suffix) = match target {
-        Target::Gain => (track.volume, 1.0, 0.0..=1.5, " ×"),
-        Target::Pan => (track.pan, 0.0, -1.0..=1.0, ""),
+    let (default, range, suffix) = match target {
+        Target::Gain => (1.0, 0.0..=1.5, " ×"),
+        Target::Pan => (0.0, -1.0..=1.0, ""),
     };
     let key = ui.id().with(("track-fader", suffix));
     let preview = take_preview(ui, key, stamp);
-    let mut value = preview.unwrap_or(original);
+    let start = preview.map_or(reading, |drag| drag.start);
+    let mut value = preview.map_or(reading, |drag| drag.value);
     let (rail, field) = slider_widget(
         ui,
         layout,
@@ -86,7 +163,7 @@ pub(super) fn slider(
     let rail = project_focus(ui, rail);
     let field = project_focus(ui, field);
     let response = rail.union(field);
-    if let Some((value, released)) = pointer_touch(ui, &response, value, original) {
+    if let Some((value, released)) = pointer_touch(ui, &response, value, start) {
         crate::record::parameters::touch(
             ui.ctx(),
             stamp,
@@ -98,7 +175,7 @@ pub(super) fn slider(
         ui,
         key,
         stamp,
-        original,
+        start,
         preview,
         &response,
         if reset { default } else { value },
@@ -122,10 +199,10 @@ fn double_click_reset(ui: &Ui, response: &egui::Response, stamp: Stamp) -> bool 
     })
 }
 
-fn take_preview(ui: &Ui, key: Id, stamp: Stamp) -> Option<f64> {
+fn take_preview(ui: &Ui, key: Id, stamp: Stamp) -> Option<Drag> {
     ui.data_mut(|data| {
-        let drag = data.get_temp::<(Stamp, f64)>(key);
-        data.remove::<(Stamp, f64)>(key);
+        let drag = data.get_temp::<(Stamp, Drag)>(key);
+        data.remove::<(Stamp, Drag)>(key);
         drag.filter(|(expected, _)| *expected == stamp)
             .map(|(_, value)| value)
     })
@@ -136,8 +213,8 @@ fn edited(
     ui: &Ui,
     key: Id,
     stamp: Stamp,
-    original: f64,
-    preview: Option<f64>,
+    start: f64,
+    preview: Option<Drag>,
     response: &egui::Response,
     value: f64,
     reset: bool,
@@ -150,7 +227,7 @@ fn edited(
         if ui.input(|input| input.pointer.primary_down())
             && (response.drag_started() || preview.is_some())
         {
-            ui.data_mut(|data| data.insert_temp(key, (stamp, value)));
+            ui.data_mut(|data| data.insert_temp(key, (stamp, Drag { start, value })));
         }
         return None;
     }
@@ -160,13 +237,15 @@ fn edited(
         } else {
             response.changed() && !rail_pointer_edit
         };
-    (commit && value != original && value.is_finite()).then_some(value)
+    (commit && value != start && value.is_finite()).then_some(value)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compact_gain(
     ui: &mut Ui,
     track: &Track,
     stamp: Stamp,
+    gain: f64,
     reading: Option<MixerLevel>,
     playing: bool,
     session: &ProjectSession,
@@ -176,7 +255,8 @@ pub(super) fn compact_gain(
     let name = target.name(track);
     let key = ui.id().with("compact-gain");
     let preview = take_preview(ui, key, stamp);
-    let mut value = preview.unwrap_or(track.volume);
+    let start = preview.map_or(gain, |drag| drag.start);
+    let mut value = preview.map_or(gain, |drag| drag.value);
     let (area, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click_and_drag());
     let mut response =
@@ -195,7 +275,7 @@ pub(super) fn compact_gain(
             (delta, fine)
         });
         let offset = f64::from(delta * 66.0 / area.height() / if fine { 10.0 } else { 1.0 });
-        let db = (20.0 * track.volume.log10()).max(-60.0) + offset;
+        let db = (20.0 * start.log10()).max(-60.0) + offset;
         value = if db <= -60.0 {
             0.0
         } else {
@@ -241,6 +321,29 @@ pub(super) fn compact_gain(
             response.mark_changed();
         }
     }
+    let field = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().interact_size.x = 24.0;
+            ui.style_mut().drag_value_text_style = egui::TextStyle::Small;
+            let field = ui.add(
+                egui::DragValue::new(&mut value)
+                    .range(0.0..=1.5)
+                    .clamp_existing_to_range(false)
+                    .speed(0.01)
+                    .fixed_decimals(2)
+                    .update_while_editing(false),
+            );
+            field.widget_info(|| {
+                let mut info = egui::WidgetInfo::drag_value(true, value);
+                info.label = Some(format!("{name} value"));
+                info
+            });
+            target.automation(session, track.id).show(ui, &field);
+            gain_db(ui, value);
+            project_focus(ui, field)
+        })
+        .inner;
     let rail_width = (area.width() - 17.0) / 2.0;
     let rails = std::array::from_fn(|index| {
         let x = area.left() + 4.0 + index as f32 * (rail_width + 3.0);
@@ -285,7 +388,9 @@ pub(super) fn compact_gain(
     let response = response.on_hover_text(format!(
         "Drag to set gain. Double-click to reset.\n{readings}"
     ));
-    if let Some((value, released)) = pointer_touch(ui, &response, value, track.volume) {
+    let pointer_edit = response.interact_pointer_pos().is_some();
+    let response = response.union(field);
+    if let Some((value, released)) = pointer_touch(ui, &response, value, start) {
         crate::record::parameters::touch(
             ui.ctx(),
             stamp,
@@ -293,12 +398,11 @@ pub(super) fn compact_gain(
             released,
         );
     }
-    let pointer_edit = response.interact_pointer_pos().is_some();
     if let Some(value) = edited(
         ui,
         key,
         stamp,
-        track.volume,
+        start,
         preview,
         &response,
         value,
@@ -307,30 +411,4 @@ pub(super) fn compact_gain(
     ) {
         input.commands.push(target.command(track.id, value));
     }
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        ui.spacing_mut().interact_size.x = 24.0;
-        ui.style_mut().drag_value_text_style = egui::TextStyle::Small;
-        let (changed, response, touch) = number_response_with_touch(
-            ui,
-            track.volume,
-            0.0..=1.5,
-            0.01,
-            2,
-            &format!("{name} value"),
-        );
-        target.automation(session, track.id).show(ui, &response);
-        if let Some((value, released)) = touch {
-            crate::record::parameters::touch(
-                ui.ctx(),
-                stamp,
-                target.command(track.id, value),
-                released,
-            );
-        }
-        if let Some(value) = changed {
-            input.commands.push(target.command(track.id, value));
-        }
-        gain_db(ui, value);
-    });
 }

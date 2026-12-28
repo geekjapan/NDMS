@@ -1364,6 +1364,15 @@ impl Control {
         self.submit_session(stamp, SessionCommand::QueueSlot { track, scene })
     }
 
+    pub fn toggle_slot(
+        &mut self,
+        stamp: GraphStamp,
+        track: usize,
+        scene: usize,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        self.submit_session(stamp, SessionCommand::ToggleSlot { track, scene })
+    }
+
     pub fn queue_slot_group(
         &mut self,
         stamp: GraphStamp,

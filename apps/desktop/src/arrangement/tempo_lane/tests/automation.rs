@@ -439,7 +439,7 @@ fn f1018_picker_pins_only_the_automated_device_parameter_for_each_channel() {
     open_picker(&mut ui, "Master automation · Volume");
     let frame = ui.frame(vec![], Modifiers::NONE);
     let pin = rect(&frame, "Audio FX 1 · Gain, automated");
-    let volume: Vec<_> = frame
+    let mut volume: Vec<_> = frame
         .platform_output
         .accesskit_update
         .as_ref()
@@ -450,6 +450,8 @@ fn f1018_picker_pins_only_the_automated_device_parameter_for_each_channel() {
         .filter_map(|(_, node)| node.bounds())
         .collect();
     assert_eq!(volume.len(), 2);
+    // AccessKit updates are unordered. Compare the displayed rows.
+    volume.sort_by(|a, b| a.y0.total_cmp(&b.y0));
     assert!(volume[0].y1 <= f64::from(pin.top()));
     assert!(f64::from(pin.bottom()) <= volume[1].y0);
     assert!(pin.bottom() <= rect(&frame, "Pan").top());

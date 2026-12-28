@@ -94,7 +94,10 @@ impl Playback {
             return Ok(());
         }
 
-        if !matches!(action, LaunchScene(_) | LaunchSlotWithVelocity { .. }) {
+        if !matches!(
+            action,
+            LaunchScene(_) | LaunchSlotWithVelocity { .. } | ToggleSlot { .. }
+        ) {
             return self.studio_action(session, action);
         }
         if let Some(pending) = &mut self.mapped_session {
@@ -190,9 +193,16 @@ impl Playback {
                         track: queued_track,
                         scene: queued_scene,
                         ..
+                    }
+                    | ToggleSlot {
+                        track: queued_track,
+                        scene: queued_scene,
                     },
                 ) => track == queued_track && scene == queued_scene,
-                (StopSlot(track), LaunchSlotWithVelocity { track: queued, .. }) => track == queued,
+                (
+                    StopSlot(track),
+                    LaunchSlotWithVelocity { track: queued, .. } | ToggleSlot { track: queued, .. },
+                ) => track == queued,
                 _ => false,
             });
         let removed = pending.requests.len() != before;

@@ -4,7 +4,10 @@
 use eframe::egui::{DragValue, RichText};
 
 use super::*;
-use crate::theme::{MUTED, numeric};
+use crate::{
+    devices_editor::parameters::cv_control,
+    theme::{MUTED, numeric},
+};
 
 const MODES: [&str; 3] = ["Static", "Duck", "Lift"];
 const PHASES: [&str; 3] = ["Zero latency", "Natural phase", "Linear phase"];
@@ -135,7 +138,8 @@ pub(super) fn band(
         }
         ui.horizontal_wrapped(|ui| {
             let mut shape = band.shape;
-            choice_box(ui, "Shape", &SHAPES, 0..SHAPES.len(), &mut shape);
+            let response = choice_box(ui, "Shape", &SHAPES, 0..SHAPES.len(), &mut shape);
+            cv_control(ui, &response, base + 1);
             if shape != band.shape {
                 panel.set(base + 1, shape as f64);
                 let edited = Band { shape, ..band };
@@ -150,7 +154,8 @@ pub(super) fn band(
             let slopes = band.slope_choices();
             if !slopes.is_empty() {
                 let mut slope = band.slope;
-                choice_box(ui, "Slope", &SLOPES, slopes.iter().copied(), &mut slope);
+                let response = choice_box(ui, "Slope", &SLOPES, slopes.iter().copied(), &mut slope);
+                cv_control(ui, &response, layout.slope + selected);
                 if slope != band.slope {
                     panel.set(layout.slope + selected, slope as f64);
                 }
@@ -270,7 +275,9 @@ pub(super) fn engine(ui: &mut Ui, panel: &mut Panel<'_>, layout: Layout, view: u
 
 fn toggle(ui: &mut Ui, panel: &mut Panel<'_>, index: usize, label: &str) {
     let value = panel.value(index) >= 0.5;
-    if ui.selectable_label(value, label).clicked() {
+    let response = ui.selectable_label(value, label);
+    cv_control(ui, &response, index);
+    if response.clicked() {
         panel.set(index, f64::from(!value));
     }
 }
@@ -278,7 +285,8 @@ fn toggle(ui: &mut Ui, panel: &mut Panel<'_>, index: usize, label: &str) {
 fn menu(ui: &mut Ui, panel: &mut Panel<'_>, index: usize, label: &str, names: &[&str]) {
     let old = choice(panel, index).min(names.len() - 1);
     let mut next = old;
-    choice_box(ui, label, names, 0..names.len(), &mut next);
+    let response = choice_box(ui, label, names, 0..names.len(), &mut next);
+    cv_control(ui, &response, index);
     if next != old {
         panel.set(index, next as f64);
     }
@@ -290,7 +298,7 @@ fn choice_box(
     names: &[&str],
     indices: impl IntoIterator<Item = usize>,
     choice: &mut usize,
-) {
+) -> egui::Response {
     ui.menu_button(format!("{} ▾", names[*choice]), |ui| {
         for index in indices {
             if ui.selectable_value(choice, index, names[index]).clicked() {
@@ -299,7 +307,7 @@ fn choice_box(
         }
     })
     .response
-    .on_hover_text(purpose);
+    .on_hover_text(purpose)
 }
 
 fn number(
@@ -326,6 +334,7 @@ fn number(
         .suffix(format.1)
         .update_while_editing(false);
     let response = ui.add(drag);
+    cv_control(ui, &response, index);
     if stale {
         response.surrender_focus();
         if !response.is_pointer_button_down_on() {

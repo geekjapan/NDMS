@@ -3,7 +3,7 @@
 
 use ndms_instruments::REGISTRATIONS;
 use ndms_midi_effects::MidiEffectKind;
-use ndms_project::ProjectDocument;
+use ndms_project::{PreparedAudio, ProjectDocument};
 use ndms_racks::{Child, RackState};
 use ndms_session::{
     AutomationBreakpoint, AutomationTarget, Command, DeviceId, DeviceKind, EditPreview,
@@ -12,11 +12,14 @@ use ndms_session::{
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
+use crate::host_request::HostPublications;
+
 use super::{index, items, rack::Target, session_error, track_at, twin};
 
 mod actions;
 mod eq3;
 mod raw;
+mod sampler;
 mod text;
 pub use actions::{DeviceActionReadback, DeviceActionRequest, DeviceActionTarget};
 
@@ -218,6 +221,8 @@ impl Resolved<'_> {
         let mut identity = identity(self.address.chain, self.kind, self.node["name"].as_str());
         if self.has_eq3_profile() {
             eq3::identify(&mut identity);
+        } else if sampler::supports(self) {
+            sampler::identify(&mut identity);
         }
         identity
     }
@@ -242,16 +247,6 @@ impl Resolved<'_> {
             return raw_parameters(kind, self.kind, |index, default| {
                 f64::from(values.get(index).copied().unwrap_or(default))
             });
-        }
-        if self.kind == 1 {
-            if !self.node["state"].is_null() {
-                return Err(
-                    "This sampler uses state that may override its inline parameters".into(),
-                );
-            }
-            let values = ndms_instruments::sampler_parameter_values(&self.node["sampler"])
-                .map_err(|_| "Sampler parameter state could not be read")?;
-            return instrument_raw(self.kind, &values);
         }
         let values = ndms_instruments::read_parameter_values(document, self.node)
             .map_err(|_| "Instrument parameter state could not be read")?;
@@ -279,8 +274,9 @@ impl Resolved<'_> {
         live: bool,
         text_ids: &[i32],
         document: &ProjectDocument,
+        sample: Option<&PreparedAudio>,
     ) -> Result<Value, String> {
-        let profiled = self.has_eq3_profile();
+        let profiled = self.has_eq3_profile() || sampler::supports(self);
         let parameters = (raw || profiled)
             .then(|| self.parameters(document))
             .transpose()?;
@@ -288,8 +284,12 @@ impl Resolved<'_> {
         if self.address.chain == DeviceKind::Audio {
             text::read(&mut view, self.node, document, text_ids);
         }
-        if profiled && let Some(parameters) = &parameters {
-            eq3::state(&mut view, parameters);
+        if let Some(parameters) = &parameters {
+            if self.has_eq3_profile() {
+                eq3::state(&mut view, parameters);
+            } else if sampler::supports(self) {
+                sampler::state(&mut view, self, parameters, sample);
+            }
         }
         if raw {
             view["parameters"] = json!(parameters);
@@ -730,6 +730,7 @@ pub(super) fn query(
     args: &Value,
     session: &ProjectSession,
     transport: crate::TransportView,
+    host: &HostPublications,
 ) -> Result<Value, String> {
     match name {
         "get_effect_rack_macros"
@@ -808,6 +809,8 @@ pub(super) fn query(
             if resolved.address.rack.is_none() {
                 profile = if resolved.has_eq3_profile() {
                     eq3::profile()
+                } else if sampler::supports(&resolved) {
+                    sampler::profile()
                 } else {
                     actions::profile(&mut identity, resolved.address.chain, resolved.kind)
                 };
@@ -878,7 +881,13 @@ pub(super) fn query(
                     transport.playing,
                 ));
             }
-            resolved.state(raw, transport.playing, &text_ids, session.document())
+            resolved.state(
+                raw,
+                transport.playing,
+                &text_ids,
+                session.document(),
+                sampler::sample(&resolved, session, host),
+            )
         }
         _ => Err("Unsupported device query".into()),
     }
@@ -943,6 +952,7 @@ pub(crate) fn edit_parameters(
     session: &mut ProjectSession,
     stamp: Stamp,
     transport: crate::TransportView,
+    host: &HostPublications,
     apply: impl FnOnce(&mut ProjectSession, DeviceParameterEdit) -> Result<(), String>,
 ) -> Result<Value, String> {
     if !args["part"].is_null() || !args["partIndex"].is_null() {
@@ -961,29 +971,34 @@ pub(crate) fn edit_parameters(
         .map(RackRef::slot)
         .transpose()?
         .unwrap_or_default();
-    let commands = parameter_changes(
-        target.has_eq3_profile(),
-        &parameters,
-        &args["values"],
-        &args["raw"],
-    )?
-    .into_iter()
-    .map(|(index, value)| match target.address.rack {
-        Some(address) => Command::SetRackDeviceParameter {
-            rack: target.id,
-            chain: address.chain,
-            kind: address.kind,
-            slot,
-            index,
-            value,
-        },
-        None => Command::SetDeviceParameter {
-            device: target.id,
-            index,
-            value,
-        },
-    })
-    .collect::<Vec<_>>();
+    let sample = sampler::sample(&target, session, host);
+    let commands = if sampler::supports(&target) {
+        sampler::changes(&target, &parameters, &args["values"], &args["raw"], sample)?
+    } else {
+        parameter_changes(
+            target.has_eq3_profile(),
+            &parameters,
+            &args["values"],
+            &args["raw"],
+        )?
+        .into_iter()
+        .map(|(index, value)| match target.address.rack {
+            Some(address) => Command::SetRackDeviceParameter {
+                rack: target.id,
+                chain: address.chain,
+                kind: address.kind,
+                slot,
+                index,
+                value,
+            },
+            None => Command::SetDeviceParameter {
+                device: target.id,
+                index,
+                value,
+            },
+        })
+        .collect::<Vec<_>>()
+    };
     let track = session
         .track_index(target.address.track)
         .ok_or("Unknown device.track")?;
@@ -1010,7 +1025,9 @@ pub(crate) fn edit_parameters(
         &chain[target.address.index as usize]
     };
     let staged = Resolved { node, ..target };
-    let state = staged.state(!staged.has_eq3_profile(), transport.playing, &[], document)?;
+    let raw =
+        !staged.has_eq3_profile() && (!sampler::supports(&staged) || args["values"].is_null());
+    let state = staged.state(raw, transport.playing, &[], document, sample)?;
     if !commands.is_empty() {
         apply(session, DeviceParameterEdit { commands, preview })?;
     }
@@ -1444,6 +1461,7 @@ fn device_lists_read_the_master_audio_chain_and_reject_unknown_tracks() {
             &json!({"trackId": track_id}),
             &session,
             crate::TransportView::default(),
+            &HostPublications::default(),
         )
     };
     assert_eq!(

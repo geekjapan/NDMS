@@ -14,10 +14,12 @@ use ndms_session::{Command, LaunchMapping, LaunchTarget, ProjectSession, Stamp, 
 use super::mapping::{
     Control, Edits, Kind, LearnTarget, Parameter, Port, Preferences, Signal, device, track_name,
 };
-use super::profiles::{Catalog, Runtime};
+use super::profiles::{Catalog, ProfileAction, Runtime};
 use super::{GamepadActivity, gamepad, hosted, session_launch, tool_learn};
 use crate::midi_inputs::Subscription;
 use crate::theme::*;
+
+pub(super) const PACKET_LIMIT: usize = 128;
 
 const STORAGE_KEY: &str = "midi-controller-mappings";
 
@@ -25,6 +27,9 @@ const STORAGE_KEY: &str = "midi-controller-mappings";
 pub(super) struct Controller {
     pub(super) preferences: Preferences,
     pub(super) profile: Runtime,
+    pub(super) profile_action: Option<(ProfileAction, u64)>,
+    pub(super) applying_profile_at: Option<u64>,
+    pub(super) profile_actions_enabled: bool,
     pub(super) test: Option<TestPort>,
     pub(super) listening_paused: bool,
     pub(super) learn_armed: bool,
@@ -69,8 +74,27 @@ impl Default for LearnPicker {
 }
 
 impl Controller {
+    #[cfg(test)]
+    pub(super) fn queue_physical_for_test(
+        &mut self,
+        session: &ProjectSession,
+        packets: &[[u8; 3]],
+    ) {
+        self.sync_project(Some(session));
+        let timestamp = midi_host_time();
+        self.was_enabled = true;
+        self.input = Some(Subscription::queued_for_test(packets.iter().map(
+            |packet| {
+                let word = u32::from_be_bytes([0x20, packet[0], packet[1], packet[2]]);
+                MidiEvent::new(timestamp, &[word]).unwrap()
+            },
+        )));
+    }
+
     pub(super) fn advance_cutoff(&mut self) {
-        self.cutoff = midi_host_time();
+        self.cutoff = self
+            .cutoff
+            .max(self.applying_profile_at.unwrap_or_else(midi_host_time));
     }
 
     pub(super) fn input_connected(&self) -> bool {
@@ -207,6 +231,7 @@ impl Controller {
                         self.feedback = Some(Feedback {
                             output,
                             sent: SentFeedback::default(),
+                            launchkey: LaunchkeyMode::default(),
                         });
                         self.error = None;
                     }
@@ -538,7 +563,7 @@ impl Controller {
     fn disconnect(&mut self) {
         self.input = None;
         self.profile = Runtime::default();
-        self.feedback = None;
+        self.stop_feedback();
         self.recent_feedback = SentFeedback::default();
         self.arm(false);
         self.listening_paused = false;
@@ -549,8 +574,45 @@ impl Controller {
     }
 
     fn stop_feedback(&mut self) {
-        if let Some(feedback) = self.feedback.take() {
-            self.recent_feedback = feedback.sent;
+        if let Some(mut feedback) = self.feedback.take() {
+            self.recent_feedback = std::mem::take(&mut feedback.sent);
+        }
+    }
+
+    fn sync_launchkey_mode(&mut self) {
+        let source = self
+            .preferences
+            .source
+            .as_ref()
+            .map(|port| port.name.as_str());
+        let active = |destination| {
+            !self.listening_paused
+                && source.is_some_and(|source| self.profile.launchkey_mode(source, destination))
+        };
+        if let Some(test) = &mut self.test {
+            let result = test.launchkey.sync(source.is_some_and(active), |bytes| {
+                append_reply(&mut test.reply, bytes);
+                Ok::<(), std::convert::Infallible>(())
+            });
+            match result {
+                Ok(()) => {}
+                Err(error) => match error {},
+            }
+        }
+        if let Some(feedback) = &mut self.feedback {
+            let mode = self.input.is_some()
+                && self
+                    .preferences
+                    .destination
+                    .as_ref()
+                    .is_some_and(|port| active(&port.name));
+            if let Err(error) = feedback
+                .launchkey
+                .sync(mode, |bytes| send_packet(&mut feedback.output, bytes))
+            {
+                self.stop_feedback();
+                self.error = Some(format!("MIDI feedback stopped: {error}"));
+            }
         }
     }
 
@@ -627,13 +689,18 @@ impl Controller {
         (enabled, writing_parameters): (bool, bool),
         (surface, intent): (Option<&hosted::Surface<'_>>, Option<hosted::Intent>),
         incoming: &mut impl FnMut(bool, u8, u8, u8),
-        launch_input: Option<&[LaunchTarget]>,
+        live: Option<(&[LaunchTarget], &mut usize)>,
     ) -> (
         Vec<Command>,
         Vec<hosted::Edit>,
         Vec<session_launch::Edge>,
         Vec<tool_learn::Trigger>,
     ) {
+        let mut default_budget = PACKET_LIMIT;
+        let (launch_input, budget) = live
+            .map_or((None, &mut default_budget), |(recording, budget)| {
+                (Some(recording), budget)
+            });
         self.sync_project(session);
         let tool_pick = launch_input.and_then(|_| tool_learn::take_pick(ctx));
         self.drop_stale_tool_learn(ctx);
@@ -697,6 +764,7 @@ impl Controller {
                 _ => {}
             }
         }
+        self.sync_launchkey_mode();
         let enabled = enabled && !self.listening_paused;
         let mapping = enabled || (writing_parameters && !self.listening_paused);
         let launch_routing =
@@ -712,8 +780,13 @@ impl Controller {
                         recording
                     },
                 });
-        let session = session
-            .filter(|_| mapping || launch_routing.is_some_and(|route| !route.recording.is_empty()));
+        let profile_actions =
+            self.profile_actions_enabled && self.test.is_none() && !self.listening_paused;
+        let session = session.filter(|_| {
+            mapping
+                || profile_actions
+                || launch_routing.is_some_and(|route| !route.recording.is_empty())
+        });
         let input_available = self.input.is_some() || self.test.is_some();
         let listening = session.is_some() && !self.listening_paused && input_available;
         if !listening || !self.was_enabled {
@@ -737,7 +810,8 @@ impl Controller {
         }
         let mut disconnected = false;
         let source = self.preferences.source.clone();
-        for _ in 0..128 {
+        while *budget > 0 {
+            *budget -= 1;
             let polled = if let Some(test) = &mut self.test {
                 test.queued
                     .pop_front()
@@ -854,7 +928,7 @@ impl Controller {
                                 &mut edits.launches,
                             )
                         });
-                        if mapping && !captured {
+                        if (mapping || profile_actions) && !captured {
                             let explicit = self
                                 .preferences
                                 .binding(port, signal.control, session)
@@ -863,17 +937,33 @@ impl Controller {
                                 continue;
                             }
                             if self.profile.active.is_some() && !explicit {
-                                self.profile.apply(
-                                    signal,
-                                    session,
-                                    was_pressed,
-                                    &mut edits,
-                                    |track, parameter| {
-                                        self.preferences
-                                            .has_target(port, session, selected, track, parameter)
-                                    },
-                                );
-                            } else {
+                                if profile_actions
+                                    && let Some(action) = self.profile.action(signal, was_pressed)
+                                    && (enabled
+                                        || matches!(
+                                            action,
+                                            ProfileAction::Stop
+                                                | ProfileAction::Record
+                                                | ProfileAction::ToggleSlot
+                                        ))
+                                {
+                                    self.profile_action = Some((action, packet.host_time));
+                                    break;
+                                }
+                                if mapping {
+                                    self.profile.apply(
+                                        signal,
+                                        session,
+                                        was_pressed,
+                                        &mut edits,
+                                        |track, parameter| {
+                                            self.preferences.has_target(
+                                                port, session, selected, track, parameter,
+                                            )
+                                        },
+                                    );
+                                }
+                            } else if mapping {
                                 self.preferences.apply(
                                     port,
                                     signal,
@@ -918,6 +1008,7 @@ impl Controller {
         let tools = std::mem::take(&mut edits.tools);
         let commands = edits.commands_for(session);
         let idle = !disconnected
+            && self.profile_action.is_none()
             && commands.is_empty()
             && hosted.is_empty()
             && launches.is_empty()
@@ -957,10 +1048,7 @@ impl Controller {
                 .feedback(source, session, selected, auto_mixer, surface);
             let _ = test.sent.send(values, |packet| {
                 let [_, status, control, value] = packet.words()[0].to_be_bytes();
-                if test.reply.len() >= 3 * 256 {
-                    test.reply.drain(..3);
-                }
-                test.reply.extend([status, control, value]);
+                append_reply(&mut test.reply, [status, control, value]);
                 Ok(())
             });
         }
@@ -981,11 +1069,59 @@ pub(super) struct TestPort {
     pub timestamp: Option<u64>,
     pub reply: Vec<u8>,
     sent: SentFeedback,
+    launchkey: LaunchkeyMode,
+}
+
+fn append_reply(reply: &mut Vec<u8>, bytes: [u8; 3]) {
+    if reply.len() >= 3 * 256 {
+        reply.drain(..3);
+    }
+    reply.extend(bytes);
 }
 
 struct Feedback {
     output: MidiOutput,
     sent: SentFeedback,
+    launchkey: LaunchkeyMode,
+}
+
+impl Drop for Feedback {
+    fn drop(&mut self) {
+        let _ = self
+            .launchkey
+            .sync(false, |bytes| send_packet(&mut self.output, bytes));
+    }
+}
+
+fn send_packet(
+    output: &mut MidiOutput,
+    [status, data, value]: [u8; 3],
+) -> Result<(), ndms_io::IoError> {
+    output.send(MidiEvent::new(
+        0,
+        &[u32::from_be_bytes([0x20, status, data, value])],
+    )?)
+}
+
+#[derive(Default)]
+struct LaunchkeyMode(bool);
+
+impl LaunchkeyMode {
+    fn sync<E>(
+        &mut self,
+        active: bool,
+        mut send: impl FnMut([u8; 3]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if self.0 != active {
+            // DAW enter/exit and Device pot mode are fixed by the Launchkey MK3 profile.
+            send([0x9f, 0x0c, if active { 0x7f } else { 0 }])?;
+            self.0 = active;
+            if active {
+                send([0xbf, 0x09, 0x02])?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -1065,6 +1201,32 @@ mod tests {
     mod gamepad_learn;
     mod hosted_learn;
     mod tool_learn;
+
+    #[test]
+    fn f1055_partial_launchkey_init_releases_entered_mode() {
+        let mut mode = LaunchkeyMode::default();
+        let mut packets = Vec::new();
+        assert_eq!(
+            mode.sync(true, |bytes| {
+                packets.push(bytes);
+                if bytes[0] == 0xbf {
+                    Err("mode select failed")
+                } else {
+                    Ok(())
+                }
+            }),
+            Err("mode select failed")
+        );
+        mode.sync(false, |bytes| {
+            packets.push(bytes);
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+        assert_eq!(
+            packets,
+            [[0x9f, 0x0c, 0x7f], [0xbf, 0x09, 0x02], [0x9f, 0x0c, 0]]
+        );
+    }
 
     #[derive(Default)]
     struct Storage(BTreeMap<String, String>);
@@ -1296,6 +1458,48 @@ mod tests {
         assert!(!session.has_automation_overrides());
         app.dispatch(Action::Undo, &ctx);
         assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+    }
+
+    #[test]
+    fn f1055_ordered_keylab_record_keeps_later_packets_and_drops_stale_controls() {
+        use crate::record::{RecordingState, parameters::read_latches};
+        use ndms_session::AutomationTarget;
+
+        let (mut app, ctx) = crate::midi_monitor::keylab_for_test(serde_json::json!({
+            "formatVersion": 39, "transport": {"bpm": 120},
+            "tracks": [
+                {"type": 0, "volume": 0.0},
+                {"type": 0, "volume": 0.0, "armed": true, "recordInput": -1}
+            ]
+        }));
+        let directory = tempfile::tempdir().unwrap();
+        app.recording = RecordingState::with_recovery_root(Some(directory.path()));
+        let session = &app.workspace.as_ref().unwrap().session;
+        let first = session.track_id(0).unwrap();
+        let before = session.stamp();
+        app.playback.connect_recording_test_clock(session);
+        let controller = &mut app.midi_monitor.controller;
+        controller.queue_physical_for_test(session, &[]);
+        let timestamp = midi_host_time();
+        controller.input = Some(Subscription::queued_for_test([
+            MidiEvent::new(timestamp + 1, &[0x20b0_167f]).unwrap(),
+            MidiEvent::new(timestamp, &[0x20b0_6a7f]).unwrap(),
+            MidiEvent::new(timestamp + 2, &[0x20b0_697f]).unwrap(),
+        ]));
+        app.poll_midi_controller(&ctx);
+
+        assert!(app.recording.arrangement_captures_parameters());
+        assert!(app.parameter_recording_pending());
+        app.publish_parameter_latches(&ctx);
+        assert_eq!(
+            read_latches(&ctx, before),
+            [(AutomationTarget::Volume { track: first }, 1.5)]
+        );
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.stamp(), before);
+        assert_eq!(session.document().manifest()["tracks"][0]["volume"], 0.0);
+        assert_eq!(session.document().manifest()["tracks"][1]["volume"], 0.0);
+        drop(app);
     }
 
     #[test]

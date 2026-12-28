@@ -281,7 +281,14 @@ pub(crate) fn dispatch(
                         .ok_or_else(|| {
                             "The owner has not published desktop theme templates".to_owned()
                         })
-                        .and_then(|templates| templates.file(&arguments))
+                        .and_then(|templates| {
+                            catalogs
+                                .host
+                                .user_theme_view
+                                .as_ref()
+                                .and_then(|view| view.file(&arguments))
+                                .unwrap_or_else(|| templates.file(&arguments))
+                        })
                 } else {
                     catalogs
                         .host
@@ -290,6 +297,8 @@ pub(crate) fn dispatch(
                             appearance.listing(
                                 catalogs.host.theme_preview.as_deref(),
                                 catalogs.host.theme_templates.as_deref(),
+                                catalogs.host.user_theme_view.as_ref(),
+                                catalogs.host.system_fonts.as_deref(),
                             )
                         })
                         .ok_or_else(|| "The owner has not published the desktop appearance".into())
@@ -441,6 +450,7 @@ impl Call {
                         session,
                         *transport,
                         published.loop_record_replace,
+                        &published.host,
                     )
                 }),
             Access::Read => tools::query(
@@ -449,6 +459,7 @@ impl Call {
                 session,
                 *transport,
                 published.loop_record_replace,
+                &published.host,
             ),
             Access::AutomationChange if self.expected.or(observed) != Some(session.stamp()) => {
                 Err("Stale project generation or revision. Read get_overview and retry.".into())
@@ -500,6 +511,7 @@ impl Call {
                             session,
                             stamp,
                             *transport,
+                            &published.host,
                             |session, edit| {
                                 owner(
                                     session,

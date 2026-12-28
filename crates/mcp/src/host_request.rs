@@ -448,6 +448,7 @@ pub(crate) struct HostPublications {
     pub appearance_view: Option<crate::AppearanceView>,
     pub appearance_lease: Arc<()>,
     pub theme_templates: Option<Arc<crate::ThemeTemplates>>,
+    pub user_theme_view: Option<crate::UserThemeView>,
     pub theme_preview: Option<String>,
     pub theme_save: bool,
     pub rhythm_audition_generation: Option<u64>,
@@ -651,7 +652,8 @@ pub(crate) fn parse(
         return export_action(name, args).map(HostAction::Export);
     }
     if matches!(name, "set_look" | "apply_theme") {
-        return crate::AppearanceAction::parse(name, args).map(HostAction::Appearance);
+        return crate::AppearanceAction::parse(name, args, published.user_theme_view.as_ref())
+            .map(HostAction::Appearance);
     }
     if matches!(
         name,

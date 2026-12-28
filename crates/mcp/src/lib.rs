@@ -50,7 +50,7 @@ mod user_tool;
 
 pub use appearance::{
     AppearanceAction, AppearanceLook, AppearanceView, ThemeAction, ThemeReadPublication,
-    ThemeReadSnapshot, ThemeReceipt, ThemeTemplates,
+    ThemeReadSnapshot, ThemeReceipt, ThemeTemplates, UserThemeView,
 };
 pub use audio_analysis::{AnalysisAction, AnalysisKind};
 pub use host_request::{

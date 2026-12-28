@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ndms_media::Audio;
-use ndms_midi::{MidiEvent, MidiEventKind};
+use ndms_midi::{MidiEvent, MidiEventKind, MidiTimeline};
 use ndms_project::ProjectDocument;
 use ndms_recording::{AudioRoute, MidiMode, MidiRoute, RecordingConfig, Source, open};
 use ndms_session::{ProjectSession, SessionTakeFollow, SessionTakeKind, SessionTakePlan};
@@ -160,6 +160,111 @@ fn midi_slot_discards_pre_boundary_notes_and_undoes_in_one_step() {
     assert!(follow.is_some());
     session.undo(stamp).unwrap();
     assert_eq!(session.document().manifest(), &original);
+}
+
+#[test]
+fn f0996_session_slot_records_track_controllers_in_the_same_undo_step() {
+    let base = project(1);
+    let mut original = base.document().manifest().clone();
+    original["tracks"][0]["automation"] = json!([
+        {"target":7,"paramIndex":1,"points":[{"beat":0.0,"value":0.1},{"beat":6.0,"value":0.4}]},
+        {"target":7,"paramIndex":1,"points":[]},
+        {"target":7,"paramIndex":74,"suppressRead":true,"points":[{"beat":0.0,"value":0.25}]},
+        {"target":7,"paramIndex":64,"points":[]},
+        {"target":7,"paramIndex":2,"suppressRead":true,"points":[{"beat":0.0,"value":0.5}]}
+    ]);
+    let mut session = ProjectSession::new(base.document().with_manifest(original.clone()).unwrap());
+    let plan =
+        SessionTakePlan::new(&session, session.track_id(0).unwrap(), 0, RATE, BEFORE).unwrap();
+    let mut config = configuration(&plan);
+    config.midi.push(MidiRoute {
+        track: 0,
+        mode: MidiMode::Overdub,
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let (mut stream, recorder) = open(directory.path(), config).unwrap();
+    let event = |frame_offset, kind| MidiEvent {
+        frame_offset,
+        track: 0,
+        role: 0,
+        channel: 0,
+        kind,
+    };
+    let cc = |controller, value| MidiEventKind::ControlChange { controller, value };
+    let events = [
+        event(50, cc(2, 127)),
+        event(340, cc(1, 127)),
+        event(340, cc(74, 127)),
+        event(340, cc(64, 127)),
+        event(340, cc(11, 127)),
+        event(
+            580,
+            MidiEventKind::NoteOn {
+                pitch: 60,
+                note_id: 1,
+                velocity: ndms_midi::normalized_velocity(100),
+            },
+        ),
+        event(
+            1060,
+            MidiEventKind::NoteOff {
+                pitch: 60,
+                note_id: 1,
+                velocity: 0,
+            },
+        ),
+    ];
+    assert_eq!(stream.midi.push(plan.stamp.generation, BEFORE, &events), 6);
+    let recording = recorder.finish(START + 3_000).unwrap();
+    let (stamp, follow) = recording.commit_session_slot(&mut session, &plan).unwrap();
+    assert!(follow.is_some());
+
+    let path = directory.path().join("session-controller.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    let reopened = ProjectDocument::open(&path).unwrap();
+    let track = &reopened.manifest()["tracks"][0];
+    let slot = &track["sessionSlots"][0];
+    assert_eq!(slot["notes"][0]["pitch"], 60);
+    assert_eq!(slot["controllers"].as_array().unwrap().len(), 1);
+    assert_eq!(slot["controllers"][0]["ctl"], 11);
+    let lanes = &track["automation"];
+    assert_eq!(lanes[1]["points"], json!([]));
+    assert_ne!(lanes[2]["suppressRead"], true);
+    assert_eq!(lanes[4], original["tracks"][0]["automation"][4]);
+    for lane in [0, 2, 3] {
+        let points = lanes[lane]["points"].as_array().unwrap();
+        for beat in [4.01, 4.125] {
+            assert!(
+                points
+                    .iter()
+                    .any(|point| point["beat"] == beat && point["value"] == 1.0)
+            );
+        }
+    }
+    let tempo = TempoMap::from_manifest(reopened.manifest()).unwrap();
+    let timeline = MidiTimeline::prepare(&reopened, &tempo, RATE).unwrap();
+    let mut player = timeline.new_player();
+    player.seek(START);
+    assert_eq!(player.queue_slot_immediate(&timeline, 0, 0).unwrap(), START);
+    let mut output = Vec::new();
+    player
+        .process(&timeline, 1200, |event| output.push(event))
+        .unwrap();
+    assert!(output.iter().any(|event| {
+        event.frame_offset == 480 && matches!(event.kind, MidiEventKind::NoteOn { pitch: 60, .. })
+    }));
+    for controller in [1, 11, 64, 74] {
+        assert!(
+            output.iter().any(|event| event.kind == cc(controller, 127)),
+            "CC {controller}"
+        );
+    }
+
+    let undone = session.undo(stamp).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    assert!(!session.can_undo());
+    session.redo(undone).unwrap();
+    assert_eq!(session.document().manifest()["tracks"][0], *track);
 }
 
 #[test]

@@ -5,7 +5,10 @@
 use eframe::egui::{self, Align2, FontId, Pos2, Rect, Stroke, Ui};
 
 use super::{Panel, tabs};
-use crate::theme::{AMBER, GRID, INK, MUTED};
+use crate::{
+    devices_editor::parameters::{cv_control, cv_control_region},
+    theme::{AMBER, GRID, INK, MUTED},
+};
 
 const MORPH: usize = 2;
 const DIRECTION: usize = 3;
@@ -27,6 +30,19 @@ fn pad(ui: &mut Ui, panel: &mut Panel<'_>) {
     if area.width() < 1.0 {
         return;
     }
+    let center = area.center().x;
+    cv_control_region(
+        ui,
+        &plot.response,
+        DIRECTION,
+        Rect::from_x_y_ranges(area.left()..=center, area.y_range()),
+    );
+    cv_control_region(
+        ui,
+        &plot.response,
+        MORPH,
+        Rect::from_x_y_ranges(center..=area.right(), area.y_range()),
+    );
     let mut x = panel.value(DIRECTION) as f32;
     let mut y = panel.value(MORPH) as f32;
     if let Some(gesture) = plot.gesture {
@@ -140,15 +156,16 @@ fn transients(ui: &mut Ui, panel: &mut Panel<'_>) {
         ));
         for (index, label) in [(12, "Keep"), (19, "Shift transients")] {
             let on = panel.value(index) >= 0.5;
-            if ui.selectable_label(on, label).clicked() {
+            let response = ui.selectable_label(on, label);
+            cv_control(ui, &response, index);
+            if response.clicked() {
                 panel.set(index, f64::from(!on));
             }
         }
         for (value, label) in [(0.0, "Punch"), (1.0, "Fine")] {
-            if ui
-                .selectable_label(panel.value(13).round() == value, label)
-                .clicked()
-            {
+            let response = ui.selectable_label(panel.value(13).round() == value, label);
+            cv_control(ui, &response, 13);
+            if response.clicked() {
                 panel.set(13, value);
             }
         }
@@ -194,6 +211,7 @@ fn parameter_bar(
     let Some(plot) = panel.plot(ui, 22.0, name) else {
         return;
     };
+    cv_control(ui, &plot.response, index);
     let value = if let Some(gesture) = plot.gesture {
         let next = (gesture.at.x - plot.rect.left()) / plot.rect.width();
         panel.edit(gesture, index, f64::from(next))

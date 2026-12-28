@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use ndms_session::{AutomationTarget, ProjectSession, TrackId};
 
-use super::{Catalog, Encoder, MIXER_ID, Mode, Profile, Role};
+use super::{Catalog, Encoder, LAUNCHKEY_ID, MIXER_ID, Mode, Profile, ProfileAction, Role};
 use crate::midi_monitor::mapping::{Control, Edits, Parameter, Signal, current, tracks};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -67,6 +67,52 @@ impl Runtime {
         self.active = matched.cloned();
         self.reset();
         true
+    }
+
+    pub fn launchkey_mode(&self, source: &str, destination: &str) -> bool {
+        let source = source.to_ascii_lowercase();
+        let destination = destination.to_ascii_lowercase();
+        let daw_port = |name: &str| {
+            name.strip_suffix(" in")
+                .or_else(|| name.strip_suffix(" out"))
+                .unwrap_or(name)
+                .ends_with(" daw")
+        };
+        self.active.as_ref().is_some_and(|profile| {
+            !profile.user
+                && profile.id == LAUNCHKEY_ID
+                && profile.matches(&source)
+                && profile.matches(&destination)
+                && daw_port(&source)
+                && daw_port(&destination)
+                && (source == destination
+                    || source.strip_suffix(" out") == destination.strip_suffix(" in")
+                        && source.ends_with(" out"))
+        })
+    }
+
+    pub fn action(&self, signal: Signal, was_pressed: bool) -> Option<ProfileAction> {
+        let decl = self.active.as_ref()?.controls.get(&signal.control)?;
+        let Role::Action(action) = decl.role else {
+            return None;
+        };
+        let steps = decl.encoder.steps(signal.feedback_value());
+        match (action, steps) {
+            (ProfileAction::Jog(_), Some(steps)) if steps != 0 => Some(ProfileAction::Jog(steps)),
+            (ProfileAction::Track(direction), Some(steps)) if steps != 0 => {
+                Some(ProfileAction::Track(direction * steps.signum() as i8))
+            }
+            (_, None) if signal.pressed() && !was_pressed => Some(action),
+            _ => None,
+        }
+    }
+
+    pub fn follow_track(&mut self, index: usize) {
+        let bank = self.bank.clamp(index.saturating_sub(7), index);
+        if bank != self.bank {
+            self.bank = bank;
+            self.reset_pickup();
+        }
     }
 
     pub fn reset(&mut self) {

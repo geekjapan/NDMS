@@ -24,7 +24,6 @@ const MAX_INTERLEAVED_SAMPLES: usize = 16 * 1_024 * 1_024;
 pub(super) const CALL_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) const RESET: u32 = 1;
-pub(super) const RESYNC: u32 = 2;
 pub(super) const LATENCIES: u32 = 4;
 pub(super) const RATE: u32 = 8;
 pub(super) const PANEL_FAILED: u32 = 16;
@@ -44,6 +43,7 @@ pub(super) struct Route {
     watchdog: Mutex<Option<Watchdog>>,
     messages: AtomicUsize,
     ticks: AtomicU64,
+    xruns: AtomicU64,
 }
 
 impl Route {
@@ -56,6 +56,7 @@ impl Route {
             watchdog: Mutex::new(None),
             messages: AtomicUsize::new(MESSAGES_OFF),
             ticks: AtomicU64::new(0),
+            xruns: AtomicU64::new(0),
         }
     }
 
@@ -79,6 +80,7 @@ impl Route {
     pub(super) fn reset(&self) {
         self.configured_rate.store(0, Relaxed);
         self.faults.store(0, Relaxed);
+        self.xruns.store(0, Relaxed);
         self.disarm_watchdog();
         self.gate.store(0, Release);
     }
@@ -133,6 +135,10 @@ impl Route {
         self.faults.load(Acquire) & !RESET_PENDING
     }
 
+    pub(super) fn xrun_count(&self) -> u64 {
+        self.xruns.load(Relaxed)
+    }
+
     pub(super) fn take_reset(&self) -> bool {
         self.faults.fetch_and(!RESET_PENDING, AcqRel) & RESET_PENDING != 0
     }
@@ -160,7 +166,11 @@ impl Route {
                 1
             }
             5 | 15 => {
-                self.notify(RESYNC);
+                if self.gate.load(Acquire) & OPEN != 0 {
+                    let _ = self
+                        .xruns
+                        .fetch_update(Relaxed, Relaxed, |n| n.checked_add(1));
+                }
                 1
             }
             6 => {
@@ -594,4 +604,17 @@ impl Playback {
             unsafe { (ready.call)(ready.device) };
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn asio_dropout_count_saturates_instead_of_wrapping() {
+    let route = Route::new();
+    route.allow_messages(true);
+    route.gate.store(OPEN, Relaxed);
+    route.xruns.store(u64::MAX - 1, Relaxed);
+
+    assert_eq!(route.message(15, 0), 1);
+    assert_eq!(route.message(5, 0), 1);
+    assert_eq!(route.xrun_count(), u64::MAX);
 }

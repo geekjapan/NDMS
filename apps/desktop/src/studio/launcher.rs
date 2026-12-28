@@ -270,6 +270,30 @@ impl SessionGrid {
         )
     }
 
+    fn visible_tracks<'a>(
+        &'a self,
+        folded: &'a BTreeSet<TrackId>,
+        show_cue: bool,
+    ) -> impl Iterator<Item = &'a TrackColumn> {
+        self.tracks
+            .iter()
+            .filter(move |track| {
+                show_cue || track.kind != TrackKind::Return || !track.slots.is_empty()
+            })
+            .filter(move |track| track.ancestors.iter().all(|id| !folded.contains(id)))
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(super) fn controller_track_order(&self, folded: &BTreeSet<TrackId>) -> Vec<TrackId> {
+        if self.scene_count == 0 {
+            return Vec::new();
+        }
+        self.visible_tracks(folded, false)
+            .filter(|track| track.kind != TrackKind::Return)
+            .map(|track| track.id)
+            .collect()
+    }
+
     pub(super) fn show(
         &self,
         ui: &mut Ui,
@@ -277,7 +301,7 @@ impl SessionGrid {
         (session, held): (&ProjectSession, &mut Option<HeldSlot>),
         edit: &mut Option<Target>,
         track_menu: TrackMenu<'_>,
-        (layout, selected, show_cue): (SessionLayout, Option<Target>, bool),
+        (layout, selected, show_cue, fold_id): (SessionLayout, Option<Target>, bool, egui::Id),
     ) -> StudioInput {
         let SessionLayout {
             orientation,
@@ -615,16 +639,10 @@ impl SessionGrid {
             return input;
         }
 
-        let fold_id = ui.make_persistent_id("session-folded-groups");
         let folded = ui
             .data(|data| data.get_temp::<BTreeSet<TrackId>>(fold_id))
             .unwrap_or_default();
-        let visible: Vec<_> = self
-            .tracks
-            .iter()
-            .filter(|track| show_cue || track.kind != TrackKind::Return || !track.slots.is_empty())
-            .filter(|track| track.ancestors.iter().all(|id| !folded.contains(id)))
-            .collect();
+        let visible: Vec<_> = self.visible_tracks(&folded, show_cue).collect();
         let navigation = GridNavigation::begin(ui, stamp, orientation, &visible, self.scene_count);
         if let Some(target) = navigation.request {
             input.selection = Some(target);

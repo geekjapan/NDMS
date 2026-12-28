@@ -226,6 +226,19 @@ impl Headers {
 }
 
 impl Arrangement {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(crate) fn controller_track_order(
+        &self,
+        session: &ProjectSession,
+        song: &Song,
+    ) -> Vec<TrackId> {
+        let outline = Outline::new(session, song);
+        outline.rows[..outline.regular_count]
+            .iter()
+            .map(|&index| song.tracks[index].id)
+            .collect()
+    }
+
     pub(crate) fn headers_focused(&self, ctx: &egui::Context) -> bool {
         self.headers
             .focus

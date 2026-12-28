@@ -90,6 +90,7 @@ fn plot_frame(
                         .as_f64()
                         .unwrap_or(1.0),
                 ],
+                |track, _| Values::base(track),
                 &mut actions,
             );
         });

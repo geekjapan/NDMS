@@ -257,3 +257,403 @@ fn desktop_theme_save_http_requires_grant_and_preserves_existing_file() {
     assert!(collision["file"].is_null());
     assert_eq!(fs::read(&path).unwrap(), original);
 }
+
+#[test]
+fn f2220_mcp_reads_owner_shared_user_themes_without_exposing_file_metadata() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let directory = root.join("Themes");
+    fs::create_dir(&directory).unwrap();
+    let first = directory.join("01-private-file.json");
+    let duplicate = directory.join("02-private-file.json");
+    let write = |path: &Path, id, panel| {
+        let mut data = theme::templates().studio.data().clone();
+        data["id"] = json!(id);
+        data["name"] = json!("Same Name");
+        data["font"] = json!({"family":"Fixture Sans"});
+        data["radius"]["scale"] = json!(1.5);
+        data["colors"]["Panel"] = json!(panel);
+        data["ownerMetadata"] = json!("/synthetic-private/local-file.json");
+        fs::write(path, data.to_string()).unwrap();
+    };
+    write(&first, "owner-skin", "#172538");
+    write(&duplicate, "owner-skin", "#314253");
+    write(
+        &directory.join("03-private-file.json"),
+        "ndms-studio",
+        "#334455",
+    );
+    write(
+        &directory.join("04-private-file.json"),
+        "same-name",
+        "#223344",
+    );
+    fs::write(directory.join("05-private-file.json"), "{ invalid").unwrap();
+    write(
+        &directory.join("06-private-file.json"),
+        "user:ndms-studio",
+        "#FCFCFC",
+    );
+
+    let ctx = Context::default();
+    let mut app = start(&ctx, &root, "settings", ProjectDocument::new());
+    app.settings.current = serde_json::from_value(json!({"user_dark_theme":"owner-skin"})).unwrap();
+    app.settings.apply_stored_appearance(&ctx);
+    let read = |app: &mut Desktop, tool, args| call(app, &ctx, tool, args, no_review);
+    let list = |app: &mut Desktop| read(app, "list_themes", json!({}));
+    let get = |app: &mut Desktop, id, look| read(app, "get_theme", json!({"id":id,"look":look}));
+    assert_disabled(&list(&mut app));
+    assert_disabled(&get(&mut app, "owner-skin", "new"));
+
+    app.mcp.host.appearance.share = true;
+    let listing = result(&list(&mut app));
+    assert_eq!(listing["worn"], "owner-skin");
+    assert_eq!(listing["tryOn"], false);
+    assert_eq!(listing["choice"]["single"], "owner-skin");
+    let themes = listing["themes"].as_array().unwrap();
+    let ids: Vec<_> = themes
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "ndms-studio",
+            "ndms-classic",
+            "user:ndms-studio",
+            "owner-skin",
+            "same-name"
+        ]
+    );
+    assert_eq!(themes[0]["source"], "built-in");
+    assert_eq!(themes[3]["source"], "user");
+    assert_eq!(themes[3]["name"], themes[4]["name"]);
+    assert_eq!(themes[3]["kind"], "dark");
+    assert_eq!(themes[3]["fontFamily"], "Fixture Sans");
+    assert_eq!(themes[3]["roundness"], 1.5);
+    assert_eq!(
+        listing["problems"],
+        json!([
+            {"reason":"Theme ID is already in use"},
+            {"reason":"Theme file could not be read or validated"},
+            {"reason":"Theme file could not be read or validated"},
+        ])
+    );
+    assert!(!listing.to_string().contains("private-file"));
+
+    let output = result(&get(&mut app, "owner-skin", "new"));
+    assert_eq!(output, result(&get(&mut app, "owner-skin", "classic")));
+    let theme: Value = serde_json::from_str(output.as_str().unwrap()).unwrap();
+    assert_eq!(theme["id"], "owner-skin");
+    assert_eq!(theme["colors"]["Panel"], "#172538");
+    assert!(theme.get("ownerMetadata").is_none());
+    assert!(!output.as_str().unwrap().contains("synthetic-private"));
+    let stock = result(&get(&mut app, "ndms-studio", "new"));
+    assert_eq!(stock, theme::templates().studio.document_text());
+    let colliding = result(&get(&mut app, "user:ndms-studio", "new"));
+    let colliding: Value = serde_json::from_str(colliding.as_str().unwrap()).unwrap();
+    assert_eq!(colliding["id"], "ndms-studio");
+    assert_eq!(colliding["colors"]["Panel"], "#334455");
+    let fake_selector = get(&mut app, "user:owner-skin", "new");
+    assert_eq!(fake_selector["result"]["isError"], true);
+    app.settings.current =
+        serde_json::from_value(json!({"user_dark_theme":"ndms-studio"})).unwrap();
+    app.settings.apply_stored_appearance(&ctx);
+    let legacy = result(&list(&mut app));
+    assert_eq!(legacy["worn"], "user:ndms-studio");
+    assert_eq!(legacy["choice"]["single"], "user:ndms-studio");
+    app.settings.current = serde_json::from_value(json!({"user_dark_theme":"owner-skin"})).unwrap();
+    app.settings.apply_stored_appearance(&ctx);
+    let error = get(&mut app, "owner-skin", "unknown");
+    assert_eq!(error["result"]["isError"], true, "{error}");
+
+    let scripts = app
+        .mcp
+        .server
+        .as_ref()
+        .unwrap()
+        .script_appearance_publication()
+        .unwrap();
+    let snapshot: ndms_mcp::ThemeReadSnapshot =
+        serde_json::from_str(&scripts.snapshot().unwrap()).unwrap();
+    assert_eq!(
+        snapshot.query("list_themes", json!({})).unwrap()["themes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        snapshot
+            .query("get_theme", json!({"id":"owner-skin"}))
+            .is_err()
+    );
+
+    fs::remove_file(first).unwrap();
+    fs::remove_file(duplicate).unwrap();
+    assert_eq!(result(&get(&mut app, "owner-skin", "new")), output);
+    app.settings.apply_stored_appearance(&ctx);
+    let listing = result(&list(&mut app));
+    assert_eq!(listing["worn"], "ndms-studio");
+    assert_eq!(listing["choice"]["single"], "ndms-studio");
+    assert_eq!(
+        get(&mut app, "owner-skin", "new")["result"]["isError"],
+        true
+    );
+
+    app.mcp.host.appearance.share = false;
+    assert_disabled(&list(&mut app));
+    assert_disabled(&get(&mut app, "same-name", "new"));
+    assert!(!scripts.is_current());
+}
+
+#[test]
+fn f2220_mcp_reports_the_effective_preferences_theme_preview() {
+    use egui::{RawInput, Rect, Vec2, accesskit};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let directory = root.join("Themes");
+    fs::create_dir(&directory).unwrap();
+    for (id, kind, panel) in [
+        ("night-test", "dark", "#172538"),
+        ("day-test", "light", "#E7EEF5"),
+    ] {
+        let mut data = theme::templates().studio.data().clone();
+        data["id"] = json!(id);
+        data["name"] = json!(id);
+        data["kind"] = json!(kind);
+        data["colors"]["Panel"] = json!(panel);
+        fs::write(directory.join(format!("{id}.json")), data.to_string()).unwrap();
+    }
+
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut app = start(&ctx, &root, "settings", ProjectDocument::new());
+    app.settings.current = serde_json::from_value(json!({
+        "user_dark_theme":"night-test",
+        "user_light_theme":"day-test",
+    }))
+    .unwrap();
+    app.settings.current.language = crate::settings::Language::English;
+    app.settings.apply_stored_appearance(&ctx);
+    app.mcp.host.appearance.share = true;
+
+    let draw = |app: &mut Desktop, system, events| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1100., 900.),
+                )),
+                system_theme: Some(system),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                app.settings.sync_os_appearance(ctx);
+                app.settings.show(ctx, true, &[], &[], None, |_, _, _| {});
+            },
+        )
+    };
+    let click = |app: &mut Desktop, screen: &egui::FullOutput, label, system| {
+        let (target, _) = screen
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label))
+            .unwrap_or_else(|| panic!("Missing {label}"));
+        draw(
+            app,
+            system,
+            vec![egui::Event::AccessKitActionRequest(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target: *target,
+                    data: None,
+                },
+            )],
+        )
+    };
+    let check = |app: &mut Desktop, worn, stored, try_on| {
+        let response = result(&call(app, &ctx, "list_themes", json!({}), no_review));
+        assert_eq!(response["worn"], worn);
+        assert_eq!(response["choice"]["single"], stored);
+        assert_eq!(response["choice"]["followSystem"], false);
+        assert_eq!(response["tryOn"], try_on);
+    };
+
+    use egui::Theme::{Dark, Light};
+    check(&mut app, "night-test", "night-test", false);
+
+    app.settings.open();
+    let screen = draw(&mut app, Dark, vec![]);
+    let screen = click(&mut app, &screen, "Light", Dark);
+    check(&mut app, "day-test", "night-test", true);
+    click(&mut app, &screen, "Cancel", Dark);
+    check(&mut app, "night-test", "night-test", false);
+
+    app.settings.open();
+    let screen = draw(&mut app, Dark, vec![]);
+    let screen = click(&mut app, &screen, "Light", Dark);
+    check(&mut app, "day-test", "night-test", true);
+    click(&mut app, &screen, "Apply", Dark);
+    check(&mut app, "day-test", "day-test", false);
+
+    app.settings.open();
+    let screen = draw(&mut app, Dark, vec![]);
+    click(&mut app, &screen, "Follow system", Dark);
+    check(&mut app, "night-test", "day-test", true);
+    let screen = draw(&mut app, Light, vec![]);
+    check(&mut app, "day-test", "day-test", false);
+    click(&mut app, &screen, "Cancel", Light);
+    check(&mut app, "day-test", "day-test", false);
+}
+
+#[test]
+fn f2220_mcp_applies_only_approved_catalog_themes_in_single_mode() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let directory = root.join("Themes");
+    fs::create_dir(&directory).unwrap();
+    let light_path = directory.join("private-light-file.json");
+    let write_light = |panel| {
+        let mut data = theme::templates().studio.data().clone();
+        data["id"] = json!("ndms-studio");
+        data["name"] = json!("Day Fixture");
+        data["kind"] = json!("light");
+        data["colors"]["Panel"] = json!(panel);
+        fs::write(&light_path, data.to_string()).unwrap();
+    };
+    write_light("#E7EEF5");
+    let mut dark = theme::templates().studio.data().clone();
+    dark["id"] = json!("night-fixture");
+    dark["name"] = json!("Night Fixture");
+    fs::write(directory.join("private-dark-file.json"), dark.to_string()).unwrap();
+
+    let ctx = Context::default();
+    let mut app = start(&ctx, &root, "settings", ProjectDocument::new());
+    app.settings.apply_stored_appearance(&ctx);
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    let list = |app: &mut Desktop| result(&call(app, &ctx, "list_themes", json!({}), no_review));
+    let approve_request = |app: &mut Desktop, request| {
+        approve(&ctx, stamp, &mut app.settings, request, |_| {
+            panic!("theme selection must stay inside the catalog")
+        });
+    };
+    let approve_tool = |app: &mut Desktop, tool, args| {
+        result(&call(app, &ctx, tool, args, |app| {
+            if let Some(request) = app.mcp.host.appearance.pending.take() {
+                approve_request(app, request);
+            }
+        }))
+    };
+    let apply = |app: &mut Desktop, id| approve_tool(app, "apply_theme", json!({"id":id}));
+    let light = json!({"id":"user:ndms-studio"});
+    app.mcp.host.appearance.allow_changes = true;
+    let attempt = |app: &mut Desktop, args| call(app, &ctx, "apply_theme", args, no_review);
+    assert_eq!(attempt(&mut app, light.clone())["result"]["isError"], true);
+    app.mcp.host.appearance.share = true;
+    let initial = list(&mut app);
+    assert_eq!(initial["worn"], "ndms-studio");
+    assert_eq!(
+        initial["themes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|theme| theme["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "ndms-studio",
+            "ndms-classic",
+            "user:ndms-studio",
+            "night-fixture"
+        ],
+    );
+    assert!(!initial.to_string().contains("private-light-file"));
+    let file = result(&call(&mut app, &ctx, "get_theme", light.clone(), no_review));
+    let file: Value = serde_json::from_str(file.as_str().unwrap()).unwrap();
+    assert_eq!(file["colors"]["Panel"], "#E7EEF5");
+    for unknown in [
+        "missing-fixture",
+        "../../private-light-file.json",
+        "user:night-fixture",
+    ] {
+        let reply = attempt(&mut app, json!({"id":unknown}));
+        assert_eq!(reply["result"]["isError"], true);
+        assert!(!reply.to_string().contains(unknown));
+    }
+
+    let denied = call(&mut app, &ctx, "apply_theme", light.clone(), |app| {
+        if let Some(request) = app.mcp.host.appearance.pending.take() {
+            assert!(app.settings.mcp_user_theme_view().stored_light.is_none());
+            request.finish(Err(HostRequestError::Denied), stamp);
+        }
+    });
+    assert_declined(&denied);
+    assert_eq!(list(&mut app), initial);
+
+    let stale = call(&mut app, &ctx, "apply_theme", light, |app| {
+        if let Some(request) = app.mcp.host.appearance.pending.take() {
+            write_light("#DDEEFF");
+            app.settings.apply_stored_appearance(&ctx);
+            app.sync_mcp_grants().unwrap();
+            approve_request(app, request);
+        }
+    });
+    assert_eq!(stale["result"]["isError"], true);
+    assert_eq!(list(&mut app)["worn"], "ndms-studio");
+
+    let stock = ctx.style().visuals.window_fill;
+    assert_eq!(apply(&mut app, "night-fixture")["worn"], "night-fixture");
+    app.settings.current.appearance.color_mode = theme::ColorMode::System;
+    app.settings.apply_stored_appearance(&ctx);
+    assert_eq!(list(&mut app)["choice"]["followSystem"], true);
+    assert_eq!(
+        apply(&mut app, "user:ndms-studio")["worn"],
+        "user:ndms-studio"
+    );
+    let selected = list(&mut app);
+    assert_eq!(selected["worn"], "user:ndms-studio");
+    assert_eq!(selected["tryOn"], false);
+    assert_eq!(
+        selected["choice"],
+        json!({
+            "followSystem":false,"single":"user:ndms-studio","dark":"night-fixture",
+            "light":"user:ndms-studio","look":"new"
+        })
+    );
+    assert_eq!(
+        ctx.style().visuals.window_fill,
+        egui::Color32::from_rgb(0xDD, 0xEE, 0xFF)
+    );
+
+    dark["id"] = json!("temporary-fixture");
+    assert_eq!(
+        approve_tool(&mut app, "try_on_theme", json!({"theme":dark.to_string()}))["wearing"],
+        true
+    );
+    assert_eq!(list(&mut app)["worn"], "temporary-fixture");
+    assert_eq!(
+        approve_tool(&mut app, "revert_try_on", json!({})),
+        json!({"worn":"user:ndms-studio"})
+    );
+    assert_eq!(list(&mut app), selected);
+    assert_eq!(
+        ctx.style().visuals.window_fill,
+        egui::Color32::from_rgb(0xDD, 0xEE, 0xFF)
+    );
+
+    let stored = serde_json::to_string(&app.settings.current).unwrap();
+    app.settings = Settings::with_state_root(Some(&root));
+    app.settings.current = serde_json::from_str(&stored).unwrap();
+    app.settings.apply_stored_appearance(&ctx);
+    assert_eq!(list(&mut app), selected);
+    assert_eq!(apply(&mut app, "ndms-studio")["worn"], "ndms-studio");
+    assert_eq!(list(&mut app)["choice"]["single"], "ndms-studio");
+    assert_eq!(ctx.style().visuals.window_fill, stock);
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+}

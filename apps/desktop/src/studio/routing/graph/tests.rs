@@ -28,6 +28,7 @@ struct Surface {
     shapes: Vec<egui::epaint::ClippedShape>,
     studio: StudioState,
     selected: Option<ndms_session::TrackId>,
+    editable: bool,
 }
 
 impl Surface {
@@ -40,13 +41,14 @@ impl Surface {
         crate::theme::install_offscreen(&ctx, false);
         ctx.enable_accesskit();
         let selected = session.track_id(0);
-        let (_, output) = frame(&ctx, &mut studio, session, selected, None, vec![]);
+        let (_, output) = frame(&ctx, &mut studio, session, selected, (None, true), vec![]);
         let mut surface = Self {
             ctx,
             tree: output.platform_output.accesskit_update.unwrap(),
             shapes: output.shapes,
             studio,
             selected,
+            editable: true,
         };
         if surface.studio.routing.view != super::View::Global {
             surface.click(session, "Routing graph");
@@ -70,7 +72,7 @@ impl Surface {
             &mut self.studio,
             session,
             self.selected,
-            cv,
+            (cv, self.editable),
             events,
         );
         self.tree = output.platform_output.accesskit_update.unwrap();
@@ -137,7 +139,7 @@ fn frame(
     studio: &mut StudioState,
     session: &ProjectSession,
     selected: Option<ndms_session::TrackId>,
-    cv: Option<crate::playback::cv_monitors::CvReadback<'_>>,
+    (cv, editable): (Option<crate::playback::cv_monitors::CvReadback<'_>>, bool),
     events: Vec<egui::Event>,
 ) -> (StudioInput, egui::FullOutput) {
     let mut input = StudioInput::default();
@@ -160,7 +162,7 @@ fn frame(
                     Language::English,
                     crate::studio::ModularCards {
                         editor: &mut Default::default(),
-                        editable: true,
+                        editable,
                         cv_readback: cv,
                     },
                 );

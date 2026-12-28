@@ -1,0 +1,47 @@
+{
+  "format": 1,
+  "id": "novation.launchkey-mk3",
+  "name": "Novation Launchkey MK3",
+  "protocol": "generic",
+  "source": "Adapted from Nota DAW ea4778c2 (AGPL-3.0-only), Copyright (c) 2026 Nota DAW Team and contributors. Novation Launchkey [MK3] Programmer's Reference Guide v1, DAW In/Out, channel 16. https://fael-downloads-prod.focusrite.com/customer/prod/downloads/launchkey_mk3_programmer_s_reference_guide_v1_en.pdf",
+  "match": {
+    "portNames": [
+      "^launchkey mk3 25 daw",
+      "^launchkey mk3 25 lkmk3 daw",
+      "^launchkey mk3 37 daw",
+      "^launchkey mk3 37 lkmk3 daw",
+      "^launchkey mk3 49 daw",
+      "^launchkey mk3 49 lkmk3 daw",
+      "^launchkey mk3 61 daw",
+      "^launchkey mk3 61 lkmk3 daw",
+      "^launchkey mk3 88 daw",
+      "^launchkey mk3 88 lkmk3 daw"
+    ]
+  },
+  "pickup": true,
+  "controls": [
+    {"role": "knob", "index": 1, "message": "cc", "channel": 16, "number": 21},
+    {"role": "knob", "index": 2, "message": "cc", "channel": 16, "number": 22},
+    {"role": "knob", "index": 3, "message": "cc", "channel": 16, "number": 23},
+    {"role": "knob", "index": 4, "message": "cc", "channel": 16, "number": 24},
+    {"role": "knob", "index": 5, "message": "cc", "channel": 16, "number": 25},
+    {"role": "knob", "index": 6, "message": "cc", "channel": 16, "number": 26},
+    {"role": "knob", "index": 7, "message": "cc", "channel": 16, "number": 27},
+    {"role": "knob", "index": 8, "message": "cc", "channel": 16, "number": 28},
+    {"role": "fader", "index": 1, "message": "cc", "channel": 16, "number": 53},
+    {"role": "fader", "index": 2, "message": "cc", "channel": 16, "number": 54},
+    {"role": "fader", "index": 3, "message": "cc", "channel": 16, "number": 55},
+    {"role": "fader", "index": 4, "message": "cc", "channel": 16, "number": 56},
+    {"role": "fader", "index": 5, "message": "cc", "channel": 16, "number": 57},
+    {"role": "fader", "index": 6, "message": "cc", "channel": 16, "number": 58},
+    {"role": "fader", "index": 7, "message": "cc", "channel": 16, "number": 59},
+    {"role": "fader", "index": 8, "message": "cc", "channel": 16, "number": 60},
+    {"role": "master-fader", "message": "cc", "channel": 16, "number": 61},
+    {"role": "play", "message": "cc", "channel": 16, "number": 115},
+    {"role": "stop", "message": "cc", "channel": 16, "number": 116},
+    {"role": "record", "message": "cc", "channel": 16, "number": 117},
+    {"role": "loop", "message": "cc", "channel": 16, "number": 118},
+    {"role": "track-prev", "message": "cc", "channel": 16, "number": 102},
+    {"role": "track-next", "message": "cc", "channel": 16, "number": 103}
+  ]
+}

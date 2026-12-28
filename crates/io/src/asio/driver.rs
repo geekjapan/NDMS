@@ -111,6 +111,10 @@ impl Driver {
         ROUTE.faults() & RATE != 0
     }
 
+    pub(super) fn xrun_count(&self) -> u64 {
+        ROUTE.xrun_count()
+    }
+
     fn poll_events(&self) {
         ROUTE.check_watchdog(Instant::now(), self.panel_open());
         if self.panel_open() {

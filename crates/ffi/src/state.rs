@@ -288,6 +288,7 @@ pub(crate) struct Engine {
     section_names: Vec<Option<CString>>,
     tempo: TempoMap,
     renderer: Option<Renderer>,
+    imported_graph: Option<(u64, Box<Renderer>)>,
     continued_scope_history: Option<(u64, Vec<ModulatorObservers>)>,
     gate_renderer: Option<RendererHandoff>,
     simulated_hybrid_revision: Option<u64>,
@@ -358,6 +359,7 @@ impl Engine {
             section_names: Vec::new(),
             tempo,
             renderer: None,
+            imported_graph: None,
             continued_scope_history: None,
             gate_renderer: None,
             simulated_hybrid_revision: None,
@@ -499,15 +501,17 @@ impl Engine {
         if !beat.is_finite() || beat < 0.0 {
             return None;
         }
-        let canonical = fs::canonicalize(path).ok()?;
-        let alias = if let Some(asset) = self.samples.get(&canonical) {
-            self.clip_sample_instances.try_reserve(1).ok()?;
-            Some((allocate_sample_id().ok()?, Arc::clone(asset)))
-        } else {
+        let pending = self.sample_candidate(path, false).ok()?;
+        let alias = if pending.allocated {
             None
+        } else {
+            self.clip_sample_instances.try_reserve(1).ok()?;
+            Some((allocate_sample_id().ok()?, Arc::clone(&pending.asset)))
         };
+        let first_resident = self.samples.is_empty() && !pending.asset.is_streaming();
+        let rate = pending.asset.sample_rate();
         let clip_index = self
-            .edit_with_sample(&canonical, |manifest, sample| {
+            .edit_sample_value(pending, |manifest, sample| {
                 let clip_field = &mut manifest["tracks"][index]["audioClips"];
                 if clip_field.is_null() {
                     *clip_field = json!([]);
@@ -526,7 +530,46 @@ impl Engine {
         if let Some((id, asset)) = alias {
             self.clip_sample_instances.insert(id, asset);
         }
+        if first_resident {
+            self.prepare_import(rate);
+        }
         Some(clip_index)
+    }
+
+    // Prepare the first resident import before playback, without rebuilding on each clip
+    // in a batch or starting devices, streaming or session work during import.
+    fn prepare_import(&mut self, source_rate: u32) {
+        let manifest = self.document.manifest();
+        let empty = |value: &Value| value.as_array().is_none_or(Vec::is_empty);
+        if self.runtime.has_output()
+            || self.playing
+            || self.recording.active()
+            || self.recording.monitor.enabled()
+            || self.gate_renderer.is_some()
+            || !empty(&manifest["master"]["devices"])
+            || self
+                .document
+                .arrangement_sample_references()
+                .nth(1)
+                .is_some()
+            || self.tracks.iter().enumerate().any(|(i, track)| {
+                let row = &manifest["tracks"][i];
+                row["type"] != 0
+                    || !empty(&row["devices"])
+                    || !empty(&row["sessionSlots"])
+                    || self.freeze.contains(track.id)
+            })
+        {
+            return;
+        }
+        let rate = if self.offline_mode {
+            self.rate
+        } else {
+            f64::from(source_rate)
+        };
+        if let Ok(graph) = Renderer::prepare(&self.document, rate) {
+            self.imported_graph = Some((self.revision, Box::new(graph)));
+        }
     }
 
     pub(crate) fn clip_sample_id(&self, clip: &Value, source: &SampleAsset) -> i64 {
@@ -586,6 +629,7 @@ impl Engine {
         self.revision = revision;
         self.tracks[track].structural_revision = revision;
         self.renderer = None;
+        self.imported_graph = None;
         self.meters.clear();
         if let Some(asset) = asset {
             self.samples.insert(path, asset);
@@ -658,7 +702,8 @@ impl Engine {
         path: &Path,
         edit: impl FnOnce(&mut Value, &SampleAsset) -> Result<T, NotaResult>,
     ) -> Result<T, NotaResult> {
-        self.edit_sample_value(path, false, edit)
+        let pending = self.sample_candidate(path, false)?;
+        self.edit_sample_value(pending, edit)
     }
 
     pub(crate) fn edit_with_resident_sample<T>(
@@ -666,16 +711,16 @@ impl Engine {
         path: &Path,
         edit: impl FnOnce(&mut Value, &SampleAsset) -> Result<T, NotaResult>,
     ) -> Result<T, NotaResult> {
-        self.edit_sample_value(path, true, edit)
+        let pending = self.sample_candidate(path, true)?;
+        self.edit_sample_value(pending, edit)
     }
 
     fn edit_sample_value<T>(
         &mut self,
-        path: &Path,
-        resident_only: bool,
+        pending: PendingSample,
         edit: impl FnOnce(&mut Value, &SampleAsset) -> Result<T, NotaResult>,
     ) -> Result<T, NotaResult> {
-        self.edit_with_sample_document(path, resident_only, |document, sample| {
+        self.edit_pending_sample(pending, |document, sample| {
             let mut manifest = document.manifest().clone();
             let result = edit(&mut manifest, sample)?;
             let next_document = document
@@ -692,6 +737,14 @@ impl Engine {
         edit: impl FnOnce(&ProjectDocument, &SampleAsset) -> Result<(ProjectDocument, T), NotaResult>,
     ) -> Result<T, NotaResult> {
         let pending = self.sample_candidate(path, resident_only)?;
+        self.edit_pending_sample(pending, edit)
+    }
+
+    fn edit_pending_sample<T>(
+        &mut self,
+        pending: PendingSample,
+        edit: impl FnOnce(&ProjectDocument, &SampleAsset) -> Result<(ProjectDocument, T), NotaResult>,
+    ) -> Result<T, NotaResult> {
         let granted = Self::grant_sample(&self.document, &pending.asset)?;
         let (document, result) = edit(&granted, &pending.asset)?;
         let ids = self.tracks.iter().map(|track| track.id).collect::<Vec<_>>();
@@ -1777,6 +1830,7 @@ impl Engine {
 
     pub(crate) fn invalidate_renderer(&mut self) {
         self.renderer = None;
+        self.imported_graph = None;
         self.continued_scope_history = None;
         self.gate_renderer = None;
         self.insert_continuation = None;
@@ -2624,6 +2678,7 @@ impl Engine {
         self.rack_grains = Arc::new(grains);
         self.next_cv_id = next_cv;
         self.revision = revision;
+        self.imported_graph = None;
         for track in route_replays {
             if let Some(identity) = self.routing_identities.query(track, -1, -1, 0, -1) {
                 self.live_midi.mark_route_replay(track, identity);
@@ -3047,22 +3102,35 @@ impl Engine {
                 None
             };
             let document = monitor_document.as_ref().unwrap_or(document);
-            let overrides = self.streaming_overrides(document, None)?;
             let mut provider = self.warp_build.provider(self.rate);
-            let frozen = self
-                .freeze
-                .playback_sources(document, self.rate, |id| self.track_index(id))
-                .map_err(|_| NotaResult::InvalidArg)?;
-            let mut renderer = Renderer::prepare_with_warp(
-                document,
-                self.rate,
-                frozen,
-                &self.custom.programs,
-                StreamingPolicy::Memory,
-                &overrides,
-                &mut provider,
-            )
-            .map_err(|_| NotaResult::InvalidArg)?;
+            let mut renderer = match self.imported_graph.take() {
+                Some((revision, graph))
+                    if revision == self.revision
+                        && graph.sample_rate() == self.rate
+                        && std::ptr::eq(document.manifest(), self.document.manifest())
+                        && !self.recording.active()
+                        && !self.recording.monitor.enabled() =>
+                {
+                    *graph
+                }
+                _ => {
+                    let overrides = self.streaming_overrides(document, None)?;
+                    let frozen = self
+                        .freeze
+                        .playback_sources(document, self.rate, |id| self.track_index(id))
+                        .map_err(|_| NotaResult::InvalidArg)?;
+                    Renderer::prepare_with_warp(
+                        document,
+                        self.rate,
+                        frozen,
+                        &self.custom.programs,
+                        StreamingPolicy::Memory,
+                        &overrides,
+                        &mut provider,
+                    )
+                    .map_err(|_| NotaResult::InvalidArg)?
+                }
+            };
             renderer.bind_sleep_inhibition(Arc::clone(&self.runtime.sleep_inhibited));
             renderer.seek_with_phase(self.frame(), self.position.phase(), false);
             renderer.capture_offline_midi_boundaries();
@@ -3891,6 +3959,61 @@ mod tests {
         after["tracks"][0]["midiFromTracks"] = json!([1]);
         after["transport"]["bpm"] = json!(90);
         assert!(!only_audio_routing_fields_changed(&before, &after));
+    }
+
+    #[test]
+    fn imported_audio_respects_rate_seek_aliases_and_edits_before_first_render() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("import.wav");
+        Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.5, -0.25]; 4_800],
+        }
+        .write_wav(&path)
+        .unwrap();
+        let started = |rate: f64| {
+            let mut engine = Engine::new();
+            let track = engine.add_track().unwrap();
+            assert_eq!(engine.add_audio(track, &path, 1.0), Some(0));
+            assert_eq!(engine.sample_rate(), DEFAULT_RATE);
+            assert!(engine.cached_renderer().is_none());
+            assert_eq!(
+                engine.imported_graph.as_ref().unwrap().1.sample_rate(),
+                48_000.
+            );
+            engine.set_offline_render(true, rate).unwrap();
+            engine.seek(1.).unwrap();
+            assert!(engine.imported_graph.is_some());
+            (engine, track)
+        };
+        let play = |mut engine: Engine| {
+            let mut pcm = [[0.; 2]; 128];
+            engine.set_playing(true);
+            engine.render(&mut pcm, None, None).unwrap();
+            assert_eq!(
+                engine.cached_renderer().unwrap().sample_rate(),
+                engine.sample_rate()
+            );
+            pcm
+        };
+        for rate in [48_000., 44_100.] {
+            let (engine, _) = started(rate);
+            let (mut slow, _) = started(rate);
+            slow.invalidate_renderer();
+            let pcm = play(engine);
+            assert_eq!(pcm, play(slow));
+            assert!(pcm.iter().any(|f| f[0] > 0.1 && f[1] < -0.05));
+        }
+        let (mut edited, track) = started(48_000.);
+        edited.set_track_field(track, "volume", json!(0.)).unwrap();
+        assert!(edited.imported_graph.is_none());
+        assert_eq!(play(edited), [[0.; 2]; 128]);
+
+        let (mut batch, track) = started(48_000.);
+        assert_eq!(batch.add_audio(track, &path, 1.), Some(1));
+        assert!(batch.imported_graph.is_none());
+        let mixed = play(batch);
+        assert!(mixed.iter().any(|f| f[0] > 0.6 && f[1] < -0.3));
     }
 
     #[test]

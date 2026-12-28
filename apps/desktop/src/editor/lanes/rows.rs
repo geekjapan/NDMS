@@ -8,6 +8,7 @@ mod eligibility_tests;
 use super::*;
 use crate::{
     arrangement::{ClipClipboardAction, Scale, clipboard_shortcut, delete_pressed},
+    control_automation::{self, Request},
     devices_editor::HostedFocus,
     edit_grid::EditGrid,
     editor::AutomationPreview,
@@ -87,6 +88,32 @@ impl<'a> Owner<'a> {
 
     fn id(&self) -> Option<TrackId> {
         self.track.map(|t| t.id)
+    }
+
+    fn override_index(&self, matches: impl Fn(&Value) -> bool) -> Option<usize> {
+        self.session
+            .overridden_automation(self.id())
+            .find(|&index| {
+                array(&self.node["automation"])
+                    .get(index)
+                    .is_some_and(&matches)
+            })
+    }
+
+    fn reenable_item(&self, ui: &mut Ui, index: usize) {
+        let stamp = self.session.stamp();
+        if ui
+            .push_id(
+                ("reenable-lane", stamp.generation, stamp.revision, index),
+                |ui| ui.button("Re-enable automation"),
+            )
+            .inner
+            .clicked()
+        {
+            control_automation::post(ui.ctx(), stamp, Request::Resume(self.id(), index));
+            ui.close();
+        }
+        ui.separator();
     }
 
     fn lane_key(&self, lane: &Value) -> Option<Address> {
@@ -379,6 +406,14 @@ impl<'a> Owner<'a> {
     }
 }
 
+fn matches_hosted(lane: &Value, focus: &HostedFocus, slot: i64) -> bool {
+    Address::from_lane(lane).is_some_and(|Address(target, device, _)| target == 3 && device == slot)
+        && lane["pluginParamId"]
+            .as_str()
+            .and_then(|id| focus.plugin.automation_parameter_number(id))
+            == Some(focus.parameter)
+}
+
 fn device_title(kind: DeviceKind, index: usize) -> String {
     match kind {
         DeviceKind::Instrument => "Instrument".into(),
@@ -579,30 +614,48 @@ impl ArrangementLanes {
                 }
             }
         };
+        let value = match active {
+            LaneKind::Tempo => TEMPO,
+            LaneKind::Parameter => key,
+        };
+        let hosted = row.hosted(&owner);
+        let selected_key = hosted.is_none().then_some(value);
+        let override_index = owner.override_index(|lane| {
+            hosted.map_or_else(
+                || owner.lane_key(lane) == Some(value),
+                |(focus, slot)| matches_hosted(lane, focus, slot),
+            )
+        });
         let mut selected = None;
-        egui::ComboBox::from_id_salt(("automation-target", owner.id()))
-            .width(width)
-            .truncate()
-            .selected_text(&name)
-            .show_ui(ui, |ui| {
-                let value = match active {
-                    LaneKind::Tempo => TEMPO,
-                    LaneKind::Parameter => key,
-                };
-                let selected_key = row.hosted(&owner).is_none().then_some(value);
-                if let Some(id) = owner.choose(ui, row, selected_key, track.is_none()) {
-                    if id == TEMPO {
-                        row.clear_drag();
-                        row.edit.automation_range = None;
-                        selected = Some(LaneKind::Tempo);
-                    } else {
-                        row.select(&owner, id);
-                        selected = Some(LaneKind::Parameter);
-                    }
+        let response = egui::ComboBox::from_id_salt((
+            "automation-target",
+            session.stamp().generation,
+            owner.id(),
+        ))
+        .width(width)
+        .truncate()
+        .selected_text(&name)
+        .show_ui(ui, |ui| {
+            if let Some(index) = override_index {
+                owner.reenable_item(ui, index);
+            }
+            if let Some(id) = owner.choose(ui, row, selected_key, track.is_none()) {
+                if id == TEMPO {
+                    row.clear_drag();
+                    row.edit.automation_range = None;
+                    selected = Some(LaneKind::Tempo);
+                } else {
+                    row.select(&owner, id);
+                    selected = Some(LaneKind::Parameter);
                 }
-            })
-            .response
-            .on_hover_text(name);
+            }
+        })
+        .response
+        .on_hover_text(name);
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            let title = track.map_or("Master", |track| track.title.as_str());
+            node.set_label(format!("{title} automation destination"));
+        });
         selected
     }
 
@@ -640,14 +693,10 @@ impl ArrangementLanes {
         row.visible = true;
         let key = row.parameter(&owner);
         if let Some((focus, slot)) = row.hosted(&owner) {
-            let mut matching = array(&owner.node["automation"]).iter().filter(|lane| {
-                Address::from_lane(lane)
-                    .is_some_and(|Address(target, device, _)| target == 3 && device == slot)
-                    && lane["pluginParamId"]
-                        .as_str()
-                        .and_then(|id| focus.plugin.automation_parameter_number(id))
-                        == Some(focus.parameter)
-            });
+            let overridden = owner.override_index(|lane| matches_hosted(lane, focus, slot));
+            let mut matching = array(&owner.node["automation"])
+                .iter()
+                .filter(|lane| matches_hosted(lane, focus, slot));
             let points = matching
                 .next()
                 .filter(|lane| matching.next().is_none() && lane["suppressRead"] != true)
@@ -677,8 +726,12 @@ impl ArrangementLanes {
                 )
             });
             let graph = rect.shrink2(vec2(0., 4.));
+            let mut painter = ui.painter().with_clip_rect(rect);
+            if overridden.is_some() {
+                painter.multiply_opacity(0.4);
+            }
             draw_curve(
-                &ui.painter().with_clip_rect(rect),
+                &painter,
                 &points,
                 |point| {
                     pos2(
@@ -692,6 +745,9 @@ impl ArrangementLanes {
                 color(AMBER),
             );
             response.context_menu(|ui| {
+                if let Some(index) = overridden {
+                    owner.reenable_item(ui, index);
+                }
                 if let Some(selected) = owner.choose(ui, row, None, false) {
                     row.select(&owner, selected);
                 }
@@ -723,6 +779,7 @@ impl ArrangementLanes {
             row.edit.automation_range = None;
             row.selection_target = target;
         }
+        let overridden = owner.override_index(|lane| owner.lane_key(lane) == Some(key));
         let mut context_action = None;
         if response.secondary_clicked() {
             row.paste_beat = response
@@ -730,6 +787,9 @@ impl ArrangementLanes {
                 .map(|pos| grid.snap(scale.beat(pos.x)));
         }
         response.context_menu(|ui| {
+            if let Some(index) = overridden {
+                owner.reenable_item(ui, index);
+            }
             if data.is_some() {
                 let selected = row.edit.automation_range.is_some();
                 for (action, label, enabled) in [
@@ -814,6 +874,7 @@ impl ArrangementLanes {
             control.lane,
             scale,
             &points,
+            overridden.is_some(),
             out,
         );
     }
@@ -847,6 +908,7 @@ impl Row {
         lane: AutomationLane,
         scale: Scale<'_>,
         points: &[Point],
+        overridden: bool,
         out: &mut Vec<Command>,
     ) {
         let area = response.rect;
@@ -895,7 +957,10 @@ impl Row {
                 .map(|(i, _)| i)
         };
 
-        let painter = ui.painter().with_clip_rect(area);
+        let mut painter = ui.painter().with_clip_rect(area);
+        if overridden {
+            painter.multiply_opacity(0.4);
+        }
         if let Some(pointer) = response.hover_pos()
             && (on_jump(pointer)
                 || (hot(pointer)

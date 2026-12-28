@@ -431,6 +431,39 @@ fn conditional_cancellation_checks_the_pending_launch_at_dispatch() {
 }
 
 #[test]
+fn slot_toggle_cancels_the_pending_launch_in_callback_order() {
+    let (mut control, mut audio) = connect(session_renderer(), FIRST);
+    control.play();
+    audio.process(&mut [[0.0; 2]; 1]);
+
+    let launch = control.toggle_slot(FIRST, 0, 1).unwrap();
+    let cancel = control.toggle_slot(FIRST, 0, 1).unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, launch);
+    assert!(matches!(
+        receipt.outcome,
+        SessionOutcome::SlotQueued {
+            track: 0,
+            scene: 1,
+            ..
+        }
+    ));
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, cancel);
+    assert_eq!(
+        receipt.outcome,
+        SessionOutcome::SlotCanceled {
+            track: 0,
+            was_pending: true
+        }
+    );
+    audio.process(&mut [[0.0; 2]; 256]);
+    assert!(control.poll_session_event().is_none());
+}
+
+#[test]
 fn group_slot_cancel_withdraws_only_the_matching_descendants_at_dispatch() {
     let slots = [0, 1].map(|scene| {
         json!({

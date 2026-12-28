@@ -198,7 +198,7 @@ impl Editor {
                 }
                 for user in catalog
                     .into_iter()
-                    .flat_map(|catalog| &catalog.choices)
+                    .flat_map(|catalog| catalog.choices.iter())
                     .filter(|user| theme::user::is_light(user) == light)
                 {
                     let data = user.data();

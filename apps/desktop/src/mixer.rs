@@ -122,6 +122,11 @@ pub fn show(
     )
 }
 
+pub(crate) struct Readback {
+    pub beat: f64,
+    pub master: Option<[f32; 2]>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn show_with_stereo(
     ui: &mut Ui,
@@ -131,14 +136,16 @@ pub(crate) fn show_with_stereo(
     meters: (&[Option<MixerLevel>], Option<MixerLevel>),
     playing: bool,
     stereo: Option<&ndms_engine::StereoReadback>,
-    master_controls: Option<[f32; 2]>,
+    readback: Option<Readback>,
     cue_output: CueOutput,
 ) -> MixerInput {
     let mut input = MixerInput::default();
     let manifest = session.document().manifest();
     let routing = array(&manifest["tracks"]);
     let stereo_pan = manifest["mixer"]["panLaw"].as_str() == Some("stereo");
-    let master_position = master_controls
+    let beat = readback.as_ref().map_or(0.0, |readback| readback.beat);
+    let master_position = readback
+        .and_then(|readback| readback.master)
         .map(|[pan, volume]| [f64::from(pan), f64::from(volume)])
         .unwrap_or_else(|| {
             [
@@ -211,6 +218,13 @@ pub(crate) fn show_with_stereo(
             .min(ui.clip_rect().bottom() - ui.cursor().top())
     };
     let show_devices = devices.shown(layout, strip_height);
+    let curves = track_faders::curves(ui, session);
+    let track_values = |track: &Track, index: usize| {
+        curves.get(index).map_or_else(
+            || track_faders::Values::base(track),
+            |curves| curves.at(beat, track),
+        )
+    };
     let show_strips = |ui: &mut Ui, input: &mut MixerInput| {
         let track_height = (ui.available_height()
             - ui.spacing().interact_size.y
@@ -261,6 +275,7 @@ pub(crate) fn show_with_stereo(
                                     &returns,
                                     meters.0.get(index).copied().flatten(),
                                     stamp,
+                                    track_values(track, index),
                                     &group_links,
                                     &folds,
                                     playing,
@@ -327,6 +342,7 @@ pub(crate) fn show_with_stereo(
                             meters.0,
                             playing,
                             master_position,
+                            track_values,
                             input,
                         );
                     },
@@ -443,6 +459,7 @@ fn strip(
     returns: &[Option<&Track>; 4],
     meter: Option<MixerLevel>,
     stamp: Stamp,
+    values: track_faders::Values,
     group_links: &group_link::GroupLinks,
     folds: &folds::Folds,
     playing: bool,
@@ -552,6 +569,7 @@ fn strip(
                     track,
                     stamp,
                     track_faders::Target::Gain,
+                    values.gain,
                     session,
                     input,
                 );
@@ -573,6 +591,7 @@ fn strip(
                 track,
                 stamp,
                 track_faders::Target::Pan,
+                values.pan,
                 session,
                 input,
             );
@@ -626,7 +645,7 @@ fn strip(
                         track_control(ui, 21.0, input);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        gain_db(ui, track.volume);
+                        gain_db(ui, values.gain);
                     });
                 }
             });
@@ -634,7 +653,16 @@ fn strip(
                 ui.scope(|ui| devices::show(ui, layout, track, routing, session, input));
             }
             if compact {
-                track_faders::compact_gain(ui, track, stamp, meter, playing, session, input);
+                track_faders::compact_gain(
+                    ui,
+                    track,
+                    stamp,
+                    values.gain,
+                    meter,
+                    playing,
+                    session,
+                    input,
+                );
             } else {
                 if show_devices {
                     if track.kind != "MIDI" {
@@ -646,6 +674,7 @@ fn strip(
                         track,
                         stamp,
                         track_faders::Target::Gain,
+                        values.gain,
                         session,
                         input,
                     );
@@ -1795,6 +1824,152 @@ mod tests {
         dock.frame(vec![])
     }
 
+    fn automation_ramp() -> ProjectDocument {
+        let project = ProjectDocument::new();
+        let mut manifest = project.manifest().clone();
+        manifest["tracks"] = json!([{
+            "type": 0,
+            "name": "Keys",
+            "volume": 0.5,
+            "pan": -0.25,
+            "automation": [
+                {"target": 0, "points": [{"beat": 0, "value": 0.25}, {"beat": 4, "value": 1.25}]},
+                {"target": 1, "points": [{"beat": 0, "value": -0.5}, {"beat": 4, "value": 0.5}]}
+            ]
+        }]);
+        project.with_manifest(manifest).unwrap()
+    }
+
+    #[test]
+    fn f1033_mixer_follows_playback_and_scrubbing_after_automation_takeover() {
+        for layout in [StripLayout::Full, StripLayout::Compact] {
+            let project = automation_ramp();
+            let mut dock = Dock::new(project.clone(), vec2(1020.0, 780.0));
+            dock.ctx
+                .data_mut(|data| data.insert_persisted(Id::new("mixer-strip-layout"), layout));
+            let check = |frame: &egui::FullOutput, gain, pan| {
+                for (label, expected) in [
+                    ("Keys gain, linear multiplier", gain),
+                    ("Keys gain, linear multiplier value", gain),
+                    ("Keys pan, left to right", pan),
+                    ("Keys pan, left to right value", pan),
+                ] {
+                    assert_eq!(
+                        control(frame, label).1.numeric_value(),
+                        Some(expected),
+                        "{label}"
+                    );
+                }
+            };
+            let original = dock.session().stamp();
+            check(&dock.frame(vec![]), 0.25, -0.5);
+            dock.app.playback.playing = true;
+            dock.app.playback.beat = 2.0;
+            check(&dock.frame(vec![]), 0.75, 0.0);
+            dock.app.playback.playing = false;
+            dock.app.dispatch(crate::Action::Seek(3.0), &dock.ctx);
+            check(&dock.frame(vec![]), 1.0, 0.25);
+            assert_eq!(dock.session().stamp(), original);
+            assert!(!dock.session().can_undo());
+
+            let track = dock.session().track_id(0).unwrap();
+            for _ in 0..2 {
+                dock.app.dispatch(
+                    crate::Action::PanelCommands(
+                        dock.session().stamp(),
+                        vec![Command::SetPan {
+                            track,
+                            value: -0.25,
+                        }],
+                    ),
+                    &dock.ctx,
+                );
+                assert!(dock.session().has_automation_overrides());
+                check(&dock.frame(vec![]), 1.0, -0.25);
+                dock.app.playback.seek(4.0);
+                check(&dock.frame(vec![]), 1.25, -0.25);
+                dock.app
+                    .dispatch(crate::Action::ReenableAutomation, &dock.ctx);
+                assert!(!dock.session().has_automation_overrides());
+                check(&dock.frame(vec![]), 1.25, 0.5);
+                dock.app.playback.seek(3.0);
+            }
+            assert_eq!(dock.session().document().manifest(), project.manifest());
+            assert!(!dock.session().can_undo());
+        }
+    }
+
+    #[test]
+    fn f1033_compact_fader_keeps_drag_value_as_automation_moves() {
+        let project = automation_ramp();
+        let mut dock = Dock::new(project.clone(), vec2(1020.0, 780.0));
+        dock.ctx.data_mut(|data| {
+            data.insert_persisted(Id::new("mixer-strip-layout"), StripLayout::Compact)
+        });
+        let name = "Keys gain, linear multiplier";
+        let frame = dock.frame(vec![]);
+        let bounds = control(&frame, name).1.bounds().unwrap();
+        let at = pos2(
+            ((bounds.x0 + bounds.x1) * 0.5) as f32,
+            bounds.y0 as f32 + 6.0,
+        );
+        let end = at + vec2(0.0, 12.0);
+        let pointer = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let start = dock.session().stamp();
+        dock.frame(vec![egui::Event::PointerMoved(at), pointer(at, true)]);
+        let frame = dock.frame(vec![egui::Event::PointerMoved(end)]);
+        let value = control(&frame, name).1.numeric_value().unwrap();
+        assert!((0.0..0.25).contains(&value));
+
+        dock.app.playback.seek(4.0);
+        let frame = dock.frame(vec![]);
+        assert_eq!(control(&frame, name).1.numeric_value(), Some(value));
+        assert_eq!(
+            control(&frame, "Keys gain, linear multiplier value")
+                .1
+                .numeric_value(),
+            Some(value)
+        );
+        assert_eq!(dock.session().stamp(), start);
+        dock.frame(vec![pointer(end, false)]);
+        let frame = dock.frame(vec![]);
+        assert_eq!(control(&frame, name).1.numeric_value(), Some(value));
+        assert!(dock.session().has_automation_overrides());
+
+        dock.app
+            .dispatch(crate::Action::ReenableAutomation, &dock.ctx);
+        let frame = dock.frame(vec![]);
+        assert_eq!(control(&frame, name).1.numeric_value(), Some(1.25));
+        dock.app.dispatch(crate::Action::Undo, &dock.ctx);
+        assert_eq!(dock.session().document().manifest(), project.manifest());
+        assert!(!dock.session().can_undo());
+    }
+
+    #[test]
+    fn f1033_stereo_map_tracks_pan_and_gain_during_scrubbing() {
+        let mut dock = Dock::new(automation_ramp(), vec2(1020.0, 780.0));
+        let frame = dock.frame(vec![]);
+        dock.frame(vec![click(&frame, "Stereo Map")]);
+        let name = "Stereo Map · Keys";
+        let frame = dock.frame(vec![]);
+        let start = control(&frame, name).1.bounds().unwrap();
+        let stamp = dock.session().stamp();
+        dock.app.dispatch(crate::Action::Seek(4.0), &dock.ctx);
+        let frame = dock.frame(vec![]);
+        let end = control(&frame, name).1.bounds().unwrap();
+        assert!(
+            end.x0 > start.x1 && end.y1 < start.y0,
+            "{start:?} to {end:?}"
+        );
+        assert_eq!(dock.session().stamp(), stamp);
+        assert!(!dock.session().can_undo());
+    }
+
     #[test]
     fn f1009_master_pan_menu_resets_in_one_undo() {
         let project = ProjectDocument::new();
@@ -2085,7 +2260,7 @@ mod tests {
             let undone = dock.frame(vec![]);
             assert_eq!(dock.session().document().manifest()["master"]["pan"], 0.25);
             assert!(!dock.session().can_undo());
-            dock.frame(vec![click(&undone, "Re-enable automation")]);
+            dock.frame(vec![click(&undone, "Re-enable automation (1)")]);
             assert_eq!(pcm(&dock), right);
         }
     }

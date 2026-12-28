@@ -32,6 +32,7 @@ pub(crate) struct ModularCards<'a> {
 #[derive(Default)]
 pub(crate) struct StudioState {
     grid: Option<(Stamp, launcher::SessionGrid)>,
+    session_fold_id: Option<(u64, egui::Id)>,
     routing: routing::RoutingEditor,
     held: Option<launcher::HeldSlot>,
     authoring: authoring::Editor,
@@ -93,6 +94,10 @@ pub(crate) enum StudioPlayback {
         track: TrackId,
         scene: usize,
         velocity: u16,
+    },
+    ToggleSlot {
+        track: TrackId,
+        scene: usize,
     },
     ReleaseSlot {
         track: TrackId,
@@ -171,6 +176,20 @@ impl StudioState {
             target: authoring::Target::Slot { track, scene },
             clip: None,
         });
+    }
+
+    pub(crate) fn set_session_selection(
+        &mut self,
+        session: &ProjectSession,
+        selection: SessionSelection,
+    ) {
+        self.select_target(
+            session,
+            match selection {
+                SessionSelection::Slot { track, scene } => authoring::Target::Slot { track, scene },
+                SessionSelection::Scene(scene) => authoring::Target::Scene(scene),
+            },
+        );
     }
 
     fn select_target(&mut self, session: &ProjectSession, target: authoring::Target) {
@@ -336,6 +355,33 @@ impl StudioState {
         }
     }
 
+    fn refresh_grid(&mut self, session: &ProjectSession) {
+        let stamp = session.stamp();
+        if self
+            .grid
+            .as_ref()
+            .is_none_or(|(cached, _)| *cached != stamp)
+        {
+            self.grid = Some((stamp, launcher::SessionGrid::read(session)));
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(crate) fn controller_track_order(
+        &mut self,
+        ctx: &egui::Context,
+        session: &ProjectSession,
+    ) -> Vec<TrackId> {
+        self.refresh_grid(session);
+        let folded = self
+            .session_fold_id
+            .filter(|(generation, _)| *generation == session.stamp().generation)
+            .and_then(|(_, id)| ctx.data(|data| data.get_temp(id)))
+            .unwrap_or_default();
+        let (_, grid) = self.grid.as_ref().expect("grid for the current stamp");
+        grid.controller_track_order(&folded)
+    }
+
     #[cfg(test)]
     fn show_session(
         &mut self,
@@ -365,13 +411,7 @@ impl StudioState {
     ) -> StudioInput {
         let language = track_menu.language;
         let stamp = session.stamp();
-        if self
-            .grid
-            .as_ref()
-            .is_none_or(|(cached, _)| *cached != stamp)
-        {
-            self.grid = Some((stamp, launcher::SessionGrid::read(session)));
-        }
+        self.refresh_grid(session);
         let (_, grid) = self.grid.as_ref().expect("grid for the current stamp");
         let release = self
             .held
@@ -386,6 +426,8 @@ impl StudioState {
             .map(|selected| selected.target);
         let mut input = ui
             .push_id(("session", stamp.generation), |ui| {
+                let fold_id = ui.make_persistent_id("session-folded-groups");
+                self.session_fold_id = Some((stamp.generation, fold_id));
                 grid.show(
                     ui,
                     runtime,
@@ -396,6 +438,7 @@ impl StudioState {
                         layout,
                         selected,
                         cue_output.show_track_keys(project_tracks(session)),
+                        fold_id,
                     ),
                 )
             })

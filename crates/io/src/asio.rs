@@ -52,6 +52,10 @@ impl Active {
         self.driver.panel_open()
     }
 
+    pub(crate) fn xrun_count(&self) -> u64 {
+        self.driver.xrun_count()
+    }
+
     pub fn driver_sample_rate_changed(&self) -> bool {
         self.driver.sample_rate_changed()
     }

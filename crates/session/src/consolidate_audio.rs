@@ -10,16 +10,20 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ndms_clip::{Clip, ClipError, ClipTempo};
+use ndms_instruments::{SamplerPlayback, SamplerProgram};
 use ndms_media::{Audio, DiskAudio, WavReader};
 use ndms_project::{PreparedAudio, ProjectDocument};
 use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
-use crate::clip_edit::AudioGeometry;
+use crate::clip_edit::{AudioGeometry, source_region};
 use crate::edit::{Candidate, validate_span};
 use crate::identity::ClipIdentity;
 use crate::section_edit::{AudioPlacement, audio_placement};
-use crate::{ClipId, ClipKind, PreparedSampleTarget, ProjectSession, SessionError, Stamp};
+use crate::{
+    ClipId, ClipKind, DeviceKind, PreparedSampleTarget, ProjectSession, SampleInstrumentKind,
+    SessionError, Stamp,
+};
 
 const EDGE: f64 = 1e-6;
 const MAX_BOUNCE_FRAMES: usize = 16_000_000;
@@ -315,6 +319,15 @@ impl ProjectSession {
             .filter(|position| position.kind == ClipKind::Audio)
             .ok_or(SessionError::UnknownClip(clip))?;
         let document = Arc::clone(&self.current.document);
+        let sampler = match &target {
+            PreparedSampleTarget::Instrument {
+                track,
+                kind: SampleInstrumentKind::Sampler,
+            } => self
+                .device_id(*track, DeviceKind::Instrument, 0)
+                .zip(self.track_index(*track)),
+            _ => None,
+        };
         let assignment = self.prepare_sample_assignment(stamp, target, 60, "Sample 1")?;
         Ok(move || {
             let mut row =
@@ -339,6 +352,16 @@ impl ProjectSession {
             let tempo = TempoMap::from_manifest(manifest)?;
             let start = number(&row, "startBeat", 0.)?;
             let placement = audio_placement(&row, &geometry, &tempo, start, true)?;
+            if let Some((device, _)) = sampler
+                && let Some((region, program)) =
+                    sampler_clip_warp(&row, geometry, &tempo, placement.start())?
+            {
+                let (audio, channels) = input.read_region(region)?;
+                let asset = PreparedAudio::stage(Arc::new(audio), channels)?;
+                return assignment
+                    .prepare_with_sampler_program(asset, Some((device, program)))
+                    .map(|(preview, _)| preview);
+            }
             let mut bounce = AudioConsolidation::new(
                 manifest,
                 placement.start(),
@@ -349,6 +372,25 @@ impl ProjectSession {
                 Input::Resident(_, channels) => *channels,
                 Input::Disk(audio) => audio.channels,
             };
+            // A bounced warp already contains its final timing. Do not stretch it a second time.
+            let fallback = if let Some((device, index)) = sampler
+                && row["warpEnabled"].as_i64().is_some_and(|value| value != 0)
+            {
+                let instrument = &manifest["tracks"][index]["instrument"];
+                let state =
+                    crate::device::read_native_state_with_limit(&document, instrument, 4096)?;
+                let mut program = ndms_instruments::sampler_editor_program(
+                    &instrument["sampler"],
+                    state.as_deref(),
+                )?;
+                program.playback = SamplerPlayback::Repitch;
+                program.set_cuts(Vec::new());
+                program.set_warp_markers(Vec::new());
+                program.source_bpm = 0.;
+                Some((device, program))
+            } else {
+                None
+            };
             let asset = bounce.render(
                 &[Source {
                     row: &row,
@@ -357,9 +399,130 @@ impl ProjectSession {
                 }],
                 channels,
             )?;
-            assignment.prepare(asset).map(|(preview, _)| preview)
+            assignment
+                .prepare_with_sampler_program(asset, fallback)
+                .map(|(preview, _)| preview)
         })
     }
+}
+
+// ClipAudioExport.cs and SamplerSliceProgram.FromClipWarp at Nota ea4778c2.
+fn sampler_clip_warp(
+    row: &Value,
+    geometry: AudioGeometry,
+    tempo: &TempoMap,
+    timeline_start: f64,
+) -> Result<Option<(Range<usize>, SamplerProgram)>, SessionError> {
+    if row["warpEnabled"]
+        .as_i64()
+        .is_none_or(|enabled| enabled == 0)
+        || !(row["reversed"].is_null() || row["reversed"].as_bool() == Some(false))
+        || ["loop", "loopTiming", "retainedTiming"]
+            .iter()
+            .any(|field| !row[*field].is_null())
+        || number(row, "pitchSemitones", 0.)? != 0.
+    {
+        return Ok(None);
+    }
+    let mode = match row["warpMode"].as_i64() {
+        Some(0) => 2, // Beats
+        Some(1) => 3, // Tones
+        Some(2) => 4, // Texture
+        Some(3) => 0, // Complex
+        Some(4) => 1, // Complex Pro
+        None if row["warpMode"].is_null() => 2,
+        _ => return Ok(None),
+    };
+    let (offset, frames) = source_region(row, geometry.frames)?;
+    let mut anchors = ndms_clip::warp_window_markers(
+        row,
+        offset..offset + frames as f64,
+        geometry.frames as usize,
+    )
+    .map_err(playback_error)?;
+    let [first, start] = anchors[0];
+    let [last, end] = anchors[anchors.len() - 1];
+    let first = first.round_ties_even();
+    let region = first as usize..last.round_ties_even() as usize;
+    if !(1..=MAX_BOUNCE_FRAMES).contains(&region.len()) {
+        return Ok(None);
+    }
+    for [frame, beat] in &mut anchors {
+        *frame = frame.round_ties_even() - first;
+        *beat -= start;
+    }
+    let supported = |markers: &[[f64; 2]]| {
+        sampler_warp_slopes_supported(markers, geometry.sample_rate, tempo, timeline_start)
+    };
+    if !supported(&anchors) {
+        return Ok(None);
+    }
+    let markers = bounded_sampler_warp(anchors);
+    if !supported(&markers) {
+        return Ok(None);
+    }
+
+    let beats = end - start;
+    let mut program = SamplerProgram::default();
+    program.playback = SamplerPlayback::Sync;
+    program.warp_mode = mode;
+    program.source_bpm =
+        (beats * 60. * f64::from(geometry.sample_rate) / region.len() as f64).clamp(20., 400.);
+    program.set_warp_markers(markers);
+    Ok(Some((region, program)))
+}
+
+fn sampler_warp_slopes_supported(
+    markers: &[[f64; 2]],
+    rate: u32,
+    tempo: &TempoMap,
+    timeline_start: f64,
+) -> bool {
+    let mut changes = tempo.change_beats().peekable();
+    markers.array_windows().all(|[[from, start], [to, end]]| {
+        let ratio_per_bpm = (to - from) / ((end - start) * 60. * f64::from(rate));
+        let start = timeline_start + start;
+        let end = timeline_start + end;
+        let can_play = |bpm| (0.1..=10.).contains(&(ratio_per_bpm * bpm));
+        while changes.next_if(|beat| *beat <= start).is_some() {}
+        // Both sides of an interior tempo jump must fit the Sampler's stretch range.
+        can_play(tempo.bpm_at(start))
+            && can_play(tempo.bpm_before(end))
+            && std::iter::from_fn(|| changes.next_if(|beat| *beat < end))
+                .all(|beat| can_play(tempo.bpm_before(beat)) && can_play(tempo.bpm_at(beat)))
+    })
+}
+
+fn bounded_sampler_warp(markers: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    const LIMIT: usize = 64;
+    if markers.len() <= LIMIT {
+        return markers;
+    }
+    let mut selected = vec![0, markers.len() - 1];
+    while selected.len() < LIMIT {
+        let (segment, index, error) = selected
+            .array_windows()
+            .enumerate()
+            .flat_map(|(segment, &[left, right])| {
+                let [from, start] = markers[left];
+                let [to, end] = markers[right];
+                markers[left + 1..right]
+                    .iter()
+                    .enumerate()
+                    .map(move |(offset, &[frame, beat])| {
+                        let interpolated = from + (to - from) * ((beat - start) / (end - start));
+                        (segment, left + 1 + offset, (frame - interpolated).abs())
+                    })
+            })
+            .max_by(|a, b| a.2.total_cmp(&b.2))
+            .unwrap();
+        // Half a frame cannot be represented by the Sampler's integer markers.
+        if error <= 0.5 {
+            break;
+        }
+        selected.insert(segment + 1, index);
+    }
+    selected.into_iter().map(|index| markers[index]).collect()
 }
 
 fn reference(row: &Value) -> Result<&str, SessionError> {
@@ -406,20 +569,35 @@ impl Input {
             Self::Resident(audio, channels) => return Ok((Arc::clone(audio), *channels)),
             Self::Disk(disk) => disk,
         };
+        let (audio, channels) = self.read_region(0..disk.frames)?;
+        Ok((Arc::new(audio), channels))
+    }
+
+    fn read_region(&self, region: Range<usize>) -> Result<(Audio, u16), SessionError> {
         let mut frames = Vec::new();
         frames
-            .try_reserve_exact(disk.frames)
+            .try_reserve_exact(region.len())
             .map_err(|_| ndms_media::MediaError::TooLarge)?;
-        frames.resize(disk.frames, [0.; 2]);
-        if disk.read_frames(0, &mut frames)? != frames.len() {
-            return Err(ndms_media::MediaError::FrameCountMismatch.into());
-        }
+        let channels = match self {
+            Self::Resident(audio, channels) => {
+                frames.extend_from_slice(&audio.frames[region]);
+                *channels
+            }
+            Self::Disk(disk) => {
+                frames.resize(region.len(), [0.; 2]);
+                if disk.read_frames(region.start, &mut frames)? != frames.len() {
+                    return Err(ndms_media::MediaError::FrameCountMismatch.into());
+                }
+                disk.channels
+            }
+        };
+        let sample_rate = self.geometry().sample_rate;
         Ok((
-            Arc::new(Audio {
-                sample_rate: disk.sample_rate,
+            Audio {
+                sample_rate,
                 frames,
-            }),
-            disk.channels,
+            },
+            channels,
         ))
     }
 }

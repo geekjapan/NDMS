@@ -325,7 +325,11 @@ impl ProjectSession {
     }
 
     pub fn has_automation_overrides(&self) -> bool {
-        !self.manual_automation.is_empty()
+        self.automation_override_count() != 0
+    }
+
+    pub fn automation_override_count(&self) -> usize {
+        self.manual_automation.len()
     }
 
     pub fn reenable_all_automation(&mut self, expected: Stamp) -> Result<Stamp, SessionError> {

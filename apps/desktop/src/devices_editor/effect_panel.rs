@@ -179,6 +179,7 @@ struct Panel<'a> {
 
 struct Plot {
     rect: Rect,
+    response: egui::Response,
     gesture: Option<Gesture>,
 }
 
@@ -364,12 +365,16 @@ impl Panel<'_> {
         if !ui.is_rect_visible(rect) || rect.width() < 16.0 {
             return None;
         }
-        response
+        let response = response
             .on_hover_cursor(egui::CursorIcon::Crosshair)
             .on_hover_text(label);
         ui.painter()
             .rect(rect, 3, WELL, Stroke::new(1.0, LINE), StrokeKind::Inside);
-        Some(Plot { rect, gesture })
+        Some(Plot {
+            rect,
+            response,
+            gesture,
+        })
     }
 }
 

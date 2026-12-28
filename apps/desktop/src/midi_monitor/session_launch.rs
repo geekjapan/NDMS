@@ -259,7 +259,34 @@ impl crate::Desktop {
         });
     }
 
+    pub(super) fn toggle_profile_session_selection(&mut self, ctx: &Context) {
+        use crate::studio::SessionSelection;
+        let Some(workspace) = &self.workspace else {
+            return;
+        };
+        let session = &workspace.session;
+        let target = match self.studio.session_selection(session) {
+            Some(SessionSelection::Scene(scene)) => LaunchTarget::Scene(scene),
+            Some(SessionSelection::Slot { track, scene }) => LaunchTarget::Slot { track, scene },
+            None => return,
+        };
+        self.controller_launch_with_toggle(
+            ctx,
+            Edge {
+                stamp: session.stamp(),
+                target,
+                source: MappedSource::Midi,
+                kind: EdgeKind::Press(u16::MAX),
+            },
+            true,
+        );
+    }
+
     pub(crate) fn controller_launch(&mut self, ctx: &Context, edge: Edge) {
+        self.controller_launch_with_toggle(ctx, edge, false);
+    }
+
+    fn controller_launch_with_toggle(&mut self, ctx: &Context, edge: Edge, toggle: bool) {
         let Some(workspace) = self.workspace.as_ref() else {
             return;
         };
@@ -288,6 +315,12 @@ impl crate::Desktop {
                 let group = matches!(action, LaunchSlotWithVelocity { track, .. }
                     if session.track_index(track)
                         .is_some_and(|index| session.document().manifest()["tracks"][index]["type"] == 3));
+                let action = match action {
+                    LaunchSlotWithVelocity { track, scene, .. } if toggle && !group => {
+                        ToggleSlot { track, scene }
+                    }
+                    _ => action,
+                };
                 let allow_preparation = !group
                     && !self.playback.has_graph()
                     && self.export.is_none()
@@ -378,7 +411,9 @@ mod tests {
 
     use super::*;
     use crate::midi_monitor::{
-        Controller, TestPort, gamepad,
+        Controller, TestPort,
+        controller::PACKET_LIMIT,
+        gamepad,
         mapping::{LearnTarget, Parameter, Port},
     };
     use crate::{Action, record::RecordingAction, studio::StudioPlayback};
@@ -413,7 +448,7 @@ mod tests {
             (enabled, false),
             (None, None),
             &mut |_, _, _, _| {},
-            Some(recording.as_slice()),
+            Some((recording.as_slice(), &mut { PACKET_LIMIT })),
         );
         (commands, launches)
     }

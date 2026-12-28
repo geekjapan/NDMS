@@ -10,6 +10,9 @@ use crate::{Toolsets, host_request::HostPublications, local_catalog::LocalCatalo
 
 impl HostPublications {
     pub(crate) fn set_appearance_view(&mut self, view: Option<AppearanceView>) {
+        if view.is_none() {
+            self.user_theme_view = None;
+        }
         if self.appearance_view != view {
             self.appearance_view = view;
             self.appearance_lease = Arc::default();
@@ -99,7 +102,7 @@ impl ThemeReadPublication {
             })
             .transpose()?;
         let snapshot = ThemeReadSnapshot {
-            listing: view.listing(None, templates.as_deref()),
+            listing: view.listing(None, templates.as_deref(), None, None),
             files,
         };
         serde_json::to_string(&snapshot).map_err(|_| "Invalid desktop appearance snapshot".into())

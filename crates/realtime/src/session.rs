@@ -220,6 +220,10 @@ pub(crate) enum Command {
         scene: usize,
         velocity: f32,
     },
+    ToggleSlot {
+        track: usize,
+        scene: usize,
+    },
     CancelSlot(usize),
     CancelSlotIfPending {
         track: usize,
@@ -251,6 +255,7 @@ impl Command {
                 | Self::QueueSlot { .. }
                 | Self::QueueSlotGroup { .. }
                 | Self::QueueSlotWithVelocity { .. }
+                | Self::ToggleSlot { .. }
                 | Self::StopSlot(_)
                 | Self::StopSlotGroup(_)
                 | Self::StopScene(_)
@@ -674,7 +679,19 @@ impl SessionAudio {
                     Err(error) => SessionOutcome::Rejected(error),
                 }
             }
-            Command::QueueSlot { track, scene } => {
+            Command::ToggleSlot { track, scene } if renderer.pending_slot(track) == Some(scene) => {
+                SessionOutcome::SlotCanceled {
+                    track,
+                    was_pending: renderer.cancel_slot_if_pending(track, scene),
+                }
+            }
+            Command::ToggleSlot { track, scene } if renderer.active_slot(track) == Some(scene) => {
+                match renderer.stop_slot(track) {
+                    Ok(frame) => SessionOutcome::SlotStopped { track, frame },
+                    Err(error) => SessionOutcome::Rejected(error),
+                }
+            }
+            Command::QueueSlot { track, scene } | Command::ToggleSlot { track, scene } => {
                 match renderer.queue_slot_with_arrangement(track, scene, arrangement_running) {
                     Ok(frame) => SessionOutcome::SlotQueued {
                         track,

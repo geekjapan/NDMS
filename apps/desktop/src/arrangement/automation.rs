@@ -65,10 +65,18 @@ impl Arrangement {
         } else {
             self.automation.shows(self.automation_mode, id)
         };
+        let overridden = session.overridden_automation(id).count();
+        let label = if overridden > 0 {
+            format!("{name} automation lane · {overridden} overridden")
+        } else {
+            format!("{name} automation lane")
+        };
         let response = ui
             .interact(rect, ui.id().with(("lane-visible", id)), Sense::click())
-            .on_hover_text("Show or hide this automation lane");
-        let (fill, ink) = if shown {
+            .on_hover_text(format!("Show or hide · {label}"));
+        let (fill, ink) = if overridden > 0 {
+            (themed(if shown { AMBER_WELL } else { WELL }), themed(AMBER))
+        } else if shown {
             (themed(AMBER), themed(WELL))
         } else if response.hovered() {
             (themed(SELECTED), themed(INK))
@@ -83,14 +91,8 @@ impl Arrangement {
             readable(11.),
             ink,
         );
-        response.widget_info(|| {
-            WidgetInfo::selected(
-                WidgetType::SelectableLabel,
-                true,
-                shown,
-                format!("{name} automation lane"),
-            )
-        });
+        response
+            .widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, shown, &label));
         if response.clicked() {
             self.toggle_automation_lane(id, session);
         }
