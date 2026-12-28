@@ -93,6 +93,7 @@ pub struct Editor {
     // One event loop per worker process, including after closing and reopening a view.
     events: Option<EventLoop<()>>,
     view: View,
+    pub(crate) preview: crate::editor_preview::EditorPreview,
 }
 
 #[derive(Default)]
@@ -175,6 +176,7 @@ impl Editor {
             );
         }
         if self.view.parent.is_none() {
+            self.preview.begin();
             self.view.opening = true;
             self.poll();
             if let Some(error) = self.view.error.take() {
@@ -186,6 +188,7 @@ impl Editor {
                 .as_ref()
                 .ok_or(PluginError::Protocol("no editor parent"))?;
             if let Err(error) = backend.attach_editor(parent) {
+                self.preview.set_enabled(false);
                 self.close(backend);
                 return Err(error);
             }
@@ -241,11 +244,15 @@ impl Editor {
     }
 
     pub fn close(&mut self, backend: &mut dyn PluginBackend) {
-        if self.has_window() {
+        if let Some(parent) = &self.view.parent {
+            self.preview.capture(|| {
+                #[cfg(windows)]
+                return crate::editor_preview::capture(parent.handle());
+                #[cfg(target_os = "linux")]
+                None
+            });
             // Unmap before the worker goes back to waiting for IPC, also on X11.
-            if let Some(parent) = &self.view.parent {
-                parent.window.set_visible(false);
-            }
+            parent.window.set_visible(false);
             backend.detach_editor();
             self.view.keys.release_all();
             self.view.parent = None;

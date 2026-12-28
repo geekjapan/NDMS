@@ -97,7 +97,9 @@ pub use device::{
     automation_targets_instrument_slot, effect_uses_sidechain, preset, pristine_instrument,
     replace_instrument_row,
 };
-pub use hosted::{read_hosted_plugin_state, validate_hosted_automation};
+pub use hosted::{
+    read_hosted_plugin_preview, read_hosted_plugin_state, validate_hosted_automation,
+};
 pub use identity::{ClipId, DeviceId, NoteId, TrackId, TrackReservation};
 pub use ndms_plugins::PluginId;
 pub use ndms_project::{PatternRow, PatternRowEdit, PatternScale, PatternTrack};

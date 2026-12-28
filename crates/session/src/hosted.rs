@@ -3,6 +3,7 @@
 use std::{borrow::Cow, io::Read, str::FromStr};
 
 use ndms_plugins::{PluginError, PluginId, PluginState};
+use ndms_project::ProjectDocument;
 use serde_json::{Value, json};
 
 use crate::device;
@@ -215,6 +216,48 @@ pub(crate) fn set_state(
     edit.document = Cow::Owned(document);
     object(device::get_mut(edit, position)?, "plugin device")?
         .insert("state".into(), json!(reference));
+    Ok(())
+}
+
+/// Read a bounded JPEG envelope for the desktop to decode on demand.
+pub fn read_hosted_plugin_preview(document: &ProjectDocument, reference: &str) -> Option<Vec<u8>> {
+    document.read_plugin_preview(reference)
+}
+
+pub(crate) fn set_preview(
+    edit: &mut Candidate<'_>,
+    device_id: DeviceId,
+    plugin: PluginId,
+    bytes: &[u8],
+) -> Result<(), SessionError> {
+    let track_device = edit.ids.device_position(device_id);
+    let master_device = edit.ids.master_audio_device_index(device_id);
+    let (kind, node) = match (track_device, master_device) {
+        (Some(position), _) => (position.kind, device::get(edit, position)),
+        (None, Some(index)) => (
+            DeviceKind::Audio,
+            &edit.manifest["master"]["devices"][index],
+        ),
+        (None, None) => return Err(SessionError::UnknownDevice(device_id)),
+    };
+    if !supports(node, kind, plugin) || id(node)? != Some(plugin) {
+        return Err(SessionError::InvalidEdit("hosted plugin identity changed"));
+    }
+    let previous = node["preview"].as_str().map(str::to_owned);
+    let (document, reference) = edit.document.with_plugin_preview(bytes)?;
+    if previous.as_deref() == Some(&reference) {
+        return Ok(());
+    }
+    if let Some(previous) = previous {
+        edit.state_prune_candidates.insert(previous);
+    }
+    edit.document = Cow::Owned(document);
+    let node = if let Some(position) = track_device {
+        device::get_mut(edit, position)?
+    } else {
+        &mut edit.manifest["master"]["devices"][master_device.expect("resolved master device")]
+    };
+    object(node, "plugin device")?.insert("preview".into(), json!(reference));
     Ok(())
 }
 

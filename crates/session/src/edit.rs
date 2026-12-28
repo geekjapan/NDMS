@@ -154,6 +154,18 @@ impl<'a> Candidate<'a> {
     }
 
     pub fn apply_all(&mut self, mut commands: &[Command]) -> Result<(), SessionError> {
+        if commands.len() > 1
+            && commands
+                .iter()
+                .any(|command| matches!(command, Command::SetHostedPluginPreview { .. }))
+            && !matches!(commands,
+                [Command::SetHostedPluginState { device, .. }, Command::SetHostedPluginPreview { device: owner, .. }]
+                if device == owner)
+        {
+            return Err(SessionError::InvalidEdit(
+                "plugin preview must be saved alone or with the same plug-in state",
+            ));
+        }
         self.grouping_budget.get_or_insert_with(Default::default);
         while let Some((command, remaining)) = commands.split_first() {
             if command.is_note_move() && remaining.first().is_some_and(Command::is_note_move) {
@@ -994,6 +1006,11 @@ impl<'a> Candidate<'a> {
             } => {
                 crate::hosted::set_state(self, *device, Some(expected_state.as_deref()), bytes)?;
             }
+            SetHostedPluginPreview {
+                device,
+                plugin,
+                bytes,
+            } => crate::hosted::set_preview(self, *device, *plugin, bytes)?,
             GenerateNoteVibrato {
                 clip,
                 notes,

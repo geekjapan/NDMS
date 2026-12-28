@@ -9,6 +9,7 @@ use super::*;
 #[derive(Clone)]
 pub(super) struct Snapshot {
     pub(super) state: PluginState,
+    pub(super) picture: Option<Vec<u8>>,
     pub(super) values: Vec<(u32, f32)>,
 }
 
@@ -30,6 +31,7 @@ impl Snapshot {
         host: &mut PluginHost,
         previous: Option<&Self>,
         original_values: &[(u32, f32)],
+        picture: Option<Vec<u8>>,
     ) -> SnapshotResult {
         let state = host.save_state().map_err(|error| error.to_string())?;
         let original_values = previous.map_or(original_values, |snapshot| &snapshot.values);
@@ -38,7 +40,12 @@ impl Snapshot {
             let value = host.parameter(id).map_err(|error| error.to_string())?;
             values.push((id, value));
         }
-        Ok(Self { state, values }.changed_since(previous, original_values))
+        Ok(Self {
+            state,
+            values,
+            picture,
+        }
+        .changed_since(previous, original_values))
     }
 
     fn changed_since(
@@ -52,7 +59,8 @@ impl Snapshot {
             .zip(original_values)
             .filter_map(|(&(id, value), &(_, original))| (value != original).then_some(id))
             .collect();
-        if changed.is_empty()
+        if self.picture.is_none()
+            && changed.is_empty()
             && previous.is_some_and(|previous| self.state.as_bytes() == previous.state.as_bytes())
         {
             return None;
@@ -104,7 +112,7 @@ impl crate::devices_editor::DeviceEditor {
         &mut self,
         ctx: &Context,
         session: Option<&mut ProjectSession>,
-    ) -> Poll<Result<bool, String>> {
+    ) -> Poll<Result<Option<crate::playback::GraphChange>, String>> {
         let Some(editor) = &mut self.plugins.editor else {
             let error = self.plugins.notice.as_ref().map_or_else(
                 || "The plug-in editor stopped before returning its state.".into(),
@@ -127,20 +135,37 @@ impl crate::devices_editor::DeviceEditor {
                 Poll::Pending
             }
             Poll::Ready(result) => Poll::Ready(result.and_then(|snapshot| {
-                let Some((snapshot, changed)) = snapshot else {
-                    return Ok(false);
+                let Some((mut snapshot, changed)) = snapshot else {
+                    return Ok(None);
                 };
+                if editor.parameters.picture_consent.load(Ordering::Acquire) % 2 == 0 {
+                    snapshot.picture = None;
+                }
                 let target = &mut editor.target;
                 let previous = session.stamp();
+                let before = snapshot
+                    .picture
+                    .is_some()
+                    .then(|| crate::playback::RoutingEdit::before(session));
                 let stamp = target
-                    .state_edit(snapshot.state.as_bytes().to_vec(), changed)
+                    .state_edit(
+                        snapshot.state.as_bytes().to_vec(),
+                        changed,
+                        snapshot.picture.take(),
+                    )
                     .apply(session)
                     .map_err(|error| error.to_string())?;
                 target.saved = target
                     .current_state(session)
                     .ok_or("The plug-in device disappeared during save.")?;
                 editor.snapshot = Some(snapshot);
-                Ok(stamp != previous)
+                Ok((stamp != previous).then(|| {
+                    if before.is_some_and(|before| before.presentation_only(session)) {
+                        crate::playback::GraphChange::Presentation
+                    } else {
+                        crate::playback::GraphChange::Replace
+                    }
+                }))
             })),
         }
     }

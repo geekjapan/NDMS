@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,7 @@ use crate::{
 mod binaries;
 mod card;
 mod mcp;
+mod picture;
 mod project_save;
 
 use project_save::{Capture, Snapshot};
@@ -55,6 +57,7 @@ pub(super) struct PluginInspector {
     pub(super) rack_approved: HashMap<DeviceId, Option<ApprovedBinary>>,
     allowed: HashMap<(u64, DeviceId), Option<ApprovedBinary>>,
     binaries: BinaryInspector,
+    pictures: picture::Cache,
     notice: Option<(DeviceId, String)>,
     failed_loads: HashMap<DeviceId, FailedLoad>,
     pub(super) playback_loads: HashMap<(TrackId, DeviceId), hosted_loading::Status>,
@@ -129,6 +132,11 @@ enum Phase {
     CaptureFailed,
 }
 
+struct EditorRequests {
+    commands: Receiver<HostCommand>,
+    picture_consent: Arc<AtomicUsize>,
+}
+
 enum HostCommand {
     Claims(u64, Vec<i32>),
     Reopen,
@@ -152,10 +160,12 @@ enum HostEvent {
     },
     Parameters(Vec<(u32, Option<ParameterReading>)>),
     EditorUnavailable(String),
+    PictureUnavailable,
     Saved {
         bytes: Vec<u8>,
         changed: Vec<u32>,
         close_warning: Option<String>,
+        picture: Option<Vec<u8>>,
     },
     Closed,
     Failed(String),
@@ -664,12 +674,25 @@ impl PluginInspector {
                 ctx.request_repaint();
                 None
             }
+            Ok(HostEvent::PictureUnavailable) => {
+                self.notice = Some((
+                    device,
+                    "The plug-in did not provide a card picture. Its settings can still be saved."
+                        .into(),
+                ));
+                ctx.request_repaint();
+                None
+            }
             Ok(HostEvent::Saved {
                 bytes,
                 changed,
                 close_warning,
+                picture,
             }) => {
-                let edit = editor.target.state_edit(bytes, changed);
+                let permitted = editor.parameters.picture_consent.load(Ordering::Acquire) % 2 != 0;
+                let edit = editor
+                    .target
+                    .state_edit(bytes, changed, picture.filter(|_| permitted));
                 if let Some(error) = close_warning {
                     self.notice = Some((device, error));
                 }
@@ -820,111 +843,123 @@ impl PluginInspector {
         let Some(plugin) = plugin_id(card) else {
             return;
         };
-        let binary = self.binaries.approved(plugin).cloned();
-        let current = self.editor.as_ref().filter(|editor| {
-            editor.target.device == card.id
-                && editor
-                    .target
-                    .matches(session, &self.binaries, &self.rack_approved)
-        });
-        let info = current.and_then(|editor| editor.parameters.info.as_ref());
-        let descriptor = info.map(|info| &info.descriptor).or_else(|| {
-            self.binaries
-                .browser_catalog(session.stamp().generation)
-                .find(|item| item.id == plugin)
-        });
-        #[cfg(target_os = "macos")]
-        let descriptor = descriptor.or_else(|| {
-            self.catalog
-                .as_ref()
-                .and_then(|catalog| catalog.as_ref().ok())
-                .and_then(|catalog| catalog.iter().find(|item| item.id == plugin))
-        });
-        card::info(ui, plugin, descriptor, info);
-        if plugin.binary_format().is_some() && binary.is_none() {
-            ui.label(theme::secondary(
-                "Plug-in unavailable. Saved state is retained.",
-            ));
-            self.binaries.choose_for_device(ui, session, track, plugin);
-            return;
-        }
-        if self
-            .binaries
-            .instrument(plugin)
-            .is_some_and(|instrument| instrument != (card.stage == DeviceKind::Instrument))
-        {
-            ui.label(theme::secondary(
-                "This plug-in does not match the selected device type.",
-            ));
-            self.binaries.choose_for_device(ui, session, track, plugin);
-            return;
-        }
-        if self.processing_allowed(session, card) {
-            ui.label(theme::secondary(
-                "Processing allowed for this project session.",
-            ));
-        } else if ui
-            .button(if plugin == APPROVED {
-                "Allow Apple Lowpass processing"
-            } else {
-                "Allow this plug-in to process audio"
-            })
-            .clicked()
-        {
-            self.approval = Some(HostedApproval {
-                stamp: session.stamp(),
-                track,
-                device: card.id,
-                plugin_id: plugin,
-                binary: binary.clone(),
+        let backdrop = picture::Backdrop::begin(ui, card.value["preview"].as_str());
+        let mut full_picture_bottom = None;
+        (|| {
+            let binary = self.binaries.approved(plugin).cloned();
+            let current = self.editor.as_ref().filter(|editor| {
+                editor.target.device == card.id
+                    && editor
+                        .target
+                        .matches(session, &self.binaries, &self.rack_approved)
             });
-            ui.ctx().request_repaint();
-        }
-        self.show_editor_notice(ui, card.id);
-        if let Some(status) = self.playback_loads.get(&(track, card.id)) {
-            if let Some(action) = status.show(ui, card.stage == DeviceKind::Instrument) {
-                self.playback_load_action = Some((session.stamp(), track, card.id, action));
-                ui.ctx().request_repaint();
-            }
-            // Keep an already-open editor's controls accessible while playback prepares.
-            if current.is_none() {
-                return;
-            }
-        }
-        if self.show_load_failure(ui, session, card.id) {
-            return;
-        }
-        let mut view = ViewState::load(ui);
-        if let Some(small) = modular_small {
-            view.full = !small;
-        } else if ui
-            .button(if view.full {
-                "Compact card"
-            } else {
-                "Full card"
-            })
-            .clicked()
-        {
-            view.full = !view.full;
-            view.store(ui);
-        }
-        if self.editor.is_some() {
-            self.show_editor_controls(ui, session, card.id, plugin, view);
-        } else {
-            if view.full {
+            let info = current.and_then(|editor| editor.parameters.info.as_ref());
+            let descriptor = info.map(|info| &info.descriptor).or_else(|| {
+                self.binaries
+                    .browser_catalog(session.stamp().generation)
+                    .find(|item| item.id == plugin)
+            });
+            #[cfg(target_os = "macos")]
+            let descriptor = descriptor.or_else(|| {
+                self.catalog
+                    .as_ref()
+                    .and_then(|catalog| catalog.as_ref().ok())
+                    .and_then(|catalog| catalog.iter().find(|item| item.id == plugin))
+            });
+            card::info(ui, plugin, descriptor, info);
+            let info_bottom = backdrop.as_ref().map(|picture| picture.bottom(ui));
+            full_picture_bottom = info_bottom
+                .filter(|_| modular_small.map_or_else(|| ViewState::load(ui).full, |small| !small));
+            if plugin.binary_format().is_some() && binary.is_none() {
                 ui.label(theme::secondary(
-                    "Load plug-in parameters to use MIDI Learn mappings for this device.",
+                    "Plug-in unavailable. Saved state is retained.",
                 ));
-            }
-            let parameters = view.full && ui.button("Load plug-in parameters").clicked();
-            let native = supports_native_editor(plugin)
-                && open_editor_button(ui, self.pending_open.is_none());
-            if !parameters && !native {
+                self.binaries.choose_for_device(ui, session, track, plugin);
                 return;
             }
-            if self.queue_editor(session, track, card.id, plugin, native) {
+            if self
+                .binaries
+                .instrument(plugin)
+                .is_some_and(|instrument| instrument != (card.stage == DeviceKind::Instrument))
+            {
+                ui.label(theme::secondary(
+                    "This plug-in does not match the selected device type.",
+                ));
+                self.binaries.choose_for_device(ui, session, track, plugin);
+                return;
+            }
+            if self.processing_allowed(session, card) {
+                ui.label(theme::secondary(
+                    "Processing allowed for this project session.",
+                ));
+            } else if ui
+                .button(if plugin == APPROVED {
+                    "Allow Apple Lowpass processing"
+                } else {
+                    "Allow this plug-in to process audio"
+                })
+                .clicked()
+            {
+                self.approval = Some(HostedApproval {
+                    stamp: session.stamp(),
+                    track,
+                    device: card.id,
+                    plugin_id: plugin,
+                    binary: binary.clone(),
+                });
                 ui.ctx().request_repaint();
             }
+            self.show_editor_notice(ui, card.id);
+            if let Some(status) = self.playback_loads.get(&(track, card.id)) {
+                if let Some(action) = status.show(ui, card.stage == DeviceKind::Instrument) {
+                    self.playback_load_action = Some((session.stamp(), track, card.id, action));
+                    ui.ctx().request_repaint();
+                }
+                // Keep an already-open editor's controls accessible while playback prepares.
+                if current.is_none() {
+                    return;
+                }
+            }
+            if self.show_load_failure(ui, session, card.id) {
+                return;
+            }
+            let mut view = ViewState::load(ui);
+            if let Some(small) = modular_small {
+                view.full = !small;
+            } else if ui
+                .button(if view.full {
+                    "Compact card"
+                } else {
+                    "Full card"
+                })
+                .clicked()
+            {
+                view.full = !view.full;
+                view.store(ui);
+            }
+            full_picture_bottom = info_bottom.filter(|_| view.full);
+            if self.editor.is_some() {
+                self.show_editor_controls(ui, session, card.id, plugin, view);
+            } else {
+                if view.full {
+                    ui.label(theme::secondary(
+                        "Load plug-in parameters to use MIDI Learn mappings for this device.",
+                    ));
+                }
+                let parameters = view.full && ui.button("Load plug-in parameters").clicked();
+                let native = supports_native_editor(plugin)
+                    && open_editor_button(ui, self.pending_open.is_none());
+                if !parameters && !native {
+                    return;
+                }
+                if self.queue_editor(session, track, card.id, plugin, native) {
+                    ui.ctx().request_repaint();
+                }
+            }
+        })();
+        if let Some(backdrop) = backdrop {
+            let bottom = full_picture_bottom.unwrap_or_else(|| backdrop.bottom(ui));
+            backdrop.paint(ui, &mut self.pictures, session, card.id, bottom);
         }
     }
 
@@ -1034,6 +1069,22 @@ impl PluginInspector {
                 }
                 Phase::EditorOpen | Phase::EditorClosed | Phase::EditorUnavailable => {
                     ui.label(theme::secondary("Project Save includes these settings."));
+                    let consent = &editor.parameters.picture_consent;
+                    let mut keep = consent.load(Ordering::Acquire) % 2 != 0;
+                    if cfg!(any(target_os = "macos", windows))
+                        && matches!(editor.target.saved, SavedState::Insert(_))
+                        && (editor.phase == Phase::EditorOpen || keep)
+                        && ui.add_enabled(editor.capture.is_none(),
+                            egui::Checkbox::new(&mut keep, "Save a card picture on close"))
+                            .on_hover_text(concat!(
+                                "Include a picture of this plug-in window with its settings in the project and its history. ",
+                                "The picture may show private names or paths. Applies to this editor session."
+                            ))
+                            .changed()
+                    {
+                        // A quick off/on invalidates a pending picture even if the command queue is full.
+                        consent.fetch_add(1, Ordering::Release);
+                    }
                     let window_command = match editor.phase {
                         Phase::EditorOpen => Some((
                             "Close editor",
@@ -1230,7 +1281,12 @@ impl Target {
         }
     }
 
-    fn state_edit(&self, bytes: Vec<u8>, changed: Vec<u32>) -> DeviceEditorEdit {
+    fn state_edit(
+        &self,
+        bytes: Vec<u8>,
+        changed: Vec<u32>,
+        picture: Option<Vec<u8>>,
+    ) -> DeviceEditorEdit {
         let command = match &self.saved {
             SavedState::Insert(reference) => Command::SetHostedPluginState {
                 device: self.device,
@@ -1250,8 +1306,18 @@ impl Target {
                 },
             },
         };
+        let mut commands = vec![command];
+        if matches!(self.saved, SavedState::Insert(_))
+            && let Some(bytes) = picture
+        {
+            commands.push(Command::SetHostedPluginPreview {
+                device: self.device,
+                plugin: self.plugin,
+                bytes,
+            });
+        }
         DeviceEditorEdit::HostedState {
-            command,
+            commands,
             plugin: self.plugin,
             changed,
         }
@@ -1304,7 +1370,12 @@ fn start_editor(
     let parameters = automation_parameters(session, &target);
     let doc = session.document().clone();
     let launch = target.clone();
-    let (request, requests) = mpsc::sync_channel(1);
+    let (request, commands) = mpsc::sync_channel(1);
+    let card = ParameterCard::default();
+    let requests = EditorRequests {
+        commands,
+        picture_consent: card.picture_consent.clone(),
+    };
     let (event, events) = mpsc::sync_channel(16);
     let cancellation = Arc::new(OpenCancellation::default());
     let prepare = cancellation.clone();
@@ -1337,7 +1408,7 @@ fn start_editor(
         capture: None,
         snapshot: None,
         mcp: None,
-        parameters: ParameterCard::default(),
+        parameters: card,
         claims: Vec::new(),
         claim_version: 0,
         keys: Vec::new(),
@@ -1401,7 +1472,10 @@ fn run_editor(
     target: &Target,
     native_first: bool,
     automated_parameters: &[u32],
-    commands: Receiver<HostCommand>,
+    EditorRequests {
+        commands,
+        picture_consent,
+    }: EditorRequests,
     event: &SyncSender<HostEvent>,
     cancellation: &OpenCancellation,
 ) -> Result<(), String> {
@@ -1454,6 +1528,7 @@ fn run_editor(
         })
         .collect();
     let initial_snapshot = initial.map(|state| Snapshot {
+        picture: None,
         state,
         values: before.clone(),
     });
@@ -1485,6 +1560,8 @@ fn run_editor(
             return host.close().map_err(|error| error.to_string());
         }
     }
+    let mut consent_epoch = 0;
+    let mut picture = None;
     let (mut claimed, mut version) = (Vec::new(), 0);
     loop {
         let delay = if open && !claimed.is_empty() {
@@ -1492,12 +1569,25 @@ fn run_editor(
         } else {
             POLL
         };
-        match commands.recv_timeout(delay) {
+        let message = commands.recv_timeout(delay);
+        let next = picture_consent.load(Ordering::Acquire);
+        let remember = next % 2 != 0;
+        if next != consent_epoch {
+            picture = None;
+            consent_epoch = next;
+            host.set_editor_preview_capture(remember)
+                .map_err(|error| error.to_string())?;
+        }
+        match message {
             Ok(HostCommand::Claims(next, tokens)) => {
                 version = next;
                 claimed = tokens;
             }
             Ok(HostCommand::Reopen) => {
+                if remember {
+                    host.set_editor_preview_capture(true)
+                        .map_err(|error| error.to_string())?;
+                }
                 let status = match host.open_editor() {
                     Ok(_) => {
                         open = true;
@@ -1512,6 +1602,9 @@ fn run_editor(
             }
             Ok(HostCommand::CloseWindow) => {
                 host.close_editor().map_err(|error| error.to_string())?;
+                if remember {
+                    take_card_picture(&mut host, event, &mut picture);
+                }
                 open = false;
                 if event.send(HostEvent::Window { open }).is_err() {
                     break;
@@ -1545,6 +1638,9 @@ fn run_editor(
                         host.close_editor().map_err(|error| error.to_string())?;
                         open = false;
                         closed_native = true;
+                        if remember {
+                            take_card_picture(&mut host, event, &mut picture);
+                        }
                         if event.send(HostEvent::Window { open }).is_err() {
                             return Err("The desktop plug-in editor stopped.".into());
                         }
@@ -1553,6 +1649,7 @@ fn run_editor(
                         &mut host,
                         applied.as_ref().or(initial_snapshot.as_ref()),
                         &before,
+                        picture.clone(),
                     )
                 })();
                 let _ = reply.send(project_save::SnapshotReply {
@@ -1563,6 +1660,9 @@ fn run_editor(
             Ok(HostCommand::Save(applied)) => {
                 if open {
                     host.close_editor().map_err(|error| error.to_string())?;
+                    if remember {
+                        take_card_picture(&mut host, event, &mut picture);
+                    }
                 }
                 let state = host.save_state().map_err(|error| error.to_string())?;
                 let changed = applied
@@ -1580,6 +1680,7 @@ fn run_editor(
                 let _ = event.send(HostEvent::Saved {
                     bytes: state.as_bytes().to_vec(),
                     changed,
+                    picture,
                     close_warning,
                 });
                 return Ok(());
@@ -1593,6 +1694,9 @@ fn run_editor(
                 if !keys.is_empty() && event.send(HostEvent::Keys(version, keys)).is_err() {
                     break;
                 }
+                if !open && remember {
+                    take_card_picture(&mut host, event, &mut picture);
+                }
                 if !open && event.send(HostEvent::Window { open }).is_err() {
                     break;
                 }
@@ -1603,6 +1707,23 @@ fn run_editor(
     host.close().map_err(|error| error.to_string())?;
     let _ = event.send(HostEvent::Closed);
     Ok(())
+}
+
+fn take_card_picture(
+    host: &mut PluginHost,
+    events: &SyncSender<HostEvent>,
+    pending: &mut Option<Vec<u8>>,
+) {
+    let bytes = host
+        .take_editor_preview()
+        .ok()
+        .flatten()
+        .filter(|bytes| picture::valid_capture(bytes));
+    if let Some(bytes) = bytes {
+        *pending = Some(bytes);
+    } else {
+        let _ = events.try_send(HostEvent::PictureUnavailable);
+    }
 }
 
 fn send_parameters(

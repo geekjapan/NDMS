@@ -6,6 +6,7 @@ use serde_json::Value;
 
 pub(crate) struct RoutingEdit {
     generation: u64,
+    overrides: usize,
     document: ProjectDocument,
     tracks: Vec<TrackId>,
     devices: Vec<DeviceId>,
@@ -19,6 +20,7 @@ impl RoutingEdit {
             .collect();
         Self {
             generation: session.stamp().generation,
+            overrides: session.automation_override_count(),
             document,
             tracks,
             devices: session.device_order().collect(),
@@ -39,7 +41,7 @@ impl RoutingEdit {
     pub(crate) fn presentation_only(&self, session: &ProjectSession) -> bool {
         let before = self.document.manifest();
         let after = session.document().manifest();
-        if !self.same_tracks(session) {
+        if !self.same_tracks(session) || self.overrides != session.automation_override_count() {
             return false;
         }
         if before == after {
@@ -47,8 +49,14 @@ impl RoutingEdit {
             return self.document.same_pattern_rows(next)
                 && self.document.midi_map_rows() != next.midi_map_rows();
         }
-        let fold = |old: &Value, next: &Value| same_except(old, next, &["folded"]);
-        same_except(before, after, &["tracks"])
+        let fold = |old: &Value, next: &Value| same_except(old, next, &["folded", "preview"]);
+        same_except(before, after, &["tracks", "master"])
+            && same_except(&before["master"], &after["master"], &["devices"])
+            && same_rows(
+                &before["master"]["devices"],
+                &after["master"]["devices"],
+                fold,
+            )
             && same_rows(&before["tracks"], &after["tracks"], |old, next| {
                 same_except(old, next, &["instrument", "devices", "midiEffects"])
                     && fold(&old["instrument"], &next["instrument"])

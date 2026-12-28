@@ -9,13 +9,17 @@ license = "AGPL-3.0-only"
 ndms-plugins = { path = "../../crates/plugins" }
 serde_json = "1"
 
+[target.'cfg(any(target_os = "macos", all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))))'.dependencies]
+image = { version = "=0.25.10", default-features = false, features = ["jpeg"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = ["std", "AUComponent", "AudioComponent", "AudioUnitParameters", "AudioUnitProperties", "AudioUnitUtilities", "objc2-core-audio-types", "objc2-core-foundation"] }
 objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
 objc2-core-foundation = "0.3.2"
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage"] }
 libc = "0.2"
 objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSApplication", "NSEvent", "NSGraphics", "NSGraphicsContext", "NSResponder", "NSRunningApplication", "NSView", "NSWindow", "libc"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSApplication", "NSEvent", "NSGraphics", "NSGraphicsContext", "NSResponder", "NSRunningApplication", "NSView", "NSWindow", "libc", "objc2-core-graphics"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSDate", "NSGeometry", "NSObject", "NSRunLoop", "NSString"] }
 
 [target.'cfg(any(target_os = "macos", all(any(windows, target_os = "linux"), any(target_arch = "x86_64", target_arch = "aarch64"))))'.dependencies]
@@ -33,7 +37,7 @@ plughost-formats-winarm = { path = "../../crates/vendor/plughost-formats-winarm"
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11"] }
 
 [target.'cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_System_LibraryLoader"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dev-dependencies]
 x11rb = "0.13.2"

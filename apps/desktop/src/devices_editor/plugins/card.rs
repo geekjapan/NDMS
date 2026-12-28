@@ -43,6 +43,7 @@ impl ViewState {
 
 #[derive(Default)]
 pub(super) struct ParameterCard {
+    pub(super) picture_consent: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub(super) info: Option<PluginInfo>,
     pub(super) values: HashMap<u32, Option<ParameterReading>>,
     held_midi: BTreeMap<u32, f32>,

@@ -288,6 +288,34 @@ fn hosted_card_pages_and_filters_the_same_editor_with_its_window_closed() {
     assert!(visible(&open, "Close editor"));
     assert!(visible(&open, "Default preset"));
     let _ = commands.try_recv();
+    if cfg!(any(target_os = "macos", windows)) {
+        let editor = inspector.editor.as_ref().unwrap();
+        let consent = editor.parameters.picture_consent.clone();
+        let request = editor.request.clone();
+        let picture = "Save a card picture on close";
+        let preference = || consent.load(std::sync::atomic::Ordering::Acquire);
+        assert_eq!(preference(), 0);
+        let enabled = draw(
+            &mut inspector,
+            width,
+            vec![action(&open, picture, Action::Click, None)],
+        );
+        assert_eq!(preference(), 1);
+        let _ = commands.try_recv();
+        request
+            .try_send(HostCommand::ReadParameters(vec![3]))
+            .unwrap();
+        draw(
+            &mut inspector,
+            width,
+            vec![action(&enabled, picture, Action::Click, None)],
+        );
+        assert_eq!(preference(), 2, "revocation cannot wait for a busy editor");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(HostCommand::ReadParameters(_))
+        ));
+    }
     draw(
         &mut inspector,
         width,

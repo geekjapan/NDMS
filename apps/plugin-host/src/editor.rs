@@ -25,6 +25,7 @@ unsafe extern "C" {
 #[derive(Default)]
 pub struct Editor {
     window: Option<Retained<NSWindow>>,
+    pub(crate) preview: crate::editor_preview::EditorPreview,
     keys: EditorKeyRouter,
     focus: WindowFocus,
     embedded: bool,
@@ -38,6 +39,7 @@ impl Editor {
         ))?;
         if self.status().is_none() {
             self.close(backend);
+            self.preview.begin();
             self.app.get_or_insert_with(|| {
                 let app = NSApplication::sharedApplication(mtm);
                 app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
@@ -182,6 +184,14 @@ impl Editor {
     }
 
     pub fn close(&mut self, backend: &mut dyn PluginBackend) {
+        if let Some(window) = &self.window {
+            self.preview.capture(|| {
+                autoreleasepool(|_| {
+                    let view = window.contentView()?;
+                    crate::editor_preview::capture(&view)
+                })
+            });
+        }
         if std::mem::take(&mut self.embedded) {
             backend.detach_editor();
         }

@@ -18,6 +18,14 @@ mod editor;
 ))]
 #[path = "portable_editor.rs"]
 mod editor;
+#[cfg(any(
+    target_os = "macos",
+    all(
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+mod editor_preview;
 #[cfg(target_os = "macos")]
 mod mac_bundle;
 #[cfg(any(
@@ -273,6 +281,7 @@ mod hosted {
         let mut editor = Editor::default();
         let close = host_requests(unit.as_mut(), &mut editor, requests, &mut output);
         // Detach the native view before releasing its window on every exit path.
+        editor.preview.set_enabled(false);
         editor.close(unit.as_mut());
         if close? {
             send(&mut output, unit.close().map(|()| Reply::Done))?;
@@ -361,10 +370,18 @@ mod hosted {
                     let opened = editor.open(unit);
                     match opened {
                         Ok(info) => Ok(Reply::Editor(Some(info))),
-                        Err(error) => Ok(Reply::Rejected(error.to_string())),
+                        Err(error) => {
+                            editor.preview.set_enabled(false);
+                            Ok(Reply::Rejected(error.to_string()))
+                        }
                     }
                 }
                 Request::EditorStatus => Ok(Reply::Editor(editor.status())),
+                Request::SetEditorPreviewCapture { enabled } => {
+                    editor.preview.set_enabled(enabled);
+                    Ok(Reply::Done)
+                }
+                Request::TakeEditorPreview => Ok(Reply::EditorPreview(editor.preview.take())),
                 Request::SetEditorHold { held } => {
                     if unit.processing_status().is_none() {
                         Err(PluginError::InvalidRequest(

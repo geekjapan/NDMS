@@ -1260,7 +1260,7 @@ impl Desktop {
                 ctx.request_repaint();
                 false
             }
-            Ok(false) => self.complete_project_save(ctx, save, Ok(false)),
+            Ok(false) => self.complete_project_save(ctx, save, Ok(None)),
             Err(error) => self.complete_project_save(ctx, save, Err(error)),
         }
     }
@@ -1302,7 +1302,7 @@ impl Desktop {
         &mut self,
         ctx: &Context,
         save: PendingProjectSave,
-        snapshot: Result<bool, String>,
+        snapshot: Result<Option<GraphChange>, String>,
     ) -> bool {
         if self.exit_approved
             || !self.workspace.as_ref().is_some_and(|workspace| {
@@ -1314,9 +1314,9 @@ impl Desktop {
             return false;
         }
         let saved = match snapshot {
-            Ok(edited) => {
-                if edited {
-                    self.revision_changed(ctx);
+            Ok(change) => {
+                if let Some(change) = change {
+                    self.revision_changed_for_graph(ctx, change);
                 }
                 if save.cancelled {
                     self.status("Project save cancelled");
@@ -1460,6 +1460,16 @@ impl Desktop {
         let path = document.root().to_path_buf();
         let workspace = self.workspace.as_mut().expect("workspace already checked");
         let new_location = workspace.path() != Some(path.as_path());
+        // Rebase also validates the track sidecars before this revision can go live.
+        let change = if previous.is_some()
+            && !new_location
+            && self.playback.studio_ready(&workspace.session)
+            && workspace.session.document().manifest() == document.manifest()
+        {
+            GraphChange::Presentation
+        } else {
+            GraphChange::Replace
+        };
         let assistant_previous = workspace.session.document_identity().upgrade();
         let adopted = match previous {
             Some(backup) => workspace
@@ -1474,7 +1484,13 @@ impl Desktop {
                 self.scripts.reset();
                 workspace.assets.refresh(workspace.session.document(), ctx);
                 workspace.refresh();
-                self.playback.update_graph(ctx, &workspace.session);
+                if self
+                    .playback
+                    .update_graph_for_change(ctx, &workspace.session, change)
+                {
+                    self.studio
+                        .keep_held_slot_after_routing(workspace.session.stamp());
+                }
                 let layout = self.studio.save_routing_layout(&workspace.session);
                 let arrangement_layout = workspace.arrangement.save_layout(&path, &workspace.song);
                 if let Some(before) = &assistant_previous {
@@ -3554,13 +3570,38 @@ impl Desktop {
             }
             Action::DeviceEditorEdit(edit) => {
                 let mut accepted = false;
+                let mut picture_error = None;
                 self.edit(ctx, |session| {
-                    let result = edit.apply(session);
+                    let result = edit.apply(session).or_else(|error| {
+                        // The native editor has closed. Keep its valid settings if only the picture failed to stage.
+                        if matches!(error, ndms_session::SessionError::Project(_))
+                            && let devices_editor::DeviceEditorEdit::HostedState {
+                                commands,
+                                plugin,
+                                changed,
+                            } = &edit
+                            && let [state, Command::SetHostedPluginPreview { .. }] = &commands[..]
+                        {
+                            let stamp = session.apply_manual_hosted_state(
+                                session.stamp(),
+                                state,
+                                *plugin,
+                                changed,
+                            )?;
+                            picture_error = Some(error);
+                            Ok(stamp)
+                        } else {
+                            Err(error)
+                        }
+                    });
                     accepted = result.is_ok();
                     result
                 });
                 if accepted {
                     self.device_editor.finish_edit(edit);
+                }
+                if let Some(error) = picture_error {
+                    self.error("Plug-in settings applied without the card picture", error);
                 }
             }
             Action::ToggleAutomationMode => {

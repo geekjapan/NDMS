@@ -15,9 +15,13 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::from_template(crate::project_template::new())
+    }
+
+    fn from_template(template: ProjectDocument) -> Self {
         let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let source = root.path().join("Source.nota");
-        let mut session = ProjectSession::new(crate::project_template::new());
+        let mut session = ProjectSession::new(template);
         let track = session.track_id(1).unwrap();
         session
             .apply(
@@ -116,6 +120,7 @@ fn snapshot(marker: u8) -> Snapshot {
     let mut bytes = b"bplist00".to_vec();
     bytes.resize(40, marker);
     Snapshot {
+        picture: None,
         state: PluginState::from_bytes(APPROVED, bytes).unwrap(),
         values: Vec::new(),
     }
@@ -879,6 +884,7 @@ fn rack_editor_case(case: RackEditorCase) {
             fixture
                 .events
                 .send(HostEvent::Saved {
+                    picture: None,
                     bytes: snapshot(7).state.as_bytes().to_vec(),
                     changed: vec![17],
                     close_warning: None,
@@ -910,6 +916,7 @@ fn rack_editor_case(case: RackEditorCase) {
             fixture
                 .events
                 .send(HostEvent::Saved {
+                    picture: None,
                     bytes: snapshot(7).state.as_bytes().to_vec(),
                     changed: vec![17],
                     close_warning: None,
@@ -951,6 +958,7 @@ fn rack_editor_case(case: RackEditorCase) {
             fixture
                 .events
                 .send(HostEvent::Saved {
+                    picture: None,
                     bytes: captured.state.as_bytes().to_vec(),
                     changed,
                     close_warning: None,
@@ -1009,7 +1017,7 @@ fn rack_editor_case(case: RackEditorCase) {
         children[1].payload.bytes(),
         Some(snapshot(7).state.as_bytes())
     );
-    let stale = target.state_edit(snapshot(8).state.as_bytes().to_vec(), Vec::new());
+    let stale = target.state_edit(snapshot(8).state.as_bytes().to_vec(), Vec::new(), None);
     if let Some(editor) = &fixture.app.device_editor.plugins.editor {
         assert_eq!(
             editor
@@ -1066,4 +1074,228 @@ fn rack_editor_case(case: RackEditorCase) {
         session.playback_document().unwrap().manifest()["tracks"][1]["automation"],
         saved_points
     );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn f1706_project_save_persists_state_and_picture_in_one_step_and_refreshes_just_the_picture() {
+    let template = crate::project_template::new();
+    let mut manifest = template.manifest().clone();
+    manifest["sceneCount"] = serde_json::json!(1);
+    manifest["session"] = serde_json::json!({"launchQuant":0.0});
+    manifest["tracks"][0]["sessionSlots"] =
+        serde_json::json!([{"scene":0,"lengthBeats":4.0,"launchMode":0,"notes":[]}]);
+    let mut fixture = Fixture::from_template(template.with_manifest(manifest).unwrap());
+    let picture = |r| {
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+            .encode(&[r, 0, 0, 0, 0, 250], 2, 1, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        assert!(picture::valid_capture(&bytes));
+        bytes
+    };
+    let read = |document: &ProjectDocument| {
+        let key = document.manifest()["tracks"][1]["devices"][0]["preview"].as_str()?;
+        ndms_session::read_hosted_plugin_preview(document, key)
+    };
+    fixture
+        .app
+        .device_editor
+        .plugins
+        .editor
+        .as_ref()
+        .unwrap()
+        .parameters
+        .picture_consent
+        .store(1, Ordering::Release);
+    let first = picture(100);
+    let second = picture(200);
+    let save = |fixture: &mut Fixture, image: &[u8]| {
+        fixture.app.dispatch(Action::Save, &fixture.ctx);
+        let (previous, reply) = fixture.reply_channel();
+        let mut current = snapshot(2);
+        current.picture = Some(image.to_vec());
+        fixture.finish_native_capture(reply, Ok(current.changed_since(previous.as_ref(), &[])));
+        fixture.assert_reopens();
+        assert!(!fixture.session().is_dirty());
+        assert!(
+            !fixture
+                .app
+                .notice
+                .as_ref()
+                .is_some_and(|notice| notice.error),
+            "save failed: {:?}",
+            fixture.app.notice.as_ref().map(|notice| &notice.message)
+        );
+        assert_eq!(
+            read(&ProjectDocument::open(&fixture.source).unwrap()).as_deref(),
+            Some(image)
+        );
+        assert_eq!(
+            saved_state(&fixture.source).as_deref(),
+            Some(snapshot(2).state.as_bytes())
+        );
+    };
+    save(&mut fixture, &first);
+    let stamp = fixture.session().stamp();
+    save(&mut fixture, &first);
+    assert_eq!(fixture.session().stamp(), stamp);
+    let track = fixture.session().track_id(0).unwrap();
+    let wait = |fixture: &mut Fixture, active: bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let ws = fixture.app.workspace.as_mut().unwrap();
+            let playback = &mut fixture.app.playback;
+            playback.tick(
+                &fixture.ctx,
+                &mut ws.session,
+                &ws.song.tempo,
+                64.0,
+                Default::default(),
+                |_| {},
+            );
+            if playback.playing
+                && playback.studio_ready(&ws.session)
+                && (!active
+                    || playback
+                        .studio_runtime(&ws.session, false)
+                        .launch
+                        .ok()
+                        .and_then(|launch| launch.slots)
+                        .is_some_and(|slots| slots.active == [(track, 0)]))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Session did not keep its active clip"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    fixture
+        .app
+        .playback
+        .prepare_test_output(
+            &fixture.ctx,
+            &fixture.app.workspace.as_ref().unwrap().session,
+            Some(0.0),
+        )
+        .unwrap();
+    wait(&mut fixture, false);
+    fixture
+        .app
+        .playback
+        .studio_action(
+            &fixture.app.workspace.as_ref().unwrap().session,
+            crate::studio::StudioPlayback::LaunchSlot { track, scene: 0 },
+        )
+        .unwrap();
+    wait(&mut fixture, true);
+    let before = crate::playback::RoutingEdit::before(fixture.session());
+    save(&mut fixture, &second);
+    assert!(before.presentation_only(fixture.session()));
+    wait(&mut fixture, true);
+    fixture.app.dispatch(Action::Save, &fixture.ctx);
+    let (previous, reply) = fixture.reply_channel();
+    fixture.app.pending_project_save.as_mut().unwrap().cancelled = true;
+    let mut retry = snapshot(2);
+    retry.picture = Some(first.clone());
+    fixture.finish_native_capture(reply, Ok(retry.changed_since(previous.as_ref(), &[])));
+    fixture.assert_reopens();
+    assert!(fixture.session().is_dirty());
+    assert_eq!(
+        read(&ProjectDocument::open(&fixture.source).unwrap()),
+        Some(second.clone())
+    );
+    save(&mut fixture, &first);
+    wait(&mut fixture, true);
+    fixture.app.dispatch(Action::Undo, &fixture.ctx);
+    assert_eq!(read(fixture.session().document()), Some(second.clone()));
+    fixture.app.dispatch(Action::Undo, &fixture.ctx);
+    assert_eq!(read(fixture.session().document()), Some(first));
+    fixture.app.dispatch(Action::Undo, &fixture.ctx);
+    assert!(read(fixture.session().document()).is_none());
+    assert!(fixture.session().document().manifest()["tracks"][1]["devices"][0]["state"].is_null());
+    for _ in 0..2 {
+        fixture.app.dispatch(Action::Redo, &fixture.ctx);
+    }
+    assert_eq!(read(fixture.session().document()), Some(second));
+}
+
+#[test]
+fn f1706_manual_save_keeps_valid_settings_when_the_picture_cannot_be_staged() {
+    let mut fixture = Fixture::new();
+    let jpeg = [0xff, 0xd8, 0xff, 0xc0, 0xff, 0xd9];
+    let (_, key) = fixture
+        .session()
+        .document()
+        .with_plugin_preview(&jpeg)
+        .unwrap();
+    let path = fixture.source.join(key);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"unrelated").unwrap();
+    let bytes = snapshot(4).state.as_bytes().to_vec();
+    let edit = fixture
+        .app
+        .device_editor
+        .plugins
+        .editor
+        .take()
+        .unwrap()
+        .target
+        .state_edit(bytes.clone(), Vec::new(), Some(jpeg.to_vec()));
+    fixture
+        .app
+        .dispatch(Action::DeviceEditorEdit(edit), &fixture.ctx);
+    let notice = fixture.app.notice.as_ref().unwrap();
+    assert!(notice.error && notice.message.contains("without the card picture"));
+    let document = fixture.session().document();
+    let row = &document.manifest()["tracks"][1]["devices"][0];
+    let state = document
+        .resolve_bundle_file(row["state"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(std::fs::read(state).unwrap(), bytes);
+    assert!(row["preview"].is_null());
+    assert_eq!(std::fs::read(path).unwrap(), b"unrelated");
+    fixture.app.dispatch(Action::Undo, &fixture.ctx);
+    assert!(fixture.session().document().manifest()["tracks"][1]["devices"][0]["state"].is_null());
+}
+
+#[test]
+fn f1706_picture_does_not_hide_a_changed_automation_override() {
+    let mut fixture = Fixture::new();
+    let session = &mut fixture.app.workspace.as_mut().unwrap().session;
+    let mut manifest = session.document().manifest().clone();
+    manifest["tracks"][1]["automation"] = serde_json::json!([{
+        "target":3,"deviceIndex":0,"pluginParamId":APPROVED.automation_parameter_id(17),
+        "points":[{"beat":0.0,"value":0.5,"curve":0.0}]}]);
+    session.replace(session.document().with_manifest(manifest).unwrap());
+    let device = session
+        .device_id(session.track_id(1).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    let state = |expected_state| Command::SetHostedPluginState {
+        device,
+        expected_state,
+        bytes: snapshot(8).state.as_bytes().to_vec(),
+    };
+    session.apply(session.stamp(), &[state(None)]).unwrap();
+    let key = session.document().manifest()["tracks"][1]["devices"][0]["state"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let before = crate::playback::RoutingEdit::before(session);
+    let commands = [
+        state(Some(key)),
+        Command::SetHostedPluginPreview {
+            device,
+            plugin: APPROVED,
+            bytes: vec![0xff, 0xd8, 0xff, 0xc0, 0xff, 0xd9],
+        },
+    ];
+    session
+        .apply_manual_hosted_snapshot(session.stamp(), &commands, APPROVED, &[17])
+        .unwrap();
+    assert_eq!(session.automation_override_count(), 1);
+    assert!(!before.presentation_only(session));
 }

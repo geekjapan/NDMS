@@ -14,6 +14,7 @@ pub use pattern_rows::{
 };
 mod paths;
 pub use paths::{plugin_state_reference, sample_reference};
+mod plugin_preview;
 mod prepared_audio;
 pub use prepared_audio::{PreparedAudio, PreparedAudioInfo, StreamedAudio};
 mod project_key;
@@ -415,6 +416,15 @@ impl ProjectDocument {
         if let Some(path) = self.state_on_disk(&reference)? {
             verify_contents(&path, bytes, bytes.len() as u64, &reference)?;
         }
+        self.stage_blob(bytes, retain_bytes, reference)
+    }
+
+    fn stage_blob(
+        &self,
+        bytes: &[u8],
+        retain_bytes: bool,
+        reference: String,
+    ) -> Result<(Self, String), ProjectError> {
         let mut document = self.clone();
         if let Some(state) = document.staged_states.get(&reference) {
             state.verify_input(bytes, &reference)?;

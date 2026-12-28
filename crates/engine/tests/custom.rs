@@ -622,22 +622,39 @@ fn f2372_custom_instrument_panic_cancels_other_channel_echoes() {
 }
 
 #[test]
-fn f2372_synth_panic_cancels_other_channel_echoes_with_or_without_a_midi_wire() {
+fn f2372_native_instruments_cancel_other_channel_echoes_on_panic() {
     use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent};
+    use ndms_racks::{Chain, Child, RackKind, RackState};
 
     let bytes = ndms_custom::compiler::compile(MIDI_WITH_ECHO).unwrap();
     let mut programs = CustomPrograms::default();
     grant(&mut programs, 2, &bytes);
 
-    for routed in [false, true] {
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.chains.push(Chain {
+        instrument: Child {
+            kind: 0,
+            ..Child::default()
+        },
+        ..Chain::default()
+    });
+    let (project, rack_state) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let synth = json!({"kind":0});
+    for (instrument, routed) in [
+        (synth.clone(), false),
+        (synth.clone(), true),
+        (json!({"kind":3,"state":rack_state}), false),
+    ] {
         let mut tracks = vec![json!({
-            "type":1, "instrument":{"kind":0},
+            "type":1, "instrument":instrument,
             "midiEffects":[reference("kind",7,2,&bytes)]
         })];
         if routed {
-            tracks.push(json!({"type":1, "instrument":{"kind":0}, "midiFromTracks":[0]}));
+            tracks.push(json!({"type":1, "instrument":synth, "midiFromTracks":[0]}));
         }
-        let document = ProjectDocument::new()
+        let document = project
             .with_manifest(json!({"formatVersion":39,"tracks":tracks}))
             .unwrap();
         let mut graph = Renderer::prepare_with_custom(&document, RATE, &programs).unwrap();
@@ -675,7 +692,11 @@ fn f2372_synth_panic_cancels_other_channel_echoes_with_or_without_a_midi_wire() 
         for _ in 0..5 {
             lifecycle_block(&mut graph, false);
             for track in 0..tracks.len() {
-                assert_eq!(notes.sounding_notes(track), Some([0, 0]));
+                assert_eq!(
+                    notes.sounding_notes(track),
+                    Some([0, 0]),
+                    "receiver {instrument}"
+                );
             }
         }
     }

@@ -14,6 +14,7 @@ use crate::{
 
 const MAGIC: [u8; 4] = *b"NDP3";
 const MAX_MESSAGE_BYTES: usize = 256 * 1024;
+pub const MAX_EDITOR_PREVIEW_BYTES: usize = 48 * 1024;
 pub const MAX_EVENTS: usize = 64;
 pub const MAX_MIDI_EVENTS: usize = 128;
 pub const WORKER_ARGUMENT: &str = "--worker-v3";
@@ -82,6 +83,10 @@ pub enum Request {
     },
     OpenEditor,
     EditorStatus,
+    SetEditorPreviewCapture {
+        enabled: bool,
+    },
+    TakeEditorPreview,
     SetEditorHold {
         held: bool,
     },
@@ -109,6 +114,7 @@ pub enum Reply {
     LastTouched(Option<u32>),
     State(PluginState),
     Editor(Option<EditorInfo>),
+    EditorPreview(Option<Vec<u8>>),
     ProcessingStatus(ProcessingStatus),
     EditorEvents {
         window: Option<EditorInfo>,
@@ -218,6 +224,17 @@ pub fn write(writer: &mut impl Write, message: &impl Serialize) -> Result<(), Pl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_preview_fits_the_v3_frame_in_the_worst_case() {
+        let preview = vec![255; MAX_EDITOR_PREVIEW_BYTES];
+        let mut frame = Vec::new();
+        write(&mut frame, &Reply::EditorPreview(Some(preview.clone()))).unwrap();
+        let Some(Reply::EditorPreview(Some(decoded))) = read(&mut frame.as_slice()).unwrap() else {
+            panic!("wrong reply");
+        };
+        assert_eq!(decoded, preview);
+    }
 
     #[test]
     fn integer_open_keeps_the_v3_frame_and_fractional_open_round_trips_exactly() {

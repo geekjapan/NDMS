@@ -282,6 +282,20 @@ impl ProjectSession {
         plugin: crate::PluginId,
         parameters: &[u32],
     ) -> Result<Stamp, SessionError> {
+        self.apply_manual_hosted_snapshot(expected, std::slice::from_ref(state), plugin, parameters)
+    }
+
+    /// Apply the editor state and its optional card image as one history step.
+    pub fn apply_manual_hosted_snapshot(
+        &mut self,
+        expected: Stamp,
+        commands: &[Command],
+        plugin: crate::PluginId,
+        parameters: &[u32],
+    ) -> Result<Stamp, SessionError> {
+        let (state, rest) = commands.split_first().ok_or(SessionError::InvalidEdit(
+            "expected a manual hosted state edit",
+        ))?;
         let (rack, device) = match *state {
             Command::SetHostedPluginState { device, .. } => {
                 if self.plugin_id(device)? != Some(plugin) {
@@ -302,6 +316,21 @@ impl ProjectSession {
                 ));
             }
         };
+        match rest {
+            [] => {}
+            [
+                Command::SetHostedPluginPreview {
+                    device: id,
+                    plugin: owner,
+                    ..
+                },
+            ] if rack.is_none() && *id == device && *owner == plugin => {}
+            _ => {
+                return Err(SessionError::InvalidEdit(
+                    "invalid plug-in card picture target",
+                ));
+            }
+        }
         let targets = parameters.iter().map(|&parameter| match rack {
             Some(rack) => ManualTarget::RackHostedParameter {
                 rack,
@@ -312,7 +341,7 @@ impl ProjectSession {
             None => ManualTarget::HostedParameter(device, plugin, parameter),
         });
         self.apply_with_overrides(expected, targets, |session| {
-            session.apply(expected, std::slice::from_ref(state))
+            session.apply(expected, commands)
         })
     }
 

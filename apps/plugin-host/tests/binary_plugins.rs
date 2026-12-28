@@ -631,11 +631,22 @@ fn vst3_native_cocoa_editor_resizes_keeps_typing_local_and_closes() {
     assert_eq!(first[3..], [[0.5; 2]; BLOCK_FRAMES - 3]);
     host.close_editor().unwrap();
     assert_eq!(host.service_editor(&[]).unwrap(), (None, vec![]));
+    assert!(host.take_editor_preview().unwrap().is_none());
+    host.set_editor_preview_capture(true).unwrap();
     let reopened = host.open_editor().unwrap();
     assert_eq!(reopened.worker_pid, open.worker_pid);
     assert_ne!(reopened.window_number, open.window_number);
     assert_eq!((reopened.width, reopened.height), (420, 210));
     assert!(reopened.text_input);
+    host.close_editor().unwrap();
+    let preview = host
+        .take_editor_preview()
+        .unwrap()
+        .expect("self-built AppKit editor draws a card picture");
+    assert!(preview.len() <= 48 * 1024);
+    let image = image::load_from_memory_with_format(&preview, image::ImageFormat::Jpeg).unwrap();
+    assert_eq!((image.width(), image.height()), (420, 210));
+    assert!(host.take_editor_preview().unwrap().is_none());
     host.close().unwrap();
 
     let (mut control, mut endpoint) = start_binary_playback_for_callback(

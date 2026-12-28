@@ -301,7 +301,7 @@ impl DeviceEditor {
         &mut self,
         _ctx: &egui::Context,
         _session: Option<&mut ProjectSession>,
-    ) -> std::task::Poll<Result<bool, String>> {
+    ) -> std::task::Poll<Result<Option<crate::playback::GraphChange>, String>> {
         unreachable!("plug-in editors are unavailable on this platform")
     }
 
@@ -339,7 +339,7 @@ impl DeviceEditor {
 pub(crate) enum DeviceEditorEdit {
     Compare(CompareEdit),
     HostedState {
-        command: Command,
+        commands: Vec<Command>,
         plugin: ndms_session::PluginId,
         changed: Vec<u32>,
     },
@@ -353,10 +353,10 @@ impl DeviceEditorEdit {
         match self {
             Self::Compare(edit) => edit.apply(session),
             Self::HostedState {
-                command,
+                commands,
                 plugin,
                 changed,
-            } => session.apply_manual_hosted_state(session.stamp(), command, *plugin, changed),
+            } => session.apply_manual_hosted_snapshot(session.stamp(), commands, *plugin, changed),
         }
     }
 }

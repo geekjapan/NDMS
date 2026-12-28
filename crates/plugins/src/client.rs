@@ -612,6 +612,29 @@ impl PluginHost {
         Ok(status)
     }
 
+    /// Opt the open editor (or the next editor to open) into one preview on close.
+    /// Disabling also discards any pending preview bytes.
+    pub fn set_editor_preview_capture(&mut self, enabled: bool) -> Result<(), PluginError> {
+        self.process
+            .expect_done(&Request::SetEditorPreviewCapture { enabled })
+    }
+
+    /// Take the JPEG from the last editor close, while the host is still alive.
+    /// Returns no preview on unsupported platforms or if rendering failed.
+    pub fn take_editor_preview(&mut self) -> Result<Option<Vec<u8>>, PluginError> {
+        let Reply::EditorPreview(preview) = self.process.request(&Request::TakeEditorPreview)?
+        else {
+            return Err(PluginError::Protocol("expected native editor preview"));
+        };
+        if preview
+            .as_ref()
+            .is_some_and(|bytes| bytes.len() > wire::MAX_EDITOR_PREVIEW_BYTES)
+        {
+            return Err(PluginError::Protocol("native editor preview is too large"));
+        }
+        Ok(preview)
+    }
+
     pub fn close_editor(&mut self) -> Result<(), PluginError> {
         self.process.expect_done(&Request::CloseEditor)
     }

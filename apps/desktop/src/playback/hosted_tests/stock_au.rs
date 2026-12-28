@@ -218,11 +218,11 @@ fn apple_low_pass_project_preserves_controls_and_exports_without_interrupting_li
     let state = capture_host_state(control, &cancel)?;
     app.dispatch(
         Action::DeviceEditorEdit(DeviceEditorEdit::HostedState {
-            command: Command::SetHostedPluginState {
+            commands: vec![Command::SetHostedPluginState {
                 device,
                 expected_state: None,
                 bytes: state.as_bytes().to_vec(),
-            },
+            }],
             plugin: STOCK,
             changed: vec![CUTOFF],
         }),

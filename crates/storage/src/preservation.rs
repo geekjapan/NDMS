@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::SaveError;
 
@@ -51,6 +51,12 @@ pub(crate) fn validate(
 
 fn preserve(before: &Value, after: &Value, shape: Shape, path: &str) -> Result<(), SaveError> {
     if before == after || !contains_opaque(before, shape) {
+        return Ok(());
+    }
+    // Two slots can become identical when one capture reuses the other's JPEG.
+    if let Shape::Array(record @ ("TrackDto" | "DeviceDto")) = shape
+        && same_rows_after_preview_edits(before, after, record)
+    {
         return Ok(());
     }
     match shape {
@@ -145,6 +151,14 @@ impl<'a> Pairing<'a> {
             _ => {}
         }
         let original = &self.old[old_index];
+        if record == "DeviceDto"
+            && let Some(updated) = self.new.get(old_index)
+            && !self.new_matched[old_index]
+            && same_hosted_device_after_preview_edit(original, updated, "builtinKind")
+        {
+            self.new_matched[old_index] = true;
+            return Some(old_index);
+        }
         let (strong, weak): (&[&str], &[&str]) = match record {
             "TrackDto" => (&["type", "name", "returnIndex"], &["type", "returnIndex"]),
             "AudioClipDto" => (&["sample", "startBeat"], &["sample"]),
@@ -220,4 +234,83 @@ impl<'a> Pairing<'a> {
         let (index, _) = candidates.next()?;
         (candidates.next().is_none() && !self.new_matched[index]).then_some(index)
     }
+}
+
+fn same_rows_after_preview_edits(before: &Value, after: &Value, record: &str) -> bool {
+    let (Some(before), Some(after)) = (before.as_array(), after.as_array()) else {
+        return false;
+    };
+    before.len() == after.len()
+        && before.iter().zip(after).all(|(old, new)| {
+            old == new
+                || match record {
+                    "TrackDto" => same_track_after_preview_edits(old, new),
+                    "DeviceDto" => same_hosted_device_after_preview_edit(old, new, "builtinKind"),
+                    _ => false,
+                }
+        })
+}
+
+fn same_track_after_preview_edits(before: &Value, after: &Value) -> bool {
+    let (Some(before), Some(after)) = (before.as_object(), after.as_object()) else {
+        return false;
+    };
+    let instrument = (before.get("instrument"), after.get("instrument"));
+    let devices = (before.get("devices"), after.get("devices"));
+    same_fields_except(before, after, &["instrument", "devices"])
+        && (instrument.0 == instrument.1
+            || instrument
+                .0
+                .zip(instrument.1)
+                .is_some_and(|(old, new)| same_hosted_device_after_preview_edit(old, new, "kind")))
+        && (devices.0 == devices.1
+            || devices
+                .0
+                .zip(devices.1)
+                .is_some_and(|(old, new)| same_rows_after_preview_edits(old, new, "DeviceDto")))
+}
+
+fn same_hosted_device_after_preview_edit(before: &Value, after: &Value, kind: &str) -> bool {
+    let (Some(before), Some(after)) = (before.as_object(), after.as_object()) else {
+        return false;
+    };
+    let old_preview = before.get("preview");
+    let new_preview = after.get("preview");
+    let references = [
+        old_preview,
+        new_preview,
+        before.get("state"),
+        after.get("state"),
+    ];
+    before.get(kind).and_then(Value::as_i64) == Some(-1)
+        && before
+            .get("pluginId")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+        && old_preview != new_preview
+        && [old_preview, new_preview]
+            .into_iter()
+            .flatten()
+            .any(|value| {
+                value
+                    .as_str()
+                    .is_some_and(|reference| !reference.is_empty())
+            })
+        && references
+            .iter()
+            .all(|value| matches!(value, None | Some(Value::Null | Value::String(_))))
+        && same_fields_except(before, after, &["preview", "state"])
+}
+
+fn same_fields_except(
+    before: &Map<String, Value>,
+    after: &Map<String, Value>,
+    ignored: &[&str],
+) -> bool {
+    before
+        .iter()
+        .all(|(key, value)| ignored.contains(&key.as_str()) || after.get(key) == Some(value))
+        && after
+            .keys()
+            .all(|key| ignored.contains(&key.as_str()) || before.contains_key(key))
 }

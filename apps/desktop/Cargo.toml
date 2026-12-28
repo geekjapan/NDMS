@@ -34,6 +34,7 @@ ndms-storage = { path = "../../crates/storage" }
 ndms-transport = { path = "../../crates/transport" }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 png = "0.18"
+image = { version = "=0.25.10", default-features = false, features = ["jpeg"] }
 qrcode = { version = "=0.15.0", default-features = false }
 roxmltree = "0.21"
 semver = "1"

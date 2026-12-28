@@ -48,6 +48,7 @@ pub(crate) struct PlayedInstrument {
     pub(crate) loading_midi: Option<LoadingMidi>,
     pub dynamic_clock: bool,
     pub bypassed: bool,
+    rack_track_panic: bool,
     bypass_fade: Option<Range<usize>>,
     pub(crate) automation: InstrumentAutomation,
     clip_volume: Vec<ClipVolume>,
@@ -112,6 +113,8 @@ impl PlayedInstrument {
         automation: InstrumentAutomation,
         clip_volume: Vec<ClipVolume>,
     ) -> Self {
+        let rack_track_panic =
+            matches!(&instrument, TrackInstrument::Rack(rack, _) if rack.is_builtin());
         Self {
             instrument,
             chain,
@@ -119,6 +122,7 @@ impl PlayedInstrument {
             loading_midi: None,
             dynamic_clock,
             bypassed,
+            rack_track_panic,
             bypass_fade: None,
             automation,
             clip_volume,
@@ -129,6 +133,7 @@ impl PlayedInstrument {
 
     pub(crate) fn fade_from(&mut self, previous: &mut Self) {
         std::mem::swap(&mut self.instrument, &mut previous.instrument);
+        std::mem::swap(&mut self.rack_track_panic, &mut previous.rack_track_panic);
         self.bypass_fade = Some(0..0);
     }
 
@@ -1310,6 +1315,7 @@ impl MidiRender {
         // Built-in and Custom voices treat AllNotesOff as a track-wide panic.
         let track_panic = match &instrument.instrument {
             TrackInstrument::Leaf(leaf) => leaf.has_device(),
+            TrackInstrument::Rack(..) => instrument.rack_track_panic,
             TrackInstrument::Custom(_) => true,
             _ => false,
         };

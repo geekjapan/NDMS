@@ -357,9 +357,21 @@ fn custom_sample_sidecar_limit_includes_only_the_wav_header_extra() {
     assert_eq!(ndms_project::MAX_CUSTOM_SAMPLE_BYTES, limit - 44);
     file.set_len(limit as u64).unwrap();
     let document = ProjectDocument::open(&root).unwrap();
+    // Windows keeps a writer from racing sidecar validation.
+    #[cfg(windows)]
+    assert!(matches!(
+        document.with_script_sidecar(&reference, b"fixture"),
+        Err(ProjectError::Io { source, .. }) if source.raw_os_error() == Some(32)
+    ));
+    drop(file);
     assert!(document.with_script_sidecar(&reference, b"fixture").is_ok());
 
-    file.set_len(limit as u64 + 1).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(limit as u64 + 1)
+        .unwrap();
     assert!(matches!(
         document.with_script_sidecar(&reference, b"fixture"),
         Err(ProjectError::InvalidManifest(_))
@@ -459,6 +471,7 @@ fn shared_rebase_preserves_distinct_bundle_and_private_sidecar_variants() {
 
     let file = fs::File::create(newer_root.join(&reference)).unwrap();
     file.set_len(256 * 1024 + 1).unwrap();
+    drop(file);
     assert!(matches!(
         saved.with_ephemeral_assets_for_rebase(&newer, None, Some(&mut rebase)),
         Err(ProjectError::InvalidManifest(_))

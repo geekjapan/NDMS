@@ -1325,6 +1325,12 @@ pub enum Command {
         expected_state: Option<String>,
         bytes: Vec<u8>,
     },
+    #[serde(skip)]
+    SetHostedPluginPreview {
+        device: DeviceId,
+        plugin: crate::PluginId,
+        bytes: Vec<u8>,
+    },
 }
 
 impl Command {
