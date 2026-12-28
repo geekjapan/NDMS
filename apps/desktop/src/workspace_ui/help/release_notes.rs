@@ -2,8 +2,15 @@
 
 use super::{Translation, VERSION, project_focus, strong};
 use eframe::egui::{OpenUrl, Ui};
+use std::cmp::Reverse;
+use ureq::http::Uri;
 
 const CHANGELOG: &str = include_str!("../../../../../CHANGELOG.md");
+const CURATED: &[(&str, &str, &str)] = &[(
+    "0.1.0",
+    include_str!("../../../../../docs/release-notes/0.1.0.en.md"),
+    include_str!("../../../../../docs/release-notes/0.1.0.ja.md"),
+)];
 const SOURCE: &str = "https://github.com/geekjapan/NDMS/blob/main/";
 
 #[derive(Clone, Copy)]
@@ -56,46 +63,77 @@ fn section_version(heading: &str) -> Option<Version> {
     Version::parse(token.trim_matches(['[', ']']).trim_start_matches('v'))
 }
 
-fn sections(markdown: &str, range: Range, current: Version) -> impl Iterator<Item = (&str, &str)> {
-    let headings = markdown.split("\n## ").skip(1);
-    let named_current = headings
-        .clone()
-        .any(|section| section.lines().next().and_then(section_version) == Some(current));
-    headings.filter_map(move |section| {
-        let (title, body) = section.split_once('\n')?;
-        let included = match section_version(title) {
-            Some(version) => range.includes(version, current),
-            None => {
-                title.trim_matches(['[', ']']) == "Unreleased"
-                    && !named_current
-                    && range.includes(current, current)
-            }
-        };
-        included.then_some((title, body.trim()))
-    })
+fn sections(markdown: &str, range: Range, current: Version) -> Vec<(Version, &str, &str)> {
+    let mut sections: Vec<_> = markdown
+        .split("\n## ")
+        .skip(1)
+        .filter_map(|section| {
+            let (heading, body) = section.split_once('\n')?;
+            let version = section_version(heading)?;
+            let body = body.trim();
+            (range.includes(version, current) && !body.is_empty()).then_some((
+                version,
+                heading.trim_end(),
+                body,
+            ))
+        })
+        .collect();
+
+    for &(heading, _, _) in CURATED {
+        if let Some(version) = Version::parse(heading)
+            && range.includes(version, current)
+            && !sections.iter().any(|&(listed, _, _)| listed == version)
+        {
+            sections.push((version, heading, ""));
+        }
+    }
+    sections.sort_by_key(|(version, _, _)| Reverse(*version));
+    sections
+}
+
+fn localized_notes(
+    version: Version,
+    changelog: &str,
+    japanese: bool,
+) -> (&str, Option<&'static str>) {
+    match CURATED
+        .iter()
+        .find(|(heading, _, _)| Version::parse(heading) == Some(version))
+    {
+        Some(&(_, _, ja)) if japanese => (ja, None),
+        Some(&(_, en, _)) => (en, Some("English")),
+        None if japanese => (changelog, Some("変更履歴の原文")),
+        None => (changelog, Some("Changelog (Japanese)")),
+    }
 }
 
 pub(super) fn show(ui: &mut Ui, language: &Translation, range: Range) {
     ui.label(strong(format!("NDMS v{VERSION}"), 17.0));
-    if let Some(current) = Version::parse(VERSION) {
-        for (heading, notes) in sections(CHANGELOG, range, current) {
-            ui.label(strong(language.text(heading), 14.0));
-            let version = section_version(heading).unwrap_or(current);
-            let notes = if !language.uses_japanese() && version == Version([0, 1, 0]) {
-                include_str!("../../../../../docs/release-notes/0.1.0.en.md")
+    let japanese = language.uses_japanese();
+    let sections = Version::parse(VERSION)
+        .map_or_else(Vec::new, |current| sections(CHANGELOG, range, current));
+    if sections.is_empty() {
+        ui.label(if japanese {
+            "対象のバージョンのリリースノートはありません。"
+        } else {
+            "No release notes are available for these versions."
+        });
+    }
+    for (version, heading, changelog) in sections {
+        ui.label(strong(heading, 14.0));
+        let (notes, source) = localized_notes(version, changelog, japanese);
+        if let Some(source) = source {
+            ui.small(source);
+        }
+        for line in notes.lines() {
+            if let Some(heading) = line.strip_prefix("### ") {
+                ui.label(strong(heading, 13.0));
+            } else if line.is_empty() {
+                ui.add_space(5.0);
+            } else if let Some(bullet) = line.strip_prefix("- ") {
+                show_line(ui, &format!("• {bullet}"));
             } else {
-                notes
-            };
-            for line in notes.lines() {
-                if let Some(heading) = line.strip_prefix("### ") {
-                    ui.label(strong(language.text(heading), 13.0));
-                } else if line.is_empty() {
-                    ui.add_space(5.0);
-                } else if let Some(bullet) = line.strip_prefix("- ") {
-                    show_line(ui, &format!("• {bullet}"));
-                } else {
-                    show_line(ui, line);
-                }
+                show_line(ui, line);
             }
         }
     }
@@ -141,8 +179,19 @@ fn show_line(ui: &mut Ui, mut line: &str) {
 }
 
 fn link_url(target: &str) -> Option<String> {
-    if target.starts_with("https://") {
-        Some(target.to_owned())
+    if let Some(rest) = target.strip_prefix("https://") {
+        let authority = rest.split(['/', '?', '#']).next()?;
+        if authority.is_empty()
+            || authority.contains(['@', '%'])
+            || target.contains('\\')
+            || target.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return None;
+        }
+        let uri: Uri = target.parse().ok()?;
+        uri.host()
+            .is_some_and(|host| !host.is_empty())
+            .then(|| target.to_owned())
     } else if target.starts_with("docs/")
         && target.split('/').all(|part| {
             !part.is_empty()
@@ -169,29 +218,79 @@ mod tests {
         let current = Version([0, 2, 0]);
         let notes = |range| {
             sections(changelog, range, current)
-                .map(|(_, body)| body)
+                .into_iter()
+                .map(|(_, _, body)| body)
                 .collect::<Vec<_>>()
         };
         assert_eq!(notes(Range::Current), ["current"]);
+        assert_eq!(
+            sections(changelog, Range::Current, current)[0].1,
+            "[0.2.0] - 2026-12-28"
+        );
         assert_eq!(
             notes(Range::Since(Version([0, 1, 0]))),
             ["current", "previous"]
         );
         assert_eq!(notes(Range::History), ["current", "previous", "old"]);
+
+        let unreleased = "# Changelog\n\n## Unreleased\ndevelopment";
+        assert!(sections(unreleased, Range::Current, current).is_empty());
+        assert!(sections(unreleased, Range::History, Version([0, 0, 9])).is_empty());
+        let history = sections(unreleased, Range::History, current);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].1, "0.1.0");
+        assert!(matches!(Range::unseen(Some("bad")), Some(Range::Current)));
+        assert!(Range::unseen(Some(VERSION)).is_none());
+    }
+
+    #[test]
+    fn f1958_notes_use_curated_locale_or_identify_changelog_fallback() {
+        let current = Version::parse(VERSION).unwrap();
+        let entries = sections(CHANGELOG, Range::Current, current);
+        assert_eq!(entries.len(), 1);
+        let (version, heading, body) = entries[0];
+        assert!(section_version(heading) == Some(current));
+        let (japanese, source) = localized_notes(version, body, true);
+        assert!(japanese.contains("### 録音と編集"));
+        assert_eq!(source, None);
+        let (english, source) = localized_notes(version, body, false);
+        assert!(english.contains("### Recording and editing"));
+        assert_eq!(source, Some("English"));
+
+        let history = "前のバージョンの変更点";
         assert_eq!(
-            sections(
-                "# Changelog\n\n## Unreleased\ndevelopment",
-                Range::Current,
-                current
-            )
-            .collect::<Vec<_>>(),
-            [("Unreleased", "development")]
+            localized_notes(Version([0, 0, 9]), history, false),
+            (history, Some("Changelog (Japanese)"))
         );
+        assert_eq!(
+            localized_notes(Version([0, 0, 9]), history, true),
+            (history, Some("変更履歴の原文"))
+        );
+    }
+
+    #[test]
+    fn f1958_release_note_links_accept_https_and_repository_documentation() {
         assert_eq!(
             link_url("docs/workspace.md").as_deref(),
             Some("https://github.com/geekjapan/NDMS/blob/main/docs/workspace.md")
         );
-        assert!(link_url("docs/../private.txt").is_none());
-        assert!(link_url("file:///tmp/private").is_none());
+        let https = "https://github.com/geekjapan/NDMS";
+        assert_eq!(link_url(https).as_deref(), Some(https));
+        for target in [
+            "docs/../private.txt",
+            "docs/%2e%2e/private.txt",
+            "file:///tmp/private",
+            "javascript:alert(1)",
+            "//example.invalid/path",
+            "https:///example.invalid",
+            "https://",
+            "https://example.invalid\t/path",
+            "https://user@example.invalid",
+            "https://@example.invalid",
+            "https://example.invalid%2f",
+            r"https://example.invalid\path",
+        ] {
+            assert!(link_url(target).is_none(), "{target}");
+        }
     }
 }

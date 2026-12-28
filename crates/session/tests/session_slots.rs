@@ -611,7 +611,7 @@ fn session_audio_lands_as_one_pass_and_failed_conversion_preserves_redo() {
                 &[Command::SessionSlotToArrangement {
                     track,
                     scene: 3,
-                    start_beat: 99_999_999.6,
+                    start_beat: 99_999_999.8,
                 }]
             )
             .is_err()
@@ -621,10 +621,12 @@ fn session_audio_lands_as_one_pass_and_failed_conversion_preserves_redo() {
         &[Command::SessionSlotToArrangement {
             track,
             scene: 3,
-            start_beat: 10.,
+            // The implicit end follows the 0.5 marker, leaving 0.25 beats after trimming.
+            start_beat: 99_999_999.75,
         }],
     );
     let posted = &manifest(&session)["tracks"][0]["audioClips"][0];
+    assert_eq!(posted["startBeat"], 99_999_999.75);
     assert_eq!(posted["warpMarkers"], warped["audio"]["warpMarkers"]);
     assert_eq!(posted["warpPlayStart"], 0.25);
     session.undo(session.stamp()).unwrap();

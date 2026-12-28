@@ -16,6 +16,8 @@ pkgs.rustPlatform.buildRustPackage {
   cargoLock.lockFile = root + "/Cargo.lock";
   nativeBuildInputs = with pkgs; [ pkg-config patchelf python3 ];
   buildInputs = runtimeLibraries;
+  # cargoSetupHook selects a system AWS-LC. Use the source pinned by Cargo.lock for this build.
+  preBuild = ''export AWS_LC_SYS_USE_SYSTEM=0'';
   cargoBuildFlags = [
     "-p" "ndms-cli"
     "-p" "ndms-desktop"

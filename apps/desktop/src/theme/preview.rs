@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use super::track_palette::{RETURN_A, RETURN_B, SHADE_DOWN, SHADE_UP};
 use super::typography::{self, Typography};
 use super::{
-    AMBER, AMBER_WELL, BASE, CANVAS, CONTROL, DANGER, GREEN, INK, LINE, MUTED, PANEL, SELECTED,
-    SOLO, SUBTLE, TRACKS, WARNING, WELL,
+    AMBER, AMBER_WELL, BASE, CANVAS, CONTROL, DANGER, GREEN, GRID, INK, LINE, MUTED, PANEL,
+    Palette, SELECTED, SOLO, SUBTLE, TRACKS, WARNING, WELL,
 };
 
 const ROLES: [(&str, Color32); 20] = [
@@ -40,15 +40,85 @@ const ROLES: [(&str, Color32); 20] = [
     ("ReturnB", RETURN_B),
 ];
 
+fn paint_roles() -> [(&'static str, Color32); 13] {
+    [
+        ("SurfaceAbyss", WELL),
+        ("SurfaceCard", PANEL),
+        ("TrackOff", WELL),
+        ("GridSubBeat", super::mix(CANVAS, GRID, 0.55)),
+        ("GridBeat", super::mix(CANVAS, GRID, 0.80)),
+        ("GridBar", GRID),
+        ("TextHeading", INK),
+        ("BorderDefault", LINE),
+        ("BorderStrong", SUBTLE),
+        ("TrackHeaderSelected", SELECTED),
+        ("MeterSafe", GREEN),
+        ("MeterHot", WARNING),
+        ("MeterOver", DANGER),
+    ]
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RadiusStep {
+    Card,
+    Group,
+    Field,
+    Cell,
+    ValueBar,
+    Switch,
+    Fine,
+}
+
+struct Radii {
+    scale: f64,
+    steps: [Option<f64>; 7],
+}
+
+impl Radii {
+    fn from_theme(data: &Value) -> Self {
+        let radius = &data["radius"];
+        Self {
+            scale: radius["scale"].as_f64().unwrap_or(1.0),
+            steps: [
+                "card", "group", "field", "cell", "valueBar", "switch", "fine",
+            ]
+            .map(|step| radius["steps"][step].as_f64()),
+        }
+    }
+
+    fn pixels(&self, step: RadiusStep, default: u8) -> u8 {
+        self.steps[step as usize]
+            .unwrap_or(f64::from(default) * self.scale)
+            .round() as u8
+    }
+}
+
 thread_local! {
-    static MAPPING: RefCell<Option<BTreeMap<[u8; 4], Color32>>> = const { RefCell::new(None) };
+    static MAPPING: RefCell<Option<PalettePatch>> = const { RefCell::new(None) };
 }
 
 pub(super) fn color_override(stock: Color32) -> Option<Color32> {
     MAPPING.with_borrow(|mapping| {
         mapping
             .as_ref()
-            .and_then(|map| map.get(&stock.to_array()).copied())
+            .and_then(|patch| patch.colors.get(&stock.to_array()).copied())
+    })
+}
+
+pub(crate) fn role_color(role: &str, default: Color32) -> Color32 {
+    MAPPING.with_borrow(|mapping| {
+        mapping
+            .as_ref()
+            .and_then(|patch| patch.role_colors.get(role).copied())
+            .unwrap_or(default)
+    })
+}
+
+pub(crate) fn radius(step: RadiusStep, default: u8) -> u8 {
+    MAPPING.with_borrow(|mapping| {
+        mapping
+            .as_ref()
+            .map_or(default, |patch| patch.radii.pixels(step, default))
     })
 }
 
@@ -66,15 +136,21 @@ fn supported_names() -> impl Iterator<Item = (String, Color32)> {
 
 fn stock_file(look: AppearanceLook) -> ThemeDraft {
     let classic = look == AppearanceLook::Classic;
-    let mut theme: Value = serde_json::from_str(include_str!("appearance-base.json"))
-        .expect("bundled Nota theme format template");
+    let palette = if classic {
+        Palette::EmberGraphite
+    } else {
+        Palette::StudioDark
+    };
+    let mut theme = palette.data(classic).clone();
     theme["id"] = json!(look.theme_id());
     theme["name"] = json!(look.label());
     theme["formatVersion"] = json!(2);
     let (card, field) = super::corner_radii(classic);
     theme["radius"] = json!({"steps":{"card":card,"field":field}});
-    for (name, stock) in supported_names() {
-        let color = super::surface(stock, classic);
+    for (name, color) in supported_names()
+        .map(|(name, stock)| (name, super::surface(stock, classic)))
+        .chain(paint_roles().map(|(name, color)| (name.to_owned(), color)))
+    {
         theme["colors"][&name] = json!(format!(
             "#{:02X}{:02X}{:02X}",
             color.r(),
@@ -103,7 +179,7 @@ pub(crate) struct SkinPreview {
     previous: Arc<Style>,
     previous_preference: egui::ThemePreference,
     previous_typography: Typography,
-    previous_colors: Option<BTreeMap<[u8; 4], Color32>>,
+    previous_patch: Option<PalettePatch>,
     context: egui::Context,
 }
 
@@ -122,7 +198,17 @@ impl SkinPreview {
         theme: &ThemeDraft,
         theme_accent: bool,
     ) -> Option<Self> {
-        let patch = prepare(look, theme)?;
+        let mut patch = prepare(look, theme)?;
+        MAPPING.with_borrow(|mapping| {
+            if let Some(previous) = mapping.as_ref() {
+                for (&stock, &color) in &previous.colors {
+                    patch.colors.entry(stock).or_insert(color);
+                }
+                for (&role, &color) in &previous.role_colors {
+                    patch.role_colors.entry(role).or_insert(color);
+                }
+            }
+        });
         Some(Self::wear(ctx, look, theme, patch, theme_accent))
     }
 
@@ -132,7 +218,7 @@ impl SkinPreview {
         theme: &ThemeDraft,
         theme_accent: bool,
     ) -> Option<Self> {
-        let patch = palette_patch(look, theme)?;
+        let patch = palette_patch(look, theme, |_| true)?;
         Some(Self::wear(ctx, look, theme, patch, theme_accent))
     }
 
@@ -169,14 +255,30 @@ impl SkinPreview {
                 .colors
                 .get(&stock.to_array())
                 .copied()
-                .unwrap_or(stock)
+                .unwrap_or_else(|| super::worn_surface(stock, look == AppearanceLook::Classic))
         };
         let mut style = super::appearance_style(ctx, look == AppearanceLook::Classic, light, shade);
         let v = &mut style.visuals;
-        v.window_stroke = Stroke::new(1.0, shade(LINE));
-        v.selection.stroke = Stroke::new(1.0, shade(AMBER));
-        v.window_corner_radius = CornerRadius::same(patch.card);
+        let (card, field) = super::corner_radii(look == AppearanceLook::Classic);
+        let border = patch.role_colors.get("BorderDefault").copied();
+        let stroke = |stock: Color32| {
+            patch
+                .colors
+                .get(&stock.to_array())
+                .copied()
+                .unwrap_or_else(|| super::builtin::color(stock).unwrap_or(stock))
+        };
+        v.window_stroke = Stroke::new(1.0, border.unwrap_or_else(|| stroke(LINE)));
+        v.selection.stroke = Stroke::new(1.0, stroke(AMBER));
+        v.window_corner_radius = CornerRadius::same(patch.radii.pixels(RadiusStep::Card, card));
         let widgets = &mut v.widgets;
+        if let Some(border) = border {
+            widgets.noninteractive.bg_stroke.color = border;
+            widgets.inactive.bg_stroke.color = border;
+        }
+        if let Some(border) = patch.role_colors.get("BorderStrong") {
+            widgets.hovered.bg_stroke.color = *border;
+        }
         for widget in [
             &mut widgets.noninteractive,
             &mut widgets.inactive,
@@ -184,9 +286,9 @@ impl SkinPreview {
             &mut widgets.active,
             &mut widgets.open,
         ] {
-            widget.corner_radius = CornerRadius::same(patch.field);
+            widget.corner_radius = CornerRadius::same(patch.radii.pixels(RadiusStep::Field, field));
         }
-        let previous_colors = MAPPING.with_borrow_mut(|mapping| mapping.replace(patch.colors));
+        let previous_patch = MAPPING.with_borrow_mut(|mapping| mapping.replace(patch));
         ctx.set_style(style);
         ctx.request_repaint();
         Self {
@@ -194,7 +296,7 @@ impl SkinPreview {
             previous,
             previous_preference,
             previous_typography,
-            previous_colors,
+            previous_patch,
             context: ctx.clone(),
         }
     }
@@ -202,7 +304,7 @@ impl SkinPreview {
 
 impl Drop for SkinPreview {
     fn drop(&mut self) {
-        MAPPING.with_borrow_mut(|mapping| *mapping = self.previous_colors.take());
+        MAPPING.with_borrow_mut(|mapping| *mapping = self.previous_patch.take());
         self.context.set_style(self.previous.clone());
         self.context.set_theme(self.previous_preference);
         self.context.request_repaint();
@@ -212,17 +314,17 @@ impl Drop for SkinPreview {
 
 struct PalettePatch {
     colors: BTreeMap<[u8; 4], Color32>,
-    card: u8,
-    field: u8,
+    role_colors: BTreeMap<&'static str, Color32>,
+    radii: Radii,
 }
 
 fn prepare(look: AppearanceLook, theme: &ThemeDraft) -> Option<PalettePatch> {
     let classic = look == AppearanceLook::Classic;
     let templates = templates();
-    let base = if classic {
-        &templates.classic
+    let bases = if classic {
+        [&templates.classic, &templates.studio]
     } else {
-        &templates.studio
+        [&templates.studio, &templates.classic]
     };
     let data = theme.data();
     if ["family", "values"].iter().any(|key| {
@@ -233,48 +335,51 @@ fn prepare(look: AppearanceLook, theme: &ThemeDraft) -> Option<PalettePatch> {
         return None;
     }
     let supported: BTreeMap<_, _> = supported_names().collect();
-    let base_colors = base.data()["colors"].as_object()?;
+    let paint = paint_roles();
     let theme_colors = data["colors"].as_object()?;
-    if theme_colors.iter().any(|(name, shade)| {
-        !supported.contains_key(name)
-            && !base_colors.get(name).is_some_and(|stock| {
-                matches!((stock.as_str(), shade.as_str()), (Some(stock), Some(shade)) if stock.eq_ignore_ascii_case(shade))
-            })
-    }) {
-        return None;
+    let unchanged = |base: &ThemeDraft, name: &str| {
+        matches!(
+            (base.data()["colors"][name].as_str(), theme_colors.get(name).and_then(Value::as_str)),
+            (Some(stock), Some(shade)) if stock.eq_ignore_ascii_case(shade)
+        )
+    };
+    let base = bases.into_iter().find(|base| {
+        theme_colors.keys().all(|name| {
+            supported.contains_key(name)
+                || paint.iter().any(|(role, _)| role == name)
+                || unchanged(base, name)
+        })
+    })?;
+    let mut patch = palette_patch(look, theme, |name| !unchanged(base, name))?;
+    if data["radius"] == base.data()["radius"] {
+        // Native controls use their local defaults, even when they share a radius role.
+        patch.radii = Radii::from_theme(&Value::Null);
     }
-    let steps = data["radius"]["steps"].as_object();
-    if steps.is_some_and(|steps| {
-        steps
-            .keys()
-            .any(|key| !matches!(key.as_str(), "card" | "field"))
-    }) {
-        return None;
-    }
-    palette_patch(look, theme)
+    Some(patch)
 }
 
-fn palette_patch(look: AppearanceLook, theme: &ThemeDraft) -> Option<PalettePatch> {
+fn palette_patch(
+    look: AppearanceLook,
+    theme: &ThemeDraft,
+    include: impl Fn(&str) -> bool,
+) -> Option<PalettePatch> {
     let classic = look == AppearanceLook::Classic;
-    let (base_card, base_field) = super::corner_radii(classic);
     let data = theme.data();
-    let radius_scale = data["radius"]["scale"].as_f64().unwrap_or(1.0);
-    let channel = |name: &str, base: u8| {
-        data["radius"]["steps"][name]
-            .as_f64()
-            .unwrap_or(f64::from(base) * radius_scale)
-            .round() as u8
-    };
     let mut colors = BTreeMap::new();
-    for (name, stock) in supported_names() {
+    for (name, stock) in supported_names().filter(|(name, _)| include(name)) {
         let shade = file_color(&data["colors"], &name)?;
         colors.insert(stock.to_array(), shade);
         colors.insert(super::surface(stock, classic).to_array(), shade);
     }
+    let role_colors = paint_roles()
+        .into_iter()
+        .filter(|(role, _)| include(role))
+        .map(|(role, _)| Some((role, file_color(&data["colors"], role)?)))
+        .collect::<Option<_>>()?;
     Some(PalettePatch {
         colors,
-        card: channel("card", base_card),
-        field: channel("field", base_field),
+        role_colors,
+        radii: Radii::from_theme(data),
     })
 }
 
@@ -305,6 +410,7 @@ pub(crate) struct CardPreview {
     pub(crate) accent: Color32,
     pub(crate) tracks: [Color32; 4],
     pub(crate) field_radius: u8,
+    pub(crate) card_radius: u8,
 }
 
 impl CardPreview {
@@ -312,7 +418,7 @@ impl CardPreview {
         let shade = |role| file_color(&data["colors"], role).expect("validated theme color");
         let panel = shade("Panel");
         let (_, field) = super::corner_radii(classic);
-        let radius_scale = data["radius"]["scale"].as_f64().unwrap_or(1.0);
+        let radii = Radii::from_theme(data);
         Self {
             background: shade("BgApp"),
             canvas: shade("CanvasBg"),
@@ -329,10 +435,8 @@ impl CardPreview {
                     |accent| super::builtin::readable_accent(accent, panel),
                 ),
             tracks: ["Track1", "Track2", "Track3", "Track4"].map(shade),
-            field_radius: data["radius"]["steps"]["field"]
-                .as_f64()
-                .unwrap_or(f64::from(field) * radius_scale)
-                .round() as u8,
+            field_radius: radii.pixels(RadiusStep::Field, field),
+            card_radius: radii.pixels(RadiusStep::Card, field),
         }
     }
 }

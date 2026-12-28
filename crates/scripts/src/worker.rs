@@ -112,6 +112,13 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
     if arguments.len() > MAX_ARGUMENTS {
         return Err("tool arguments exceeded their size limit".into());
     }
+    if request.project.can_annotate_versions
+        && (!matches!(request.mode, RunMode::Run)
+            || request.project.shared_versions.is_none()
+            || !request.user_tools.is_empty())
+    {
+        return Err("invalid worker request".into());
+    }
     let listener = matches!(request.mode, RunMode::Event { .. });
     let budget = Rc::new(ExecutionBudget {
         started: Instant::now(),
@@ -163,8 +170,16 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
     if let Some(reason) = state.rejected {
         return Err(reason.into());
     }
+    if state.draft.is_some() && (!state.edits.is_empty() || state.annotation.is_some()) {
+        return Err("a draft must be the only edit in a run".into());
+    }
+    if state.project.can_annotate_versions && !state.edits.is_empty() {
+        return Err("version annotation must be the only edit in a run".into());
+    }
     Ok(Output {
         edits: std::mem::take(&mut state.edits),
+        annotation: state.annotation.take(),
+        draft: state.draft.take(),
         granted_edits: std::mem::take(&mut state.granted_edits),
         used_user_tools: state
             .user_tools
@@ -212,6 +227,8 @@ impl ExecutionBudget {
 #[derive(Default)]
 struct Staging {
     edits: Vec<Edit>,
+    annotation: Option<crate::VersionAnnotation>,
+    draft: Option<crate::tool_draft::Proposal>,
     granted_edits: Vec<GrantedEdit>,
     arrangement: Arrangement,
     project: ProjectView,
@@ -947,6 +964,71 @@ fn stage_operation<'js>(
     stage_edit(ctx, state, fields)
 }
 
+fn stage_tool_draft<'js>(
+    ctx: Ctx<'js>,
+    state: &mut Staging,
+    can_draft: bool,
+    sources: Option<&crate::source_reads::SourceSnapshot>,
+    operation: &str,
+    args: &str,
+) -> rquickjs::Result<Value<'js>> {
+    if !can_draft
+        || state.accepting_declarations
+        || !matches!(
+            state.declaration.as_ref().map(|tool| tool.can),
+            Some(ToolAccess::Change | ToolAccess::Destroy)
+        )
+    {
+        return Err(state.reject(&ctx, "a draft requires a direct change tool run"));
+    }
+    if !state.edits.is_empty() || state.draft.is_some() || state.annotation.is_some() {
+        return Err(state.reject(&ctx, "a draft must be the only edit in a run"));
+    }
+    let draft = crate::tool_draft::Proposal::parse(operation, args)
+        .ok_or_else(|| state.reject(&ctx, "invalid draft arguments"))?;
+    let id = match draft.target(&state.project, sources) {
+        Ok(id) => id.to_owned(),
+        Err(reason) => return Err(state.reject(&ctx, reason)),
+    };
+    state.draft = Some(draft);
+    ctx.json_parse(serialize(&id)?)
+}
+
+fn stage_version_annotation<'js>(
+    ctx: Ctx<'js>,
+    state: &mut Staging,
+    can_annotate: bool,
+    args: &str,
+) -> rquickjs::Result<Value<'js>> {
+    if !can_annotate
+        || state.accepting_declarations
+        || !matches!(
+            state.declaration.as_ref().map(|tool| tool.can),
+            Some(ToolAccess::Change | ToolAccess::Destroy)
+        )
+    {
+        return Err(state.reject(&ctx, "version annotation requires a direct change tool run"));
+    }
+    if state.annotation.is_some() || !state.edits.is_empty() {
+        return Err(state.reject(&ctx, "version annotation must be the only edit in a run"));
+    }
+    let annotation: crate::VersionAnnotation = serde_json::from_str(args)
+        .map_err(|_| state.reject(&ctx, "invalid version annotation arguments"))?;
+    let mut history = state
+        .project
+        .shared_versions
+        .as_deref()
+        .and_then(|snapshot| serde_json::from_str(snapshot).ok())
+        .ok_or_else(|| state.reject(&ctx, "version history is not shared"))?;
+    let result = annotation.project(&mut history).map_err(|error| {
+        state.rejected = Some("invalid version annotation");
+        Exception::throw_type(&ctx, &error.to_string())
+    })?;
+    state.project.shared_versions = Some(history.to_string());
+    state.annotation = Some(annotation);
+    ctx.json_parse(serialize(&result)?)
+}
+
 // Drop the native binding frames before user code runs on the bounded QuickJS stack.
 fn install_bridge<'js>(
     ctx: &Ctx<'js>,
@@ -954,8 +1036,28 @@ fn install_bridge<'js>(
     inspect_only: bool,
     tool_id: Option<[u8; 16]>,
 ) -> rquickjs::Result<Function<'js>> {
+    let source_snapshot = state
+        .borrow_mut()
+        .project
+        .shared_sources
+        .take()
+        .as_deref()
+        .map(crate::source_reads::SourceSnapshot::decode)
+        .transpose()
+        .map_err(|reason| Exception::throw_type(ctx, reason))?
+        .map(Rc::new);
+    let can_draft =
+        tool_id.is_none() && state.borrow().local_run && state.borrow().project.draft_id.is_some();
+    let drafts = if can_draft {
+        crate::tool_draft::OPERATIONS
+    } else {
+        &[]
+    };
+    let annotation = crate::project_history::ANNOTATE_OPERATION;
+    let can_annotate = tool_id.is_none() && state.borrow().project.can_annotate_versions;
     let stage = Function::new(ctx.clone(), {
         let state = state.clone();
+        let sources = source_snapshot.clone();
         move |ctx: Ctx<'js>, operation: String, value: Value<'js>, check_number: Function<'js>| {
             if !value.is_object() {
                 return Err(state
@@ -977,7 +1079,12 @@ fn install_bridge<'js>(
                         .reject(&ctx, "sampleFile is unavailable in scripts"));
                 }
             }
+            let is_draft = crate::tool_draft::OPERATIONS
+                .iter()
+                .any(|(name, _)| *name == operation);
             let arguments = if mosaic
+                || is_draft
+                || operation == annotation.0
                 || crate::plugin_edits::OPERATIONS
                     .iter()
                     .any(|(name, _)| *name == operation)
@@ -1017,6 +1124,19 @@ fn install_bridge<'js>(
             })?;
             // Argument getters can stage edits before this bridge call finishes serialization.
             let mut state = state.borrow_mut();
+            if is_draft {
+                return stage_tool_draft(
+                    ctx,
+                    &mut state,
+                    can_draft,
+                    sources.as_deref(),
+                    &operation,
+                    &arguments,
+                );
+            }
+            if operation == annotation.0 {
+                return stage_version_annotation(ctx, &mut state, can_annotate, &arguments);
+            }
             let start = state.edits.len();
             let result = stage_operation(ctx, &mut state, operation, &arguments);
             if let Some(tool_id) = tool_id
@@ -1194,15 +1314,6 @@ fn install_bridge<'js>(
     let theme_file_available = theme_snapshot
         .as_ref()
         .is_some_and(ndms_mcp::ThemeReadSnapshot::has_templates);
-    let source_snapshot = state
-        .borrow_mut()
-        .project
-        .shared_sources
-        .take()
-        .as_deref()
-        .map(crate::source_reads::SourceSnapshot::decode)
-        .transpose()
-        .map_err(|reason| Exception::throw_type(ctx, reason))?;
     let source_operations = crate::source_reads::READ_OPERATIONS
         .iter()
         .filter(|(name, _)| {
@@ -1265,6 +1376,8 @@ fn install_bridge<'js>(
         .chain(imports)
         .chain(plugin_edits.iter().copied())
         .chain(user_preset_edits.then_some(&crate::factory_presets::APPLY_USER))
+        .chain(can_annotate.then_some(&annotation))
+        .chain(drafts)
         .collect();
     let catalog = state.borrow().user_tools.tools.clone();
     let user_operations: Vec<_> = catalog
@@ -1730,6 +1843,11 @@ fn install_bridge<'js>(
                 .any(|(operation, _)| *operation == name)
                 && !plugin_edits.iter().any(|(operation, _)| *operation == name))
             || (!local_run && name == crate::mosaic::LOAD_OPERATION.0)
+            || (!can_annotate && name == annotation.0)
+            || (!can_draft
+                && crate::tool_draft::OPERATIONS
+                    .iter()
+                    .any(|(op, _)| *op == name))
             || (!history_shared && name == "list_versions")
             || (selection.is_none() && name == "get_session_selection")
             || (crate::live::READ_OPERATIONS
@@ -1935,6 +2053,24 @@ fn install_bridge<'js>(
 }
 
 fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_json::Value> {
+    if crate::tool_draft::OPERATIONS
+        .iter()
+        .any(|(op, _)| *op == name)
+    {
+        let mut tool = catalog.definition(name)?;
+        tool["description"] = if name == "draft_user_tool" {
+            "Propose JavaScript for owner review. Returns a reserved UUID. The desktop checks syntax without running the source after this local run succeeds. A draft must be the only edit."
+        } else {
+            "Propose a Nota v1 tool patch as JSON text for owner review. Returns a reserved UUID. The desktop validates the patch after this local run succeeds. A draft must be the only edit."
+        }.into();
+        tool["inputSchema"]["properties"]["id"]["description"] =
+            "Omit for a new item. Only the matching tool shared for this run may be revised."
+                .into();
+        return Some(tool);
+    }
+    if name == crate::project_history::ANNOTATE_OPERATION.0 {
+        return catalog.definition(name);
+    }
     if let Some(description) = project_samples::description(name) {
         let mut tool = catalog.definition(name)?;
         tool["description"] = description.into();
@@ -1979,6 +2115,13 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
     }
     crate::wire::operation_fields(name)?;
     let mut tool = catalog.definition(name)?;
+    if name == "get_plugin_state" {
+        tool["description"] = "Read the project-saved base64 state of the selected top-level audio insert shared for this local run.".into();
+        let index = &mut tool["inputSchema"]["properties"]["deviceIndex"];
+        index["minimum"] = 0.into();
+        index["description"] =
+            "Zero-based slot of the shared audio insert on the specified track.".into();
+    }
     if name == "get_session" {
         tool["description"] =
             "Read the authored Session grid. Filled slots are saved clips. Live playback status is unavailable."

@@ -3,6 +3,8 @@
 #[cfg(all(windows, target_pointer_width = "64"))]
 pub mod asio;
 pub mod asio_format;
+#[cfg(any(test, all(windows, target_pointer_width = "64")))]
+mod asio_output;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod audio_with_silent;
 mod audition;
@@ -696,7 +698,7 @@ impl Output {
         #[cfg(all(windows, target_pointer_width = "64"))]
         if let Some(asio) = self.asio() {
             let supported = &asio.config().supported_outputs;
-            if self.config.pair.left == self.config.pair.right
+            if self.status().needs_reconnect
                 || !main.supported_by(supported)
                 || cue.is_some_and(|cue| !cue.supported_by(supported))
             {
@@ -862,6 +864,26 @@ fn write_output<T: Copy>(
     monitor: &mut MonitorEndpoint,
     convert: impl Fn(f32) -> T,
 ) {
+    write_routed_output(
+        endpoint,
+        output,
+        config,
+        counters,
+        monitor,
+        counters.output_pairs(config),
+        convert,
+    );
+}
+
+fn write_routed_output<T: Copy>(
+    endpoint: &mut AudioEndpoint,
+    output: &mut [T],
+    config: &OutputConfig,
+    counters: &Counters,
+    monitor: &mut MonitorEndpoint,
+    (main, cue): (ChannelPair, Option<ChannelPair>),
+    convert: impl Fn(f32) -> T,
+) {
     let channels = usize::from(config.channels);
     let silence = convert(0.0);
     counters.record_callback((output.len() / channels) as u32);
@@ -871,7 +893,6 @@ fn write_output<T: Copy>(
     }
     let started = Instant::now();
     let cpu_start = thread_cpu_nanos();
-    let (main, cue) = counters.output_pairs(config);
     let routes = cue.map(|cue| [main.left, main.right, cue.left, cue.right].map(usize::from));
     let callback = endpoint.begin_device_callback(output, channels, routes);
     render_output(callback, monitor, config, cue.is_some(), convert);

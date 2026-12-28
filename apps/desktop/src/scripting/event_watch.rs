@@ -4,7 +4,7 @@ use super::*;
 use ndms_realtime::Snapshot;
 use ndms_remote::Fader;
 
-use ndms_scripts::ListenerSpec;
+use ndms_scripts::{ListenerSpec, StopMode};
 use ndms_transport::{MeterMap, TempoMap};
 use serde_json::json;
 use std::collections::VecDeque;
@@ -21,8 +21,20 @@ pub(super) struct EventWatch {
     pending: VecDeque<Invocation>,
     active: Option<usize>,
     selection: Option<Value>,
-    failures: Vec<u8>,
+    status: Vec<ListenerStatus>,
     mix: Vec<(Fader, f64)>,
+}
+
+#[derive(Clone, Default)]
+struct ListenerStatus {
+    failures: u8,
+    last_error: String,
+}
+
+impl ListenerStatus {
+    fn disabled(&self) -> bool {
+        self.failures >= FAILURE_LIMIT
+    }
 }
 
 struct Invocation {
@@ -232,7 +244,7 @@ impl EventWatch {
             .tick(playing, beat, session_clock, |event, payload| {
                 Self::enqueue(
                     &self.listener,
-                    &self.failures,
+                    &self.status,
                     &mut self.pending,
                     ctx,
                     event,
@@ -244,7 +256,7 @@ impl EventWatch {
 
     fn enqueue(
         listener: &ListenerSession,
-        failures: &[u8],
+        status: &[ListenerStatus],
         pending: &mut VecDeque<Invocation>,
         ctx: &Context,
         event: &str,
@@ -252,7 +264,7 @@ impl EventWatch {
         value_key: Option<values::Key>,
     ) {
         for (slot, spec) in listener.listeners().iter().enumerate() {
-            if failures[slot] < FAILURE_LIMIT && spec.matches(event, payload.as_object().unwrap()) {
+            if !status[slot].disabled() && spec.matches(event, payload.as_object().unwrap()) {
                 if let Some(queued) = pending.iter_mut().find(|run| run.slot == slot) {
                     queued.payload = payload.clone();
                     queued.value_key = value_key;
@@ -273,13 +285,13 @@ impl EventWatch {
             .listeners()
             .iter()
             .enumerate()
-            .any(|(i, l)| self.failures[i] < FAILURE_LIMIT && l.event == event)
+            .any(|(i, l)| !self.status[i].disabled() && l.event == event)
     }
 
     fn input(&mut self, ctx: &Context, event: &str, payload: Value) {
         Self::enqueue(
             &self.listener,
-            &self.failures,
+            &self.status,
             &mut self.pending,
             ctx,
             event,
@@ -293,7 +305,7 @@ impl EventWatch {
             if let Some(value) = value {
                 Self::enqueue(
                     &self.listener,
-                    &self.failures,
+                    &self.status,
                     &mut self.pending,
                     ctx,
                     key.event(),
@@ -313,23 +325,15 @@ impl EventWatch {
         running: bool,
     ) -> Option<Intent> {
         let stop = ui
-            .horizontal(|ui| {
+            .horizontal_wrapped(|ui| {
                 let stop = ui.add(theme::quiet_button("Stop event watch")).clicked();
                 if running {
                     ui.spinner();
                 }
-                ui.label("Watching script events");
-                for (index, spec) in self.listener.listeners().iter().enumerate() {
-                    if self.failures[index] >= FAILURE_LIMIT {
-                        ui.colored_label(
-                            theme::WARNING,
-                            format!("{} disabled after 3 errors", spec.event),
-                        );
-                    }
-                }
                 stop
             })
             .inner;
+        show_listeners(ui, self.listener.listeners(), Some(self));
         if let Some(preview) = self.listener.preview(session) {
             ui.label("Temporary project preview");
             if !self.mix.is_empty() {
@@ -343,6 +347,57 @@ impl EventWatch {
             }
         }
         stop.then_some(Intent::StopWatch)
+    }
+}
+
+pub(super) fn show_listeners(ui: &mut Ui, specs: &[ListenerSpec], watch: Option<&EventWatch>) {
+    ui.label(theme::strong("Listens to", 14.0));
+    for (index, spec) in specs.iter().enumerate() {
+        ui.add_space(4.0);
+        let status = watch.map(|watch| &watch.status[index]);
+        let state = match watch {
+            None => "Off",
+            Some(_) if status.is_some_and(ListenerStatus::disabled) => "Disabled",
+            Some(watch) if watch.active == Some(index) => "Running",
+            Some(watch)
+                if watch
+                    .pending
+                    .iter()
+                    .any(|invocation| invocation.slot == index) =>
+            {
+                "Queued"
+            }
+            Some(_) => "Listening",
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::strong(&spec.event, 13.0));
+            ui.label(theme::secondary(state));
+        });
+        let condition = if spec.filter.is_empty() {
+            "Any".to_owned()
+        } else {
+            spec.filter
+                .iter()
+                .map(|(key, value)| format!("{key} = {}", display_source(&value.to_string())))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        ui.label(format!("Condition: {condition}"));
+        ui.label(match spec.on_stop {
+            StopMode::Restore => "On stop: Restore",
+            StopMode::Keep => "On stop: Keep",
+        });
+        if let Some(status) = status.filter(|status| status.failures > 0) {
+            ui.colored_label(
+                theme::WARNING,
+                format!(
+                    "Consecutive failures: {} / {FAILURE_LIMIT}",
+                    status.failures
+                ),
+            );
+            ui.add(egui::Label::new(theme::secondary(&status.last_error)).truncate())
+                .on_hover_text(&status.last_error);
+        }
     }
 }
 
@@ -453,7 +508,7 @@ impl ScriptPanel {
         self.watch = Some(EventWatch {
             playback: Playback::new(session, listener.listeners())?,
             values: values::Watches::new(session, listener.listeners()),
-            failures: vec![0; listener.listeners().len()],
+            status: vec![ListenerStatus::default(); listener.listeners().len()],
             pending: VecDeque::new(),
             active: None,
             selection: None,
@@ -552,15 +607,19 @@ impl ScriptPanel {
             return false;
         };
         if let Err(error @ (ScriptError::Rejected(_) | ScriptError::Timeout)) = result {
-            watch.failures[slot] += 1;
-            if watch.failures[slot] >= FAILURE_LIMIT {
+            let error = error.to_string();
+            let status = &mut watch.status[slot];
+            status.failures += 1;
+            let end = error.floor_char_boundary(error.len().min(OUTPUT_LIMIT));
+            status.last_error = display_source(&error[..end]);
+            if status.disabled() {
                 watch.pending.retain(|item| item.slot != slot);
                 watch.values.disable(slot);
             }
-            self.feedback = Some(Err(error.to_string()));
+            self.feedback = Some(Err(error));
             return false;
         }
-        watch.failures[slot] = 0;
+        watch.status[slot] = ListenerStatus::default();
         let before = session.stamp();
         let result = result
             .map_err(|error| error.to_string())
@@ -579,10 +638,7 @@ impl ScriptPanel {
                     watch.listener.clear_preview();
                 }
                 watch.refresh(session)?;
-                Ok(Completion {
-                    outcome,
-                    edited: session.stamp() != before,
-                })
+                Ok(Completion::run(outcome, session.stamp() != before))
             });
         if result.is_err() {
             self.stop_event_watch();

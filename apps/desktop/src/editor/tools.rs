@@ -809,9 +809,7 @@ impl StrokeGesture {
             pointer
         } else {
             let mut pointer = grid.canvas.clamp(pointer);
-            pointer.y = pointer
-                .y
-                .min(grid.canvas.top() + grid.rows as f32 * PITCH_ROW - 0.01);
+            pointer.y = pointer.y.min(grid.rows_bottom() - 0.01);
             pointer
         };
         match &mut self.path {

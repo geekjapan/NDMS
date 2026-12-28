@@ -441,6 +441,169 @@ fn browser_rack_preset_pointer_save_and_restore() {
 }
 
 #[test]
+fn browser_custom_rack_preset_saves_and_applies_through_the_browser() {
+    const SOURCE: &str =
+        "export default device({params:{gain:percent(50)},process(l,r){return [l*gain,r*gain];}});";
+    let program = ndms_custom::compiler::compile(SOURCE).unwrap();
+    custom_rack_preset_roundtrip(SOURCE, &program);
+}
+
+#[test]
+fn browser_legacy_nota_rack_preset_keeps_the_original_program_identity() {
+    let source = include_str!("../../../../crates/custom/tests/fixtures/nota-ea4778c2-gain.js");
+    let golden = include_bytes!("../../../../crates/custom/tests/fixtures/nota-ea4778c2-gain.ncdp");
+    custom_rack_preset_roundtrip(source, golden);
+}
+
+#[test]
+fn browser_legacy_nota_expression_body_rack_preset_keeps_its_identity() {
+    let source = include_str!("../../../../crates/custom/tests/fixtures/nota-ea4778c2-arrow.js");
+    let golden =
+        include_bytes!("../../../../crates/custom/tests/fixtures/nota-ea4778c2-arrow.ncdp");
+    custom_rack_preset_roundtrip(source, golden);
+}
+
+fn custom_rack_preset_roundtrip(source: &str, program: &[u8]) {
+    use ndms_custom::{ProgramDigest, SavedState};
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+
+    let program = ndms_custom::inspect_bytes(program).unwrap();
+    let fingerprint = ProgramDigest::from_bytes(program.source_fingerprint).to_string();
+    let file = format!("custom/{fingerprint}.js");
+    let state = SavedState::from_parts(
+        program.source_fingerprint,
+        program
+            .parameters
+            .iter()
+            .map(|parameter| (parameter.id, 0.375))
+            .collect(),
+        None,
+    )
+    .unwrap();
+    let mut rack = RackState::empty(RackKind::Audio);
+    rack.chains.push(Chain {
+        name: "Portable effect chain".into(),
+        effects: vec![Child {
+            kind: 28,
+            params: vec![0.375; program.parameters.len()],
+            preview: b"/synthetic/source-only-preview".to_vec(),
+            payload: Payload::Bytes(state.to_bytes()),
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    let (document, reference) = ProjectDocument::new()
+        .with_custom_source(&fingerprint, source)
+        .unwrap()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{"type":0,"devices":[{"builtinKind":5,"state":reference}]}]);
+    manifest["scripting"] = json!({"items":[],"devices":[{"fingerprint":fingerprint,"file":file}]});
+    let mut ui = DesktopBrowser::new(document.with_manifest(manifest).unwrap());
+    ui.app.show_mixer = false;
+    let folder = tempfile::tempdir().unwrap();
+    ui.app.browser.configure(Some(folder.path().into()));
+    ui.tab("Presets");
+    ui.query("Preset name", "Custom Rack fixture");
+    ui.click("Save preset");
+
+    let pump = |ui: &mut DesktopBrowser| {
+        let workspace = ui.app.workspace.as_mut().unwrap();
+        let selected = workspace.selected_track();
+        ui.app
+            .browser
+            .pump(&ui.ctx, &mut workspace.session, selected, 0.)
+            .unwrap()
+    };
+    assert!(!pump(&mut ui));
+    let session = &ui.app.workspace.as_ref().unwrap().session;
+    let original = session
+        .device_id(session.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    assert_eq!(session.rack_state(original).unwrap(), rack);
+
+    let destination = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "tracks": [{"type":0,"name":"Destination"}]
+        }))
+        .unwrap();
+    ui.app.workspace = Some(Workspace::new(destination, &ui.ctx, false));
+    ui.app.browser = BrowserState::default();
+    ui.app.browser.configure(Some(folder.path().into()));
+    let output = ui.tab("Presets");
+    let (target, _) = output
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes
+        .into_iter()
+        .find(|(_, node)| node.label() == Some("Custom Rack fixture"))
+        .expect("saved Custom rack preset row");
+    ui.frame(vec![Event::AccessKitActionRequest(
+        accesskit::ActionRequest {
+            action: accesskit::Action::Click,
+            target,
+            data: None,
+        },
+    )]);
+    assert!(visible_text(&ui.frame(vec![]), "Audition preset").is_none());
+    ui.click("Add rack to track");
+    assert!(pump(&mut ui));
+    ui.click("Add rack to track");
+    assert!(pump(&mut ui));
+
+    let workspace = ui.app.workspace.as_mut().unwrap();
+    let session = &mut workspace.session;
+    let track = session.track_id(0).unwrap();
+    let first = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let second = session.device_id(track, DeviceKind::Audio, 1).unwrap();
+    assert_ne!(first, second);
+    rack.chains[0].effects[0].bypassed = true;
+    rack.chains[0].effects[0].preview.clear();
+    assert_eq!(session.rack_state(first).unwrap(), rack);
+    assert_eq!(session.rack_state(second).unwrap(), rack);
+    assert_eq!(
+        session.document().manifest()["scripting"]["devices"],
+        json!([{"fingerprint":fingerprint,"file":file}])
+    );
+
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.device_id(track, DeviceKind::Audio, 1), None);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.device_id(track, DeviceKind::Audio, 0), None);
+    assert!(
+        session
+            .document()
+            .read_custom_source(&fingerprint)
+            .unwrap()
+            .is_none()
+    );
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(first).unwrap(), rack);
+    let path = folder.path().join("restored.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+
+    let session = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let track = session.track_id(0).unwrap();
+    let restored = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    assert_eq!(session.rack_state(restored).unwrap(), rack);
+    let mut playback = crate::playback::Playback::default();
+    let review = playback
+        .custom_device_reviews(&session)
+        .pending
+        .pop()
+        .unwrap();
+    assert!(review.location.approvable().is_none());
+    assert_eq!(review.location.saved_source(&session).unwrap(), source);
+    ndms_engine::Renderer::prepare(session.document(), 48_000)
+        .unwrap()
+        .render(64, 64)
+        .unwrap();
+}
+
+#[test]
 fn presets_count_and_filter_saved_rows_in_short_dock() {
     let mut session = ProjectSession::new(ProjectDocument::new());
     session

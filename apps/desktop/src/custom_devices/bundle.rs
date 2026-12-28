@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::BundleIdentity;
 
-pub(super) const SOURCE_LIMIT: usize = 262_144;
+pub(crate) const SOURCE_LIMIT: usize = 262_144;
 const STATE_LIMIT: usize = 1024;
 pub(super) const SAMPLE_BYTES: usize = ndms_custom::MAX_SAMPLE_PCM_BYTES;
 pub(super) const WAV_HEADER: usize = ndms_custom::sample_wav::HEADER;

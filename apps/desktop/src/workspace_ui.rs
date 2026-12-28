@@ -560,9 +560,12 @@ impl Desktop {
                         ui.add_space(7.0);
                         ui.add_sized(
                             [if compact_title { 116.0 } else { 180.0 }, 27.0],
-                            egui::Label::new(strong(workspace.title(), 17.0))
-                                .truncate()
-                                .halign(Align::Min),
+                            egui::Label::new(
+                                strong(workspace.title(), 17.0)
+                                    .color(role_color("TextHeading", color(INK))),
+                            )
+                            .truncate()
+                            .halign(Align::Min),
                         )
                         .on_hover_text(
                             workspace
@@ -2065,9 +2068,11 @@ impl Desktop {
     }
 
     fn detached_palette_shortcut(&self, ctx: &Context, ime: bool) -> bool {
-        !ime && self.after_export.is_none()
-            && self.palette_available()
-            && crate::palette::shortcut(ctx)
+        !ime && self.detached_palette_available() && crate::palette::shortcut(ctx)
+    }
+
+    fn detached_palette_available(&self) -> bool {
+        self.after_export.is_none() && self.palette_available()
     }
 
     fn detached_keys_available(&self) -> bool {
@@ -2103,6 +2108,8 @@ impl Desktop {
             .then_some(&self.settings.current);
         let mut commands = Vec::new();
         let mut window_actions = Vec::new();
+        let palette_available = self.detached_palette_available();
+        let mut toggle_palette = false;
         self.device_editor.show_window(
             ctx,
             &workspace.session,
@@ -2112,13 +2119,14 @@ impl Desktop {
             |ctx, before_contents| {
                 if before_contents {
                     let ime = detached_keys::ime_for_frame(ctx);
+                    toggle_palette |= !ime && palette_available && crate::palette::shortcut(ctx);
                     detached_keys::transport(
                         ctx,
-                        shortcuts.filter(|_| !ime),
+                        shortcuts.filter(|_| !ime && !toggle_palette),
                         false,
                         &mut window_actions,
                     );
-                } else {
+                } else if !toggle_palette {
                     detached_keys::edits(ctx, shortcuts, &mut window_actions);
                 }
             },
@@ -2127,6 +2135,14 @@ impl Desktop {
             actions.push(Action::PanelCommands(workspace.session.stamp(), commands));
         }
         actions.extend(window_actions);
+        if toggle_palette && let Some(track) = self.device_editor.detached_track() {
+            // The small device window uses the main overlay but keeps its own insertion track.
+            let opening = self.palette.is_none();
+            self.toggle_palette_detached(ctx, Some(track), false);
+            if opening {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
     }
 
     fn inspect(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
@@ -2279,6 +2295,7 @@ impl Desktop {
                         self.settings.current.last_seen_version.as_deref(),
                         actions,
                     );
+                    self.settings.updates.link(ui, &translation);
                     if let Some(fps) = self.settings.graphics_fps_label()
                         && ui.available_width() >= 100.0
                     {
@@ -2413,6 +2430,7 @@ impl Desktop {
                 let left = ui
                     .scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
                         mark(ui, 49.0);
+                        self.settings.updates.link(ui, &translation);
                         ui.add_space(17.0);
                         ui.label(strong(tr("Open a project"), 48.0));
                         ui.add_space(6.0);
@@ -3702,9 +3720,9 @@ impl crate::McpSettings {
 
 fn well(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     egui::Frame::new()
-        .fill(WELL)
-        .stroke(Stroke::new(1.0, LINE))
-        .corner_radius(5.0)
+        .fill(role_color("SurfaceAbyss", WELL))
+        .stroke(Stroke::new(1.0, role_color("BorderDefault", LINE)))
+        .corner_radius(radius(RadiusStep::Group, 5))
         .inner_margin(egui::Margin::symmetric(10, 4))
         .show(ui, |ui| {
             ui.horizontal(|ui| {

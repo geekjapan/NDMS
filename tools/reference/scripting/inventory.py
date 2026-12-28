@@ -100,7 +100,15 @@ def ndms_api(root):
             "crate::sample_info::import::OPERATIONS",
             "let edits: Vec<_> = EDIT_OPERATIONS .iter() .filter(|(name, _)| available(name)) .chain(local_kits) "
             ".chain(local_run.then_some(&crate::mosaic::LOAD_OPERATION)) .chain(imports) "
-            ".chain(plugin_edits.iter().copied()) .chain(user_preset_edits.then_some(&crate::factory_presets::APPLY_USER)) .collect()",
+            ".chain(plugin_edits.iter().copied()) .chain(user_preset_edits.then_some(&crate::factory_presets::APPLY_USER)) "
+            ".chain(can_annotate.then_some(&annotation)) .chain(drafts) .collect()",
+            "let can_draft = tool_id.is_none() && state.borrow().local_run && state.borrow().project.draft_id.is_some();",
+            "let drafts = if can_draft { crate::tool_draft::OPERATIONS } else { &[] };",
+            "return stage_tool_draft( ctx, &mut state, can_draft, sources.as_deref(), &operation, &arguments, );",
+            "|| (!can_draft && crate::tool_draft::OPERATIONS .iter() .any(|(op, _)| *op == name))",
+            "let annotation = crate::project_history::ANNOTATE_OPERATION;",
+            "let can_annotate = tool_id.is_none() && state.borrow().project.can_annotate_versions;",
+            "|| (!can_annotate && name == annotation.0)",
             "let user_preset_edits = if tool_id.is_none() && state.borrow().local_run { "
             "let presets = live_snapshot .as_mut() .and_then(ndms_mcp::LiveReadSnapshot::take_user_preset_edits); "
             "let available = presets.is_some(); state.borrow_mut().user_presets = presets; available } else { false };",
@@ -137,7 +145,7 @@ def ndms_api(root):
     source_wire = (source / "source_reads.rs").read_text(encoding="utf-8")
     shared = rust_entries(source_wire, "READ_OPERATIONS")
     require(source_wire, '"list_user_tools" | "read_user_tool" => self.tool.is_some()',
-            '"read_custom_device" => !self.devices.is_empty()')
+            '"read_custom_device" => !self.devices.is_empty()', '"get_plugin_state" => self.insert.is_some()')
     require(" ".join(worker.split()),
             "let source_operations = crate::source_reads::READ_OPERATIONS .iter() .filter(|(name, _)| { "
             "source_snapshot .as_ref() .is_some_and(|view| view.provides(name)) });",
@@ -163,7 +171,7 @@ def ndms_api(root):
     catalogs = {"list_user_presets", "list_ai_models", "list_system_fonts", "list_plugins", "find_plugin", "list_downloads"}
     if (computed != unique([*samples, *themes, *live, *shared, "find_similar_samples"])
             or live != catalogs | controllers | {"get_track_meter", "get_master_meter", "get_engine_info", "get_cpu_load", "list_audio_inputs", "list_midi_outputs"}
-            or shared != {"list_user_tools", "read_user_tool", "read_custom_device"}
+            or shared != {"list_user_tools", "read_user_tool", "read_custom_device", "get_plugin_state"}
             or themes != {"list_themes", "get_theme"} or "get_session_selection" not in reads):
         raise ValueError("Unrecognized conditional read table")
     reads = unique([*reads, *computed])
@@ -174,7 +182,12 @@ def ndms_api(root):
     plugins = rust_entries((source / "plugin_edits.rs").read_text(encoding="utf-8"), "OPERATIONS")
     presets = (source / "factory_presets.rs").read_text(encoding="utf-8")
     require(" ".join(presets.split()), 'const APPLY_USER: (&str, &[&str]) = ("apply_user_preset", &["path", "targetTrackId"]);')
-    edits = unique([*changes, *destroys, *kits, *imports, *plugins, "load_mosaic_preset", "apply_user_preset"])
+    versions = (source / "project_history.rs").read_text(encoding="utf-8")
+    require(" ".join(versions.split()), 'const ANNOTATE_OPERATION: (&str, &[&str]) = ( "annotate_version", '
+            '&["versionId", "label", "note", "starred"], );')
+    drafts = rust_entries((source / "tool_draft.rs").read_text(encoding="utf-8"), "OPERATIONS")
+    edits = unique([*changes, *destroys, *kits, *imports, *plugins, *drafts, "load_mosaic_preset", "apply_user_preset",
+                    "annotate_version"])
     direct = list(DIRECT.finditer(prelude))
     registrations = unique([*(match[1] for match in direct), *computed])
     if edits & (reads | registrations):
@@ -210,10 +223,17 @@ def ndms_api(root):
     entries["load_mosaic_preset"].update(source="crates/scripts/src/mosaic.rs",
                                          requires="local run with factory Mosaic presets")
     for name in shared:
-        target = "Custom audio effect" if name == "read_custom_device" else "script"
+        target = {"read_custom_device": "Custom audio effect", "get_plugin_state": "saved plug-in insert state"}.get(name, "script")
         entries[name]["requires"] = f"reviewed {target} shared for one local run"
     for name in imports:
         entries[name].update(source="crates/scripts/src/sample_info/import.rs", requires="sample approved for one local run")
+    for name in drafts:
+        entries[name].update(source="crates/scripts/src/tool_draft.rs",
+                             requires="standalone local change tool with owner review before saving")
+    entries["annotate_version"].update(
+        source="crates/scripts/src/project_history.rs",
+        requires="explicit saved-project JavaScript run and owner confirmation of one standalone history annotation",
+    )
     entries["apply_user_preset"].update(source="crates/scripts/src/factory_presets.rs",
                                         requires="local run with explicit script permission to apply owner-shared presets")
     for name in plugins:

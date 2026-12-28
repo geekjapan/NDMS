@@ -14,9 +14,9 @@ sys.dont_write_bytecode = True
 
 from inventory import collect, collect_notices, release_version, sha256, source
 from native import text
-from package import BUNDLE_ID, MANIFEST, TARGETS, file_inventory, file_names, layout, verify_package
+from package import BUNDLE_ID, MANIFEST, TARGETS, file_inventory, file_names, layout, signed_artifact_option, verify_package
 from update import check_manifest
-from source_build import ARCHIVE, verify_build
+from source_build import ARCHIVE, inventory_source, verify_build
 
 
 def skill_sources(repo):
@@ -31,9 +31,9 @@ def skill_sources(repo):
     }
 
 
-def reconcile(target, stage, manifest_digest, repo):
+def reconcile(target, stage, manifest_digest, repo, *, signed_artifact=None):
     check_manifest(target, stage, manifest_digest)
-    document = verify_package(target, stage)
+    document = verify_package(target, stage, signed_artifact=signed_artifact)
     recorded_source = document["source"]
     checkout = source(repo)
     for key in ("repository", "checkout_commit", "checkout_dirty", "cargo_lock_sha256"):
@@ -44,64 +44,88 @@ def reconcile(target, stage, manifest_digest, repo):
 
     kind, _ = TARGETS[target]
     binaries, resources = layout(stage, kind)
-    for name in ("LICENSE", "AUTHORS", "Cargo.lock"):
+    project_notices = ("LICENSE", "AUTHORS")
+    for name in (*project_notices, "Cargo.lock"):
         if sha256(resources / name) != sha256(repo / name):
             raise ValueError(f"Packaged {name} differs from source checkout")
+    skills = skill_sources(repo)
+    # include_str! sees the archived bytes, even on a checkout with Git CRLF conversion.
+    archived = dict.fromkeys(path.relative_to(repo).as_posix() for path in skills.values())
     fonts = {}
+    inferred_rust_sources = set()
     with tempfile.TemporaryDirectory(prefix="ndms-distribution-") as scratch:
-        reference = Path(scratch)
-        cargo = collect(repo, target, reference, font_sources=fonts)
+        reference = Path(scratch) / "notices"
+        extracted = Path(scratch) / "source"
+        # The verified manifest records Cargo outputs before codesign seals the app.
+        hashes = {name: document["files"][(binaries / name).relative_to(stage).as_posix()]
+                  for name in file_names(kind)}
+        build = verify_build(repo, target, recorded_source, resources / ARCHIVE, hashes,
+                             assets=archived, destination=extracted)
+        notice_repo, cargo_options = inventory_source(repo, build, extracted)
+        cargo = collect(notice_repo, target, reference, font_sources=fonts,
+                        inferred_rust_sources=inferred_rust_sources, **cargo_options)
         if cargo != document["cargo_normal_and_build_dependencies"]:
             raise ValueError("Packaged Cargo dependency and notice inventory differs from source checkout")
         # Older schema-1 builds predate the bundled faces. Decide from the verified checkout,
         # never from keys the manifest could omit.
-        has_fonts = (repo / "apps/desktop/fonts").exists() or bool(text(
+        has_fonts = (notice_repo / "apps/desktop/fonts").exists() or bool(text(
             "git", "ls-tree", "--name-only", checkout["checkout_commit"], "--", "apps/desktop/fonts",
             cwd=repo,
         ).strip())
-        bundled = collect_notices(repo, reference, include_desktop_fonts=has_fonts)
+        bundled = collect_notices(notice_repo, reference, include_desktop_fonts=has_fonts)
         if not has_fonts and ("bundled_font_notices" in document or "bundled_desktop_fonts" in document):
             raise ValueError("Unexpected desktop font inventory for this source checkout")
         for key, expected in bundled.items():
             if expected != document[key]:
                 raise ValueError(f"Packaged notice inventory differs from source checkout: {key}")
         for name, digest in bundled.get("bundled_desktop_fonts", {}).items():
-            fonts[name] = (repo / name, digest)
+            fonts[name] = (notice_repo / name, digest)
         notices = file_inventory(reference, reference / MANIFEST)
         for name, digest in notices.items():
             path = (resources / name).relative_to(stage).as_posix()
             if document["files"].get(path) != digest:
                 raise ValueError(f"Missing or changed notice: {name}")
 
-    allowed = set(notices) | {"LICENSE", "AUTHORS", "Cargo.lock"}
-    skills = skill_sources(repo)
-    # include_str! sees the archived bytes, even on a checkout with Git CRLF conversion.
-    archived = dict.fromkeys(path.relative_to(repo).as_posix() for path in skills.values())
-    build = verify_build(repo, target, recorded_source, resources / ARCHIVE, binaries, file_names(kind),
-                         assets=archived)
-    if build is not None:
-        allowed.add(ARCHIVE)
-    resources_prefix = resources.relative_to(stage).as_posix() + "/"
-    unclassified = [
-        name for name in document["files"]
-        if name.startswith(resources_prefix) and name.removeprefix(resources_prefix) not in allowed
-    ]
-    with (binaries / file_names(kind)[0]).open("rb") as desktop:
-        with mmap.mmap(desktop.fileno(), 0, access=mmap.ACCESS_READ) as payload:
-            font_results = {}
-            for name, (path, digest) in fonts.items():
-                data = path.read_bytes()
-                if hashlib.sha256(data).hexdigest() != digest:
-                    raise ValueError(f"Font source changed during reconciliation: {name}")
-                font_results[name] = bool(data) and payload.find(data) >= 0
-            skill_results = {}
-            for name, path in skills.items():
-                data = archived[path.relative_to(repo).as_posix()] if build else path.read_bytes()
-                skill_results[name] = bool(data) and payload.find(data) >= 0
+        notice_issues = {name: "inferred_rust_source" for name in sorted(inferred_rust_sources)}
+        for name in notices:
+            if not (reference / name).read_bytes().strip():
+                notice_issues[name] = "empty_notice"
+        with (binaries / file_names(kind)[0]).open("rb") as desktop:
+            with mmap.mmap(desktop.fileno(), 0, access=mmap.ACCESS_READ) as payload:
+                font_results = {}
+                for name, (path, digest) in fonts.items():
+                    data = path.read_bytes()
+                    if hashlib.sha256(data).hexdigest() != digest:
+                        raise ValueError(f"Font source changed during reconciliation: {name}")
+                    font_results[name] = bool(data) and payload.find(data) >= 0
+                skill_results = {}
+                for name, path in skills.items():
+                    data = archived[path.relative_to(repo).as_posix()] if build else path.read_bytes()
+                    skill_results[name] = bool(data) and payload.find(data) >= 0
+    for name in project_notices:
+        if not (resources / name).read_bytes().strip():
+            notice_issues[name] = "empty_notice"
 
+    resource_names = set(notices) | {*project_notices, "Cargo.lock"}
+    if build is not None:
+        resource_names.add(ARCHIVE)
+    classified = {(resources / name).relative_to(stage).as_posix() for name in resource_names}
+    classified.update((binaries / name).relative_to(stage).as_posix() for name in file_names(kind))
+    classified.update({
+        "macos": ("Contents/Info.plist", "Contents/_CodeSignature/CodeResources"),
+        "linux": (".DirIcon", "AppRun", f"{BUNDLE_ID}.desktop", "ndms.png"),
+        "windows": (),
+    }[kind])
+    unclassified = sorted(document["files"].keys() - classified)
+
+    missing_notices, notice_review = [], []
+    for dep in cargo:
+        category = notice_review if set(dep["notices"]) - notice_issues.keys() else missing_notices
+        category.append(f"{dep['name']} {dep['version']}")
     unresolved = {
-        "cargo_notices_missing": [f"{d['name']} {d['version']}" for d in cargo if not d["notices"]],
-        "cargo_notices_requiring_review": [f"{d['name']} {d['version']}" for d in cargo if d["notices"]],
+        "cargo_notices_missing": missing_notices,
+        "cargo_notices_requiring_review": notice_review,
+        "notice_content_issues": notice_issues,
         "font_candidates_absent_from_desktop": [name for name, present in font_results.items() if not present],
         "bundled_skill_assets_absent_from_desktop": [name for name, present in skill_results.items() if not present],
         "unclassified_resources": unclassified,
@@ -123,7 +147,8 @@ def reconcile(target, stage, manifest_digest, repo):
         "version": document["version"],
         "source_checkout": checkout,
         "verified": {
-            "payload_files": len(document["files"]),
+            "payload_files": len(document["files"]) + int(bool(signed_artifact)),
+            **({"signed_artifact_receipt_sha256": signed_artifact[1]} if signed_artifact else {}),
             "native_dependencies": document["dependencies"],
             "cargo_dependencies": len(cargo),
             "notice_files": len(notices),
@@ -141,9 +166,11 @@ def main():
     parser.add_argument("stage", type=Path)
     parser.add_argument("manifest_sha256", help="expected SHA-256 of package.json")
     parser.add_argument("source", type=Path, help="Git checkout recorded in package.json")
+    signed_artifact_option(parser)
     args = parser.parse_args()
     try:
-        report = reconcile(args.target, args.stage, args.manifest_sha256, args.source.resolve())
+        report = reconcile(args.target, args.stage, args.manifest_sha256, args.source.resolve(),
+                           signed_artifact=args.signed_artifact)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print(f"ndms distribution: {error}", file=sys.stderr)
         return 1

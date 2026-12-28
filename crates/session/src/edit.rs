@@ -783,6 +783,7 @@ impl<'a> Candidate<'a> {
             | SplitAudioClipAtBeat { .. }
             | SetClipEnvelope { .. }
             | SetAudioClipAdsr { .. }
+            | SetAudioClipWarpWindow { .. }
             | SetAudioClipWarpMode { .. }
             | SetAudioClipWarp { .. } => crate::clip_edit::apply(self, command)?,
             EditMidiOutputRole { edit } => {
@@ -1206,6 +1207,7 @@ impl<'a> Candidate<'a> {
                     | SetAudioClipTrim { .. }
                     | SetClipEnvelope { .. }
                     | SetAudioClipAdsr { .. }
+                    | SetAudioClipWarpWindow { .. }
                     | SetAudioClipWarpMode { .. }
                     | SetAudioClipWarp { .. }
             )

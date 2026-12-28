@@ -281,25 +281,11 @@ impl PluginPublication {
             "get_plugin_state" => {
                 let address = PluginAddress::parse(args)?;
                 let (device, plugin, node) = self.target(address, session)?;
-                if node["state"].is_null() || node["state"] == "" {
+                let bytes = saved_bytes(session, plugin, node)?;
+                if bytes.is_empty() {
                     return Ok(json!(""));
                 }
-                let reference = node["state"]
-                    .as_str()
-                    .filter(|reference| {
-                        reference
-                            .strip_prefix("plugin-states/")
-                            .and_then(|name| name.strip_suffix(".bin"))
-                            .is_some_and(|hash| {
-                                hash.len() == 32
-                                    && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-                            })
-                    })
-                    .ok_or("Invalid saved plug-in state")?;
-                let state = read_hosted_plugin_state(session.document(), plugin, reference)
-                    .map_err(|_| "The saved plug-in state could not be read")?;
-                let bytes = state.as_bytes();
-                let base64 = crate::protocol::encode_base64(bytes);
+                let base64 = crate::protocol::encode_base64(&bytes);
                 let mut receipts = self.receipts.lock().expect("plug-in state receipts");
                 receipts.retain(|old| old.device != device || old.base64 != base64);
                 if receipts.len() == STATE_RECEIPTS {
@@ -309,7 +295,7 @@ impl PluginPublication {
                     device,
                     plugin,
                     base64: base64.clone(),
-                    bytes: bytes.to_vec(),
+                    bytes,
                 });
                 Ok(json!(base64))
             }
@@ -340,4 +326,29 @@ impl PluginPublication {
             _ => Err("Unknown plug-in operation".into()),
         }
     }
+}
+
+/// Reading an owner-selected state for JavaScript must not issue an MCP restore receipt.
+pub(crate) fn saved_bytes(
+    session: &ProjectSession,
+    plugin: PluginId,
+    node: &Value,
+) -> Result<Vec<u8>, String> {
+    if node["state"].is_null() || node["state"] == "" {
+        return Ok(Vec::new());
+    }
+    let reference = node["state"]
+        .as_str()
+        .filter(|reference| {
+            reference
+                .strip_prefix("plugin-states/")
+                .and_then(|name| name.strip_suffix(".bin"))
+                .is_some_and(|hash| {
+                    hash.len() == 32 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+        })
+        .ok_or("Invalid saved plug-in state")?;
+    let state = read_hosted_plugin_state(session.document(), plugin, reference)
+        .map_err(|_| "The saved plug-in state could not be read")?;
+    Ok(state.as_bytes().to_vec())
 }

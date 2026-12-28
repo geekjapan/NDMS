@@ -19,13 +19,30 @@ mod patch_graph;
 #[cfg(test)]
 mod patch_graph_tests;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DraftOrigin {
+    Mcp,
+    Script,
+}
+
+impl DraftOrigin {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Mcp => "MCP",
+            Self::Script => "Script",
+        }
+    }
+}
+
 pub(super) struct McpDraft {
+    origin: DraftOrigin,
     stamp: Stamp,
     draft: Draft,
     request: String,
 }
 
 struct McpReview {
+    origin: DraftOrigin,
     stamp: Stamp,
     request: String,
 }
@@ -184,7 +201,8 @@ impl Draft {
         let mcp_review = self.mcp_review.as_ref();
         if let Some(review) = mcp_review {
             ui.label(format!(
-                "MCP draft · {}",
+                "{} draft · {}",
+                review.origin.label(),
                 super::display_source(&review.request)
             ));
             ui.label("Review the source before saving. Running requires separate approval.");
@@ -394,10 +412,10 @@ impl Draft {
     ) -> Result<Command, String> {
         if let Some(review) = &self.mcp_review {
             if remove {
-                return Err("An MCP draft cannot remove a script.".into());
+                return Err("A proposed draft cannot remove a script.".into());
             }
             if review.stamp != session.stamp() {
-                return Err("The project changed since this MCP draft was opened.".into());
+                return Err("The project changed since this draft was opened.".into());
             }
         }
         if let Some(original) = &self.original {
@@ -536,14 +554,14 @@ impl ScriptPanel {
         request: &str,
     ) -> Result<String, String> {
         self.sync_project(session);
-        self.clear_mcp_draft_if_stale(Some(session.stamp()));
+        self.clear_stale_draft(session.stamp());
         if self.mcp_draft.is_some()
             || self
                 .draft
                 .as_ref()
                 .is_some_and(|draft| draft.mcp_review.is_some())
         {
-            return Err("Review or discard the current MCP draft first.".into());
+            return Err("Review or discard the current draft first.".into());
         }
         let mut draft = if let Some(id) = id {
             let mut matches = entries(session.document())
@@ -566,6 +584,7 @@ impl ScriptPanel {
         draft.asset.source = source.into_source();
         let id = draft.asset.id.clone();
         self.mcp_draft = Some(McpDraft {
+            origin: DraftOrigin::Mcp,
             stamp: session.stamp(),
             draft,
             request: request.to_owned(),
@@ -581,14 +600,14 @@ impl ScriptPanel {
         request: &str,
     ) -> Result<String, String> {
         self.sync_project(session);
-        self.clear_mcp_draft_if_stale(Some(session.stamp()));
+        self.clear_stale_draft(session.stamp());
         if self.mcp_draft.is_some()
             || self
                 .draft
                 .as_ref()
                 .is_some_and(|draft| draft.mcp_review.is_some())
         {
-            return Err("Review or discard the current MCP draft first.".into());
+            return Err("Review or discard the current draft first.".into());
         }
         let name = ndms_scripts::validate_reviewable_tool_patch(patch)
             .map_err(|error| error.to_string())?;
@@ -612,6 +631,7 @@ impl ScriptPanel {
         draft.asset.source = patch.to_owned();
         let id = draft.asset.id.clone();
         self.mcp_draft = Some(McpDraft {
+            origin: DraftOrigin::Mcp,
             stamp: session.stamp(),
             draft,
             request: request.to_owned(),
@@ -619,14 +639,40 @@ impl ScriptPanel {
         Ok(id)
     }
 
-    pub(crate) fn clear_mcp_draft_if_stale(&mut self, stamp: Option<Stamp>) {
-        if self
-            .mcp_draft
-            .as_ref()
-            .is_some_and(|draft| Some(draft.stamp) != stamp)
+    pub(super) fn stage_script_draft(
+        &mut self,
+        session: &ProjectSession,
+        draft: ndms_scripts::ToolDraft,
+    ) -> Result<(), String> {
+        if draft.new
+            && entries(session.document())
+                .iter()
+                .any(|entry| entry["id"] == draft.id)
         {
-            self.mcp_draft = None;
+            return Err("The draft ID is already in use.".into());
         }
+        let target = (!draft.new).then_some(draft.id.as_str());
+        match draft.content {
+            ndms_scripts::DraftContent::JavaScript(source) => {
+                self.stage_mcp_javascript(session, target, source, &draft.request)?;
+            }
+            ndms_scripts::DraftContent::ToolPatch(patch) => {
+                self.stage_mcp_patch(session, target, &patch, &draft.request)?;
+            }
+        }
+        let staged = self.mcp_draft.as_mut().expect("draft staged for review");
+        staged.origin = DraftOrigin::Script;
+        staged.draft.asset.id = draft.id;
+        Ok(())
+    }
+
+    pub(crate) fn clear_stale_draft(&mut self, stamp: Stamp) {
+        self.mcp_draft.take_if(|draft| draft.stamp != stamp);
+    }
+
+    pub(crate) fn revoke_mcp_draft(&mut self) {
+        self.mcp_draft
+            .take_if(|draft| draft.origin == DraftOrigin::Mcp);
     }
 
     pub(crate) fn has_mcp_draft(&self, id: &str) -> bool {
@@ -658,19 +704,23 @@ impl ScriptPanel {
             let active_editor = self.draft.is_some();
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!(
-                    "MCP draft for {} · {}",
+                    "{} draft for {} · {}",
+                    draft.origin.label(),
                     super::display_source(&draft.draft.asset.name),
                     super::display_source(&draft.request)
                 ));
                 if ui
                     .add_enabled(!self.busy() && !active_editor, theme::quiet_button(label))
-                    .on_disabled_hover_text("Finish editing before opening the MCP draft.")
+                    .on_disabled_hover_text("Finish editing before opening this draft.")
                     .clicked()
                 {
                     *intent = Some(Intent::ReviewMcpDraft);
                 }
                 if ui
-                    .add_enabled(!self.busy(), theme::quiet_button("Discard MCP draft"))
+                    .add_enabled(
+                        !self.busy(),
+                        theme::quiet_button(format!("Discard {} draft", draft.origin.label())),
+                    )
                     .clicked()
                 {
                     *intent = Some(Intent::DiscardMcpDraft);
@@ -854,15 +904,20 @@ impl ScriptPanel {
             }
             Intent::ReviewMcpDraft => {
                 if self.draft.is_some() {
-                    return Err("Close the active editor before opening an MCP draft.".into());
+                    return Err("Close the active editor before opening a draft.".into());
                 }
-                self.clear_mcp_draft_if_stale(Some(session.stamp()));
+                self.clear_stale_draft(session.stamp());
                 let McpDraft {
+                    origin,
                     stamp,
                     mut draft,
                     request,
-                } = self.mcp_draft.take().ok_or("No current MCP draft.")?;
-                draft.mcp_review = Some(McpReview { stamp, request });
+                } = self.mcp_draft.take().ok_or("No current draft.")?;
+                draft.mcp_review = Some(McpReview {
+                    origin,
+                    stamp,
+                    request,
+                });
                 self.open_draft(draft);
             }
             Intent::DiscardMcpDraft => self.mcp_draft = None,

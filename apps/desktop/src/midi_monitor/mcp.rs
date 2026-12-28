@@ -217,7 +217,9 @@ impl Monitor {
                 let (uid, name, controller) = ports.iter_mut().find(|port| port.0 == *uid).ok_or(Unavailable)?;
                 if let Some(profile) = profile
                     && !matches!(profile.as_str(), "auto" | "none" | MIXER_ID)
-                    && profiles.explicit(profile).is_none_or(|profile| profile.protocol.is_some())
+                    && profiles.explicit(profile).is_none_or(|profile| {
+                        profile.protocol.is_some() || !profile.available_on(controller.verified_profile_port.as_ref())
+                    })
                 {
                     return Err(Unavailable);
                 }

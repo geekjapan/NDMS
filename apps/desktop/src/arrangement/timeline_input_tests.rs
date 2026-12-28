@@ -103,11 +103,11 @@ fn paints(output: &FullOutput, predicate: impl Fn(&Shape, Rect) -> bool) -> bool
         .any(|entry| any(&entry.shape, entry.clip_rect, &predicate))
 }
 
-fn assert_grid_line(output: &FullOutput, x: f32) {
+fn assert_grid_line(output: &FullOutput, x: f32, expected: Color32) {
     assert!(
         paints(output, |shape, clip| {
             matches!(shape, Shape::LineSegment { points: [top, bottom], stroke }
-                if (stroke.color == GRID || stroke.color == GRID.gamma_multiply(0.55))
+                if stroke.color == expected
                     && (top.x - x).abs() < 0.05 && (bottom.x - x).abs() < 0.05
                     && bottom.y - top.y > ROW && clip.x_range().contains(x))
         }),
@@ -117,22 +117,27 @@ fn assert_grid_line(output: &FullOutput, x: f32) {
 
 #[test]
 fn drag_across_meter_change_commits_to_the_grid_line_used_by_the_preview() {
-    for (zoom, before_line, after_line) in [(48., 7.5, 9.5), (6., 8., 11.)] {
+    for (zoom, before_line, before_color, after_line) in [
+        (48., 7.5, mix(CANVAS, GRID, 0.55), 9.5),
+        (6., 8., GRID, 11.),
+    ] {
         let mut ui = Harness::new(zoom);
         let initial = ui.frame(vec![]);
         let ruler = bounds(control(&initial, "Seek using time ruler").1);
         let x = |beat: f32| ruler.left() + beat * zoom as f32;
         let y = bounds(control(&initial, "Phrase").1).center().y;
         let point = |beat| pos2(x(beat), y);
-        assert_grid_line(&initial, x(before_line));
-        assert_grid_line(&initial, x(after_line));
+        assert_grid_line(&initial, x(before_line), before_color);
+        assert_grid_line(&initial, x(after_line), GRID);
         let stamp = ui.workspace().session.stamp();
         let press = point(3.);
         ui.frame(vec![Event::PointerMoved(press), pointer(press, true)]);
 
-        for (cursor_beat, snapped) in [(9.6, before_line), (11.6, after_line)] {
+        for (cursor_beat, snapped, color) in
+            [(9.6, before_line, before_color), (11.6, after_line, GRID)]
+        {
             let preview = ui.frame(vec![Event::PointerMoved(point(cursor_beat))]);
-            assert_grid_line(&preview, x(snapped));
+            assert_grid_line(&preview, x(snapped), color);
             assert!(
                 paints(&preview, |shape, clip| {
                     matches!(shape, Shape::Rect(rect)
@@ -150,7 +155,7 @@ fn drag_across_meter_change_commits_to_the_grid_line_used_by_the_preview() {
         assert_eq!(ui.authored_start(), f64::from(after_line));
         assert_eq!(ui.workspace().session.stamp().revision, stamp.revision + 1);
         let committed = ui.frame(vec![]);
-        assert_grid_line(&committed, x(after_line));
+        assert_grid_line(&committed, x(after_line), GRID);
         assert!(paints(&committed, |shape, clip| {
             matches!(shape, Shape::Rect(rect)
                 if (rect.rect.left() - x(after_line)).abs() < 0.05

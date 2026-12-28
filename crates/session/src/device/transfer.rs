@@ -17,9 +17,12 @@ use super::{
 /// Moving onto the key source would turn the sidechain into a self-connection.
 pub fn effect_uses_sidechain(track: &Value, stage: DeviceKind, slot: usize, source: usize) -> bool {
     let expected = Some(source as u64);
-    items(&track[field(stage)])
-        .get(slot)
-        .is_some_and(|row| row["sidechainSource"].as_u64() == expected)
+    let row = if stage == DeviceKind::Instrument {
+        (slot == 0).then_some(&track["instrument"])
+    } else {
+        items(&track[field(stage)]).get(slot)
+    };
+    row.is_some_and(|row| row["sidechainSource"].as_u64() == expected)
         || items(&track["nestedSidechains"]).iter().any(|row| {
             row["source"].as_u64() == expected
                 && row["host"]

@@ -5,7 +5,8 @@
 use std::ops::Range;
 
 use eframe::egui::{
-    self, Key, PointerButton, Rect, Sense, Stroke, Ui, WidgetInfo, WidgetType, pos2, vec2,
+    self, Key, PointerButton, Rect, Sense, Stroke, Ui, UiBuilder, WidgetInfo, WidgetType, pos2,
+    vec2,
 };
 use ndms_session::{
     ClipAdsr, ClipId, ClipWarp, ClipWarpMode, Command, Stamp, WarpMarker, audio_warp_editable,
@@ -21,6 +22,124 @@ use crate::edit_grid::{EditGrid, GridSettings, PhraseBars};
 use crate::song::{ClipContent, Waveform, array};
 use crate::theme::{AMBER, GRID, SUBTLE, WELL, WaveformStyle, color, secondary, track_color};
 use serde_json::Value;
+
+const MIN_BPM: f64 = 20.0;
+const MAX_BPM: f64 = 999.0;
+const BPM_STEP: f64 = 0.5;
+const BPM_TOLERANCE: f64 = 0.005;
+const SEGMENT_CHIP_MIN_WIDTH: f32 = 72.0;
+
+#[derive(Clone)]
+pub(super) struct Timing {
+    warp: ClipWarp,
+    play_window: [f64; 2],
+}
+
+impl Timing {
+    pub(super) fn read(
+        target: SelectedClip<'_>,
+        source: Range<f64>,
+        enabled: bool,
+    ) -> Option<Self> {
+        let warp = read_mapping(
+            target.data,
+            source,
+            target.clip.end - target.clip.start,
+            enabled,
+        )?;
+        let [start, end] = play_window(target.data, warp.beats);
+        let play_window = if number(&target.data["warpPlayEnd"], 0.0) > 0.0 {
+            [start, end]
+        } else {
+            [start, 0.0]
+        };
+        Some(Self { warp, play_window })
+    }
+
+    fn window(&self) -> [f64; 2] {
+        let [start, end] = self.play_window;
+        let window = ndms_session::warp_play_window(start, end, self.warp.beats);
+        [window.start, window.end]
+    }
+
+    fn bpm(&self, rate: f64) -> Option<f64> {
+        let [start, end] = self.window();
+        let source = |beat| {
+            let markers = &self.warp.markers;
+            let next = markers
+                .partition_point(|marker| marker.beat <= beat)
+                .clamp(1, markers.len() - 1);
+            interpolate_source(markers[next - 1], markers[next], beat)
+        };
+        let frames = source(end) - source(start);
+        let bpm = (end - start) * rate * 60.0 / frames;
+        (bpm.is_finite() && bpm > 0.0).then_some(bpm)
+    }
+
+    fn scale(&self, from: f64, to: f64) -> Option<Self> {
+        if (from - to).abs() < BPM_TOLERANCE {
+            return None;
+        }
+        let factor = to / from;
+        let mut next = self.clone();
+        for mark in &mut next.warp.markers {
+            mark.beat *= factor;
+        }
+        next.warp.beats *= factor;
+        next.play_window = next.play_window.map(|beat| beat * factor);
+        next.valid().then_some(next)
+    }
+
+    fn with_segment_bpm(&self, index: usize, bpm: f64, rate: f64) -> Option<Self> {
+        let pair = &self.warp.markers[index..=index + 1];
+        if !bpm.is_finite() || bpm <= 0.0 || (segment_bpm(pair, rate) - bpm).abs() < BPM_TOLERANCE {
+            return None;
+        }
+        let frames = pair[1].source_frame - pair[0].source_frame;
+        let beats = (bpm * frames / (60.0 * rate)).max(0.05);
+        let delta = beats - (pair[1].beat - pair[0].beat);
+        if delta == 0.0 {
+            return None;
+        }
+        let mut next = self.clone();
+        for mark in &mut next.warp.markers[index + 1..] {
+            mark.beat += delta;
+        }
+        next.warp.beats = next.warp.markers.last()?.beat;
+        let [start, end] = next.play_window;
+        let start = if start >= next.warp.beats { 0.0 } else { start };
+        let end = if end > next.warp.beats || end <= start {
+            0.0
+        } else {
+            end
+        };
+        next.play_window = [start, end];
+        next.valid().then_some(next)
+    }
+
+    fn valid(&self) -> bool {
+        let [start, end] = self.window();
+        self.warp.beats.is_finite()
+            && start < end
+            && self
+                .warp
+                .markers
+                .windows(2)
+                .all(|pair| pair[0].beat < pair[1].beat)
+    }
+
+    fn command(self, clip: ClipId) -> Command {
+        Command::SetAudioClipWarpWindow {
+            clip,
+            warp: self.warp,
+            play_window: self.play_window,
+        }
+    }
+}
+
+fn segment_bpm(pair: &[WarpMarker], rate: f64) -> f64 {
+    (pair[1].beat - pair[0].beat) * rate * 60.0 / (pair[1].source_frame - pair[0].source_frame)
+}
 
 const MODE_LABELS: [&str; 6] = [
     "Beats",
@@ -39,6 +158,11 @@ pub(super) struct MarkerDrag {
 
 enum MarkerEdit {
     Move(usize),
+    Tempo {
+        index: usize,
+        start_y: f32,
+        moved: bool,
+    },
     Erase {
         last: f32,
         indices: std::collections::BTreeSet<usize>,
@@ -48,31 +172,32 @@ enum MarkerEdit {
 pub(super) fn controls(
     ui: &mut Ui,
     target: SelectedClip<'_>,
+    wave: &Waveform,
     source: Range<f64>,
     out: &mut Vec<Command>,
-) -> Option<ClipWarp> {
+) -> Option<Timing> {
     let clip = target.id;
     let enabled = target.data["warpEnabled"].as_i64().unwrap_or(0) != 0;
     let editable = audio_warp_editable(target.data);
-    let mapping = read_mapping(
-        target.data,
-        source,
-        target.clip.end - target.clip.start,
-        enabled,
-    );
+    let mut timing = Timing::read(target, source.clone(), enabled);
+    let mut warp_toggled = false;
     let mode = ClipWarpMode::from_clip(target.data).ok();
     ui.horizontal_wrapped(|ui| {
         let mut warp = enabled;
         if ui
             .add_enabled(
-                editable && mode.is_some() && (enabled || mapping.is_some()),
+                editable && mode.is_some() && (enabled || timing.is_some()),
                 egui::Checkbox::new(&mut warp, "Warp"),
             )
             .changed()
         {
+            warp_toggled = true;
             out.push(Command::SetAudioClipWarp {
                 clip,
-                warp: if warp { mapping.clone() } else { None },
+                warp: timing
+                    .as_ref()
+                    .filter(|_| warp)
+                    .map(|timing| timing.warp.clone()),
             });
         }
         let mut selected = mode;
@@ -92,7 +217,157 @@ pub(super) fn controls(
             out.push(Command::SetAudioClipWarpMode { clip, mode: next });
         }
     });
-    if enabled { mapping } else { None }
+    let rate = f64::from(wave.sample_rate);
+    let current = timing
+        .as_ref()
+        .filter(|_| enabled)
+        .and_then(|timing| timing.bpm(rate));
+    ui.add_enabled_ui(
+        editable
+            && !warp_toggled
+            && mode.is_some()
+            && rate > 0.0
+            && (!enabled || current.is_some()),
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let authored = current.unwrap_or(0.0);
+                let stamp = target.session.stamp();
+                let label = ui.label(secondary("Tempo"));
+                let field = ui
+                    .push_id(
+                        ("source-bpm", target.id, stamp.generation, stamp.revision),
+                        |ui| source_bpm_field(ui, authored, label.id),
+                    )
+                    .inner;
+                let mut commit = field.0;
+                for (text, label, multiplier) in [
+                    ("÷2", "Halve recorded tempo", 0.5),
+                    ("×2", "Double recorded tempo", 2.0),
+                ] {
+                    let next = current
+                        .map(|bpm| bpm * multiplier)
+                        .filter(|bpm| (MIN_BPM..=MAX_BPM).contains(bpm));
+                    let button = ui
+                        .add_enabled(next.is_some(), egui::Button::new(text))
+                        .on_hover_text(label);
+                    ui.ctx()
+                        .accesskit_node_builder(button.id, |node| node.set_label(label));
+                    if button.clicked() {
+                        commit = next;
+                    }
+                }
+                if let Some(bpm) = commit {
+                    let edit = if let Some(current) = current {
+                        timing
+                            .as_ref()
+                            .and_then(|timing| timing.scale(current, bpm))
+                    } else {
+                        let beats = ((source.end - source.start) / rate * bpm / 60.0)
+                            .round()
+                            .max(1.0);
+                        Some(Timing {
+                            warp: ClipWarp {
+                                beats,
+                                markers: vec![
+                                    WarpMarker {
+                                        beat: 0.0,
+                                        source_frame: source.start,
+                                    },
+                                    WarpMarker {
+                                        beat: beats,
+                                        source_frame: source.end,
+                                    },
+                                ],
+                            },
+                            play_window: [0.0, 0.0],
+                        })
+                    };
+                    if let Some(edit) = edit {
+                        out.push(edit.command(clip));
+                    }
+                } else if let Some((bpm, current)) = field.1.zip(current)
+                    && let Some(preview) = timing
+                        .as_ref()
+                        .and_then(|timing| timing.scale(current, bpm))
+                {
+                    timing = Some(preview);
+                }
+            });
+        },
+    );
+    if enabled { timing } else { None }
+}
+
+fn source_bpm_field(ui: &mut Ui, authored: f64, label: egui::Id) -> (Option<f64>, Option<f64>) {
+    let id = ui.make_persistent_id("source-bpm-drag");
+    let draft: Option<(f64, egui::Pos2)> = ui.data(|data| data.get_temp(id));
+    let mut value = draft.map_or(authored, |(value, _)| value);
+    let response = ui
+        .add(
+            egui::DragValue::new(&mut value)
+                .speed(BPM_STEP)
+                .range(MIN_BPM..=MAX_BPM)
+                .clamp_existing_to_range(false)
+                .suffix(" BPM")
+                .custom_formatter(|bpm, _| {
+                    if bpm == 0.0 {
+                        "—".into()
+                    } else {
+                        format!("{bpm:.2}")
+                    }
+                })
+                .custom_parser(parse_bpm)
+                .update_while_editing(false),
+        )
+        .labelled_by(label)
+        .on_hover_text("Recorded tempo. Drag to adjust or click to enter BPM.");
+    let (canceled, keyboard_commit) = ui.input(|input| {
+        (
+            !input.focused || input.key_pressed(Key::Escape),
+            input.key_pressed(Key::Enter) || input.key_pressed(Key::Tab),
+        )
+    });
+    if canceled {
+        if response.dragged() {
+            ui.ctx().stop_dragging();
+        }
+        ui.data_mut(|data| data.remove::<(f64, egui::Pos2)>(id));
+        return (None, None);
+    }
+    if response.dragged()
+        && let Some(pointer) = response.interact_pointer_pos()
+    {
+        ui.data_mut(|data| data.insert_temp(id, (value, pointer)));
+        return (None, Some(value));
+    }
+    ui.data_mut(|data| data.remove::<(f64, egui::Pos2)>(id));
+    if response.drag_stopped_by(PointerButton::Primary)
+        && let Some((previous, pointer)) = draft
+        && let Some((released, modifiers)) = audio_view::primary_release(&response)
+    {
+        let delta = released - pointer;
+        let speed = if modifiers.shift_only() {
+            BPM_STEP / 10.0
+        } else {
+            BPM_STEP
+        };
+        value = (previous + f64::from(delta.x - delta.y) * speed).clamp(MIN_BPM, MAX_BPM);
+    }
+    let commit = response.drag_stopped_by(PointerButton::Primary)
+        || response.changed() && (!response.lost_focus() || keyboard_commit);
+    (
+        commit
+            .then_some(value)
+            .filter(|bpm| (MIN_BPM..=MAX_BPM).contains(bpm) && *bpm != authored),
+        None,
+    )
+}
+
+fn parse_bpm(text: &str) -> Option<f64> {
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|bpm| bpm.is_finite() && *bpm > 0.0)
 }
 
 pub(crate) fn read_mapping(
@@ -151,7 +426,7 @@ pub(super) fn waveform(
     ui: &mut Ui,
     target: SelectedClip<'_>,
     wave: &Waveform,
-    mut mapping: ClipWarp,
+    mut timing: Timing,
     position: f64,
     settings: &mut GridSettings,
     show_time: bool,
@@ -162,7 +437,7 @@ pub(super) fn waveform(
 ) {
     settings.control(
         ui,
-        f64::from(ui.available_width()) / mapping.beats,
+        f64::from(ui.available_width()) / timing.warp.beats,
         target
             .song
             .meter
@@ -193,7 +468,75 @@ pub(super) fn waveform(
         )
     });
     let stamp = target.session.stamp();
-    let editable = audio_warp_editable(target.data);
+    let editable = audio_warp_editable(target.data) && ClipWarpMode::from_clip(target.data).is_ok();
+    let (focused, escape, down, pressed, alt) = ui.input(|input| {
+        (
+            input.focused,
+            input.key_pressed(Key::Escape),
+            input.pointer.primary_down(),
+            input.pointer.primary_pressed(),
+            input.modifiers.alt,
+        )
+    });
+    let (adsr_drag, adsr_handles, value_preview) = adsr;
+    let release = audio_view::primary_release(&response);
+    let canceled = !focused
+        || escape
+        || envelope
+        || drag
+            .as_ref()
+            .is_some_and(|active| active.clip != target.id || active.stamp != stamp);
+    if canceled
+        || !editable
+        || adsr_handles
+            && drag
+                .as_ref()
+                .is_some_and(|active| matches!(active.edit, MarkerEdit::Tempo { .. }))
+    {
+        *drag = None;
+    }
+    let rate = f64::from(wave.sample_rate);
+    let segment_owns_pointer = if let Some(MarkerDrag {
+        edit:
+            MarkerEdit::Tempo {
+                index,
+                start_y,
+                moved,
+            },
+        ..
+    }) = drag
+    {
+        let pointer = release.map(|(pos, _)| pos).or_else(|| {
+            let pointer = ui.input(|input| input.pointer.interact_pos())?;
+            Some(
+                ui.ctx()
+                    .layer_transform_from_global(response.layer_id)
+                    .map_or(pointer, |transform| transform * pointer),
+            )
+        });
+        if let Some(pointer) = pointer {
+            let dy = *start_y - pointer.y;
+            *moved |= dy.abs() >= 2.0;
+            if *moved {
+                let bpm = segment_bpm(&timing.warp.markers[*index..=*index + 1], rate);
+                let bpm = (bpm + f64::from(dy) * BPM_STEP).clamp(MIN_BPM, MAX_BPM);
+                if let Some(next) = timing.with_segment_bpm(*index, bpm, rate) {
+                    if release.is_some() {
+                        out.push(next.clone().command(target.id));
+                    }
+                    timing = next;
+                }
+            }
+        }
+        if !down || release.is_some() {
+            *drag = None;
+        }
+        true
+    } else {
+        false
+    };
+    let [begin, end] = timing.window();
+    let mapping = &mut timing.warp;
     let ClipContent::Audio { reverse, gain, .. } = target.clip.content else {
         return;
     };
@@ -201,7 +544,6 @@ pub(super) fn waveform(
     let mirror = |beat| if reverse { total - beat } else { beat };
     let screen_x = |played: f64| rect.left() + rect.width() * (played / total) as f32;
     let x = |content| screen_x(mirror(content));
-    let [begin, end] = play_window(target.data, total);
     let played_start = if reverse { total - end } else { begin };
     let length = end - begin;
     let frame = audio_view::AdsrFrame {
@@ -217,7 +559,6 @@ pub(super) fn waveform(
         ),
         length,
     };
-    let (adsr_drag, adsr_handles, value_preview) = adsr;
     let edit = edit_waveform_adsr(
         &response,
         adsr_drag,
@@ -233,15 +574,6 @@ pub(super) fn waveform(
     };
     let mut moved = None;
     let mut commit = false;
-    let (focused, escape, down, pressed, alt) = ui.input(|input| {
-        (
-            input.focused,
-            input.key_pressed(Key::Escape),
-            input.pointer.primary_down(),
-            input.pointer.primary_pressed(),
-            input.modifiers.alt,
-        )
-    });
     let played_at = |px: f32| f64::from((px - rect.left()) / rect.width()) * total;
     let snap = |beat| {
         if alt {
@@ -259,17 +591,10 @@ pub(super) fn waveform(
             .min_by(|(_, a), (_, b)| a.total_cmp(b))
             .map(|(index, _)| index)
     };
-    let release = audio_view::primary_release(&response);
-    if edit.owns_pointer
-        || !focused
-        || escape
-        || envelope
-        || drag
-            .as_ref()
-            .is_some_and(|active| active.clip != target.id || active.stamp != stamp)
-    {
+    if edit.owns_pointer || canceled {
         *drag = None;
-    } else if tool == Tool::Split
+    } else if !segment_owns_pointer
+        && tool == Tool::Split
         && response.clicked()
         && let Some(pointer) = response.interact_pointer_pos()
         && pointer.y >= rect.top() + super::TIME_HEADER
@@ -277,7 +602,7 @@ pub(super) fn waveform(
         response.request_focus();
         let at = snap(played_at(pointer.x) - played_start);
         audio_tools::split(target, target.clip.start + at, out);
-    } else if editable {
+    } else if editable && !segment_owns_pointer {
         if response.clicked_by(PointerButton::Primary) {
             response.request_focus();
         }
@@ -354,6 +679,7 @@ pub(super) fn waveform(
                         commit = release.is_some();
                     }
                 }
+                MarkerEdit::Tempo { .. } => unreachable!("tempo gesture handled above"),
                 MarkerEdit::Erase { last, indices } => {
                     let low = last.min(pointer.x) - 7.0;
                     let high = last.max(pointer.x) + 7.0;
@@ -375,8 +701,6 @@ pub(super) fn waveform(
         if !down || release.is_some() {
             *drag = None;
         }
-    } else {
-        *drag = None;
     }
 
     let painter = ui.painter().with_clip_rect(rect);
@@ -443,6 +767,94 @@ pub(super) fn waveform(
         };
         painter.vline(x(mark.beat), rect.y_range(), Stroke::new(1.0, color));
     }
+    if !envelope && !adsr_handles && rate > 0.0 {
+        let stamp = target.session.stamp();
+        let mapping = &timing.warp;
+        let segments = mapping.markers.len() - 1;
+        for screen_index in 0..segments {
+            let index = if reverse {
+                segments - 1 - screen_index
+            } else {
+                screen_index
+            };
+            let pair = &mapping.markers[index..=index + 1];
+            let (a, b) = (x(pair[0].beat), x(pair[1].beat));
+            if (b - a).abs() < SEGMENT_CHIP_MIN_WIDTH {
+                continue;
+            }
+            let bpm = segment_bpm(pair, rate);
+            if !bpm.is_finite() {
+                continue;
+            }
+            let size = vec2(68.0, ui.spacing().interact_size.y);
+            let bounds = Rect::from_center_size(
+                pos2(
+                    (a + b) / 2.0,
+                    rect.top() + super::TIME_HEADER + 2.0 + size.y / 2.0,
+                ),
+                size,
+            );
+            let builder = UiBuilder::new()
+                .id_salt((
+                    "segment-bpm",
+                    target.id,
+                    stamp.generation,
+                    stamp.revision,
+                    index,
+                ))
+                .max_rect(bounds);
+            let mut chip = ui.new_child(if editable {
+                builder
+            } else {
+                builder.disabled()
+            });
+            chip.set_clip_rect(bounds.intersect(ui.clip_rect()));
+            chip.spacing_mut().interact_size.x = size.x;
+            let mut value = bpm;
+            let response = chip
+                .add(
+                    egui::DragValue::new(&mut value)
+                        .speed(0.0)
+                        .fixed_decimals(2)
+                        .custom_parser(parse_bpm)
+                        .update_while_editing(false),
+                )
+                .on_hover_cursor(egui::CursorIcon::ResizeVertical)
+                .on_hover_text("Segment BPM. Drag up or down to adjust, or click to enter BPM.");
+            let label = format!("Warp segment {} BPM", index + 1);
+            ui.ctx()
+                .accesskit_node_builder(response.id, |node| node.set_label(label));
+            if canceled || !editable || edit.owns_pointer || commit {
+                continue;
+            }
+            if pressed
+                && response.is_pointer_button_down_on()
+                && let Some(pointer) = response.interact_pointer_pos()
+            {
+                *drag = Some(MarkerDrag {
+                    clip: target.id,
+                    stamp,
+                    edit: MarkerEdit::Tempo {
+                        index,
+                        start_y: pointer.y,
+                        moved: false,
+                    },
+                });
+            }
+            if !segment_owns_pointer
+                && !response.dragged()
+                && !response.drag_stopped()
+                && response.changed()
+                && (!response.lost_focus()
+                    || chip.input(|input| {
+                        input.key_pressed(Key::Enter) || input.key_pressed(Key::Tab)
+                    }))
+                && let Some(next) = timing.with_segment_bpm(index, value, rate)
+            {
+                out.push(next.command(target.id));
+            }
+        }
+    }
     if envelope {
         let frame = audio_tools::Frame {
             rect: Rect::from_min_max(
@@ -459,19 +871,20 @@ pub(super) fn waveform(
     if commit {
         out.push(Command::SetAudioClipWarp {
             clip: target.id,
-            warp: Some(mapping),
+            warp: Some(timing.warp),
         });
     }
 }
 
 pub(crate) fn play_window(clip: &Value, total: f64) -> [f64; 2] {
-    let end = number(&clip["warpPlayEnd"], 0.0);
-    if end <= 0.0 {
-        return [0.0, total];
-    }
-    let minimum = total.min(1e-4);
-    let begin = number(&clip["warpPlayStart"], 0.0).clamp(0.0, total - minimum);
-    [begin, end.clamp((begin + minimum).min(total), total)]
+    let authored_end = &clip["warpPlayEnd"];
+    let end = if authored_end.is_null() {
+        0.0
+    } else {
+        number(authored_end, -1.0)
+    };
+    let window = ndms_session::warp_play_window(number(&clip["warpPlayStart"], 0.0), end, total);
+    [window.start, window.end]
 }
 
 pub(crate) fn source_at(markers: &[WarpMarker], beat: f64) -> f64 {
@@ -483,6 +896,10 @@ pub(crate) fn source_at(markers: &[WarpMarker], beat: f64) -> f64 {
     let Some(b) = markers.get(next) else {
         return a.source_frame;
     };
+    interpolate_source(a, *b, beat)
+}
+
+fn interpolate_source(a: WarpMarker, b: WarpMarker, beat: f64) -> f64 {
     let progress = (beat - a.beat) / (b.beat - a.beat);
     a.source_frame + progress * (b.source_frame - a.source_frame)
 }
@@ -498,6 +915,387 @@ mod tests {
     use crate::arrangement::Selection;
     use crate::editor::Editor;
     use crate::song::{Assets, Song};
+
+    #[test]
+    fn recorded_and_segment_bpm_edit_the_reversed_waveform_and_undo() {
+        use egui::accesskit::{Action, ActionData, ActionRequest, Node, Role};
+
+        const SAMPLE: &str = "samples/pulse.wav";
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("tempo.nota");
+        std::fs::create_dir_all(bundle.join("samples")).unwrap();
+        let mut frames = vec![[0.0; 2]; 72_000];
+        frames[18_000] = [0.6, 0.3];
+        let audio = ndms_media::Audio {
+            sample_rate: 48_000,
+            frames,
+        };
+        audio.write_wav(&bundle.join(SAMPLE)).unwrap();
+        let mut manifest = ProjectDocument::new().manifest().clone();
+        manifest["tracks"] = json!([{"type":0,"audioClips":[
+            {"sample":SAMPLE,"startBeat":0,"lengthFrames":72000,"reversed":true,
+                "warpEnabled":1,"warpMode":5,"warpBeats":4.5,"warpPlayStart":0.75,"warpPlayEnd":3.0,
+                "warpMarkers":[{"src":0.0,"beat":0.0},{"src":36000.0,"beat":1.5},{"src":72000.0,"beat":4.5}]},
+            {"sample":SAMPLE,"startBeat":8,"sourceOffsetFrames":12000,"lengthFrames":48000},
+            {"sample":SAMPLE,"startBeat":16,"lengthFrames":72000,"warpEnabled":1,"warpMode":5,"warpBeats":4,
+                "warpMarkers":[{"src":0,"beat":0},{"src":72000,"beat":4}],
+                "adsr":{"attack":2.0,"decay":0.5,"sustain":0.5,"release":0.25}},
+            {"sample":SAMPLE,"startBeat":24,"lengthFrames":48000,"warpEnabled":1,"warpMode":5,"warpBeats":1,
+                "warpPlayStart":0.75,"warpPlayEnd":0.9,"warpMarkers":[{"src":0,"beat":0},{"src":48000,"beat":1}]}
+        ]}]);
+        std::fs::write(
+            bundle.join("project.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let mut session = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+        let track = session.track_id(0).unwrap();
+        let mut assets = Assets::empty(false);
+        assets.waveforms.insert(
+            SAMPLE.into(),
+            Ok(std::sync::Arc::new(Waveform::from_audio(audio))),
+        );
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        crate::theme::install(&ctx);
+        let mut editor = Editor::default();
+        let mut frame = |session: &ProjectSession, clip, events| {
+            let song = Song::read(session, &assets);
+            let mut edits = Vec::new();
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(760.0, 360.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        edits = editor.show(
+                            ui,
+                            session,
+                            &song,
+                            &assets,
+                            Some(Selection {
+                                track,
+                                clip: Some(clip),
+                            }),
+                            0.0,
+                        );
+                    });
+                },
+            );
+            (
+                output.platform_output.accesskit_update.unwrap().nodes,
+                edits,
+            )
+        };
+        let named = |nodes: &[(egui::accesskit::NodeId, Node)], label| {
+            nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label))
+                .cloned()
+                .unwrap_or_else(|| panic!("Missing accessible control {label}"))
+        };
+        let source_field = |nodes: &[(egui::accesskit::NodeId, Node)]| {
+            let label = nodes
+                .iter()
+                .find(|(_, node)| node.role() == Role::Label && node.value() == Some("Tempo"))
+                .unwrap()
+                .0;
+            nodes
+                .iter()
+                .find(|(_, node)| node.labelled_by().contains(&label))
+                .unwrap()
+                .1
+                .clone()
+        };
+        let center = |node: &Node| {
+            let bounds = node.bounds().unwrap();
+            pos2(
+                ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                ((bounds.y0 + bounds.y1) / 2.0) as f32,
+            )
+        };
+        let click = |target| {
+            Event::AccessKitActionRequest(ActionRequest {
+                target,
+                action: Action::Click,
+                data: None,
+            })
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        let key = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+
+        let (nodes, _) = frame(&session, 0, vec![]);
+        let warp_panel = nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Warp") && node.supports_action(Action::Click))
+            .unwrap()
+            .0;
+        assert!(frame(&session, 0, vec![click(warp_panel)]).1.is_empty());
+        let (nodes, _) = frame(&session, 0, vec![]);
+        let (_, first) = named(&nodes, "Warp segment 1 BPM");
+        let (_, second) = named(&nodes, "Warp segment 2 BPM");
+        assert_eq!(
+            (first.numeric_value(), second.numeric_value()),
+            (Some(120.0), Some(240.0))
+        );
+        assert_eq!(source_field(&nodes).numeric_value(), Some(180.0));
+        assert!(center(&first).x > center(&second).x);
+
+        let origin = center(&first);
+        let destination = origin + vec2(12.0, -40.0);
+        let initial = session.document().manifest().clone();
+        assert!(
+            frame(
+                &session,
+                0,
+                vec![Event::PointerMoved(origin), button(origin, true)]
+            )
+            .1
+            .is_empty()
+        );
+        let (preview, edits) = frame(&session, 0, vec![Event::PointerMoved(destination)]);
+        assert!(edits.is_empty());
+        assert_eq!(
+            named(&preview, "Warp segment 1 BPM").1.numeric_value(),
+            Some(140.0)
+        );
+        let (restored, edits) = frame(&session, 0, vec![key(Key::Escape)]);
+        assert!(edits.is_empty());
+        assert_eq!(
+            named(&restored, "Warp segment 1 BPM").1.numeric_value(),
+            Some(120.0)
+        );
+        assert!(
+            frame(&session, 0, vec![button(destination, false)])
+                .1
+                .is_empty()
+        );
+        assert_eq!(session.document().manifest(), &initial);
+
+        assert!(
+            frame(
+                &session,
+                0,
+                vec![Event::PointerMoved(origin), button(origin, true)]
+            )
+            .1
+            .is_empty()
+        );
+        assert!(
+            frame(&session, 0, vec![Event::PointerMoved(destination)])
+                .1
+                .is_empty()
+        );
+        let (_, edits) = frame(&session, 0, vec![button(destination, false)]);
+        assert_eq!(edits.len(), 1);
+        session.apply(session.stamp(), &edits).unwrap();
+        let changed = &session.document().manifest()["tracks"][0]["audioClips"][0];
+        assert_eq!(
+            changed["warpMarkers"],
+            json!([
+                {"src":0.0,"beat":0.0},{"src":36000.0,"beat":1.75},{"src":72000.0,"beat":4.75}
+            ])
+        );
+        assert_eq!(changed["warpPlayStart"], 0.75);
+        assert_eq!(changed["warpPlayEnd"], 3.0);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &initial);
+
+        let (nodes, _) = frame(&session, 0, vec![]);
+        let field = center(&source_field(&nodes));
+        let recorded_destination = field + vec2(30.0, 0.0);
+        assert!(
+            frame(
+                &session,
+                0,
+                vec![Event::PointerMoved(field), button(field, true)]
+            )
+            .1
+            .is_empty()
+        );
+        let (preview, edits) = frame(&session, 0, vec![Event::PointerMoved(recorded_destination)]);
+        assert!(edits.is_empty());
+        assert!(
+            named(&preview, "Warp segment 1 BPM")
+                .1
+                .numeric_value()
+                .unwrap()
+                > 120.0
+        );
+        assert!(frame(&session, 0, vec![key(Key::Escape)]).1.is_empty());
+        assert!(
+            frame(&session, 0, vec![button(recorded_destination, false)])
+                .1
+                .is_empty()
+        );
+        assert_eq!(session.document().manifest(), &initial);
+
+        let (nodes, _) = frame(&session, 0, vec![]);
+        let halve = named(&nodes, "Halve recorded tempo").0;
+        let (_, edits) = frame(&session, 0, vec![click(halve)]);
+        assert_eq!(edits.len(), 1);
+        session.apply(session.stamp(), &edits).unwrap();
+        let changed = &session.document().manifest()["tracks"][0]["audioClips"][0];
+        assert_eq!(
+            changed["warpMarkers"],
+            json!([
+                {"src":0.0,"beat":0.0},{"src":36000.0,"beat":0.75},{"src":72000.0,"beat":2.25}
+            ])
+        );
+        assert_eq!(changed["warpPlayStart"], 0.375);
+        assert_eq!(changed["warpPlayEnd"], 1.5);
+        let (nodes, _) = frame(&session, 0, vec![]);
+        assert_eq!(source_field(&nodes).numeric_value(), Some(90.0));
+        let double = named(&nodes, "Double recorded tempo").0;
+        let (_, edits) = frame(&session, 0, vec![click(double)]);
+        assert_eq!(edits.len(), 1);
+        session.apply(session.stamp(), &edits).unwrap();
+        assert_eq!(session.document().manifest(), &initial);
+        session.undo(session.stamp()).unwrap();
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &initial);
+
+        let (nodes, _) = frame(&session, 0, vec![]);
+        let segment = named(&nodes, "Warp segment 2 BPM").0;
+        let set_bpm = |target, bpm| {
+            Event::AccessKitActionRequest(ActionRequest {
+                target,
+                action: Action::SetValue,
+                data: Some(ActionData::NumericValue(bpm)),
+            })
+        };
+        let (_, edits) = frame(&session, 0, vec![set_bpm(segment, 80.0)]);
+        assert_eq!(edits.len(), 1);
+        session.apply(session.stamp(), &edits).unwrap();
+        let changed = &session.document().manifest()["tracks"][0]["audioClips"][0];
+        assert_eq!(changed["warpBeats"], 2.5);
+        assert_eq!(changed["warpPlayStart"], 0.75);
+        assert_eq!(changed["warpPlayEnd"], 0.0);
+        assert_eq!(
+            ndms_session::warped_audio_length(changed, None).unwrap(),
+            1.75
+        );
+
+        let (nodes, _) = frame(&session, 0, vec![]);
+        let segment = named(&nodes, "Warp segment 2 BPM").0;
+        let (_, edits) = frame(&session, 0, vec![set_bpm(segment, 240.0)]);
+        assert_eq!(edits.len(), 1);
+        session.apply(session.stamp(), &edits).unwrap();
+        let changed = &session.document().manifest()["tracks"][0]["audioClips"][0];
+        assert_eq!(changed["warpBeats"], 4.5);
+        assert_eq!(changed["warpPlayStart"], 0.75);
+        assert_eq!(changed["warpPlayEnd"], 0.0);
+        assert_eq!(
+            ndms_session::warped_audio_length(changed, None).unwrap(),
+            3.75
+        );
+
+        let (nodes, _) = frame(&session, 0, vec![]);
+        assert_eq!(source_field(&nodes).numeric_value(), Some(200.0));
+        let halve = named(&nodes, "Halve recorded tempo").0;
+        let (_, edits) = frame(&session, 0, vec![click(halve)]);
+        assert_eq!(edits.len(), 1);
+        session.apply(session.stamp(), &edits).unwrap();
+        let changed = &session.document().manifest()["tracks"][0]["audioClips"][0];
+        assert_eq!(changed["warpBeats"], 2.25);
+        assert_eq!(changed["warpPlayStart"], 0.375);
+        assert_eq!(changed["warpPlayEnd"], 0.0);
+        for _ in 0..3 {
+            session.undo(session.stamp()).unwrap();
+        }
+        assert_eq!(session.document().manifest(), &initial);
+
+        let (nodes, _) = frame(&session, 1, vec![]);
+        let field = center(&source_field(&nodes));
+        assert!(named(&nodes, "Halve recorded tempo").1.is_disabled());
+        assert!(
+            frame(
+                &session,
+                1,
+                vec![Event::PointerMoved(field), button(field, true)]
+            )
+            .1
+            .is_empty()
+        );
+        assert!(frame(&session, 1, vec![button(field, false)]).1.is_empty());
+        let (_, edits) = frame(&session, 1, vec![Event::Text("90".into()), key(Key::Enter)]);
+        assert_eq!(edits.len(), 1);
+        session.apply(session.stamp(), &edits).unwrap();
+        let changed = &session.document().manifest()["tracks"][0]["audioClips"][1];
+        assert_eq!(changed["warpEnabled"], 1);
+        assert_eq!(
+            changed["warpMarkers"],
+            json!([{"src":12000.0,"beat":0.0},{"src":60000.0,"beat":2.0}])
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &initial);
+
+        let (nodes, _) = frame(&session, 3, vec![]);
+        let segment = named(&nodes, "Warp segment 1 BPM").0;
+        let (_, edits) = frame(&session, 3, vec![set_bpm(segment, 45.00006)]);
+        assert_eq!(edits.len(), 1);
+        session.apply(session.stamp(), &edits).unwrap();
+        let changed = &session.document().manifest()["tracks"][0]["audioClips"][3];
+        let total = changed["warpBeats"].as_f64().unwrap();
+        assert!(total > 0.75 && total < 0.75001);
+        assert_eq!(changed["warpPlayStart"], total - 1e-4);
+        assert_eq!(changed["warpPlayEnd"], 0.0);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &initial);
+
+        let (nodes, _) = frame(&session, 2, vec![]);
+        let adsr_panel = nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("ADSR") && node.supports_action(Action::Click))
+            .unwrap()
+            .0;
+        assert!(frame(&session, 2, vec![click(adsr_panel)]).1.is_empty());
+        let (nodes, _) = frame(&session, 2, vec![]);
+        let (_, waveform) = named(&nodes, "Warp waveform");
+        let start = pos2(
+            center(&waveform).x,
+            waveform.bounds().unwrap().y0 as f32 + crate::editor::TIME_HEADER + 5.0,
+        );
+        let destination = start + vec2(40.0, -10.0);
+        assert!(
+            frame(
+                &session,
+                2,
+                vec![Event::PointerMoved(start), button(start, true)]
+            )
+            .1
+            .is_empty()
+        );
+        assert!(
+            frame(&session, 2, vec![Event::PointerMoved(destination)])
+                .1
+                .is_empty()
+        );
+        let (_, edits) = frame(&session, 2, vec![button(destination, false)]);
+        let [Command::SetAudioClipAdsr { clip, adsr }] = edits.as_slice() else {
+            panic!("Expected only the attack edit, got {edits:?}");
+        };
+        assert_eq!(*clip, session.clip_id(track, ClipKind::Audio, 2).unwrap());
+        assert!(adsr.attack > 2.0);
+        session.apply(session.stamp(), &edits).unwrap();
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["audioClips"][2]["warpMarkers"],
+            initial["tracks"][0]["audioClips"][2]["warpMarkers"]
+        );
+    }
 
     #[test]
     fn moving_markers_keeps_source_frames_and_each_selected_warp_mode() {

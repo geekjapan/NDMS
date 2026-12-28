@@ -200,7 +200,9 @@ impl Presentation {
             hub.set_controls_with_displays(stamp, tracks, displays);
             self.controls = Some(stamp);
         }
-        hub.set_display_readbacks(stamp, display_readbacks(hub, session, playback));
+        let elapsed =
+            Duration::try_from_secs_f64(ctx.input(|input| input.time)).unwrap_or_default();
+        hub.set_display_readbacks(stamp, display_readbacks(hub, session, playback, elapsed));
         let appearance = Appearance::from_settings(settings, ctx);
         let appearance_changed = self
             .packets
@@ -906,22 +908,26 @@ fn display_readbacks(
     hub: &RemoteHub,
     session: &ProjectSession,
     playback: &Playback,
+    elapsed: Duration,
 ) -> BTreeMap<DeviceId, DisplayReadback> {
     let watched = hub.watched_displays(session.stamp());
     if watched.is_empty() {
         return BTreeMap::new();
     }
-    let Some(meters) = playback.device_meters(session) else {
-        return BTreeMap::new();
-    };
+    let meters = playback.device_meters(session);
     watched
         .into_iter()
         .filter_map(|(track, device, display)| {
             let slot =
                 |kind| (0..32).find(|&index| session.device_id(track, kind, index) == Some(device));
             let reading = match display {
+                // Nota animates the preview from UI time, including when audio is idle.
+                DisplayDevice::Audio("forge") => DisplayReadback::ForgeElapsed(elapsed),
                 DisplayDevice::Audio("compressor") => {
-                    let (_, observer) = meters.effect(session, track, slot(DeviceKind::Audio)?)?;
+                    let (_, observer) =
+                        meters
+                            .as_ref()?
+                            .effect(session, track, slot(DeviceKind::Audio)?)?;
                     let reduction = observer.gain_reduction_db();
                     if reduction <= 0.0 || !reduction.is_finite() {
                         return None;
@@ -929,14 +935,20 @@ fn display_readbacks(
                     DisplayReadback::GainReduction(reduction.round() as u8)
                 }
                 DisplayDevice::Audio("reverb") => {
-                    let (_, observer) = meters.effect(session, track, slot(DeviceKind::Audio)?)?;
+                    let (_, observer) =
+                        meters
+                            .as_ref()?
+                            .effect(session, track, slot(DeviceKind::Audio)?)?;
                     const WET_END: usize = 11 + 2 * 1536;
                     let mut scope = [0.0; WET_END];
                     let count = observer.read_scope(&mut scope);
                     DisplayReadback::ReverbTail(measured_tail(&scope[..count])?)
                 }
                 DisplayDevice::Midi(_) => {
-                    let observer = meters.midi_effect(session, track, slot(DeviceKind::Midi)?)?;
+                    let observer =
+                        meters
+                            .as_ref()?
+                            .midi_effect(session, track, slot(DeviceKind::Midi)?)?;
                     let midi = |pitch| u8::try_from(pitch).ok().filter(|pitch| *pitch <= 127);
                     let (input, output) = (midi(observer.last_in()), midi(observer.last_out()));
                     if input.is_none() && output.is_none() {
@@ -1546,6 +1558,40 @@ mod tests {
         assert_ne!(unshifted, shifted);
         assert_eq!(shifted, f0808_display(&post, 1));
         assert_eq!(f0808_display(&enabled, 0), f0808_display(&disabled, 0));
+    }
+
+    #[test]
+    fn f0808_forge_main_curve_tracks_lfo_rate_depth_and_phase() {
+        let render = |amount, depth, rate, millis, page| {
+            let session = f0808_audio(
+                17,
+                &[("Amount", amount), ("LFO Drive", depth), ("LFO Rate", rate)],
+            );
+            let hub = RemoteHub::new();
+            let track = session.track_id(0).unwrap();
+            let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+            let stamp = session.stamp();
+            let (tracks, displays) = device_controls(&session);
+            hub.set_controls_with_displays(stamp, tracks, displays);
+            hub.set_display_readbacks(
+                stamp,
+                BTreeMap::from([(
+                    device,
+                    DisplayReadback::ForgeElapsed(Duration::from_millis(millis)),
+                )]),
+            );
+            hub.render_display(track, 0, page).unwrap()["f"].clone()
+        };
+        let neutral = render(0.1, 1.0, 0.5, 0, 0);
+        let positive = render(0.1, 1.0, 0.5, 250, 0);
+        let negative = render(0.1, 1.0, 0.5, 750, 0);
+        assert_ne!(neutral, positive);
+        assert_ne!(neutral, negative);
+        assert_eq!(positive, render(0.2, 0.0, 0.5, 0, 0));
+        assert_eq!(negative, render(0.0, 0.0, 0.5, 0, 0));
+        assert_eq!(neutral, render(0.1, 0.0, 0.5, 250, 0));
+        assert_eq!(neutral, render(0.1, 1.0, 1.0, 250, 0));
+        assert_eq!(render(0.1, 1.0, 0.5, 0, 1), render(0.1, 1.0, 0.5, 250, 1));
     }
 
     fn f0808_set_instrument(session: &mut ProjectSession, instrument: i32, name: &str, value: f64) {

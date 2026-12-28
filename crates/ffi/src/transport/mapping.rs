@@ -258,18 +258,18 @@ fn clip_end_seconds(engine: &Engine, clip: &Value, beat: f64, seconds: f64) -> O
             })
             .or_else(|| clip["warpBeats"].as_f64())
             .filter(|&beats| beats > 0.0)?;
-        let (first, last) = if let Some(end) = clip["warpPlayEnd"].as_f64().filter(|&end| end > 0.0)
-        {
-            let minimum = length.min(1e-4);
-            let first = clip["warpPlayStart"]
-                .as_f64()
-                .unwrap_or(0.0)
-                .clamp(0.0, length - minimum);
-            (first, end.clamp((first + minimum).min(length), length))
+        let authored_end = &clip["warpPlayEnd"];
+        let end = if authored_end.is_null() {
+            0.0
         } else {
-            (0.0, length)
+            authored_end.as_f64().unwrap_or(-1.0)
         };
-        return Some(engine.seconds_at_beat(beat + last - first));
+        let window = ndms_session::warp_play_window(
+            clip["warpPlayStart"].as_f64().unwrap_or(0.0),
+            end,
+            length,
+        );
+        return Some(engine.seconds_at_beat(beat + window.end - window.start));
     }
     let sample = engine.sample_by_path(Path::new(clip["sample"].as_str()?))?;
     let offset = clip["sourceOffsetFrames"].as_f64().unwrap_or(0.0).max(0.0);
@@ -446,6 +446,29 @@ pub unsafe extern "C" fn nota_tempo_mapping_points(
         }
         count as i32
     })
+}
+
+#[test]
+fn tempo_mapping_clip_end_keeps_the_implicit_warp_tail() {
+    let engine = Engine::new();
+    let mut clip = json!({
+        "warpEnabled": 1,
+        "warpBeats": 4.0,
+        "warpPlayStart": 1.0,
+        "warpMarkers": [{"src": 0, "beat": 0}, {"src": 500, "beat": 5}]
+    });
+    let clip_end = |clip: &Value| clip_end_seconds(&engine, clip, 2.0, 1.0);
+    assert_eq!(clip_end(&clip), Some(engine.seconds_at_beat(6.0)));
+    clip["warpPlayEnd"] = json!(0.0);
+    assert_eq!(clip_end(&clip), Some(engine.seconds_at_beat(6.0)));
+    clip["warpPlayEnd"] = json!(4.0);
+    assert_eq!(clip_end(&clip), Some(engine.seconds_at_beat(5.0)));
+    clip["warpPlayEnd"] = json!(0.0);
+    clip["warpPlayStart"] = json!(5.0);
+    assert_eq!(clip_end(&clip), Some(engine.seconds_at_beat(7.0)));
+    clip["warpPlayStart"] = json!(1.0);
+    clip["warpPlayEnd"] = json!("invalid");
+    assert_eq!(clip_end(&clip), Some(engine.seconds_at_beat(7.0)));
 }
 
 #[test]

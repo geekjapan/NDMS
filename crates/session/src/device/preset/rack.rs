@@ -2,21 +2,29 @@
 // Rack preset semantics adapted from Nota DAW PresetService.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::{collections::BTreeMap, fs::File, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    fs::File,
+    path::Path,
+    sync::Arc,
+};
 
+use ndms_custom::SavedState;
 use ndms_instruments::{
     MOSAIC_SAMPLE_PREFIX, mosaic_program_summary, mosaic_program_text, with_mosaic_program,
 };
 use ndms_media::Audio;
 use ndms_plugins::{PluginId, PluginState};
 use ndms_project::{MAX_STATE_BYTES, PreparedAudio, ProjectDocument, RackGrainAddress};
-use ndms_racks::{Payload, RackKind, RackState, links};
+use ndms_racks::{Child, Payload, RackKind, RackState, links};
 use serde_json::{Value, json};
 
 use crate::{DeviceKind, ProjectSession, SessionError, TrackId, TrackKind};
 use crate::{device, edit::Candidate, identity::DevicePosition, rack_edit};
 
 use super::PresetTarget;
+
+mod custom;
 
 const UNSUPPORTED: SessionError = SessionError::InvalidEdit("expected a built-in rack");
 const EXTERNAL_MOSAIC: SessionError =
@@ -28,6 +36,7 @@ const NONPORTABLE: SessionError = SessionError::InvalidEdit("rack contains unsup
 pub struct RackPreset {
     pub state: Vec<u8>,
     pub samples: Vec<Vec<u8>>,
+    pub custom_sources: BTreeMap<String, String>,
     pub bypassed: bool,
 }
 
@@ -60,12 +69,23 @@ pub fn capture_rack(
     let builtin = device::code(node, kind)?;
     rack_kind(kind, builtin).ok_or(UNSUPPORTED)?;
     let mut state = rack_edit::read_at(document, node, position)?;
-    make_portable(&mut state)?;
+    let mut custom_sources = BTreeMap::new();
+    let mut remaining = MAX_STATE_BYTES;
+    make_portable(&mut state, &mut |saved| {
+        let digest = custom::fingerprint(saved);
+        if let Entry::Vacant(slot) = custom_sources.entry(digest) {
+            let source = custom::capture(document, slot.key())?;
+            remaining = remaining
+                .checked_sub(slot.key().len() + source.len())
+                .ok_or(LIMIT)?;
+            slot.insert(source);
+        }
+        Ok(())
+    })?;
     check_grain_sources(&state, document, track, None)?;
 
     let mut samples = Vec::new();
     let mut slots = BTreeMap::new();
-    let mut remaining = MAX_STATE_BYTES;
     visit_mosaic(&mut state, &mut |slot| {
         if let Some(&index) = slots.get(&slot) {
             return Ok(index);
@@ -102,6 +122,7 @@ pub fn capture_rack(
     Ok(RackPreset {
         state,
         samples,
+        custom_sources,
         bypassed: node["bypassed"].as_bool().unwrap_or(false),
     })
 }
@@ -118,7 +139,21 @@ pub(in crate::device) fn apply(
         .checked_sub(preset.state.len())
         .ok_or(LIMIT)?;
     let mut state = RackState::decode(rack_kind, &preset.state)?;
-    make_portable(&mut state)?;
+    let mut used_sources = BTreeSet::new();
+    make_portable(&mut state, &mut |saved| {
+        let digest = custom::fingerprint(saved);
+        if used_sources.insert(digest.clone()) {
+            let source = preset.custom_sources.get(&digest).ok_or(custom::MISSING)?;
+            remaining = remaining
+                .checked_sub(digest.len() + source.len())
+                .ok_or(LIMIT)?;
+            custom::validate(&digest, source)?;
+        }
+        Ok(())
+    })?;
+    if used_sources.len() != preset.custom_sources.len() {
+        return Err(custom::UNREFERENCED);
+    }
 
     // The saved slot namespace is independent of both projects' sample paths.
     let mut used = vec![false; preset.samples.len()];
@@ -215,6 +250,9 @@ pub(in crate::device) fn apply(
         _ => return Err(UNSUPPORTED),
     };
     let position = DevicePosition { track, kind, index };
+    for (digest, source) in &preset.custom_sources {
+        custom::stage(edit, digest, source)?;
+    }
     rack_edit::stage(edit, position, &state)?;
     let row = crate::edit::object(device::get_mut(edit, position)?, "rack")?;
     row.insert("bypassed".into(), json!(preset.bypassed));
@@ -226,31 +264,60 @@ pub(in crate::device) fn apply(
     Ok(())
 }
 
-fn make_portable(rack: &mut RackState) -> Result<(), SessionError> {
-    if rack.kind != RackKind::Audio {
+fn make_portable(
+    rack: &mut RackState,
+    visit_custom: &mut impl FnMut(&SavedState) -> Result<(), SessionError>,
+) -> Result<(), SessionError> {
+    if rack.kind == RackKind::Midi {
         return device::replaceable_rack(rack)
             .then_some(())
             .ok_or(NONPORTABLE);
     }
-    for child in rack.chains.iter_mut().flat_map(|chain| &mut chain.effects) {
-        if child.kind >= 0 {
-            if child.kind == 28 || !ndms_effects::builtin_is_supported(child.kind as u32) {
+    let instruments = matches!(rack.kind, RackKind::Instrument | RackKind::Drum);
+    for chain in &mut rack.chains {
+        if instruments {
+            let instrument = &mut chain.instrument;
+            if let Payload::Rack(nested) = &mut instrument.payload {
+                make_portable(nested, visit_custom)?;
+            } else if instrument.kind == -1 {
+                if !instrument.plugin_id.is_empty() {
+                    make_hosted_portable(instrument, DeviceKind::Instrument)?;
+                }
+            } else if !DeviceKind::supports_builtin_instrument(instrument.kind as u32) {
                 return Err(NONPORTABLE);
             }
-            continue;
         }
-        let id: PluginId = child.plugin_id.parse().map_err(|_| NONPORTABLE)?;
-        if matches!(id, PluginId::AuInstrument { .. }) {
-            return Err(NONPORTABLE);
+        for child in &mut chain.effects {
+            if child.kind == -1 {
+                make_hosted_portable(child, DeviceKind::Audio)?;
+            } else if child.kind == 28 {
+                custom::make_dormant(child, visit_custom)?;
+            } else if !ndms_effects::builtin_is_supported(child.kind as u32) {
+                return Err(NONPORTABLE);
+            }
         }
-        let state = child.payload.bytes().ok_or(NONPORTABLE)?;
-        if !state.is_empty() {
-            PluginState::from_bytes(id, state.to_vec())?;
-        }
-        child.plugin_id = id.to_string();
-        // The saved device needs its own processing approval after restore.
+    }
+    Ok(())
+}
+
+fn make_hosted_portable(child: &mut Child, kind: DeviceKind) -> Result<(), SessionError> {
+    let id: PluginId = child.plugin_id.parse().map_err(|_| NONPORTABLE)?;
+    if matches!(
+        (kind, id),
+        (DeviceKind::Instrument, PluginId::AppleLowPass)
+            | (DeviceKind::Audio, PluginId::AuInstrument { .. })
+    ) {
+        return Err(NONPORTABLE);
+    }
+    let state = child.payload.bytes().ok_or(NONPORTABLE)?;
+    if !state.is_empty() {
+        PluginState::from_bytes(id, state.to_vec())?;
+    }
+    child.plugin_id = id.to_string();
+    child.preview.clear();
+    // NRK1 stores effect bypass. Instrument processing requires its own session approval.
+    if kind == DeviceKind::Audio {
         child.bypassed = true;
-        child.preview.clear();
     }
     Ok(())
 }

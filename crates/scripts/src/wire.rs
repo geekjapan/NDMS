@@ -111,6 +111,10 @@ impl Failure {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Output {
     pub edits: Vec<Edit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotation: Option<crate::VersionAnnotation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<crate::tool_draft::Proposal>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub granted_edits: Vec<GrantedEdit>,
     // An absent list requires retaining the entire original catalogue.

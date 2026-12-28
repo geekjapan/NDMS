@@ -168,7 +168,7 @@ impl DevicePresets {
                         payload.enqueue(ui.ctx(), session, track);
                     }
                     let name = format!("{} · {instrument}", kit.name);
-                    let play = DevicePreview::button(ui, &name, enabled, None);
+                    let play = DevicePreview::button(ui, &name, enabled);
                     preview_rows.record(&response, Item::Kit(kit, rhythm), play);
                 });
                 rows += 1;
@@ -221,14 +221,7 @@ impl DevicePresets {
                 }
                 let mut play = false;
                 let item = if can_preview {
-                    let checked_patch =
-                        DevicePreview::checks_preset(preset.kind, preset.builtin_kind)
-                            .then(|| preset.patch(false))
-                            .flatten();
-                    let reason = checked_patch
-                        .as_ref()
-                        .and_then(DevicePreview::unavailable_reason);
-                    play = DevicePreview::button(ui, preset.name(), stamp.is_some(), reason);
+                    play = DevicePreview::button(ui, preset.name(), stamp.is_some());
                     Item::Factory(preset)
                 } else {
                     Item::Unavailable("This factory preset has no self-contained preview.")

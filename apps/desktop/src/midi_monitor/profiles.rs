@@ -12,15 +12,17 @@ use std::sync::Arc;
 use ndms_custom::ProgramDigest;
 use serde_json::{Value, json};
 
-use super::mapping::{Control, Kind};
+use super::mapping::{Control, Kind, Port};
 use super::surface::Protocol;
 
 mod arturia;
 mod editor;
 mod runtime;
+mod wizard;
 pub(super) use arturia::{MINILAB_MAIN, MINILAB_MCU, minilab_main_output, paired_minilab};
 pub(super) use editor::{Editor, Overrides};
 pub(super) use runtime::{Pickup, Runtime, Target};
+pub(super) use wizard::Wizard;
 
 pub(super) const MIXER_ID: &str = "midi-mixer";
 pub(super) const MIXER_NAME: &str = "MIDI Mixer";
@@ -74,7 +76,7 @@ pub(crate) enum ProfileAction {
     TapTempo,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Encoder {
     Absolute,
     Twos,
@@ -146,9 +148,16 @@ pub(super) struct Profile {
     controls: BTreeMap<Control, Declaration>,
     original_controls: Option<BTreeMap<Control, Declaration>>,
     assignment_key: Option<ProfileKey>,
+    learned_port: Option<Port>,
 }
 
 impl Profile {
+    pub fn available_on(&self, port: Option<&Port>) -> bool {
+        self.learned_port
+            .as_ref()
+            .is_none_or(|learned| Some(learned) == port)
+    }
+
     fn matches(&self, lowercase_name: &str) -> bool {
         match self.id.as_str() {
             arturia::MINILAB_MCU => return arturia::is_minilab_mcu(lowercase_name),
@@ -186,9 +195,27 @@ pub(super) struct ProfileFiles {
     managed: Vec<(PathBuf, Vec<u8>)>,
     managed_warnings: Vec<String>,
     selection_warnings: Vec<String>,
+    learned: Vec<String>,
 }
 
+const LEARNED_PROFILE_KEY: &str = "midi-controller-learned-profiles";
+
 impl ProfileFiles {
+    pub fn load_learned(storage: Option<&dyn eframe::Storage>) -> Self {
+        let learned = storage
+            .and_then(|storage| eframe::get_value::<Vec<String>>(storage, LEARNED_PROFILE_KEY))
+            .filter(|profiles| profiles.len() <= MAX_FILES)
+            .unwrap_or_default();
+        Self {
+            learned,
+            ..Self::default()
+        }
+    }
+
+    pub fn save_learned(&self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, LEARNED_PROFILE_KEY, &self.learned);
+    }
+
     pub fn select(&mut self, mut paths: Vec<PathBuf>) {
         self.revision = self.revision.wrapping_add(1);
         self.files.clear();
@@ -494,14 +521,20 @@ impl Catalog {
         };
         for (path, bytes) in &files.managed {
             let key = ProgramDigest::of(path.as_os_str().as_encoded_bytes());
-            catalog.add(bytes, &file_label(path), true, format!("managed:{key}"));
+            catalog.add(
+                bytes,
+                &file_label(path),
+                true,
+                format!("managed:{key}"),
+                false,
+            );
         }
         for file in &files.files {
             let label = file_label(Path::new(&file.name));
             match file.read() {
                 Ok(bytes) => {
                     let key = ProgramDigest::of(file.path.as_os_str().as_encoded_bytes());
-                    catalog.add(&bytes, &label, true, format!("selected:{key}"));
+                    catalog.add(&bytes, &label, true, format!("selected:{key}"), false);
                 }
                 Err(error) => catalog.warnings.push(format!("{label}: {error}")),
             }
@@ -524,7 +557,7 @@ impl Catalog {
                 include_bytes!("profiles/novation.launchkey-mk3.json").as_slice(),
             ),
         ] {
-            catalog.add(bytes, label, false, format!("shipped:{label}"));
+            catalog.add(bytes, label, false, format!("shipped:{label}"), false);
         }
         for (id, name, protocol, pickup, patterns) in [
             (
@@ -564,14 +597,31 @@ impl Catalog {
                 controls: BTreeMap::new(),
                 original_controls: None,
                 assignment_key: None,
+                learned_port: None,
             }));
+        }
+        for profile in &files.learned {
+            if profile.len() as u64 > MAX_BYTES {
+                catalog
+                    .warnings
+                    .push("Skipped oversized learned profile.".into());
+                continue;
+            }
+            let key = ProgramDigest::of(profile.as_bytes());
+            catalog.add(
+                profile.as_bytes(),
+                "Learned profile",
+                true,
+                format!("learned:{key}"),
+                true,
+            );
         }
         catalog
     }
 
-    fn add(&mut self, bytes: &[u8], label: &str, user: bool, location: String) {
+    fn add(&mut self, bytes: &[u8], label: &str, user: bool, location: String, learned: bool) {
         let mut warn = |warning: &str| self.warnings.push(format!("{label}: {warning}"));
-        let profile = match parse(bytes, user, location, &mut warn) {
+        let profile = match parse(bytes, user, location, learned, &mut warn) {
             Ok(profile) => profile,
             Err(error) => return warn(error),
         };
@@ -607,10 +657,26 @@ impl Catalog {
 
     pub fn matched(&self, name: &str) -> Option<&Arc<Profile>> {
         let name = name.to_ascii_lowercase();
-        self.profiles.iter().find(|profile| profile.matches(&name))
+        self.profiles
+            .iter()
+            .find(|profile| profile.learned_port.is_none() && profile.matches(&name))
     }
 
-    pub fn show_assignment(&self, ui: &mut eframe::egui::Ui, runtime: &mut Runtime, local: bool) {
+    pub fn matched_port(&self, port: &Port) -> Option<&Arc<Profile>> {
+        self.matched(&port.name).or_else(|| {
+            self.profiles
+                .iter()
+                .find(|profile| profile.learned_port.as_ref() == Some(port))
+        })
+    }
+
+    pub fn show_assignment(
+        &self,
+        ui: &mut eframe::egui::Ui,
+        runtime: &mut Runtime,
+        local: bool,
+        port: Option<&Port>,
+    ) {
         ui.horizontal_wrapped(|ui| {
             let active = runtime.active.as_ref().map(|profile| profile.name.as_str());
             let label = match runtime.choice.as_deref() {
@@ -625,11 +691,9 @@ impl Catalog {
                     ui.selectable_value(&mut runtime.choice, None, "Auto");
                     ui.selectable_value(&mut runtime.choice, Some("none".into()), "Plain MIDI");
                     ui.selectable_value(&mut runtime.choice, Some(MIXER_ID.into()), MIXER_NAME);
-                    for profile in self
-                        .profiles
-                        .iter()
-                        .filter(|profile| local || profile.protocol.is_none())
-                    {
+                    for profile in self.profiles.iter().filter(|profile| {
+                        (local || profile.protocol.is_none()) && profile.available_on(port)
+                    }) {
                         ui.selectable_value(
                             &mut runtime.choice,
                             Some(profile.id.clone()),
@@ -674,6 +738,7 @@ fn parse(
     bytes: &[u8],
     user: bool,
     location: String,
+    learned: bool,
     warn: &mut impl FnMut(&str),
 ) -> Result<Profile, &'static str> {
     let root: Value = serde_json::from_slice(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes))
@@ -717,10 +782,26 @@ fn parse(
     let patterns = root["match"]["portNames"]
         .as_array()
         .ok_or("Expected match.portNames.")?;
-    if patterns.len() > MAX_PATTERNS {
+    let exact = root["match"].get("exactPortName");
+    let learned_port = if learned {
+        let name = exact
+            .and_then(|name| text(name, 128))
+            .ok_or("The learned profile requires an exact MIDI port name.")?;
+        let id = root["match"]["portId"]
+            .as_i64()
+            .and_then(|id| i32::try_from(id).ok())
+            .ok_or("The learned profile needs to be set up again for a specific MIDI port.")?;
+        Some(Port {
+            id,
+            name: name.to_owned(),
+        })
+    } else {
+        None
+    };
+    if patterns.len() + usize::from(exact.is_some()) > MAX_PATTERNS {
         return Err("Too many port-name patterns.");
     }
-    let patterns: Vec<_> = patterns
+    let mut patterns: Vec<_> = patterns
         .iter()
         .filter_map(|pattern| {
             let pattern = pattern.as_str().and_then(PortPattern::parse);
@@ -730,6 +811,14 @@ fn parse(
             pattern
         })
         .collect();
+    if let Some(exact) = exact {
+        let name = text(exact, 128).ok_or("Invalid exact MIDI port name.")?;
+        patterns.push(PortPattern {
+            text: name.to_ascii_lowercase(),
+            start: true,
+            end: true,
+        });
+    }
     if patterns.is_empty() {
         return Err("No supported port-name pattern.");
     }
@@ -790,6 +879,7 @@ fn parse(
         patterns,
         controls,
         original_controls: None,
+        learned_port,
         assignment_key: Some(ProfileKey {
             location,
             definition: ProgramDigest::of(root.to_string().as_bytes()).to_string(),

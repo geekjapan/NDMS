@@ -158,9 +158,18 @@ impl Preferences {
         location.check(&SettingsLocation::resolve(path)?)?;
         let settings = if let Some(directory) = directory {
             location = location.pin_folder(&directory);
-            if let Some((file, revision)) = read_settings(&directory, location.name(), u64::MAX)? {
+            if let Some((mut file, revision)) =
+                read_settings(&directory, location.name(), u64::MAX)?
+            {
+                let bytes = revision.contents.bytes;
                 let settings: Self =
-                    serde_json::from_reader(BufReader::new(file)).map_err(settings_access)?;
+                    serde_json::from_reader(BufReader::new((&mut file).take(bytes)))
+                        .map_err(settings_access)?;
+                if file.stream_position().map_err(settings_access)? != bytes
+                    || file.read(&mut [0]).map_err(settings_access)? != 0
+                {
+                    return Err(settings_access("Browser settings changed on disk"));
+                }
                 settings.revision.set(Some(revision));
                 settings
             } else {
@@ -331,9 +340,21 @@ pub(super) fn supported(path: &Path) -> bool {
     })
 }
 
+pub(super) struct OtherFile {
+    pub(super) name: String,
+    pub(super) bytes: u64,
+    search_name: String,
+}
+
+impl OtherFile {
+    pub(super) fn matches(&self, terms: &[&str]) -> bool {
+        terms.iter().all(|term| self.search_name.contains(term))
+    }
+}
+
 pub(super) struct Scan {
     pub(super) files: Vec<Entry>,
-    pub(super) other_files: Vec<Entry>,
+    pub(super) other_files: BTreeMap<PathBuf, Vec<OtherFile>>,
     pub(super) directories: Vec<PathBuf>,
     pub(super) unreadable: usize,
 }
@@ -347,7 +368,7 @@ pub(super) fn scan(root: &Path) -> io::Result<Scan> {
     }
     let root = root.to_owned();
     let mut files = Vec::new();
-    let mut other_files = Vec::new();
+    let mut other_files = BTreeMap::new();
     let mut directories = Vec::new();
     let mut folders = vec![root.clone()];
     let mut unreadable = 0;
@@ -365,11 +386,31 @@ pub(super) fn scan(root: &Path) -> io::Result<Scan> {
             }
         };
         directories.push(folder.clone());
+        let mut others = Vec::new();
         for item in items {
             let Ok(item) = item else {
                 unreadable += 1;
                 continue;
             };
+            let name = item.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') {
+                continue;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const HIDDEN: u32 = 0x2;
+                const SYSTEM: u32 = 0x4;
+                const REPARSE_POINT: u32 = 0x400;
+                let Ok(metadata) = item.metadata() else {
+                    unreadable += 1;
+                    continue;
+                };
+                if metadata.file_attributes() & (HIDDEN | SYSTEM | REPARSE_POINT) != 0 {
+                    continue;
+                }
+            }
             let Ok(kind) = item.file_type() else {
                 unreadable += 1;
                 continue;
@@ -377,7 +418,7 @@ pub(super) fn scan(root: &Path) -> io::Result<Scan> {
             let path = item.path();
             if kind.is_dir() {
                 folders.push(path);
-            } else if kind.is_file() {
+            } else if kind.is_file() && (supported(&path) || is_midi(&path)) {
                 let detail = folder.strip_prefix(&root).unwrap_or(&folder);
                 let detail = if detail.as_os_str().is_empty() {
                     root.file_name()
@@ -387,13 +428,20 @@ pub(super) fn scan(root: &Path) -> io::Result<Scan> {
                 } else {
                     detail.display().to_string()
                 };
-                let entry = Entry::new(path, detail);
-                if entry.playable() {
-                    files.push(entry);
-                } else if !entry.name.starts_with('.') {
-                    other_files.push(entry);
-                }
+                files.push(Entry::new(path, detail));
+            } else if kind.is_file()
+                && let Ok(metadata) = item.metadata()
+                && metadata.is_file()
+            {
+                others.push(OtherFile {
+                    search_name: normalize(&name),
+                    name: name.into_owned(),
+                    bytes: metadata.len(),
+                });
             }
+        }
+        if !others.is_empty() {
+            other_files.insert(folder, others);
         }
     }
     files.sort_by(|a, b| {

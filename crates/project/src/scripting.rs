@@ -183,6 +183,46 @@ impl ScriptSidecar {
 impl ProjectDocument {
     /// Stages inert bytes at an exact Nota sidecar name, without changing the source bundle.
     pub fn with_script_sidecar(&self, reference: &str, bytes: &[u8]) -> Result<Self, ProjectError> {
+        self.stage_script_sidecar(reference, bytes, false)
+    }
+
+    /// Reads a bounded source from the project's content-addressed Custom device directory.
+    pub fn read_custom_source(&self, fingerprint: &str) -> Result<Option<String>, ProjectError> {
+        let reference = format!("custom/{fingerprint}.js");
+        let (limit, _) = sidecar_limit(&reference)?;
+        let Some(source) = self.open_script_sidecar(&reference, limit)? else {
+            return Ok(None);
+        };
+        let mut text = String::new();
+        source
+            .file
+            .take(limit as u64 + 1)
+            .read_to_string(&mut text)
+            .map_err(|error| ProjectError::io(&source.path, error))?;
+        if text.len() > limit || text.contains('\0') {
+            return Err(ProjectError::InvalidManifest(
+                "invalid Custom source".into(),
+            ));
+        }
+        Ok(Some(text))
+    }
+
+    /// Stages portable, inert source without replacing an existing program's source.
+    pub fn with_custom_source(
+        &self,
+        fingerprint: &str,
+        source: &str,
+    ) -> Result<Self, ProjectError> {
+        let reference = format!("custom/{fingerprint}.js");
+        self.stage_script_sidecar(&reference, source.as_bytes(), true)
+    }
+
+    fn stage_script_sidecar(
+        &self,
+        reference: &str,
+        bytes: &[u8],
+        immutable: bool,
+    ) -> Result<Self, ProjectError> {
         let (limit, binary) = sidecar_limit(reference)?;
         if bytes.len() > limit
             || (!binary && (str::from_utf8(bytes).is_err() || bytes.contains(&0)))
@@ -196,7 +236,15 @@ impl ProjectDocument {
             document.removed_script_items.remove(id);
         }
         let unchanged = match self.open_script_sidecar(reference, limit)? {
-            Some(mut existing) => existing.matches(bytes, bytes.len() as u64)?,
+            Some(mut existing) => {
+                let matches = existing.matches(bytes, bytes.len() as u64)?;
+                if immutable && !matches {
+                    return Err(ProjectError::InvalidManifest(
+                        "rack preset conflicts with an existing Custom source".into(),
+                    ));
+                }
+                matches
+            }
             None => false,
         };
         if !unchanged {

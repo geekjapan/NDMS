@@ -227,21 +227,8 @@ impl Device {
         } else {
             (None, None)
         };
-        let mut render = config.clone();
-        let main = usize::from(config.pair.left);
-        let mono = config.pair.left == config.pair.right;
+        let mut routing = asio_output::Routing::new(config.clone(), info.buffer_frames);
         let channels = usize::from(config.channels);
-        let mut scratch = Vec::new();
-        if mono {
-            render.pair = ChannelPair::default();
-            render.channels = if render.cue_pair.is_some() { 4 } else { 2 };
-            render.cue_pair = render.cue_pair.map(|_| ChannelPair { left: 2, right: 3 });
-            scratch.resize(
-                info.buffer_frames as usize * usize::from(render.channels),
-                0.0,
-            );
-        }
-        let cue = config.cue_pair;
         let mut cursor = 0i64;
         driver
             .start(Box::new(move |position, samples, output| {
@@ -250,36 +237,7 @@ impl Device {
                     writer.process(Some(start), samples);
                     cursor = start.saturating_add((output.len() / channels) as i64);
                 }
-                if mono {
-                    write_output(
-                        &mut endpoint,
-                        &mut scratch,
-                        &render,
-                        &counters,
-                        &mut monitor,
-                        std::convert::identity,
-                    );
-                    output.fill(0.0);
-                    for (dst, src) in output
-                        .chunks_exact_mut(channels)
-                        .zip(scratch.chunks_exact(usize::from(render.channels)))
-                    {
-                        dst[main] = 0.5 * (src[0] + src[1]);
-                        if let Some(cue) = cue {
-                            dst[usize::from(cue.left)] = src[2];
-                            dst[usize::from(cue.right)] = src[3];
-                        }
-                    }
-                } else {
-                    write_output(
-                        &mut endpoint,
-                        output,
-                        &render,
-                        &counters,
-                        &mut monitor,
-                        std::convert::identity,
-                    );
-                }
+                routing.render(&mut endpoint, output, &counters, &mut monitor);
             }))
             .map_err(|detail| backend_error("start ASIO callbacks", detail))?;
         Ok((Stream::Asio(Box::new(Active { driver, input })), config))

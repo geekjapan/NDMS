@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use super::{Card, Chain, Target, controls};
 use crate::{
     devices_editor::{
-        device_name, mosaic,
+        aurora, device_name, mosaic,
         parameters::{Parameter, parameter_groups, parameters},
         registered_slug,
     },
@@ -72,6 +72,7 @@ pub(in crate::devices_editor) struct ChildWindow {
     states: VecDeque<(Weak<ProjectDocument>, PresetId)>,
     page: Option<(Weak<ProjectDocument>, Page)>,
     pending: Option<(Stamp, Vec<Command>, PresetId)>,
+    aurora: aurora::Editor,
 }
 
 impl ChildWindow {
@@ -83,6 +84,7 @@ impl ChildWindow {
             states: VecDeque::from([(session.document_identity(), None)]),
             page: None,
             pending: None,
+            aurora: aurora::Editor::default(),
         }
     }
 
@@ -90,7 +92,7 @@ impl ChildWindow {
         &mut self,
         parent: Card<'_>,
         chain: Chain<'_>,
-    ) -> Option<(&Page, PresetId)> {
+    ) -> Option<(&Page, PresetId, &mut aurora::Editor)> {
         let (current, preset) = self
             .states
             .iter()
@@ -102,7 +104,7 @@ impl ChildWindow {
         {
             self.page = Some((current.clone(), self.target.child?.resolve(parent, chain)?));
         }
-        Some((&self.page.as_ref()?.1, *preset))
+        Some((&self.page.as_ref()?.1, *preset, &mut self.aurora))
     }
 
     pub(super) fn expect_edit(&mut self, stamp: Stamp, commands: &[Command], preset: PresetId) {
@@ -182,6 +184,17 @@ impl PageMode {
     }
 }
 
+enum NativePanel {
+    Mosaic(Option<usize>, usize),
+    Aurora(Vec<u8>),
+}
+
+pub(super) struct Context<'a> {
+    pub(super) address: ChildAddress,
+    pub(super) chain: Chain<'a>,
+    pub(super) parent: Card<'a>,
+}
+
 pub(super) struct Page {
     pub(super) name: String,
     pub(super) location: String,
@@ -190,7 +203,7 @@ pub(super) struct Page {
     pub(super) view: Option<(usize, bool)>,
     pub(super) bypass: Option<(bool, bool)>,
     pub(super) drum_rack: Option<usize>,
-    mosaic_chain: Option<usize>,
+    panel: Option<NativePanel>,
     params: Result<Vec<Parameter>, String>,
     generic: Option<Vec<Parameter>>,
     value: Value,
@@ -200,30 +213,37 @@ impl Page {
     pub(super) fn has_gui(&self) -> bool {
         self.drum_rack.is_some()
             || self.params.as_ref().is_ok_and(|params| !params.is_empty())
-                && (self.mosaic_chain.is_some() || has_dedicated_panel(self.stage, self.builtin))
+                && (self.panel.is_some() || has_dedicated_panel(self.stage, self.builtin))
     }
 
-    pub(super) fn mosaic(&self) -> Option<(usize, &[Parameter])> {
-        Some((self.mosaic_chain?, self.params.as_ref().ok()?))
+    pub(super) fn mosaic(&self) -> Option<(Option<usize>, usize, &[Parameter])> {
+        let Some(NativePanel::Mosaic(outer_chain, chain)) = self.panel else {
+            return None;
+        };
+        Some((outer_chain, chain, self.params.as_ref().ok()?))
     }
 
     pub(super) fn show(
         &self,
         ui: &mut Ui,
         mode: PageMode,
-        address: ChildAddress,
-        chain: Chain<'_>,
-        parent: Card<'_>,
+        context: Context<'_>,
         commands: &mut Vec<Command>,
+        aurora: &mut aurora::Editor,
     ) {
         if self.bypass.is_some_and(|(bypassed, _)| bypassed) {
             ui.label(theme::secondary("Bypassed"));
         }
         match &self.params {
             Ok(params) if mode == PageMode::Gui && self.has_gui() => {
-                self.show_gui(ui, address, chain, parent, params, commands);
+                self.show_gui(ui, context, params, commands, aurora);
             }
             Ok(params) => {
+                let Context {
+                    address,
+                    chain,
+                    parent,
+                } = context;
                 let params = self.generic.as_deref().unwrap_or(params);
                 ui.push_id(chain.session.stamp().revision, |ui| {
                     parameter_groups(ui, params, None, |index, value| {
@@ -243,11 +263,14 @@ impl Page {
     fn show_gui(
         &self,
         ui: &mut Ui,
-        address: ChildAddress,
-        chain: Chain<'_>,
-        parent: Card<'_>,
+        Context {
+            address,
+            chain,
+            parent,
+        }: Context<'_>,
         params: &[Parameter],
         commands: &mut Vec<Command>,
+        aurora: &mut aurora::Editor,
     ) {
         use crate::devices_editor::{
             consort, effect_panel, keys, midi_kind, midi_panel, operator, pendulum, physical,
@@ -275,6 +298,18 @@ impl Page {
             DeviceKind::Instrument => match self.builtin {
                 0 => synth::show(ui, card, chain, params, &mut edits, None, false),
                 2 => physical::show(ui, card, chain, params, &mut edits, None),
+                aurora::KIND => {
+                    if let Some(NativePanel::Aurora(bytes)) = &self.panel {
+                        aurora.show(
+                            ui,
+                            card,
+                            chain,
+                            params,
+                            &mut edits,
+                            aurora::Source::Rack(bytes),
+                        );
+                    }
+                }
                 6 => volt::show(ui, card, chain, params, &mut edits, None, self.view),
                 8 => pendulum::show(ui, card, chain, params, &mut edits, None, None),
                 9 => operator::show(ui, card, chain, params, &mut edits, None),
@@ -285,19 +320,34 @@ impl Page {
         });
         let mut values: Vec<(usize, f32)> = Vec::new();
         for edit in edits {
-            if let Command::SetDeviceParameter {
-                device,
-                index,
-                value,
-            } = edit
-                && device == id
-                && address.supports_parameter(self.builtin, index)
-            {
-                if let Some(existing) = values.iter_mut().find(|entry| entry.0 == index) {
-                    existing.1 = value as f32;
-                } else {
-                    values.push((index, value as f32));
+            match edit {
+                Command::SetDeviceParameter {
+                    device,
+                    index,
+                    value,
+                } if device == id && address.supports_parameter(self.builtin, index) => {
+                    if let Some(existing) = values.iter_mut().find(|entry| entry.0 == index) {
+                        existing.1 = value as f32;
+                    } else {
+                        values.push((index, value as f32));
+                    }
                 }
+                Command::EditAuroraWavetable { device, osc, edit }
+                    if device == id && matches!(self.panel, Some(NativePanel::Aurora(_))) =>
+                {
+                    let ChildAddress::Rack {
+                        outer_chain, chain, ..
+                    } = address
+                    else {
+                        continue;
+                    };
+                    commands.push(rack_command(
+                        parent.id,
+                        outer_chain,
+                        RackEdit::EditAuroraWavetable { chain, osc, edit },
+                    ));
+                }
+                _ => {}
             }
         }
         address.write(parent, chain, values, None, commands);
@@ -305,14 +355,18 @@ impl Page {
 }
 
 impl ChildAddress {
-    fn mosaic_chain(self, parent: Option<RackKind>, builtin: i32) -> Option<usize> {
+    fn instrument_chain(self, parent: RackKind) -> Option<(Option<usize>, usize)> {
         match self {
             Self::Rack {
-                outer_chain: None,
+                outer_chain,
                 chain,
                 stage: DeviceKind::Instrument,
                 slot: 0,
-            } if builtin == mosaic::KIND && parent == Some(RackKind::Instrument) => Some(chain),
+            } if parent == RackKind::Drum
+                || parent == RackKind::Instrument && outer_chain.is_none() =>
+            {
+                Some((outer_chain, chain))
+            }
             _ => None,
         }
     }
@@ -328,7 +382,8 @@ impl ChildAddress {
         if stage == DeviceKind::Instrument && builtin == 4 {
             &[PageMode::Gui]
         } else if has_dedicated_panel(stage, builtin)
-            || self.mosaic_chain(Some(parent), builtin).is_some()
+            || matches!(builtin, mosaic::KIND | aurora::KIND)
+                && self.instrument_chain(parent).is_some()
         {
             &[PageMode::Gui, PageMode::Params]
         } else {
@@ -337,7 +392,7 @@ impl ChildAddress {
     }
 
     fn resolve(self, parent: Card<'_>, context: Chain<'_>) -> Option<Page> {
-        let (stage, builtin, location, params, bypass, view, value) = match self {
+        let (stage, builtin, location, params, bypass, view, value, panel) = match self {
             Self::Rack {
                 outer_chain,
                 chain,
@@ -420,7 +475,16 @@ impl ChildAddress {
                         params.as_ref().is_ok_and(|values| !values.is_empty()),
                     )
                 });
-                (stage, child.kind, location, params, bypass, view, value)
+                let panel = self
+                    .instrument_chain(rack.kind)
+                    .and_then(|(outer_chain, chain)| match child.kind {
+                        mosaic::KIND => Some(NativePanel::Mosaic(outer_chain, chain)),
+                        aurora::KIND => Some(NativePanel::Aurora(child.payload.bytes()?.to_vec())),
+                        _ => None,
+                    });
+                (
+                    stage, child.kind, location, params, bypass, view, value, panel,
+                )
             }
             Self::Rhythm { voice, index } => {
                 let effects = context.session.rhythm_voice_fx(context.track, voice).ok()?;
@@ -441,6 +505,7 @@ impl ChildAddress {
                     Some((fx.bypassed, true)),
                     None,
                     dto,
+                    None,
                 )
             }
         };
@@ -453,7 +518,6 @@ impl ChildAddress {
             } if builtin == 4 => Some(chain),
             _ => None,
         };
-        let mosaic_chain = self.mosaic_chain(super::super::racks::rack_kind(parent), builtin);
         let name = if drum_rack.is_some() {
             "Drum Rack".into()
         } else {
@@ -493,7 +557,7 @@ impl ChildAddress {
             view,
             bypass,
             drum_rack,
-            mosaic_chain,
+            panel,
             params,
             generic,
             value,
@@ -532,40 +596,29 @@ impl ChildAddress {
                 stage: kind,
                 slot,
             } => {
-                let push = |commands: &mut Vec<Command>, edit| {
-                    commands.push(match outer_chain {
-                        Some(outer_chain) => Command::EditNestedDrumRack {
-                            rack: parent.id,
-                            outer_chain,
-                            edit,
-                        },
-                        None => Command::EditRack {
-                            rack: parent.id,
-                            edit,
-                        },
-                    });
-                };
                 if !values.is_empty() {
-                    push(
-                        commands,
+                    commands.push(rack_command(
+                        parent.id,
+                        outer_chain,
                         RackEdit::SetDeviceParameters {
                             chain,
                             kind,
                             slot,
                             values,
                         },
-                    );
+                    ));
                 }
                 if let Some(bypassed) = bypassed {
-                    push(
-                        commands,
+                    commands.push(rack_command(
+                        parent.id,
+                        outer_chain,
                         RackEdit::SetChildBypass {
                             chain,
                             kind,
                             slot,
                             bypassed,
                         },
-                    );
+                    ));
                 }
             }
             Self::Rhythm { voice, index } => {
@@ -601,6 +654,17 @@ impl ChildAddress {
             ndms_engine::RackAddress::Drum,
         );
         meters.rack_voices(context.session, context.track, address, chain)
+    }
+}
+
+fn rack_command(rack: DeviceId, outer_chain: Option<usize>, edit: RackEdit) -> Command {
+    match outer_chain {
+        Some(outer_chain) => Command::EditNestedDrumRack {
+            rack,
+            outer_chain,
+            edit,
+        },
+        None => Command::EditRack { rack, edit },
     }
 }
 

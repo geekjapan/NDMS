@@ -927,6 +927,12 @@ pub enum Command {
         clip: ClipId,
         warp: Option<ClipWarp>,
     },
+    #[serde(skip)]
+    SetAudioClipWarpWindow {
+        clip: ClipId,
+        warp: ClipWarp,
+        play_window: [f64; 2],
+    },
     SetAudioClipWarpMode {
         clip: ClipId,
         mode: ClipWarpMode,

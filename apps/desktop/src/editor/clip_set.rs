@@ -1232,7 +1232,7 @@ impl Editor {
                             &notes,
                             snap_delta(self, clips, time, beat_delta, free),
                         );
-                        let shift = (movement.y / PITCH_ROW).round() as isize;
+                        let shift = (movement.y / grid.row_height).round() as isize;
                         self.move_roll_notes(
                             clips,
                             &notes,
@@ -1434,12 +1434,7 @@ impl Editor {
                         },
                         out,
                     );
-                    self.high = grid.pitches.pitch(keep_pitch_visible(
-                        grid.pitches,
-                        grid.top,
-                        grid.rows,
-                        edge,
-                    ));
+                    self.set_pitch_scroll(grid, grid.reveal_pitch(edge));
                 }
             }
         }

@@ -71,7 +71,7 @@ pub fn card_metadata(source: &str) -> Result<Option<String>, Diagnostic> {
 /// The source must pass the same checks as normal compilation.
 pub fn sample_names(source: &str) -> Result<Vec<String>, Diagnostic> {
     let syntax = syntax::parse(source)?;
-    let lowered = lower::build(&syntax, &[])?;
+    let lowered = lower::build(&syntax, &[], true)?;
     encode_verified(&lowered, None)?;
     Ok(lowered
         .sample_names
@@ -87,7 +87,7 @@ pub fn compile(source: &str) -> Result<Vec<u8>, Diagnostic> {
 
 /// Compiles a replacement while preserving prior parameter IDs at their automation addresses.
 pub fn compile_with_slots(source: &str, prior_slots: &[u32]) -> Result<Vec<u8>, Diagnostic> {
-    compile_program(source, prior_slots, None)
+    compile_program(source, prior_slots, None, true)
 }
 
 /// Compiles a graph's lowered source and binds its fingerprint to the original editable document.
@@ -96,13 +96,26 @@ pub fn compile_patch(
     prior_slots: &[u32],
     patch: &str,
 ) -> Result<Vec<u8>, Diagnostic> {
-    compile_program(source, prior_slots, Some(patch))
+    compile_program(source, prior_slots, Some(patch), true)
+}
+
+/// Computes an Audio Effect identity using Nota ea4778c2's entry source-map convention.
+pub fn nota_audio_fingerprint(source: &str) -> Result<[u8; 32], Diagnostic> {
+    let bytes = compile_nota_audio(source)?;
+    let program =
+        crate::inspect_bytes(&bytes).map_err(|error| Position::START.error(error.to_string()))?;
+    Ok(program.source_fingerprint)
+}
+
+fn compile_nota_audio(source: &str) -> Result<Vec<u8>, Diagnostic> {
+    compile_program(source, &[], None, false)
 }
 
 fn compile_program(
     source: &str,
     prior_slots: &[u32],
     patch: Option<&str>,
+    mark_entries: bool,
 ) -> Result<Vec<u8>, Diagnostic> {
     if prior_slots.len() > MAX_PARAMETERS
         || prior_slots
@@ -113,7 +126,15 @@ fn compile_program(
         return Err(Position::START.error("expected at most 64 distinct prior automation slots"));
     }
     let syntax = syntax::parse(source)?;
-    let lowered = lower::build(&syntax, prior_slots)?;
+    let lowered = lower::build(&syntax, prior_slots, mark_entries)?;
+    if !mark_entries
+        && (lowered.image.kind != crate::Kind::Audio
+            || lowered.image.entries.iter().flatten().count() != 1)
+    {
+        return Err(
+            Position::START.error("expected a legacy Nota Audio Effect with one process entry")
+        );
+    }
     encode_verified(&lowered, patch)
 }
 

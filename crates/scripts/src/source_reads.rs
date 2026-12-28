@@ -14,6 +14,7 @@ pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
     ("list_user_tools", &[]),
     ("read_user_tool", &["id"]),
     ("read_custom_device", &["trackId", "deviceIndex"]),
+    ("get_plugin_state", &["trackId", "deviceIndex"]),
 ];
 
 pub(crate) type PublicationCheck = Box<dyn Fn() -> bool + Send>;
@@ -98,11 +99,38 @@ pub enum SharedCustomDeviceState {
 pub(crate) struct SourceSnapshot {
     tool: Option<SharedUserToolSource>,
     devices: Vec<SharedCustomDeviceSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    insert: Option<SavedInsert>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SavedInsert {
+    device: DeviceId,
+    track: u32,
+    slot: usize,
+    base64: String,
 }
 
 impl SourceSnapshot {
+    pub(crate) fn draft_target(&self, id: &str, patch: bool) -> bool {
+        self.tool
+            .as_ref()
+            .is_some_and(|item| item.id == id && item.patch == patch && !item.has_draft)
+    }
+
     fn valid(&self) -> bool {
         self.tool.as_ref().is_none_or(SharedUserToolSource::valid)
+            && self.insert.as_ref().is_none_or(|state| {
+                self.devices.is_empty()
+                    && self.tool.is_none()
+                    && state.base64.len() <= 32_768usize.div_ceil(3) * 4
+                    && state.base64.len().is_multiple_of(4)
+                    && state
+                        .base64
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+            })
             && self.devices.len() <= 8
             && self.devices.iter().enumerate().all(|(index, effect)| {
                 self.devices[..index]
@@ -122,10 +150,68 @@ impl SourceSnapshot {
 impl ScriptRun {
     /// Attach reviewed, already available source to an approved local run at the captured revision.
     pub fn with_shared_sources(
-        mut self,
+        self,
         stamp: Stamp,
         tool: Option<SharedUserToolSource>,
         devices: Vec<SharedCustomDeviceSource>,
+        is_current: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Self, ScriptError> {
+        self.with_reviewed_snapshot(
+            stamp,
+            SourceSnapshot {
+                tool,
+                devices,
+                insert: None,
+            },
+            is_current,
+        )
+    }
+
+    /// Bind an explicitly reviewed, saved insert state to its current slot for just this invocation.
+    pub fn with_saved_insert_state(
+        self,
+        stamp: Stamp,
+        device: DeviceId,
+        base64: String,
+        is_current: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Self, ScriptError> {
+        let (track, slot) = self
+            .request
+            .project
+            .tracks
+            .iter()
+            .find_map(|track| {
+                let slot = track
+                    .audio_devices
+                    .0
+                    .as_ref()?
+                    .iter()
+                    .position(|d| d.id == Some(device) && d.hosted)?;
+                Some((track.id, slot))
+            })
+            .ok_or(ScriptError::Input(
+                "saved state is not for a current plug-in insert",
+            ))?;
+        self.with_reviewed_snapshot(
+            stamp,
+            SourceSnapshot {
+                tool: None,
+                devices: vec![],
+                insert: Some(SavedInsert {
+                    device,
+                    track,
+                    slot,
+                    base64,
+                }),
+            },
+            is_current,
+        )
+    }
+
+    fn with_reviewed_snapshot(
+        mut self,
+        stamp: Stamp,
+        view: SourceSnapshot,
         is_current: impl Fn() -> bool + Send + 'static,
     ) -> Result<Self, ScriptError> {
         if self.stamp != stamp || !matches!(self.request.mode, RunMode::Run) {
@@ -134,7 +220,7 @@ impl ScriptRun {
             ));
         }
         check(Some(&is_current))?;
-        let view = SourceSnapshot { tool, devices };
+
         if !view.valid() {
             return Err(ScriptError::Input("invalid reviewed source snapshot"));
         }
@@ -169,7 +255,6 @@ fn custom_audio(device: &crate::project_view::Device) -> bool {
     !device.hosted && device.kind == 28
 }
 
-#[cfg(feature = "worker")]
 impl SourceSnapshot {
     pub(crate) fn decode(snapshot: &str) -> Result<Self, &'static str> {
         let view: Self =
@@ -178,11 +263,15 @@ impl SourceSnapshot {
             .then_some(view)
             .ok_or("invalid reviewed source snapshot")
     }
+}
 
+#[cfg(feature = "worker")]
+impl SourceSnapshot {
     pub(crate) fn provides(&self, operation: &str) -> bool {
         match operation {
             "list_user_tools" | "read_user_tool" => self.tool.is_some(),
             "read_custom_device" => !self.devices.is_empty(),
+            "get_plugin_state" => self.insert.is_some(),
             _ => false,
         }
     }
@@ -231,7 +320,7 @@ impl SourceSnapshot {
                     "declarationJson": declaration.map(|item| &item.json),
                 }))
             }
-            "read_custom_device" => {
+            "read_custom_device" | "get_plugin_state" => {
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase", deny_unknown_fields)]
                 struct DeviceQuery {
@@ -247,8 +336,23 @@ impl SourceSnapshot {
                     .iter()
                     .find(|track| track.id == track_id)
                     .and_then(|track| track.audio_devices.0.as_ref()?.get(device_index))
-                    .filter(|device| custom_audio(device))
-                    .ok_or("The selected insert is not a Custom audio effect")?;
+                    .ok_or("Unknown insert")?;
+                if operation == "get_plugin_state" {
+                    let grant = self
+                        .insert
+                        .as_ref()
+                        .filter(|v| {
+                            v.track == track_id
+                                && v.slot == device_index
+                                && device.hosted
+                                && device.id == Some(v.device)
+                        })
+                        .ok_or("This plug-in state was not shared")?;
+                    return Ok(json!(grant.base64));
+                }
+                if !custom_audio(device) {
+                    return Err("The selected insert is not a Custom audio effect");
+                }
                 let effect = self
                     .devices
                     .iter()

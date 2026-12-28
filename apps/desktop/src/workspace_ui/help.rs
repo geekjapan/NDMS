@@ -138,6 +138,11 @@ pub(super) fn menu(
             opened_docs = true;
             ui.close();
         }
+        let update = ui.button(language.text("Check for updates…"));
+        if project_focus(ui, update).clicked() {
+            actions.push(Action::OpenUpdates { check: true });
+            ui.close();
+        }
         for item in [Page::WhatsNew, Page::About] {
             let response = ui.button(language.text(item.title()));
             if project_focus(ui, response).clicked() {

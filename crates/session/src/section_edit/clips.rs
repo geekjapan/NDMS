@@ -799,19 +799,12 @@ fn warp_window(clip: &Value) -> Result<Option<(f64, f64)>, SessionError> {
     } else {
         number(clip, "warpBeats", None)?
     };
-    let mut from = number(clip, "warpPlayStart", Some(0.))?;
+    let start = number(clip, "warpPlayStart", Some(0.))?;
     let end = number(clip, "warpPlayEnd", Some(0.))?;
     validate_span(0., total)?;
-    let to = if end <= 0. {
-        from = 0.;
-        total
-    } else {
-        let minimum = total.min(1e-4);
-        from = from.clamp(0., total - minimum);
-        end.clamp((from + minimum).min(total), total)
-    };
-    validate_span(from, to - from)?;
-    Ok(Some((from, to)))
+    let window = ndms_clip::warp_play_window(start, end, total);
+    validate_span(window.start, window.end - window.start)?;
+    Ok(Some((window.start, window.end)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

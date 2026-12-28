@@ -215,6 +215,7 @@ pub(super) struct Function {
     pub at: Position,
     pub params: Vec<String>,
     pub body: Vec<Stmt>,
+    pub expression_body: bool,
 }
 
 #[derive(Clone)]
@@ -483,7 +484,12 @@ impl Parser {
     fn method(&mut self, at: Position, depth: usize) -> Result<Function, Diagnostic> {
         let params = self.parameters()?;
         let body = self.block(depth + 1)?;
-        Ok(Function { at, params, body })
+        Ok(Function {
+            at,
+            params,
+            body,
+            expression_body: false,
+        })
     }
 
     fn block(&mut self, depth: usize) -> Result<Vec<Stmt>, Diagnostic> {
@@ -620,17 +626,23 @@ impl Parser {
         if minimum == 0
             && let Some(params) = self.arrow_params()?
         {
-            let body = if matches!(self.current(), Token::Symbol("{")) {
-                self.block(depth + 1)?
-            } else {
+            let expression_body = !matches!(self.current(), Token::Symbol("{"));
+            let body = if expression_body {
                 vec![Stmt {
                     at,
                     kind: Statement::Return(Some(self.expression(0, depth + 1)?)),
                 }]
+            } else {
+                self.block(depth + 1)?
             };
             return Ok(leaf(
                 at,
-                Expression::Lambda(Box::new(Function { at, params, body })),
+                Expression::Lambda(Box::new(Function {
+                    at,
+                    params,
+                    body,
+                    expression_body,
+                })),
             ));
         }
         let mut left = self.prefix(depth)?;

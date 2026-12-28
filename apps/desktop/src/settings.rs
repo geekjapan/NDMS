@@ -14,6 +14,7 @@ pub(crate) mod plugin_scan;
 pub(crate) mod plugin_visibility;
 mod shortcuts;
 mod translations;
+mod updates;
 pub(crate) use translations::Translation;
 #[cfg(test)]
 mod user_theme_tests;
@@ -407,6 +408,23 @@ impl Language {
             "Edit time signature at bar" => "拍子を編集する小節",
             "Tools" => "ツール",
             "Help" => "ヘルプ",
+            "Updates" => "アップデート",
+            "Check for updates…" => "アップデートを確認…",
+            "Check for new versions of NDMS" => "NDMS の新しいバージョンを確認",
+            "Check automatically at startup and daily" => "起動時と1日ごとに自動で確認する",
+            "Checks contact GitHub for public NDMS releases. No project data is sent." => {
+                "GitHub に接続して NDMS の公開版を確認します。プロジェクトのデータは送信しません。"
+            }
+            "Check now" => "今すぐ確認",
+            "Last check" => "最終確認",
+            "Never" => "未確認",
+            "Checking for updates…" => "確認中…",
+            "No public NDMS release was found." => "NDMS の公開版が見つかりませんでした。",
+            "NDMS is up to date." => "NDMS は最新です。",
+            "Could not check for updates. Try again later." => {
+                "確認できませんでした。しばらくしてからもう一度お試しください。"
+            }
+            "Update available" => "新しいバージョン",
             "About NDMS" => "NDMS について",
             "What's New" => "新着情報",
             "Changelog source" => "変更履歴の原文",
@@ -429,6 +447,7 @@ impl Language {
             "Settings" => "設定",
             "Graphics" => "グラフィックス",
             "Settings: Graphics" => "設定：グラフィックス",
+            "Settings: Updates" => "設定：アップデート",
             "In use" => "使用中",
             "Renderer details unavailable" => "描画器の詳細を取得できません",
             "Rendering" => "描画方式",
@@ -693,16 +712,17 @@ impl Language {
             "Choose MIDI inputs in Settings…" => "設定で MIDI 入力を選択…",
             "Gamepad input enabled" => "ゲームパッド入力が有効です",
             "No physical MIDI inputs enabled." => "有効な物理 MIDI 入力はありません。",
-            "Only {limit} MIDI inputs are active. Change the selection in Settings." => {
-                "有効な MIDI 入力は {limit} 台までです。設定で選択を変更できます。"
+            "Up to {limit} MIDI inputs can connect. Change the selection in Settings." => {
+                "接続できる MIDI 入力は {limit} 台までです。設定で選択を変更できます。"
             }
             "Unavailable MIDI input" => "利用できない MIDI 入力",
             "Selected MIDI input" => "選択済みの MIDI 入力",
             "No MIDI inputs found." => "MIDI 入力が見つかりません。",
             "Not connected ({limit} MIDI input limit)" => "未接続（MIDI 入力の上限は {limit} 台）",
-            "Turn off another MIDI input to use this one." => {
-                "この入力を使うには、別の MIDI 入力をオフにしてください。"
-            }
+            "Connected" => "接続済み",
+            "Reserved by MIDI controller" => "MIDI コントローラーが使用中",
+            "Waiting for connection" => "接続待ち",
+            "Connection status shows live playback." => "接続状況はライブ演奏用の入力を示します。",
             "Connect audio output to play armed instrument tracks." => {
                 "録音待機中のインストゥルメントトラックを演奏するには、オーディオ出力を接続します。"
             }
@@ -1380,6 +1400,8 @@ pub struct Preferences {
     #[serde(skip)]
     startup_language_override: Option<Translation>,
     pub(crate) last_seen_version: Option<String>,
+    pub(crate) automatic_update_checks: bool,
+    pub(crate) last_update_check: Option<i64>,
     pub classic: bool,
     pub(crate) appearance: theme::Appearance,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1405,7 +1427,9 @@ pub struct Preferences {
     pub(crate) arm_on_select: bool,
     pub(crate) midi_mpe: MpeInputPreferences,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
-    pub(crate) performance_midi_inputs: BTreeSet<i32>,
+    performance_midi_inputs: BTreeSet<i32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    performance_midi_input_priority: Vec<i32>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) audio_input_setups: BTreeMap<String, input_setup::InputSetup>,
     pub(crate) gamepad_enabled: bool,
@@ -1442,6 +1466,8 @@ impl Default for Preferences {
             translations: translations::Packs::default(),
             startup_language_override: None,
             last_seen_version: None,
+            automatic_update_checks: false,
+            last_update_check: None,
             classic: false,
             appearance: Default::default(),
             user_dark_theme: None,
@@ -1463,6 +1489,7 @@ impl Default for Preferences {
             arm_on_select: false,
             midi_mpe: Default::default(),
             performance_midi_inputs: BTreeSet::new(),
+            performance_midi_input_priority: Vec::new(),
             audio_input_setups: BTreeMap::new(),
             gamepad_enabled: false,
             gamepad_octave: 0,
@@ -1514,17 +1541,37 @@ impl Preferences {
         self.translations.translation(self.language)
     }
 
+    pub(crate) fn selected_midi_ports(&self) -> impl Iterator<Item = i32> + '_ {
+        self.performance_midi_input_priority.iter().copied()
+    }
+
     pub(crate) fn approved_midi_ports(&self) -> impl Iterator<Item = i32> + '_ {
-        self.performance_midi_inputs
-            .iter()
-            .copied()
-            .take(MAX_PERFORMANCE_MIDI_INPUTS)
+        self.selected_midi_ports().take(MAX_PERFORMANCE_MIDI_INPUTS)
+    }
+
+    pub(crate) fn set_performance_midi_input(&mut self, id: i32, enabled: bool) {
+        if enabled {
+            if self.performance_midi_inputs.insert(id) {
+                self.performance_midi_input_priority.push(id);
+            }
+        } else if self.performance_midi_inputs.remove(&id) {
+            self.performance_midi_input_priority
+                .retain(|&selected| selected != id);
+        }
+    }
+
+    fn normalize_midi_input_priority(&mut self) {
+        // The selection set is authoritative. Legacy selections have only numeric order.
+        let mut remaining = self.performance_midi_inputs.clone();
+        self.performance_midi_input_priority
+            .retain(|id| remaining.remove(id));
+        self.performance_midi_input_priority.extend(remaining);
     }
 
     pub(crate) fn midi_input_limit_warning(&self) -> Option<String> {
         (self.performance_midi_inputs.len() > MAX_PERFORMANCE_MIDI_INPUTS).then(|| {
             self.ui_language()
-                .text("Only {limit} MIDI inputs are active. Change the selection in Settings.")
+                .text("Up to {limit} MIDI inputs can connect. Change the selection in Settings.")
                 .replace("{limit}", &MAX_PERFORMANCE_MIDI_INPUTS.to_string())
         })
     }
@@ -1548,6 +1595,7 @@ impl Preferences {
             .and_then(|s| eframe::get_value(s, "preferences"))
             .unwrap_or_default();
         prefs.translations.normalize();
+        prefs.normalize_midi_input_priority();
         prefs.gamepad_octave = prefs.gamepad_octave.clamp(-4, 4);
         prefs.controller_lanes.normalize();
         prefs.appearance.normalize();
@@ -1821,6 +1869,7 @@ enum Page {
     Graphics,
     Editing,
     Library,
+    Updates,
     Shortcuts,
     AudioEngine,
     Midi,
@@ -1855,6 +1904,7 @@ const SETTINGS_NAVIGATION: &[(&str, &[Page])] = &[
             Page::Language,
             Page::Editing,
             Page::Library,
+            Page::Updates,
             Page::Shortcuts,
         ],
     ),
@@ -1873,6 +1923,7 @@ impl Page {
                 '✏',
             ),
             Self::Library => ("Library", "Project version history", '☰'),
+            Self::Updates => ("Updates", "Check for new versions of NDMS", '↻'),
             Self::Shortcuts => ("Shortcuts", "Customize keyboard shortcuts", '⌨'),
             Self::AudioEngine => ("Audio engine", "Audio playback from disk or memory", '♪'),
             Self::Connection(ConnectionPage::Inputs) => {
@@ -1938,6 +1989,7 @@ impl Page {
             Page::Connection(page) => connection_panel(page, ui, draft),
             Page::Layout => draft.dock_placement.show(ui, &translation),
             Page::Language => unreachable!("Language uses the translation library"),
+            Page::Updates => unreachable!("Updates use the release checker"),
             Page::AudioEngine => {
                 ui.add_enabled(
                     can_change_storage,
@@ -2074,6 +2126,7 @@ pub(crate) enum Restart {
 #[derive(Default)]
 pub struct Settings {
     pub current: Preferences,
+    pub(crate) updates: updates::Updates,
     draft: Option<Preferences>,
     startup_translation: Translation,
     translation_error: Option<String>,
@@ -2087,11 +2140,17 @@ pub struct Settings {
     plugin_scan_editor: plugin_scan::Editor,
     plugin_scan_root: Option<PathBuf>,
     midi_inventory: Option<Result<ndms_io::MidiInventory, String>>,
+    performance_midi_connections: Vec<(i32, PerformanceMidiConnection)>,
     mcp_preview: Option<theme::SkinPreview>,
     user_skin: Option<theme::SkinPreview>,
     system_theme: Option<egui::Theme>,
     themes_root: Option<PathBuf>,
     themes: theme::user::UserThemes,
+}
+
+pub(crate) enum PerformanceMidiConnection {
+    Connected,
+    ReservedByController,
 }
 
 fn unique_midi_input(ports: &[ndms_io::MidiPortInfo], id: i32) -> Option<&str> {
@@ -2104,12 +2163,14 @@ fn midi_input_choices(
     ui: &mut egui::Ui,
     draft: &mut Preferences,
     inventory: &mut Option<Result<ndms_io::MidiInventory, String>>,
+    connections: &[(i32, PerformanceMidiConnection)],
 ) {
     let language = draft.ui_language();
     let tr = |s| language.text(s);
     ui.separator();
     ui.strong(tr("Performance MIDI inputs"));
     ui.small(tr("Connect audio output to play armed instrument tracks."));
+    ui.small(tr("Connection status shows live playback."));
     if ui.button(tr("Refresh MIDI inputs")).clicked() {
         *inventory = Some(ndms_io::inventory().map_err(|error| error.to_string()));
     }
@@ -2134,38 +2195,39 @@ fn midi_input_choices(
         None => &[],
     };
     let missing: Vec<_> = draft
-        .performance_midi_inputs
-        .iter()
-        .copied()
+        .selected_midi_ports()
         .filter(|id| unique_midi_input(ports, *id).is_none())
         .collect();
     let mut choose = |ui: &mut egui::Ui, id, label: &str, available| {
         let mut selected = draft.performance_midi_inputs.contains(&id);
-        let over_limit = if selected {
-            !draft.approved_midi_ports().any(|approved| approved == id)
-        } else {
-            draft.performance_midi_inputs.len() >= MAX_PERFORMANCE_MIDI_INPUTS
-        };
-        let label = if over_limit {
-            let reason = tr("Not connected ({limit} MIDI input limit)")
-                .replace("{limit}", &MAX_PERFORMANCE_MIDI_INPUTS.to_string());
-            format!("{label} · {reason}")
+        let over_limit = selected && !draft.approved_midi_ports().any(|approved| approved == id);
+        let label = if selected && (available || over_limit) {
+            let status = if over_limit {
+                tr("Not connected ({limit} MIDI input limit)")
+                    .replace("{limit}", &MAX_PERFORMANCE_MIDI_INPUTS.to_string())
+            } else {
+                let connection = connections.iter().find(|(port, _)| *port == id);
+                tr(match connection {
+                    Some((_, PerformanceMidiConnection::Connected)) => "Connected",
+                    Some((_, PerformanceMidiConnection::ReservedByController)) => {
+                        "Reserved by MIDI controller"
+                    }
+                    None => "Waiting for connection",
+                })
+                .to_owned()
+            };
+            format!("{label} · {status}")
         } else {
             label.to_owned()
         };
         if ui
             .add_enabled(
-                selected || (available && !over_limit),
+                available || selected,
                 egui::Checkbox::new(&mut selected, label),
             )
-            .on_disabled_hover_text(tr("Turn off another MIDI input to use this one."))
             .changed()
         {
-            if selected {
-                draft.performance_midi_inputs.insert(id);
-            } else {
-                draft.performance_midi_inputs.remove(&id);
-            }
+            draft.set_performance_midi_input(id, selected);
         }
     };
     for id in missing {
@@ -2180,6 +2242,14 @@ fn midi_input_choices(
 }
 
 impl Settings {
+    pub(crate) fn set_performance_midi_connections(
+        &mut self,
+        connections: impl Iterator<Item = (i32, PerformanceMidiConnection)>,
+    ) {
+        self.performance_midi_connections.clear();
+        self.performance_midi_connections.extend(connections);
+    }
+
     pub(crate) fn set_midi_inventory(&mut self, inventory: Result<ndms_io::MidiInventory, String>) {
         self.midi_inventory = Some(inventory);
     }
@@ -2608,6 +2678,8 @@ impl Settings {
                                         self.plugin_scan_root.as_ref().map(|root| root.join("logs")),
                                     );
                                 }
+                            } else if self.page == Page::Updates {
+                                self.updates.show(ui, draft, self.current.last_update_check);
                             } else if self.page == Page::Language {
                                 draft.translations.show(
                                     ui,
@@ -2633,7 +2705,12 @@ impl Settings {
                                     &mut connection_panel,
                                 );
                                 if self.page == Page::Midi {
-                                    midi_input_choices(ui, draft, &mut self.midi_inventory);
+                                    midi_input_choices(
+                                        ui,
+                                        draft,
+                                        &mut self.midi_inventory,
+                                        &self.performance_midi_connections,
+                                    );
                                 }
                             }
                         });
@@ -2720,6 +2797,7 @@ impl Settings {
             });
             self.current = Preferences {
                 mcp_listener: self.current.mcp_listener.take(),
+                last_update_check: self.current.last_update_check,
                 clip_panel: self.current.clip_panel,
                 dock_sizes: std::mem::take(&mut self.current.dock_sizes),
                 recent_instruments: std::mem::take(&mut self.current.recent_instruments),
@@ -2829,6 +2907,7 @@ mod tests {
                 "Language",
                 "Editing",
                 "Library",
+                "Updates",
                 "Shortcuts",
             ],
         );
@@ -3062,17 +3141,20 @@ mod tests {
     }
 
     #[test]
-    fn f2070_midi_settings_identify_the_input_blocked_by_the_connection_limit() {
+    fn f2070_midi_settings_keep_waiting_inputs_enabled_and_persisted() {
         use egui::{Event, RawInput, accesskit};
         let ctx = Context::default();
         ctx.enable_accesskit();
         theme::install_offscreen(&ctx, false);
-        let mut draft = Preferences {
-            language: Language::English,
-            performance_midi_inputs: (1..=16).collect(),
+        let mut storage = Store(format!(
+            "(language:English,performance_midi_inputs:{:?})",
+            (2..=17).rev().collect::<Vec<_>>()
+        ));
+        let mut settings = Settings {
+            current: Preferences::load(Some(&storage)),
             ..Default::default()
         };
-        let mut inventory = Some(Ok(ndms_io::MidiInventory {
+        settings.set_midi_inventory(Ok(ndms_io::MidiInventory {
             backend: Some("synthetic"),
             inputs: (1..=17)
                 .map(|id| ndms_io::MidiPortInfo {
@@ -3083,65 +3165,113 @@ mod tests {
             outputs: Vec::new(),
             error: None,
         }));
-        let mut frame = |draft: &mut Preferences, events| {
+        settings.set_performance_midi_connections(
+            (2..=17).map(|id| (id, PerformanceMidiConnection::Connected)),
+        );
+        settings.open();
+        settings.open_midi();
+        let frame = |settings: &mut Settings, events| {
             ctx.run(
                 RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 1000.0),
+                    )),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        midi_input_choices(ui, draft, &mut inventory);
-                    });
-                },
+                |ctx| settings.show(ctx, true, &[], &[], None, |_, _, _| ()),
             )
             .platform_output
             .accesskit_update
             .unwrap()
             .nodes
         };
-        fn checkbox(
-            nodes: &[(accesskit::NodeId, accesskit::Node)],
-            label: &str,
-        ) -> (accesskit::NodeId, bool) {
-            let (id, node) = nodes
+        let click = |settings: &mut Settings,
+                     nodes: &[(accesskit::NodeId, accesskit::Node)],
+                     label| {
+            let (target, node) = nodes
                 .iter()
                 .find(|(_, node)| {
-                    node.role() == accesskit::Role::CheckBox && node.label() == Some(label)
+                    node.label() == Some(label) && node.supports_action(accesskit::Action::Click)
                 })
-                .unwrap_or_else(|| panic!("missing MIDI checkbox {label}"));
-            (*id, node.is_disabled())
-        }
-        let click = |target| {
-            vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
-                action: accesskit::Action::Click,
-                target,
-                data: None,
-            })]
+                .unwrap_or_else(|| panic!("missing MIDI setting {label}"));
+            assert!(!node.is_disabled(), "{label} is disabled");
+            frame(
+                settings,
+                vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target: *target,
+                    data: None,
+                })],
+            );
+            frame(settings, vec![])
         };
 
-        let nodes = frame(&mut draft, vec![]);
-        let blocked = "Keyboard 17 · Not connected (16 MIDI input limit)";
-        let (keyboard17, disabled) = checkbox(&nodes, blocked);
-        assert!(disabled);
-        frame(&mut draft, click(keyboard17));
-        assert!(!draft.performance_midi_inputs.contains(&17));
+        let initial = (2..=17).collect::<Vec<_>>();
+        assert_eq!(
+            settings.current.approved_midi_ports().collect::<Vec<_>>(),
+            initial
+        );
+        frame(&mut settings, vec![]);
+        let nodes = frame(&mut settings, vec![]);
+        let nodes = click(&mut settings, &nodes, "Keyboard 1");
+        let blocked = "Keyboard 1 · Not connected (16 MIDI input limit)";
+        assert!(
+            nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some(blocked) && !node.is_disabled())
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Keyboard 17 · Connected"))
+        );
+        assert_eq!(
+            settings.preview().approved_midi_ports().collect::<Vec<_>>(),
+            initial
+        );
+        assert_eq!(
+            settings.current.selected_midi_ports().collect::<Vec<_>>(),
+            initial
+        );
+        click(&mut settings, &nodes, "Apply");
 
-        let (keyboard1, disabled) = checkbox(&nodes, "Keyboard 1");
-        assert!(!disabled);
-        frame(&mut draft, click(keyboard1));
-        let nodes = frame(&mut draft, vec![]);
-        let (keyboard17, disabled) = checkbox(&nodes, "Keyboard 17");
-        assert!(!disabled);
-        frame(&mut draft, click(keyboard17));
-        assert_eq!(draft.performance_midi_inputs, (2..=17).collect());
+        eframe::set_value(&mut storage, "preferences", &settings.current);
+        settings.current = Preferences::load(Some(&storage));
+        assert_eq!(
+            settings.current.selected_midi_ports().collect::<Vec<_>>(),
+            (2..=17).chain([1]).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            settings.current.approved_midi_ports().collect::<Vec<_>>(),
+            initial
+        );
+        settings.open();
+        settings.open_midi();
+        frame(&mut settings, vec![]);
+        let nodes = frame(&mut settings, vec![]);
+        let nodes = click(&mut settings, &nodes, "Keyboard 2 · Connected");
+        assert!(
+            nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Keyboard 1 · Waiting for connection"))
+        );
+        assert_eq!(
+            settings.current.approved_midi_ports().collect::<Vec<_>>(),
+            initial
+        );
+        click(&mut settings, &nodes, "Apply");
+        assert_eq!(
+            settings.current.approved_midi_ports().collect::<Vec<_>>(),
+            (3..=17).chain([1]).collect::<Vec<_>>()
+        );
 
-        draft.performance_midi_inputs.insert(1);
-        let nodes = frame(&mut draft, vec![]);
-        let (keyboard17, disabled) = checkbox(&nodes, blocked);
-        assert!(!disabled);
-        frame(&mut draft, click(keyboard17));
-        assert_eq!(draft.performance_midi_inputs, (1..=16).collect());
+        let incomplete = Store(
+            "(performance_midi_inputs:[-2,8],performance_midi_input_priority:[9,8,8])".into(),
+        );
+        let prefs = Preferences::load(Some(&incomplete));
+        assert_eq!(prefs.approved_midi_ports().collect::<Vec<_>>(), [8, -2]);
     }
 
     #[test]

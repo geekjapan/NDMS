@@ -209,6 +209,10 @@ impl Subscription {
         }
     }
 
+    pub(crate) fn surface_claimed(&self) -> bool {
+        self.source.borrow().surface_claims != 0
+    }
+
     pub(crate) fn set_surface_claim(&self, active: bool) {
         self.set_surface_claim_at(active, ndms_io::midi_host_time);
     }

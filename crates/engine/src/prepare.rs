@@ -71,15 +71,24 @@ pub(crate) fn frozen_tracks(
     Ok(frozen)
 }
 
-pub(crate) fn renderer(
+pub(super) enum RenderMode<'a> {
+    Song(Option<&'a mut dyn WarpCacheProvider>),
+    BoundedAudition,
+}
+
+pub(super) fn renderer(
     doc: &ProjectDocument,
     sample_rate: impl Into<f64>,
     mut frozen: FrozenTracks,
     hosted: HostedInserts,
     custom: &CustomPrograms,
     streaming: StreamConfig<'_>,
-    mut warp: Option<&mut dyn WarpCacheProvider>,
+    mode: RenderMode<'_>,
 ) -> Result<Renderer, RenderError> {
+    let (mut warp, bounded_audition) = match mode {
+        RenderMode::Song(warp) => (warp, false),
+        RenderMode::BoundedAudition => (None, true),
+    };
     let sample_rate = sample_rate.into();
     if !(0.5..=f64::from(u32::MAX)).contains(&sample_rate) {
         return Err(RenderError::InvalidSampleRate);
@@ -467,6 +476,7 @@ pub(crate) fn renderer(
                 TrackSource::Instrument(source) => source
                     .chain
                     .tail_frames(max_note_beats)
+                    .or_else(|| bounded_audition.then_some(0))
                     .ok_or_else(|| unsupported("Instrument", "unbounded MIDI effect tail")),
                 _ => Ok(0),
             })

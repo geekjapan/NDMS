@@ -8,6 +8,7 @@ use crate::{NotaEngine, NotaResult, access, change};
 
 use super::media::{region, source_sample};
 use super::ranges::raise_fade;
+use super::warp::played_window;
 use super::{AUDIO, ClipAddress, INVALID, MIDI, array_mut, field, finite, items, kind};
 
 const MIN_BEATS: f64 = 0.0001;
@@ -26,12 +27,8 @@ pub(crate) fn clip_end(engine: &Engine, kind: &str, clip: &Value) -> Option<f64>
     }
     if clip["warpEnabled"].as_i64().unwrap_or(0) != 0 {
         let width = field(clip, "warpBeats", 0.0);
-        let a = field(clip, "warpPlayStart", 0.0);
-        let b = clip["warpPlayEnd"]
-            .as_f64()
-            .filter(|v| *v > a)
-            .unwrap_or(width);
-        return Some(start + b - a);
+        let window = played_window(clip, width);
+        return Some(start + window.end - window.start);
     }
     let sample = source_sample(engine, clip)?;
     let (_, length) = region(clip, sample)?;
@@ -309,11 +306,8 @@ pub(crate) fn slice_clip(
         }
         let reverse = clip["reversed"].as_bool().unwrap_or(false);
         if clip["warpEnabled"].as_i64().unwrap_or(0) != 0 {
-            let first = field(clip, "warpPlayStart", 0.0);
-            let last = clip["warpPlayEnd"]
-                .as_f64()
-                .filter(|v| *v > first)
-                .unwrap_or(field(clip, "warpBeats", 0.0));
+            let window = played_window(clip, field(clip, "warpBeats", 0.0));
+            let (first, last) = (window.start, window.end);
             if result["warpSourceWindow"].is_null() && retained.is_none() {
                 result["warpSourceWindow"] = json!({
                     "playStart": first,
@@ -871,11 +865,8 @@ pub extern "C" fn nota_clip_resize_audio(
                 return Err(INVALID);
             }
             let minimum = MIN_BEATS.min(width);
-            let first = field(original, "warpPlayStart", 0.0);
-            let last = original["warpPlayEnd"]
-                .as_f64()
-                .filter(|v| *v > first)
-                .unwrap_or(width);
+            let window = played_window(original, width);
+            let (first, last) = (window.start, window.end);
             let (actual, first, last) = if original["reversed"].as_bool().unwrap_or(false) {
                 let new_end = (last - delta).clamp(minimum, width);
                 let actual = (old_start + last - new_end).max(0.0);
@@ -978,11 +969,8 @@ pub extern "C" fn nota_clip_stretch_audio(
         fields.remove("warpSourceWindow");
         clip["startBeat"] = json!(start);
         let width = field(original, "warpBeats", 0.0);
-        let first = field(original, "warpPlayStart", 0.0);
-        let last = original["warpPlayEnd"]
-            .as_f64()
-            .filter(|v| *v > first)
-            .unwrap_or(width);
+        let window = played_window(original, width);
+        let (first, last) = (window.start, window.end);
         let enabled = original["warpEnabled"].as_i64().unwrap_or(0) != 0 && width > 0.0;
         let trimmed = enabled && (first > 0.0 || last < width);
         let warp_scale = if enabled && last > first {
@@ -1036,6 +1024,120 @@ mod tests {
         track_clip::nota_engine_set_split_fades,
     };
     use std::{f32::consts::TAU, ffi::CString};
+
+    fn implicit_warp_clip() -> (tempfile::TempDir, *mut NotaEngine, i32) {
+        use crate::clips::warp::{nota_clip_set_warp, nota_clip_set_warp_markers};
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("pulse.wav");
+        let mut frames = vec![[0.0; 2]; 512];
+        frames[128] = [0.5, -0.25];
+        ndms_media::Audio {
+            sample_rate: 48_000,
+            frames,
+        }
+        .write_wav(&path)
+        .unwrap();
+        let path = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let engine = nota_engine_create();
+        let track = nota_engine_add_audio_track(engine);
+        assert_eq!(
+            unsafe { nota_track_add_audio_clip(engine, track, path.as_ptr(), 3.0) },
+            0
+        );
+        let source = [0.0, 512.0];
+        let beats = [0.0, 2.5];
+        assert_eq!(
+            unsafe {
+                nota_clip_set_warp_markers(engine, track, 0, source.as_ptr(), beats.as_ptr(), 2)
+            },
+            NotaResult::Ok,
+        );
+        assert_eq!(nota_clip_set_warp(engine, track, 0, 1, 5), NotaResult::Ok);
+        set_fixture_warp_trim(engine, track, 0.75, 0.0);
+        (root, engine, track)
+    }
+
+    fn set_fixture_warp_trim(engine: *mut NotaEngine, track: i32, start: f64, end: f64) {
+        // Seed the saved desktop warp window, since the ABI trim setter takes explicit bounds.
+        assert_eq!(
+            change(engine, |engine| {
+                let address = ClipAddress::arrangement(engine, track, 0)?;
+                engine.edit_manifest(|manifest| {
+                    let clip = address.content_mut(manifest)?;
+                    clip["warpPlayStart"] = json!(start);
+                    clip["warpPlayEnd"] = json!(end);
+                    Ok(())
+                })
+            }),
+            NotaResult::Ok,
+        );
+    }
+
+    fn authored_warp_beats(engine: *mut NotaEngine, track: i32, clip: i32) -> [f64; 3] {
+        access(engine, [f64::NAN; 3], [f64::NAN; 3], |engine| {
+            let address = ClipAddress::arrangement(engine, track, clip).unwrap();
+            let clip = address.get(engine);
+            ["startBeat", "warpPlayStart", "warpPlayEnd"].map(|key| field(clip, key, 0.0))
+        })
+    }
+
+    #[test]
+    fn implicit_warp_tail_survives_length_and_marker_edits_until_start_falls_outside() {
+        use crate::clips::warp::{nota_clip_set_warp_length, nota_clip_set_warp_markers};
+
+        let (_root, engine, track) = implicit_warp_clip();
+        assert_eq!(
+            nota_clip_set_warp_length(engine, track, 0, 1.5),
+            NotaResult::Ok
+        );
+        assert_eq!(authored_warp_beats(engine, track, 0), [3.0, 0.75, 0.0]);
+        assert_eq!(
+            nota_clip_set_warp_length(engine, track, 0, 0.5),
+            NotaResult::Ok
+        );
+        let duplicate = nota_clip_duplicate(engine, track, 0);
+        assert_eq!(duplicate, 1);
+        assert_eq!(authored_warp_beats(engine, track, duplicate)[0], 3.5);
+        assert_eq!(authored_warp_beats(engine, track, 0), [3.0, 0.0, 0.0]);
+
+        assert_eq!(
+            nota_clip_set_warp_length(engine, track, 0, 2.5),
+            NotaResult::Ok
+        );
+        set_fixture_warp_trim(engine, track, 0.25, 1.5);
+        let source = [0.0, 512.0];
+        let beats = [0.0, 0.75];
+        assert_eq!(
+            unsafe {
+                nota_clip_set_warp_markers(engine, track, 0, source.as_ptr(), beats.as_ptr(), 2)
+            },
+            NotaResult::Ok,
+        );
+        assert_eq!(authored_warp_beats(engine, track, 0), [3.0, 0.25, 0.0]);
+        assert_eq!(
+            nota_clip_set_warp_length(engine, track, 0, 1.25),
+            NotaResult::Ok
+        );
+        assert_eq!(authored_warp_beats(engine, track, 0), [3.0, 0.25, 0.0]);
+        nota_engine_destroy(engine);
+    }
+
+    #[test]
+    fn implicit_warp_tail_with_stale_saved_start_can_split_at_its_played_beat() {
+        use crate::clips::warp::nota_clip_set_warp_length;
+
+        let (_root, engine, track) = implicit_warp_clip();
+        assert_eq!(
+            nota_clip_set_warp_length(engine, track, 0, 0.5),
+            NotaResult::Ok
+        );
+        set_fixture_warp_trim(engine, track, 0.75, 0.0);
+        assert_eq!(nota_clip_split(engine, track, 0, 3.25), 1);
+        assert_eq!(authored_warp_beats(engine, track, 0), [3.0, 0.0, 0.25]);
+        assert_eq!(authored_warp_beats(engine, track, 1), [3.25, 0.25, 0.5]);
+        nota_engine_destroy(engine);
+    }
 
     #[test]
     fn repeated_warp_splits_preserve_the_original_audio() {

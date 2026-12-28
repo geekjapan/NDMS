@@ -31,6 +31,9 @@ mod process;
 #[doc(hidden)]
 pub use process::windows::serve_windows_worker;
 mod project_history;
+mod tool_draft;
+pub use project_history::VersionAnnotation;
+pub use tool_draft::{DraftContent, ToolDraft};
 mod project_view;
 mod rack;
 mod rack_grouping;
@@ -317,6 +320,8 @@ impl ScriptHost {
         if !output.result.is_null()
             || !output.edits.is_empty()
             || !output.granted_edits.is_empty()
+            || output.annotation.is_some()
+            || output.draft.is_some()
             || !output.log.is_empty()
             || output.declaration.is_some()
             || !output.listeners.is_empty()
@@ -879,6 +884,8 @@ impl ScriptHost {
                     rhythms,
                     sample_infos,
                     shared_versions: None,
+                    can_annotate_versions: false,
+                    draft_id: None,
                     shared_appearance: None,
                     shared_live: None,
                     shared_samples: None,
@@ -971,6 +978,50 @@ impl ScriptHost {
         }
         let (destructive_operations, validate_clip_edits) =
             validate_edit_access(&run.request, &output)?;
+        if run.request.project.can_annotate_versions && !output.edits.is_empty() {
+            return Err(ScriptError::Input(
+                "version annotation must be the only edit in a run",
+            ));
+        }
+        let draft = if let Some(draft) = output.draft {
+            if !matches!(run.request.mode, RunMode::Run)
+                || run.request.project.can_annotate_versions
+                || !matches!(
+                    output.declaration.as_ref().map(|tool| tool.can),
+                    Some(ToolAccess::Change | ToolAccess::Destroy)
+                )
+                || !output.edits.is_empty()
+                || output.annotation.is_some()
+                || !output.granted_edits.is_empty()
+            {
+                return Err(ScriptError::Input(
+                    "a draft must be the only edit in a direct change run",
+                ));
+            }
+            let draft = draft.check(&run.request.project, self, cancel)?;
+            check()?;
+            Some(draft)
+        } else {
+            None
+        };
+        if let Some(annotation) = &output.annotation {
+            let snapshot = run
+                .request
+                .project
+                .shared_versions
+                .as_deref()
+                .filter(|_| {
+                    run.request.project.can_annotate_versions
+                        && run.version_publication.is_some()
+                        && matches!(run.request.mode, RunMode::Run)
+                        && matches!(
+                            output.declaration.as_ref().map(|tool| tool.can),
+                            Some(ToolAccess::Change | ToolAccess::Destroy)
+                        )
+                })
+                .ok_or(ScriptError::Input("invalid staged version annotation"))?;
+            annotation.project(&mut serde_json::from_str(snapshot)?)?;
+        }
         let mut arrangement = run.request.arrangement;
         let mut project = run.request.project;
         let mut ids = run.ids;
@@ -1526,6 +1577,8 @@ impl ScriptHost {
             mode: run.request.mode,
             cancel: cancel.clone(),
             declaration: output.declaration,
+            annotation: output.annotation,
+            draft,
             listeners: output.listeners,
             stop_mode: output.stop_mode,
             result: output.result,
@@ -1589,6 +1642,17 @@ impl ScriptHost {
         )
     }
 
+    /// Apply a standalone version annotation after the owner confirms the staged request.
+    pub fn commit_version_annotation(
+        &self,
+        session: &mut ProjectSession,
+        staged: StagedRun,
+        cancel: &Cancellation,
+        write: &mut dyn FnMut(&VersionAnnotation) -> Result<(), ScriptError>,
+    ) -> Result<RunResult, ScriptError> {
+        self.commit_tool(session, staged, cancel, None, CommitKind::Annotate(write))
+    }
+
     /// Apply a validated, non-destructive controller run in its current movement's undo step.
     pub fn commit_controller_with_transport(
         &self,
@@ -1613,8 +1677,13 @@ impl ScriptHost {
         staged: StagedRun,
         cancel: &Cancellation,
         transport: Option<ScriptTransport>,
-        kind: CommitKind,
+        kind: CommitKind<'_>,
     ) -> Result<RunResult, ScriptError> {
+        if staged.annotation.is_some() != matches!(kind, CommitKind::Annotate(_)) {
+            return Err(ScriptError::Input(
+                "confirm this run's version annotation first",
+            ));
+        }
         if matches!(kind, CommitKind::Confirmed) {
             if !matches!(staged.mode, RunMode::Run) || staged.destructive_operations.is_empty() {
                 return Err(ScriptError::Input("expected a destructive local tool run"));
@@ -1650,7 +1719,7 @@ impl ScriptHost {
         staged: StagedRun,
         cancel: &Cancellation,
         transport: Option<ScriptTransport>,
-        kind: CommitKind,
+        kind: CommitKind<'_>,
     ) -> Result<RunResult, ScriptError> {
         self.verify_staged(&staged, cancel)?;
         let mut staged = staged;
@@ -1714,6 +1783,16 @@ impl ScriptHost {
         live::check(staged.live_publication.as_deref(), needs_port)?;
         source_reads::check(staged.source_publication.as_deref())?;
         sample_info::publication::check(staged.sample_publication.as_deref())?;
+        if let CommitKind::Annotate(write) = kind {
+            project_history::check(staged.version_publication.as_deref())?;
+            if staged.stamp != session.stamp() {
+                return Err(ScriptError::Input(
+                    "project changed before version annotation",
+                ));
+            }
+            write(staged.annotation.as_ref().expect("confirmed annotation"))?;
+            return Ok(staged.into_result(session.stamp()));
+        }
         let tempo = staged
             .commands
             .iter()
@@ -1747,9 +1826,10 @@ impl ScriptHost {
     }
 }
 
-enum CommitKind {
+enum CommitKind<'a> {
     Regular,
     Confirmed,
+    Annotate(&'a mut dyn FnMut(&VersionAnnotation) -> Result<(), ScriptError>),
     Controller(Option<Stamp>),
 }
 
@@ -1957,6 +2037,8 @@ pub struct StagedRun {
     mode: RunMode,
     cancel: Cancellation,
     declaration: Option<ToolDeclaration>,
+    annotation: Option<VersionAnnotation>,
+    draft: Option<ToolDraft>,
     listeners: Vec<ListenerSpec>,
     stop_mode: Option<StopMode>,
     stamp: Stamp,
@@ -1971,6 +2053,10 @@ impl StagedRun {
         self.declaration.as_ref()
     }
 
+    pub fn version_annotation(&self) -> Option<&VersionAnnotation> {
+        self.annotation.as_ref()
+    }
+
     pub fn destructive_operations(&self) -> &[&'static str] {
         &self.destructive_operations
     }
@@ -1979,6 +2065,7 @@ impl StagedRun {
         RunResult {
             stamp,
             fingerprint: self.fingerprint,
+            draft: self.draft,
             result: self.result,
             log: self.log,
         }
@@ -1989,6 +2076,7 @@ impl StagedRun {
 pub struct RunResult {
     pub stamp: Stamp,
     pub fingerprint: Fingerprint,
+    pub draft: Option<ToolDraft>,
     pub result: Value,
     pub log: Vec<String>,
 }

@@ -497,7 +497,7 @@ fn strip(
     let frame = egui::Frame::new()
         .fill(if selected { SELECTED } else { PANEL })
         .stroke(Stroke::new(1.0, if selected { SUBTLE } else { LINE }))
-        .corner_radius(5.0)
+        .corner_radius(radius(RadiusStep::Group, 5))
         .inner_margin(if compact {
             egui::Margin::symmetric(4, 4)
         } else {
@@ -514,7 +514,11 @@ fn strip(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let (dot, _) = ui.allocate_exact_size(vec2(5.0, 16.0), Sense::hover());
-                ui.painter().rect_filled(dot, 1.0, track_color(track.color));
+                ui.painter().rect_filled(
+                    dot,
+                    radius(RadiusStep::Fine, 1),
+                    track_color(track.color),
+                );
                 let mut title_width = if compact { 53.0 } else { 80.0 };
                 if track.kind == "Group" {
                     folds.button(ui, track);

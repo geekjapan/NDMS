@@ -154,6 +154,35 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                 geometry.map(|geo| geo.frames),
             )?;
         }
+        SetAudioClipWarpWindow {
+            clip,
+            warp,
+            play_window: [start, end],
+        } => {
+            let pos = position(edit, *clip, ClipKind::Audio)?;
+            let frames = audio_geometry(&edit.document, edit.clip(pos))?.frames;
+            let clip = edit.clip_mut(pos)?;
+            let effective_end = if *end == 0.0 { warp.beats } else { *end };
+            if !start.is_finite()
+                || !end.is_finite()
+                || *start < 0.0
+                || effective_end <= *start
+                || effective_end > warp.beats
+                || warp.markers.len() < 2
+            {
+                return Err(SessionError::InvalidEdit("invalid warp play window"));
+            }
+            beat(clip, "warpPlayStart", 0.0)?;
+            beat(clip, "warpPlayEnd", 0.0)?;
+            let start = if *end == 0.0 {
+                ndms_clip::warp_play_window(*start, *end, warp.beats).start
+            } else {
+                *start
+            };
+            set_number(clip, "warpPlayStart", start, 0.0)?;
+            set_number(clip, "warpPlayEnd", *end, 0.0)?;
+            set_warp(clip, Some(warp), Some(frames))?;
+        }
         _ => unreachable!(),
     }
     Ok(())

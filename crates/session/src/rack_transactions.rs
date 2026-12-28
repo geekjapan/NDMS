@@ -179,6 +179,12 @@ pub enum RackEdit {
         slot: usize,
         values: Vec<(usize, f32)>,
     },
+    #[serde(skip)]
+    EditAuroraWavetable {
+        chain: usize,
+        osc: usize,
+        edit: ndms_instruments::aurora_authoring::TableEdit,
+    },
     EditMosaic {
         chain: usize,
         edit: crate::MosaicEdit,
@@ -470,6 +476,37 @@ pub(crate) fn apply(
             edit,
             &mut chain_remap,
         )?,
+        RackEdit::EditAuroraWavetable { chain, osc, edit } => {
+            use ndms_instruments::aurora_authoring::{KIND, edit_wavetable};
+
+            let node = device::get(batch, position);
+            let child = rack
+                .chains
+                .get_mut(*chain)
+                .map(|chain| &mut chain.instrument)
+                .filter(|child| {
+                    matches!(rack.kind, RackKind::Instrument | RackKind::Drum)
+                        && (node["pluginId"].is_null() || node["pluginId"] == "")
+                        && child.kind == KIND
+                        && child.plugin_id.is_empty()
+                })
+                .ok_or(SessionError::InvalidEdit(
+                    "chain needs a native Aurora instrument",
+                ))?;
+            let original = child
+                .payload
+                .bytes()
+                .ok_or(SessionError::InvalidEdit("invalid Aurora state"))?;
+            if let Some(state) = edit_wavetable(original, &mut serde_json::json!({}), *osc, edit)?
+                && state != original
+            {
+                ndms_instruments::parameter_values(KIND, Some(&state))?;
+                child.payload = Payload::Bytes(state);
+                true
+            } else {
+                false
+            }
+        }
         RackEdit::EditMosaic { chain, edit } => {
             let node = device::get(batch, position);
             if !node["pluginId"].is_null() && node["pluginId"] != "" {

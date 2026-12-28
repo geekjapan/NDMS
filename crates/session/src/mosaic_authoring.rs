@@ -141,10 +141,21 @@ impl CommandSnapshot {
         )?)
     }
 
-    /// Read an Instrument Rack child's zone using the parent rack's sample table.
+    /// Read a direct rack child's zone using the parent rack's sample table.
     pub fn rack_mosaic_zone_sample(
         &self,
         rack: DeviceId,
+        chain: usize,
+        zone: usize,
+    ) -> Result<Option<MosaicZoneSample>, SessionError> {
+        self.rack_mosaic_zone_sample_at(rack, None, chain, zone)
+    }
+
+    /// Read a direct rack or nested Drum Rack child's zone from the root sample table.
+    pub fn rack_mosaic_zone_sample_at(
+        &self,
+        rack: DeviceId,
+        outer_chain: Option<usize>,
         chain: usize,
         zone: usize,
     ) -> Result<Option<MosaicZoneSample>, SessionError> {
@@ -156,7 +167,8 @@ impl CommandSnapshot {
         let document = &self.current.document;
         let node = crate::device::node(document.manifest(), position);
         let state = crate::rack_edit::read_at(document, node, position)?;
-        let text = authoring_program(Some(rack_mosaic_state(&state, chain)?))?;
+        let rack = mosaic_rack_at(&state, outer_chain)?;
+        let text = authoring_program(Some(rack_mosaic_state(rack, chain)?))?;
         Ok(read_mosaic_zone_sample(
             document,
             text,
@@ -233,8 +245,18 @@ impl ProjectSession {
         rack: DeviceId,
         chain: usize,
     ) -> Result<Vec<MosaicZoneLayout>, SessionError> {
+        self.rack_mosaic_zone_layout_at(rack, None, chain)
+    }
+
+    /// Read Mosaic zone bounds for a child of a direct rack or nested Drum Rack.
+    pub fn rack_mosaic_zone_layout_at(
+        &self,
+        rack: DeviceId,
+        outer_chain: Option<usize>,
+        chain: usize,
+    ) -> Result<Vec<MosaicZoneLayout>, SessionError> {
         let rack = self.rack_state(rack)?;
-        let state = rack_mosaic_state(&rack, chain)?;
+        let state = rack_mosaic_state(mosaic_rack_at(&rack, outer_chain)?, chain)?;
         let text = authoring_program(Some(state))?;
         Ok(mosaic_zone_layout(text)?)
     }
@@ -556,12 +578,31 @@ pub(crate) fn apply(
     edit_program(candidate, track, |_, _, records| edit.apply(records))
 }
 
+fn mosaic_rack_at(
+    root: &RackState,
+    outer_chain: Option<usize>,
+) -> Result<&RackState, SessionError> {
+    let Some(outer_chain) = outer_chain else {
+        return Ok(root);
+    };
+    (root.kind == RackKind::Instrument)
+        .then(|| root.chains.get(outer_chain))
+        .flatten()
+        .map(|chain| &chain.instrument)
+        .filter(|child| child.kind == 4 && child.plugin_id.is_empty())
+        .and_then(|child| child.payload.rack())
+        .filter(|rack| rack.kind == RackKind::Drum)
+        .ok_or(SessionError::InvalidEdit("unknown nested drum rack"))
+}
+
 fn rack_mosaic_state(rack: &RackState, chain: usize) -> Result<&[u8], SessionError> {
     rack.chains
         .get(chain)
         .map(|chain| &chain.instrument)
         .filter(|child| {
-            rack.kind == RackKind::Instrument && child.kind == MOSAIC && child.plugin_id.is_empty()
+            matches!(rack.kind, RackKind::Instrument | RackKind::Drum)
+                && child.kind == MOSAIC
+                && child.plugin_id.is_empty()
         })
         .and_then(|child| child.payload.bytes())
         .ok_or(SessionError::InvalidEdit(

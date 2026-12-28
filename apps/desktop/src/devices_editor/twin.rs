@@ -413,6 +413,12 @@ fn show_matrix(
             });
     }
 
+    let entry_id = ui.id().with("route-entry");
+    let entry_key = entry_id.with((side as u8, part as u8));
+    let field_id = entry_id.with("field");
+    let mut entry = Gesture::<RouteEntry>::take(ui, entry_key, stamp);
+    let mut next_entry = None;
+
     egui::Grid::new("twin-matrix")
         .min_col_width(width)
         .show(ui, |ui| {
@@ -443,16 +449,70 @@ fn show_matrix(
                         .iter()
                         .find(|r| r.source == source && r.destination == destination);
                     ui.push_id((source, destination, side as u8, part as u8), |ui| {
-                        if let Some(change) = route_cell(
-                            ui,
-                            stamp,
-                            width,
-                            side,
-                            (source, destination),
-                            current,
-                            routes.len() < SLOTS,
-                        ) {
+                        let cell = (source, destination);
+                        let change = if let Some(route) =
+                            current.filter(|_| entry.as_ref().is_some_and(|e| e.cell == cell))
+                        {
+                            let draft = entry.take().unwrap().draft;
+                            let depth = route_depth(route, side);
+                            match route_entry(ui, field_id, width, cell, depth, draft) {
+                                EntryResult::Editing(draft) => {
+                                    next_entry = Some((
+                                        stamp,
+                                        RouteEntry {
+                                            cell,
+                                            draft: Some(draft),
+                                        },
+                                    ));
+                                    None
+                                }
+                                EntryResult::Commit(change, step) => {
+                                    if let Some(step) = step {
+                                        let occupied: Vec<_> = sources
+                                            .iter()
+                                            .flat_map(|&s| {
+                                                destinations.iter().filter_map(move |&d| {
+                                                    routes
+                                                        .iter()
+                                                        .any(|r| {
+                                                            (r.source, r.destination) == (s, d)
+                                                        })
+                                                        .then_some((s, d))
+                                                })
+                                            })
+                                            .collect();
+                                        let i = occupied
+                                            .iter()
+                                            .position(|&other| other == cell)
+                                            .unwrap();
+                                        let next =
+                                            (i as isize + step).rem_euclid(occupied.len() as isize);
+                                        let owner = Stamp {
+                                            revision: stamp
+                                                .revision
+                                                .saturating_add(u64::from(change.is_some())),
+                                            ..stamp
+                                        };
+                                        next_entry = Some((
+                                            owner,
+                                            RouteEntry {
+                                                cell: occupied[next as usize],
+                                                draft: None,
+                                            },
+                                        ));
+                                    }
+                                    change
+                                }
+                            }
+                        } else {
+                            route_cell(ui, stamp, width, side, cell, current, routes.len() < SLOTS)
+                        };
+                        if let Some(change) = change {
                             edit(match change {
+                                CellEdit::TypeValue => {
+                                    next_entry = Some((stamp, RouteEntry { cell, draft: None }));
+                                    return;
+                                }
                                 CellEdit::Remove(slot) => TwinEdit::RemoveRoute { part, slot },
                                 CellEdit::Depth(depth) => TwinEdit::SetRoute {
                                     part,
@@ -473,6 +533,19 @@ fn show_matrix(
                 ui.end_row();
             }
         });
+    match next_entry {
+        Some((owner, entry)) => {
+            if entry.draft.is_none() {
+                if !ui.memory(|memory| memory.has_focus(field_id)) {
+                    egui::text_edit::TextEditState::default().store(ui.ctx(), field_id);
+                    ui.memory_mut(|memory| memory.request_focus(field_id));
+                }
+                ui.ctx().request_repaint();
+            }
+            Gesture::store(ui, entry_key, owner, entry);
+        }
+        None => ui.memory_mut(|memory| memory.surrender_focus(field_id)),
+    }
     ui.data_mut(|data| data.insert_temp(key, (sources, destinations)));
 }
 
@@ -550,6 +623,7 @@ fn route_label(source: u8, destination: u8) -> String {
 }
 
 enum CellEdit {
+    TypeValue,
     Remove(u8),
     Depth(f32),
 }
@@ -564,20 +638,14 @@ fn route_cell(
     has_free_slot: bool,
 ) -> Option<CellEdit> {
     let id = ui.id().with("route-drag");
-    let original = route.map(|route| {
-        if side == TwinSide::A {
-            route.depth_a
-        } else {
-            route.depth_b
-        }
-    });
+    let original = route.map(|route| route_depth(route, side));
     let mut drag = Gesture::<f32>::take(ui, id, stamp);
     let enabled = route.is_some() || has_free_slot;
     let preview = drag.or(original);
     let text = preview.map_or_else(|| "·".into(), |value| format!("{:+.0}%", value * 100.0));
     let title = route_label(source, destination);
     let tooltip = if enabled {
-        format!("{title}. Drag to set depth. Double-click or Delete to remove.")
+        format!("{title}. Drag to set depth. Alt-click to type. Double-click or Delete to clear.")
     } else {
         format!("{title}. Matrix is full.")
     };
@@ -598,15 +666,51 @@ fn route_cell(
         )
     });
 
-    let (pressed, fine, up, down, delete) = ui.input(|input| {
+    let popup = egui::Popup::context_menu(&response);
+    let menu_id = popup.get_id();
+    let menu_gesture = Gesture::<()>::take(ui, menu_id.with("owner"), stamp);
+    if let Some(route) = route.filter(|_| response.secondary_clicked() || menu_gesture.is_some()) {
+        let choice = popup.show(|ui| {
+            ui.label(&title);
+            ui.separator();
+            if ui.button("Type value…").clicked() {
+                ui.close();
+                Some(CellEdit::TypeValue)
+            } else if ui.button("Clear").clicked() {
+                ui.close();
+                Some(CellEdit::Remove(route.slot))
+            } else {
+                None
+            }
+        });
+        if egui::Popup::is_id_open(ui.ctx(), menu_id) {
+            Gesture::store(ui, menu_id.with("owner"), stamp, ());
+        }
+        if let Some(choice) = choice.and_then(|menu| menu.inner) {
+            return Some(choice);
+        }
+    } else if popup.is_open() {
+        egui::Popup::close_id(ui.ctx(), menu_id);
+    }
+
+    let (pressed, alt, fine, up, down, delete) = ui.input(|input| {
         (
             input.pointer.button_pressed(PointerButton::Primary),
+            input.modifiers.alt,
             input.modifiers.shift || input.modifiers.ctrl || input.modifiers.mac_cmd,
             input.key_pressed(Key::ArrowUp),
             input.key_pressed(Key::ArrowDown),
             input.key_pressed(Key::Delete) || input.key_pressed(Key::Backspace),
         )
     });
+    if route.is_some() {
+        if alt && response.clicked_by(PointerButton::Primary) {
+            return Some(CellEdit::TypeValue);
+        }
+        if alt && response.is_pointer_button_down_on() {
+            return None;
+        }
+    }
     if response.double_clicked_by(PointerButton::Primary) && (drag.is_some() || pressed)
         || response.has_focus() && delete
     {
@@ -645,6 +749,122 @@ fn route_cell(
         return Some(CellEdit::Depth(0.5));
     }
     None
+}
+
+fn route_depth(route: &TwinRoute, side: TwinSide) -> f32 {
+    if side == TwinSide::A {
+        route.depth_a
+    } else {
+        route.depth_b
+    }
+}
+
+#[derive(Clone)]
+struct RouteEntry {
+    cell: (u8, u8),
+    draft: Option<String>,
+}
+
+enum EntryResult {
+    Editing(String),
+    Commit(Option<CellEdit>, Option<isize>),
+}
+
+fn route_entry(
+    ui: &mut Ui,
+    id: Id,
+    width: f32,
+    (source, destination): (u8, u8),
+    depth: f32,
+    draft: Option<String>,
+) -> EntryResult {
+    use egui::Modifiers;
+
+    let start = draft.is_none();
+    let initial = format!("{:+.0}%", depth * 100.0);
+    let mut draft = draft.unwrap_or_else(|| initial.clone());
+    if start {
+        let mut state = egui::text_edit::TextEditState::default();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(draft.chars().count()),
+            )));
+        state.store(ui.ctx(), id);
+        ui.memory_mut(|memory| {
+            if !memory.has_focus(id) {
+                memory.request_focus(id);
+            }
+            memory.move_focus(egui::FocusDirection::None);
+        });
+    }
+
+    let field = egui::TextEdit::singleline(&mut draft)
+        .id(id)
+        .desired_width(width)
+        .margin(egui::Margin::ZERO)
+        .min_size(egui::vec2(width, 19.0))
+        .lock_focus(true)
+        .return_key(None)
+        .show(ui)
+        .response;
+    field.widget_info(|| {
+        let mut info = egui::WidgetInfo::text_edit(true, &initial, &draft, "");
+        info.label = Some(format!("{} depth", route_label(source, destination)));
+        info
+    });
+
+    let (enter, step, outside) = ui.input_mut(|input| {
+        let enter = input.consume_key(Modifiers::NONE, Key::Enter);
+        let step = if input.consume_key(Modifiers::SHIFT, Key::Tab) {
+            Some(-1)
+        } else if input.consume_key(Modifiers::NONE, Key::Tab) {
+            Some(1)
+        } else {
+            None
+        };
+        let outside = input.pointer.any_pressed()
+            && input
+                .pointer
+                .interact_pos()
+                .is_some_and(|pos| !field.rect.contains(pos));
+        (enter, step, outside)
+    });
+    if enter || step.is_some() || outside {
+        let change = (draft != initial)
+            .then(|| parse_depth(&draft))
+            .flatten()
+            .and_then(|value| depth_edit(Some(depth), value));
+        EntryResult::Commit(change, step)
+    } else if field.has_focus() {
+        EntryResult::Editing(draft)
+    } else {
+        EntryResult::Commit(None, None)
+    }
+}
+
+fn parse_depth(text: &str) -> Option<f32> {
+    let text = text.trim();
+    let text = text
+        .strip_suffix('%')
+        .unwrap_or(text)
+        .replace('−', "-")
+        .replace(',', ".");
+    let number = |text: &str| {
+        text.trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+    };
+    let percent = if let Some((numerator, denominator)) = text.split_once('/') {
+        number(numerator)? / number(denominator)?
+    } else {
+        number(&text)?
+    };
+    percent
+        .is_finite()
+        .then(|| (percent.clamp(-100.0, 100.0).round_ties_even() / 100.0) as f32)
 }
 
 fn depth_edit(original: Option<f32>, value: f32) -> Option<CellEdit> {

@@ -103,9 +103,11 @@ impl Editor {
                 .spawn(move || {
                     let result = match target {
                         Target::Track { track, .. } => snapshot.mosaic_zone_sample(track, zone),
-                        Target::Rack { rack, chain } => {
-                            snapshot.rack_mosaic_zone_sample(rack, chain, zone)
-                        }
+                        Target::Rack {
+                            rack,
+                            outer_chain,
+                            chain,
+                        } => snapshot.rack_mosaic_zone_sample_at(rack, outer_chain, chain, zone),
                     };
                     let result = result
                         .map_err(|error| error.to_string())

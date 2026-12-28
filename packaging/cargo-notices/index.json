@@ -294,6 +294,11 @@
         "manifest": "framework-crates/objc2-core-midi/Cargo.toml",
         "name": "objc2-core-midi",
         "version": "0.3.2"
+      },
+      {
+        "manifest": "framework-crates/objc2-foundation/Cargo.toml",
+        "name": "objc2-foundation",
+        "version": "0.3.2"
       }
     ],
     "repository": "madsmtm/objc2"
@@ -363,6 +368,11 @@
       {
         "manifest": "framework-crates/objc2-app-kit/Cargo.toml",
         "name": "objc2-app-kit",
+        "version": "0.2.2"
+      },
+      {
+        "manifest": "framework-crates/objc2-foundation/Cargo.toml",
+        "name": "objc2-foundation",
         "version": "0.2.2"
       }
     ],

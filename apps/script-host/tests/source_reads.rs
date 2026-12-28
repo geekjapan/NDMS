@@ -238,6 +238,83 @@ fn revoked_stale_and_unreviewed_source_shares_are_rejected() {
 }
 
 #[test]
+fn draft_grant_is_scoped_to_one_checked_tool_and_expires_before_commit() {
+    let (host, mut session) = fixture();
+    let stamp = session.stamp();
+    let cancel = Cancellation::default();
+    let source = r#"tool({name:"Propose",can:"change",run() {
+        const id = nota.list_user_tools()[0].id;
+        return nota.draft_user_tool({id,source:"throw new Error('proposal was run');"});
+    }})"#;
+    host.approve(Fingerprint::of(source).unwrap());
+    let current = Arc::new(AtomicBool::new(true));
+    let prepare = |session: &ProjectSession, has_draft| {
+        let lease = current.clone();
+        let mut selected = tool();
+        selected.has_draft = has_draft;
+        host.prepare(session, source, json!({}))
+            .unwrap()
+            .with_tool_drafts()
+            .unwrap()
+            .with_shared_sources(stamp, Some(selected), vec![], move || {
+                lease.load(Ordering::Acquire)
+            })
+            .unwrap()
+    };
+    assert!(host.execute(prepare(&session, true), &cancel).is_err());
+    let staged = host.execute(prepare(&session, false), &cancel).unwrap();
+    current.store(false, Ordering::Release);
+    assert!(host.commit(&mut session, staged, &cancel).is_err());
+    current.store(true, Ordering::Release);
+    let staged = host.execute(prepare(&session, false), &cancel).unwrap();
+    let result = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(result.result, ID);
+    let draft = result.draft.unwrap();
+    assert_eq!(draft.id, ID);
+    assert!(!draft.new);
+    assert!(matches!(
+        draft.content,
+        ndms_scripts::DraftContent::JavaScript(_)
+    ));
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn caught_draft_errors_still_discard_edits_and_read_only_proposals() {
+    let (host, session) = fixture();
+    let cancel = Cancellation::default();
+    for (can, body) in [
+        ("read", "nota.draft_user_tool({source:'0'})"),
+        (
+            "change",
+            "nota.set_tempo({bpm:144}); nota.draft_user_tool({source:'0'})",
+        ),
+        (
+            "change",
+            "nota.draft_user_tool({source:'0'}); nota.set_tempo({bpm:144})",
+        ),
+        (
+            "change",
+            "nota.draft_user_tool({source:'0',request:'a'.repeat(513)})",
+        ),
+        ("change", "nota.draft_user_tool({source:'0',patch:'{}'})"),
+        ("change", "nota.draft_tool_patch({patch:'{}',extra:1})"),
+    ] {
+        let source =
+            format!("tool({{name:'Propose',can:'{can}',run(){{try{{{body}}}catch(_){{}}}}}})");
+        host.approve(Fingerprint::of(&source).unwrap());
+        let run = host
+            .prepare(&session, &source, json!({}))
+            .unwrap()
+            .with_tool_drafts()
+            .unwrap();
+        assert!(host.execute(run, &cancel).is_err(), "{can}: {body}");
+    }
+    assert!(!session.can_undo());
+}
+
+#[test]
 fn reviewed_sources_cannot_be_attached_to_inspect_event_or_published_execution() {
     let (host, _) = fixture();
     let root = tempfile::tempdir().unwrap();
@@ -270,6 +347,22 @@ fn reviewed_sources_cannot_be_attached_to_inspect_event_or_published_execution()
         run.with_shared_sources(stamp, Some(tool()), vec![], || true)
     };
     let inspect = || host.prepare_bundle_inspection(&session, &reviewed).unwrap();
+    let direct = || host.prepare_bundle(&session, &reviewed, json!({})).unwrap();
+    assert!(
+        direct()
+            .with_tool_drafts()
+            .unwrap()
+            .with_version_annotations(stamp, json!([]), || true)
+            .is_err()
+    );
+    assert!(
+        direct()
+            .with_version_annotations(stamp, json!([]), || true)
+            .unwrap()
+            .with_tool_drafts()
+            .is_err()
+    );
+    assert!(inspect().with_tool_drafts().is_err());
     assert!(matches!(attach(inspect()), Err(ScriptError::Input(_))));
     let staged = host.execute(inspect(), &cancel).unwrap();
     let inspection = host.finish_inspection(staged, &cancel).unwrap();
@@ -281,6 +374,15 @@ fn reviewed_sources_cannot_be_attached_to_inspect_event_or_published_execution()
             json!({}),
         )
         .unwrap();
+    let check = host
+        .prepare_published_tool(
+            &session,
+            &reviewed,
+            inspection.tool.as_ref().unwrap(),
+            json!({}),
+        )
+        .unwrap();
+    assert!(check.with_tool_drafts().is_err());
     assert!(matches!(attach(published), Err(ScriptError::Input(_))));
     let watch = host
         .start_listeners(&session, &reviewed, &inspection)

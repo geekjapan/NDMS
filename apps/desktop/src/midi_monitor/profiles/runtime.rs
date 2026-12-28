@@ -9,7 +9,7 @@ use ndms_session::{AutomationTarget, DeviceId, ProjectSession, TrackId};
 use crate::midi_monitor::hosted;
 
 use super::{Catalog, Encoder, LAUNCHKEY_ID, MIXER_ID, Mode, Profile, ProfileAction, Role};
-use crate::midi_monitor::mapping::{Control, Edits, Parameter, Signal, current, tracks};
+use crate::midi_monitor::mapping::{Control, Edits, Parameter, Port, Signal, current, tracks};
 use crate::midi_monitor::surface::Protocol;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -74,12 +74,26 @@ pub(in crate::midi_monitor) struct Runtime {
 }
 
 impl Runtime {
+    #[cfg(test)]
     pub fn rematch(&mut self, catalog: &Catalog, name: &str, local: bool) -> bool {
+        self.rematch_input(catalog, name, local, None)
+    }
+
+    pub fn rematch_input(
+        &mut self,
+        catalog: &Catalog,
+        name: &str,
+        local: bool,
+        verified_port: Option<&Port>,
+    ) -> bool {
         let matched = match self.choice.as_deref() {
-            None => catalog.matched(name),
+            None => verified_port
+                .map_or_else(|| catalog.matched(name), |port| catalog.matched_port(port)),
             Some(id) => catalog.explicit(id),
         }
-        .filter(|profile| local || profile.protocol.is_none());
+        .filter(|profile| {
+            (local || profile.protocol.is_none()) && profile.available_on(verified_port)
+        });
         match (&self.active, matched) {
             (None, None) => return false,
             (Some(active), Some(matched)) if Arc::ptr_eq(active, matched) => return false,
@@ -171,7 +185,11 @@ impl Runtime {
     pub fn reset(&mut self) {
         self.bank = 0;
         self.surface_page = 0;
-        self.mode = Mode::Device;
+        self.mode = if self.has_learned_profile() {
+            Mode::Volume
+        } else {
+            Mode::Device
+        };
         self.pickup.clear();
     }
 
@@ -227,6 +245,12 @@ impl Runtime {
         }
     }
 
+    fn has_learned_profile(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|profile| profile.learned_port.is_some())
+    }
+
     pub fn show_knob_mode(&mut self, ui: &mut eframe::egui::Ui) {
         if !self.active.as_ref().is_some_and(|profile| {
             profile.protocol.is_some()
@@ -250,7 +274,9 @@ impl Runtime {
                     (Mode::Send(2), "Send C"),
                     (Mode::Send(3), "Send D"),
                 ];
-                for (mode, label) in &choices[..if surface { choices.len() } else { 3 }] {
+                let start = usize::from(self.has_learned_profile());
+                let end = if surface { choices.len() } else { 3 };
+                for (mode, label) in &choices[start..end] {
                     if ui.selectable_label(*mode == self.mode, *label).clicked() {
                         self.set_mode(*mode);
                     }
@@ -261,7 +287,7 @@ impl Runtime {
     }
 
     pub fn set_mode(&mut self, mode: Mode) {
-        if self.mode != mode {
+        if self.mode != mode && !(mode == Mode::Device && self.has_learned_profile()) {
             self.mode = mode;
             self.reset_pickup();
         }
@@ -386,6 +412,48 @@ mod tests {
     use crate::{Action, Desktop, Workspace, midi_monitor::mapping::Kind};
 
     #[test]
+    fn f1055_reopened_learned_profile_ignores_legacy_device_mode_button() {
+        let port = Port {
+            id: 401,
+            name: "Synthetic knob controller".into(),
+        };
+        let files =
+            super::super::ProfileFiles {
+                learned: vec![json!({
+                "format": 1,
+                "id": "learned.legacy-knob",
+                "name": port.name,
+                "match": {"portNames": [], "exactPortName": port.name, "portId": port.id},
+                "controls": [
+                    {"message": "cc", "channel": 1, "number": 11, "role": "knob", "index": 1},
+                    {"message": "note", "channel": 1, "number": 44, "role": "mode-device"}
+                ]
+            }).to_string()],
+                ..Default::default()
+            };
+        let catalog = Catalog::load(&files);
+        let session = ProjectSession::new(ProjectDocument::new());
+        let mut runtime = Runtime::default();
+        assert!(runtime.rematch_input(&catalog, &port.name, true, Some(&port)));
+        assert_eq!(runtime.mode_label(false), "Volume");
+        runtime.apply(
+            Signal {
+                control: Control {
+                    kind: Kind::Note,
+                    channel: 0,
+                    number: 44,
+                },
+                value: 1.0,
+            },
+            &session,
+            false,
+            &mut Edits::default(),
+            |_, _| false,
+        );
+        assert_eq!(runtime.mode_label(false), "Volume");
+    }
+
+    #[test]
     fn f1022_relative_steps_follow_the_latched_value_and_absolute_return_is_written() {
         let document = ProjectDocument::new()
             .with_manifest(json!({
@@ -419,6 +487,7 @@ mod tests {
                 patterns: vec![],
                 original_controls: None,
                 assignment_key: None,
+                learned_port: None,
                 controls: BTreeMap::from([
                     (
                         encoder,

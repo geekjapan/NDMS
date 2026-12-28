@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 use crate::dsp::VOICES;
 use crate::{InstrumentError, decode_params};
+
+const STRETCH_RATIO: RangeInclusive<f64> = 0.1..=10.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Policy {
@@ -247,6 +249,16 @@ impl Program {
         a[other] + fraction * (b[other] - a[other])
     }
 
+    /// Whether Sync can follow every marker segment without clamping its speed.
+    pub fn supports_sync_tempo(&self, source_rate: u32, tempo: RangeInclusive<f64>) -> bool {
+        self.warp.array_windows().all(|[a, b]| {
+            let frames_per_beat = (b[0] - a[0]) / (b[1] - a[1]);
+            let speed = frames_per_beat / (60.0 * f64::from(source_rate));
+            STRETCH_RATIO.contains(&(speed * tempo.start()))
+                && STRETCH_RATIO.contains(&(speed * tempo.end()))
+        })
+    }
+
     pub fn stretch_ratio(
         &self,
         (source_rate, output_rate): (f64, f64),
@@ -285,7 +297,7 @@ impl Program {
             source_frames_per_beat,
         );
         ((next - position) * direction / (chunk as f64 * source_rate / output_rate))
-            .clamp(0.1, 10.0)
+            .clamp(*STRETCH_RATIO.start(), *STRETCH_RATIO.end())
     }
 
     /// Ordered, non-overlapping source regions for MIDI and Drum Rack export.

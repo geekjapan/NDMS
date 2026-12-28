@@ -81,9 +81,10 @@ impl Arrangement {
         } else if response.hovered() {
             (themed(SELECTED), themed(INK))
         } else {
-            (themed(WELL), themed(MUTED))
+            (role_color("TrackOff", themed(WELL)), themed(MUTED))
         };
-        ui.painter().rect_filled(rect, 3., fill);
+        ui.painter()
+            .rect_filled(rect, radius(RadiusStep::Switch, 3), fill);
         ui.painter().text(
             rect.center(),
             Align2::CENTER_CENTER,

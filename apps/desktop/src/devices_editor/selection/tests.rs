@@ -749,3 +749,252 @@ fn f0463_cross_section_clipboard_replaces_instrument_and_remaps_destination_cont
     );
     assert!(!session.can_undo());
 }
+
+fn mixed_transfer_fixture() -> ProjectDocument {
+    let base = ProjectDocument::new();
+    let mut manifest = base.manifest().clone();
+    manifest["tracks"] = json!([
+        {"name":"Source","type":1,"instrument":{"kind":1,"bypassed":true,"preset":"Sampler state"},
+         "midiEffects":[{"kind":4,"params":[0.5]}],
+         "devices":[{"builtinKind":1,"sidechainSource":2,"sidechainTapPre":true}, {"builtinKind":4,"params":[0.4]}, {"builtinKind":16}],
+         "automation":[
+             {"target":4,"deviceIndex":0,"paramIndex":0,"points":[{"beat":0,"value":0.3}]},
+             {"target":3,"deviceIndex":-1,"paramIndex":0,"points":[{"beat":1,"value":0.5}]},
+             {"target":2,"deviceIndex":1,"paramIndex":0,"points":[{"beat":2,"value":0.7}]}
+         ],
+         "midiClips":[{"startBeat":0.0,"lengthBeats":4.0,"notes":[]}],
+         "sessionSlots":[{"scene":0,"lengthBeats":4.0,"notes":[]}]},
+        {"name":"Destination","type":1,"instrument":{"kind":11,"sidechainSource":0},
+         "midiEffects":[{"kind":1}],"devices":[{"builtinKind":3}],
+         "automation":[{"target":2,"deviceIndex":0,"paramIndex":1,"points":[{"beat":0,"value":0.2}]}],
+         "cvLinks":[{"source":1,"device":0,"targetKind":0,"param":1}],
+         "modulators":[{"id":1,"kind":0}]},
+        {"name":"Key","type":1,"instrument":{"kind":0}},
+        {"name":"Audio only","type":0,
+         "devices":[{"builtinKind":1,"sidechainSource":6,"sidechainPart":0}]},
+        {"name":"Hosted","type":1,"instrument":{"kind":-1,"pluginId":"Synthetic absent plugin"}},
+        {"name":"Conflict","type":1,"instrument":{"kind":0},
+         "automation":[{"target":3,"deviceIndex":-1,"chain":0,"paramIndex":0,"points":[]}]},
+        {"name":"Part source","type":1,"instrument":{"kind":19}}
+    ]);
+    base.with_manifest(manifest).unwrap()
+}
+
+fn open_mixed_transfer(ui: &mut Inspector, session: &ProjectSession, source: TrackId) {
+    for (label, button, modifiers) in [
+        ("Velocity", PointerButton::Primary, Modifiers::NONE),
+        ("Utility", PointerButton::Primary, Modifiers::SHIFT),
+        ("Utility", PointerButton::Secondary, Modifiers::NONE),
+        ("Move to track", PointerButton::Primary, Modifiers::NONE),
+    ] {
+        assert!(
+            ui.click(session, source, label, button, modifiers)
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn f0463_mixed_track_move_confirms_and_preserves_order_state_automation_and_sidechain() {
+    use crate::{Action, Desktop, Workspace};
+
+    let mut ui = Inspector::new();
+    let mut app = Desktop::empty(None, vec![]);
+    app.workspace = Some(Workspace::new(mixed_transfer_fixture(), &ui.ctx, false));
+    let session = &app.workspace.as_ref().unwrap().session;
+    let source = session.track_id(0).unwrap();
+    let destination = session.track_id(1).unwrap();
+    let key = session.track_id(2).unwrap();
+    let moved = [
+        (DeviceKind::Midi, 0, 1),
+        (DeviceKind::Audio, 0, 1),
+        (DeviceKind::Audio, 1, 2),
+        (DeviceKind::Instrument, 0, 0),
+    ]
+    .map(|(stage, old, new)| (stage, new, session.device_id(source, stage, old).unwrap()));
+    let before = session.document().manifest().clone();
+    let stamp = session.stamp();
+
+    open_mixed_transfer(&mut ui, session, source);
+    let (shapes, _) = ui.frame(session, source, None);
+    text_position(&shapes, "Move 4 devices to track");
+    assert!(find_text_position(&shapes, "4 · Audio only").is_none());
+
+    for label in ["2 · Destination", "Cancel"] {
+        assert!(
+            ui.click(
+                session,
+                source,
+                label,
+                PointerButton::Primary,
+                Modifiers::NONE
+            )
+            .is_empty()
+        );
+    }
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
+
+    open_mixed_transfer(&mut ui, session, source);
+    assert!(
+        ui.click(
+            session,
+            source,
+            "2 · Destination",
+            PointerButton::Primary,
+            Modifiers::NONE
+        )
+        .is_empty()
+    );
+    let commands = ui.click(
+        session,
+        source,
+        "Confirm move",
+        PointerButton::Primary,
+        Modifiers::NONE,
+    );
+    app.dispatch(Action::PanelCommands(stamp, commands), &ui.ctx);
+
+    let workspace = app.workspace.as_ref().unwrap();
+    let session = &workspace.session;
+    assert_eq!(workspace.selected_track(), Some(destination));
+    assert_eq!(session.track_index(source), None);
+    assert_eq!(session.track_index(key), Some(1));
+    for (stage, index, id) in moved {
+        assert_eq!(session.device_id(destination, stage, index), Some(id));
+    }
+    let after = session.document().manifest().clone();
+    let row = &after["tracks"][0];
+    assert_eq!(row["instrument"], before["tracks"][0]["instrument"]);
+    assert_eq!(row["midiEffects"][1], before["tracks"][0]["midiEffects"][0]);
+    assert_eq!(
+        row["devices"],
+        json!([
+            {"builtinKind":3},
+            {"builtinKind":1,"sidechainSource":1,"sidechainTapPre":true},
+            {"builtinKind":4,"params":[0.4]}
+        ])
+    );
+    assert_eq!(
+        row["automation"],
+        json!([
+            {"target":2,"deviceIndex":0,"paramIndex":1,"points":[{"beat":0,"value":0.2}]},
+            {"target":4,"deviceIndex":1,"paramIndex":0,"points":[{"beat":0,"value":0.3}]},
+            {"target":2,"deviceIndex":2,"paramIndex":0,"points":[{"beat":2,"value":0.7}]},
+            {"target":3,"deviceIndex":-1,"paramIndex":0,"points":[{"beat":1,"value":0.5}]}
+        ])
+    );
+    assert_eq!(row["cvLinks"], before["tracks"][1]["cvLinks"]);
+    assert!(row["midiClips"].is_null());
+    assert!(row["sessionSlots"].is_null());
+
+    let scratch = tempfile::tempdir().unwrap();
+    let save = scratch.path().join("moved-devices.nota");
+    ndms_storage::save_as(session.document(), &save).unwrap();
+    let reopened = ProjectDocument::open(&save).unwrap();
+    for field in [
+        "instrument",
+        "midiEffects",
+        "devices",
+        "automation",
+        "cvLinks",
+    ] {
+        assert_eq!(reopened.manifest()["tracks"][0][field], row[field]);
+    }
+
+    app.dispatch(Action::Undo, &ui.ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+    app.dispatch(Action::Redo, &ui.ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.document().manifest(), &after);
+    for (stage, index, id) in moved {
+        assert_eq!(session.device_id(destination, stage, index), Some(id));
+    }
+}
+
+#[test]
+fn f0463_mixed_track_move_blocks_unsupported_conflicting_and_stale_destinations() {
+    let mut session = ProjectSession::new(mixed_transfer_fixture());
+    let source = session.track_id(0).unwrap();
+    let destination = session.track_id(1).unwrap();
+    let stamp = session.stamp();
+    let before = session.document().manifest().clone();
+    let mut ui = Inspector::new();
+    open_mixed_transfer(&mut ui, &session, source);
+
+    for label in ["3 · Key", "5 · Hosted", "6 · Conflict", "7 · Part source"] {
+        for label in [label, "Confirm move"] {
+            assert!(
+                ui.click(
+                    &session,
+                    source,
+                    label,
+                    PointerButton::Primary,
+                    Modifiers::NONE
+                )
+                .is_empty()
+            );
+        }
+    }
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+
+    assert!(
+        ui.click(
+            &session,
+            source,
+            "2 · Destination",
+            PointerButton::Primary,
+            Modifiers::NONE
+        )
+        .is_empty()
+    );
+    let (shapes, _) = ui.frame(&session, source, None);
+    let confirm = text_position(&shapes, "Confirm move");
+    session
+        .apply(stamp, &[Command::DeleteTrack { track: destination }])
+        .unwrap();
+    let (shapes, commands) = ui.frame(
+        &session,
+        source,
+        Some((confirm, PointerButton::Primary, Modifiers::NONE)),
+    );
+    assert!(commands.is_empty());
+    assert!(find_text_position(&shapes, "Confirm move").is_none());
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn f0463_mixed_track_move_rejects_disconnects_of_surviving_listeners() {
+    let base = mixed_transfer_fixture();
+    for (track, field, listener) in [
+        (1, "devices", json!([{"builtinKind":1,"sidechainSource":0}])),
+        (5, "instrument", json!({"kind":11,"sidechainSource":0})),
+    ] {
+        let mut manifest = base.manifest().clone();
+        manifest["tracks"][track][field] = listener;
+        let session = ProjectSession::new(base.with_manifest(manifest.clone()).unwrap());
+        let source = session.track_id(0).unwrap();
+        let mut ui = Inspector::new();
+        open_mixed_transfer(&mut ui, &session, source);
+        for label in ["2 · Destination", "Confirm move"] {
+            assert!(
+                ui.click(
+                    &session,
+                    source,
+                    label,
+                    PointerButton::Primary,
+                    Modifiers::NONE
+                )
+                .is_empty(),
+                "the surviving {field} on track {track} still uses the source key",
+            );
+        }
+        assert!(!session.can_undo());
+    }
+}

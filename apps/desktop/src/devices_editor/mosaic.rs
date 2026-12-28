@@ -21,15 +21,26 @@ pub(super) const KIND: i32 = 17;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Target {
-    Track { track: TrackId, device: DeviceId },
-    Rack { rack: DeviceId, chain: usize },
+    Track {
+        track: TrackId,
+        device: DeviceId,
+    },
+    Rack {
+        rack: DeviceId,
+        outer_chain: Option<usize>,
+        chain: usize,
+    },
 }
 
 impl Target {
     fn zones(self, session: &ProjectSession) -> Result<Vec<MosaicZoneLayout>, String> {
         match self {
             Self::Track { track, .. } => session.mosaic_zone_layout(track),
-            Self::Rack { rack, chain } => session.rack_mosaic_zone_layout(rack, chain),
+            Self::Rack {
+                rack,
+                outer_chain,
+                chain,
+            } => session.rack_mosaic_zone_layout_at(rack, outer_chain, chain),
         }
         .map_err(|error| error.to_string())
     }
@@ -37,7 +48,20 @@ impl Target {
     fn command(self, edit: MosaicEdit) -> Command {
         match self {
             Self::Track { track, .. } => Command::EditMosaic { track, edit },
-            Self::Rack { rack, chain } => Command::EditRack {
+            Self::Rack {
+                rack,
+                outer_chain: Some(outer_chain),
+                chain,
+            } => Command::EditNestedDrumRack {
+                rack,
+                outer_chain,
+                edit: RackEdit::EditMosaic { chain, edit },
+            },
+            Self::Rack {
+                rack,
+                outer_chain: None,
+                chain,
+            } => Command::EditRack {
                 rack,
                 edit: RackEdit::EditMosaic { chain, edit },
             },

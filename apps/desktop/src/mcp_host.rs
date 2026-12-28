@@ -18,7 +18,7 @@ pub(crate) use appearance::http_tests::call as test_call;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod controllers;
 mod factory_kit;
-mod history;
+pub(crate) mod history;
 mod midi;
 mod mixer;
 pub(crate) mod mosaic_import;
@@ -333,7 +333,7 @@ impl Desktop {
         {
             self.scripts.clear_mcp_publication();
             self.scripts.clear_mcp_source_share();
-            self.scripts.clear_mcp_draft_if_stale(None);
+            self.scripts.revoke_mcp_draft();
             self.mcp.scripts = Default::default();
         }
         self.device_editor.clear_mcp_device_draft_if_stale(None);
@@ -493,7 +493,10 @@ impl Desktop {
             let drafts = self.mcp.host.script_drafts && server.has_toolset("scripting");
             server.set_script_drafts_enabled(drafts);
             let stamp = drafts.then_some(session.stamp());
-            self.scripts.clear_mcp_draft_if_stale(stamp);
+            self.scripts.clear_stale_draft(session.stamp());
+            if !drafts {
+                self.scripts.revoke_mcp_draft();
+            }
             self.mcp
                 .host
                 .javascript_checks

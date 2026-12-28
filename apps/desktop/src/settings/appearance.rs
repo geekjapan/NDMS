@@ -475,7 +475,7 @@ fn theme_card(
     painter.rect_filled(at(0.54, 13., 0.008, 20.), 0., sample.accent);
     painter.rect_filled(at(0., 34., 1., 6.), 0., sample.panel);
     for x in [0.03, 0.51] {
-        painter.rect_filled(at(x, 35., 0.46, 4.), sample.field_radius, sample.card);
+        painter.rect_filled(at(x, 35., 0.46, 4.), sample.card_radius, sample.card);
     }
     let text = |label: &str, height, size| {
         let galley = egui::WidgetText::from(egui::RichText::new(label).font(theme::readable(size)))

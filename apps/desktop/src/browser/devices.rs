@@ -873,8 +873,7 @@ impl State {
                                         - DevicePreview::BUTTON_WIDTH
                                         - ui.spacing().item_spacing.x;
                                     let response = device_row(ui, stage, row, options, width);
-                                    play =
-                                        DevicePreview::button(ui, &row.name, !target.blocked, None);
+                                    play = DevicePreview::button(ui, &row.name, !target.blocked);
                                     response
                                 })
                                 .inner

@@ -1518,3 +1518,98 @@ fn f1880_detached_palette_yields_to_ime_and_settings_and_closes_with_its_window(
     ui.frame(raw(clip_id(), true, palette_chord()));
     assert!(!palette_drawn(&ui, clip_id()));
 }
+
+#[test]
+fn f1880_device_popout_palette_uses_main_host_and_original_track() {
+    let mut ui = DesktopWindows::new();
+    ui.app.dispatch(
+        Action::Commands(vec![Command::CreateTrack {
+            kind: ndms_session::TrackKind::Audio,
+            name: "Other".into(),
+        }]),
+        &ui.ctx,
+    );
+    let session = &ui.app.workspace.as_ref().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    let other = session.track_id(1).unwrap();
+    ui.app.dispatch(Action::SelectTrack(track), &ui.ctx);
+    ui.idle(ROOT);
+    ui.click(ROOT, "Devices");
+    ui.click(ROOT, "Synth: Open this device in a separate window");
+    let device = *ui.children.borrow().output.keys().next().unwrap();
+
+    ui.app.dispatch(Action::SelectTrack(other), &ui.ctx);
+    ui.idle(ROOT);
+    ui.control(ROOT, "Devices", AccessAction::Focus, None);
+    let focus = |ui: &DesktopWindows| {
+        ui.root
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .focus
+    };
+    let previous_focus = focus(&ui);
+
+    let mut composing = vec![Event::Ime(egui::ImeEvent::Preedit("あ".into()))];
+    composing.extend(palette_chord());
+    ui.frame(raw(device, true, composing));
+    assert!(!palette_drawn(&ui, ROOT));
+    let mut committing = vec![Event::Ime(egui::ImeEvent::Commit("あ".into()))];
+    committing.extend(palette_chord());
+    ui.frame(raw(device, true, committing));
+    assert!(!palette_drawn(&ui, ROOT));
+
+    ui.frame(raw(device, true, palette_chord()));
+    assert!(
+        ui.root.viewport_output[&ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::Focus)
+    );
+    ui.idle(ROOT);
+    assert!(palette_drawn(&ui, ROOT));
+    assert!(!palette_drawn(&ui, device));
+    ui.shortcut(ROOT, Key::Escape, Modifiers::NONE);
+    assert!(!palette_drawn(&ui, ROOT));
+    assert_eq!(focus(&ui), previous_focus);
+
+    ui.frame(raw(device, true, palette_chord()));
+    ui.idle(ROOT);
+    ui.frame(raw(ROOT, true, vec![Event::Text("+compressor".into())]));
+    ui.shortcut(ROOT, Key::Enter, Modifiers::NONE);
+    let devices = |ui: &DesktopWindows| {
+        let workspace = ui.app.workspace.as_ref().unwrap();
+        let tracks = &workspace.session.document().manifest()["tracks"];
+        [track, other].map(|id| {
+            tracks[workspace.session.track_index(id).unwrap()]["devices"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|device| device["builtinKind"].as_i64().unwrap())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(devices(&ui), [vec![0, 1], vec![]]);
+    assert!(!palette_drawn(&ui, ROOT));
+    ui.click(ROOT, "Undo palette insertion");
+    assert_eq!(devices(&ui), [vec![0], vec![]]);
+
+    ui.frame(raw(device, true, palette_chord()));
+    ui.idle(ROOT);
+    ui.app.dispatch(
+        Action::Commands(vec![Command::DeleteTrack { track }]),
+        &ui.ctx,
+    );
+    ui.frame(raw(ROOT, true, vec![Event::Text("+compressor".into())]));
+    ui.shortcut(ROOT, Key::Enter, Modifiers::NONE);
+    assert!(palette_drawn(&ui, ROOT));
+    assert!(!ui.root.viewport_output.contains_key(&device));
+    let workspace = ui.app.workspace.as_ref().unwrap();
+    assert!(workspace.session.track_index(track).is_none());
+    let remaining = workspace.session.track_index(other).unwrap();
+    assert!(
+        workspace.session.document().manifest()["tracks"][remaining]["devices"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    );
+}

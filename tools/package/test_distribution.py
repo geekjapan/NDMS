@@ -3,9 +3,12 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
+import plistlib
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -13,7 +16,10 @@ from unittest.mock import patch
 from check_distribution import main
 from inventory import collect_notices, sha256
 from native import text as native_text
-from package import MANIFEST, TARGETS, file_inventory, file_names, layout, stage_package
+from package import MANIFEST, STAGE_NAMES, TARGETS, file_inventory, file_names, layout, stage_package
+from source_crates import CRATES_IO
+
+UPSTREAM_COMMIT = "1" * 40
 
 
 class DistributionTest(unittest.TestCase):
@@ -29,10 +35,31 @@ class DistributionTest(unittest.TestCase):
         self.manifest = self.resources / MANIFEST
         self.native = {"architecture": arch, "linked_libraries": ["libc.so.6"]}
 
-        self.write("Cargo.toml", b'[workspace.package]\nversion = "1.2.3"\n')
+        self.write("Cargo.toml", b'[workspace]\nmembers = ["apps/*"]\nresolver = "3"\n'
+                   b'[workspace.package]\nversion = "1.2.3"\n')
+        lock = ["version = 4"]
         for name in ("cli", "desktop", "plugin-host", "script-host"):
-            self.write(f"apps/{name}/Cargo.toml", b"[package]\nversion.workspace = true\n")
-        for name in ("LICENSE", "AUTHORS", "Cargo.lock", "packaging/linux/AppRun",
+            manifest = f'[package]\nname = "ndms-{name}"\nversion.workspace = true\nedition = "2024"\n'
+            locked = f'[[package]]\nname = "ndms-{name}"\nversion = "1.2.3"'
+            if name == "desktop":
+                manifest += '[dependencies]\nfonts = "=1.0.0"\n[build-dependencies]\nmissing = "=1.0.0"\n'
+                locked += '\ndependencies = ["fonts", "missing"]'
+            self.write(f"apps/{name}/Cargo.toml", manifest.encode())
+            self.write(f"apps/{name}/src/lib.rs", b"")
+            lock.append(locked)
+        self.cargo_home = self.root / "cargo-home"
+        for name, entries in (
+            ("fonts", {"LICENSE": b"Font license fixture", "fonts/test.ttf": b"Bundled font fixture"}),
+            ("missing", {".cargo_vcs_info.json": json.dumps({
+                "git": {"sha1": UPSTREAM_COMMIT}, "path_in_vcs": "",
+            }).encode()}),
+        ):
+            checksum = self.cache_crate(name, entries)
+            lock.append(f'[[package]]\nname = "{name}"\nversion = "1.0.0"\nsource = "{CRATES_IO}"\n'
+                        f'checksum = "{checksum}"')
+        self.lock = ("\n\n".join(lock) + "\n").encode()
+        self.write("Cargo.lock", self.lock)
+        for name in ("LICENSE", "AUTHORS", "packaging/linux/AppRun",
                      "packaging/linux/io.github.geekjapan.ndms.desktop", "packaging/linux/ndms.png",
                      "crates/clip/vendor/README.md", "crates/clip/vendor/signalsmith-linear/LICENSE.txt",
                      "crates/clip/vendor/signalsmith-stretch/LICENSE.txt", "crates/mcp/resources/skills/NOTICE.md",
@@ -41,6 +68,12 @@ class DistributionTest(unittest.TestCase):
                      "apps/desktop/fonts/GeistMono-SemiBold.ttf", "apps/desktop/fonts/Geist-Medium.ttf"):
             self.write(name, name.encode())
         self.write("packaging/cargo-notices/index.json", b"[]")
+        self.write("packaging/macos/Info.plist", plistlib.dumps({
+            "CFBundleExecutable": "ndms-desktop",
+            "CFBundleIdentifier": "io.github.geekjapan.ndms",
+            "CFBundlePackageType": "APPL",
+            "NSMicrophoneUsageDescription": "Fixture",
+        }))
         self.write("crates/mcp/src/tools/skills/catalog.rs", b'[skill!("genre/example"), skill!("genre/missing")]')
         self.write("crates/mcp/resources/skills/genre/example.md", b"Bundled documentation fixture.\n")
         self.write("crates/mcp/resources/skills/genre/missing.md", b"Documentation absent from this binary.")
@@ -61,7 +94,7 @@ class DistributionTest(unittest.TestCase):
         (dep / "LICENSE").write_text("Font license fixture")
 
         def cargo_text(*args, **kwargs):
-            if args[0] != "cargo":
+            if args[0] != "cargo" or "--config" in args:
                 return native_text(*args, **kwargs)
             if args[1] == "tree":
                 return "fonts v1.0.0\nmissing v1.0.0"
@@ -86,6 +119,20 @@ class DistributionTest(unittest.TestCase):
             b'synthetic executable | Bundled font fixture | Bundled documentation fixture.\n | {"fixture":true}'
         )
         stage_package(self.target, binaries, self.stage)
+
+    def cache_crate(self, name, entries):
+        base = f"{name}-1.0.0"
+        crate = self.cargo_home / "registry/cache/index.crates.io-fixture" / f"{base}.crate"
+        crate.parent.mkdir(parents=True, exist_ok=True)
+        manifest = f'[package]\nname = "{name}"\nversion = "1.0.0"\nedition = "2024"\n'
+        if name == "missing":
+            manifest += 'repository = "https://github.com/fixture/missing"\n'
+        with tarfile.open(crate, "w:gz") as archive:
+            for relative, data in {"Cargo.toml": manifest.encode(), "src/lib.rs": b"", **entries}.items():
+                item = tarfile.TarInfo(f"{base}/{relative}")
+                item.size = len(data)
+                archive.addfile(item, io.BytesIO(data))
+        return sha256(crate)
 
     def write(self, name, data):
         path = self.repo / name
@@ -150,7 +197,6 @@ class DistributionTest(unittest.TestCase):
         self.assertEqual(json.loads(stdout)["verified"]["font_assets_in_desktop"], ["fonts 1.0.0: fonts/test.ttf"])
 
     def build_source_stage(self):
-        import os
         from native import command
         from source_build import compile_source
 
@@ -158,7 +204,7 @@ class DistributionTest(unittest.TestCase):
             if args[:2] != ("cargo", "build"):
                 return command(*args, **kwargs)
             # Exercise real Git export and staging, with fixture executables for the foreign target.
-            self.assertEqual((kwargs["cwd"] / "Cargo.lock").read_bytes(), b"Cargo.lock")
+            self.assertEqual((kwargs["cwd"] / "Cargo.lock").read_bytes(), self.lock)
             self.assertFalse((kwargs["cwd"] / "ignored-local-data").exists())
             self.assertIn("--offline", args)
             self.assertIn("--locked", args)
@@ -180,7 +226,8 @@ class DistributionTest(unittest.TestCase):
         with (
             patch("source_build.command", side_effect=build),
             patch("source_build.text", side_effect=version),
-            patch.dict(os.environ, {"CARGO_TARGET_DIR": str(self.root / "target"), "RUSTC": str(compiler)}),
+            patch.dict(os.environ, {"CARGO_HOME": str(self.cargo_home),
+                                    "CARGO_TARGET_DIR": str(self.root / "target"), "RUSTC": str(compiler)}),
         ):
             binaries, archive, record = compile_source(self.repo, self.target, work, file_names(self.kind))
         self.stage = self.root / "source-stage" / "NDMS.AppDir"
@@ -209,6 +256,60 @@ class DistributionTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("differs from the recorded local Cargo build", stderr)
 
+    def test_archived_cargo_notices_and_vcs_supplement_ignore_ambient_source(self):
+        upstream = f"fixture/missing/{UPSTREAM_COMMIT}/LICENSE"
+        self.write(f"packaging/cargo-notices/{upstream}", b"Upstream notice")
+        self.write("packaging/cargo-notices/index.json", json.dumps([{
+            "repository": "fixture/missing", "commit": UPSTREAM_COMMIT,
+            "packages": [{"name": "missing", "version": "1.0.0", "manifest": "Cargo.toml"}],
+            "files": {"LICENSE": sha256(self.repo / "packaging/cargo-notices" / upstream)},
+        }]).encode())
+        subprocess.run(["git", "add", "--", "packaging/cargo-notices"], cwd=self.repo, check=True)
+        subprocess.run(["git", "-c", f"core.hooksPath={os.devnull}", "-c", "user.name=Fixture",
+                        "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgSign=false",
+                        "commit", "-qm", "Pinned notice"], cwd=self.repo, check=True)
+        ambient_notice = self.root / "dep/LICENSE"
+        ambient_notice.write_bytes(b"Registry cache notice differs")
+        self.build_source_stage()
+        bundled_license = self.resources / "notices/fonts-1.0.0/LICENSE"
+        upstream_license = self.resources / "notices/cargo-upstream" / upstream
+        self.assertEqual(bundled_license.read_bytes(), b"Font license fixture")
+        self.assertEqual(upstream_license.read_bytes(), b"Upstream notice")
+        ambient_notice.unlink()
+        with patch.dict(os.environ, {"CARGO_HOME": str(self.root / "unavailable-cache")}):
+            code, stdout, stderr = self.check()
+        self.assertEqual((code, stderr), (2, ""))
+        report = json.loads(stdout)
+        self.assertEqual(report["verified"]["cargo_dependencies"], 2)
+        self.assertEqual(report["unresolved"]["cargo_notices_requiring_review"],
+                         ["fonts 1.0.0", "missing 1.0.0"])
+
+    def test_legacy_git_only_archive_uses_checkout_inventory(self):
+        from source_build import LEGACY_METHOD, cargo_args
+        binaries = self.root / "binaries"
+        archive = self.root / "legacy-source.tar.gz"
+        with archive.open("wb") as output:
+            subprocess.run(["git", "archive", "--format=tar.gz", "HEAD"], cwd=self.repo,
+                           stdout=output, check=True)
+        with tarfile.open(archive) as source_archive:
+            source_files = sum(item.isfile() for item in source_archive)
+        record = {
+            "method": LEGACY_METHOD, "command": cargo_args(self.target, bundled=False),
+            "commit": native_text("git", "rev-parse", "HEAD", cwd=self.repo).strip(),
+            "source_files": source_files, "archive_sha256": sha256(archive),
+            "rustc": "rustc fixture", "cargo": "cargo fixture",
+            "executables": {name: sha256(binaries / name) for name in file_names(self.kind)},
+        }
+        self.stage = self.root / "legacy-source" / self.stage.name
+        _, self.resources = layout(self.stage, self.kind)
+        self.manifest = self.resources / MANIFEST
+        stage_package(self.target, binaries, self.stage, source_build=(archive, record))
+        code, stdout, stderr = self.check()
+        self.assertEqual((code, stderr), (2, ""))
+        report = json.loads(stdout)
+        self.assertEqual(report["source_checkout"]["binary_build_source"]["method"], LEGACY_METHOD)
+        self.assertEqual(report["unresolved"]["cargo_notices_missing"], ["missing 1.0.0"])
+
     def test_archived_skills_are_verified_before_checkout_newline_conversion(self):
         subprocess.run(["git", "config", "--local", "core.autocrlf", "true"], cwd=self.repo, check=True)
         path = "crates/mcp/resources/skills/genre/example.md"
@@ -221,14 +322,13 @@ class DistributionTest(unittest.TestCase):
                          ["genre/missing.md"])
 
     def test_rejects_archive_of_other_revision_even_with_updated_manifest_hashes(self):
-        import tarfile
         from source_build import ARCHIVE
         self.build_source_stage()
         archive = self.resources / ARCHIVE
         with tarfile.open(archive, "w:gz") as changed:
             item = tarfile.TarInfo("Cargo.lock")
-            item.size = len(b"Cargo.lock")
-            changed.addfile(item, io.BytesIO(b"cargo.lock"))
+            item.size = len(self.lock)
+            changed.addfile(item, io.BytesIO(self.lock.replace(b"version", b"Version", 1)))
         document = json.loads(self.manifest.read_bytes())
         document["source"]["binary_build_source"]["archive_sha256"] = sha256(archive)
         document["files"] = file_inventory(self.stage, self.manifest)
@@ -251,6 +351,66 @@ class DistributionTest(unittest.TestCase):
         code, stdout, stderr = self.check()
         self.assertEqual((code, stdout), (1, ""))
         self.assertIn("Missing or changed notice: notices/fonts-1.0.0/LICENSE", stderr)
+
+    def test_empty_files_and_inferred_rust_sources_do_not_count_as_notices(self):
+        dep = self.root / "missing"
+        (dep / "src").mkdir(parents=True)
+        (dep / "src/copying.rs").write_text("pub fn copy() {}")
+        (dep / "LICENSE").write_bytes(b" \n\t")
+        self.stage = self.root / "invalid-notices" / self.stage.name
+        _, self.resources = layout(self.stage, self.kind)
+        self.manifest = self.resources / MANIFEST
+        stage_package(self.target, self.root / "binaries", self.stage)
+
+        code, stdout, stderr = self.check()
+        self.assertEqual((code, stderr), (2, ""))
+        unresolved = json.loads(stdout)["unresolved"]
+        self.assertEqual(unresolved["cargo_notices_missing"], ["missing 1.0.0"])
+        self.assertEqual(unresolved["cargo_notices_requiring_review"], ["fonts 1.0.0"])
+        self.assertEqual(unresolved["notice_content_issues"], {
+            "notices/missing-1.0.0/LICENSE": "empty_notice",
+            "notices/missing-1.0.0/src/copying.rs": "inferred_rust_source",
+        })
+
+    def test_reports_unclassified_files_in_every_stage_layout(self):
+        for target, added in (
+            ("aarch64-apple-darwin", "Contents/Frameworks/extra.dylib"),
+            ("x86_64-pc-windows-msvc", "extra.dll"),
+            ("x86_64-unknown-linux-gnu", "usr/lib/extra.so"),
+        ):
+            with self.subTest(target=target):
+                self.target = target
+                kind, arch = TARGETS[target]
+                self.stage = self.root / target / STAGE_NAMES[kind]
+                _, self.resources = layout(self.stage, kind)
+                self.manifest = self.resources / MANIFEST
+                binaries = self.root / ("fixture-" + kind)
+                binaries.mkdir()
+                for name in file_names(kind):
+                    (binaries / name).write_bytes(b"synthetic executable")
+                native = {"architecture": arch, "linked_libraries": ["system"],
+                          "minimum_macos": "11.0"}
+                with patch("package.inspect", return_value=native):
+                    stage_package(target, binaries, self.stage)
+                    if kind == "macos":
+                        signature = self.stage / "Contents/_CodeSignature/CodeResources"
+                        signature.parent.mkdir()
+                        signature.write_bytes(b"synthetic signature metadata")
+                    document = json.loads(self.manifest.read_bytes())
+                    document["files"] = file_inventory(self.stage, self.manifest)
+                    self.manifest.write_text(json.dumps(document))
+                    code, stdout, stderr = self.check()
+                    self.assertEqual((code, stderr), (2, ""))
+                    self.assertNotIn("unclassified_resources", json.loads(stdout)["unresolved"])
+
+                    extra = self.stage / added
+                    extra.parent.mkdir(parents=True, exist_ok=True)
+                    extra.write_bytes(b"synthetic library")
+                    document["files"] = file_inventory(self.stage, self.manifest)
+                    self.manifest.write_text(json.dumps(document))
+                    code, stdout, stderr = self.check()
+                self.assertEqual((code, stderr), (2, ""))
+                self.assertEqual(json.loads(stdout)["unresolved"]["unclassified_resources"], [added])
 
     def test_rejects_untrusted_manifest_digest_and_inconsistent_checkout(self):
         code, stdout, stderr = self.check("0" * 64)

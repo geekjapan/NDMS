@@ -1126,11 +1126,14 @@ impl Arrangement {
                 });
             });
         });
-        let grid = Grid(self.edit_grid(song).lines(
-            scale.beat(ruler_canvas.left()).max(0.0),
-            scale.beat(ruler_canvas.right()).max(0.0),
-            self.phrase_bars,
-        ));
+        let grid = Grid(
+            self.edit_grid(song).lines(
+                scale.beat(ruler_canvas.left()).max(0.0),
+                scale.beat(ruler_canvas.right()).max(0.0),
+                self.phrase_bars,
+            ),
+            &song.meter,
+        );
         if ui.rect_contains_pointer(bounds) && ui.input(|input| input.pointer.any_pressed()) {
             GridTarget::Arrangement.activate(ui.ctx());
         }
@@ -2082,7 +2085,9 @@ impl Arrangement {
             track_menu.button(ui, Some(track.id), &mut result.add_track);
         });
         let commands = &mut result.commands;
-        let fill = if selected || response.hovered() {
+        let fill = if selected {
+            role_color("TrackHeaderSelected", themed(SELECTED))
+        } else if response.hovered() {
             themed(SELECTED)
         } else {
             themed(PANEL)
@@ -2278,8 +2283,12 @@ impl Arrangement {
             vec2(22.0, 22.0),
         );
         let solo = mute.translate(vec2(27.0, 0.0));
+        let cell = radius(RadiusStep::Cell, 4);
         if ui
-            .place(mute, state_button("M", track.mute, WARNING))
+            .place(
+                mute,
+                state_button("M", track.mute, WARNING).corner_radius(cell),
+            )
             .on_hover_text("Mute")
             .clicked()
         {
@@ -2289,7 +2298,10 @@ impl Arrangement {
             });
         }
         if ui
-            .place(solo, state_button("S", track.solo, SOLO))
+            .place(
+                solo,
+                state_button("S", track.solo, SOLO).corner_radius(cell),
+            )
             .on_hover_text("Solo")
             .clicked()
         {
@@ -2871,10 +2883,11 @@ impl Arrangement {
                 tone,
             )
         };
-        painter.rect_filled(rect, 4.0, body);
+        let corner = ui.visuals().widgets.inactive.corner_radius.nw;
+        painter.rect_filled(rect, corner, body);
         painter.rect_stroke(
             rect,
-            4.0,
+            corner,
             Stroke::new(if selected { 1.5 } else { 1.0 }, outline),
             StrokeKind::Inside,
         );
@@ -2885,8 +2898,8 @@ impl Arrangement {
         painter.rect_filled(
             band,
             egui::CornerRadius {
-                nw: 3,
-                ne: 3,
+                nw: corner.saturating_sub(1),
+                ne: corner.saturating_sub(1),
                 sw: 0,
                 se: 0,
             },
@@ -3696,9 +3709,9 @@ impl<'a> Scale<'a> {
     }
 }
 
-struct Grid(GridLines);
+struct Grid<'a>(GridLines, &'a MeterMap);
 
-impl Grid {
+impl Grid<'_> {
     fn ruler(&self, painter: &Painter, rect: Rect, scale: Scale) {
         for beat in &self.0.subdivisions {
             painter.vline(
@@ -3736,26 +3749,26 @@ impl Grid {
     }
 
     fn lines(&self, painter: &Painter, rect: Rect, scale: Scale) {
+        let grid = themed(GRID);
+        let canvas = themed(CANVAS);
+        let beat_ink = role_color("GridBeat", mix(canvas, grid, 0.80));
+        let subbeat_ink = role_color("GridSubBeat", mix(canvas, grid, 0.55));
+        let bar_ink = role_color("GridBar", grid);
         for beat in &self.0.subdivisions {
-            painter.vline(
-                scale.x(*beat),
-                rect.y_range(),
-                Stroke::new(1.0, themed(GRID).gamma_multiply(0.55)),
-            );
+            let region = self.1.at_beat(*beat);
+            let pulses = (*beat - region.start_beat) * f64::from(region.marker.denominator) / 4.0;
+            let color = if (pulses - pulses.round()).abs() < 1e-6 {
+                beat_ink
+            } else {
+                subbeat_ink
+            };
+            painter.vline(scale.x(*beat), rect.y_range(), Stroke::new(1.0, color));
         }
         for (_, beat) in &self.0.bars {
-            painter.vline(
-                scale.x(*beat),
-                rect.y_range(),
-                Stroke::new(1.0, themed(GRID)),
-            );
+            painter.vline(scale.x(*beat), rect.y_range(), Stroke::new(1.0, bar_ink));
         }
         for beat in &self.0.accents {
-            painter.vline(
-                scale.x(*beat),
-                rect.y_range(),
-                Stroke::new(2.0, themed(GRID)),
-            );
+            painter.vline(scale.x(*beat), rect.y_range(), Stroke::new(2.0, bar_ink));
         }
         for beat in &self.0.phrases {
             painter.vline(
@@ -4204,7 +4217,7 @@ mod tests {
             pixels_per_beat: 32.0,
             time: None,
         };
-        let grid = Grid(model.lines(12.0, 20.0, PhraseBars::Four));
+        let grid = Grid(model.lines(12.0, 20.0, PhraseBars::Four), &meter);
         let output = ctx.run(egui::RawInput::default(), |ctx| {
             let painter = ctx.layer_painter(egui::LayerId::background());
             grid.ruler(

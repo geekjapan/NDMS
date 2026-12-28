@@ -69,7 +69,11 @@ impl Translation {
     }
 
     pub(crate) fn uses_japanese(&self) -> bool {
-        self.pack.is_none() && self.builtin == Language::Japanese
+        self.pack
+            .as_ref()
+            .map_or(self.builtin == Language::Japanese, |pack| {
+                pack.0.code.split('-').next() == Some("ja")
+            })
     }
 
     pub(super) fn unused_label_count(&self) -> usize {

@@ -322,3 +322,237 @@ fn built_in_appearance_paints_arrangement_and_cancels_or_reloads_preferences() {
     assert_eq!(ctx.style().visuals.window_fill, color(0x14, 0x13, 0x10));
     assert_eq!(ctx.theme(), Theme::Dark);
 }
+
+#[test]
+fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
+    use ThemePreviewSurface::*;
+    use ndms_mcp::ThemeDraft;
+
+    let layout = tempfile::tempdir().unwrap();
+    std::fs::write(
+        layout.path().join("track-view.json"),
+        r#"{"automationShown":[]}"#,
+    )
+    .unwrap();
+    let layout = layout.path().canonicalize().unwrap();
+    for look in [AppearanceLook::New, AppearanceLook::Classic] {
+        let classic = look == AppearanceLook::Classic;
+        let ctx = Context::default();
+        theme::install_offscreen(&ctx, classic);
+        let mut app = sample_desktop(classic, Arrangement);
+        let workspace = app.workspace.as_mut().unwrap();
+        workspace.arrangement.set_automation_mode(true);
+        workspace.arrangement.load_layout(&layout, &workspace.song);
+        let mut meter = ndms_transport::MeterMarker::new(0, 4, 4);
+        meter.grid_count = 8;
+        meter.grid_accents = 1 << 3;
+        workspace.song.meter = ndms_transport::MeterMap::new(&[meter]).unwrap();
+        app.settings.current.arrangement_grid =
+            serde_json::from_value(json!({"density": "Narrow"})).unwrap();
+        let frame = |app: &mut Desktop, surface| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 720.))),
+                    ..Default::default()
+                },
+                |ctx| draw(app, ctx, surface),
+            )
+        };
+        let clip = |output: &FullOutput, corner| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Rect(r)
+                    if r.corner_radius.nw == corner
+                        && r.stroke.width == 1.5
+                        && r.rect.width() > 40. =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+        };
+        let lines = |output: &FullOutput, color, width| {
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    Shape::LineSegment { points, stroke }
+                        if stroke.color == color
+                            && stroke.width == width
+                            && points[0].x == points[1].x =>
+                    {
+                        Some(*points)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let panel = |output: &FullOutput, fill, corner| {
+            painted(
+                output,
+                |shape| matches!(shape, Shape::Rect(r) if r.fill == fill && r.corner_radius.nw == corner),
+            )
+        };
+        frame(&mut app, Arrangement);
+        let stock_field = if classic { 3 } else { 4 };
+        let stock = frame(&mut app, Arrangement);
+        let stock_clip = clip(&stock, stock_field).expect("selected Arrangement clip");
+        let stock_subbeats = lines(&stock, Color32::from_rgb(35, 38, 41), 1.0);
+        let stock_beats = lines(&stock, Color32::from_rgb(40, 43, 47), 1.0);
+        let stock_accents = lines(&stock, theme::GRID, 2.0);
+        assert!(!stock_beats.is_empty());
+        assert!(!stock_subbeats.is_empty());
+        assert!(!stock_accents.is_empty());
+        assert!(panel(&frame(&mut app, TopBar), theme::WELL, 5));
+
+        let templates = theme::templates();
+        let mut draft = if classic {
+            &templates.classic
+        } else {
+            &templates.studio
+        }
+        .data()
+        .clone();
+        assert_eq!(draft["colors"]["MeterSafe"], "#87D5A6");
+        assert_eq!(draft["colors"]["SurfaceCard"], "#1F2226");
+        assert_eq!(draft["colors"]["GridBar"], "#2C3034");
+        assert_eq!(draft["colors"]["GridBeat"], "#282B2F");
+        assert_eq!(draft["colors"]["GridSubBeat"], "#232629");
+        let default = ThemeDraft::parse(&draft.to_string()).unwrap();
+        assert!(app.settings.try_mcp_theme(&ctx, &default));
+        let default_frame = frame(&mut app, Arrangement);
+        assert_eq!(clip(&default_frame, stock_field), Some(stock_clip));
+        assert_eq!(lines(&default_frame, theme::GRID, 2.0), stock_accents);
+        assert!(panel(&frame(&mut app, TopBar), theme::WELL, 5));
+
+        let bar = Color32::from_rgb(0xff, 0x33, 0x99);
+        let mut single = draft.clone();
+        single["id"] = json!("bar-only");
+        single["colors"]["GridBar"] = json!("#FF3399");
+        assert!(
+            app.settings
+                .try_mcp_theme(&ctx, &ThemeDraft::parse(&single.to_string()).unwrap())
+        );
+        let amended = frame(&mut app, Arrangement);
+        assert_eq!(lines(&amended, bar, 2.0), stock_accents);
+        assert!(!lines(&amended, bar, 1.0).is_empty());
+        assert_eq!(
+            lines(&amended, Color32::from_rgb(35, 38, 41), 1.0),
+            stock_subbeats
+        );
+        assert_eq!(clip(&amended, stock_field), Some(stock_clip));
+        assert!(panel(&frame(&mut app, TopBar), theme::WELL, 5));
+
+        let mut cross_look = if classic {
+            templates.studio.data()
+        } else {
+            templates.classic.data()
+        }
+        .clone();
+        cross_look["id"] = json!("bar-only-cross-look");
+        cross_look["colors"]["GridBar"] = single["colors"]["GridBar"].clone();
+        let stock_visuals = ctx.style().visuals.clone();
+        assert!(
+            app.settings
+                .try_mcp_theme(&ctx, &ThemeDraft::parse(&cross_look.to_string()).unwrap())
+        );
+        assert_eq!(ctx.style().visuals, stock_visuals);
+        assert_eq!(lines(&frame(&mut app, Arrangement), bar, 2.), stock_accents);
+
+        draft["id"] = json!("synthetic-theme");
+        draft["kind"] = json!("light");
+        draft["radius"] = json!({
+            "scale": 1.5,
+            "steps": {"card": 11, "group": 8, "cell": 12, "valueBar": 9, "switch": 6, "fine": 0}
+        });
+        draft["colors"]["SurfaceAbyss"] = json!("#224466");
+        draft["colors"]["SurfaceCard"] = json!("#223355");
+        draft["colors"]["GridBar"] = json!("#FF3399");
+        draft["colors"]["GridBeat"] = json!("#32B5B4");
+        draft["colors"]["GridSubBeat"] = json!("#3355CC");
+        draft["colors"]["TrackOff"] = json!("#3C4F66");
+        draft["colors"]["TrackHeaderSelected"] = json!("#223326");
+        let set = ThemeDraft::parse(&draft.to_string()).unwrap();
+        assert!(app.settings.try_mcp_theme(&ctx, &set));
+        assert_eq!(ctx.theme(), egui::Theme::Light);
+        let visuals = &ctx.style().visuals;
+        assert_eq!(visuals.window_corner_radius.nw, 11);
+        assert_eq!(
+            visuals.widgets.inactive.corner_radius.nw,
+            if classic { 5 } else { 6 }
+        );
+        let arrangement = frame(&mut app, Arrangement);
+        let scaled_field = if classic { 5 } else { 6 };
+        assert_eq!(clip(&arrangement, scaled_field), Some(stock_clip));
+        assert_eq!(clip(&arrangement, 12), None);
+        assert!(panel(&arrangement, Color32::from_rgb(0x3c, 0x4f, 0x66), 6));
+        assert!(panel(&arrangement, Color32::from_rgb(0x22, 0x33, 0x26), 0));
+        assert_eq!(lines(&arrangement, bar, 2.0), stock_accents);
+        let subbeat = Color32::from_rgb(0x33, 0x55, 0xcc);
+        let beat = Color32::from_rgb(0x32, 0xb5, 0xb4);
+        assert_eq!(lines(&arrangement, subbeat, 1.0), stock_subbeats);
+        let beats = lines(&arrangement, beat, 1.0);
+        assert_eq!(beats, stock_beats);
+        assert!(beats.iter().all(|points| !stock_subbeats.contains(points)));
+        assert!(lines(&arrangement, beat, 2.0).is_empty());
+        assert!(painted(&arrangement, |shape| {
+            matches!(shape, Shape::Rect(r)
+                if r.corner_radius.nw == 12 && r.fill == theme::CONTROL && r.stroke.width == 1.)
+        }));
+        assert!(panel(
+            &frame(&mut app, TopBar),
+            Color32::from_rgb(0x22, 0x44, 0x66),
+            8
+        ));
+        let mixer = frame(&mut app, Mixer);
+        assert!(panel(&mixer, theme::WELL, 9));
+        assert!(painted(&mixer, |shape| {
+            matches!(shape, Shape::Rect(r) if r.rect.width() == 5. && r.rect.height() == 16. && r.corner_radius == egui::CornerRadius::ZERO)
+        }));
+        let rack = frame(&mut app, DeviceRack);
+        assert!(panel(&rack, Color32::from_rgb(0x22, 0x33, 0x55), 11));
+
+        draft["radius"]["steps"]["field"] = json!(7);
+        let explicit = ThemeDraft::parse(&draft.to_string()).unwrap();
+        assert!(app.settings.try_mcp_theme(&ctx, &explicit));
+        assert_eq!(clip(&frame(&mut app, Arrangement), 7), Some(stock_clip));
+
+        let mut unsupported = draft.clone();
+        unsupported["colors"]["SystemAccentLight1"] = json!("#123456");
+        assert!(
+            !app.settings
+                .try_mcp_theme(&ctx, &ThemeDraft::parse(&unsupported.to_string()).unwrap())
+        );
+        assert_eq!(app.settings.mcp_preview_id(), Some("synthetic-theme"));
+        draft["radius"]["steps"]["switch"] = json!(25);
+        assert!(ThemeDraft::parse(&draft.to_string()).is_err());
+
+        app.settings.revert_mcp_theme();
+        assert_eq!(ctx.theme(), egui::Theme::Dark);
+        assert_eq!(app.settings.mcp_preview_id(), None);
+        let restored = frame(&mut app, Arrangement);
+        assert_eq!(clip(&restored, stock_field), Some(stock_clip));
+        assert_eq!(clip(&restored, 12), None);
+        assert_eq!(lines(&restored, theme::GRID, 2.0), stock_accents);
+        assert!(!panel(&restored, Color32::from_rgb(0x3c, 0x4f, 0x66), 6));
+        assert!(panel(&frame(&mut app, Mixer), theme::WELL, 2));
+        assert!(panel(&frame(&mut app, TopBar), theme::WELL, 5));
+        assert!(!panel(
+            &frame(&mut app, DeviceRack),
+            Color32::from_rgb(0x22, 0x33, 0x55),
+            11
+        ));
+
+        app.settings.current.appearance.dark = Some(theme::Palette::EmberGraphite);
+        app.settings.apply_stored_appearance(&ctx);
+        let preset = ctx.style().visuals.clone();
+        assert_eq!(preset.window_fill, Color32::from_rgb(0x14, 0x13, 0x10));
+        assert!(
+            app.settings
+                .try_mcp_theme(&ctx, &ThemeDraft::parse(&single.to_string()).unwrap())
+        );
+        assert_eq!(ctx.style().visuals, preset);
+        assert_eq!(lines(&frame(&mut app, Arrangement), bar, 2.), stock_accents);
+        app.settings.revert_mcp_theme();
+        assert_eq!(ctx.style().visuals, preset);
+    }
+}

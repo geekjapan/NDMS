@@ -165,8 +165,45 @@ impl LiveReadPublication {
             .then(|| (port.handle(), port.project_uid.clone()))
     }
 
+    /// Only the insert chosen for this run, under both catalog and saved-state grants.
+    pub fn selected_insert_state(
+        &self,
+        session: &ProjectSession,
+        device: ndms_session::DeviceId,
+    ) -> Result<String, String> {
+        let denied = "No current permission to read this plug-in state";
+        let grant = self
+            .plugins
+            .as_ref()
+            .filter(|p| {
+                p.generation == session.stamp().generation
+                    && p.enabled("get_plugin_state")
+                    && self.is_current()
+            })
+            .ok_or(denied)?;
+        let (track, slot) = session.audio_device_slot(device).ok_or(denied)?;
+        let address = crate::PluginAddress {
+            track: session.track_id(track).ok_or(denied)?,
+            audio_index: Some(slot),
+        };
+        let (current, plugin, node) = grant.target(address, session)?;
+        if current != device {
+            return Err(denied.into());
+        }
+        let bytes = crate::plugin_tools::saved_bytes(session, plugin, node)?;
+        Ok(crate::protocol::encode_base64(&bytes))
+    }
+
     pub fn snapshot(&self) -> Result<String, String> {
         self.encode(false, false, usize::MAX)
+    }
+
+    /// Keep independent reads in a saved-state run without requiring the whole catalog to fit.
+    pub fn snapshot_for_selected_state(&self, max_bytes: usize) -> Result<String, String> {
+        if max_bytes < 2 {
+            return Err("A live snapshot needs room for an empty object".into());
+        }
+        self.encode(false, false, max_bytes)
     }
 
     /// Include owner-approved plug-in project edits for a direct local run.
@@ -259,7 +296,22 @@ impl LiveReadPublication {
                 Err(e) => return Err(e.to_string()),
             }
         }
-        serde_json::to_string(&view).map_err(|e| e.to_string())
+        let encode = |v: &LiveReadSnapshot| serde_json::to_string(v).map_err(|e| e.to_string());
+        let mut snapshot = encode(&view)?;
+        if !include_plugin_edits && snapshot.len() > max_bytes {
+            view.plugins = None;
+            snapshot = encode(&view)?;
+            if snapshot.len() > max_bytes {
+                snapshot = encode(&LiveReadSnapshot {
+                    controller: view.controller,
+                    ..Default::default()
+                })?;
+                if snapshot.len() > max_bytes {
+                    return Ok("{}".into());
+                }
+            }
+        }
+        Ok(snapshot)
     }
 }
 
@@ -282,7 +334,7 @@ impl std::io::Write for LimitedSnapshot {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveReadSnapshot {
     outputs: Option<Value>,
@@ -502,6 +554,10 @@ mod tests {
         let publication = capture(&server).unwrap();
         let view: LiveReadSnapshot =
             serde_json::from_str(&publication.snapshot().unwrap()).unwrap();
+        let small = publication.snapshot_for_selected_state(32).unwrap();
+        assert!(small.len() <= 32);
+        let limited: LiveReadSnapshot = serde_json::from_str(&small).unwrap();
+        assert!(!limited.provides("get_midi_activity"));
         for (name, expected) in [
             ("list_midi_devices", &views.devices),
             ("list_controllers", &views.controllers),

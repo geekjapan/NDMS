@@ -57,7 +57,7 @@ pub(super) fn paint(
     for (i, rail) in rails.into_iter().enumerate() {
         let value = |level| coordinate(rail, horizontal, level);
         let painter = ui.painter();
-        painter.rect_filled(rail, 2.0, WELL);
+        painter.rect_filled(rail, radius(RadiusStep::ValueBar, 2), WELL);
         let fill = |from, to, color| {
             if to > from {
                 let filled = if horizontal {
@@ -71,9 +71,9 @@ pub(super) fn paint(
         let level = fraction(values.peak[i]);
         let hot = db_fraction(-6.0);
         let clip = db_fraction(0.0);
-        fill(0.0, level.min(hot), GREEN);
-        fill(hot, level.min(clip), WARNING);
-        fill(clip, level, DANGER);
+        fill(0.0, level.min(hot), role_color("MeterSafe", GREEN));
+        fill(hot, level.min(clip), role_color("MeterHot", WARNING));
+        fill(clip, level, role_color("MeterOver", DANGER));
         if values.rms[i] > 0.0 {
             mark(
                 ui,
@@ -163,4 +163,75 @@ fn details(response: Response, name: &str, values: String) {
         ..egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label)
     });
     response.on_hover_text(format!("{label}\n{values}"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndms_mcp::{AppearanceLook, ThemeDraft};
+    use serde_json::json;
+
+    #[test]
+    fn f1916_meter_colors_wear_and_revert_without_moving_the_db_zones() {
+        let ctx = egui::Context::default();
+        install_offscreen(&ctx, false);
+        let draw = || {
+            let output = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rail = Rect::from_min_size(pos2(20.0, 20.0), vec2(132.0, 10.0));
+                    paint(
+                        ui,
+                        [rail, rail.translate(vec2(0.0, 12.0))],
+                        (0, None),
+                        Some(MixerLevel {
+                            peak: [2.0, 0.0],
+                            ..Default::default()
+                        }),
+                        true,
+                        false,
+                    );
+                });
+            });
+            output.shapes
+        };
+        let zones = |colors: [egui::Color32; 3]| {
+            let shapes = draw();
+            colors.map(|color| {
+                shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(rect) if rect.fill == color => Some(rect.rect),
+                        _ => None,
+                    })
+                    .expect("painted meter zone")
+            })
+        };
+        let stock = zones([GREEN, WARNING, DANGER]);
+        let mut draft = templates().studio.data().clone();
+        let changed = [
+            (
+                "MeterSafe",
+                "#005577",
+                egui::Color32::from_rgb(0, 0x55, 0x77),
+            ),
+            (
+                "MeterHot",
+                "#AA7700",
+                egui::Color32::from_rgb(0xaa, 0x77, 0),
+            ),
+            (
+                "MeterOver",
+                "#CC1100",
+                egui::Color32::from_rgb(0xcc, 0x11, 0),
+            ),
+        ];
+        for (role, hex, _) in changed {
+            draft["colors"][role] = json!(hex);
+        }
+        let draft = ThemeDraft::parse(&draft.to_string()).unwrap();
+        let skin = SkinPreview::apply(&ctx, AppearanceLook::New, &draft, true).unwrap();
+        assert_eq!(zones(changed.map(|(_, _, color)| color)), stock);
+        drop(skin);
+        assert_eq!(zones([GREEN, WARNING, DANGER]), stock);
+    }
 }

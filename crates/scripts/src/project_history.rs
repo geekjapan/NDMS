@@ -1,11 +1,67 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+// Version annotation contract adapted from Nota ea4778c2d0b1048340542d955fdaec28642636e7.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use ndms_session::Stamp;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{ScriptError, ScriptRun, wire::RunMode};
 
 pub(crate) const MAX_BYTES: usize = crate::wire::MAX_RESPONSE / 4;
+#[cfg(feature = "worker")]
+pub(crate) const ANNOTATE_OPERATION: (&str, &[&str]) = (
+    "annotate_version",
+    &["versionId", "label", "note", "starred"],
+);
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VersionAnnotation {
+    pub version_id: String,
+    pub label: Option<String>,
+    pub note: Option<String>,
+    pub starred: Option<bool>,
+}
+
+impl VersionAnnotation {
+    pub(crate) fn project(&self, history: &mut Value) -> Result<Value, ScriptError> {
+        for value in self.label.iter().chain(&self.note) {
+            if value.len() > 1024
+                || value.chars().any(|ch| {
+                    (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+                        || matches!(ch, '/' | '\\' | ':' | '~')
+                })
+            {
+                return Err(ScriptError::Input("invalid version annotation text"));
+            }
+        }
+        let version = history
+            .get_mut("versions")
+            .and_then(Value::as_array_mut)
+            .and_then(|versions| {
+                versions
+                    .iter_mut()
+                    .find(|version| version["id"].as_str() == Some(self.version_id.as_str()))
+            })
+            .ok_or(ScriptError::Input("unknown shared version"))?;
+        for (field, value) in [("label", &self.label), ("note", &self.note)] {
+            if let Some(value) = value {
+                let value = value.trim();
+                version[field] = if value.is_empty() {
+                    Value::Null
+                } else {
+                    value.into()
+                };
+            }
+        }
+        if let Some(starred) = self.starred {
+            version["starred"] = starred.into();
+        }
+        Ok(version.clone())
+    }
+}
+
 pub(crate) type PublicationCheck = Box<dyn Fn() -> bool + Send>;
 
 pub(crate) fn check(publication: Option<&(dyn Fn() -> bool + Send)>) -> Result<(), ScriptError> {
@@ -18,6 +74,29 @@ pub(crate) fn check(publication: Option<&(dyn Fn() -> bool + Send)>) -> Result<(
 }
 
 impl ScriptRun {
+    /// Attach a one-run snapshot for a saved project's directly reviewed JavaScript.
+    pub fn with_version_annotations(
+        mut self,
+        stamp: Stamp,
+        versions: Value,
+        is_current: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Self, ScriptError> {
+        if self.request.project.draft_id.is_some()
+            || !self.request.user_tools.is_empty()
+            || !self.review.as_ref().is_some_and(|review| {
+                review.project_index().is_some()
+                    && review.kind() == crate::BundleScriptKind::JavaScript
+            })
+        {
+            return Err(ScriptError::Input(
+                "version annotation requires a directly reviewed project script",
+            ));
+        }
+        self = self.with_shared_versions(stamp, versions, is_current)?;
+        self.request.project.can_annotate_versions = true;
+        Ok(self)
+    }
+
     /// Attach the Desktop's sanitized history to a local run already approved for these bytes.
     pub fn with_shared_versions(
         mut self,
@@ -40,5 +119,105 @@ impl ScriptRun {
         self.request.project.shared_versions = Some(snapshot);
         self.version_publication = Some(Box::new(is_current));
         Ok(self)
+    }
+}
+
+#[cfg(all(test, feature = "worker"))]
+mod tests {
+    use super::*;
+    use crate::{
+        arrangement::Arrangement,
+        project_view::ProjectView,
+        wire::{Failure, Outcome, Request},
+    };
+    use serde_json::json;
+
+    fn run(mode: RunMode, grant: bool, source: &str) -> Outcome<Failure> {
+        let request = Request {
+            mode,
+            source: source.into(),
+            arguments: json!({}),
+            project: ProjectView {
+                shared_versions: grant.then(|| {
+                    json!({"versions": [{
+                        "id": "saved", "parent": null, "savedAt": "2026-01-01T00:00:00Z",
+                        "label": "Before", "note": "Old note", "starred": false,
+                        "current": true, "canOpen": true, "changes": null,
+                    }]})
+                    .to_string()
+                }),
+                can_annotate_versions: grant,
+                ..Default::default()
+            },
+            new_track_ids: None,
+            user_tools: Vec::new(),
+            arrangement: Arrangement::default(),
+        };
+        let mut response = Vec::new();
+        crate::worker::serve(
+            serde_json::to_vec(&request).unwrap().as_slice(),
+            &mut response,
+        )
+        .unwrap();
+        serde_json::from_slice(&response).unwrap()
+    }
+
+    #[test]
+    fn version_annotation_returns_the_projected_version_and_requires_direct_change_access() {
+        let source = r#"tool({can:"change", run() {
+            const name = "annotate_version";
+            if (typeof nota[name] !== "function") {
+                let described = true;
+                try { nota.describe(name); } catch { described = false; }
+                return [typeof nota[name], nota.list().some(t => t.name === name), described];
+            }
+            const result = nota[name]({versionId:"saved", label:"  New label ", note:"", starred:true});
+            return [result, nota.list_versions({}).versions[0],
+                nota.list().find(t => t.name === name).safety, nota.describe(name).required];
+        }});"#;
+        assert_eq!(
+            run(RunMode::Run, false, source).unwrap().result,
+            json!(["undefined", false, false])
+        );
+        let output = run(RunMode::Run, true, source).unwrap();
+        let expected = json!({
+            "id": "saved", "parent": null, "savedAt": "2026-01-01T00:00:00Z",
+            "label": "New label", "note": null, "starred": true,
+            "current": true, "canOpen": true, "changes": null,
+        });
+        assert_eq!(
+            output.result,
+            json!([expected, expected, "change", ["versionId"]])
+        );
+        assert_eq!(output.annotation.unwrap().version_id, "saved");
+        assert!(output.edits.is_empty());
+        for mode in [
+            RunMode::Inspect,
+            RunMode::Published {
+                expected: serde_json::from_value(json!({"can":"change"})).unwrap(),
+            },
+            RunMode::Event {
+                event: "stop".into(),
+                target: None,
+            },
+        ] {
+            assert!(run(mode, true, source).is_err());
+        }
+
+        let call = r#"nota.annotate_version({versionId:"saved", label:"Replacement"})"#;
+        for (access, body) in [
+            ("read", format!("try {{ {call} }} catch {{}}")),
+            ("change", format!("{call}; {call};")),
+            ("change", format!("{call}; throw Error('discard');")),
+            ("change", format!("{call}; nota.set_tempo({{bpm:137}});")),
+            ("change", format!("nota.set_tempo({{bpm:137}}); {call};")),
+            (
+                "change",
+                r#"nota.annotate_version({versionId:"saved", label:"/private/path"});"#.into(),
+            ),
+        ] {
+            let source = format!("tool({{can:{access:?}, run() {{ {body} }} }});");
+            assert!(run(RunMode::Run, true, &source).is_err(), "{source}");
+        }
     }
 }

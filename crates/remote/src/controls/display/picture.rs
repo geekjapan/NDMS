@@ -69,6 +69,7 @@ impl Picture {
         device: &ControlDevice,
         page: usize,
         authored_pages: usize,
+        readback: Option<&DisplayReadback>,
     ) -> Option<Self> {
         let param = |names: &[&str]| {
             names.iter().find_map(|name| {
@@ -91,9 +92,13 @@ impl Picture {
                 ControlBinding::RackMacro { .. } => knob.normalized,
             })
         };
+        let time = match readback {
+            Some(DisplayReadback::ForgeElapsed(elapsed)) => elapsed.as_secs_f64(),
+            _ => 0.0,
+        };
         if page < authored_pages
             && let Some(preview) =
-                Dedicated::for_device(kind, page, |name, fallback| n(&[name], fallback), raw)
+                Dedicated::for_device(kind, page, |name, fallback| n(&[name], fallback), raw, time)
         {
             return Some(Self::Dedicated(preview));
         }
@@ -629,6 +634,7 @@ fn line(dots: &mut Dots, [x0, y0]: [usize; 2], [x1, y1]: [usize; 2], level: u8) 
 
 pub(super) fn draw_readback(dots: &mut Dots, reading: &DisplayReadback) {
     match *reading {
+        DisplayReadback::ForgeElapsed(_) => {}
         DisplayReadback::GainReduction(reduction) => {
             let height = usize::from(reduction).min(BOTTOM - TOP);
             for x in WIDTH - 3..WIDTH {

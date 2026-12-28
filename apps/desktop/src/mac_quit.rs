@@ -7,11 +7,14 @@ use eframe::egui::{Context, ViewportId};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSApplication, NSMenuItem};
+use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
+use objc2_foundation::ns_string;
 
 struct QuitState {
     ctx: Context,
     requested: Cell<bool>,
+    update_requested: Cell<bool>,
+    update_enabled: Cell<bool>,
 }
 
 define_class!(
@@ -22,6 +25,17 @@ define_class!(
     struct NdmsQuitTarget;
 
     impl NdmsQuitTarget {
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_item(&self, item: &NSMenuItem) -> bool {
+            item.action() != Some(sel!(ndmsCheckForUpdates:)) || self.ivars().update_enabled.get()
+        }
+
+        #[unsafe(method(ndmsCheckForUpdates:))]
+        fn request_update(&self, _sender: Option<&AnyObject>) {
+            self.ivars().update_requested.set(true);
+            self.ivars().ctx.request_repaint_of(ViewportId::ROOT);
+        }
+
         #[unsafe(method(ndmsRequestQuit:))]
         fn request_quit(&self, _sender: Option<&AnyObject>) {
             self.ivars().requested.set(true);
@@ -32,6 +46,8 @@ define_class!(
 
 pub struct QuitMenu {
     item: Retained<NSMenuItem>,
+    updates: Retained<NSMenuItem>,
+    menu: Retained<NSMenu>,
     target: Retained<NdmsQuitTarget>,
     previous_target: Option<Retained<AnyObject>>,
 }
@@ -54,19 +70,37 @@ impl QuitMenu {
         let allocated = NdmsQuitTarget::alloc(mtm).set_ivars(QuitState {
             ctx: ctx.clone(),
             requested: Cell::new(false),
+            update_requested: Cell::new(false),
+            update_enabled: Cell::new(false),
         });
         // SAFETY: The NSObject initializer leaves the initialized action target on the main thread.
         let target: Retained<NdmsQuitTarget> = unsafe { msg_send![super(allocated), init] };
-        // SAFETY: The retained target implements the selector with the required sender signature.
-        unsafe {
+        // SAFETY: Both selectors take one sender and the retained target implements both.
+        let updates = unsafe {
+            let updates = menu.insertItemWithTitle_action_keyEquivalent_atIndex(
+                ns_string!("Check for updates…"),
+                Some(sel!(ndmsCheckForUpdates:)),
+                ns_string!(""),
+                menu.indexOfItem(&item).min(1),
+            );
+            updates.setTarget(Some(&target));
             item.setTarget(Some(&target));
             item.setAction(Some(sel!(ndmsRequestQuit:)));
-        }
+            updates
+        };
         Ok(Self {
             item,
+            updates,
+            menu,
             target,
             previous_target,
         })
+    }
+
+    pub fn take_update_request(&self, enabled: bool) -> bool {
+        let state = self.target.ivars();
+        state.update_enabled.set(enabled);
+        enabled && state.update_requested.replace(false)
     }
 
     pub fn take_request(&self) -> bool {
@@ -76,6 +110,7 @@ impl QuitMenu {
 
 impl Drop for QuitMenu {
     fn drop(&mut self) {
+        self.menu.removeItem(&self.updates);
         // SAFETY: Restore the original AppKit action and target before releasing our action target.
         unsafe {
             self.item.setTarget(self.previous_target.as_deref());

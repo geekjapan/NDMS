@@ -152,6 +152,19 @@ Scripts の編集欄では、折り返した行も元のコードと同じ行番
 
 Scripts で選択中のツールに変更案が届くと、編集内容との差分が表示されます。提案を受け取っても手元の編集は残り、保存済みの承認版をそのまま使えます。置き換えて保存した版は、内容を確認して改めて許可してください。Assistant の Ask は送信前に対象の ID と種類、提案の有無を表示します。ローカルモデルとのやりとりはテキストだけです。
 
+### スクリプトから下書きを作る
+
+1. Scripts で承認した変更ツールを **Run script** で実行します。JavaScript の提案には `nota.draft_user_tool({source, request})`、Tool Patch の提案には `nota.draft_tool_patch({patch, request})` を使います。`patch` は JSON を文字列にしたものです。任意の `request` には変更の理由を書けます。
+2. 既存のツールを直すときは、先に **Inspect tool** で検査してから **Run with reviewed sources** を選びます。引数の `id` で指定できるのは、この実行にソースを共有した同じ種類のツールだけです。未保存の下書きを上書きすることはできません。
+3. **Review JavaScript draft** または **Review tool patch** で提案を確認します。構文の検査中に提案の JavaScript が実行されることはありません。採用する場合は **Save to project** で保存し、実行前に改めて承認します。保存は Undo で取り消せます。
+
+一度に提案できる下書きは 1 件です。同じ実行でほかの編集を行ったり、呼び出し先のツールから下書きを作ったりすることはできません。
+
+### その実行だけに情報を共有する
+
+- **Run with version labels and notes** で保存した曲の版名とメモを共有できます。`nota.annotate_version({versionId, label, note, starred})` が変更を提案したら、対象の版と変更後の内容を確認します。**Apply annotation** を選ぶと履歴に書き込みます。**Cancel annotation** なら変更を破棄します。
+- **Run with selected plug-in state** では選択したトラック直下のオーディオインサート 1 台に限り、`nota.get_plugin_state({trackId, deviceIndex})` で保存済みの状態を読み取れます。プラグインの一覧、スクリプトへの一覧共有、保存状態の読み取りを許可した場合に使えます。設定に個人情報が含まれることがあるので、共有先のコードを確認してください。
+
 ## スクリプトを別の曲でも使う
 
 1. Scripts で対象を開き、内容を確認します。**Save to project** で曲に、**Save to library** でこのコンピューターのライブラリに保存します。別の項目として残すには **Save copy to library** を使います。

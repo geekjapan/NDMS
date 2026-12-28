@@ -59,6 +59,7 @@ pub(crate) struct GamepadActivity {
 
 #[derive(Default)]
 pub struct Monitor {
+    profile_save_pending: bool,
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     controller: Controller,
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -122,6 +123,7 @@ impl Monitor {
                 companion: Controller::load_at(_storage, COMPANION_STORAGE.0, COMPANION_STORAGE.1),
                 profile_folder: _state_root.map(|root| root.join("controllers")),
                 profile_overrides: profiles::Overrides::load(_storage),
+                profile_files: profiles::ProfileFiles::load_learned(_storage),
                 ..Self::default()
             };
             monitor.reload_local_profiles();
@@ -131,14 +133,28 @@ impl Monitor {
         Self::default()
     }
 
+    pub(crate) fn save_pending_profile(&mut self, storage: &mut dyn eframe::Storage) -> bool {
+        if !std::mem::take(&mut self.profile_save_pending) {
+            return false;
+        }
+        self.save(storage);
+        true
+    }
+
     pub fn save(&self, _storage: &mut dyn eframe::Storage) {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         {
             self.controller.save(_storage);
             self.profile_overrides.save(_storage);
+            self.profile_files.save_learned(_storage);
             self.companion
                 .save_at(_storage, COMPANION_STORAGE.0, COMPANION_STORAGE.1);
         }
+    }
+
+    pub(crate) fn cancel_profile_setup(&mut self) {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        self.controller.cancel_profile_setup();
     }
 
     pub(crate) fn project_saved(&mut self, _session: &ProjectSession) {
@@ -189,12 +205,13 @@ impl Monitor {
         inventory: &ndms_io::MidiInventory,
         session: Option<&ProjectSession>,
         selected: Option<TrackId>,
+        capture_active: bool,
     ) {
         let reserved = self.companion.refresh_feedback_destination(inventory);
         let primary_inventory = inventory_without_output(inventory, reserved);
         self.controller
             .show(ui, primary_inventory.as_ref(), session, selected);
-        self.controller.rematch_profile(&self.profiles);
+        self.refresh_controller_profile(&primary_inventory.as_ref().inputs);
         ui.collapsing("Controller profiles", |ui| {
             let mut picked = None;
             ui.horizontal_wrapped(|ui| {
@@ -224,12 +241,11 @@ impl Monitor {
             }
             if self.controller.input_connected() {
                 self.controller.show_profile(ui, &self.profiles);
-                if self
-                    .controller
-                    .show_profile_editor(ui, &mut self.profile_overrides)
-                {
-                    self.reload_profiles(|| true);
-                }
+                self.show_profile_editor(ui, capture_active, |port| {
+                    ndms_io::inventory().is_ok_and(|inventory| {
+                        controller::unique_profile_port(port, &inventory.inputs)
+                    })
+                });
             }
             for warning in &self.profiles.warnings {
                 ui.label(warning);
@@ -240,10 +256,36 @@ impl Monitor {
         for (name, controller) in &mut self.simulated {
             ui.collapsing(format!("Test controller · {name}"), |ui| {
                 self.profiles
-                    .show_assignment(ui, &mut controller.profile, false);
+                    .show_assignment(ui, &mut controller.profile, false, None);
                 controller.rematch_profile(&self.profiles);
                 controller.mapping_ui(ui, session, selected);
             });
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    fn refresh_controller_profile(&mut self, inputs: &[ndms_io::MidiPortInfo]) {
+        self.controller.verify_profile_port(inputs);
+        self.controller.rematch_profile(&self.profiles);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    fn show_profile_editor(
+        &mut self,
+        ui: &mut eframe::egui::Ui,
+        capture_active: bool,
+        verify_port: impl FnOnce(&mapping::Port) -> bool,
+    ) {
+        if self.controller.show_profile_editor(
+            ui,
+            &self.profiles,
+            &mut self.profile_files,
+            &mut self.profile_overrides,
+            capture_active,
+            verify_port,
+        ) {
+            self.profile_save_pending = true;
+            self.reload_profiles(|| true);
         }
     }
 
@@ -3075,12 +3117,7 @@ fn f1055_user_profile_assignments_learn_move_and_survive_restart() {
                     |_, _, _, _| {},
                 );
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    if monitor
-                        .controller
-                        .show_profile_editor(ui, &mut monitor.profile_overrides)
-                    {
-                        monitor.reload_profiles(|| true);
-                    }
+                    monitor.show_profile_editor(ui, false, |_| true);
                 });
                 monitor.finish_profile_ui(ctx);
             },
@@ -3205,4 +3242,352 @@ fn f1055_user_profile_assignments_learn_move_and_survive_restart() {
         apply(&mut restarted, 9),
         [Command::SetVolume { track, value: 1.5 }]
     );
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn f1055_unknown_controller_setup_applies_only_saved_profile() {
+    use crate::midi_inputs::Delivery;
+    use eframe::egui::{self, Event, FullOutput, RawInput, accesskit};
+    use ndms_io::{MidiEvent, MidiInputPoll, MidiPortInfo, midi_host_time};
+    use ndms_project::ProjectDocument;
+    use serde_json::json;
+
+    #[derive(Default)]
+    struct Storage(std::collections::BTreeMap<String, String>);
+    impl eframe::Storage for Storage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.to_owned(), value);
+        }
+        fn flush(&mut self) {}
+    }
+
+    const PORT: &str = "Synthetic [Faders]+";
+    let session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "tracks": [{"type": 0, "name": "Test track"}]
+            }))
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let endpoint = MidiPortInfo {
+        id: 10,
+        name: PORT.into(),
+    };
+    let inventory = std::cell::RefCell::new(vec![endpoint.clone()]);
+    let live_inventory = std::cell::RefCell::new(vec![endpoint.clone()]);
+    let connect = |monitor: &mut Monitor| {
+        monitor.controller.preferences.source = Some(mapping::Port {
+            id: 10,
+            name: PORT.into(),
+        });
+        monitor.controller.queue_timed_for_test(&session, [], true);
+        monitor.refresh_controller_profile(&inventory.borrow());
+    };
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let capture_active = std::cell::Cell::new(false);
+    let poll = |monitor: &mut Monitor| {
+        monitor
+            .controller
+            .poll_with_hosted(
+                &ctx,
+                (Some(&session), Some(track)),
+                (true, false),
+                (None, None),
+                &mut |_, _, _, _| {},
+                None,
+            )
+            .0
+    };
+    let frame = |monitor: &mut Monitor, events, visible| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(260.0, 410.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                if visible {
+                    monitor.refresh_controller_profile(&inventory.borrow());
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        monitor.show_profile_editor(ui, capture_active.get(), |port| {
+                            controller::unique_profile_port(port, &live_inventory.borrow())
+                        });
+                    });
+                }
+                monitor.finish_profile_ui(ctx);
+                assert!(poll(monitor).is_empty(), "setup applied a draft assignment");
+            },
+        )
+    };
+    let tick = |monitor: &mut Monitor| {
+        frame(monitor, vec![], true);
+        frame(monitor, vec![], true)
+    };
+    let node = |output: &FullOutput, label| {
+        output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label))
+            .map(|(id, node)| {
+                (
+                    *id,
+                    node.is_disabled(),
+                    node.supports_action(accesskit::Action::Click),
+                )
+            })
+            .unwrap_or_else(|| panic!("missing {label}"))
+    };
+    let click = |monitor: &mut Monitor, output: &FullOutput, label| {
+        let (target, disabled, clickable) = node(output, label);
+        assert!(!disabled && clickable, "{label} was unavailable");
+        frame(
+            monitor,
+            vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target,
+                data: None,
+            })],
+            true,
+        );
+        frame(monitor, vec![], true)
+    };
+    let queue = |monitor: &Monitor, timestamp, number, value| {
+        let word = u32::from_be_bytes([0x20, 0xB2, number, value]);
+        let packet = MidiEvent::new(timestamp, &[word]).unwrap();
+        monitor
+            .controller
+            .input_for_test()
+            .queue_packet_for_test(packet);
+        packet
+    };
+
+    let mut monitor = Monitor::load(None, None);
+    connect(&mut monitor);
+    let mut musical = monitor.controller.input_for_test().musical_peer_for_test();
+    capture_active.set(true);
+    let output = tick(&mut monitor);
+    assert!(node(&output, "Set up controller…").1);
+    let recording_packet = queue(&monitor, midi_host_time(), 42, 127);
+    assert_eq!(
+        musical.poll_musical(),
+        Delivery::Midi(MidiInputPoll::Event(recording_packet))
+    );
+
+    capture_active.set(false);
+    let output = tick(&mut monitor);
+    click(&mut monitor, &output, "Set up controller…");
+    assert!(matches!(
+        musical.poll_musical(),
+        Delivery::SurfaceClaimed(_)
+    ));
+
+    monitor.cancel_profile_setup();
+    capture_active.set(true);
+    let output = tick(&mut monitor);
+    assert!(node(&output, "Set up controller…").1);
+    let recording_packet = queue(&monitor, midi_host_time(), 42, 127);
+    assert_eq!(
+        musical.poll_musical(),
+        Delivery::Midi(MidiInputPoll::Event(recording_packet))
+    );
+
+    capture_active.set(false);
+    let output = tick(&mut monitor);
+    let output = click(&mut monitor, &output, "Set up controller…");
+    assert!(matches!(
+        musical.poll_musical(),
+        Delivery::SurfaceClaimed(_)
+    ));
+    let output = click(&mut monitor, &output, "Review profile");
+    assert!(node(&output, "Save profile").1);
+    let output = click(&mut monitor, &output, "Back to setup");
+    let stale = midi_host_time();
+    let output = click(&mut monitor, &output, "Listen for control");
+    assert!(node(&output, "Use control").1);
+    assert_eq!(musical.poll_musical(), Delivery::Midi(MidiInputPoll::Empty));
+    queue(&monitor, stale, 42, 64);
+    let output = tick(&mut monitor);
+    assert!(node(&output, "Use control").1);
+
+    queue(&monitor, midi_host_time(), 11, 63);
+    let output = tick(&mut monitor);
+    queue(&monitor, midi_host_time(), 43, 63);
+    let output = click(&mut monitor, &output, "Use control");
+    assert!(node(&output, "Use control").1);
+    click(&mut monitor, &output, "Listen again");
+    queue(&monitor, midi_host_time(), 42, 127);
+    let output = tick(&mut monitor);
+    monitor
+        .controller
+        .input_for_test()
+        .queue_poll_for_test(MidiInputPoll::Overrun);
+    let output = click(&mut monitor, &output, "Use control");
+    assert!(node(&output, "Use control").1);
+    queue(&monitor, midi_host_time(), 42, 127);
+    let output = tick(&mut monitor);
+    assert!(
+        node(&output, "Use control").1,
+        "interrupted capture accepted input before retry"
+    );
+    let output = click(&mut monitor, &output, "Review profile");
+    assert!(node(&output, "Save profile").1);
+    let output = click(&mut monitor, &output, "Back to setup");
+    let output = click(&mut monitor, &output, "Listen for control");
+    assert!(node(&output, "Use control").1);
+    queue(&monitor, midi_host_time(), 42, 127);
+    let output = tick(&mut monitor);
+    click(&mut monitor, &output, "Use control");
+    queue(&monitor, midi_host_time(), 42, 16);
+    let output = tick(&mut monitor);
+    assert_eq!(musical.poll_musical(), Delivery::Midi(MidiInputPoll::Empty));
+    let output = click(&mut monitor, &output, "Listen for control");
+    assert!(node(&output, "Use control").1);
+    queue(&monitor, midi_host_time(), 42, 0);
+    let output = tick(&mut monitor);
+    assert!(
+        node(&output, "Use control").1,
+        "assigned MIDI address was offered twice"
+    );
+    let output = click(&mut monitor, &output, "Review profile");
+    assert!(!node(&output, "Save profile").1);
+    let output = click(&mut monitor, &output, "Cancel setup");
+
+    let port = mapping::Port::from(&endpoint);
+    let mut storage = Storage::default();
+    assert!(!monitor.save_pending_profile(&mut storage));
+    monitor.save(&mut storage);
+    assert!(
+        Monitor::load(Some(&storage), None)
+            .profiles
+            .matched_port(&port)
+            .is_none()
+    );
+    assert!(monitor.profiles.matched_port(&port).is_none());
+    assert!(monitor.controller.profile.active.is_none());
+
+    let output = click(&mut monitor, &output, "Set up controller…");
+    click(&mut monitor, &output, "Listen for control");
+    assert!(matches!(
+        musical.poll_musical(),
+        Delivery::SurfaceClaimed(_)
+    ));
+    frame(&mut monitor, vec![], false);
+    let normal = queue(&monitor, midi_host_time(), 42, 127);
+    assert_eq!(
+        musical.poll_musical(),
+        Delivery::Midi(MidiInputPoll::Event(normal))
+    );
+    assert!(poll(&mut monitor).is_empty());
+
+    let output = tick(&mut monitor);
+    let output = click(&mut monitor, &output, "Set up controller…");
+    click(&mut monitor, &output, "Listen for control");
+    queue(&monitor, midi_host_time(), 42, 127);
+    let output = tick(&mut monitor);
+    monitor
+        .controller
+        .input_for_test()
+        .queue_poll_for_test(MidiInputPoll::Disconnected);
+    click(&mut monitor, &output, "Use control");
+    assert!(!monitor.controller.input_connected());
+    assert!(monitor.profiles.matched_port(&port).is_none());
+
+    connect(&mut monitor);
+    let output = tick(&mut monitor);
+    let output = click(&mut monitor, &output, "Set up controller…");
+    click(&mut monitor, &output, "Listen for control");
+    queue(&monitor, midi_host_time(), 42, 127);
+    let output = tick(&mut monitor);
+    inventory.borrow_mut()[0].name = "Renamed MIDI input".into();
+    click(&mut monitor, &output, "Use control");
+    assert!(monitor.profiles.matched_port(&port).is_none());
+    inventory.borrow_mut()[0] = endpoint.clone();
+
+    let learn_knob = |monitor: &mut Monitor| {
+        let output = tick(monitor);
+        let mut output = click(monitor, &output, "Set up controller…");
+        for _ in 0..9 {
+            output = click(monitor, &output, "Skip step");
+        }
+        click(monitor, &output, "Listen for control");
+        queue(monitor, midi_host_time(), 42, 127);
+        let output = tick(monitor);
+        let output = click(monitor, &output, "Use control");
+        click(monitor, &output, "Review profile")
+    };
+
+    let output = learn_knob(&mut monitor);
+    queue(&monitor, midi_host_time(), 42, 127);
+    monitor
+        .controller
+        .input_for_test()
+        .queue_poll_for_test(MidiInputPoll::Disconnected);
+    click(&mut monitor, &output, "Save profile");
+    assert!(!monitor.controller.input_connected());
+    assert!(monitor.profiles.matched_port(&port).is_none());
+
+    connect(&mut monitor);
+    let output = learn_knob(&mut monitor);
+    assert!(monitor.profiles.matched_port(&port).is_none());
+    live_inventory.borrow_mut()[0].name = "Renamed before save".into();
+    let output = click(&mut monitor, &output, "Save profile");
+    assert!(monitor.profiles.matched_port(&port).is_none());
+    live_inventory.borrow_mut()[0] = endpoint.clone();
+    click(&mut monitor, &output, "Save profile");
+    assert_eq!(
+        monitor.controller.profile.active.as_ref().unwrap().name,
+        PORT
+    );
+    assert!(monitor.profiles.matched(PORT).is_none());
+    let other = MidiPortInfo {
+        id: 11,
+        name: PORT.into(),
+    };
+    assert!(
+        monitor
+            .profiles
+            .matched_port(&mapping::Port::from(&other))
+            .is_none()
+    );
+    inventory.borrow_mut().push(other);
+    tick(&mut monitor);
+    assert!(monitor.controller.profile.active.is_none());
+    inventory.borrow_mut().pop();
+    tick(&mut monitor);
+    assert!(monitor.profiles.warnings.is_empty());
+    let verify_mapping = |monitor: &mut Monitor| {
+        queue(monitor, midi_host_time(), 43, 127);
+        assert!(poll(monitor).is_empty());
+        queue(monitor, midi_host_time(), 42, 0);
+        queue(monitor, midi_host_time(), 42, 127);
+        assert_eq!(poll(monitor), [Command::SetVolume { track, value: 1.5 }]);
+    };
+    verify_mapping(&mut monitor);
+
+    assert!(monitor.save_pending_profile(&mut storage));
+    assert!(!monitor.save_pending_profile(&mut storage));
+    let mut reopened = Monitor::load(Some(&storage), None);
+    connect(&mut reopened);
+    assert_eq!(
+        reopened.controller.profile.active.as_ref().unwrap().name,
+        PORT
+    );
+    verify_mapping(&mut reopened);
 }

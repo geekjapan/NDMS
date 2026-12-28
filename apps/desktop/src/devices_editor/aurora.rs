@@ -9,7 +9,7 @@ use std::{
 
 use eframe::egui::{self, ComboBox, Id, Rect, Response, Sense, Stroke, Ui, Vec2, pos2};
 use ndms_instruments::aurora_authoring::{
-    BANK_NAMES, ImportedTable, TableEdit, WavetablePreview, read_previews,
+    BANK_NAMES, ImportedTable, TableEdit, WavetablePreview, read_embedded_previews, read_previews,
 };
 use ndms_session::{Command, DeviceId, Stamp, TrackId};
 
@@ -36,6 +36,11 @@ struct Target {
     stamp: Stamp,
     track: TrackId,
     device: DeviceId,
+}
+
+pub(super) enum Source<'a> {
+    Track(Option<(&'a [f32], f64, &'a [f32])>),
+    Rack(&'a [u8]),
 }
 
 type Import = mpsc::Receiver<Result<Arc<ImportedTable>, String>>;
@@ -70,7 +75,7 @@ impl Editor {
         chain: Chain<'_>,
         params: &[Parameter],
         commands: &mut Vec<Command>,
-        live: Option<(&[f32], f64, &[f32])>,
+        source: Source<'_>,
     ) {
         let target = Target {
             stamp: chain.session.stamp(),
@@ -80,11 +85,19 @@ impl Editor {
         if self.target != Some(target) {
             *self = Self::default();
             self.target = Some(target);
-            match read_previews(chain.session.document(), card.value) {
+            let previews = match source {
+                Source::Rack(bytes) => read_embedded_previews(bytes),
+                Source::Track(_) => read_previews(chain.session.document(), card.value),
+            };
+            match previews {
                 Ok(previews) => self.previews = previews,
                 Err(error) => self.preview_error = Some(error.to_string()),
             }
         }
+        let live = match source {
+            Source::Track(live) => live,
+            Source::Rack(_) => None,
+        };
         let importing = self.jobs.iter().any(Option::is_some);
         let scope = live.map_or(&[][..], |(values, _, _)| values);
         ui.push_id(("aurora", target.stamp.generation, target.device), |ui| {
@@ -553,7 +566,13 @@ impl Controls<'_> {
                     0,
                     &label,
                 );
-                if let Some(param) = self.parameter(id) {
+                if let Some(param) = self.parameter(id)
+                    && self.chain.session.device_id(
+                        self.chain.track,
+                        self.card.stage,
+                        self.card.slot,
+                    ) == Some(self.card.id)
+                {
                     super::parameters::record_touch(
                         ui,
                         self.card,

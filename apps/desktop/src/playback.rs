@@ -4324,7 +4324,7 @@ impl Devices {
                             target_os = "linux",
                             target_os = "windows"
                         ))]
-                        _midi.show(ui, &inventory.midi, session, _selected_track);
+                        _midi.show(ui, &inventory.midi, session, _selected_track, capture_active);
                     }
                 }
             });

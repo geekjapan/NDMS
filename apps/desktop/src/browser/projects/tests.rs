@@ -233,12 +233,14 @@ fn project_tab_renders_and_remembers_sort_and_preserves_unsaved_switches() {
         },
         transition: None,
     });
+    assert!(!app.can_open_updates());
     let pending = frame(&mut app, &reopened, None);
     click(&mut app, &reopened, &pending, "Zulu");
     assert!(app.modal.is_none() && app.pending_project_save.is_some());
     assert_eq!(app.path(), Some(current.as_path()));
 
     app.pending_project_save = None;
+    assert!(app.can_open_updates());
     let name = frame(&mut app, &reopened, None);
     click(&mut app, &reopened, &name, "Zulu");
     let Some(Modal::Changes(transition)) = app.modal.take() else {

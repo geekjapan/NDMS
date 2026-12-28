@@ -364,10 +364,14 @@ impl Desktop {
                                 .selected_for_script(workspace)
                                 .filter(|&device| {
                                     !self.recording.busy()
-                                        && self
-                                            .playback
-                                            .reviewed_custom_source(&workspace.session, device)
-                                            .is_some()
+                                        && (workspace
+                                            .session
+                                            .plugin_id(device)
+                                            .is_ok_and(|p| p.is_some())
+                                            || self
+                                                .playback
+                                                .reviewed_custom_source(&workspace.session, device)
+                                                .is_some())
                                 });
                             let mcp_scripting = self.mcp.server.is_some()
                                 && self.mcp.toolsets.split(',').any(|group| {

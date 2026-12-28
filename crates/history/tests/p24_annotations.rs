@@ -64,3 +64,34 @@ fn tracked_annotation_keeps_imported_bundles_saveable_without_a_legacy_lock() {
     assert_eq!(read_history(saved.root()).unwrap(), annotated);
     assert_eq!(read_history(&previous).unwrap(), annotated);
 }
+
+#[test]
+fn pinned_annotation_refuses_another_bundle_with_the_same_index() {
+    use std::os::unix::fs::MetadataExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let first = root.path().join("first.nota");
+    let second = root.path().join("second.nota");
+    let saved = save_version(&ProjectDocument::new(), &first, None).unwrap();
+    save_version(&saved, &second, None).unwrap();
+    let index = read_history(&first).unwrap();
+    assert_eq!(read_history(&second).unwrap(), index);
+    let metadata = std::fs::metadata(&first).unwrap();
+    let identity = (metadata.dev(), metadata.ino());
+    let id = index.head.as_deref().unwrap();
+    let annotation = VersionAnnotation {
+        starred: Some(true),
+        ..Default::default()
+    };
+    assert!(matches!(
+        ndms_history::annotate_version_pinned(&second, identity, &index, id, &annotation),
+        Err(HistoryError::ChangedProject(_))
+    ));
+    assert_eq!(read_history(&second).unwrap(), index);
+    assert!(
+        ndms_history::annotate_version_pinned(&first, identity, &index, id, &annotation)
+            .unwrap()
+            .versions[0]
+            .starred
+    );
+}

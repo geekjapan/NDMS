@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
-use std::slice;
+use std::{ops::Range, slice};
 
 use crate::{NotaEngine, NotaResult, access, change};
 use serde_json::{Value, json};
@@ -9,14 +9,49 @@ use serde_json::{Value, json};
 use super::media::{region, source_sample};
 use super::{ClipAddress, INVALID, field, finite, items, valid_slice};
 
-fn bounded_window(clip: &mut Value, length: f64) {
-    if field(clip, "warpPlayEnd", 0.0) > 0.0 {
-        let minimum = length.min(0.0001);
-        let start = field(clip, "warpPlayStart", 0.0).clamp(0.0, (length - minimum).max(0.0));
-        let end = field(clip, "warpPlayEnd", 0.0).clamp((start + minimum).min(length), length);
+fn clamp_play_window(clip: &mut Value, length: f64) {
+    let authored_start = field(clip, "warpPlayStart", 0.0);
+    let authored_end = field(clip, "warpPlayEnd", 0.0);
+    let start = if (0.0..length).contains(&authored_start) {
+        authored_start
+    } else {
+        0.0
+    };
+    let end = if authored_end > length || authored_end <= start {
+        0.0
+    } else {
+        authored_end
+    };
+    let start = if end == 0.0 {
+        ndms_session::warp_play_window(start, end, length).start
+    } else {
+        start
+    };
+    if start != authored_start {
         clip["warpPlayStart"] = json!(start);
+    }
+    if end != authored_end {
         clip["warpPlayEnd"] = json!(end);
     }
+}
+
+pub(super) fn played_window(clip: &Value, length: f64) -> Range<f64> {
+    let start = field(clip, "warpPlayStart", 0.0);
+    let authored_end = &clip["warpPlayEnd"];
+    let end = if authored_end.is_null() {
+        0.0
+    } else {
+        authored_end.as_f64().unwrap_or(-1.0)
+    };
+    if clip["loop"].is_null()
+        && clip["warpSourceWindow"].is_object()
+        && 0.0 <= start
+        && start < end
+        && end <= length
+    {
+        return start..end;
+    }
+    ndms_session::warp_play_window(start, end, length.max(0.0))
 }
 
 /// # Safety
@@ -69,7 +104,7 @@ pub unsafe extern "C" fn nota_clip_set_warp_markers(
                     .collect(),
             );
             clip["warpBeats"] = json!(length);
-            bounded_window(clip, length);
+            clamp_play_window(clip, length);
             Ok(())
         })
     })
@@ -179,7 +214,7 @@ pub extern "C" fn nota_clip_set_warp_length(
                 markers.push(endpoint);
             }
             clip["warpBeats"] = json!(beats);
-            bounded_window(clip, beats);
+            clamp_play_window(clip, beats);
             Ok(())
         })
     })

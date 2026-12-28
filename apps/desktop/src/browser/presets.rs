@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    fmt,
     hash::Hash,
     path::Path,
     sync::Arc,
@@ -13,6 +14,7 @@ use ndms_instruments::aurora_authoring::{self, KIND as AURORA, PresetTables};
 use eframe::egui::{self, Ui};
 use ndms_session::preset::{self, PresetPatch, PresetTarget, RackPreset};
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
+use serde::de::{self, DeserializeSeed, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
@@ -20,6 +22,7 @@ use super::{
     library::{Preferences, normalize},
     results,
 };
+use crate::custom_devices::SOURCE_LIMIT;
 use crate::theme;
 use crate::workspace_ui::project_focus;
 
@@ -73,7 +76,95 @@ struct PortableRack(Arc<RackPreset>);
 struct RackFile {
     state: String,
     samples: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_custom_sources"
+    )]
+    custom_sources: BTreeMap<String, String>,
     bypassed: bool,
+}
+
+const RACK_SIZE_ERROR: &str = "Rack preset exceeds its size limit";
+
+fn deserialize_custom_sources<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    deserializer.deserialize_map(CustomSources(ndms_project::MAX_STATE_BYTES))
+}
+
+struct CustomSources(usize);
+
+impl<'de> Visitor<'de> for CustomSources {
+    type Value = BTreeMap<String, String>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an object of Custom program fingerprints and source text")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut entries: M) -> Result<Self::Value, M::Error> {
+        let mut sources = BTreeMap::new();
+        let mut remaining = self.0;
+        while let Some(digest) = entries.next_key_seed(CustomString::Fingerprint)? {
+            let Entry::Vacant(slot) = sources.entry(digest) else {
+                return Err(de::Error::custom(
+                    "Duplicate rack Custom source fingerprint",
+                ));
+            };
+            remaining = remaining
+                .checked_sub(slot.key().len())
+                .ok_or_else(|| de::Error::custom(RACK_SIZE_ERROR))?;
+            let source = entries.next_value_seed(CustomString::Source(remaining))?;
+            remaining -= source.len();
+            slot.insert(source);
+        }
+        Ok(sources)
+    }
+}
+
+enum CustomString {
+    Fingerprint,
+    Source(usize),
+}
+
+impl<'de> DeserializeSeed<'de> for CustomString {
+    type Value = String;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<String, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for CustomString {
+    type Value = String;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fingerprint => f.write_str("a lowercase 64-digit hex fingerprint"),
+            Self::Source(_) => f.write_str("bounded Custom source text"),
+        }
+    }
+
+    fn visit_str<E: de::Error>(self, text: &str) -> Result<String, E> {
+        match self {
+            Self::Fingerprint
+                if text.len() != 64
+                    || !text
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+            {
+                return Err(E::custom("Invalid rack Custom source fingerprint"));
+            }
+            Self::Source(_) if text.len() > SOURCE_LIMIT || text.contains('\0') => {
+                return Err(E::custom("Invalid or oversized rack Custom source"));
+            }
+            Self::Source(remaining) if text.len() > remaining => {
+                return Err(E::custom(RACK_SIZE_ERROR));
+            }
+            _ => {}
+        }
+        Ok(text.to_owned())
+    }
 }
 
 impl Serialize for PortableRack {
@@ -86,6 +177,7 @@ impl Serialize for PortableRack {
                 .iter()
                 .map(|sample| STANDARD.encode(sample))
                 .collect(),
+            custom_sources: self.0.custom_sources.clone(),
             bypassed: self.0.bypassed,
         }
         .serialize(serializer)
@@ -96,16 +188,19 @@ impl<'de> Deserialize<'de> for PortableRack {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let file = RackFile::deserialize(deserializer)?;
         let mut remaining = ndms_project::MAX_STATE_BYTES;
+        for (digest, source) in &file.custom_sources {
+            remaining = remaining
+                .checked_sub(digest.len().saturating_add(source.len()))
+                .ok_or_else(|| de::Error::custom(RACK_SIZE_ERROR))?;
+        }
         let mut decode = |text: &str| {
             if text.len() > remaining.div_ceil(3) * 4 {
-                return Err(serde::de::Error::custom(
-                    "Rack preset exceeds its size limit",
-                ));
+                return Err(de::Error::custom(RACK_SIZE_ERROR));
             }
             let bytes = STANDARD.decode(text).map_err(serde::de::Error::custom)?;
             remaining = remaining
                 .checked_sub(bytes.len())
-                .ok_or_else(|| serde::de::Error::custom("Rack preset exceeds its size limit"))?;
+                .ok_or_else(|| de::Error::custom(RACK_SIZE_ERROR))?;
             Ok(bytes)
         };
         Ok(Self(Arc::new(RackPreset {
@@ -115,6 +210,7 @@ impl<'de> Deserialize<'de> for PortableRack {
                 .iter()
                 .map(|sample| decode(sample))
                 .collect::<Result<_, _>>()?,
+            custom_sources: file.custom_sources,
             bypassed: file.bypassed,
         })))
     }
@@ -678,13 +774,9 @@ impl PresetState {
                             });
                         }
                     }
-                    if let Some(patch) = preset.audition_patch() {
+                    if preset.audition_patch().is_some() {
                         play = ui
-                            .add_enabled(
-                                super::audition::DevicePreview::unavailable_reason(&patch)
-                                    .is_none(),
-                                theme::quiet_button("Audition preset"),
-                            )
+                            .add(theme::quiet_button("Audition preset"))
                             .on_hover_text("Play this preset in the browser")
                             .clicked();
                     }

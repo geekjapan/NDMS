@@ -68,8 +68,7 @@ impl Playback {
         let id = settings.device_id.as_ref().unwrap().clone();
         let saved = self.output_pairs.entry(id).or_default();
         saved.main = settings.pair;
-        *saved = saved.available(u16::MAX);
-        settings.cue_pair = saved.cue;
+        settings.cue_pair = saved.available(u16::MAX).cue;
         self.route = settings.clone().into();
         self.open_asio(ctx, session, &selection, settings, None)?;
         if self.asio_fallback.is_none() {
@@ -347,40 +346,41 @@ impl Devices {
                         .active_asio()
                         .map(|active| (output.config(), active.config()))
                 });
+            let saved = playback.output_pairs.get(&id).copied().unwrap_or_else(|| {
+                connected.map_or_else(OutputPairs::default, |(output, _)| OutputPairs {
+                    main: output.pair,
+                    cue: output.cue_pair,
+                })
+            });
+            let mut pairs = saved;
+            if let Some((output, _)) = connected
+                && output.pair.left == output.pair.right
+            {
+                pairs.main = output.pair;
+            }
             let live = output_routing::asio_pair_fields(
                 ui,
-                connected.map(|(output, _)| output.pair),
+                connected.map(|(_, channels)| (channels.supported_outputs.as_slice(), pairs.cue)),
                 &mut self.input_pair,
                 &mut self.output_pair,
             );
             if let Some((output, channels)) = connected {
-                let saved = playback
-                    .output_pairs
-                    .get(&id)
-                    .copied()
-                    .unwrap_or(OutputPairs {
-                        main: output.pair,
-                        cue: output.cue_pair,
-                    });
                 if live {
                     self.output_pair = saved.main.left.min(1023);
                 }
-                let mut pairs = saved;
+                let before = pairs;
                 let mut click = playback.output_click.get(&id).copied().unwrap_or_default();
                 let before_click = click;
                 ui.add_enabled_ui(!capture_active && !playback.preparing, |ui| {
-                    if live {
-                        output_routing::asio_output_pairs(
-                            ui,
-                            &channels.output_channels,
-                            &channels.supported_outputs,
-                            &mut pairs,
-                        );
-                    }
-                    click.picker(ui, pairs.cue.is_some());
+                    output_routing::asio_output_pairs(
+                        ui,
+                        &channels.output_channels,
+                        &channels.supported_outputs,
+                        &mut pairs,
+                    );
+                    click.picker(ui, output.cue_pair.is_some());
                 });
-                if pairs != saved {
-                    self.output_pair = pairs.main.left;
+                if pairs != before {
                     action = Some(Action::SetOutputPairs(id, pairs));
                 } else if click != before_click {
                     action = Some(Action::SetClickOutput(id, click));

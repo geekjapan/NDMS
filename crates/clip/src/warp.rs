@@ -782,12 +782,25 @@ fn play_window(clip: &Value, total: f64, preserved: bool) -> Result<Range<f64>, 
     if preserved && 0.0 <= start && start < end && end <= total {
         return Ok(start..end);
     }
-    if end <= 0.0 {
-        return Ok(0.0..total);
-    }
+    Ok(warp_play_window(start, end, total))
+}
+
+/// Resolve a saved play window in beats. An omitted or zero end follows the last warp marker.
+pub fn warp_play_window(start: f64, end: f64, total: f64) -> Range<f64> {
     let minimum = total.min(1e-4);
+    if end == 0.0 {
+        let start = if (0.0..total).contains(&start) {
+            start.min(total - minimum)
+        } else {
+            0.0
+        };
+        return start..total;
+    }
+    if end < 0.0 {
+        return 0.0..total;
+    }
     let start = start.clamp(0.0, total - minimum);
-    Ok(start..end.clamp((start + minimum).min(total), total))
+    start..end.clamp((start + minimum).min(total), total)
 }
 
 /// Absolute frame and beat pairs for the played window, including interpolated boundaries.

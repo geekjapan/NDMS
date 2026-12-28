@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use crate::edit::{Candidate, list, object};
 use crate::{Command, DeviceId, DeviceKind, SessionError, device, device_patch};
 
-const SCRIPT_LIMIT: usize = 256 * 1024;
-const STATE_LIMIT: usize = 1024;
+pub(crate) const SCRIPT_LIMIT: usize = 256 * 1024;
+pub(crate) const STATE_LIMIT: usize = 1024;
 const SLOT_MARKER: &str = "\n// nota:automation-slots ";
 
 mod sample;
@@ -362,7 +362,7 @@ fn complete_slots(mut slots: Vec<u32>, parameters: &[Parameter]) -> Vec<u32> {
     slots
 }
 
-fn split_slots(source: &str) -> Result<(&str, Vec<u32>), SessionError> {
+pub(crate) fn split_slots(source: &str) -> Result<(&str, Vec<u32>), SessionError> {
     let Some((text, encoded)) = source.rsplit_once(SLOT_MARKER) else {
         return Ok((source, Vec::new()));
     };
@@ -422,7 +422,7 @@ fn read(document: &ProjectDocument, path: &str, maximum: usize) -> Result<Vec<u8
     Ok(bytes)
 }
 
-fn script_rows<'a>(
+pub(crate) fn script_rows<'a>(
     manifest: &'a mut Value,
     field: &'static str,
 ) -> Result<&'a mut Vec<Value>, SessionError> {
@@ -432,7 +432,11 @@ fn script_rows<'a>(
     list(&mut manifest["scripting"], field)
 }
 
-fn unique_row(rows: &[Value], field: &str, value: &str) -> Result<Option<usize>, SessionError> {
+pub(crate) fn unique_row(
+    rows: &[Value],
+    field: &str,
+    value: &str,
+) -> Result<Option<usize>, SessionError> {
     let mut matches = rows
         .iter()
         .enumerate()

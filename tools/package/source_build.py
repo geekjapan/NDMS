@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Build the release binaries from exactly the Git source archive shipped with them."""
+"""Build release binaries from the Git and locked Cargo sources shipped with them."""
 
+import gzip
 import hashlib
 import os
 from pathlib import Path
@@ -10,12 +11,18 @@ import tarfile
 
 from inventory import PACKAGES, sha256, source
 from native import command, text
+from source_crates import CONFIG, CRATES, cache_crate, locked_crates, prepare_offline
 
 ARCHIVE = "NDMS-source.tar.gz"
-METHOD = "cargo-release-from-archive-v1"
+LEGACY_METHOD = "cargo-release-from-archive-v1"
+METHOD = "cargo-release-from-archive-v2"
 
 
-def verify_archive(repo, commit, archive, destination=None, *, assets=None):
+def dependency_archives(repo, commit):
+    return locked_crates(command("git", "cat-file", "blob", f"{commit}:Cargo.lock", cwd=repo))
+
+
+def verify_archive(repo, commit, archive, destination=None, *, assets=None, crates=None):
     tracked = {}
     for line in command("git", "ls-tree", "--full-tree", "-rlz", commit, cwd=repo).split(b"\0"):
         if not line:
@@ -28,26 +35,37 @@ def verify_archive(repo, commit, archive, destination=None, *, assets=None):
                 or ".." in path.parts or path.as_posix() != name or "\\" in name or ":" in name):
             raise ValueError(f"Unsupported Git source entry: {name}")
         tracked[name] = (int(size), oid, mode == b"100755")
+    bundled = {f"{CRATES}/{name}": checksum for name, checksum in (crates or {}).items()}
+    if crates is not None and any(Path(name).parts[0] in {CRATES, Path(CONFIG).parts[0]} for name in tracked):
+        raise ValueError("Tracked source conflicts with the archived Cargo sources")
+    directories = {parent.as_posix() for name in tracked.keys() | bundled.keys() for parent in Path(name).parents}
+    directories.discard(".")
     count = len(tracked)
     if "Cargo.lock" not in tracked:
         raise ValueError("Missing tracked Cargo.lock")
     try:
         with tarfile.open(archive, "r:gz") as stream:
             for item in stream:
-                if item.isdir() and not item.size:
+                if item.isdir() and not item.size and item.name in directories:
                     continue
-                if not item.isfile() or item.name not in tracked:
+                if not item.isfile() or (item.name not in tracked and item.name not in bundled):
                     raise ValueError(f"Unexpected source archive entry: {item.name}")
-                size, oid, executable = tracked.pop(item.name)
-                if item.size != size or bool(item.mode & 0o111) != executable:
-                    raise ValueError(f"Source entry metadata differs: {item.name}")
-                data = stream.extractfile(item).read()
-                # Git's object ID covers the blob type, byte length and contents.
-                digest = hashlib.new("sha1" if len(oid) == 40 else "sha256", usedforsecurity=False)
-                digest.update(f"blob {size}\0".encode())
-                digest.update(data)
-                if digest.hexdigest().encode() != oid:
-                    raise ValueError(f"Source entry differs from Git: {item.name}")
+                if item.name in bundled:
+                    executable = False
+                    data = stream.extractfile(item).read()
+                    if item.mode & 0o111 or hashlib.sha256(data).hexdigest() != bundled.pop(item.name):
+                        raise ValueError(f"Archived Cargo source differs from Cargo.lock: {item.name}")
+                else:
+                    size, oid, executable = tracked.pop(item.name)
+                    if item.size != size or bool(item.mode & 0o111) != executable:
+                        raise ValueError(f"Source entry metadata differs: {item.name}")
+                    data = stream.extractfile(item).read()
+                    # Git's object ID covers the blob type, byte length and contents.
+                    digest = hashlib.new("sha1" if len(oid) == 40 else "sha256", usedforsecurity=False)
+                    digest.update(f"blob {size}\0".encode())
+                    digest.update(data)
+                    if digest.hexdigest().encode() != oid:
+                        raise ValueError(f"Source entry differs from Git: {item.name}")
                 if assets is not None and item.name in assets:
                     assets[item.name] = data
                 if destination is not None:
@@ -61,24 +79,47 @@ def verify_archive(repo, commit, archive, destination=None, *, assets=None):
         raise ValueError("Invalid source archive") from error
     if tracked:
         raise ValueError(f"Missing source entry: {next(iter(tracked))}")
+    if bundled:
+        raise ValueError(f"Missing locked Cargo archive: {next(iter(bundled))}")
     return count
 
 
-def cargo_args(target):
+def cargo_args(target, *, bundled=True):
     return ["cargo", "build", "--release", "--offline", "--locked", "--target", target,
-            *(arg for package in PACKAGES for arg in ("-p", package))]
+            *(arg for package in PACKAGES for arg in ("-p", package)),
+            *(("--config", CONFIG) if bundled else ())]
 
 
 def compile_source(repo, target, work, names):
+    # A target-specific AWS-LC override takes precedence over Cargo's generic setting.
+    for suffix in ("", "_" + target.replace("-", "_").lower()):
+        if (any("AWS_LC_SYS_" + name + suffix in os.environ for name in ("SYSTEM_DIR", "SYSTEM_BINDINGS"))
+                or os.environ.get("AWS_LC_SYS_USE_SYSTEM" + suffix, "0").lower() not in ("0", "false", "no")):
+            raise ValueError("Source builds require the bundled AWS-LC library")
     checkout = source(repo)
     if checkout["checkout_dirty"]:
         raise ValueError("Commit local source changes before building from source")
     commit = checkout["checkout_commit"]
     archive = work / ARCHIVE
-    command("git", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive",
-            "--format=tar.gz", "-o", archive, commit, cwd=repo)
+    crates = dependency_archives(repo, commit)
+    git_tar = work / "source.tar"
+    command("git", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "-c", "tar.umask=0022",
+            "archive", "--format=tar", "-o", git_tar, commit, cwd=repo)
+    if crates:
+        with tarfile.open(git_tar, "a") as stream:
+            for name, checksum in sorted(crates.items()):
+                path = cache_crate(name, checksum)
+                item = tarfile.TarInfo(f"{CRATES}/{name}")
+                with path.open("rb") as data:
+                    item.size = os.fstat(data.fileno()).st_size
+                    stream.addfile(item, data)
+    with git_tar.open("rb") as data, archive.open("xb") as output:
+        with gzip.GzipFile(filename="", fileobj=output, mode="wb", mtime=0) as compressed:
+            shutil.copyfileobj(data, compressed)
+    git_tar.unlink()
     extracted = work / "source"
-    count = verify_archive(repo, commit, archive, extracted)
+    count = verify_archive(repo, commit, archive, extracted, crates=crates)
+    prepare_offline(extracted)
     # The Cargo output lock is released before we hash and copy the executables.
     target_dir = work / "target"
     target_dir.mkdir()
@@ -89,11 +130,12 @@ def compile_source(repo, target, work, names):
     args = cargo_args(target)
     record = {
         "method": METHOD, "command": args, "commit": commit, "source_files": count,
-        "archive_sha256": sha256(archive),
+        "archive_sha256": sha256(archive), "locked_crates": len(crates),
         "rustc": text(rustc, "--version", cwd=extracted).strip(),
         "cargo": text("cargo", "--version", cwd=extracted).strip(),
     }
-    env = {**os.environ, "RUSTC": rustc, "CARGO_BUILD_BUILD_DIR": str(target_dir)}
+    env = {**os.environ, "RUSTC": rustc, "CARGO_BUILD_BUILD_DIR": str(target_dir),
+           "CARGO_HOME": str(work / "cargo-home")}
     command(*args, "--target-dir", target_dir, cwd=extracted, env=env)
     if checkout != source(repo):
         raise ValueError("Source checkout changed during compilation")
@@ -102,18 +144,33 @@ def compile_source(repo, target, work, names):
     return binaries, archive, record
 
 
-def verify_build(repo, target, checkout, archive, binaries, names, *, assets=None):
+def verify_build(repo, target, checkout, archive, executable_hashes, *, assets=None, destination=None):
     build = checkout["binary_build_source"]
     if build == "UNVERIFIED":
         return None
-    if (not isinstance(build, dict) or build.get("method") != METHOD or checkout["checkout_dirty"]
+    bundled = isinstance(build, dict) and build.get("method") == METHOD
+    if (not isinstance(build, dict) or build.get("method") not in {LEGACY_METHOD, METHOD} or checkout["checkout_dirty"]
             or build.get("commit") != checkout["checkout_commit"]
-            or build.get("command") != cargo_args(target)
+            or build.get("command") != cargo_args(target, bundled=bundled)
             or not all(isinstance(build.get(tool), str) and build[tool].startswith(tool + " ")
                        for tool in ("rustc", "cargo"))
             or build.get("archive_sha256") != sha256(archive)
-            or build.get("executables") != {name: sha256(binaries / name) for name in names}):
+            or build.get("executables") != executable_hashes):
         raise ValueError("Package differs from the recorded local Cargo build")
-    if verify_archive(repo, checkout["checkout_commit"], archive, assets=assets) != build.get("source_files"):
+    crates = dependency_archives(repo, checkout["checkout_commit"]) if bundled else None
+    if bundled and build.get("locked_crates") != len(crates):
+        raise ValueError("Archived Cargo source count differs from Cargo.lock")
+    if not bundled:
+        destination = None
+    if verify_archive(repo, checkout["checkout_commit"], archive, destination, assets=assets,
+                      crates=crates) != build.get("source_files"):
         raise ValueError("Source archive file count differs")
+    if destination is not None:
+        prepare_offline(destination)
     return build
+
+
+def inventory_source(repo, build, extracted):
+    if build is not None and build["method"] == METHOD:
+        return extracted, {"cargo_config": CONFIG}
+    return repo, {}

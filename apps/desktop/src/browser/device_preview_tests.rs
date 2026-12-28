@@ -287,25 +287,31 @@ fn frozen_factory_previews_play_without_editing_the_song_or_history() {
 }
 
 #[test]
-fn unsupported_factory_previews_explain_why_play_is_disabled() {
+fn hold_drone_factory_preview_plays_and_releases_within_the_existing_budget() {
     let ctx = context();
     let mut desktop = Desktop::empty(None, Vec::new());
     desktop.browser_visible = true;
     desktop.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
+    let session = &desktop.workspace.as_ref().unwrap().session;
+    let stamp = session.stamp();
+    let manifest = session.document().manifest().clone();
+
     key_click(&ctx, &mut desktop, "MIDI Effects");
-    let output = search_devices(&ctx, &mut desktop, "Hold Drone");
-    let update = output.platform_output.accesskit_update.unwrap();
-    let (_, node) = update
-        .nodes
-        .iter()
-        .find(|(_, node)| node.label() == Some("Preview Hold Drone"))
-        .unwrap();
-    assert!(node.is_disabled());
+    search_devices(&ctx, &mut desktop, "Hold Drone");
+    key_click(&ctx, &mut desktop, "Preview Hold Drone");
+    let pcm = prepared_audio(&ctx, &mut desktop);
+    assert_eq!(pcm.len(), 96_000);
     assert!(
-        node.description()
-            .unwrap()
-            .contains("Arp Hold can sustain notes")
+        pcm[72_000..81_600]
+            .iter()
+            .flatten()
+            .any(|sample| sample.abs() > 0.001)
     );
+    assert_eq!(pcm.last(), Some(&[0.0; 2]));
+    let session = &desktop.workspace.as_ref().unwrap().session;
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &manifest);
+    assert!(!session.can_undo() && !session.can_redo());
 }
 
 #[cfg(any(

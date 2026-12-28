@@ -220,6 +220,7 @@ impl Dedicated {
         page: usize,
         n: impl Fn(&str, f64) -> f64,
         raw: impl Fn(&str, f64) -> f64,
+        time: f64,
     ) -> Option<Self> {
         use DisplayDevice::{Audio, Instrument, Midi};
 
@@ -263,10 +264,14 @@ impl Dedicated {
                 rate: n("Mod Rate", 0.3),
                 depth: n("Mod Depth", 0.1),
             },
-            (Audio("forge"), 0) => Self::Shaper {
-                drive: 1.0 + p("Amount") * 10.0,
-                bias: bi("Bias") * 0.5,
-            },
+            (Audio("forge"), 0) => {
+                let rate = 0.05 * 400_f64.powf(p("LFO Rate"));
+                let lfo = p("LFO Drive") * (TAU * rate * time).sin();
+                Self::Shaper {
+                    drive: (1.0 + p("Amount") * 10.0) * (1.0 + lfo * 0.5),
+                    bias: bi("Bias") * 0.5,
+                }
+            }
             (Audio("forge"), 1) => bars(
                 &[
                     "S1 Drive", "S2 Drive", "S3 Drive", "S1 Out", "S2 Out", "S3 Out", "Env Tone",
@@ -1451,8 +1456,13 @@ mod tests {
         for &(kind, indices) in pages {
             for &page in indices {
                 for value in [0.0, 0.5, 1.0] {
-                    let preview =
-                        Dedicated::for_device(kind, page, |_, _| value, |_, fallback| fallback);
+                    let preview = Dedicated::for_device(
+                        kind,
+                        page,
+                        |_, _| value,
+                        |_, fallback| fallback,
+                        0.0,
+                    );
                     let preview = preview.unwrap_or_else(|| panic!("missing {kind:?} page {page}"));
                     let mut dots = [0; WIDTH * super::super::super::HEIGHT];
                     preview.draw(&mut dots);

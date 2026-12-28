@@ -15,7 +15,7 @@ use super::mapping::{
     Control, ControlEdit, Edits, Kind, LearnTarget, Parameter, Port, Preferences, Signal, device,
     track_name,
 };
-use super::profiles::{Catalog, Editor, Overrides, ProfileAction, Runtime};
+use super::profiles::{Catalog, Editor, Overrides, ProfileAction, ProfileFiles, Runtime, Wizard};
 use super::{
     GamepadActivity, gamepad, hosted, minilab, rack_learn, session_launch, surface, tool_learn,
 };
@@ -47,8 +47,9 @@ pub(super) struct Controller {
     pub(super) profile: Runtime,
     pub(super) surface: surface::Surface,
     owner_profile: OwnerProfile,
-    profile_editor: Option<Editor>,
+    profile_editor: Option<ProfileEditor>,
     profile_editor_frame: u64,
+    pub(super) verified_profile_port: Option<Port>,
     pub(super) companion_input: bool,
     minilab_pair: bool,
     minilab_movement: Option<minilab::Movement>,
@@ -90,6 +91,27 @@ pub(super) struct Controller {
     serial: u8,
     channel: u8,
     last_test: Option<(Control, u8, u64)>,
+}
+
+enum ProfileEditor {
+    Assignments(Editor),
+    Setup(Wizard),
+}
+
+impl ProfileEditor {
+    fn learning(&self) -> bool {
+        match self {
+            Self::Assignments(editor) => editor.learning(),
+            Self::Setup(_) => true,
+        }
+    }
+
+    fn capture(&mut self, signal: Signal, timestamp: u64) {
+        match self {
+            Self::Assignments(editor) => editor.capture(signal, timestamp),
+            Self::Setup(wizard) => wizard.capture(signal, timestamp),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -196,11 +218,25 @@ impl Controller {
         self.preferences.destination.as_ref().map(|port| port.id)
     }
 
+    pub(super) fn verify_profile_port(&mut self, inputs: &[MidiPortInfo]) {
+        self.verified_profile_port = self
+            .preferences
+            .source
+            .as_ref()
+            .filter(|source| self.input.is_some() && unique_profile_port(source, inputs))
+            .cloned();
+    }
+
     pub(super) fn rematch_profile(&mut self, catalog: &Catalog) {
         if let Some(source) = self.preferences.source.as_ref()
-            && self
-                .profile
-                .rematch(catalog, &source.name, self.test.is_none())
+            && self.profile.rematch_input(
+                catalog,
+                &source.name,
+                self.test.is_none(),
+                self.verified_profile_port
+                    .as_ref()
+                    .filter(|verified| *verified == source),
+            )
         {
             self.close_profile_editor();
             self.clear_profile_activity();
@@ -220,26 +256,59 @@ impl Controller {
         }
     }
 
-    pub(super) fn show_profile_editor(&mut self, ui: &mut Ui, overrides: &mut Overrides) -> bool {
-        if self.listening_paused {
+    pub(super) fn show_profile_editor(
+        &mut self,
+        ui: &mut Ui,
+        catalog: &Catalog,
+        files: &mut ProfileFiles,
+        overrides: &mut Overrides,
+        capture_active: bool,
+        verify_port: impl FnOnce(&Port) -> bool,
+    ) -> bool {
+        if self.listening_paused || self.input.is_none() {
             return false;
         }
-        if self.profile_editor.is_none()
-            && let Some(profile) = &self.profile.active
-            && profile.protocol.is_none()
-            && ui.button("Edit controller assignments…").clicked()
+        let setup_available = !capture_active
+            && self.verified_profile_port.is_some()
+            && self.verified_profile_port == self.preferences.source
+            && self.profile.choice.is_none()
+            && self.profile.active.is_none();
+        if let Some(ProfileEditor::Setup(wizard)) = &self.profile_editor
+            && (!setup_available || Some(&wizard.port) != self.preferences.source.as_ref())
         {
-            self.profile_editor = Editor::new(profile, overrides);
+            self.close_profile_editor();
+        }
+        let was_learning = self.profile_learning();
+        if self.profile_editor.is_none() {
+            if let Some(profile) = &self.profile.active {
+                if profile.protocol.is_none() && ui.button("Edit controller assignments…").clicked()
+                {
+                    self.profile_editor =
+                        Editor::new(profile, overrides).map(ProfileEditor::Assignments);
+                }
+            } else if let Some(source) = &self.preferences.source
+                && self.profile.choice.is_none()
+                && self.verified_profile_port.as_ref() == Some(source)
+                && ui
+                    .add_enabled(setup_available, egui::Button::new("Set up controller…"))
+                    .on_disabled_hover_text("Finish recording before setting up a controller.")
+                    .clicked()
+            {
+                self.profile_editor = Some(ProfileEditor::Setup(Wizard::new(source.clone())));
+            }
         }
         self.profile_editor_frame = ui.ctx().cumulative_frame_nr();
-        let was_learning = self.profile_learning();
         let Some(editor) = &mut self.profile_editor else {
             return false;
         };
         let id = ui.make_persistent_id("controller-profile-editor");
         let result = ui
-            .scope_builder(egui::UiBuilder::new().id(id), |ui| {
-                editor.show(ui, overrides)
+            .scope_builder(egui::UiBuilder::new().id(id), |ui| match editor {
+                ProfileEditor::Assignments(editor) => editor.show(ui, overrides),
+                ProfileEditor::Setup(wizard) => wizard.show(ui, catalog, files, |port| {
+                    verify_port(port)
+                        && Self::drain_setup_input(&mut self.input, &mut self.input_head)
+                }),
             })
             .inner;
         if let Some(saved) = result {
@@ -248,6 +317,27 @@ impl Controller {
         }
         self.sync_profile_learning(was_learning);
         false
+    }
+
+    fn drain_setup_input(
+        input: &mut Option<Subscription>,
+        head: &mut Option<MidiInputPoll>,
+    ) -> bool {
+        // The wizard still owns the port. Preserve loss/disconnect for the normal input poll.
+        for _ in 0..PACKET_LIMIT {
+            match Self::peek_input(input, head) {
+                MidiInputPoll::Empty => return input.is_some(),
+                MidiInputPoll::Event(_) => *head = None,
+                MidiInputPoll::Overrun | MidiInputPoll::Disconnected => return false,
+            }
+        }
+        false
+    }
+
+    pub(super) fn cancel_profile_setup(&mut self) {
+        if matches!(self.profile_editor, Some(ProfileEditor::Setup(_))) {
+            self.close_profile_editor();
+        }
     }
 
     pub(super) fn finish_profile_ui(&mut self, ctx: &Context) {
@@ -263,7 +353,9 @@ impl Controller {
     }
 
     fn profile_learning(&self) -> bool {
-        self.profile_editor.as_ref().is_some_and(Editor::learning)
+        self.profile_editor
+            .as_ref()
+            .is_some_and(ProfileEditor::learning)
     }
 
     fn sync_profile_learning(&mut self, was_learning: bool) {
@@ -341,7 +433,12 @@ impl Controller {
 
     pub(super) fn show_profile(&mut self, ui: &mut Ui, catalog: &Catalog) {
         let previous = (self.profile.choice.clone(), self.profile.pickup_choice);
-        catalog.show_assignment(ui, &mut self.profile, true);
+        catalog.show_assignment(
+            ui,
+            &mut self.profile,
+            true,
+            self.verified_profile_port.as_ref(),
+        );
         if previous != (self.profile.choice.clone(), self.profile.pickup_choice) {
             self.owner_profile = OwnerProfile {
                 source: self.preferences.source.clone(),
@@ -968,6 +1065,7 @@ impl Controller {
 
     pub(super) fn disconnect(&mut self) {
         self.input = None;
+        self.verified_profile_port = None;
         self.close_profile_editor();
         self.input_head = None;
         self.profile = Runtime::default();
@@ -1293,11 +1391,15 @@ impl Controller {
         }
         let page = knob_page(self.profile.surface_page, &self.device_knobs);
         let mut disconnected = false;
+        let mut drained = false;
         let source = self.preferences.source.clone();
         while *budget > 0 {
             if let Some(peer) = peer {
                 match Self::peek_input(&mut self.input, &mut self.input_head) {
-                    MidiInputPoll::Empty => break,
+                    MidiInputPoll::Empty => {
+                        drained = true;
+                        break;
+                    }
                     MidiInputPoll::Event(packet)
                         if (packet.host_time, self.companion_input)
                             > (peer.timestamp, peer.companion) =>
@@ -1652,7 +1754,10 @@ impl Controller {
                         }
                     }
                 }
-                MidiInputPoll::Empty => break,
+                MidiInputPoll::Empty => {
+                    drained = true;
+                    break;
+                }
                 MidiInputPoll::Disconnected => {
                     disconnected = true;
                     self.error = Some(
@@ -1661,6 +1766,9 @@ impl Controller {
                     break;
                 }
                 MidiInputPoll::Overrun => {
+                    if let Some(ProfileEditor::Setup(wizard)) = &mut self.profile_editor {
+                        wizard.interrupt_capture();
+                    }
                     if let Some(routing) = launch_routing {
                         self.launch_holds
                             .release(routing, |_, _| true, &mut edits.launches);
@@ -1740,6 +1848,9 @@ impl Controller {
                 append_reply(&mut test.reply, [status, control, value]);
                 Ok(())
             });
+        }
+        if drained && let Some(ProfileEditor::Setup(wizard)) = &mut self.profile_editor {
+            wizard.finish_capture();
         }
         self.sync_profile_learning(capturing_profile);
         if let Some(error) = feedback_error {
@@ -1938,6 +2049,16 @@ impl SentFeedback {
 fn knob_page(page: usize, knobs: &[surface::DeviceKnob]) -> &[surface::DeviceKnob] {
     let page = page.min(knobs.len().div_ceil(8).saturating_sub(1));
     &knobs[page * 8..(page * 8 + 8).min(knobs.len())]
+}
+
+pub(super) fn unique_profile_port(source: &Port, devices: &[MidiPortInfo]) -> bool {
+    let mut candidates = devices
+        .iter()
+        .filter(|port| port.id == source.id || port.name == source.name);
+    candidates
+        .next()
+        .is_some_and(|port| port.id == source.id && port.name == source.name)
+        && candidates.next().is_none()
 }
 
 fn available(selected: &Option<Port>, devices: &[MidiPortInfo]) -> bool {

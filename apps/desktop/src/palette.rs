@@ -225,6 +225,7 @@ pub(crate) enum PaletteCommand {
     FadeAtSplits,
     ShowScripts,
     GraphicsSettings,
+    UpdateSettings,
     ImportCustomDevice,
     Envelope(EnvelopeCommand),
 }
@@ -610,6 +611,14 @@ impl Desktop {
                 name: tr("Import custom device…"),
                 aliases: "Import custom DSP notadevice patch saved device library",
                 enabled: can_insert && self.browser.saved_devices.available(),
+                shortcut: String::new(),
+            },
+            ResultItem::Command {
+                command: PaletteCommand::UpdateSettings,
+                category: tr("Settings"),
+                name: tr("Settings: Updates"),
+                aliases: "release version github updates",
+                enabled: true,
                 shortcut: String::new(),
             },
             ResultItem::Command {
@@ -1267,6 +1276,7 @@ impl Palette {
                     PaletteCommand::ToggleClipTrackMode => Action::ToggleClipTrackMode,
                     PaletteCommand::ShowScripts => Action::OpenScripts,
                     PaletteCommand::GraphicsSettings => Action::OpenGraphicsSettings,
+                    PaletteCommand::UpdateSettings => Action::OpenUpdates { check: false },
                     PaletteCommand::ImportCustomDevice => Action::ImportCustomDevice,
                     PaletteCommand::FadeAtSplits => {
                         let workspace = workspace?;

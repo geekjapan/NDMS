@@ -43,6 +43,9 @@ use crate::theme::*;
 
 const PIANO_GUTTER: f32 = 44.0;
 const PITCH_ROW: f32 = 13.0;
+const MIN_PITCH_ROW: f32 = 6.0;
+const MAX_PITCH_ROW: f32 = 36.0;
+const MIN_FULL_LABEL_ROW: f32 = 10.0;
 const TIME_HEADER: f32 = 18.0;
 const MIN_LENGTH: f64 = 1.0 / 128.0;
 const DUPLICATE_OVERLAP: &str = "The duplicate would overlap a note at the same pitch.";
@@ -95,6 +98,9 @@ pub(crate) struct Editor {
     first: f64,
     anchor: f64,
     high: u8,
+    pitch_fraction: f32,
+    pitch_row: Option<f32>,
+    key_zoom: Option<KeyZoom>,
     zoom: f64,
     follow_end: f64,
     follow_origin: Option<f64>,
@@ -128,6 +134,13 @@ pub(crate) struct Editor {
     clip_mode_target: Option<ClipId>,
     generation: Option<u64>,
     palette_transform: Option<(Stamp, ClipId, &'static str)>,
+}
+
+struct KeyZoom {
+    press_y: f32,
+    pitch_row: f32,
+    anchor_row: f32,
+    dragging: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -302,6 +315,7 @@ impl Editor {
         self.pattern.cancel();
         self.pitch_expression.lilt.cancel();
         self.note_press = None;
+        self.key_zoom = None;
         self.drag = None;
         self.multi_clip.cancel_drag();
         self.warp_drag = None;
@@ -709,6 +723,8 @@ impl Editor {
                 self.first = 0.0;
                 self.anchor = 0.0;
                 self.zoom = 0.0;
+                self.pitch_row = None;
+                self.pitch_fraction = 0.0;
                 self.high = match &target.clip.content {
                     ClipContent::Midi(notes) => notes
                         .first()
@@ -1059,6 +1075,11 @@ impl Editor {
         self.drag.is_some() || self.multi_clip.dragging()
     }
 
+    fn set_pitch_scroll(&mut self, grid: RollGeometry<'_>, scroll: f32) {
+        self.high = grid.pitches.pitch(scroll.floor() as usize);
+        self.pitch_fraction = scroll.fract();
+    }
+
     fn piano_roll(
         &mut self,
         ui: &mut Ui,
@@ -1338,12 +1359,14 @@ impl Editor {
                     && !input.pointer.button_released(egui::PointerButton::Primary)
             });
         if cancelled {
+            let had_key_zoom = self.key_zoom.take().is_some();
             let had_tool = self.tools.cancel();
             let had_multi_drag = self.multi_clip.cancel_drag();
             let had_gesture = self.drag.take().is_some()
                 || self.note_press.is_some()
                 || had_tool
-                || had_multi_drag;
+                || had_multi_drag
+                || had_key_zoom;
             self.note_press = None;
             if escape {
                 if !had_gesture {
@@ -1390,13 +1413,10 @@ impl Editor {
             PIANO_GUTTER
         };
         let canvas = Rect::from_min_max(area.min + vec2(gutter, TIME_HEADER + strip), area.max);
-        let rows = ((canvas.height() / PITCH_ROW).floor().max(1.0) as usize).min(pitches.len());
-        let max_top = pitches.len() - rows;
-        let mut top = pitches.near(self.high).min(max_top);
-        if fresh_preview && let Some(note) = self.tools.generate.preview_notes().next() {
-            top = keep_pitch_visible(&pitches, top, rows, note.pitch as u8);
-            self.high = pitches.pitch(top);
-        }
+        let keys = Rect::from_min_max(
+            pos2(area.left(), canvas.top()),
+            pos2(canvas.left(), canvas.bottom()),
+        );
         let visible_width = f64::from(canvas.width());
         let fit = (visible_width / (view.end - view.start)).clamp(4.0, 524_288.0);
         self.zoom = if self.zoom <= 0.0 {
@@ -1404,33 +1424,167 @@ impl Editor {
         } else {
             self.zoom.clamp(4.0, 524_288.0)
         };
-        if response.hovered() && !self.tools.active() && !self.multi_clip.dragging() {
-            let (zoom, horizontal, vertical, pointer) = ui.input(|i| {
-                (
-                    i.zoom_delta(),
-                    i.raw_scroll_delta.x,
-                    if i.modifiers.shift {
-                        0.0
-                    } else {
-                        i.smooth_scroll_delta.y
-                    },
-                    i.pointer.hover_pos(),
-                )
+        let mut grid = RollGeometry {
+            canvas,
+            first: self.first,
+            zoom: self.zoom,
+            pitches: &pitches,
+            scroll: pitches.near(self.high) as f32 + self.pitch_fraction,
+            row_height: self.pitch_row.unwrap_or(PITCH_ROW),
+        };
+        grid.scroll = grid.clamp_scroll(grid.scroll);
+        if fresh_preview {
+            let note = self.tools.generate.preview_notes().next();
+            if let Some(note) = note {
+                grid.scroll = grid.reveal_pitch(note.pitch as u8);
+                self.set_pitch_scroll(grid, grid.scroll);
+            }
+        }
+        let can_resize = !cancelled
+            && !self.dragging_notes()
+            && self.note_press.is_none()
+            && !self.tools.active();
+        if can_resize
+            && response.is_pointer_button_down_on()
+            && let Some(position) = ui.input(|input| {
+                input.events.iter().find_map(|event| match event {
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers,
+                    } if keys.contains(*pos)
+                        && pos.x < canvas.left()
+                        && grid.contains_row(pos.y)
+                        && !modifiers.shift
+                        && !modifiers.matches_any(Modifiers::COMMAND) =>
+                    {
+                        Some(*pos)
+                    }
+                    _ => None,
+                })
+            })
+        {
+            self.key_zoom = Some(KeyZoom {
+                press_y: position.y,
+                pitch_row: grid.row_height,
+                anchor_row: grid.row_at(position.y),
+                dragging: false,
             });
-            if let Some(pointer) = pointer.filter(|p| canvas.contains(*p)) {
-                if (zoom - 1.0).abs() > f32::EPSILON {
-                    let x = f64::from(pointer.x - canvas.left());
-                    let beat = self.first + x / self.zoom;
-                    self.zoom = (self.zoom * f64::from(zoom)).clamp(4.0, 524_288.0);
-                    self.first = beat - x / self.zoom;
-                    zoomed = true;
+        }
+        if let Some(gesture) = &mut self.key_zoom {
+            let (position, down) =
+                ui.input(|input| (input.pointer.interact_pos(), input.pointer.primary_down()));
+            if let Some(position) = position {
+                let dy = position.y - gesture.press_y;
+                gesture.dragging |= dy.abs() > 4.0;
+                if gesture.dragging {
+                    grid.zoom_rows(
+                        gesture.pitch_row * (dy * 0.01).exp(),
+                        gesture.anchor_row,
+                        gesture.press_y,
+                    );
+                    self.pitch_row = Some(grid.row_height);
+                    if down {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                    }
+                }
+            }
+            let dragged = gesture.dragging;
+            if !down {
+                self.key_zoom = None;
+            }
+            if dragged {
+                self.set_pitch_scroll(grid, grid.scroll);
+            }
+        }
+        let (line_scroll_speed, scroll_zoom_speed) = ui.ctx().options(|options| {
+            let input = &options.input_options;
+            (input.line_scroll_speed, input.scroll_zoom_speed)
+        });
+        let (zoom, row_zoom, horizontal, vertical, pointer) = ui.input(|input| {
+            let mut pinch = 1.0;
+            let mut row_zoom = 1.0;
+            let mut time_wheel = 0.0;
+            for event in &input.events {
+                match event {
+                    egui::Event::MouseWheel {
+                        unit,
+                        delta,
+                        modifiers,
+                    } if modifiers.matches_any(Modifiers::COMMAND) => {
+                        if modifiers.alt {
+                            let notches = match unit {
+                                egui::MouseWheelUnit::Line => delta.y,
+                                egui::MouseWheelUnit::Point => delta.y / 50.0,
+                                egui::MouseWheelUnit::Page => delta.y * canvas.height() / 50.0,
+                            };
+                            row_zoom *= 1.2_f32.powf(notches.clamp(-1.8, 1.8));
+                        } else {
+                            let points = match unit {
+                                egui::MouseWheelUnit::Line => line_scroll_speed,
+                                egui::MouseWheelUnit::Point => 1.0,
+                                egui::MouseWheelUnit::Page => input.viewport_rect().height(),
+                            };
+                            time_wheel += (delta.x + delta.y) * points;
+                        }
+                    }
+                    egui::Event::Zoom(factor) => pinch *= factor,
+                    _ => {}
+                }
+            }
+            let pinch = input.multi_touch().map_or(pinch, |touch| touch.zoom_delta);
+            // egui combines both wheel chords before smoothing them.
+            let mut zoom = (time_wheel * scroll_zoom_speed).exp();
+            if input.modifiers.alt {
+                row_zoom *= pinch;
+            } else {
+                zoom *= pinch;
+            }
+            (
+                zoom,
+                row_zoom,
+                input.raw_scroll_delta.x,
+                if input.modifiers.shift {
+                    0.0
                 } else {
-                    manual_scroll |= horizontal != 0.0;
-                    self.first -= f64::from(horizontal) / self.zoom;
-                    top = top
-                        .saturating_add_signed(-(vertical / PITCH_ROW).round() as isize)
-                        .min(max_top);
-                    self.high = pitches.pitch(top);
+                    input.smooth_scroll_delta.y
+                },
+                input.pointer.hover_pos(),
+            )
+        });
+        if response.hovered()
+            && !self.tools.active()
+            && !self.multi_clip.dragging()
+            && let Some(pointer) = pointer.filter(|p| canvas.contains(*p) || keys.contains(*p))
+        {
+            let zoom_rows = (row_zoom - 1.0).abs() > f32::EPSILON;
+            if zoom_rows
+                && can_resize
+                && !pointer_held
+                && self.key_zoom.is_none()
+                && grid.contains_row(pointer.y)
+            {
+                grid.zoom_rows(
+                    grid.row_height * row_zoom,
+                    grid.row_at(pointer.y),
+                    pointer.y,
+                );
+                self.pitch_row = Some(grid.row_height);
+                self.set_pitch_scroll(grid, grid.scroll);
+            }
+            if canvas.contains(pointer) && (zoom - 1.0).abs() > f32::EPSILON {
+                let x = f64::from(pointer.x - canvas.left());
+                let beat = self.first + x / self.zoom;
+                self.zoom = (self.zoom * f64::from(zoom)).clamp(4.0, 524_288.0);
+                self.first = beat - x / self.zoom;
+                zoomed = true;
+            } else if canvas.contains(pointer) && !zoom_rows {
+                manual_scroll |= horizontal != 0.0;
+                self.first -= f64::from(horizontal) / self.zoom;
+                if vertical != 0.0 && self.key_zoom.is_none() {
+                    grid.scroll = grid.clamp_scroll(grid.scroll - vertical / grid.row_height);
+                    self.set_pitch_scroll(grid, grid.scroll);
                 }
             }
         }
@@ -1479,25 +1633,22 @@ impl Editor {
             view.start,
             (view.end - visible_width / self.zoom).max(view.start),
         );
-        let grid = RollGeometry {
-            canvas,
-            first: self.first,
-            zoom: self.zoom,
-            pitches: &pitches,
-            top,
-            rows,
-        };
+        grid.first = self.first;
+        grid.zoom = self.zoom;
         let painter = ui.painter().with_clip_rect(area);
         painter.rect_filled(area, 3.0, WELL);
         let body = painter.with_clip_rect(canvas);
-        for row in 0..rows {
-            let pitch = pitches.pitch(top + row);
+        let key_painter = painter.with_clip_rect(keys);
+        for row in grid.visible_rows() {
+            let pitch = pitches.pitch(row);
             let top = grid.y(pitch);
             let black = black_key(pitch);
             let in_scale = self.scale.enabled && self.scale.contains(i32::from(pitch));
             let pad = pad_rows.and_then(|pads| pads.iter().find(|(note, _)| *note == pitch));
-            let key =
-                Rect::from_min_size(pos2(area.left(), top), vec2(gutter - 1.0, PITCH_ROW - 1.0));
+            let key = Rect::from_min_size(
+                pos2(area.left(), top),
+                vec2(gutter - 1.0, grid.row_height - 1.0),
+            );
             let held = self.pressed_pitches & (1 << pitch) != 0;
             let key_fill = if held {
                 AMBER
@@ -1506,21 +1657,20 @@ impl Editor {
             } else {
                 SELECTED
             };
-            painter.rect_filled(key, 0.0, key_fill);
+            key_painter.rect_filled(key, 0.0, key_fill);
             if held
                 || pitches.compact
                 || pitch.is_multiple_of(12)
-                || self.label_all_notes
-                || in_scale
+                || grid.row_height >= MIN_FULL_LABEL_ROW && (self.label_all_notes || in_scale)
             {
                 let name = pad
                     .filter(|(_, name)| !name.is_empty())
                     .map_or_else(|| note_name(pitch), |(_, name)| name.clone());
-                painter.with_clip_rect(key).text(
+                key_painter.with_clip_rect(key).text(
                     key.left_center() + vec2(6.0, 0.0),
                     Align2::LEFT_CENTER,
                     name,
-                    numeric(9.0),
+                    numeric((grid.row_height - 2.0).clamp(6.0, 9.0)),
                     if held { BASE } else { MUTED },
                 );
             }
@@ -1534,7 +1684,7 @@ impl Editor {
             body.rect_filled(
                 Rect::from_min_size(
                     pos2(canvas.left(), top),
-                    vec2(canvas.width(), PITCH_ROW - 1.0),
+                    vec2(canvas.width(), grid.row_height - 1.0),
                 ),
                 0.0,
                 if held { mix(tone, AMBER, 0.19) } else { tone },
@@ -1852,7 +2002,8 @@ impl Editor {
                                 snap(start + delta) - start,
                             );
                         }
-                        next_pitch = pitches.step(pitch, (pixel.y / PITCH_ROW).round() as isize);
+                        next_pitch =
+                            pitches.step(pitch, (pixel.y / grid.row_height).round() as isize);
                     }
                     if grid.visible_pitch(next_pitch) {
                         paint_note_preview(
@@ -1895,7 +2046,7 @@ impl Editor {
                         &pitches,
                         notes,
                         members,
-                        (pixel.y / PITCH_ROW).round() as isize,
+                        (pixel.y / grid.row_height).round() as isize,
                     );
                     if drag_stopped && delta.abs() > 1e-9 {
                         out.push(move_selected_notes(members, notes, delta));
@@ -1988,7 +2139,7 @@ impl Editor {
                     self.select_note(target, index);
                     let event = &notes[index];
                     let pitch = event.pitch as u8;
-                    self.high = pitches.pitch(keep_pitch_visible(&pitches, top, rows, pitch));
+                    self.set_pitch_scroll(grid, grid.reveal_pitch(pitch));
                     if event.start < self.first || event.start > grid.beat(canvas.right()) {
                         self.first = event.start.max(0.0);
                     }
@@ -2098,7 +2249,7 @@ impl Editor {
                             edge.max(pitch)
                         };
                     }
-                    self.high = pitches.pitch(keep_pitch_visible(&pitches, top, rows, edge));
+                    self.set_pitch_scroll(grid, grid.reveal_pitch(edge));
                 }
             } else if consume(ui, Key::Insert) {
                 out.push(self.create_note(target, self.anchor, insertion));
@@ -2578,14 +2729,10 @@ impl Editor {
             .filter(|_| length > 0)
             .map(|wave| offset..(offset + length as f64).min(wave.frames as f64));
         let warped = target.data["warpEnabled"].as_i64().unwrap_or(0) != 0;
-        let mut mapping = source.clone().filter(|_| warped).and_then(|source| {
-            warp::read_mapping(
-                target.data,
-                source,
-                target.clip.end - target.clip.start,
-                true,
-            )
-        });
+        let mut mapping = source
+            .clone()
+            .filter(|_| warped)
+            .and_then(|source| warp::Timing::read(target, source, true));
         let tempo = &target.song.tempo;
         let ratio = (number(&target.data["pitchSemitones"], 0.0) / 12.0).exp2();
         let begin = tempo.seconds_at(target.clip.start);
@@ -2668,8 +2815,8 @@ impl Editor {
                     Section::Clip => clip_controls(ui, out, true),
                     Section::Playback => playback(ui, out),
                     Section::Warp => {
-                        if let Some(source) = source.clone() {
-                            warp::controls(ui, target, source, out);
+                        if let Some((source, wave)) = source.clone().zip(wave) {
+                            mapping = warp::controls(ui, target, wave, source, out);
                         } else {
                             ui.label(secondary("Source audio required for warp."));
                         }
@@ -2692,8 +2839,8 @@ impl Editor {
             playback(ui, out);
             clip_controls(ui, out, false);
             adsr_handles = adsr_control(ui, target, out, false, &mut value_preview);
-            if let Some(source) = source {
-                mapping = warp::controls(ui, target, source, out);
+            if let Some((source, wave)) = source.zip(wave) {
+                mapping = warp::controls(ui, target, wave, source, out);
             }
             ui.available_rect_before_wrap()
         };
@@ -3251,19 +3398,14 @@ fn check_duplicate_destinations(
     Ok(())
 }
 
-fn keep_pitch_visible(pitches: &PitchRows, top: usize, rows: usize, pitch: u8) -> usize {
-    let row = pitches.near(pitch);
-    top.min(row).max(row.saturating_sub(rows - 1))
-}
-
 #[derive(Clone, Copy)]
 struct RollGeometry<'a> {
     canvas: Rect,
     first: f64,
     zoom: f64,
     pitches: &'a PitchRows,
-    top: usize,
-    rows: usize,
+    scroll: f32,
+    row_height: f32,
 }
 
 impl RollGeometry<'_> {
@@ -3273,27 +3415,51 @@ impl RollGeometry<'_> {
     fn beat(self, x: f32) -> f64 {
         self.first + f64::from(x - self.canvas.left()) / self.zoom
     }
+    fn row_at(self, y: f32) -> f32 {
+        self.scroll + (y - self.canvas.top()) / self.row_height
+    }
+    fn clamp_scroll(self, scroll: f32) -> f32 {
+        let visible_rows = self.canvas.height() / self.row_height;
+        scroll.clamp(0.0, (self.pitches.len() as f32 - visible_rows).max(0.0))
+    }
+    fn reveal_pitch(self, pitch: u8) -> f32 {
+        let row = self.pitches.near(pitch) as f32;
+        let visible_rows = (self.canvas.height() / self.row_height).max(1.0);
+        self.clamp_scroll(self.scroll.min(row).max(row + 1.0 - visible_rows))
+    }
+    fn zoom_rows(&mut self, height: f32, anchor_row: f32, y: f32) {
+        self.row_height = height.clamp(MIN_PITCH_ROW, MAX_PITCH_ROW);
+        self.scroll = self.clamp_scroll(anchor_row - (y - self.canvas.top()) / self.row_height);
+    }
+    fn visible_rows(self) -> std::ops::Range<usize> {
+        self.scroll.floor() as usize
+            ..(self.row_at(self.canvas.bottom()).ceil() as usize).min(self.pitches.len())
+    }
     fn y(self, pitch: u8) -> f32 {
-        self.canvas.top() + self.pitches.near(pitch).saturating_sub(self.top) as f32 * PITCH_ROW
+        self.canvas.top() + (self.pitches.near(pitch) as f32 - self.scroll) * self.row_height
+    }
+    fn rows_bottom(self) -> f32 {
+        self.canvas
+            .bottom()
+            .min(self.canvas.top() + (self.pitches.len() as f32 - self.scroll) * self.row_height)
     }
     fn contains_row(self, y: f32) -> bool {
-        y >= self.canvas.top() && y < self.canvas.top() + self.rows as f32 * PITCH_ROW
+        y >= self.canvas.top() && y < self.rows_bottom()
     }
     fn pitch(self, y: f32) -> u8 {
-        self.pitches
-            .pitch(self.top + ((y - self.canvas.top()) / PITCH_ROW) as usize)
+        self.pitches.pitch(self.row_at(y) as usize)
     }
     fn visible_pitch(self, pitch: u8) -> bool {
         self.pitches
             .row(pitch)
-            .is_some_and(|row| (self.top..self.top + self.rows).contains(&row))
+            .is_some_and(|row| self.visible_rows().contains(&row))
     }
     fn note_rect(self, start: f64, end: f64, pitch: u8) -> Rect {
         let y = self.y(pitch);
         let left = self.x(start);
         Rect::from_min_max(
             pos2(left, y + 1.0),
-            pos2(self.x(end).max(left + 3.0), y + PITCH_ROW - 1.0),
+            pos2(self.x(end).max(left + 3.0), y + self.row_height - 1.0),
         )
     }
 }
@@ -3582,6 +3748,7 @@ mod tests {
     use serde_json::json;
 
     mod articulation;
+    mod key_height;
     mod multiselect;
     mod pattern;
     mod pressed;

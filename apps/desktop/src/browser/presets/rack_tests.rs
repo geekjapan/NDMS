@@ -310,6 +310,7 @@ fn browser_rack_preset_failures_leave_presets_and_project_unchanged() {
     let mut preset = RackPreset {
         state: rack.encode().unwrap(),
         samples: vec![b"not a WAV".to_vec()],
+        custom_sources: BTreeMap::new(),
         bypassed: false,
     };
     let apply = |session: &mut ProjectSession, preset: &RackPreset| {
@@ -492,7 +493,229 @@ fn browser_hosted_audio_rack_preset_reopens_with_dormant_effects_and_undo() {
 }
 
 #[test]
-fn browser_hosted_audio_rack_preset_rejects_untrusted_devices_and_state() {
+fn browser_hosted_instrument_and_drum_rack_presets_restore_unapproved_children() {
+    use ndms_session::{PluginId, RackHostedAddress};
+
+    let root = tempfile::tempdir().unwrap();
+    for kind in [RackKind::Instrument, RackKind::Drum] {
+        let mut rack = example_rack(kind);
+        let plugin_child = |plugin: PluginId, bytes: &[u8]| Child {
+            plugin_id: plugin.to_string(),
+            payload: Payload::Bytes(bytes.to_vec()),
+            preview: b"/synthetic/source-only.vst".to_vec(),
+            ..Child::default()
+        };
+        let instrument = PluginId::Vst2(42);
+        let effect = PluginId::Vst3([0x5a; 16]);
+        rack.chains.push(Chain {
+            name: "Hosted branch".into(),
+            instrument: plugin_child(instrument, &[0xff, 0, 1]),
+            effects: vec![plugin_child(effect, &[0xfe, 0, 2])],
+            trigger: 60,
+            ..Chain::default()
+        });
+        rack.mappings.push(MacroMapping {
+            chain: 1,
+            device: 0,
+            ..rack.mappings[0]
+        });
+        let direct = RackHostedAddress {
+            drum: None,
+            chain: 1,
+            slot: None,
+        };
+        let mut leaves = vec![
+            (direct, instrument, &[0xff, 0, 1][..]),
+            (
+                RackHostedAddress {
+                    slot: Some(0),
+                    ..direct
+                },
+                effect,
+                &[0xfe, 0, 2][..],
+            ),
+        ];
+        if let Payload::Rack(nested) = &mut rack.chains[0].instrument.payload {
+            let au = PluginId::AuInstrument {
+                subtype: *b"test",
+                manufacturer: *b"ndms",
+            };
+            nested.chains[0].sampler = None;
+            nested.chains[0].instrument = plugin_child(au, &[0xfd, 0, 3]);
+            nested.chains[0].effects.push(plugin_child(effect, &[]));
+            let pad = RackHostedAddress {
+                drum: Some(0),
+                chain: 0,
+                slot: None,
+            };
+            leaves.extend([
+                (pad, au, &[0xfd, 0, 3][..]),
+                (
+                    RackHostedAddress {
+                        slot: Some(1),
+                        ..pad
+                    },
+                    effect,
+                    &[][..],
+                ),
+            ]);
+        }
+        let mut source = fixture(&rack, Value::Null);
+        let activate = |rack, address: RackHostedAddress, plugin_id| {
+            let edit = RackEdit::ActivateHostedChild {
+                chain: address.chain,
+                slot: address.slot,
+                plugin_id,
+            };
+            match address.drum {
+                Some(outer_chain) => Command::EditNestedDrumRack {
+                    rack,
+                    outer_chain,
+                    edit,
+                },
+                None => Command::EditRack { rack, edit },
+            }
+        };
+        let track = source.track_id(0).unwrap();
+        let old_rack = source.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let commands: Vec<_> = leaves
+            .iter()
+            .map(|&(address, plugin, _)| activate(old_rack, address, plugin))
+            .collect();
+        source.apply(source.stamp(), &commands).unwrap();
+        let old_ids: Vec<_> = leaves
+            .iter()
+            .map(|&(address, _, _)| source.rack_hosted_id(old_rack, address).unwrap())
+            .collect();
+        let before_capture = source.stamp();
+        let original = source.rack_state(old_rack).unwrap();
+        let preset = save_through_browser(
+            &mut source,
+            DeviceKind::Instrument,
+            &root.path().join("preferences.json"),
+        );
+        assert_eq!(source.stamp(), before_capture);
+        assert_eq!(source.rack_state(old_rack).unwrap(), original);
+
+        let mut destination = fixture(&example_rack(kind), Value::Null);
+        let target = if kind == RackKind::Instrument {
+            PresetTarget::NewTrack
+        } else {
+            PresetTarget::InPlace {
+                track: destination.track_id(0).unwrap(),
+                index: 0,
+            }
+        };
+        let original_song = destination.document().manifest().clone();
+        let before = destination.stamp();
+        destination
+            .apply(before, &[preset.rack_command(target).unwrap()])
+            .unwrap();
+        assert_eq!(destination.stamp().revision, before.revision + 1);
+        let track_index = usize::from(kind == RackKind::Instrument);
+        let track = destination.track_id(track_index).unwrap();
+        let restored = destination
+            .device_id(track, DeviceKind::Instrument, 0)
+            .unwrap();
+        assert_ne!(restored, old_rack);
+        for &(address, _, _) in &leaves {
+            assert_eq!(destination.rack_hosted_id(restored, address), None);
+        }
+        destination.undo(destination.stamp()).unwrap();
+        assert_eq!(destination.document().manifest(), &original_song);
+        destination.redo(destination.stamp()).unwrap();
+
+        let bundle = root.path().join(format!("{kind:?}.nota"));
+        ndms_storage::save_as(destination.document(), &bundle).unwrap();
+        let mut reopened = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+        let track = reopened.track_id(track_index).unwrap();
+        let restored = reopened
+            .device_id(track, DeviceKind::Instrument, 0)
+            .unwrap();
+        let readback = reopened.rack_state(restored).unwrap();
+        assert_eq!(readback.mappings, original.mappings);
+        assert_eq!(readback.macro_names, original.macro_names);
+        assert_eq!(readback.macro_values, original.macro_values);
+        for &(address, plugin, bytes) in &leaves {
+            assert_eq!(reopened.rack_hosted_id(restored, address), None);
+            let child = address.child(&readback).unwrap();
+            assert_eq!(child.plugin_id, plugin.to_string());
+            assert_eq!(child.payload.bytes(), Some(bytes));
+            assert!(child.preview.is_empty());
+            if address.slot.is_some() {
+                assert!(child.bypassed);
+            }
+        }
+        assert!(
+            !crate::playback::Playback::default()
+                .hosted_plan(&reopened)
+                .unwrap()
+                .is_active()
+        );
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        ndms_engine::Renderer::prepare_with_loading_hosted_sources(
+            reopened.document(),
+            48_000,
+            Vec::new(),
+            &Default::default(),
+            ndms_engine::StreamingPolicy::Memory,
+        )
+        .unwrap()
+        .render(64, 64)
+        .unwrap();
+
+        let commands: Vec<_> = leaves
+            .iter()
+            .map(|&(address, plugin, _)| activate(restored, address, plugin))
+            .collect();
+        reopened.apply(reopened.stamp(), &commands).unwrap();
+        let fresh_ids: Vec<_> = leaves
+            .iter()
+            .map(|&(address, _, _)| reopened.rack_hosted_id(restored, address).unwrap())
+            .collect();
+        assert_eq!(
+            fresh_ids
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            leaves.len()
+        );
+        assert!(old_ids.iter().all(|id| !fresh_ids.contains(id)));
+        reopened
+            .apply(
+                reopened.stamp(),
+                &[Command::EditRack {
+                    rack: restored,
+                    edit: RackEdit::MoveChain { chain: 0, index: 1 },
+                }],
+            )
+            .unwrap();
+        for (&(address, plugin, bytes), id) in leaves.iter().zip(fresh_ids) {
+            let position = reopened
+                .hosted_rack_child(track, restored, id, plugin)
+                .unwrap();
+            let moved = match address.drum {
+                Some(_) => RackHostedAddress {
+                    drum: Some(1),
+                    ..address
+                },
+                None => RackHostedAddress {
+                    chain: 0,
+                    ..address
+                },
+            };
+            assert_eq!(position.address, moved);
+            assert_eq!(position.state.as_ref(), bytes);
+            assert_eq!(reopened.rack_hosted_id(restored, moved), Some(id));
+        }
+    }
+}
+
+#[test]
+fn browser_hosted_rack_presets_reject_untrusted_devices_and_state() {
     let root = tempfile::tempdir().unwrap();
     let mut destination = fixture(&example_rack(RackKind::Audio), Value::Null);
     let track = destination.track_id(0).unwrap();
@@ -502,9 +725,10 @@ fn browser_hosted_audio_rack_preset_rejects_untrusted_devices_and_state() {
         plugin_id: "vst2:0000002a".into(),
         ..Child::default()
     };
-    for (kind, child) in [
+    for (kind, is_instrument, child) in [
         (
             RackKind::Audio,
+            false,
             Child {
                 plugin_id: "/synthetic/untrusted.vst3".into(),
                 ..hosted.clone()
@@ -512,6 +736,7 @@ fn browser_hosted_audio_rack_preset_rejects_untrusted_devices_and_state() {
         ),
         (
             RackKind::Audio,
+            false,
             Child {
                 plugin_id: "au:aumu:test:ndms".into(),
                 ..hosted.clone()
@@ -519,6 +744,7 @@ fn browser_hosted_audio_rack_preset_rejects_untrusted_devices_and_state() {
         ),
         (
             RackKind::Audio,
+            false,
             Child {
                 payload: Payload::Bytes(vec![0; 32 * 1024 + 1]),
                 ..hosted.clone()
@@ -526,23 +752,69 @@ fn browser_hosted_audio_rack_preset_rejects_untrusted_devices_and_state() {
         ),
         (
             RackKind::Audio,
+            false,
             Child {
                 kind: 28,
                 ..Child::default()
             },
         ),
-        (RackKind::Instrument, hosted),
+        (
+            RackKind::Instrument,
+            false,
+            Child {
+                plugin_id: "au:aumu:test:ndms".into(),
+                ..hosted.clone()
+            },
+        ),
+        (
+            RackKind::Instrument,
+            true,
+            Child {
+                plugin_id: "au:aufx:lpas:appl".into(),
+                ..hosted.clone()
+            },
+        ),
+        (
+            RackKind::Drum,
+            true,
+            Child {
+                payload: Payload::Bytes(vec![0; 32 * 1024 + 1]),
+                ..hosted
+            },
+        ),
+        (
+            RackKind::Drum,
+            false,
+            Child {
+                kind: 28,
+                ..Child::default()
+            },
+        ),
     ] {
         let mut rack = example_rack(kind);
-        if let Payload::Rack(drum) = &mut rack.chains[0].instrument.payload {
-            drum.chains[0].effects.push(child);
+        let branch = &mut rack.chains[0];
+        let branch = if kind == RackKind::Instrument {
+            let Payload::Rack(nested) = &mut branch.instrument.payload else {
+                unreachable!()
+            };
+            &mut nested.chains[0]
         } else {
-            rack.chains[0].effects.push(child);
+            branch
+        };
+        if is_instrument {
+            branch.instrument = child;
+            branch.sampler = None;
+        } else {
+            branch.effects.push(child);
         }
         let (device_kind, builtin_kind, target) = if kind == RackKind::Audio {
             (DeviceKind::Audio, 5, PresetTarget::Append(track))
         } else {
-            (DeviceKind::Instrument, 3, PresetTarget::NewTrack)
+            (
+                DeviceKind::Instrument,
+                if kind == RackKind::Drum { 4 } else { 3 },
+                PresetTarget::NewTrack,
+            )
         };
         let source = fixture(&rack, Value::Null);
         assert!(
@@ -564,6 +836,7 @@ fn browser_hosted_audio_rack_preset_rejects_untrusted_devices_and_state() {
             rack: Some(PortableRack(Arc::new(RackPreset {
                 state: rack.encode().unwrap(),
                 samples: Vec::new(),
+                custom_sources: BTreeMap::new(),
                 bypassed: false,
             }))),
         };
@@ -578,4 +851,224 @@ fn browser_hosted_audio_rack_preset_rejects_untrusted_devices_and_state() {
         assert_eq!(destination.document().manifest(), &manifest);
         assert!(!destination.can_undo());
     }
+}
+
+#[test]
+fn browser_custom_rack_presets_restore_nested_sources_and_reject_dependencies_atomically() {
+    use ndms_custom::{ProgramDigest, SavedState};
+
+    const TEXT: &str =
+        "export default device({params:{gain:percent(25)},process(l,r){return [l*gain,r*gain];}});";
+    let source = format!("{TEXT}\n// nota:automation-slots 123");
+    let program = ndms_custom::inspect_bytes(
+        &ndms_custom::compiler::compile_with_slots(TEXT, &[123]).unwrap(),
+    )
+    .unwrap();
+    let digest = ProgramDigest::from_bytes(program.source_fingerprint).to_string();
+    let file = format!("custom/{digest}.js");
+    let state = |samples| {
+        SavedState::from_parts(
+            program.source_fingerprint,
+            vec![(program.parameters[0].id, 0.625)],
+            samples,
+        )
+        .unwrap()
+        .to_bytes()
+    };
+    let mut rack = example_rack(RackKind::Instrument);
+    let Payload::Rack(nested) = &mut rack.chains[0].instrument.payload else {
+        unreachable!();
+    };
+    nested.chains[0].effects.push(Child {
+        kind: 28,
+        params: vec![0.625],
+        payload: Payload::Bytes(state(None)),
+        ..Child::default()
+    });
+    let missing = fixture(&rack, Value::Null);
+    assert!(
+        preset::capture_rack(
+            &missing,
+            missing.track_id(0).unwrap(),
+            DeviceKind::Instrument,
+            0
+        )
+        .is_err()
+    );
+    let doc = missing
+        .document()
+        .with_custom_source(&digest, &source)
+        .unwrap();
+    let mut manifest = doc.manifest().clone();
+    manifest["scripting"] = json!({
+        "items": [],
+        "devices": [{"fingerprint": digest, "file": file}],
+    });
+    let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let root = tempfile::tempdir().unwrap();
+    let preset = save_through_browser(
+        &mut session,
+        DeviceKind::Instrument,
+        &root.path().join("browser.json"),
+    );
+    assert!(preset.mcp_publication().is_none());
+    let mut destination = ProjectSession::new(ProjectDocument::new());
+    let stamp = destination.stamp();
+    let before = destination.document().manifest().clone();
+    let portable = preset.rack.as_ref().unwrap().0.as_ref().clone();
+    let apply = |session: &mut ProjectSession, portable: RackPreset| {
+        let mut browser = PresetState {
+            apply: Some(PendingApply {
+                stamp: session.stamp(),
+                commands: vec![Command::ApplyRackPreset {
+                    target: PresetTarget::NewTrack,
+                    kind: DeviceKind::Instrument,
+                    builtin_kind: 3,
+                    preset: Arc::new(portable),
+                }],
+                usage: None,
+            }),
+            ..Default::default()
+        };
+        browser.pump(session, &mut Vec::new())
+    };
+    let mut missing = portable.clone();
+    missing.custom_sources.clear();
+    let mut mismatched = portable.clone();
+    mismatched.custom_sources.insert(
+        digest.clone(),
+        "export default device({process(l,r){return [l,r];}});".into(),
+    );
+    let mut extra = portable.clone();
+    extra
+        .custom_sources
+        .insert("/synthetic/unreferenced.js".into(), source.clone());
+    let mut unportable = portable.clone();
+    let Payload::Rack(nested) = &mut rack.chains[0].instrument.payload else {
+        unreachable!();
+    };
+    nested.chains[0].effects[1].payload = Payload::Bytes(state(Some([[1; 32]; 8])));
+    unportable.state = rack.encode().unwrap();
+    for input in [missing, mismatched, extra, unportable] {
+        assert!(apply(&mut destination, input).is_err());
+        assert_eq!(destination.stamp(), stamp);
+        assert_eq!(destination.document().manifest(), &before);
+        assert!(!destination.can_undo());
+        assert!(
+            destination
+                .document()
+                .read_custom_source(&digest)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    let collision = ProjectDocument::new()
+        .with_script_sidecar(&file, b"existing source")
+        .unwrap();
+    let mut collision = ProjectSession::new(collision);
+    assert!(apply(&mut collision, portable.clone()).is_err());
+    assert!(!collision.can_undo());
+    assert_eq!(
+        collision
+            .document()
+            .read_custom_source(&digest)
+            .unwrap()
+            .as_deref(),
+        Some("existing source")
+    );
+
+    assert_eq!(apply(&mut destination, portable), Ok((true, false)));
+    let path = root.path().join("nested.nota");
+    ndms_storage::save_as(destination.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let id = reopened
+        .device_id(reopened.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+        .unwrap();
+    let restored = reopened.rack_state(id).unwrap();
+    let restored = &restored.chains[0].instrument.payload.rack().unwrap().chains[0].effects[1];
+    assert!(restored.bypassed);
+    assert_eq!(restored.payload.bytes().unwrap(), &state(None));
+    assert_eq!(restored.params, vec![0.625]);
+    assert_eq!(
+        reopened
+            .document()
+            .read_custom_source(&digest)
+            .unwrap()
+            .as_deref(),
+        Some(source.as_str())
+    );
+}
+
+#[test]
+fn browser_custom_rack_preset_settings_reject_invalid_sources_without_replacement() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("browser.json");
+    let preset = json!({
+        "name": "Custom rack fixture",
+        "family": "Audio",
+        "kind": 5,
+        "params": [],
+        "rack": {"state":"", "samples":[], "bypassed":false, "custom_sources":null}
+    });
+    let settings = json!({"presets":[preset]}).to_string();
+    let digest = "a".repeat(64);
+    let source = "x".repeat(SOURCE_LIMIT);
+    let valid = settings.replace(
+        "\"custom_sources\":null",
+        &format!(r#""custom_sources":{{"{digest}":"{source}"}}"#),
+    );
+    std::fs::write(&path, valid).unwrap();
+    let mut preferences = Preferences::load(&path).unwrap();
+    let preset = preferences.presets.pop().unwrap();
+    assert_eq!(preset.rack.unwrap().0.custom_sources[&digest], source);
+
+    for (map, error) in [
+        (
+            format!(
+                r#"{{"{digest}":"first","\u0061{}":"second"}}"#,
+                &digest[1..]
+            ),
+            "Duplicate rack Custom source fingerprint",
+        ),
+        (
+            format!(r#"{{"{}":"source"}}"#, digest.to_uppercase()),
+            "Invalid rack Custom source fingerprint",
+        ),
+        (
+            format!(r#"{{"{digest}":"{source}x"}}"#),
+            "Invalid or oversized rack Custom source",
+        ),
+    ] {
+        let invalid = settings.replace(
+            "\"custom_sources\":null",
+            &format!("\"custom_sources\":{map}"),
+        );
+        std::fs::write(&path, &invalid).unwrap();
+        let error_message = Preferences::load(&path)
+            .err()
+            .expect("invalid Browser settings");
+        assert!(error_message.contains(error), "{error_message}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+    }
+}
+
+#[test]
+fn browser_custom_rack_preset_source_entries_share_one_budget() {
+    let first = "a".repeat(64);
+    let second = "b".repeat(64);
+    let json = format!(r#"{{"{first}":"one","{second}":"two"}}"#);
+    let mut input = serde_json::Deserializer::from_str(&json);
+    assert_eq!(
+        (&mut input)
+            .deserialize_map(CustomSources(134))
+            .unwrap()
+            .len(),
+        2
+    );
+    let mut input = serde_json::Deserializer::from_str(&json);
+    let error = (&mut input)
+        .deserialize_map(CustomSources(133))
+        .unwrap_err();
+    assert!(error.to_string().contains(RACK_SIZE_ERROR));
 }

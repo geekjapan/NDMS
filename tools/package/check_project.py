@@ -16,7 +16,7 @@ import time
 sys.dont_write_bytecode = True
 
 from inventory import sha256
-from package import ROOT, TARGETS, file_names, layout, smoke_versions, verify_package
+from package import ROOT, TARGETS, file_names, layout, signed_artifact_option, smoke_versions, verify_package
 from update import check_manifest
 
 
@@ -101,12 +101,13 @@ def main():
     parser.add_argument("stage", type=Path)
     parser.add_argument("manifest_sha256")
     parser.add_argument("work", type=Path, help="new directory for projects and rendered PCM")
+    signed_artifact_option(parser)
     args = parser.parse_args()
     try:
         if args.work.resolve().is_relative_to(args.stage.resolve()):
             raise ValueError("Keep project results outside the package")
         check_manifest(args.target, args.stage, args.manifest_sha256)
-        document = verify_package(args.target, args.stage)
+        document = verify_package(args.target, args.stage, signed_artifact=args.signed_artifact)
         smoke_versions(args.target, args.stage, document)
         kind, _ = TARGETS[args.target]
         binaries, _ = layout(args.stage, kind)
@@ -115,6 +116,8 @@ def main():
         report = exercise(cli, args.work.resolve())
         report.update(target=args.target, version=document["version"],
                       manifest_sha256=args.manifest_sha256, cli_sha256=sha256(cli))
+        if args.signed_artifact:
+            report["signed_artifact_receipt_sha256"] = args.signed_artifact[1]
         print(json.dumps(report, indent=2, sort_keys=True))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print(f"ndms packaged project: {error}", file=sys.stderr)

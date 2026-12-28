@@ -1128,10 +1128,16 @@ impl DeviceEditor {
         let border = if highlighted {
             ui.visuals().selection.stroke.color
         } else {
-            LINE
+            theme::role_color("BorderDefault", LINE)
         };
-        theme::panel(if highlighted { SELECTED } else { PANEL }, 8, 6)
-            .corner_radius(4.0)
+        let fill = if highlighted {
+            theme::color(SELECTED)
+        } else {
+            theme::role_color("SurfaceCard", theme::color(PANEL))
+        };
+        theme::panel(PANEL, 8, 6)
+            .fill(fill)
+            .corner_radius(theme::radius(theme::RadiusStep::Card, 4))
             .stroke(egui::Stroke::new(1.0, border))
             .show(ui, |ui| {
                 let width = if expanded {
@@ -1366,8 +1372,7 @@ impl DeviceEditor {
                                 [("Move to track…", false), ("Copy to track…", true)]
                             {
                                 if ui.button(label).clicked() {
-                                    self.instrument_transfer =
-                                        Some(transfer::InstrumentTransfer::new(card, chain, copy));
+                                    self.begin_instrument_transfer(card, chain, copy);
                                 }
                             }
                         } else {
@@ -1749,7 +1754,14 @@ impl DeviceEditor {
                         Some(0) => synth::show(ui, card, chain, &params, commands, live, true),
                         Some(1) => self.sampler.show(ui, card, chain, &params, commands, live),
                         Some(aurora::KIND) => {
-                            self.aurora.show(ui, card, chain, &params, commands, live);
+                            self.aurora.show(
+                                ui,
+                                card,
+                                chain,
+                                &params,
+                                commands,
+                                aurora::Source::Track(live),
+                            );
                         }
                         Some(volt::KIND) => {
                             volt::show(ui, card, chain, &params, commands, live, volt_view);

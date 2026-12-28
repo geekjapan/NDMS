@@ -386,3 +386,29 @@ fn retired_parameters_reserve_their_old_addresses_on_recompile() {
     assert!(edited.windows(4).any(|window| window == b"SLOT"));
     assert!(super::compile_with_slots("export default device({});", &[1, 1]).is_err());
 }
+
+#[test]
+fn nota_audio_compiler_matches_full_pinned_programs() {
+    // Compiled with Nota ea4778c2's DspCompiler and an empty intrinsic catalogue.
+    for (source, golden) in [
+        (
+            include_str!("../../tests/fixtures/nota-ea4778c2-passthrough.js"),
+            include_bytes!("../../tests/fixtures/nota-ea4778c2-passthrough.ncdp").as_slice(),
+        ),
+        (
+            include_str!("../../tests/fixtures/nota-ea4778c2-arrow.js"),
+            include_bytes!("../../tests/fixtures/nota-ea4778c2-arrow.ncdp").as_slice(),
+        ),
+        (
+            include_str!("../../tests/fixtures/nota-ea4778c2-gain.js"),
+            include_bytes!("../../tests/fixtures/nota-ea4778c2-gain.ncdp").as_slice(),
+        ),
+        (
+            include_str!("../../tests/fixtures/nota-ea4778c2-expr.js"),
+            include_bytes!("../../tests/fixtures/nota-ea4778c2-expr.ncdp").as_slice(),
+        ),
+    ] {
+        assert_eq!(super::compile_nota_audio(source).unwrap(), golden);
+        assert_ne!(compile(source).unwrap(), golden);
+    }
+}

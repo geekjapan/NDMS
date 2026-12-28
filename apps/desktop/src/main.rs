@@ -272,6 +272,9 @@ enum Action {
     ToggleFullscreen,
     ToggleClipMaximized,
     OpenHelp(workspace_ui::help::Dialog),
+    OpenUpdates {
+        check: bool,
+    },
     OpenPicker,
     OpenBrowserProject(PathBuf),
     BrowserProject(browser::ProjectAction),
@@ -2600,6 +2603,15 @@ impl Desktop {
         Ok(notice)
     }
 
+    fn can_open_updates(&self) -> bool {
+        self.startup.is_none()
+            && self.pending_project_save.is_none()
+            && !self.strata_busy()
+            && self.modal.is_none()
+            && !self.operation_modal_active()
+            && !self.exit_approved
+    }
+
     fn dispatch(&mut self, action: Action, ctx: &Context) {
         if self.pending_project_save.is_some() {
             return;
@@ -2704,6 +2716,12 @@ impl Desktop {
             }
             Action::ToggleFullscreen => self.toggle_fullscreen(ctx),
             Action::ToggleClipMaximized => self.toggle_clip_maximized(ctx),
+            Action::OpenUpdates { check } => {
+                if self.can_open_updates() {
+                    self.settings.open_updates(ctx, check);
+                    ctx.request_repaint();
+                }
+            }
             Action::OpenHelp(dialog) => {
                 if self.modal.is_none()
                     && !self.settings.is_open()
@@ -3150,6 +3168,27 @@ impl Desktop {
             }
             Action::Script(action) => {
                 use ndms_scripts::ScriptSessionSelection;
+                let annotation_allowed = self.scripts_visible
+                    && !self.recording.busy()
+                    && self.pending_project_save.is_none()
+                    && self.modal.is_none()
+                    && self.export.is_none()
+                    && !self.exit_approved;
+                if let Some(workspace) = &mut self.workspace
+                    && let Some(applied) = self.scripts.resolve_annotation(
+                        &action,
+                        &mut workspace.session,
+                        ctx,
+                        annotation_allowed,
+                        #[cfg(any(target_os = "macos", target_os = "linux"))]
+                        workspace.working_copy.as_mut(),
+                    )
+                {
+                    if applied {
+                        self.invalidate_history_views();
+                    }
+                    return;
+                }
                 self.sync_script_views();
                 if let Some(workspace) = &mut self.workspace {
                     let selected = (self.view == View::Session)
@@ -3168,6 +3207,13 @@ impl Desktop {
                         && action.requested_source().is_none_or(|device| {
                             self.device_editor.selected_for_script(workspace) == Some(device)
                         });
+                    if !can_capture && action.requested_source().is_some() {
+                        self.error(
+                            "Could not share the device",
+                            "Review the selected device again before sharing.",
+                        );
+                        return;
+                    }
                     let track = workspace.selected_track();
                     if self.scripts.dispatch_local(
                         action,
@@ -3460,7 +3506,10 @@ impl Desktop {
                         && let Some(workspace) = &mut self.workspace
                     {
                         workspace.arrangement.select_added_track(reservation.id());
-                    } else if let [Command::MoveDeviceToTrack { track, .. }] = commands.as_slice()
+                    } else if let Some(Command::MoveDeviceToTrack { track, .. }) = commands.last()
+                        && commands.iter().all(|command| {
+                            matches!(command, Command::MoveDeviceToTrack { track: target, .. } if target == track)
+                        })
                         && let Some(workspace) = &mut self.workspace
                     {
                         workspace.arrangement.select(*track);
@@ -3700,8 +3749,15 @@ impl Desktop {
             Action::SetOutputPairs(device, pairs) => {
                 if self.recording.capturing() {
                     self.status("Finish recording before changing the audio output.");
-                } else if !self.playback.set_output_pairs(device, pairs) {
-                    self.status("Output pairs saved. Apply output to use the new routing.");
+                } else {
+                    let asio = device.starts_with("asio:");
+                    if !self.playback.set_output_pairs(device, pairs) {
+                        self.status(if asio {
+                            "Could not change ASIO output pairs. Check the connection and available channels."
+                        } else {
+                            "Output pairs saved. Apply output to use the new routing."
+                        });
+                    }
                 }
             }
             Action::SetClickOutput(device, click) => {
@@ -4671,6 +4727,8 @@ impl eframe::App for Desktop {
         self.settings.sync_os_appearance(ctx);
         let interface_scale = self.settings.current.appearance.scale;
         let seen_version = self.settings.current.last_seen_version.clone();
+        let last_check = self.settings.current.last_update_check;
+        let automatic_checks = self.settings.current.automatic_update_checks;
         let showed_fps = self.settings.current.show_graphics_fps;
         self.settings.sample_graphics_frame_rate(ctx);
         let mut deferred = Vec::new();
@@ -4683,6 +4741,9 @@ impl eframe::App for Desktop {
         #[cfg(not(target_os = "macos"))]
         let menu_requested = false;
         self.defer_quit(ctx, close_requested, menu_requested, &mut deferred);
+        if self.startup.is_none() && !self.exit_approved {
+            self.settings.updates.poll(ctx, &mut self.settings.current);
+        }
         if let Some(launch) = &self.startup {
             if deferred.is_empty()
                 && !self.exit_approved
@@ -4814,14 +4875,24 @@ impl eframe::App for Desktop {
             self.error("Could not perform the device action", error);
         }
         self.follow_arm_selection(ctx);
+        #[cfg(target_os = "macos")]
+        if let Some(menu) = &self.mac_quit
+            && menu.take_update_request(self.can_open_updates())
+        {
+            self.dispatch(Action::OpenUpdates { check: true }, ctx);
+        }
         if let Some(storage) = frame.storage_mut() {
             let changed_preferences = self.settings.current.appearance.scale != interface_scale
                 || self.settings.current.last_seen_version != seen_version
+                || self.settings.current.last_update_check != last_check
+                || self.settings.current.automatic_update_checks != automatic_checks
                 || self.settings.current.show_graphics_fps != showed_fps;
             if changed_preferences {
                 eframe::set_value(storage, "preferences", &self.settings.current);
             }
-            if self.playback.save_custom_approvals(storage) || changed_preferences {
+            let saved_profile = self.midi_monitor.save_pending_profile(storage);
+            if self.playback.save_custom_approvals(storage) || saved_profile || changed_preferences
+            {
                 storage.flush();
             }
         }

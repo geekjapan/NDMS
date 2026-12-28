@@ -14,7 +14,7 @@ use ndms_session::{MidiInputRouting, ProjectSession};
 
 use crate::Desktop;
 use crate::midi_inputs::{Delivery, Subscription};
-use crate::settings::{MpeInputPreferences, Preferences};
+use crate::settings::{MpeInputPreferences, PerformanceMidiConnection, Preferences};
 
 use super::{array, stamp};
 
@@ -391,7 +391,7 @@ impl Desktop {
             .as_ref()
             .map(|w| &w.session)
             .filter(|session| {
-                !settings.performance_midi_inputs.is_empty()
+                settings.approved_midi_ports().next().is_some()
                     && !self.exit_approved
                     && !self.show_welcome
                     && !self.recording.capturing()
@@ -410,6 +410,17 @@ impl Desktop {
         {
             self.playback.error = Some(error);
         }
+        self.settings
+            .set_performance_midi_connections(self.playback.midi_input.ports.iter().map(
+                |(&id, (source, _))| {
+                    let connection = if source.surface_claimed() {
+                        PerformanceMidiConnection::ReservedByController
+                    } else {
+                        PerformanceMidiConnection::Connected
+                    };
+                    (id, connection)
+                },
+            ));
     }
 }
 
@@ -488,6 +499,8 @@ mod tests {
     #[test]
     fn f2269_performance_poll_opens_only_the_shared_bounded_selection() {
         let ctx = Context::default();
+        ctx.enable_accesskit();
+        crate::theme::install_offscreen(&ctx, false);
         let mut app = Desktop::empty(None, Vec::new());
         let document = ProjectDocument::new()
             .with_manifest(json!({"formatVersion":39, "tracks":[
@@ -496,7 +509,9 @@ mod tests {
             .unwrap();
         app.workspace = Some(crate::Workspace::new(document, &ctx, false));
         app.show_welcome = false;
-        app.settings.current.performance_midi_inputs = (1..=17).collect();
+        for id in 2..=17 {
+            app.settings.current.set_performance_midi_input(id, true);
+        }
         let session = &app.workspace.as_ref().unwrap().session;
         let negotiation = ndms_io::Output::negotiate_silent();
         let renderer =
@@ -505,12 +520,77 @@ mod tests {
         app.playback.snapshot = Some(output.snapshot());
         app.playback.output = Some(output);
 
+        app.settings.current.language = crate::settings::Language::English;
+        app.settings.set_midi_inventory(Ok(ndms_io::MidiInventory {
+            backend: Some("synthetic"),
+            inputs: (1..=17)
+                .map(|id| ndms_io::MidiPortInfo {
+                    id,
+                    name: format!("Keyboard {id}"),
+                })
+                .collect(),
+            outputs: Vec::new(),
+            error: None,
+        }));
+        let frame = |app: &mut Desktop| {
+            app.settings.open();
+            app.settings.open_midi();
+            ctx.run(Default::default(), |ctx| {
+                app.settings.show(ctx, true, &[], &[], None, |_, _, _| ());
+            })
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label().map(str::to_owned))
+            .collect::<BTreeSet<_>>()
+        };
         let mut opened = Vec::new();
         app.poll_performance_midi(&ctx, |id| {
             opened.push(id);
-            Ok(Subscription::disconnected_for_test())
+            Ok(Subscription::synthetic_for_test())
         });
-        assert_eq!(opened, (1..=16).collect::<Vec<_>>());
+        assert_eq!(opened, (2..=17).collect::<Vec<_>>());
+        app.settings.current.set_performance_midi_input(1, true);
+        app.poll_performance_midi(&ctx, |_| {
+            panic!("a waiting input must not displace an open port")
+        });
+        let labels = frame(&mut app);
+        assert!(labels.contains("Keyboard 17 · Connected"));
+        assert!(labels.contains("Keyboard 1 · Not connected (16 MIDI input limit)"));
+
+        app.settings.current.set_performance_midi_input(2, false);
+        app.playback.midi_input.retry_at = Some(Instant::now());
+        opened.clear();
+        let keyboard = Subscription::synthetic_for_test();
+        app.poll_performance_midi(&ctx, |id| {
+            opened.push(id);
+            Ok(keyboard.musical_peer_for_test())
+        });
+        assert_eq!(opened, [1]);
+        let labels = frame(&mut app);
+        assert!(labels.contains("Keyboard 2"));
+        assert!(labels.contains("Keyboard 1 · Connected"));
+
+        app.settings.current.set_performance_midi_input(2, true);
+        keyboard.claim_at_for_test(1000);
+        app.poll_performance_midi(&ctx, |_| panic!("a reserved input keeps its connection"));
+        let labels = frame(&mut app);
+        assert!(labels.contains("Keyboard 1 · Reserved by MIDI controller"));
+        assert!(labels.contains("Keyboard 17 · Connected"));
+        assert!(labels.contains("Keyboard 2 · Not connected (16 MIDI input limit)"));
+
+        keyboard.set_surface_claim(false);
+        app.poll_performance_midi(&ctx, |_| {
+            panic!("the released input should resume without reopening")
+        });
+        assert!(frame(&mut app).contains("Keyboard 1 · Connected"));
+
+        keyboard.queue_poll_for_test(MidiInputPoll::Disconnected);
+        app.poll_performance_midi(&ctx, |_| panic!("an existing connection should be polled"));
+        let labels = frame(&mut app);
+        assert!(labels.contains("Keyboard 1 · Waiting for connection"));
     }
 
     #[test]
@@ -519,7 +599,9 @@ mod tests {
         use ndms_session::{Command, MidiInputPort};
 
         let mut settings = crate::settings::Settings::default();
-        settings.current.performance_midi_inputs = BTreeSet::from([-35, 71]);
+        for id in [-35, 71] {
+            settings.current.set_performance_midi_input(id, true);
+        }
         let document = ProjectDocument::new()
             .with_manifest(json!({"formatVersion":39,"tracks":[
                 {"type":1,"armed":true,"instrument":{"kind":0},"midiInputs":[]}
@@ -605,7 +687,9 @@ mod tests {
         let graph = stamp(&session);
         let ctx = Context::default();
         let mut settings = Preferences::default();
-        settings.performance_midi_inputs = BTreeSet::from([-35, 71]);
+        for id in [-35, 71] {
+            settings.set_performance_midi_input(id, true);
+        }
         let mut config = bindings(&session, settings.approved_midi_ports(), settings.midi_mpe);
         let surface = Subscription::synthetic_for_test();
         let keyboard = Subscription::synthetic_for_test();
@@ -673,7 +757,9 @@ mod tests {
                 ..Inputs::default()
             };
             let mut settings = Preferences::default();
-            settings.performance_midi_inputs = enabled.clone();
+            for &id in enabled {
+                settings.set_performance_midi_input(id, true);
+            }
             settings.midi_mpe = preferences;
             let error = input.poll(&ctx, Some(&mut control), Some(&session), &settings, |_| {
                 panic!("test should not open MIDI input")

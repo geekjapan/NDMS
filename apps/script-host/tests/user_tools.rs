@@ -25,7 +25,9 @@ const SET_TEMPO: &str = r#"export default tool({
     name: "Set Tempo",
     params: { bpm: int(20, 200, 125) },
     run({ bpm }) {
-        if (typeof callerSecret !== "undefined" || nota.read_user_tool || nota.list_versions) {
+        if (typeof callerSecret !== "undefined" || nota.read_user_tool || nota.list_versions ||
+            nota.draft_user_tool || nota.draft_tool_patch ||
+            nota.list().some(t => t.name === "draft_user_tool" || t.name === "draft_tool_patch")) {
             throw new Error("ambient caller state");
         }
         const before = nota.get_transport().bpm;
@@ -164,6 +166,11 @@ fn javascript_calls_share_staged_edits_and_one_undo_step() {
             caller_host.prepare_bundle_with_tools(&session, &caller, json!({}), &tools)
         }
         .unwrap();
+        let run = if published {
+            run
+        } else {
+            run.with_tool_drafts().unwrap()
+        };
         let staged = caller_host.execute(run, &cancel).unwrap();
         assert_eq!(bpm(&session), initial);
         let result = caller_host.commit(&mut session, staged, &cancel).unwrap();

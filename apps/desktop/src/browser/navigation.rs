@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use super::{Entry, kit_samples};
+use super::{Entry, kit_samples, library::OtherFile};
 
 const HISTORY_CAP: usize = 100;
 type Location = Option<PathBuf>;
@@ -50,11 +50,13 @@ pub(super) struct Files {
     pub(super) project_source: Option<Entry>,
     directories: BTreeMap<PathBuf, Vec<PathBuf>>,
     files: BTreeMap<PathBuf, Vec<usize>>,
+    other_files: BTreeMap<PathBuf, Vec<OtherFile>>,
 }
 
 pub(super) struct Row<'a> {
     pub(super) path: &'a Path,
     pub(super) file: Option<&'a Entry>,
+    pub(super) other: Option<&'a OtherFile>,
     pub(super) depth: usize,
 }
 
@@ -63,18 +65,29 @@ impl<'a> Row<'a> {
         Self {
             path: &file.path,
             file: Some(file),
+            other: None,
             depth,
         }
     }
 
+    fn other(file: &'a OtherFile) -> Self {
+        Self {
+            path: Path::new(&file.name),
+            file: None,
+            other: Some(file),
+            depth: 0,
+        }
+    }
+
     pub(super) fn selectable(&self) -> bool {
-        self.file.is_none_or(Entry::playable)
+        self.other.is_none() && self.file.is_none_or(Entry::playable)
     }
 
     pub(super) fn folder(path: &'a Path, depth: usize) -> Self {
         Self {
             path,
             file: None,
+            other: None,
             depth,
         }
     }
@@ -108,6 +121,8 @@ impl Files {
         }
         self.roots = roots;
         self.directories = directories;
+        self.other_files
+            .retain(|folder, _| self.directories.contains_key(folder));
         self.files.clear();
         for (index, entry) in library.iter().enumerate() {
             if let Some(parent) = entry.path.parent()
@@ -124,6 +139,16 @@ impl Files {
         if self.location.as_ref().is_some_and(|p| !self.can_browse(p)) {
             self.set_location(None);
         }
+    }
+
+    pub(super) fn replace_other_files(
+        &mut self,
+        root: &Path,
+        mut files: BTreeMap<PathBuf, Vec<OtherFile>>,
+    ) {
+        self.other_files
+            .retain(|folder, _| !folder.starts_with(root));
+        self.other_files.append(&mut files);
     }
 
     pub(super) fn has_children(&self, path: &Path) -> bool {
@@ -171,7 +196,7 @@ impl Files {
             {
                 break;
             }
-            current = folder.parent();
+            current = folder.parent().filter(|parent| self.can_browse(parent));
         }
         segments.reverse();
         segments
@@ -338,6 +363,7 @@ impl Files {
         library: &'a [Entry],
         folder_matches: impl Fn(&Path) -> bool,
         sample_matches: impl Fn(&Entry) -> bool,
+        other_terms: Option<&[&str]>,
     ) -> Vec<Row<'a>> {
         let directories = match self.location.as_ref() {
             Some(folder) => self.directories.get(folder).map_or(&[][..], Vec::as_slice),
@@ -348,6 +374,7 @@ impl Files {
             .filter(|path| folder_matches(path))
             .map(|path| Row::folder(path, 0))
             .collect();
+        let first_file = rows.len();
         if let Some(files) = self
             .location
             .as_ref()
@@ -366,6 +393,20 @@ impl Files {
             && sample_matches(entry)
         {
             rows.push(Row::file(entry, 0));
+        }
+        if let Some(terms) = other_terms
+            && let Some(files) = self
+                .location
+                .as_ref()
+                .and_then(|folder| self.other_files.get(folder))
+        {
+            rows.extend(
+                files
+                    .iter()
+                    .filter(|file| file.matches(terms))
+                    .map(Row::other),
+            );
+            rows[first_file..].sort_unstable_by(|a, b| name(a.path).cmp(name(b.path)));
         }
         rows
     }

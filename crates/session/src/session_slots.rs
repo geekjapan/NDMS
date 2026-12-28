@@ -828,12 +828,14 @@ pub(crate) fn warped_audio_window(
         "invalid warped clip length",
     )?;
     let end = number(clip, "warpPlayEnd", 0.)?;
-    if end <= 0. {
-        return Ok((0., total, total));
-    }
-    let minimum = total.min(1e-4);
-    let begin = number(clip, "warpPlayStart", 0.)?.clamp(0., total - minimum);
-    Ok((begin, end.clamp((begin + minimum).min(total), total), total))
+    let start = number(clip, "warpPlayStart", 0.);
+    let start = if end <= 0.0 {
+        start.unwrap_or(0.0)
+    } else {
+        start?
+    };
+    let window = ndms_clip::warp_play_window(start, end, total);
+    Ok((window.start, window.end, total))
 }
 
 fn integer(node: &Value, key: &'static str, default: i32) -> Result<i32, SessionError> {

@@ -623,6 +623,7 @@ impl Desktop {
                 self.plan_slot(track, scene)?.0.kind == ndms_session::SessionTakeKind::Audio
             }
         };
+        self.midi_monitor.cancel_profile_setup();
         if !hardware {
             self.start_intent(stamp, intent)?;
             self.tempo_recording.transport_armed = false;
@@ -1991,7 +1992,9 @@ fn master_revoke_during_recording_is_reported_and_can_be_retried() {
 fn f2269_recording_refresh_updates_selected_sources_without_forgetting_choices() {
     let mut app = Desktop::empty(None, Vec::new());
     app.settings.current.language = crate::settings::Language::English;
-    app.settings.current.performance_midi_inputs = (1..=17).collect();
+    for id in (2..=17).chain([1]) {
+        app.settings.current.set_performance_midi_input(id, true);
+    }
     let inventory = |ids: &[i32]| ndms_io::MidiInventory {
         backend: Some("synthetic"),
         inputs: ids
@@ -2005,10 +2008,13 @@ fn f2269_recording_refresh_updates_selected_sources_without_forgetting_choices()
         error: None,
     };
     app.settings.set_midi_inventory(Ok(inventory(&[2, 17])));
-    let expected: Vec<_> = (1..=16).collect();
+    let expected: Vec<_> = (2..=17).collect();
     assert_eq!(
         app.settings.selected_midi_sources(),
-        expected.iter().map(|&id| (id, id == 2)).collect::<Vec<_>>()
+        expected
+            .iter()
+            .map(|&id| (id, id == 2 || id == 17))
+            .collect::<Vec<_>>()
     );
 
     app.refresh_recording_devices(
@@ -2017,13 +2023,19 @@ fn f2269_recording_refresh_updates_selected_sources_without_forgetting_choices()
     );
     assert_eq!(
         app.settings.selected_midi_sources(),
-        expected.iter().map(|&id| (id, id == 1)).collect::<Vec<_>>()
+        expected
+            .iter()
+            .map(|&id| (id, id == 17))
+            .collect::<Vec<_>>()
     );
     let take = app.recording.input_settings(&app.settings.current);
     assert_eq!(take.midi_ports, expected);
     assert_eq!(
-        app.settings.current.performance_midi_inputs,
-        (1..=17).collect()
+        app.settings
+            .current
+            .selected_midi_ports()
+            .collect::<Vec<_>>(),
+        (2..=17).chain([1]).collect::<Vec<_>>()
     );
     assert_eq!(app.settings.midi_input_label(1), "Keyboard 1");
     assert_eq!(
@@ -2045,7 +2057,7 @@ fn f2269_recording_lists_physical_midi_alongside_gamepad_and_opens_shared_settin
     crate::theme::install_offscreen(&ctx, false);
     let mut app = Desktop::empty(None, Vec::new());
     app.settings.current.language = crate::settings::Language::English;
-    app.settings.current.performance_midi_inputs.insert(42);
+    app.settings.current.set_performance_midi_input(42, true);
     app.settings.current.gamepad_enabled = true;
     app.settings.set_midi_inventory(Ok(ndms_io::MidiInventory {
         backend: Some("synthetic"),
@@ -2107,6 +2119,7 @@ fn f2269_recording_lists_physical_midi_alongside_gamepad_and_opens_shared_settin
     );
     assert!(app.settings.is_open());
     assert!(nodes.iter().any(|(_, node)| {
-        node.role() == egui::accesskit::Role::CheckBox && node.label() == Some("Test keyboard")
+        node.role() == egui::accesskit::Role::CheckBox
+            && node.label() == Some("Test keyboard · Waiting for connection")
     }));
 }

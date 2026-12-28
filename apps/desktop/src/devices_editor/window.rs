@@ -96,6 +96,13 @@ impl DockControls {
 }
 
 impl DeviceEditor {
+    pub(crate) fn detached_track(&self) -> Option<TrackId> {
+        match self.location {
+            EditorLocation::Detached { target, .. } => Some(target.track),
+            _ => None,
+        }
+    }
+
     pub(crate) fn close_window(&mut self) {
         self.location = EditorLocation::Docked;
         self.child_window = None;
@@ -282,7 +289,11 @@ impl DeviceEditor {
         }
         let mut child = self.child_window.take();
         let mut mode = child.as_ref().map_or(PageMode::Gui, |child| child.mode);
-        let child_page = child.as_mut().and_then(|child| child.resolve(card, chain));
+        let (child_page, mut aurora) =
+            match child.as_mut().and_then(|child| child.resolve(card, chain)) {
+                Some((page, preset, aurora)) => (Some((page, preset)), Some(aurora)),
+                None => (None, None),
+            };
         if target.child.is_some() && child_page.is_none() {
             self.close_window();
             ctx.request_repaint();
@@ -484,7 +495,9 @@ impl DeviceEditor {
                         },
                     );
                     ScrollArea::vertical().show(ui, |ui| {
-                        if let (Some((page, _)), Some(address)) = (child_page, target.child) {
+                        if let (Some((page, _)), Some(address), Some(aurora)) =
+                            (child_page, target.child, aurora.as_deref_mut())
+                        {
                             if let Some((_, mini)) = view {
                                 ui.set_max_width(if mini { 260.0 } else { 700.0 });
                             }
@@ -541,7 +554,7 @@ impl DeviceEditor {
                                     self.open_child(ui.ctx(), card, chain, open);
                                 }
                             } else if mode == PageMode::Gui
-                                && let Some((index, params)) = page.mosaic()
+                                && let Some((outer_chain, index, params)) = page.mosaic()
                             {
                                 let mut scope = [0.0; ndms_instruments::GRAIN_SCOPE_VALUES];
                                 let count = self
@@ -551,7 +564,10 @@ impl DeviceEditor {
                                         meters.rack(
                                             session,
                                             chain.track,
-                                            ndms_engine::RackAddress::Instrument,
+                                            outer_chain.map_or(
+                                                ndms_engine::RackAddress::Instrument,
+                                                ndms_engine::RackAddress::Drum,
+                                            ),
                                         )
                                     })
                                     .map_or(0, |rack| rack.instrument_scope(index, &mut scope));
@@ -560,6 +576,7 @@ impl DeviceEditor {
                                     session,
                                     super::mosaic::Target::Rack {
                                         rack: card.id,
+                                        outer_chain,
                                         chain: index,
                                     },
                                     params,
@@ -567,7 +584,17 @@ impl DeviceEditor {
                                     &scope[..count],
                                 );
                             } else {
-                                page.show(ui, mode, address, chain, card, edits);
+                                page.show(
+                                    ui,
+                                    mode,
+                                    child::Context {
+                                        address,
+                                        chain,
+                                        parent: card,
+                                    },
+                                    edits,
+                                    aurora,
+                                );
                             }
                         } else {
                             self.card(ui, card, chain, edits, None);

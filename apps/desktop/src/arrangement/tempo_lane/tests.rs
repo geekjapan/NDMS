@@ -345,7 +345,7 @@ fn control_drag_previews_the_grid_and_midi_against_audio_and_commits_once() {
     near(rect(&preview, "Moving MIDI").left(), to.x);
     assert!(preview.shapes.iter().any(
         |shape| matches!(&shape.shape, Shape::LineSegment { points, stroke }
-        if (stroke.color == GRID || stroke.color == GRID.gamma_multiply(0.55))
+        if stroke.color == mix(CANVAS, GRID, 0.80)
             && (points[0].x - to.x).abs() < 0.2 && points[1].y - points[0].y > ROW)
     ));
     assert_eq!(ui.session().stamp(), stamp);

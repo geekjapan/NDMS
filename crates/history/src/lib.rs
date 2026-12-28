@@ -9,6 +9,8 @@ mod working_copy;
 
 pub use project_date::{format_project_modified_date, project_modified_date};
 pub use recovery::{RecoveryInfo, RecoverySession, RecoveryStore};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use versions::annotate_version_pinned;
 pub use versions::{
     HistoryIndex, Version, VersionAnnotation, VersionChanges, VersionSidecar, annotate_version,
     checkout_version, commit_version, read_history, save_version,

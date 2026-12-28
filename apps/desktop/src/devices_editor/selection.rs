@@ -396,6 +396,25 @@ impl DeviceEditor {
         }
     }
 
+    pub(super) fn begin_instrument_transfer(
+        &mut self,
+        card: Card<'_>,
+        chain: Chain<'_>,
+        copy: bool,
+    ) {
+        let selection: Vec<_> = if copy || !self.is_selected(card.id) {
+            vec![card]
+        } else {
+            chain_cards(chain)
+                .into_iter()
+                .filter(|member| self.is_selected(member.id))
+                .collect()
+        };
+        self.instrument_transfer = Some(super::transfer::InstrumentTransfer::new(
+            card, &selection, chain, copy,
+        ));
+    }
+
     pub(super) fn selection_menu(
         &mut self,
         ui: &mut Ui,
@@ -497,7 +516,15 @@ impl DeviceEditor {
                 }
             }
         }
-        if !selected.is_empty()
+        if let Some(instrument) = selected
+            .iter()
+            .find(|member| member.stage == DeviceKind::Instrument)
+        {
+            if ui.button("Move to track").clicked() {
+                self.begin_instrument_transfer(*instrument, chain, false);
+                ui.close();
+            }
+        } else if !selected.is_empty()
             && selected.iter().all(|member| {
                 !is_plugin(*member)
                     && kind(*member).is_some_and(|kind| member.stage.supports_builtin_effect(kind))

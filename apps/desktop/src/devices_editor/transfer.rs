@@ -3,15 +3,19 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use eframe::egui::{self, Button, ScrollArea};
-use ndms_session::{Command, DeviceKind, ProjectSession, Stamp, TrackId};
+use ndms_session::{Command, DeviceKind, ProjectSession, Stamp, TrackId, effect_uses_sidechain};
+use serde_json::Value;
 
-use super::{Card, Chain, DeviceEditor, card_name, device_name, registered_slug, track_name};
+use super::{
+    Card, Chain, DeviceEditor, card_name, device_name, registered_slug, stage_values, track_name,
+};
 
 pub(super) struct InstrumentTransfer {
     stamp: Stamp,
     source: TrackId,
     source_name: String,
-    instrument: String,
+    subject: String,
+    count: usize,
     copy: bool,
     destinations: Vec<Destination>,
     selected: Option<usize>,
@@ -20,7 +24,7 @@ pub(super) struct InstrumentTransfer {
 struct Destination {
     label: String,
     replacement: Option<String>,
-    command: Command,
+    commands: Vec<Command>,
     unavailable: Option<String>,
 }
 
@@ -46,12 +50,22 @@ impl DeviceEditor {
 }
 
 impl InstrumentTransfer {
-    pub(super) fn new(card: Card<'_>, chain: Chain<'_>, copy: bool) -> Self {
+    pub(super) fn new(card: Card<'_>, selected: &[Card<'_>], chain: Chain<'_>, copy: bool) -> Self {
         let stamp = chain.session.stamp();
         let source_index = chain
             .session
             .track_index(chain.track)
             .expect("visible track");
+        let count = selected.len();
+        let surviving_buses = || {
+            chain
+                .tracks
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != source_index)
+                .map(|(index, track)| (Some(index), track))
+                .chain([(None, &chain.session.document().manifest()["master"])])
+        };
         let destinations = chain
             .tracks
             .iter()
@@ -59,17 +73,55 @@ impl InstrumentTransfer {
             .filter(|(index, node)| *index != source_index && node["type"] == 1)
             .filter_map(|(index, node)| {
                 let track = chain.session.track_id(index)?;
-                let command = Command::MoveDeviceToTrack {
+                let mut commands = Vec::with_capacity(count);
+                for stage in [DeviceKind::Midi, DeviceKind::Audio] {
+                    let offset = stage_values(node, stage).len();
+                    commands.extend(
+                        selected
+                            .iter()
+                            .filter(|member| member.stage == stage)
+                            .enumerate()
+                            .map(|(slot, member)| Command::MoveDeviceToTrack {
+                                device: member.id,
+                                track,
+                                index: offset + slot,
+                                copy,
+                            }),
+                    );
+                }
+                // Moving the instrument deletes its track, so move the effects first.
+                commands.push(Command::MoveDeviceToTrack {
                     device: card.id,
                     track,
                     index: 0,
                     copy,
+                });
+                let drops_key = |key, part_only| {
+                    surviving_buses().any(|(owner, bus)| {
+                        // The destination instrument is replaced, while its effects stay.
+                        bus_uses_key(bus, key, part_only, owner != Some(index))
+                    })
                 };
-                let unavailable = chain
-                    .session
-                    .preview(stamp, std::slice::from_ref(&command))
-                    .err()
-                    .map(|error| error.to_string());
+                let unavailable = if selected
+                    .iter()
+                    .any(|member| crate::custom_devices::kind(member.stage, member.value).is_some())
+                {
+                    Some("Custom devices cannot be transferred.".into())
+                } else if count > 1
+                    && (drops_key(source_index, false)
+                        || drops_key(index, true)
+                        || selected.iter().any(|member| {
+                            effect_uses_sidechain(chain.node, member.stage, member.slot, index)
+                        }))
+                {
+                    Some("The move would disconnect a sidechain.".into())
+                } else {
+                    chain
+                        .session
+                        .preview(stamp, &commands)
+                        .err()
+                        .map(|error| error.to_string())
+                };
                 let replacement = chain
                     .session
                     .device_id(track, DeviceKind::Instrument, 0)
@@ -90,7 +142,7 @@ impl InstrumentTransfer {
                 Some(Destination {
                     label: format!("{} · {}", index + 1, track_name(node, index)),
                     replacement,
-                    command,
+                    commands,
                     unavailable,
                 })
             })
@@ -99,7 +151,12 @@ impl InstrumentTransfer {
             stamp,
             source: chain.track,
             source_name: track_name(chain.node, source_index),
-            instrument: card_name(card),
+            subject: if count == 1 {
+                card_name(card)
+            } else {
+                format!("{count} devices")
+            },
+            count,
             copy,
             destinations,
             selected: None,
@@ -108,9 +165,10 @@ impl InstrumentTransfer {
 
     fn show(mut self, ctx: &egui::Context, commands: &mut Vec<Command>) -> Option<Self> {
         let verb = if self.copy { "Copy" } else { "Move" };
+        let mut confirm = false;
         let dialog = egui::Modal::new(egui::Id::new("instrument-transfer")).show(ctx, |ui| {
             ui.set_width(360.0);
-            ui.heading(format!("{verb} {} to track", self.instrument));
+            ui.heading(format!("{verb} {} to track", self.subject));
             if self
                 .destinations
                 .iter()
@@ -140,31 +198,45 @@ impl InstrumentTransfer {
                 }
                 if !self.copy {
                     ui.label(format!("Deletes the source track “{}”.", self.source_name));
-                    ui.label("Its Arrangement clips, Session slots, and effects are removed.");
-                    ui.label("Instrument automation moves with the instrument.");
+                    if self.count == 1 {
+                        ui.label("Its Arrangement clips, Session slots, and effects are removed.");
+                        ui.label("Instrument automation moves with the instrument.");
+                    } else {
+                        ui.label("Its clips, Session slots, and unselected effects are removed.");
+                        ui.label("Automation for the selected devices moves with them.");
+                    }
                 }
                 ui.label("Related routing can change. You can undo this edit.");
             }
             ui.horizontal(|ui| {
                 let cancel = ui.button("Cancel").clicked();
                 let button = Button::new(format!("Confirm {}", verb.to_lowercase()));
-                let confirm = ui.add_enabled(selected.is_some(), button).clicked();
-                (
-                    cancel,
-                    selected
-                        .filter(|_| confirm)
-                        .map(|target| target.command.clone()),
-                )
+                confirm = ui.add_enabled(selected.is_some(), button).clicked();
+                cancel
             })
             .inner
         });
-        if let Some(command) = dialog.inner.1 {
-            commands.push(command);
-        } else if !dialog.inner.0 && !dialog.should_close() {
+        if confirm && let Some(index) = self.selected {
+            commands.append(&mut self.destinations[index].commands);
+        } else if !dialog.inner && !dialog.should_close() {
             return Some(self);
         }
         None
     }
+}
+
+fn bus_uses_key(bus: &Value, source: usize, part_only: bool, keep_instrument: bool) -> bool {
+    let source = Some(source as u64);
+    let uses_key = |row: &Value, key: &str, part: &str| {
+        row[key].as_u64() == source && (!part_only || row[part].as_u64().is_some())
+    };
+    stage_values(bus, DeviceKind::Audio)
+        .iter()
+        .chain(keep_instrument.then_some(&bus["instrument"]))
+        .any(|row| uses_key(row, "sidechainSource", "sidechainPart"))
+        || crate::song::array(&bus["nestedSidechains"])
+            .iter()
+            .any(|row| uses_key(row, "source", "part"))
 }
 
 #[cfg(test)]

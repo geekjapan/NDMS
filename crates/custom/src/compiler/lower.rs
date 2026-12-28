@@ -29,8 +29,9 @@ pub(super) struct Lowered<'a> {
 pub(super) fn build<'a>(
     module: &'a syntax::Module,
     prior_slots: &[u32],
+    mark_entries: bool,
 ) -> Result<Lowered<'a>, Diagnostic> {
-    Compiler::new(prior_slots).build(module)
+    Compiler::new(prior_slots, mark_entries).build(module)
 }
 
 #[derive(Clone, Copy)]
@@ -94,10 +95,11 @@ struct Compiler<'a> {
     buffer_bytes: usize,
     site_slots: usize,
     sidechain: bool,
+    mark_entries: bool,
 }
 
 impl<'a> Compiler<'a> {
-    fn new(prior_slots: &[u32]) -> Self {
+    fn new(prior_slots: &[u32], mark_entries: bool) -> Self {
         Self {
             image: Image {
                 kind: Kind::Audio,
@@ -125,6 +127,7 @@ impl<'a> Compiler<'a> {
             buffer_bytes: 0,
             site_slots: 0,
             sidechain: false,
+            mark_entries,
         }
     }
 
@@ -334,7 +337,10 @@ impl<'a> Compiler<'a> {
         let at = function.map_or(Position::START, |function| function.at);
         self.frame = Frame::new(role, at);
         let start = self.pc();
-        self.mark(at);
+        // Nota ea4778c2 marked statements after loading the input registers.
+        if self.mark_entries {
+            self.mark(at);
+        }
         if let Some(function) = function {
             let allowed = match role {
                 Role::Process if self.sidechain => 4,
@@ -360,8 +366,21 @@ impl<'a> Compiler<'a> {
                 };
                 self.declare(at, name, value)?;
             }
-            for statement in &function.body {
-                self.statement(statement)?;
+            // Nota emitted an expression-bodied entry's implicit return without a LINE row.
+            if !self.mark_entries
+                && function.expression_body
+                && let [
+                    Stmt {
+                        at,
+                        kind: Statement::Return(value),
+                    },
+                ] = function.body.as_slice()
+            {
+                self.return_value(*at, value.as_ref())?;
+            } else {
+                for statement in &function.body {
+                    self.statement(statement)?;
+                }
             }
         }
         if self.pc() == start {

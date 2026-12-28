@@ -99,15 +99,7 @@ pub fn annotate_version(
     let root = io::real_dir(bundle)?;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        let bundle = io::lock_directory(&root)?;
-        edit_index_locked(
-            &root,
-            &bundle,
-            expected,
-            |index| annotate(index, id, annotation),
-            |_| Ok(()),
-        )
-        .map(|(index, ())| index)
+        annotate_version_at(&root, None, expected, id, annotation)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -117,6 +109,46 @@ pub fn annotate_version(
         }
         Err(HistoryError::UnsupportedAnnotation(root))
     }
+}
+
+/// Updates an annotation only on the same bundle directory the owner reviewed.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn annotate_version_pinned(
+    bundle: &Path,
+    identity: (u64, u64),
+    expected: &HistoryIndex,
+    id: &str,
+    annotation: &VersionAnnotation,
+) -> Result<HistoryIndex, HistoryError> {
+    let root = io::real_dir(bundle)?;
+    annotate_version_at(&root, Some(identity), expected, id, annotation)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn annotate_version_at(
+    root: &Path,
+    identity: Option<(u64, u64)>,
+    expected: &HistoryIndex,
+    id: &str,
+    annotation: &VersionAnnotation,
+) -> Result<HistoryIndex, HistoryError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let bundle = io::lock_directory(root)?;
+    if let Some(identity) = identity {
+        let actual = bundle.metadata().map_err(|err| io::io_at(root, err))?;
+        if (actual.dev(), actual.ino()) != identity {
+            return Err(HistoryError::ChangedProject(root.to_owned()));
+        }
+    }
+    edit_index_locked(
+        root,
+        &bundle,
+        expected,
+        |index| annotate(index, id, annotation),
+        |_| Ok(()),
+    )
+    .map(|(index, ())| index)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

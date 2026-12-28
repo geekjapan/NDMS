@@ -119,6 +119,7 @@ pub(crate) fn probe_sandbox(executable: &Path) -> Result<(), ScriptError> {
             if output.result.is_null()
                 && output.edits.is_empty()
                 && output.granted_edits.is_empty()
+                && output.annotation.is_none()
                 && output.used_user_tools.is_none()
                 && output.log.is_empty()
                 && output.declaration.is_none()

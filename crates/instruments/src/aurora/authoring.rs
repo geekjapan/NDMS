@@ -208,25 +208,7 @@ pub fn read_previews(
     instrument: &Value,
 ) -> Result<[WavetablePreview; 2], InstrumentError> {
     let loaded = load_state(doc, instrument)?;
-    let (_, stored) = decode_state(loaded.as_deref().unwrap_or_default())?;
-    let mut previews = stored.map(|slot| {
-        let Some(table) = slot.table else {
-            return WavetablePreview {
-                name: slot.missing.into(),
-                ..Default::default()
-            };
-        };
-        let frames = table.bytes.len() / (SIZE * 4);
-        WavetablePreview {
-            name: table.name.into(),
-            active: slot.active,
-            truncated: table.truncated_length || table.truncated_frames,
-            frames,
-            plots: self::previews(frames, |index| {
-                f32::from_le_bytes(table.bytes[index * 4..index * 4 + 4].try_into().unwrap())
-            }),
-        }
-    });
+    let mut previews = read_embedded_previews(loaded.as_deref().unwrap_or_default())?;
 
     if let Some(entries) = instrument["wavetables"].as_array() {
         for entry in entries {
@@ -254,6 +236,28 @@ pub fn read_previews(
         }
     }
     Ok(previews)
+}
+/// Read the wavetables stored in a native Aurora state, such as a rack child.
+pub fn read_embedded_previews(state: &[u8]) -> Result<[WavetablePreview; 2], InstrumentError> {
+    let (_, stored) = decode_state(state)?;
+    Ok(stored.map(|slot| {
+        let Some(table) = slot.table else {
+            return WavetablePreview {
+                name: slot.missing.into(),
+                ..Default::default()
+            };
+        };
+        let frames = table.bytes.len() / (SIZE * 4);
+        WavetablePreview {
+            name: table.name.into(),
+            active: slot.active,
+            truncated: table.truncated_length || table.truncated_frames,
+            frames,
+            plots: self::previews(frames, |index| {
+                f32::from_le_bytes(table.bytes[index * 4..index * 4 + 4].try_into().unwrap())
+            }),
+        }
+    }))
 }
 
 fn previews(frames: usize, sample: impl Fn(usize) -> f32) -> Vec<[f32; POINTS]> {

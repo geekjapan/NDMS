@@ -100,6 +100,7 @@ pub struct DisplayProfile {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DisplayReadback {
+    ForgeElapsed(std::time::Duration),
     GainReduction(u8),
     ReverbTail([Option<u8>; 64]),
     MidiNotes {
@@ -277,24 +278,20 @@ impl Cursor {
         let page = controls.and_then(|controls| {
             let device = controls.devices.get(current.device)?;
             let page = device.pages.get(current.page)?;
-            let kind = page
-                .knobs
-                .first()
-                .and_then(|knob| tracks.displays.get(&knob.binding.device()));
+            let id = page.knobs.first().map(|knob| knob.binding.device());
+            let kind = id.and_then(|id| tracks.displays.get(&id));
+            let readback = id.and_then(|id| tracks.readbacks.get(&id));
             let picture = kind.and_then(|profile| {
                 display::Picture::for_device(
                     profile.kind,
                     device,
                     current.page,
                     profile.authored_pages,
+                    readback,
                 )
             });
             let overlay =
                 gesture.and_then(|gesture| gesture.overlay(tracks.stamp?, controls.track, page));
-            let readback = page
-                .knobs
-                .first()
-                .and_then(|knob| tracks.readbacks.get(&knob.binding.device()));
             Some(display::Page::new(
                 &device.name,
                 page,

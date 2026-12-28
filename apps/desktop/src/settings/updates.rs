@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::{Preferences, Translation};
+use chrono::{DateTime, Local, Utc};
+use eframe::egui::{Context, Ui};
+use semver::Version;
+use serde::Deserialize;
+use std::{
+    sync::mpsc::{self, Receiver, TryRecvError},
+    time::{Duration, Instant},
+};
+
+const LATEST: &str = "https://api.github.com/repos/geekjapan/NDMS/releases/latest";
+const INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+#[derive(Debug, PartialEq)]
+enum Check {
+    Empty,
+    Current,
+    New(String),
+    Failed,
+}
+
+#[derive(Deserialize)]
+struct Release {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+}
+
+fn compare(body: &[u8], installed: &str) -> Check {
+    let Ok(Release {
+        tag_name,
+        draft: false,
+        prerelease: false,
+    }) = serde_json::from_slice(body)
+    else {
+        return Check::Failed;
+    };
+    let tag = tag_name.strip_prefix('v').unwrap_or(&tag_name);
+    let (Ok(latest), Ok(current)) = (Version::parse(tag), Version::parse(installed)) else {
+        return Check::Failed;
+    };
+    if !latest.pre.is_empty() || !latest.build.is_empty() {
+        return Check::Failed;
+    }
+    if latest > current {
+        Check::New(tag_name)
+    } else {
+        Check::Current
+    }
+}
+
+fn latest() -> Check {
+    let agent = ureq::Agent::config_builder()
+        .https_only(true)
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(12)))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    let Ok(mut response) = agent
+        .get(LATEST)
+        .header("User-Agent", "NDMS-release-check")
+        .header("Accept", "application/vnd.github+json")
+        .call()
+    else {
+        return Check::Failed;
+    };
+    match response.status().as_u16() {
+        404 => Check::Empty,
+        200 => match response
+            .body_mut()
+            .with_config()
+            .limit(1024 * 1024)
+            .read_to_vec()
+        {
+            Ok(body) => compare(&body, env!("CARGO_PKG_VERSION")),
+            Err(_) => Check::Failed,
+        },
+        _ => Check::Failed,
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Updates {
+    pending: Option<Receiver<Check>>,
+    outcome: Option<Check>,
+    next: Option<Instant>,
+    #[cfg(test)]
+    test_query: Option<fn() -> Check>,
+}
+
+impl Updates {
+    fn request(&mut self, ctx: &Context) {
+        let query = latest;
+        #[cfg(test)]
+        let query = self.test_query.unwrap_or(query);
+        self.request_with(ctx, query);
+    }
+
+    fn request_with(&mut self, ctx: &Context, query: impl FnOnce() -> Check + Send + 'static) {
+        if self.pending.is_some() {
+            return;
+        }
+        self.next = Some(Instant::now() + INTERVAL);
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        match std::thread::Builder::new()
+            .name("release-check".into())
+            .spawn(move || {
+                let _ = tx.send(query());
+                ctx.request_repaint();
+            }) {
+            Ok(_) => self.pending = Some(rx),
+            Err(_) => self.outcome = Some(Check::Failed),
+        }
+    }
+
+    pub(crate) fn poll(&mut self, ctx: &Context, prefs: &mut Preferences) {
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Ok(result) => self.outcome = Some(result),
+                Err(TryRecvError::Disconnected) => self.outcome = Some(Check::Failed),
+                Err(TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_secs(1));
+                    return;
+                }
+            }
+            prefs.last_update_check = Some(Utc::now().timestamp());
+            self.pending = None;
+        }
+        if prefs.automatic_update_checks {
+            if self.next.is_none_or(|next| next <= Instant::now()) {
+                self.request(ctx);
+            }
+            if let Some(next) = self.next {
+                ctx.request_repaint_after(next.saturating_duration_since(Instant::now()));
+            }
+        }
+    }
+
+    pub(crate) fn link(&self, ui: &mut Ui, lang: &Translation) {
+        if let Some(Check::New(tag)) = &self.outcome {
+            ui.hyperlink_to(
+                format!("{} {tag}", lang.text("Update available")),
+                format!("https://github.com/geekjapan/NDMS/releases/tag/{tag}"),
+            );
+        }
+    }
+
+    pub(super) fn show(&mut self, ui: &mut Ui, draft: &mut Preferences, checked: Option<i64>) {
+        let lang = draft.translation();
+        let tr = |label: &'static str| lang.text(label);
+        ui.checkbox(
+            &mut draft.automatic_update_checks,
+            tr("Check automatically at startup and daily"),
+        );
+        ui.label(tr(
+            "Checks contact GitHub for public NDMS releases. No project data is sent.",
+        ));
+        ui.add_space(8.0);
+        let time = checked
+            .and_then(|secs| DateTime::from_timestamp(secs, 0))
+            .map(|time| {
+                time.with_timezone(&Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            })
+            .unwrap_or_else(|| tr("Never").to_owned());
+        ui.label(format!("{}  {time}", tr("Last check")));
+        let pending = self.pending.is_some();
+        let status = if pending {
+            tr("Checking for updates…")
+        } else {
+            match self.outcome {
+                Some(Check::Empty) => tr("No public NDMS release was found."),
+                Some(Check::Current) => tr("NDMS is up to date."),
+                Some(Check::Failed) => tr("Could not check for updates. Try again later."),
+                Some(Check::New(_)) => tr("Update available"),
+                None => "",
+            }
+        };
+        let status = ui.label(status);
+        ui.ctx().accesskit_node_builder(status.id, |node| {
+            node.set_live(eframe::egui::accesskit::Live::Polite);
+        });
+        if ui
+            .add_enabled(!pending, eframe::egui::Button::new(tr("Check now")))
+            .clicked()
+        {
+            self.request(ui.ctx());
+        }
+        if !pending {
+            self.link(ui, &lang);
+        }
+    }
+}
+
+impl super::Settings {
+    pub(crate) fn open_updates(&mut self, ctx: &Context, check: bool) {
+        if !self.is_open() {
+            self.open();
+        }
+        self.page = super::Page::Updates;
+        self.reveal_settings_page = true;
+        if check {
+            self.updates.request(ctx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl Updates {
+        pub(crate) fn mock_release_for_test(&mut self) {
+            self.test_query = Some(|| Check::New("v2.1.0".into()));
+        }
+
+        pub(crate) fn finish_check(&mut self, ctx: &Context, prefs: &mut Preferences) {
+            let until = Instant::now() + Duration::from_secs(3);
+            assert!(self.pending.is_some());
+            while self.pending.is_some() {
+                assert!(Instant::now() < until);
+                self.poll(ctx, prefs);
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    #[test]
+    fn f1964_only_new_stable_release_tags_offer_a_link() {
+        let result = |tag, draft, prerelease| {
+            let response = serde_json::json!({
+                "tag_name": tag, "draft": draft, "prerelease": prerelease,
+                "html_url": "https://example.invalid/", "assets": []
+            });
+            compare(response.to_string().as_bytes(), "0.9.0")
+        };
+        assert_eq!(
+            result("v0.10.0", false, false),
+            Check::New("v0.10.0".to_owned())
+        );
+        for tag in ["0.9.0", "v0.1.99"] {
+            assert_eq!(result(tag, false, false), Check::Current);
+        }
+        for tag in ["", "v1.0", "v1.0.0/..", "1.0.0-rc.1", "1.0.0+extra"] {
+            assert_eq!(result(tag, false, false), Check::Failed);
+        }
+        assert_eq!(result("1.0.0", true, false), Check::Failed);
+        assert_eq!(result("1.0.0", false, true), Check::Failed);
+        assert_eq!(compare(b"{}", "0.9.0"), Check::Failed);
+    }
+
+    #[test]
+    fn f2079_no_background_request_until_enabled_and_manual_checks_coalesce() {
+        let ctx = Context::default();
+        let mut prefs: Preferences = serde_json::from_str("{}").unwrap();
+        let mut updates = Updates::default();
+        updates.poll(&ctx, &mut prefs);
+        assert!(updates.pending.is_none() && updates.next.is_none());
+        updates.request_with(&ctx, || Check::Empty);
+        updates.request_with(&ctx, || Check::Current);
+        updates.finish_check(&ctx, &mut prefs);
+        assert_eq!(updates.outcome, Some(Check::Empty));
+        assert!(prefs.last_update_check.is_some());
+        prefs.automatic_update_checks = true;
+        updates.poll(&ctx, &mut prefs);
+        assert!(updates.pending.is_none());
+        let restored: Preferences =
+            serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+        assert_eq!(restored.last_update_check, prefs.last_update_check);
+        assert!(restored.automatic_update_checks);
+        let mut relaunched = Updates::default();
+        relaunched.mock_release_for_test();
+        relaunched.poll(&ctx, &mut prefs);
+        relaunched.finish_check(&ctx, &mut prefs);
+        assert!(relaunched.next.unwrap() > Instant::now() + INTERVAL - Duration::from_secs(5));
+        relaunched.poll(&ctx, &mut prefs);
+        assert!(relaunched.pending.is_none());
+        relaunched.next = Some(Instant::now());
+        prefs.automatic_update_checks = false;
+        relaunched.poll(&ctx, &mut prefs);
+        assert!(relaunched.pending.is_none());
+        prefs.automatic_update_checks = true;
+        relaunched.poll(&ctx, &mut prefs);
+        relaunched.finish_check(&ctx, &mut prefs);
+    }
+}

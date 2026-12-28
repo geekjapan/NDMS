@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # English labels and compatible keys from Nota ea4778c2, Copyright (c) 2026 Nota DAW Team and contributors.
 common.cancel	Cancel
+common.check_for_updates	Check for updates…
 common.clip	Clip
 common.close	Close
 common.documentation	Documentation
@@ -63,6 +64,7 @@ commands.import_audio	Import audio…
 commands.open_project	Open project…
 commands.redo	Redo
 commands.session	Session
+commands.settings_updates	Settings: Updates
 commands.show_devices	Show devices
 commands.show_menu_bar	Show menu bar
 commands.show_playhead	Show playhead
@@ -145,6 +147,7 @@ key_picker.pick_a_note_for_the_key	Pick a tonic
 clip_tools.chord_major	Major
 clip_tools.chord_minor	Minor
 assistant.title	Assistant
+main.updates.checking_for_updates	Checking for updates…
 main.updates.later	Later
 main.view	View
 midi_map.play	Play
@@ -224,6 +227,8 @@ preferences.shortcuts	Shortcuts
 preferences.show_devices_in_detached_editor	Show devices in the detached clip editor
 preferences.single_click	Single click
 preferences.skills.devices	Devices
+preferences.updates	Updates
+preferences.updates.check_now	Check now
 preferences.version_history_subtitle	Project version history
 record_mode.replace	Replace
 save_changes.save	Save

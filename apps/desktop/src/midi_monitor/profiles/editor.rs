@@ -85,7 +85,7 @@ fn remap(
     Ok(controls)
 }
 
-fn can_assign(control: Control, declaration: Declaration) -> bool {
+pub(super) fn can_assign(control: Control, declaration: Declaration) -> bool {
     control.channel < 16
         && match control.kind {
             Kind::Cc => control.number < 120,
@@ -95,7 +95,7 @@ fn can_assign(control: Control, declaration: Declaration) -> bool {
 }
 
 impl Role {
-    fn label(self) -> String {
+    pub(super) fn label(self) -> String {
         match self {
             Self::Fader(index) => format!("Fader {}", index + 1),
             Self::Knob(index) => format!("Knob {}", index + 1),
@@ -352,6 +352,7 @@ mod tests {
                 "test.json",
                 true,
                 location.into(),
+                false,
             );
             catalog
         };

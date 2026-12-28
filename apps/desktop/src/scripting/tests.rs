@@ -1634,3 +1634,482 @@ fn f2310_review_reveals_the_reported_line_and_discards_stale_results() {
         matches!(&shape.shape, Shape::Text(text) if text.galley.text().contains("Page 2 of 2"))
     }));
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+fn version_annotation_waits_for_owner_and_rejects_a_stale_history_index() {
+    let (root, _, original) = fixture(
+        br#"
+tool({can:"change", run() {
+    if (!nota.annotate_version) return "hidden";
+    const {versions: [{id}]} = nota.list_versions();
+    return nota.annotate_version({versionId:id, label:"  Approved label  ", note:"", starred:true});
+}});
+"#,
+    );
+    let saved = ndms_history::save_version(
+        original.document(),
+        &root.path().join("saved.nota"),
+        Some("fixture note"),
+    )
+    .unwrap();
+    let path = saved.root().to_owned();
+    let baseline = ndms_history::read_history(&path).unwrap();
+    let id = baseline.head.as_ref().unwrap();
+    let mut session = ProjectSession::new(saved);
+    let mut panel = ScriptPanel::default();
+    let ctx = Context::default();
+    panel.sync_project(&session);
+    for intent in [Intent::Review(0), Intent::Approve] {
+        panel
+            .handle(intent, &mut session, &ctx, ScriptTransport::default())
+            .unwrap();
+    }
+    wait_for_approval(&mut panel, &mut session, &ctx);
+
+    let run = |panel: &mut ScriptPanel, session: &mut ProjectSession, intent| {
+        panel
+            .handle(intent, session, &ctx, ScriptTransport::default())
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while panel.pending.is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "the script worker did not finish"
+            );
+            panel.poll(session, &ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let confirm = |panel: &mut ScriptPanel,
+                   session: &mut ProjectSession,
+                   confirm,
+                   working_copy: Option<&mut ndms_history::WorkingCopy>| {
+        let pending = panel.confirmation.as_ref().unwrap_or_else(|| {
+            panic!(
+                "expected annotation review, received {:?}",
+                panel
+                    .feedback
+                    .as_ref()
+                    .and_then(|result| result.as_ref().err())
+            );
+        });
+        let action = ScriptAction {
+            stamp: session.stamp(),
+            intent: Intent::ResolveAnnotation {
+                id: pending.id,
+                confirm,
+            },
+        };
+        panel.resolve_annotation(&action, session, &ctx, true, working_copy)
+    };
+
+    run(&mut panel, &mut session, Intent::Run);
+    assert_eq!(
+        panel
+            .feedback
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .outcome
+            .result,
+        "hidden"
+    );
+    run(&mut panel, &mut session, Intent::RunWithAnnotation);
+    assert_eq!(ndms_history::read_history(&path).unwrap(), baseline);
+    assert_eq!(confirm(&mut panel, &mut session, false, None), Some(false));
+    assert_eq!(ndms_history::read_history(&path).unwrap(), baseline);
+
+    run(&mut panel, &mut session, Intent::RunWithAnnotation);
+    let current = ndms_history::annotate_version(
+        &path,
+        &baseline,
+        id,
+        &ndms_history::VersionAnnotation {
+            starred: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(confirm(&mut panel, &mut session, true, None), Some(false));
+    assert_eq!(ndms_history::read_history(&path).unwrap(), current);
+
+    run(&mut panel, &mut session, Intent::RunWithAnnotation);
+    let edited = session
+        .apply(session.stamp(), &[Command::SetTempo { bpm: 142.0 }])
+        .unwrap();
+    assert_eq!(confirm(&mut panel, &mut session, true, None), Some(false));
+    assert_eq!(ndms_history::read_history(&path).unwrap(), current);
+    let stamp = session.undo(edited).unwrap();
+
+    run(&mut panel, &mut session, Intent::RunWithAnnotation);
+    use crate::{Action, Desktop, Workspace};
+    let mut desktop = Desktop::empty(None, Vec::new());
+    let mut workspace = Workspace::new(session.document().clone(), &ctx, false);
+    workspace.working_copy =
+        Some(ndms_history::WorkingCopy::from_saved(session.document()).unwrap());
+    workspace.session = session;
+    desktop.workspace = Some(workspace);
+    desktop.scripts = panel;
+    desktop.scripts_visible = true;
+    crate::theme::install_offscreen(&ctx, false);
+    let label_visible = |app: &mut Desktop, label: &str| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        let output = ctx.run(Default::default(), |ctx| {
+            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                app.browser.history.show(ui, session, Default::default());
+            });
+        });
+        output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, eframe::egui::Shape::Text(text) if text.galley.text().contains(label))
+        })
+    };
+    assert!(label_visible(&mut desktop, "fixture note"));
+    let action = ScriptAction {
+        stamp,
+        intent: Intent::ResolveAnnotation {
+            id: desktop.scripts.confirmation.as_ref().unwrap().id,
+            confirm: true,
+        },
+    };
+    desktop.dispatch(Action::Script(action), &ctx);
+    assert!(label_visible(&mut desktop, "Approved label"));
+    let session = &desktop.workspace.as_ref().unwrap().session;
+    let stored = ndms_history::read_history(&path).unwrap();
+    let expected = crate::mcp_host::history::shared_versions(&stored, &path);
+    let receipt = &desktop
+        .scripts
+        .feedback
+        .as_ref()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .outcome
+        .result;
+    assert_eq!(receipt, &json!(expected[0]));
+    assert_eq!(receipt["id"], *id);
+    assert_eq!(receipt["label"], "Approved label");
+    assert_eq!(receipt["note"], Value::Null);
+    assert_eq!(receipt["starred"], true);
+    assert!(receipt["changes"]["first"] == true);
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+fn selected_plugin_state_is_only_readable_for_one_approved_local_run() {
+    use ndms_mcp::{ApprovedPlugin, PluginPermissions};
+    use ndms_session::{DeviceKind, PluginId};
+    let (_dir, _, mut session) = fixture(
+        br#"
+        tool({can:"read", run() {
+            const name = 'get_plugin_state';
+            if (nota.get_midi_activity?.()[0]?.number !== 68) throw Error('missing controller grant');
+            const entry = nota.list().find(t => t.name === name);
+            const listed = !!entry;
+            if (!nota[name]) return listed ? "leak" : "hidden";
+            const trackId = nota.get_overview().tracks[0].id;
+            const denied = deviceIndex => {
+                try { nota[name]({trackId,deviceIndex}); return false; }
+                catch (_) { return true; }
+            };
+            const slot = nota.describe(name).properties.deviceIndex;
+            return {listed, described: entry.description.includes("selected top-level audio insert")
+                        && entry.description.includes("this local run") && slot.minimum === 0
+                        && slot.description.includes("shared audio insert"),
+                    selected: nota[name]({trackId,deviceIndex:0}),
+                    denied: denied(1) && denied(-1), setter: typeof nota.set_plugin_state};
+        }});
+    "#,
+    );
+    let session_doc = session.document();
+    let mut manifest = session_doc.manifest().clone();
+    manifest["tracks"] = json!([{"type":0,"name":"Track"}]);
+    session.replace(session_doc.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let plugin_id = PluginId::Vst2(9);
+    session
+        .apply(
+            session.stamp(),
+            &[0, 1].map(|index| Command::InsertHostedPlugin {
+                track,
+                index,
+                plugin_id,
+            }),
+        )
+        .unwrap();
+    let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    session
+        .set_plugin_state(session.stamp(), device, b"abc\xff")
+        .unwrap();
+    let stamp = session.stamp();
+    let ctx = Context::default();
+    let mut panel = ScriptPanel::default();
+    panel.sync_project(&session);
+    for intent in [Intent::Review(0), Intent::Approve] {
+        panel
+            .handle(intent, &mut session, &ctx, ScriptTransport::default())
+            .unwrap();
+    }
+    wait_for_approval(&mut panel, &mut session, &ctx);
+    let mut server = McpServer::start(0).unwrap();
+    let catalog = || {
+        Some(vec![
+            ApprovedPlugin::new(plugin_id, "Fixture".into(), false, 1).unwrap(),
+        ])
+    };
+    server.set_plugin_catalog(stamp.generation, catalog(), PluginPermissions::default());
+    server.set_controller_grants(ndms_mcp::ControllerGrants {
+        share: true,
+        ..Default::default()
+    });
+    server.share_controllers_with_scripts(Some(stamp.generation));
+    server.share_catalogs_with_scripts(Some(stamp.generation));
+    let run = |panel: &mut ScriptPanel,
+               session: &mut ProjectSession,
+               server: &mut McpServer,
+               intent,
+               revoke: bool| {
+        panel.dispatch_local(
+            ScriptAction { stamp, intent },
+            session,
+            &ctx,
+            ScriptTransport::default(),
+            None,
+            |session| {
+                let readings = ndms_mcp::ControllerReadSnapshot {
+                    devices: json!([]),
+                    controllers: json!([]),
+                    profiles: json!({"profiles": [], "warnings": []}),
+                    mappings: json!([]),
+                    activity: json!([{"number":68}]),
+                    focus: json!({}),
+                };
+                (
+                    None,
+                    server.script_live_with_controllers(session, Some(readings)),
+                )
+            },
+        );
+        if revoke {
+            server.share_catalogs_with_scripts(None);
+        }
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while panel.pending.is_some() {
+            assert!(Instant::now() < deadline);
+            panel.poll(session, &ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panel.feedback.take().unwrap().map(|v| v.outcome.result)
+    };
+    let share = || Intent::RunWithPluginState(device);
+    assert!(run(&mut panel, &mut session, &mut server, share(), false).is_err());
+    server.set_plugin_catalog(
+        stamp.generation,
+        catalog(),
+        PluginPermissions {
+            saved_state: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        run(&mut panel, &mut session, &mut server, Intent::Run, false).unwrap(),
+        "hidden"
+    );
+    assert_eq!(
+        run(&mut panel, &mut session, &mut server, share(), false).unwrap(),
+        json!({"listed":true,"described":true,"selected":"YWJj/w==","denied":true,"setter":"undefined"})
+    );
+    assert_eq!(
+        run(&mut panel, &mut session, &mut server, Intent::Run, false).unwrap(),
+        "hidden"
+    );
+    let mut large = catalog().unwrap();
+    for i in 1..4096_u128 {
+        large.push(
+            ApprovedPlugin::new(PluginId::Vst3(i.to_le_bytes()), "X".repeat(128), false, 1)
+                .unwrap(),
+        );
+    }
+    server.set_plugin_catalog(
+        stamp.generation,
+        Some(large),
+        PluginPermissions {
+            saved_state: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        server
+            .script_live_publication(&session)
+            .unwrap()
+            .snapshot()
+            .unwrap()
+            .len()
+            > ndms_scripts::MAX_SHARED_LIVE_SNAPSHOT_BYTES
+    );
+    let result = run(&mut panel, &mut session, &mut server, share(), false).unwrap();
+    assert_eq!(result["selected"], "YWJj/w==");
+    assert_eq!(result["setter"], "undefined");
+    assert!(run(&mut panel, &mut session, &mut server, share(), true).is_err());
+    assert!(run(&mut panel, &mut session, &mut server, share(), false).is_err());
+    assert_eq!(stamp, session.stamp());
+}
+
+#[test]
+fn local_draft_survives_disabled_mcp_and_server_stop_but_expires_with_revision() {
+    let state = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    crate::theme::install_offscreen(&ctx, false);
+    let mut app = crate::Desktop::empty(Some(state.path()), vec![]);
+    app.workspace = Some(crate::Workspace::new(
+        ndms_project::ProjectDocument::new(),
+        &ctx,
+        false,
+    ));
+    app.mcp.port = 0;
+    app.mcp.toolsets = "scripting".into();
+    app.start_mcp(&ctx);
+    assert!(app.mcp.server.is_some());
+    let session = &app.workspace.as_ref().unwrap().session;
+    app.scripts.sync_project(session);
+    let id = ndms_scripts::new_script_id();
+    let draft = ndms_scripts::ToolDraft {
+        id: id.clone(),
+        new: true,
+        request: "propose".into(),
+        content: ndms_scripts::DraftContent::ToolPatch(
+            json!({"format":"nota.patch","formatVersion":1,"kind":"tool","blocks":[{"id":"run","type":"event.run"}],"wires":[]}).to_string()
+        ),
+    };
+    app.scripts.stage_script_draft(session, draft).unwrap();
+    app.sync_mcp_grants().unwrap();
+    assert!(app.scripts.has_mcp_draft(&id));
+    app.stop_mcp();
+    assert!(app.scripts.has_mcp_draft(&id));
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    session
+        .apply(session.stamp(), &[Command::SetTempo { bpm: 144.0 }])
+        .unwrap();
+    app.scripts.sync_project(session);
+    assert!(!app.scripts.has_mcp_draft(&id));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+fn script_proposals_only_enter_review_after_an_approved_standalone_run() {
+    let (_dir, _, mut session) = fixture(br#"
+        tool({name:"Draft proposal", can:"change", params:{scenario:text("new")}, run({scenario:action}) {
+            const patch = '{"format":"nota.patch","formatVersion":1,"kind":"tool","meta":{"name":"History"},"blocks":[{"id":"start","type":"event.transportStart"}],"wires":[]}';
+            const source = "throw new Error('never evaluate this draft');";
+            const op = 'draft_user_tool';
+            const entry = nota.list().find(t => t.name === op);
+            if (entry?.safety !== "change" || !entry.description.includes("review")
+                || !nota.describe(op).properties.source || !nota.draft_tool_patch) throw Error("catalog");
+            if (action === "patch") return nota.draft_tool_patch({patch,request:"test patch"});
+            if (action === "broken") return nota.draft_user_tool({source:"let ="});
+            if (action === "invalid") return nota.draft_tool_patch({patch:"{}"});
+            if (action === "replace") return nota.draft_user_tool({id:"2ccb2eb5-0561-4051-a9ec-45b007cdb9d9",source});
+            const id = nota.draft_user_tool({source,request:"test script"});
+            if (action === "mix") nota.set_tempo({bpm:144});
+            if (action === "twice") nota.draft_tool_patch({patch});
+            if (action === "abort") throw Error("abort");
+            return id;
+        }});
+    "#);
+    let ctx = Context::default();
+    let stamp = session.stamp();
+    let mut panel = ScriptPanel::default();
+    let transport = ScriptTransport::default();
+    panel.sync_project(&session);
+    for intent in [Intent::Review(0), Intent::Approve] {
+        panel.handle(intent, &mut session, &ctx, transport).unwrap();
+    }
+    wait_for_approval(&mut panel, &mut session, &ctx);
+    let run = |panel: &mut ScriptPanel, session: &mut ProjectSession, scenario: &str, intent| {
+        panel.review.as_mut().unwrap().arguments = json!({"scenario": scenario}).to_string();
+        panel.handle(intent, session, &ctx, transport).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while panel.pending.is_some() {
+            assert!(Instant::now() < deadline);
+            panel.poll(session, &ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panel.feedback.take().unwrap().map(|v| v.outcome.result)
+    };
+    for bad in ["broken", "invalid", "mix", "twice", "abort", "replace"] {
+        assert!(
+            run(&mut panel, &mut session, bad, Intent::Run).is_err(),
+            "{bad}"
+        );
+        assert!(panel.mcp_draft.is_none());
+        assert_eq!(session.stamp(), stamp);
+    }
+    for scenario in ["new", "patch"] {
+        let result = run(&mut panel, &mut session, scenario, Intent::Run).unwrap();
+        let id = result.as_str().unwrap();
+        assert!(authoring::valid_script_id(id) && panel.has_mcp_draft(id));
+        assert!(run(&mut panel, &mut session, "new", Intent::Run).is_err());
+        assert!(panel.has_mcp_draft(id));
+        panel
+            .handle(Intent::DiscardMcpDraft, &mut session, &ctx, transport)
+            .unwrap();
+    }
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
+
+    panel
+        .handle(Intent::Inspect, &mut session, &ctx, transport)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while panel.pending.is_some() {
+        assert!(Instant::now() < deadline);
+        panel.poll(&mut session, &ctx);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panel.feedback.take().transpose().unwrap();
+    let current = review_session_script(&session, 0).unwrap();
+    let fingerprint = current.fingerprint();
+    let host = panel.review.as_ref().unwrap().approval.clone().unwrap();
+    assert!(host.is_approved(fingerprint));
+    let id = run(
+        &mut panel,
+        &mut session,
+        "replace",
+        Intent::RunWithSources(None),
+    )
+    .unwrap();
+    assert_eq!(id, "2ccb2eb5-0561-4051-a9ec-45b007cdb9d9");
+    assert!(panel.has_mcp_draft(id.as_str().unwrap()));
+    panel
+        .handle(Intent::ReviewMcpDraft, &mut session, &ctx, transport)
+        .unwrap();
+    assert!(host.is_approved(fingerprint));
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(
+        review_session_script(&session, 0).unwrap().source(),
+        current.source()
+    );
+    panel
+        .handle(Intent::SaveDraft, &mut session, &ctx, transport)
+        .unwrap();
+    assert_eq!(
+        review_session_script(&session, 0).unwrap().source(),
+        "throw new Error('never evaluate this draft');"
+    );
+    assert!(!host.is_approved(fingerprint));
+    assert!(!host.is_approved(review_session_script(&session, 0).unwrap().fingerprint()));
+    assert!(panel.review.as_ref().is_none_or(|r| r.approval.is_none()));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(
+        review_session_script(&session, 0).unwrap().source(),
+        current.source()
+    );
+    assert!(!session.can_undo());
+    assert!(!host.is_approved(fingerprint));
+}

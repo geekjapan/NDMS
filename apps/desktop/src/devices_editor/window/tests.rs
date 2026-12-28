@@ -61,6 +61,14 @@ impl DesktopTest {
     }
 
     fn frame(&mut self, events: Vec<Event>) -> (TreeUpdate, Vec<Action>) {
+        self.frame_with_drops(events, Vec::new())
+    }
+
+    fn frame_with_drops(
+        &mut self,
+        events: Vec<Event>,
+        dropped_files: Vec<egui::DroppedFile>,
+    ) -> (TreeUpdate, Vec<Action>) {
         let mut actions = Vec::new();
         let output = self.ctx.run(
             RawInput {
@@ -69,6 +77,7 @@ impl DesktopTest {
                     egui::vec2(1280.0, 850.0),
                 )),
                 events,
+                dropped_files,
                 ..Default::default()
             },
             |ctx| self.app.draw(ctx, &mut actions),
@@ -450,7 +459,7 @@ fn rack_child_direct_params_opens_from_a_collapsed_slot_and_restores_keyboard_fo
 }
 
 #[test]
-fn rack_mosaic_only_offers_a_gui_for_direct_instrument_chains() {
+fn rack_mosaic_offers_gui_and_params_for_instrument_chains_and_drum_pads() {
     use super::{ChildAddress, PageMode};
     use ndms_racks::RackKind;
     let modes = |outer_chain, parent| {
@@ -466,24 +475,264 @@ fn rack_mosaic_only_offers_a_gui_for_direct_instrument_chains() {
         modes(None, RackKind::Instrument),
         &[PageMode::Gui, PageMode::Params]
     );
-    assert_eq!(modes(None, RackKind::Drum), &[PageMode::Params]);
-    assert_eq!(modes(Some(0), RackKind::Drum), &[PageMode::Params]);
+    assert_eq!(
+        modes(None, RackKind::Drum),
+        &[PageMode::Gui, PageMode::Params]
+    );
+    assert_eq!(
+        modes(Some(0), RackKind::Drum),
+        &[PageMode::Gui, PageMode::Params]
+    );
+    assert_eq!(modes(Some(0), RackKind::Instrument), &[PageMode::Params]);
+    assert_eq!(modes(None, RackKind::Audio), &[PageMode::Params]);
 }
 
 #[test]
-fn rack_child_without_a_dedicated_editor_opens_only_params() {
+fn aurora_rack_child_opens_gui_and_params_and_edits_the_same_instrument() {
+    use eframe::egui::accesskit::ActionData;
+
     let mut test = DesktopTest::with_project(child_project());
     test.app.settings.current.language = Language::English;
     let track = test.session().track_id(2).unwrap();
+    let rack = test
+        .session()
+        .device_id(track, DeviceKind::Instrument, 0)
+        .unwrap();
     test.dispatch(vec![Action::SelectTrack(track)]);
     test.open_control("Instrument Rack");
     test.open_control("Warm layer");
     let (tree, params) = test.until_visible("Aurora: Device parameters");
-    assert!(control(&tree, "Aurora: Dedicated device editor").is_none());
+    assert!(control(&tree, "Aurora: Dedicated device editor").is_some());
     assert!(test.press(params).is_empty());
-    let (tree, _) = test.until_visible("Dock device editor");
-    assert!(control(&tree, "Dedicated device editor").is_none());
+
+    let (tree, gui) = test.until_visible("Dedicated device editor");
     assert!(control(&tree, "Keys · Instrument Rack · Chain 3 · Warm layer").is_some());
+    assert!(control(&tree, "Oscillator 1").is_none());
+    let (_, position) = test.until_visible("position");
+    let before = test.session().rack_state(rack).unwrap();
+    let actions = test
+        .frame(vec![Event::AccessKitActionRequest(ActionRequest {
+            action: AccessAction::SetValue,
+            target: position,
+            data: Some(ActionData::NumericValue(0.25)),
+        })])
+        .1;
+    assert_eq!(actions.len(), 1);
+    test.dispatch(actions);
+
+    assert!(test.press(gui).is_empty());
+    let (tree, _) = test.until_visible("Oscillator 1");
+    let (position, _) = tree
+        .nodes
+        .iter()
+        .filter_map(|(id, node)| {
+            if node.label() == Some("Position · %") && node.supports_action(AccessAction::SetValue)
+            {
+                Some((*id, node.bounds()?))
+            } else {
+                None
+            }
+        })
+        .min_by(|(_, a), (_, b)| a.y0.total_cmp(&b.y0).then(a.x0.total_cmp(&b.x0)))
+        .expect("oscillator 1 position field");
+    let actions = test
+        .frame(vec![Event::AccessKitActionRequest(ActionRequest {
+            action: AccessAction::SetValue,
+            target: position,
+            data: Some(ActionData::NumericValue(65.0)),
+        })])
+        .1;
+    assert_eq!(actions.len(), 1);
+    test.dispatch(actions);
+
+    let read_position = |state: &ndms_racks::RackState| {
+        ndms_instruments::parameter_values(5, state.chains[2].instrument.payload.bytes()).unwrap()
+            [1]
+    };
+    let after = test.session().rack_state(rack).unwrap();
+    assert_eq!(&after.chains[..2], &before.chains[..2]);
+    assert_eq!(read_position(&after), 0.65);
+    test.dispatch(vec![Action::Undo]);
+    assert_eq!(
+        read_position(&test.session().rack_state(rack).unwrap()),
+        0.25
+    );
+    test.dispatch(vec![Action::Undo]);
+    assert_eq!(test.session().rack_state(rack).unwrap(), before);
+    test.open_control("Dock device editor");
+    let (tree, restored) = test.until_visible("Aurora: Device parameters");
+    assert_eq!(restored, params);
+    assert_eq!(tree.focus, params);
+}
+
+#[test]
+fn aurora_drum_pad_edit_imports_into_the_selected_pad_and_rejects_a_stale_target() {
+    use ndms_instruments::aurora_authoring::{KIND, read_embedded_previews};
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+
+    let files = tempfile::tempdir().unwrap();
+    let wave = files.path().join("Synthetic pad.wav");
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: (0..2048)
+            .map(|i| [((i % 64) as f32 - 32.0) / 64.0; 2])
+            .collect(),
+    }
+    .write_pcm16(&wave)
+    .unwrap();
+
+    for nested in [false, true] {
+        let mut drum = RackState::empty(RackKind::Drum);
+        for trigger in [36, 37] {
+            drum.chains.push(Chain {
+                trigger,
+                instrument: Child {
+                    kind: KIND,
+                    ..Child::default()
+                },
+                ..Chain::default()
+            });
+        }
+        let (root, kind, outer_chain) = if nested {
+            let mut root = RackState::empty(RackKind::Instrument);
+            root.chains.push(Chain::default());
+            root.chains.push(Chain {
+                name: "Percussion".into(),
+                instrument: Child {
+                    kind: 4,
+                    payload: Payload::Rack(Box::new(drum)),
+                    ..Child::default()
+                },
+                ..Chain::default()
+            });
+            (root, 3, Some(1))
+        } else {
+            (drum, 4, None)
+        };
+        let (doc, state) = project()
+            .with_plugin_state(&root.encode().unwrap())
+            .unwrap();
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"].as_array_mut().unwrap().push(json!({
+            "type": 1, "name": "Beats", "instrument": {"kind": kind, "state": state}
+        }));
+        let mut test = DesktopTest::with_project(doc.with_manifest(manifest).unwrap());
+        test.app.settings.current.language = Language::English;
+        let track = test.session().track_id(2).unwrap();
+        let rack = test
+            .session()
+            .device_id(track, DeviceKind::Instrument, 0)
+            .unwrap();
+        test.dispatch(vec![Action::SelectTrack(track)]);
+        if nested {
+            test.open_control("Instrument Rack");
+            test.open_control("Percussion");
+            test.open_control("Drum Rack: Dedicated device editor");
+            test.until_visible("Dock device editor");
+        } else {
+            test.open_control("Drum Rack");
+        }
+        test.open_control("Chain");
+        test.open_control("Aurora: Dedicated device editor");
+        let (tree, _) = test.until_visible("Oscillator 1");
+        assert!(control(&tree, "Device parameters").is_some());
+
+        let (tree, _) = test.until_visible("Wavetable");
+        let bounds = tree
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| {
+                (node.label() == Some("Wavetable"))
+                    .then(|| node.bounds())
+                    .flatten()
+            })
+            .min_by(|a, b| a.y0.total_cmp(&b.y0).then(a.x0.total_cmp(&b.x0)))
+            .expect("oscillator 1 wavetable bounds");
+        let point = egui::pos2(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        assert!(
+            test.frame_with_drops(
+                vec![Event::PointerMoved(point)],
+                vec![egui::DroppedFile {
+                    path: Some(wave.clone()),
+                    ..Default::default()
+                }],
+            )
+            .1
+            .is_empty()
+        );
+
+        let due = Instant::now() + Duration::from_secs(3);
+        let actions = loop {
+            let (_, actions) = test.frame(Vec::new());
+            if !actions.is_empty() {
+                break actions;
+            }
+            assert!(Instant::now() < due, "rack Aurora import did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let [Action::PanelCommands(stamp, commands)] = actions.as_slice() else {
+            panic!("expected one wavetable import");
+        };
+        let late = Action::PanelCommands(*stamp, commands.clone());
+        test.dispatch(actions);
+        test.until_visible("Synthetic pad.wav");
+        let after = test.session().rack_state(rack).unwrap();
+        fn drum_state(state: &RackState, outer_chain: Option<usize>) -> &RackState {
+            match outer_chain {
+                Some(outer) => state.chains[outer].instrument.payload.rack().unwrap(),
+                None => state,
+            }
+        }
+        let edited = drum_state(&after, outer_chain);
+        assert_eq!(edited.chains[1], drum_state(&root, outer_chain).chains[1]);
+        let [first, second] =
+            read_embedded_previews(edited.chains[0].instrument.payload.bytes().unwrap()).unwrap();
+        assert_eq!(
+            (first.name.as_str(), first.frames, first.active),
+            ("Synthetic pad.wav", 1, true)
+        );
+        assert!(!second.active);
+
+        let bundle = files
+            .path()
+            .join(if nested { "Nested.nota" } else { "Direct.nota" });
+        ndms_storage::save_as(test.session().document(), &bundle).unwrap();
+        let reopened = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+        let reopened_rack = reopened
+            .device_id(reopened.track_id(2).unwrap(), DeviceKind::Instrument, 0)
+            .unwrap();
+        assert_eq!(reopened.rack_state(reopened_rack).unwrap(), after);
+        test.dispatch(vec![Action::Undo]);
+        assert_eq!(test.session().rack_state(rack).unwrap(), root);
+
+        let edit = RackEdit::RemoveChain { chain: 0 };
+        let removed = match outer_chain {
+            Some(outer_chain) => Command::EditNestedDrumRack {
+                rack,
+                outer_chain,
+                edit,
+            },
+            None => Command::EditRack { rack, edit },
+        };
+        test.dispatch(vec![Action::PanelCommands(
+            test.session().stamp(),
+            vec![removed],
+        )]);
+        let remaining = test.session().rack_state(rack).unwrap();
+        assert_eq!(
+            drum_state(&remaining, outer_chain).chains[0],
+            drum_state(&root, outer_chain).chains[1]
+        );
+        let (tree, edits) = test.frame(Vec::new());
+        assert!(edits.is_empty());
+        assert!(control(&tree, "Dock device editor").is_none());
+        test.dispatch(vec![late]);
+        assert!(test.app.notice.take().unwrap().error);
+        assert_eq!(test.session().rack_state(rack).unwrap(), remaining);
+    }
 }
 
 #[test]
@@ -1271,4 +1520,228 @@ fn child_window_edits_only_the_selected_rack_mosaic_and_rejects_a_removed_chain(
     test.dispatch(late);
     assert!(test.app.notice.take().unwrap().error);
     assert_eq!(test.session().rack_state(rack).unwrap(), remaining);
+}
+
+#[test]
+fn nested_drum_mosaic_graphically_edits_only_the_selected_pad() {
+    use std::sync::Arc;
+
+    use ndms_media::Audio;
+    use ndms_project::PreparedAudio;
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+    use ndms_session::{MosaicEdit, MosaicZoneEdit};
+
+    let mut doc = project();
+    let mut drum = RackState::empty(RackKind::Drum);
+    let mut samples = Vec::new();
+    for (index, trigger) in [36, 37].into_iter().enumerate() {
+        let sample = PreparedAudio::stage(
+            Arc::new(Audio {
+                sample_rate: 48_000,
+                frames: vec![[0.125; 2]; 128 * (index + 1)],
+            }),
+            1,
+        )
+        .unwrap();
+        samples.push(json!({ "sample": sample.path() }));
+        doc = doc.with_prepared_audio_asset(sample).unwrap();
+        let root = 60 + index;
+        let program = format!(
+            "mosaic 1
+file bundleSample:{index}
+group
+zone f=0 root={root} klo=56 khi=70
+"
+        );
+        drum.chains.push(Chain {
+            trigger,
+            instrument: Child {
+                kind: 17,
+                payload: Payload::Bytes(
+                    ndms_instruments::with_mosaic_program(None, &program).unwrap(),
+                ),
+                ..Child::default()
+            },
+            ..Chain::default()
+        });
+    }
+    let mut root = RackState::empty(RackKind::Instrument);
+    root.chains.push(Chain::default());
+    root.chains.push(Chain {
+        name: "Percussion".into(),
+        instrument: Child {
+            kind: 4,
+            payload: Payload::Rack(Box::new(drum)),
+            ..Child::default()
+        },
+        ..Chain::default()
+    });
+    let (doc, state) = doc.with_plugin_state(&root.encode().unwrap()).unwrap();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"].as_array_mut().unwrap().push(json!({
+        "type": 1, "name": "Keys", "instrument": {"kind": 3, "state": state, "mosaicSamples": samples}
+    }));
+    let mut test = DesktopTest::with_project(doc.with_manifest(manifest).unwrap());
+    test.app.settings.current.language = Language::English;
+    let track = test.session().track_id(2).unwrap();
+    let rack = test
+        .session()
+        .device_id(track, DeviceKind::Instrument, 0)
+        .unwrap();
+    test.dispatch(vec![Action::SelectTrack(track)]);
+    test.open_control("Instrument Rack");
+    test.open_control("Percussion");
+    test.open_control("Drum Rack: Dedicated device editor");
+    test.until_visible("Dock device editor");
+    test.open_control("Chain");
+    test.open_control("Mosaic: Device parameters");
+    let (tree, gui) = test.until_visible("Dedicated device editor");
+    assert!(control(&tree, "Key low").is_none());
+    assert!(test.press(gui).is_empty());
+    test.until_visible("Sample start");
+
+    let before = test.session().rack_state(rack).unwrap();
+    let stamp = test.session().stamp();
+    let tile = test
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect)
+                if rect.stroke.width == 1.5
+                    && rect.stroke.color == crate::theme::color(crate::theme::AMBER) =>
+            {
+                Some(rect.rect)
+            }
+            _ => None,
+        })
+        .expect("the nested pad map draws its selected zone");
+    let from = tile.left_center();
+    let to = from - egui::vec2(tile.width() / 15.0 * 4.0, 0.0);
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    assert!(
+        test.frame(vec![Event::PointerMoved(from), button(from, true)])
+            .1
+            .is_empty()
+    );
+    assert!(test.frame(vec![Event::PointerMoved(to)]).1.is_empty());
+    let (_, actions) = test.frame(vec![button(to, false)]);
+    let [Action::PanelCommands(expected, commands)] = actions.as_slice() else {
+        panic!("the pad drag must commit exactly one edit");
+    };
+    assert_eq!(*expected, stamp);
+    assert_eq!(
+        commands.as_slice(),
+        &[Command::EditNestedDrumRack {
+            rack,
+            outer_chain: 1,
+            edit: RackEdit::EditMosaic {
+                chain: 0,
+                edit: MosaicEdit::ZoneStackBounds {
+                    index: 0,
+                    keys: [52, 70],
+                    velocities: [0, 127],
+                },
+            },
+        }]
+    );
+    let late = Action::PanelCommands(*expected, commands.clone());
+    test.dispatch(actions);
+
+    let after = test.session().rack_state(rack).unwrap();
+    assert_eq!(test.session().stamp().revision, stamp.revision + 1);
+    assert_eq!(after.chains[0], before.chains[0]);
+    assert_eq!(
+        after.chains[1].instrument.payload.rack().unwrap().chains[1],
+        before.chains[1].instrument.payload.rack().unwrap().chains[1]
+    );
+    let read = |session: &ProjectSession, pad| {
+        session
+            .rack_mosaic_zone_layout_at(rack, Some(1), pad)
+            .unwrap()[0]
+    };
+    assert_eq!(
+        (read(test.session(), 0).root, read(test.session(), 0).keys),
+        (60, [52, 70])
+    );
+    assert_eq!(
+        (read(test.session(), 1).root, read(test.session(), 1).keys),
+        (61, [56, 70])
+    );
+    for (pad, frames) in [(0, 128), (1, 256)] {
+        let sample = test
+            .session()
+            .command_snapshot()
+            .rack_mosaic_zone_sample_at(rack, Some(1), pad, 0)
+            .unwrap()
+            .unwrap();
+        let ndms_instruments::MosaicWaveformSource::Audio(audio) = sample.source else {
+            panic!("Mosaic pad did not select the prepared sample");
+        };
+        assert_eq!(audio.frames.len(), frames);
+    }
+
+    test.dispatch(vec![Action::Undo]);
+    assert_eq!(test.session().rack_state(rack).unwrap(), before);
+    test.dispatch(vec![Action::Redo]);
+    assert_eq!(test.session().rack_state(rack).unwrap(), after);
+
+    for (outer_chain, chain) in [(0, 0), (1, 2)] {
+        let session = test.session();
+        assert!(
+            session
+                .rack_mosaic_zone_layout_at(rack, Some(outer_chain), chain)
+                .is_err()
+        );
+        assert!(
+            session
+                .preview(
+                    session.stamp(),
+                    &[Command::EditNestedDrumRack {
+                        rack,
+                        outer_chain,
+                        edit: RackEdit::EditMosaic {
+                            chain,
+                            edit: MosaicEdit::Zone {
+                                index: 0,
+                                changes: Some(MosaicZoneEdit {
+                                    key_lo: Some(50),
+                                    ..Default::default()
+                                }),
+                            },
+                        },
+                    }]
+                )
+                .is_err()
+        );
+        assert_eq!(session.rack_state(rack).unwrap(), after);
+    }
+
+    test.dispatch(vec![Action::PanelCommands(
+        test.session().stamp(),
+        vec![Command::EditNestedDrumRack {
+            rack,
+            outer_chain: 1,
+            edit: RackEdit::RemoveChain { chain: 0 },
+        }],
+    )]);
+    let (tree, actions) = test.frame(vec![]);
+    assert!(actions.is_empty());
+    assert!(control(&tree, "Dock device editor").is_none());
+    test.dispatch(vec![late]);
+    assert!(test.app.notice.take().unwrap().error);
+    let remaining = test.session().rack_state(rack).unwrap();
+    assert_eq!(
+        remaining.chains[1]
+            .instrument
+            .payload
+            .rack()
+            .unwrap()
+            .chains,
+        vec![before.chains[1].instrument.payload.rack().unwrap().chains[1].clone()]
+    );
 }

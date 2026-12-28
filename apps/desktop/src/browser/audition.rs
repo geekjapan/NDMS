@@ -133,8 +133,7 @@ impl DevicePreview {
         }
     }
 
-    pub(super) fn button(ui: &mut Ui, name: &str, enabled: bool, reason: Option<&str>) -> bool {
-        let enabled = enabled && reason.is_none();
+    pub(super) fn button(ui: &mut Ui, name: &str, enabled: bool) -> bool {
         let label = format!("Preview {name}");
         let response = ui
             .add_enabled(
@@ -143,35 +142,11 @@ impl DevicePreview {
                     .min_size(egui::vec2(Self::BUTTON_WIDTH, 20.0)),
             )
             .on_hover_text(&label)
-            .on_disabled_hover_text(
-                reason.unwrap_or("Preview is unavailable during the current operation."),
-            );
+            .on_disabled_hover_text("Preview is unavailable during the current operation.");
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label.as_str())
         });
-        if let Some(reason) = reason {
-            ui.ctx()
-                .accesskit_node_builder(response.id, |node| node.set_description(reason));
-        }
         project_focus(ui, response).clicked()
-    }
-
-    pub(super) fn checks_preset(kind: DeviceKind, builtin_kind: i32) -> bool {
-        kind == DeviceKind::Midi && builtin_kind == 0
-    }
-
-    pub(super) fn unavailable_reason(patch: &PresetPatch) -> Option<&'static str> {
-        if !Self::checks_preset(patch.kind, patch.builtin_kind) {
-            return None;
-        }
-        let arp = ndms_midi_effects::MidiEffectKind::Arpeggiator;
-        let hold = patch.values.iter().enumerate().find_map(|(index, value)| {
-            arp.param(index)
-                .filter(|param| param.name == "Hold")
-                .and(*value)
-        });
-        hold.is_some_and(|hold| hold > 0.5)
-            .then_some("Preview unavailable. Arp Hold can sustain notes until playback stops.")
     }
 }
 
@@ -470,11 +445,28 @@ fn render_excerpt(patch: PresetPatch, name: &str, cancelled: &AtomicBool) -> Res
     if cancelled.load(Relaxed) {
         return Err("Audition cancelled.".into());
     }
-    if let Some(reason) = DevicePreview::unavailable_reason(&patch) {
-        return Err(reason.into());
-    }
+    let arp = ndms_midi_effects::MidiEffectKind::Arpeggiator;
+    let holds = patch.kind == DeviceKind::Midi
+        && patch.builtin_kind == arp as i32
+        && patch
+            .values
+            .iter()
+            .enumerate()
+            .find(|(index, _)| arp.param(*index).is_some_and(|param| param.name == "Hold"))
+            .and_then(|(_, value)| *value)
+            .is_some_and(|value| value > 0.5);
     let notes = phrase(&patch, name);
-    render(preset_phrase(patch, notes, 120.0, cancelled)?, cancelled)
+    let mut audio = render(preset_phrase(patch, notes, 120.0, cancelled)?, cancelled)?;
+    if holds {
+        // A latched arpeggio can still be playing when its preview reaches the time limit.
+        let fade_frames = (audio.sample_rate as usize * 3 / 10).min(audio.frames.len());
+        for (offset, [left, right]) in audio.frames.iter_mut().rev().take(fade_frames).enumerate() {
+            let gain = offset as f32 / fade_frames as f32;
+            *left *= gain;
+            *right *= gain;
+        }
+    }
+    Ok(audio)
 }
 
 const SAMPLE_RATE: u32 = 48_000;
@@ -554,10 +546,17 @@ fn render_document(excerpt: Excerpt, cancelled: &AtomicBool) -> Result<Audio, St
     if cancelled.load(Relaxed) {
         return Err("Audition cancelled.".into());
     }
-    let renderer = ndms_engine::Renderer::prepare(&excerpt.document, SAMPLE_RATE)
-        .map_err(|error| error.to_string())?;
     let frame_count = (excerpt.duration.as_secs_f64() * f64::from(SAMPLE_RATE)) as usize;
-    render_pcm(renderer, frame_count, cancelled)
+    let mut frames = vec![[0.0; 2]; frame_count];
+    let finished =
+        ndms_engine::Renderer::render_audition(&excerpt.document, SAMPLE_RATE, &mut frames, || {
+            cancelled.load(Relaxed)
+        })
+        .map_err(|error| error.to_string())?;
+    if !finished {
+        return Err("Audition cancelled.".into());
+    }
+    checked_preview_frames(frames)
 }
 
 fn render_pcm(
@@ -577,6 +576,10 @@ fn render_pcm(
             .process_offline(block)
             .map_err(|error| error.to_string())?;
     }
+    checked_preview_frames(frames)
+}
+
+fn checked_preview_frames(frames: Vec<[f32; 2]>) -> Result<Audio, String> {
     if !frames.iter().flatten().all(|sample| sample.is_finite()) {
         return Err("Preview audio contains invalid samples.".into());
     }
@@ -1260,6 +1263,54 @@ mod tests {
                 .iter()
                 .flatten()
                 .any(|sample| sample.abs() > 0.001)
+        );
+    }
+
+    #[test]
+    fn saved_arp_hold_preview_latches_after_key_release_and_honors_cancellation() {
+        let arp = ndms_midi_effects::MidiEffectKind::Arpeggiator;
+        let hold_index = (0..arp.param_count())
+            .find(|&index| arp.param(index).unwrap().name == "Hold")
+            .unwrap();
+        let plan = |hold: f32| {
+            let mut params = ndms_midi_effects::parameter_values(&json!({"kind": 0})).unwrap();
+            params[hold_index] = hold;
+            let preset: Preset = serde_json::from_value(json!({
+                "name": "Arp press and release", "family": "Midi", "kind": 0, "params": params
+            }))
+            .unwrap();
+            Plan::new(
+                rows::Item::Saved(0).preview(&[preset]).unwrap(),
+                Demo::Auto,
+                None,
+            )
+        };
+
+        let cancelled = AtomicBool::new(false);
+        let held = plan(1.0);
+        let excerpt = preset_excerpt(patch(held.preview.clone())).unwrap();
+        assert!(matches!(
+            ndms_engine::Renderer::prepare(&excerpt.document, SAMPLE_RATE),
+            Err(ndms_engine::RenderError::Unsupported { feature, .. })
+                if feature == "unbounded MIDI effect tail"
+        ));
+        let held = held.render(&cancelled).unwrap();
+        let released = plan(0.0).render(&cancelled).unwrap();
+        assert_eq!(held.sample_rate, released.sample_rate);
+        assert_eq!(held.frames.len(), released.frames.len());
+        assert_eq!(held.frames.last(), Some(&[0.0; 2]));
+        let late_peak = |audio: Audio| {
+            audio.frames[76_800..81_600]
+                .iter()
+                .flatten()
+                .map(|sample| sample.abs())
+                .fold(0.0, f32::max)
+        };
+        assert!(late_peak(held) > late_peak(released) + 0.001);
+
+        cancelled.store(true, Relaxed);
+        assert!(
+            matches!(plan(1.0).render(&cancelled), Err(error) if error == "Audition cancelled.")
         );
     }
 

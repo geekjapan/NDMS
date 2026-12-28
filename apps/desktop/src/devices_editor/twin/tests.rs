@@ -53,11 +53,24 @@ fn frame(
         Some(&session.twin_parameters(track).map_err(|e| e.to_string())),
     )
     .unwrap();
+    let modifiers = events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            Event::Key { modifiers, .. } | Event::PointerButton { modifiers, .. } => {
+                Some(*modifiers)
+            }
+            _ => None,
+        })
+        .unwrap_or_default();
+    let focused = !events.contains(&Event::WindowFocused(false));
     let mut commands = Vec::new();
     let output = ctx.run(
         RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 720.0))),
             time: Some(time),
+            modifiers,
+            focused,
             events,
             ..Default::default()
         },
@@ -308,4 +321,342 @@ fn matrix_drag_adds_both_depths_then_edits_only_the_selected_side() {
         session.twin_routes(track, TwinPart::Lower).unwrap(),
         initial
     );
+}
+
+struct Matrix {
+    session: ProjectSession,
+    ctx: Context,
+    width: f32,
+    tick: u32,
+}
+
+impl Matrix {
+    fn new(width: f32) -> Self {
+        let mut session = project();
+        let track = session.track_id(0).unwrap();
+        let commands = [(1, 2, 0.27, -0.38), (2, 6, 0.42, 0.61)].map(
+            |(slot, destination, depth_a, depth_b)| Command::EditTwin {
+                track,
+                edit: TwinEdit::SetRoute {
+                    part: TwinPart::Lower,
+                    slot: Some(slot),
+                    source: 10,
+                    destination,
+                    depth_a,
+                    depth_b,
+                },
+            },
+        );
+        session.apply(session.stamp(), &commands).unwrap();
+        let mut matrix = Self {
+            session,
+            ctx: editor_tests::test_context(),
+            width,
+            tick: 0,
+        };
+        let (first, _) = matrix.draw(vec![]);
+        matrix.click(
+            editor_tests::text_position(&first, "Matrix"),
+            PointerButton::Primary,
+            Modifiers::NONE,
+        );
+        matrix.draw(vec![]);
+        matrix
+    }
+
+    fn draw(&mut self, events: Vec<Event>) -> (Vec<ClippedShape>, Vec<Command>) {
+        self.tick += 1;
+        frame(
+            &self.ctx,
+            &self.session,
+            self.width,
+            f64::from(self.tick) * 0.25,
+            events,
+        )
+    }
+
+    fn position(&mut self, text: &str) -> Pos2 {
+        editor_tests::text_position(&self.draw(vec![]).0, text)
+    }
+
+    fn click(&mut self, pos: Pos2, button: PointerButton, modifiers: Modifiers) -> Vec<Command> {
+        self.draw(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button,
+                pressed: true,
+                modifiers,
+            },
+            Event::PointerButton {
+                pos,
+                button,
+                pressed: false,
+                modifiers,
+            },
+        ])
+        .1
+    }
+
+    fn key(&mut self, key: Key, modifiers: Modifiers) -> Vec<Command> {
+        self.draw(vec![Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }])
+        .1
+    }
+
+    fn open(&mut self, pos: Pos2) {
+        assert!(
+            self.click(pos, PointerButton::Primary, Modifiers::ALT)
+                .is_empty()
+        );
+        assert!(self.draw(vec![]).1.is_empty());
+    }
+
+    fn type_text(&mut self, value: &str) {
+        assert!(self.draw(vec![Event::Text(value.into())]).1.is_empty());
+    }
+
+    fn routes(&self) -> Vec<TwinRoute> {
+        self.session
+            .twin_routes(self.session.track_id(0).unwrap(), TwinPart::Lower)
+            .unwrap()
+    }
+
+    #[track_caller]
+    fn apply_one(&mut self, commands: &[Command]) {
+        assert!(
+            matches!(commands, [Command::EditTwin { .. }]),
+            "{commands:?}"
+        );
+        self.session.apply(self.session.stamp(), commands).unwrap();
+    }
+}
+
+#[test]
+fn matrix_typed_depth_uses_selected_side_and_tab_visits_only_occupied_cells() {
+    let mut matrix = Matrix::new(700.0);
+    let before = matrix.routes();
+    let side_b = matrix.position("B");
+    matrix.click(side_b, PointerButton::Primary, Modifiers::NONE);
+    let cell = matrix.position("-38%");
+    matrix.open(cell);
+    matrix.type_text("−12,6 %");
+    let edits = matrix.key(Key::Tab, Modifiers::NONE);
+    matrix.apply_one(&edits);
+    let first_slot = before
+        .iter()
+        .position(|r| r.source == 10 && r.destination == 2)
+        .unwrap();
+    let second_slot = before
+        .iter()
+        .position(|r| r.source == 10 && r.destination == 6)
+        .unwrap();
+    let mut expected = before.clone();
+    let quantized = (0.5_f32 + -0.13 * 0.5 - 0.5) * 2.0;
+    expected[first_slot].depth_b = quantized;
+    assert_eq!(matrix.routes(), expected);
+
+    matrix.draw(vec![]);
+    matrix.type_text("125");
+    let edits = matrix.key(Key::Tab, Modifiers::SHIFT);
+    matrix.apply_one(&edits);
+    expected[second_slot].depth_b = 1.0;
+    assert_eq!(matrix.routes(), expected);
+
+    matrix.draw(vec![]);
+    matrix.type_text("0");
+    let edits = matrix.key(Key::Enter, Modifiers::NONE);
+    matrix.apply_one(&edits);
+    expected[first_slot].depth_b = 0.0;
+    assert_eq!(matrix.routes(), expected);
+    matrix.session.undo(matrix.session.stamp()).unwrap();
+    expected[first_slot].depth_b = quantized;
+    assert_eq!(matrix.routes(), expected);
+    matrix.session.undo(matrix.session.stamp()).unwrap();
+    expected[second_slot] = before[second_slot];
+    assert_eq!(matrix.routes(), expected);
+    matrix.session.undo(matrix.session.stamp()).unwrap();
+    assert_eq!(matrix.routes(), before);
+}
+
+#[test]
+fn matrix_context_menu_types_and_clears_one_route_with_one_undo_each() {
+    let mut matrix = Matrix::new(230.0);
+    let before = matrix.routes();
+    let slot = before
+        .iter()
+        .find(|r| r.source == 10 && r.destination == 2)
+        .unwrap()
+        .slot;
+    let cell = matrix.position("+27%");
+    assert!(
+        matrix
+            .click(cell, PointerButton::Secondary, Modifiers::NONE)
+            .is_empty()
+    );
+    let type_value = matrix.position("Type value…");
+    assert!(
+        matrix
+            .click(type_value, PointerButton::Primary, Modifiers::NONE)
+            .is_empty()
+    );
+    matrix.draw(vec![]);
+    matrix.type_text("-25%");
+    let edits = matrix.click(
+        egui::pos2(215.0, 660.0),
+        PointerButton::Primary,
+        Modifiers::NONE,
+    );
+    matrix.apply_one(&edits);
+    let mut typed = before.clone();
+    typed.iter_mut().find(|r| r.slot == slot).unwrap().depth_a = -0.25;
+    assert_eq!(matrix.routes(), typed);
+
+    let cell = matrix.position("-25%");
+    assert!(
+        matrix
+            .click(cell, PointerButton::Secondary, Modifiers::NONE)
+            .is_empty()
+    );
+    let clear = matrix.position("Clear");
+    let edits = matrix.click(clear, PointerButton::Primary, Modifiers::NONE);
+    matrix.apply_one(&edits);
+    assert_eq!(
+        matrix.routes(),
+        typed
+            .iter()
+            .copied()
+            .filter(|r| r.slot != slot)
+            .collect::<Vec<_>>()
+    );
+    matrix.session.undo(matrix.session.stamp()).unwrap();
+    assert_eq!(matrix.routes(), typed);
+    matrix.session.undo(matrix.session.stamp()).unwrap();
+    assert_eq!(matrix.routes(), before);
+}
+
+#[test]
+fn matrix_typing_cancels_on_escape_blur_and_stale_session_state() {
+    let mut matrix = Matrix::new(700.0);
+    let initial = matrix.routes();
+    let cell = matrix.position("+27%");
+    matrix.open(cell);
+    matrix.type_text("bogus");
+    assert!(matrix.key(Key::Enter, Modifiers::NONE).is_empty());
+
+    matrix.open(cell);
+    matrix.type_text("100");
+    assert!(matrix.key(Key::Escape, Modifiers::NONE).is_empty());
+    assert!(matrix.key(Key::Enter, Modifiers::NONE).is_empty());
+
+    matrix.open(cell);
+    matrix.type_text("100");
+    assert!(matrix.draw(vec![Event::WindowFocused(false)]).1.is_empty());
+    assert!(matrix.key(Key::Enter, Modifiers::NONE).is_empty());
+    assert_eq!(matrix.routes(), initial);
+
+    matrix.open(cell);
+    matrix.type_text("100");
+    let neighbor = initial
+        .iter()
+        .find(|r| r.source == 10 && r.destination == 6)
+        .unwrap();
+    matrix.apply_one(&[Command::EditTwin {
+        track: matrix.session.track_id(0).unwrap(),
+        edit: TwinEdit::SetRoute {
+            part: TwinPart::Lower,
+            slot: Some(neighbor.slot),
+            source: neighbor.source,
+            destination: neighbor.destination,
+            depth_a: -0.75,
+            depth_b: neighbor.depth_b,
+        },
+    }]);
+    let updated = matrix.routes();
+    assert!(matrix.key(Key::Enter, Modifiers::NONE).is_empty());
+    assert_eq!(matrix.routes(), updated);
+    assert!(matrix.key(Key::Enter, Modifiers::NONE).is_empty());
+
+    let cell = matrix.position("+27%");
+    assert!(
+        matrix
+            .click(cell, PointerButton::Secondary, Modifiers::NONE)
+            .is_empty()
+    );
+    let clear = matrix.position("Clear");
+    matrix.session.undo(matrix.session.stamp()).unwrap();
+    matrix.session.redo(matrix.session.stamp()).unwrap();
+    assert!(
+        matrix
+            .click(clear, PointerButton::Primary, Modifiers::NONE)
+            .is_empty()
+    );
+    assert_eq!(matrix.routes(), updated);
+}
+
+#[test]
+fn matrix_depth_parses_finite_percentages() {
+    assert_eq!(parse_depth("−99,5 %"), Some(-1.0));
+    assert_eq!(parse_depth("75 / 2"), Some(0.38));
+    assert_eq!(parse_depth(" 0 "), Some(0.0));
+    for invalid in ["", "NaN", "inf", "2 ms", "20/0", "20%oops"] {
+        assert_eq!(parse_depth(invalid), None, "{invalid}");
+    }
+}
+
+#[test]
+fn matrix_keyboard_typing_and_double_click_clear_keep_existing_focus_controls() {
+    let mut matrix = Matrix::new(700.0);
+    let initial = matrix.routes();
+    let cell = matrix.position("+27%");
+    assert!(
+        matrix
+            .click(cell, PointerButton::Secondary, Modifiers::NONE)
+            .is_empty()
+    );
+    let type_value = matrix.position("Type value…");
+    assert!(
+        matrix
+            .click(type_value, PointerButton::Primary, Modifiers::NONE)
+            .is_empty()
+    );
+    assert!(crate::focused_text(&matrix.ctx).is_some());
+    matrix.type_text("2x5");
+    assert!(matrix.key(Key::ArrowLeft, Modifiers::NONE).is_empty());
+    assert!(matrix.key(Key::Backspace, Modifiers::NONE).is_empty());
+    matrix.position("25");
+    let edits = matrix.key(Key::Enter, Modifiers::NONE);
+    matrix.apply_one(&edits);
+    assert!(crate::focused_text(&matrix.ctx).is_none());
+    let mut updated = initial.clone();
+    updated
+        .iter_mut()
+        .find(|r| (r.source, r.destination) == (10, 2))
+        .unwrap()
+        .depth_a = 0.25;
+    assert_eq!(matrix.routes(), updated);
+    matrix.session.undo(matrix.session.stamp()).unwrap();
+    assert_eq!(matrix.routes(), initial);
+    let cell = matrix.position("+27%");
+
+    assert!(
+        matrix
+            .click(cell, PointerButton::Primary, Modifiers::NONE)
+            .is_empty()
+    );
+    let edits = matrix.click(cell, PointerButton::Primary, Modifiers::NONE);
+    matrix.apply_one(&edits);
+    assert!(
+        matrix
+            .routes()
+            .iter()
+            .all(|route| (route.source, route.destination) != (10, 2))
+    );
+    matrix.session.undo(matrix.session.stamp()).unwrap();
+    assert_eq!(matrix.routes(), initial);
 }

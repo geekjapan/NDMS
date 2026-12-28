@@ -327,3 +327,176 @@ fn approved_event_watch_discards_stale_work_but_preserves_fresh_input_on_a_trans
 
 #[path = "value_watch.rs"]
 mod value_watch;
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+fn event_watch_dashboard_shows_each_slot_and_stops_an_active_watch() {
+    use egui::accesskit::{Action, ActionRequest, Role};
+
+    let (_root, _, mut session) = fixture(
+        br#"
+        on("beat", () => { throw new Error("synthetic failure"); });
+        on("beat", ({bar}) => {
+            if (bar === 2) nota.set_tempo({bpm: 135});
+            log("remaining");
+        }, {beat: 1, onStop: "keep"});
+        "#,
+    );
+    let stamp = session.stamp();
+    let (mut panel, ctx) = start(&mut session);
+    theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    let frame =
+        |panel: &mut ScriptPanel, session: &mut ProjectSession, click: Option<egui::Event>| {
+            let mut action = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(310.0, 1500.0),
+                    )),
+                    events: click.into_iter().collect(),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        action = panel.show(ui, session, false, None, &Default::default(), None);
+                    });
+                },
+            );
+            if let Some(action) = action {
+                panel.dispatch(action, session, &ctx, ScriptTransport::default());
+            }
+            output
+        };
+    let labels = |output: &egui::FullOutput| {
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| {
+                let egui::Shape::Text(text) = &shape.shape else {
+                    return None;
+                };
+                let bounds = text.galley.rect.translate(text.pos.to_vec2());
+                shape
+                    .clip_rect
+                    .contains_rect(bounds)
+                    .then(|| text.galley.text().to_owned())
+            })
+            .collect::<Vec<_>>()
+    };
+    let check = |panel: &mut ScriptPanel, session: &mut ProjectSession, expected: &[&str]| {
+        let visible = labels(&frame(panel, session, None));
+        for label in expected {
+            assert!(visible.iter().any(|text| text == label), "missing {label}");
+        }
+        visible
+    };
+
+    let visible = check(
+        &mut panel,
+        &mut session,
+        &[
+            "Listens to",
+            "Condition: Any",
+            "Condition: beat = 1",
+            "On stop: Restore",
+            "On stop: Keep",
+        ],
+    );
+    assert_eq!(
+        visible.iter().filter(|text| *text == "Listening").count(),
+        2
+    );
+    let advance = |panel: &mut ScriptPanel, session: &mut ProjectSession, position_beats| {
+        panel.poll_with_transport(
+            session,
+            &ctx,
+            ScriptTransport {
+                playing: true,
+                position_beats,
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+    };
+    advance(&mut panel, &mut session, 0.0);
+    check(&mut panel, &mut session, &["Running", "Queued"]);
+    assert_eq!(
+        poll(&mut panel, &mut session, &ctx, true, 0.0).unwrap(),
+        ["remaining"]
+    );
+    let visible = check(&mut panel, &mut session, &["Consecutive failures: 1 / 3"]);
+    assert!(
+        visible
+            .iter()
+            .any(|text| text.contains("synthetic failure"))
+    );
+    for position in [1.0, 2.0] {
+        assert!(poll(&mut panel, &mut session, &ctx, true, position).is_err());
+    }
+    check(
+        &mut panel,
+        &mut session,
+        &["Disabled", "Consecutive failures: 3 / 3", "Listening"],
+    );
+
+    advance(&mut panel, &mut session, 4.0);
+    let cancellation = panel
+        .watch
+        .as_ref()
+        .unwrap()
+        .listener
+        .cancellation()
+        .clone();
+    let output = frame(&mut panel, &mut session, None);
+    assert!(labels(&output).iter().any(|text| text == "Running"));
+    let stop = output
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes
+        .into_iter()
+        .find(|(_, node)| {
+            node.role() == Role::Button
+                && node.label() == Some("Stop event watch")
+                && !node.is_disabled()
+        })
+        .unwrap()
+        .0;
+    frame(
+        &mut panel,
+        &mut session,
+        Some(egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Click,
+            target: stop,
+            data: None,
+        })),
+    );
+    assert!(cancellation.is_cancelled());
+    assert!(panel.watch.is_none());
+    assert!(
+        poll(&mut panel, &mut session, &ctx, true, 4.0)
+            .unwrap()
+            .is_empty()
+    );
+    let visible = check(&mut panel, &mut session, &["Start event watch"]);
+    assert_eq!(visible.iter().filter(|text| *text == "Off").count(), 2);
+
+    panel.start_event_watch(&session).unwrap();
+    advance(&mut panel, &mut session, 4.0);
+    let pending = &panel.pending.as_ref().unwrap().cancel;
+    assert!(!pending.is_cancelled());
+    let cancellation = pending.clone();
+    panel.suspend_interaction();
+    assert!(cancellation.is_cancelled());
+    assert!(panel.watch.is_none());
+    assert!(
+        poll(&mut panel, &mut session, &ctx, true, 4.0)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
+}

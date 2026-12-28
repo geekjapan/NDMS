@@ -367,8 +367,37 @@ impl Renderer {
             HostedInserts::default(),
             custom,
             StreamConfig::default(),
-            None,
+            prepare::RenderMode::Song(None),
         )
+    }
+
+    /// Fill a fixed preview buffer without waiting for a latched MIDI effect to end.
+    /// Returns false on cancellation. Discard the partial buffer in that case.
+    pub fn render_audition(
+        doc: &ProjectDocument,
+        sample_rate: u32,
+        output: &mut [Frame],
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<bool, RenderError> {
+        if cancelled() {
+            return Ok(false);
+        }
+        let mut renderer = prepare::renderer(
+            doc,
+            sample_rate,
+            BTreeMap::new(),
+            HostedInserts::default(),
+            &CustomPrograms::default(),
+            StreamConfig::default(),
+            prepare::RenderMode::BoundedAudition,
+        )?;
+        for block in output.chunks_mut(128) {
+            if cancelled() {
+                return Ok(false);
+            }
+            renderer.process_offline(block)?;
+        }
+        Ok(true)
     }
 
     /// Prepare an arrangement graph with an explicit sample storage policy.
@@ -387,7 +416,7 @@ impl Renderer {
                 default: policy,
                 overrides: None,
             },
-            None,
+            prepare::RenderMode::Song(None),
         )
     }
 
@@ -462,7 +491,7 @@ impl Renderer {
                 default: fallback,
                 overrides: Some(overrides),
             },
-            warp,
+            prepare::RenderMode::Song(warp),
         )
     }
 
@@ -563,7 +592,7 @@ impl Renderer {
                 default: policy,
                 overrides: None,
             },
-            None,
+            prepare::RenderMode::Song(None),
         )
     }
 

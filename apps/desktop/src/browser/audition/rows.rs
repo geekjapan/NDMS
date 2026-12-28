@@ -28,18 +28,12 @@ impl Item {
                 // Mosaic Init uses the audition source with the instrument's default controls.
                 let reset = factory.kind == DeviceKind::Instrument && factory.builtin_kind == 17;
                 let patch = factory.patch(reset).ok_or(fallback)?;
-                if let Some(reason) = DevicePreview::unavailable_reason(&patch) {
-                    return Err(reason);
-                }
                 Ok(DevicePreview::factory(factory, patch))
             }
             Self::Kit(kit, rhythm) => Ok(DevicePreview::kit(&kit.name, &kit.id, *rhythm)),
             Self::Saved(index) => {
                 let preset = saved.get(*index).ok_or(fallback)?;
                 let patch = preset.audition_patch().ok_or(fallback)?;
-                if let Some(reason) = DevicePreview::unavailable_reason(&patch) {
-                    return Err(reason);
-                }
                 Ok(DevicePreview::preset(preset.name(), patch))
             }
             Self::Unavailable(reason) => Err(reason),

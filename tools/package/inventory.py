@@ -74,14 +74,19 @@ def collect_notices(repo, resources, *, include_desktop_fonts=True):
     return notices
 
 
-def collect(repo, triple, resources, *, font_sources=None):
-    metadata = json.loads(text(
-        "cargo", "metadata", "--format-version=1", "--locked", "--offline", "--filter-platform", triple, cwd=repo
-    ))
+def collect(repo, triple, resources, *, font_sources=None, inferred_rust_sources=None, cargo_config=None):
+    cargo_options = {}
+    config_args = []
+    if cargo_config is not None:
+        config_args = ["--config", cargo_config]
+        cargo_options["env"] = {**os.environ, "CARGO_HOME": str(repo.parent / "cargo-home")}
+    metadata_args = ["cargo", "metadata", "--format-version=1", "--locked", "--offline", *config_args]
+    metadata = json.loads(text(*metadata_args, "--filter-platform", triple, cwd=repo, **cargo_options))
     args = [part for name in PACKAGES for part in ("-p", name)]
     tree = text(
         "cargo", "tree", "--locked", "--offline", "--target", triple,
-        "--edges", "normal,build", "--prefix", "none", "--format", "{p}", *args, cwd=repo
+        "--edges", "normal,build", "--prefix", "none", "--format", "{p}", *args, *config_args,
+        cwd=repo, **cargo_options
     )
     resolved = set()
     for line in tree.splitlines():
@@ -91,6 +96,9 @@ def collect(repo, triple, resources, *, font_sources=None):
         if not package:
             raise ValueError(f"Unrecognized cargo tree package: {line}")
         resolved.add(package.groups())
+    # The target filter can omit host build dependencies shown by cargo tree.
+    if resolved - {(p["name"], p["version"]) for p in metadata["packages"]}:
+        metadata = json.loads(text(*metadata_args, cwd=repo, **cargo_options))
     packages = {}
     for package in metadata["packages"]:
         key = (package["name"], package["version"])
@@ -108,8 +116,17 @@ def collect(repo, triple, resources, *, font_sources=None):
         for group in supplement for entry in group["packages"]
     }
     dependencies = []
+    if cargo_config is not None:
+        vendor = repo.resolve() / Path(cargo_config).parent / "vendor"
     for key in sorted(packages):
         package = packages[key]
+        if cargo_config is not None:
+            manifest_path = Path(package["manifest_path"]).resolve()
+            if package["source"] is None:
+                if not manifest_path.is_relative_to(repo.resolve()):
+                    raise ValueError(f"Local dependency is outside the verified source: {key}")
+            elif manifest_path != vendor / f"{key[0]}-{key[1]}" / "Cargo.toml":
+                raise ValueError(f"Cargo dependency is outside the verified source: {key}")
         local_dispatch = package["source"] is None and package["name"] == "dispatch"
         if local_dispatch:
             manifest = Path("crates/dispatch-main/Cargo.toml")
@@ -117,12 +134,20 @@ def collect(repo, triple, resources, *, font_sources=None):
                 raise ValueError("Unexpected local dispatch source")
         elif package["source"] is None and package["name"] != "plughost-formats-winarm":
             continue
-        record = dependency_files(package, resources)
+        inferred = set()
+        record = dependency_files(package, resources, inferred_rust_sources=inferred)
         if local_dispatch:
             record["local_manifest"] = manifest.as_posix()
-        if not record["notices"] and key in exact_sources:
+        if key in exact_sources and not set(record["notices"]) - inferred:
             group, entry = exact_sources[key]
-            record.update(supplement_notices(package, group, entry, notice_store, resources))
+            pinned = supplement_notices(package, group, entry, notice_store, resources)
+            if pinned:
+                for name in inferred:
+                    (resources / name).unlink()
+                record.update(pinned)
+                inferred.clear()
+        if inferred_rust_sources is not None:
+            inferred_rust_sources.update(inferred)
         dependencies.append(record)
         if font_sources is not None:
             for asset in record["embedded_font_candidates"]:
@@ -143,8 +168,11 @@ def supplement_notices(package, group, entry, store, resources):
     vcs_path = crate / ".cargo_vcs_info.json"
     if not vcs_path.is_file():
         return {}
-    vcs = json.loads(vcs_path.read_bytes())["git"]
-    if vcs.get("dirty") or vcs["sha1"] != group["commit"]:
+    vcs = json.loads(vcs_path.read_bytes())
+    git = vcs["git"]
+    if git.get("dirty") or git["sha1"] != group["commit"]:
+        return {}
+    if "path_in_vcs" in vcs and (Path(vcs["path_in_vcs"]) / "Cargo.toml").as_posix() != entry["manifest"]:
         return {}
     revision = Path(group["repository"]) / group["commit"]
     notices = []
@@ -170,19 +198,20 @@ def supplement_notices(package, group, entry, store, resources):
     }
 
 
-def dependency_files(package, resources):
+def dependency_files(package, resources, *, inferred_rust_sources=None):
     directory = Path(package["manifest_path"]).parent.resolve()
     destination = resources / "notices" / f"{package['name']}-{package['version']}"
     files = {
         path for path in directory.rglob("*")
         if path.is_file() and not path.is_symlink() and NOTICE_NAME.search(path.name)
     }
+    declared_license = None
     license_file = package.get("license_file")
     if license_file:
-        path = (directory / license_file).resolve(strict=True)
-        if not path.is_relative_to(directory) or not path.is_file():
+        declared_license = (directory / license_file).resolve(strict=True)
+        if not declared_license.is_relative_to(directory) or not declared_license.is_file():
             raise ValueError(f"Invalid license file for {package['name']}")
-        files.add(path)
+        files.add(declared_license)
     font_directory = directory / "fonts"
     assets = []
     if font_directory.is_dir():
@@ -198,7 +227,11 @@ def dependency_files(package, resources):
         copied = destination / relative
         copied.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, copied)
-        notices.append(copied.relative_to(resources).as_posix())
+        name = copied.relative_to(resources).as_posix()
+        notices.append(name)
+        # Preserve old package inventories while exposing source files matched by name.
+        if inferred_rust_sources is not None and path != declared_license and path.suffix.lower() == ".rs":
+            inferred_rust_sources.add(name)
     return {
         "name": package["name"],
         "version": package["version"],

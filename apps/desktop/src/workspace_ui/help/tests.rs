@@ -218,15 +218,12 @@ impl eframe::Storage for MemoryStorage {
 fn f1958_whats_new_opens_from_help_and_status_and_acknowledges_the_build() {
     let mut view = DesktopView::new(Language::Japanese, vec2(480.0, 300.0));
     let startup = view.frame(vec![]);
-    assert!(text(&startup, "未リリース").is_none());
+    assert!(text(&startup, "録音と編集").is_none());
     control(&startup, &format!("新着情報 · v{VERSION} · 新着"));
     let (help, notes) = view.open_help_item("ヘルプ", "新着情報");
-    assert!(text(&notes, "未リリース").is_some());
-    assert!(text(
-        &notes,
-        "• 固定版の Nota を Rust に移植。デスクトップと CLI で `.nota` の読み込み、編集、別名保存、復元、音声書き出しに対応。"
-    )
-    .is_some());
+    assert!(text(&notes, "録音と編集").is_some());
+    control(&notes, "録音と編集の操作");
+    assert!(text(&notes, "Recording and editing").is_none());
 
     let close = control(&notes, "閉じる");
     assert_eq!(tree(&notes).focus, close);
@@ -236,7 +233,7 @@ fn f1958_whats_new_opens_from_help_and_status_and_acknowledges_the_build() {
     view.frame(vec![press(Key::Enter)]);
     view.frame(vec![]);
     let closed = view.frame(vec![]);
-    assert!(text(&closed, "未リリース").is_none());
+    assert!(text(&closed, "録音と編集").is_none());
     assert_eq!(tree(&closed).focus, help);
 
     let mut storage = MemoryStorage::default();
@@ -248,12 +245,53 @@ fn f1958_whats_new_opens_from_help_and_status_and_acknowledges_the_build() {
     restarted.frame(vec![access(status, AccessAction::Click)]);
     restarted.frame(vec![]);
     let notes = restarted.frame(vec![]);
-    assert!(text(&notes, "未リリース").is_some());
+    assert!(text(&notes, "録音と編集").is_some());
     restarted.frame(vec![press(Key::Escape)]);
     restarted.frame(vec![]);
     let closed = restarted.frame(vec![]);
-    assert!(text(&closed, "未リリース").is_none());
+    assert!(text(&closed, "録音と編集").is_none());
     assert_eq!(tree(&closed).focus, status);
+}
+
+#[test]
+fn f1958_installed_language_pack_uses_english_notes_when_unavailable() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("fr.json");
+    std::fs::write(
+        &path,
+        r#"{"formatVersion":2,"code":"fr","name":"Français","plural":"one_is_0_1",
+            "strings":{"common.whats_new":"Nouveautés"}}"#,
+    )
+    .unwrap();
+
+    let mut view = DesktopView::new(Language::Japanese, vec2(640.0, 420.0));
+    view.app.settings.current.import_test_translation(&path);
+    view.app.settings.current.show_menu_bar = true;
+    let (_, notes) = view.open_help_item("Help", "Nouveautés");
+    assert!(text(&notes, "Nouveautés").is_some());
+    assert!(text(&notes, "English").is_some());
+    assert!(text(&notes, "Recording and editing").is_some());
+    assert!(text(&notes, "録音と編集").is_none());
+}
+
+#[test]
+fn f1958_regional_japanese_pack_selects_the_bundled_japanese_notes() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("ja-jp.json");
+    std::fs::write(
+        &path,
+        r#"{"formatVersion":2,"code":"ja-jp","name":"日本語","plural":"one_is_1",
+            "strings":{"common.whats_new":"更新情報"}}"#,
+    )
+    .unwrap();
+
+    let mut view = DesktopView::new(Language::English, vec2(640.0, 420.0));
+    view.app.settings.current.import_test_translation(&path);
+    view.app.settings.current.show_menu_bar = true;
+    let (_, notes) = view.open_help_item("Help", "更新情報");
+    assert!(text(&notes, "更新情報").is_some());
+    assert!(text(&notes, "録音と編集").is_some());
+    assert!(text(&notes, "Recording and editing").is_none());
 }
 
 #[test]
@@ -277,7 +315,7 @@ fn f1958_native_close_with_startup_notes_still_quits_a_clean_project() {
             eframe::App::update(&mut view.app, ctx, &mut eframe::Frame::_new_kittest())
         });
         if !close {
-            assert!(text(&output, "Unreleased").is_some());
+            assert!(text(&output, "Recording and editing").is_some());
             assert!(!view.app.exit_approved);
         } else {
             assert!(
@@ -328,7 +366,7 @@ fn f1958_first_launch_waits_for_recovery_then_persists_after_dismissal() {
 
     let recovering = frame(&mut view, vec![]);
     assert!(text(&recovering, "Recover an unsaved project").is_some());
-    assert!(text(&recovering, "Unreleased").is_none());
+    assert!(text(&recovering, "Recording and editing").is_none());
     assert_eq!(
         view.app.settings.current.last_seen_version.as_deref(),
         Some("0.0.1")
@@ -337,7 +375,7 @@ fn f1958_first_launch_waits_for_recovery_then_persists_after_dismissal() {
     let later = control(&recovering, "Later");
     frame(&mut view, vec![access(later, AccessAction::Click)]);
     let notes = frame(&mut view, vec![]);
-    assert!(text(&notes, "Unreleased").is_some());
+    assert!(text(&notes, "Recording and editing").is_some());
     let link = control(&notes, "Device guide");
     let receipt = frame(&mut view, vec![access(link, AccessAction::Click)]);
     assert!(
@@ -364,5 +402,40 @@ fn f1958_first_launch_waits_for_recovery_then_persists_after_dismissal() {
         restarted.app.settings.current.last_seen_version.as_deref(),
         Some(VERSION)
     );
-    assert!(text(&ready, "Unreleased").is_none());
+    assert!(text(&ready, "Recording and editing").is_none());
+}
+
+#[test]
+fn f1964_help_shows_the_check_then_opens_only_the_fixed_release_page() {
+    let mut view = DesktopView::new(Language::Japanese, vec2(1024.0, 780.0));
+    view.app.settings.updates.mock_release_for_test();
+    let (_, pending) = view.open_help_item("ヘルプ", "アップデートを確認…");
+    assert!(view.app.settings.is_open());
+    assert!(text(&pending, "確認中…").is_some());
+    let settings = &mut view.app.settings;
+    settings
+        .updates
+        .finish_check(&view.ctx, &mut settings.current);
+    let result = view.frame(vec![]);
+    assert_eq!(
+        text(&result, "新しいバージョン").unwrap().live(),
+        Some(egui::accesskit::Live::Polite)
+    );
+    let link = control(&result, "新しいバージョン v2.1.0");
+    control(&result, "今すぐ確認");
+    let opened = view.frame_with_platform_output(vec![access(link, AccessAction::Click)]);
+    let [egui::OutputCommand::OpenUrl(url)] = &opened.platform_output.commands[..] else {
+        panic!("expected exactly one release link");
+    };
+    assert_eq!(
+        url.url,
+        "https://github.com/geekjapan/NDMS/releases/tag/v2.1.0"
+    );
+    view.frame(vec![press(Key::Escape)]);
+    assert!(!view.app.settings.is_open());
+    assert!(view.app.settings.current.last_update_check.is_some());
+    view.app
+        .dispatch(Action::OpenUpdates { check: false }, &view.ctx);
+    view.frame(vec![]);
+    control(&view.frame(vec![]), "今すぐ確認");
 }

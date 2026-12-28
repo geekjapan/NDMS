@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import platform
 import plistlib
 import shutil
+from stat import S_IMODE
 import subprocess
 import sys
 import tempfile
@@ -16,7 +18,7 @@ sys.dont_write_bytecode = True
 
 from inventory import collect, collect_notices, release_version, sha256, source
 from native import command, inspect, text, version
-from source_build import ARCHIVE, compile_source, verify_build
+from source_build import ARCHIVE, compile_source, inventory_source, verify_build
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = ROOT / "packaging"
@@ -31,6 +33,11 @@ TARGETS = {
 }
 BUNDLE_ID = "io.github.geekjapan.ndms"
 MANIFEST = "package.json"
+ARTIFACT_CONTENT_CHECKS = {
+    "macos": "read-only mount with strict signature, payload SHA-256 and mode verification",
+    "windows": "7-Zip extraction with executable and payload SHA-256 verification",
+    "linux": "SquashFS extraction with executable and payload SHA-256 verification",
+}
 STAGE_NAMES = {"macos": "NDMS.app", "windows": "NDMS", "linux": "NDMS.AppDir"}
 
 
@@ -47,7 +54,7 @@ def file_names(kind):
     return [binary + suffix for binary in BINARIES]
 
 
-def file_inventory(stage, manifest):
+def file_inventory(stage, manifest=None):
     result = {}
     for path in sorted(stage.rglob("*")):
         if path.is_symlink():
@@ -100,8 +107,17 @@ def stage_package(triple, binaries, stage, *, source_build=None):
         archive, record = source_build
         shutil.copyfile(archive, resources / ARCHIVE)
         source_inventory["binary_build_source"] = record
-        verify_build(ROOT, triple, source_inventory, resources / ARCHIVE, executable_dir, file_names(kind))
-    third_party = collect(ROOT, triple, resources)
+        with tempfile.TemporaryDirectory(prefix="ndms-stage-notices-") as scratch:
+            extracted = Path(scratch) / "source"
+            hashes = {name: sha256(executable_dir / name) for name in file_names(kind)}
+            build = verify_build(ROOT, triple, source_inventory, resources / ARCHIVE, hashes,
+                                 destination=extracted)
+            notice_repo, cargo_options = inventory_source(ROOT, build, extracted)
+            third_party = collect(notice_repo, triple, resources, **cargo_options)
+            bundled_notices = collect_notices(notice_repo, resources)
+    else:
+        third_party = collect(ROOT, triple, resources)
+        bundled_notices = collect_notices(ROOT, resources)
     if sha256(ROOT / "Cargo.lock") != source_inventory["cargo_lock_sha256"]:
         raise ValueError("Cargo.lock changed while collecting dependencies")
     manifest = resources / MANIFEST
@@ -112,7 +128,7 @@ def stage_package(triple, binaries, stage, *, source_build=None):
         "source": source_inventory,
         "dependencies": dependencies,
         "cargo_normal_and_build_dependencies": third_party,
-        **collect_notices(ROOT, resources),
+        **bundled_notices,
         "signing_candidates": [
             (executable_dir / name).relative_to(stage).as_posix() for name in file_names(kind)
         ] + ([stage.name] if kind == "macos" else []),
@@ -123,11 +139,53 @@ def stage_package(triple, binaries, stage, *, source_build=None):
     return verify_package(triple, stage)
 
 
-def verify_package(triple, stage):
+def signed_artifact_option(parser):
+    parser.add_argument("--signed-artifact", nargs=2, metavar=("ARTIFACT_JSON", "SHA256"),
+                        help="verify a signed macOS app using a separately trusted artifact.json digest")
+
+
+def verify_signed_app(triple, stage, document, manifest_digest, signed_artifact):
+    if TARGETS[triple][0] != "macos" or stage.name != STAGE_NAMES["macos"] or stage.is_symlink():
+        raise ValueError("A signed receipt requires a macOS app bundle")
+    path, digest = signed_artifact
+    raw = Path(path).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError("Signed artifact receipt checksum differs from the trusted value")
+    report = json.loads(raw)
+    signing = report["macos_ad_hoc_signing"]
+    if (report["target"] != triple or report["version"] != document["version"]
+            or signing["status"] != "PASS" or signing["pre_sign_manifest_sha256"] != manifest_digest):
+        raise ValueError("Signed artifact receipt differs from the package manifest")
+    files = file_inventory(stage)
+    check_signed_payload(stage, document, manifest_digest, files)
+    if files != signing["signed_files"] or bundle_modes(stage) != signing["signed_modes"]:
+        raise ValueError("App contents or permissions differ from the signed receipt")
+    verify_signatures(stage)
+
+
+def check_signed_payload(stage, document, manifest_digest, files):
+    executable_dir, resources = layout(stage, "macos")
+    before = {**document["files"], (resources / MANIFEST).relative_to(stage).as_posix(): manifest_digest}
+    binaries = {(executable_dir / name).relative_to(stage).as_posix() for name in file_names("macos")}
+    seal = "Contents/_CodeSignature/CodeResources"
+    if (seal in before or not binaries.issubset(before) or files.keys() != before.keys() | {seal}
+            or any(files[name] != digest for name, digest in before.items() if name not in binaries)
+            or (stage / seal).stat().st_size == 0):
+        raise ValueError("Ad-hoc signing changed payload beyond executable signatures and CodeResources")
+
+
+def verify_signatures(stage):
+    executable_dir, _ = layout(stage, "macos")
+    for path in [stage, *(executable_dir / name for name in file_names("macos")[1:])]:
+        command("/usr/bin/codesign", "--verify", "--strict", path)
+
+
+def verify_package(triple, stage, *, signed_artifact=None):
     kind, _ = TARGETS[triple]
     executable_dir, resources = layout(stage, kind)
     manifest = resources / MANIFEST
-    document = json.loads(manifest.read_bytes())
+    raw_manifest = manifest.read_bytes()
+    document = json.loads(raw_manifest)
     if document["schema_version"] != 1 or document["target"] != triple:
         raise ValueError("Package metadata schema or architecture target differs")
     if set(document["dependencies"]) != set(file_names(kind)):
@@ -167,7 +225,9 @@ def verify_package(triple, stage):
         for name in (".DirIcon", f"{BUNDLE_ID}.desktop", "ndms.png"):
             if not (stage / name).is_file():
                 raise ValueError(f"Missing AppDir resource: {name}")
-    if file_inventory(stage, manifest) != document["files"]:
+    if signed_artifact:
+        verify_signed_app(triple, stage, document, hashlib.sha256(raw_manifest).hexdigest(), signed_artifact)
+    elif file_inventory(stage, manifest) != document["files"]:
         raise ValueError("Staged package contents differ from the checksum inventory")
     return document
 
@@ -191,17 +251,60 @@ def smoke_versions(triple, stage, document):
                 raise ValueError(f"{file} version differs: expected {expected}, got {reported!r}")
 
 
-def image_macos(triple, stage, artifact):
-    with tempfile.TemporaryDirectory(prefix="dmg-", dir=artifact.parent) as mount:
-        command("/usr/bin/hdiutil", "create", "-srcfolder", stage.parent, "-volname", "NDMS",
-                "-format", "UDZO", artifact)
-        command("/usr/bin/hdiutil", "verify", artifact)
-        command("/usr/bin/hdiutil", "attach", artifact, "-mountpoint", mount,
-                "-readonly", "-nobrowse", "-noautoopen")
+def bundle_modes(stage):
+    return {path.relative_to(stage).as_posix(): S_IMODE(path.stat().st_mode)
+            for path in (stage, *stage.rglob("*"))}
+
+
+def image_macos(triple, stage, artifact, document):
+    executable_dir, resources = layout(stage, "macos")
+    executables = [(executable_dir / name).relative_to(stage) for name in file_names("macos")]
+    manifest = (resources / MANIFEST).relative_to(stage).as_posix()
+    seal = "Contents/_CodeSignature/CodeResources"
+    seal_dir = "Contents/_CodeSignature"
+    # The sealed manifest still records the exact pre-sign build outputs.
+    manifest_digest = sha256(stage / manifest)
+    before_modes = bundle_modes(stage)
+    codesign = "/usr/bin/codesign"
+    hdiutil = "/usr/bin/hdiutil"
+    with tempfile.TemporaryDirectory(prefix="dmg-", dir=artifact.parent) as temp:
+        work = Path(temp)
+        signed = work / "payload" / stage.name
+        shutil.copytree(stage, signed, symlinks=True)
+        if verify_package(triple, signed) != document:
+            raise ValueError("Package metadata changed before ad-hoc signing")
+        for path in [*(signed / name for name in executables[1:]), signed]:
+            command(codesign, "--force", "--sign", "-", "--timestamp=none", path)
+
+        signed_files = file_inventory(signed)
+        signed_modes = bundle_modes(signed)
+        check_signed_payload(signed, document, manifest_digest, signed_files)
+        payload_modes = {name: mode for name, mode in signed_modes.items() if name not in (seal, seal_dir)}
+        if payload_modes != before_modes:
+            raise ValueError("Ad-hoc signing changed package metadata or permissions")
+
+        mount = work / "mount"
+        mount.mkdir()
+        command(hdiutil, "create", "-srcfolder", signed.parent, "-volname", "NDMS", "-format", "UDZO", artifact)
+        command(hdiutil, "verify", artifact)
+        command(hdiutil, "attach", artifact, "-mountpoint", mount, "-readonly", "-nobrowse", "-noautoopen")
         try:
-            verify_package(triple, Path(mount) / stage.name)
+            mounted = mount / stage.name
+            if (mounted.is_symlink() or file_inventory(mounted) != signed_files
+                    or bundle_modes(mounted) != signed_modes):
+                raise ValueError("Mounted app differs from the signed payload inventory or permissions")
+            for name in executables:
+                if inspect(mounted / name, TARGETS[triple]) != document["dependencies"][name.name]:
+                    raise ValueError(f"Native dependency inventory changed: {name.name}")
+            verify_signatures(mounted)
         finally:
-            command("/usr/bin/hdiutil", "detach", mount)
+            command(hdiutil, "detach", mount)
+    return {
+        "status": "PASS",
+        "pre_sign_manifest_sha256": manifest_digest,
+        "signed_modes": signed_modes,
+        "signed_files": signed_files,
+    }
 
 
 def appimage_architecture(path):
@@ -214,10 +317,19 @@ def appimage_architecture(path):
 
 def container(triple, stage, artifact, runtime, document):
     kind, arch = TARGETS[triple]
-    receipt = {"artifact": artifact.name, "target": triple, "version": document["version"]}
+    _, resources = layout(stage, kind)
+    manifest_digest = sha256(resources / MANIFEST)
+
+    def check_extracted(extracted):
+        _, installed_resources = layout(extracted, kind)
+        if sha256(installed_resources / MANIFEST) != manifest_digest:
+            raise ValueError("Extracted package manifest differs from the staged package")
+        verify_package(triple, extracted)
+
+    receipt = {"artifact": artifact.name, "target": triple, "version": document["version"],
+               "manifest_sha256": manifest_digest, "contents_check": ARTIFACT_CONTENT_CHECKS[kind]}
     if kind == "macos":
-        image_macos(triple, stage, artifact)
-        receipt["contents_check"] = "read-only mount with executable and payload SHA-256 verification"
+        receipt["macos_ad_hoc_signing"] = image_macos(triple, stage, artifact, document)
     elif kind == "windows":
         define = "/D" if os.name == "nt" else "-D"
         command("makensis", f"{define}VERSION={document['version']}", f"{define}OUTPUT={artifact}",
@@ -227,8 +339,7 @@ def container(triple, stage, artifact, runtime, document):
             command("7z", "x", "-y", f"-o{extracted}", artifact)
             if (extracted / "$INSTDIR").is_dir():
                 extracted = extracted / "$INSTDIR"
-            verify_package(triple, extracted)
-        receipt["contents_check"] = "7-Zip extraction with executable and payload SHA-256 verification"
+            check_extracted(extracted)
     else:
         if runtime is None or not runtime.is_file():
             raise ValueError("AppImage requires --appimage-runtime pointing to a local type-2 runtime")
@@ -242,9 +353,8 @@ def container(triple, stage, artifact, runtime, document):
         with tempfile.TemporaryDirectory(prefix="appimage-", dir=artifact.parent) as scratch:
             extracted = Path(scratch) / "payload"
             command("unsquashfs", "-o", str(runtime.stat().st_size), "-d", extracted, artifact)
-            verify_package(triple, extracted)
+            check_extracted(extracted)
         receipt["appimage_runtime"] = {"file": runtime.name, "sha256": sha256(runtime), "notice_review": "REQUIRED"}
-        receipt["contents_check"] = "SquashFS extraction with executable and payload SHA-256 verification"
     if not artifact.is_file() or artifact.stat().st_size == 0:
         raise ValueError(f"Missing distribution artifact: {artifact}")
     receipt["sha256"] = sha256(artifact)
@@ -294,6 +404,7 @@ def main():
         operation.add_argument("target", choices=TARGETS)
         if name == "verify":
             operation.add_argument("stage", type=Path)
+            signed_artifact_option(operation)
             operation.add_argument("--smoke", action="store_true", help="execute only CLI and desktop --version")
         else:
             operation.add_argument("--from-source", action="store_true",
@@ -308,14 +419,15 @@ def main():
         parser.error("Specify either a binary directory or --from-source")
     try:
         if args.operation == "verify":
-            document = verify_package(args.target, args.stage)
+            document = verify_package(args.target, args.stage, signed_artifact=args.signed_artifact)
             if args.smoke:
                 smoke_versions(args.target, args.stage, document)
                 print("PASS native headless --version")
-            print(f"PASS contents: {document['version']} {args.target} ({len(document['files'])} files)")
+            count = len(document["files"]) + int(bool(args.signed_artifact))
+            print(f"PASS contents: {document['version']} {args.target} ({count} files excluding package.json)")
         else:
             assemble(args)
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print(f"ndms package: {error}", file=sys.stderr)
         return 1
     return 0

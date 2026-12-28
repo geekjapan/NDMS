@@ -189,6 +189,7 @@ fn gamepad_learn_and_map_work_without_midi_and_settings_names_the_mapped_control
                             },
                             Some(&workspace.session),
                             workspace.selected_track(),
+                            app.recording.capturing(),
                         );
                     });
                 }

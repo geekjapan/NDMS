@@ -43,6 +43,10 @@ pub(crate) struct ProjectView {
     pub sample_infos: std::collections::BTreeMap<u32, crate::sample_info::SampleSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shared_versions: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) can_annotate_versions: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) draft_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shared_appearance: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

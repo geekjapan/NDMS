@@ -1194,6 +1194,7 @@ impl BrowserState {
                 &self.library,
                 |path| folders::matches(&self.preferences, path, query),
                 |entry| self.sample_matches(entry, &terms),
+                (!self.index.filtered()).then_some(terms.as_slice()),
             )
         } else if self.preferences.favorites_only
             || self.files.roots.is_empty()
@@ -1228,7 +1229,10 @@ impl BrowserState {
             );
         }
         results::count(ui, count_rect, entries.len(), "Matching files and folders");
-        let count = entries.iter().filter(|row| row.file.is_some()).count();
+        let count = entries
+            .iter()
+            .filter(|row| row.file.is_some() || row.other.is_some())
+            .count();
         let prefix = if self.scans.is_empty() {
             ""
         } else {
@@ -1378,6 +1382,51 @@ impl BrowserState {
         let show_rows = |ui: &mut Ui, rows: std::ops::Range<usize>| {
             for index in rows {
                 let row = &entries[index];
+                if let Some(file) = row.other {
+                    ui.horizontal(|ui| {
+                        let width = ui.available_width();
+                        let metadata = width >= 170.0;
+                        let name_width = if metadata {
+                            width - 98.0 - 2.0 * ui.spacing().item_spacing.x
+                        } else {
+                            width
+                        };
+                        ui.add_sized(
+                            [name_width.max(1.0), row_height],
+                            egui::Label::new(theme::secondary(file.name.as_str()))
+                                .selectable(false)
+                                .truncate(),
+                        );
+                        if metadata {
+                            let extension = row
+                                .path
+                                .extension()
+                                .and_then(|ext| ext.to_str())
+                                .unwrap_or("");
+                            ui.add_sized(
+                                [32.0, row_height],
+                                egui::Label::new(theme::secondary(extension))
+                                    .selectable(false)
+                                    .truncate(),
+                            );
+                            let bytes = file.bytes;
+                            let size = if bytes < 1024 {
+                                format!("{bytes} B")
+                            } else if bytes < 1024 * 1024 {
+                                format!("{:.1} KiB", bytes as f64 / 1024.0)
+                            } else {
+                                format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+                            };
+                            ui.add_sized(
+                                [66.0, row_height],
+                                egui::Label::new(theme::secondary(size))
+                                    .selectable(false)
+                                    .truncate(),
+                            );
+                        }
+                    });
+                    continue;
+                }
                 let kit_sound = kit_samples::Sound::find(row.path);
                 ui.push_id(row.path, |ui| {
                     ui.horizontal(|ui| {
@@ -2537,7 +2586,7 @@ impl BrowserState {
             match receiver.try_recv() {
                 Ok(Ok(Scan {
                     mut files,
-                    mut other_files,
+                    other_files,
                     directories,
                     unreadable,
                 })) => {
@@ -2546,7 +2595,7 @@ impl BrowserState {
                     self.scanned_directories.insert(root.clone(), directories);
                     self.library.retain(|entry| !entry.path.starts_with(&root));
                     self.library.append(&mut files);
-                    self.library.append(&mut other_files);
+                    self.files.replace_other_files(&root, other_files);
                     self.library.sort_by(|a, b| a.path.cmp(&b.path));
                     self.library.dedup_by(|a, b| a.path == b.path);
                     if unreadable > 0 {
@@ -2557,6 +2606,7 @@ impl BrowserState {
                     }
                 }
                 Ok(Err(error)) => {
+                    self.files.replace_other_files(&root, BTreeMap::new());
                     if self.preferences.roots.contains(&root) {
                         self.folders.unavailable.insert(root);
                     }
@@ -3536,7 +3586,7 @@ mod tests {
                     Entry::new(first, String::new()),
                     Entry::new(latest.clone(), String::new()),
                 ]),
-                other_files: vec![],
+                other_files: BTreeMap::new(),
                 directories: vec![folder, root],
                 unreadable: 0,
             }))
@@ -3779,7 +3829,13 @@ mod tests {
         fs::write(root.join("Root.wav"), []).unwrap();
         let file = drums.join("Snare.wav");
         fs::write(&file, []).unwrap();
-        fs::write(drums.join("Readme.txt"), b"synthetic").unwrap();
+        let other = drums.join("Readme.txt");
+        fs::write(&other, b"synthetic").unwrap();
+        fs::write(drums.join(".Hidden.wav"), []).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&other, drums.join("Linked.txt")).unwrap();
+        let second = temp.join("Second");
+        fs::create_dir(&second).unwrap();
         let outside = temp.join("Outside");
         fs::create_dir(&outside).unwrap();
         fs::write(outside.join("Forbidden.wav"), []).unwrap();
@@ -3794,12 +3850,21 @@ mod tests {
         desktop.show_inspector = false;
         desktop.workspace = Some(crate::Workspace::new(ProjectDocument::new(), &ctx, false));
         desktop.browser.approve_folder(&ctx, &root).unwrap();
+        desktop.browser.approve_folder(&ctx, &second).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while !desktop.browser.scans.is_empty() {
             desktop.poll_panels(&ctx);
             assert!(Instant::now() < deadline, "timed out scanning samples");
             std::thread::sleep(Duration::from_millis(1));
         }
+
+        desktop.browser.preferences.favorites.push(other.clone());
+        desktop.browser.preferences.favorites_only = true;
+        desktop.browser.query = "readme".into();
+        let output = desktop_frame(&ctx, &mut desktop, vec![]);
+        assert!(label_position(&output, "Readme.txt").is_none());
+        desktop.browser.query.clear();
+        desktop.browser.preferences.favorites_only = false;
 
         let key = |key, modifiers| egui::Event::Key {
             key,
@@ -3834,7 +3899,48 @@ mod tests {
         assert!(label_position(&output, "Snare.wav").is_some());
         assert!(label_position(&output, "Readme.txt").is_some());
         assert!(label_position(&output, "▸ Empty").is_some());
+        assert!(label_position(&output, "txt").is_some());
+        assert!(label_position(&output, "9 B").is_some());
+        desktop.browser.query = "READme".into();
+        let filtered = desktop_frame(&ctx, &mut desktop, vec![]);
+        assert!(label_position(&filtered, "Readme.txt").is_some());
+        assert!(label_position(&filtered, "Snare.wav").is_none());
+        desktop.browser.query.clear();
+        desktop_frame(&ctx, &mut desktop, vec![]);
+        assert!(label_position(&output, ".Hidden.wav").is_none());
+        assert!(label_position(&output, "Linked.txt").is_none());
+        let pos = label_position(&output, "Readme.txt").unwrap();
+        let secondary = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: plain,
+        };
+        desktop_frame(
+            &ctx,
+            &mut desktop,
+            vec![egui::Event::PointerMoved(pos), secondary(true)],
+        );
+        let output = desktop_frame(&ctx, &mut desktop, vec![secondary(false)]);
+        assert!(label_position(&output, "Copy path").is_none());
+        assert!(!egui::Popup::is_any_open(&ctx));
+        desktop_frame(&ctx, &mut desktop, vec![pointer_button(pos, true)]);
+        let drag_pos = pos + vec2(24.0, 8.0);
+        desktop_frame(
+            &ctx,
+            &mut desktop,
+            vec![egui::Event::PointerMoved(drag_pos)],
+        );
+        assert!(egui::DragAndDrop::payload::<BrowserAudio>(&ctx).is_none());
+        assert!(egui::DragAndDrop::payload::<BrowserMidi>(&ctx).is_none());
+        desktop_frame(&ctx, &mut desktop, vec![pointer_button(drag_pos, false)]);
         click_label(&ctx, &mut desktop, "Readme.txt");
+        desktop_frame(&ctx, &mut desktop, vec![key(egui::Key::Enter, plain)]);
+        desktop_frame(&ctx, &mut desktop, vec![key(egui::Key::Space, plain)]);
+        assert!(desktop.browser.midi_open.is_none());
+        assert!(desktop.browser.requests.iter().all(|request| {
+            !matches!(request, Request::Prepare { .. } | Request::RevealFile(_))
+        }));
         assert!(desktop.browser.selected.is_none());
         desktop_frame(&ctx, &mut desktop, vec![key(egui::Key::ArrowDown, plain)]);
         desktop_frame(&ctx, &mut desktop, vec![key(egui::Key::ArrowDown, plain)]);
@@ -3916,6 +4022,15 @@ mod tests {
             request,
             Request::Prepare { source, from_library: true, intent: Intent::Audition } if source == &file
         )));
+        for _ in 0..2 {
+            desktop_frame(&ctx, &mut desktop, vec![key(egui::Key::ArrowUp, command)]);
+        }
+        assert!(desktop.browser.files.location.is_none());
+        let roots = desktop_frame(&ctx, &mut desktop, vec![]);
+        assert!(label_position(&roots, "▸ Collection").is_some());
+        assert!(label_position(&roots, "▸ Second").is_some());
+        assert!(label_position(&roots, "▸ Outside").is_none());
+        assert!(label_position(&roots, "Readme.txt").is_none());
     }
 
     #[test]

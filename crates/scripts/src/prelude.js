@@ -69,7 +69,7 @@
     }
     return freeze(returns);
   };
-  for (const name of ['list_themes', 'get_theme', 'list_user_tools', 'read_user_tool', 'read_custom_device', 'get_track_meter', 'get_master_meter', 'get_engine_info', 'get_cpu_load', 'list_audio_inputs', 'list_midi_outputs',
+  for (const name of ['list_themes', 'get_theme', 'list_user_tools', 'read_user_tool', 'read_custom_device', 'get_plugin_state', 'get_track_meter', 'get_master_meter', 'get_engine_info', 'get_cpu_load', 'list_audio_inputs', 'list_midi_outputs',
     'list_system_fonts', 'list_user_presets', 'list_ai_models', 'list_plugins', 'find_plugin', 'list_downloads',
     'list_midi_devices', 'list_controllers', 'list_controller_profiles', 'get_midi_mappings', 'get_midi_activity', 'get_controller_focus']) {
     if (reads.some(([operation]) => operation === name)) {

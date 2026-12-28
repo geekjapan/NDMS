@@ -32,16 +32,20 @@ ndms-scripts = { path = "../../crates/scripts" }
 ndms-session = { path = "../../crates/session" }
 ndms-storage = { path = "../../crates/storage" }
 ndms-transport = { path = "../../crates/transport" }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 png = "0.18"
 qrcode = { version = "=0.15.0", default-features = false }
 roxmltree = "0.21"
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 unicode-normalization = "0.1"
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSString"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSMenu", "NSMenuItem", "NSScreen"] }
 
 [target.'cfg(unix)'.dependencies]

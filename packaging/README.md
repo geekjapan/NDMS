@@ -13,7 +13,7 @@ cargo build --release --locked --target TARGET -p ndms-cli -p ndms-desktop -p nd
 
 | 配布物 | ターゲット | 組み立てツール |
 | --- | --- | --- |
-| macOS アプリと DMG | `aarch64-apple-darwin`、`x86_64-apple-darwin` | macOS の `hdiutil`、`lipo`、`otool` |
+| macOS アプリと DMG | `aarch64-apple-darwin`、`x86_64-apple-darwin` | macOS の `hdiutil`、`codesign`、`lipo`、`otool` |
 | Windows セットアップ | `x86_64-pc-windows-msvc`、`aarch64-pc-windows-msvc` | NSIS の `makensis`、LLVM の `llvm-objdump`、7-Zip の `7z` |
 | Linux AppImage | `x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu` | GNU Binutils の `readelf`、`appimagetool`（`file` が必要）、SquashFS の `unsquashfs`、対象 CPU 用のローカル type-2 ランタイム |
 
@@ -30,7 +30,26 @@ python3 -B tools/package/package.py build --from-source aarch64-apple-darwin "$s
 
 アーカイブは `package.json` と同じ場所に入る。`source.binary_build_source` にコミット、コンパイラと Cargo の版、出力先を除く Cargo の引数、アーカイブと実行ファイル 5 本の SHA-256 を記録する。既存のバイナリを渡して組み立てた場合、この欄は `UNVERIFIED` になる。
 
-この記録で確認できるのはローカルのビルドと同梱ソースの対応まで。環境変数や Cargo の設定、コンパイララッパーなどのビルド環境全体は記録しない。Cargo レジストリの依存ソースや OS の SDK はアーカイブに含まれない。依存の配布条件、第三者が検証できる署名、公開した配布物と更新先は別途確認する。
+方式 `cargo-release-from-archive-v2` では、`Cargo.lock` にある全ターゲットの crates.io の配布ファイルを、ローカルの Cargo キャッシュから `.ndms-crates/` に収録する。作成時と展開時に SHA-256 を照合する。不足や不一致があれば中止する。ビルドでは専用の空の `CARGO_HOME` と同梱ソースを使う。AWS-LC をシステムのライブラリに切り替える設定は解除しておく。
+
+受け取ったソースから再ビルドする場合は、新しい一時ディレクトリにアーカイブを展開する。展開先やその祖先の `.cargo/config` か `.cargo/config.toml` による依存の差し替えを防ぐため、これらのファイルがあれば準備を中止する。作成側の `--from-source` にも同じ制限がある。Windows は短い展開先と長いパスに対応した環境を用意する。
+
+展開先のルートで、空の専用ディレクトリを `CARGO_HOME` に指定して実行する。次は macOS と Linux の例。
+
+```sh
+export CARGO_HOME="$(mktemp -d)"
+python3 -B tools/package/source_crates.py
+```
+
+この操作で `.ndms-offline/vendor/` と Cargo の設定ファイルができる。次に `source.binary_build_source.command` の配列を引数順に実行する。上の Mac の例では次のとおり。
+
+```sh
+cargo build --release --offline --locked --target aarch64-apple-darwin \
+  -p ndms-cli -p ndms-desktop -p ndms-plugin-host -p ndms-script-host \
+  --config .ndms-offline/config.toml
+```
+
+旧方式の `v1` で同梱したのは Git のソースのみ。SDK、コンパイラと OS の開発ライブラリは両方式とも別途必要になる。記録からビルド環境全体や再ビルドした実行ファイルの完全一致は保証できない。依存の配布条件、第三者が検証できる署名、公開した配布物と更新先は別途確認する。
 
 ## 組み立てと確認
 
@@ -40,7 +59,18 @@ python3 tools/package/package.py build aarch64-apple-darwin target/aarch64-apple
 python3 tools/package/package.py verify aarch64-apple-darwin "$scratch/macos-arm64/NDMS.app" --smoke
 ```
 
-`stage` は検査済みのファイル配置を作る。`build` は配布物と `artifact.json` も作る。macOS の DMG はチェックサムを検証し、一時マウントからアプリの全ファイルと実行ファイルを再検査する。`--smoke` は同じ OS と CPU 上で CLI とデスクトップの `--version` を実行する。macOS のアプリにはバンドル ID とマイク使用目的を設定し、3 本の子プロセスをデスクトップと同じ `Contents/MacOS` に置く。
+`stage` は検査済みのファイル配置を作る。`build` は配布物と `artifact.json` も作る。`--smoke` は同じ OS と CPU 上で CLI とデスクトップの `--version` を実行する。macOS のアプリにはバンドル ID とマイク使用目的を設定し、CLI と 3 本の子プロセスをデスクトップと同じ `Contents/MacOS` に置く。
+
+macOS の `build` は検査済みのアプリを複製し、補助実行ファイル 4 本、アプリ本体の順にコピーだけをアドホック署名する。作成した DMG のチェックサムを検証して読み取り専用でマウントし、署名、全ファイルの SHA-256、権限、実行ファイルの依存関係を照合する。署名後のファイル一覧は `artifact.json` の `macos_ad_hoc_signing.signed_files` に記録する。Developer ID による署名と Apple の公証は含まない。
+
+同梱の `package.json` は署名前の目録を保持する。上の `verify` とローカル更新には出力先に残った署名前の `NDMS.app` を使える。DMG から直接検査するには、読み取り専用でマウントしたアプリと、別途信頼できる経路で得た `artifact.json` の SHA-256 を指定する。署名による変更を許すのは 5 本の実行ファイルと追加された `CodeResources` だけで、これらも署名後の目録と一致する必要がある。
+
+```sh
+python3 -B tools/package/package.py verify aarch64-apple-darwin "$mounted_app" \
+  --signed-artifact "$receipt" "$receipt_sha256" --smoke
+```
+
+以下の `check_project.py` と `check_distribution.py` も、署名済みアプリを指定するときは末尾に同じ `--signed-artifact "$receipt" "$receipt_sha256"` を加える。両ツールは `package.json` の SHA-256 も照合する。ローカル更新用の `update.py` は署名前の配置に限る。
 
 Windows の例は PowerShell で実行する。新規ユーザー向けのセットアップを組み立て、7-Zip で一時フォルダーに展開して内容を確認する。セットアップは現在のユーザーのローカルアプリ領域にインストールし、既存ファイルがあると中止する。インストール動作は実機で確認する。[7-Zip の対応形式](https://www.7-zip.org/)
 
@@ -71,6 +101,24 @@ python3 -B tools/package/check_project.py aarch64-apple-darwin "$stage" "$manife
 マニフェスト、収録ファイル、依存、CLI とデスクトップの版を照合してから、作業先に v39 の基準曲をコピーする。CLI でトラック名を変えて別名保存を 2 回行い、親の版を別の場所に復元する。原本のファイルのハッシュ、履歴の親子関係、各版を開き直した結果、基準音との最大絶対差を確認する。各回とも 48 kHz で 8,192 フレームを出力する。処理単位は原本で 128、最新版で 64、復元版で 512 フレーム。非有限値と 10⁻⁶ を超える差を拒否する。
 
 成功時は JSON を出力し、曲と音声を作業先に残す。`first_cli_render_seconds` は最初の CLI 呼び出しから出力の確認までの時間。デスクトップの起動、実機での再生・録音は別に測る。
+
+## 6 対象の検証記録を照合する
+
+`python3 -B tools/package/check_rollup.py` で [操作 300 件](../docs/verification/operations.md) と [機能 293 件](../docs/verification/features.md) を数え直す。引数なしでは配布物の記録はすべて未提出になる。検証した対象ごとに、保存した記録と、その取得時に別途確認した SHA-256 を組にして指定する。
+
+```sh
+python3 -B tools/package/check_rollup.py \
+  --artifact "$output/artifact.json" "$artifact_receipt_sha256" \
+  --distribution "$qa/distribution.json" "$distribution_receipt_sha256" \
+  --project "$qa/project.json" "$project_receipt_sha256" \
+  --device "$qa/device.json" "$device_receipt_sha256"
+```
+
+- `--artifact` には `build` が出力した記録を指定し、同じディレクトリに DMG、セットアップまたは AppImage を置く。
+- `--distribution` には `check_distribution.py`、`--project` には `check_project.py` の標準出力をそのまま保存して渡す。
+- `--device` には実機で確認した環境、各操作の結果と根拠を記す。Linux では起動した Nix の出力ディレクトリを名前ごと記録の隣へコピーする。`nix_launch` に出力名と、対象・版・ソースコミット・実行ファイル 5 本の SHA-256 を記した JSON を指定する。必要な項目と形式は `--help` で確認できる。未実施は `NOT RUN`、理由を明記して省いた試験は `SKIP` として扱う。
+
+引数は対象ごとに繰り返せる。終了コード 1 は不整合、2 は不足、0 は 6 対象の証拠が揃ったことを示す。配布の可否は、台帳に残る差異、告知や対応ソースの確認、実機の記録を含めて別に判断する。出力にはローカルパスや機器の情報が含まれるため、公開用には必要な結果だけを抜き出す。
 
 ## ローカル更新と切り戻しを試す
 
@@ -122,7 +170,7 @@ nix-shell packaging/nix/shell.nix -I nixpkgs=/path/to/pinned/nixpkgs
 
 `package.json` に対象、版、実行ファイルの依存、ソースのコミットと作業差分の有無、Cargo.lock と各ファイルの SHA-256 を記録する。対象の Cargo 通常依存とビルド依存、取得済み告知、組み込みフォント候補を記録し、Signalsmith Stretch と Linear の MIT 告知を同梱する。既存のバイナリを使う場合はビルド来歴と対応ソースの提供を確認する。告知ファイルがない依存や AppImage ランタイムの告知も出荷前に確認する。
 
-ステージまたは展開済みの配布物は、記録済みの `package.json` の SHA-256 と、組み立て時のソースチェックアウトを指定して照合する。ステージのディレクトリ名には、対象に応じて `NDMS.app`、`NDMS`、`NDMS.AppDir` を使う。Cargo の依存ソースと対象形式の検査ツールをローカルに用意する。
+ステージまたは展開済みの配布物は、記録済みの `package.json` の SHA-256 と、組み立て時のソースチェックアウトを指定して照合する。ステージのディレクトリ名には、対象に応じて `NDMS.app`、`NDMS`、`NDMS.AppDir` を使う。対象形式の検査ツールをローカルに用意する。ソース同梱方式の v2 では依存一覧と告知も検証済みのアーカイブから再計算する。それ以外ではローカルの Cargo 依存ソースが必要になる。
 
 ```sh
 python3 -B tools/package/check_distribution.py aarch64-apple-darwin "$stage" "$manifest_sha256" "$source_checkout"

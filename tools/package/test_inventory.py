@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from inventory import collect, collect_notices, release_version, sha256, supplement_notices
+from inventory import collect, collect_notices, dependency_files, release_version, sha256, supplement_notices
 
 
 class ReleaseVersionTest(unittest.TestCase):
@@ -55,6 +55,27 @@ class LocalDependencyTest(unittest.TestCase):
                 original = root / "crates/mcp/resources/skills" / Path(path).name
                 self.assertEqual(sha256(Path(out) / path), sha256(original))
 
+    def test_cross_target_keeps_only_resolved_host_build_dependencies(self):
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as out:
+            crate = Path(out) / "host-tool"
+            crate.mkdir()
+            (crate / "LICENSE").write_text("test notice")
+            tool = {
+                "name": "host-tool", "version": "1.0.0", "source": "registry",
+                "license": "MIT", "license_file": None, "repository": None,
+                "manifest_path": str(crate / "Cargo.toml"),
+            }
+            empty = json.dumps({"packages": []})
+            tree = "host-tool v1.0.0"
+            all_packages = json.dumps({"packages": [tool, {**tool, "name": "other-platform"}]})
+            with patch("inventory.text", side_effect=[empty, tree, all_packages]):
+                [record] = collect(root, "aarch64-pc-windows-msvc", Path(out))
+                self.assertEqual(record["name"], "host-tool")
+            with patch("inventory.text", side_effect=[empty, tree, empty]):
+                with self.assertRaisesRegex(ValueError, "Missing Cargo package metadata"):
+                    collect(root, "aarch64-pc-windows-msvc", Path(out))
+
     def test_only_the_pinned_local_dispatch_uses_the_ndms_notice(self):
         root = Path(__file__).resolve().parents[2]
         manifest = "crates/dispatch-main/Cargo.toml"
@@ -81,6 +102,23 @@ class LocalDependencyTest(unittest.TestCase):
             self.assertNotIn("local_manifest", external)
             self.assertEqual(external["notices"], [])
             self.assertEqual(external["notice_review"], "NO NOTICE FILE IN CARGO SOURCE")
+
+    def test_cargo_declared_license_can_have_an_unconventional_filename(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            crate = root / "crate"
+            crate.mkdir()
+            (crate / "copying.rs").write_text("Declared license fixture")
+            (crate / "license.rs").write_text("pub fn run() {}")
+            package = {
+                "name": "fixture", "version": "1.0.0", "license": None, "repository": None,
+                "source": "registry+fixture", "manifest_path": str(crate / "Cargo.toml"),
+                "license_file": "copying.rs",
+            }
+            inferred_rust_sources = set()
+            record = dependency_files(package, root / "resources", inferred_rust_sources=inferred_rust_sources)
+            self.assertIn("notices/fixture-1.0.0/copying.rs", record["notices"])
+            self.assertEqual(inferred_rust_sources, {"notices/fixture-1.0.0/license.rs"})
 
     def test_windows_arm_host_carries_upstream_licenses(self):
         root = Path(__file__).resolve().parents[2]
@@ -110,7 +148,8 @@ class SupplementNoticesTest(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         root = Path(scratch.name)
-        self.store = root / "store"
+        self.repo = root
+        self.store = root / "packaging/cargo-notices"
         self.resources = root / "resources"
         crate = root / "crate"
         crate.mkdir()
@@ -140,6 +179,31 @@ class SupplementNoticesTest(unittest.TestCase):
         result = self.copy()
         self.assertEqual((self.resources / result["notices"][0]).read_bytes(), self.notice.read_bytes())
         self.assertEqual(result["upstream_notice_source"]["commit"], self.revision)
+
+    def test_pinned_notice_replaces_name_matched_source_file(self):
+        self.vcs_path.write_text(json.dumps({
+            "git": {"sha1": self.revision}, "path_in_vcs": "example",
+        }))
+        (self.vcs_path.parent / "copying.rs").write_text("pub trait Copying {}")
+        self.package.update(name="fixture", version="1.0.0", license="MIT")
+        self.group["packages"] = [
+            {"manifest": "example/Cargo.toml", "name": "fixture", "version": "1.0.0"},
+        ]
+        (self.store / "index.json").write_text(json.dumps([self.group]))
+
+        with patch("inventory.text", side_effect=[json.dumps({"packages": [self.package]}), "fixture v1.0.0"]):
+            [record] = collect(self.repo, "aarch64-apple-darwin", self.resources)
+        [notice] = record["notices"]
+        self.assertEqual((self.resources / notice).read_bytes(), b"License fixture")
+        self.assertEqual(record["upstream_notice_source"]["cargo_manifest"], "example/Cargo.toml")
+        self.assertFalse((self.resources / "notices/fixture-1.0.0/copying.rs").exists())
+
+    def test_skips_mismatched_vcs_path_even_at_exact_revision(self):
+        self.vcs_path.write_text(json.dumps({
+            "git": {"sha1": self.revision}, "path_in_vcs": "other",
+        }))
+        self.assertEqual(self.copy(), {})
+        self.assertFalse(self.resources.exists())
 
     def test_skips_mismatched_revision(self):
         self.vcs_path.write_text(json.dumps({"git": {"sha1": "b" * 40}}))

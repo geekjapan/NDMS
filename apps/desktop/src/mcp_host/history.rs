@@ -75,28 +75,10 @@ impl Reviews {
             } else {
                 ndms_history::read_history(root).ok()
             };
-            let max_format = ProjectDocument::new().original_version();
             let versions = index
-                .iter()
-                .flat_map(|index| {
-                    let versions: Vec<_> = index
-                        .versions
-                        .iter()
-                        .filter_map(|version| {
-                            summary(index, version, max_format)
-                                .map(|entry| (version.id.as_str(), entry))
-                        })
-                        .collect();
-                    let mut changes = index.summarize_versions(
-                        root,
-                        versions.iter().rev().map(|(id, _)| *id),
-                        max_format,
-                    );
-                    versions.into_iter().map(move |(id, version)| {
-                        version.with_changes(changes.remove(id).map(public_changes))
-                    })
-                })
-                .collect();
+                .as_ref()
+                .map_or_else(Vec::new, |index| shared_versions(index, root))
+                .into();
             self.source = Some(Source {
                 path: root.to_owned(),
                 generation: stamp.generation,
@@ -138,11 +120,28 @@ impl Reviews {
 }
 
 #[cfg(unix)]
-fn bundle_identity(root: &Path) -> Option<(u64, u64)> {
+pub(crate) fn bundle_identity(root: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
 
     let metadata = std::fs::symlink_metadata(root).ok()?;
     metadata.is_dir().then(|| (metadata.dev(), metadata.ino()))
+}
+
+pub(crate) fn shared_versions(index: &HistoryIndex, root: &Path) -> Vec<ProjectVersion> {
+    let max_format = ProjectDocument::new().original_version();
+    let versions: Vec<_> = index
+        .versions
+        .iter()
+        .filter_map(|version| {
+            summary(index, version, max_format).map(|entry| (version.id.as_str(), entry))
+        })
+        .collect();
+    let mut changes =
+        index.summarize_versions(root, versions.iter().rev().map(|(id, _)| *id), max_format);
+    versions
+        .into_iter()
+        .map(|(id, version)| version.with_changes(changes.remove(id).map(public_changes)))
+        .collect()
 }
 
 fn summary(index: &HistoryIndex, version: &Version, max_format: u32) -> Option<ProjectVersion> {
@@ -205,6 +204,11 @@ fn version_summary(
 }
 
 impl Desktop {
+    pub(crate) fn invalidate_history_views(&mut self) {
+        self.mcp.host.history.source = None;
+        self.browser.history.invalidate();
+    }
+
     pub(super) fn review_mcp_history(&mut self, ctx: &Context) -> bool {
         let Some(request) = self.mcp.host.history.pending.take() else {
             return false;
@@ -426,7 +430,7 @@ impl Desktop {
                 let update = annotate();
                 let updated = update.map_err(|_| HostRequestError::Failed)?;
                 let receipt = version_summary(path, &updated, &version_id)?;
-                self.mcp.host.history.source = None;
+                self.invalidate_history_views();
                 self.status("Updated version annotation");
                 return Ok((receipt, stamp));
             }

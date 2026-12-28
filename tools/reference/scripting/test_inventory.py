@@ -20,7 +20,8 @@ class InventoryTest(unittest.TestCase):
         self.source.mkdir(parents=True)
         (self.source / "sample_info").mkdir()
         for file in ("prelude.js", "wire.rs", "worker.rs", "theme.rs", "live.rs", "source_reads.rs", "factory_kits.rs", "mosaic.rs",
-                     "plugin_edits.rs", "factory_presets.rs", "sample_info/library.rs", "sample_info/import.rs"):
+                     "plugin_edits.rs", "factory_presets.rs", "project_history.rs", "tool_draft.rs",
+                     "sample_info/library.rs", "sample_info/import.rs"):
             shutil.copyfile(ROOT / "crates/scripts/src" / file, self.source / file)
 
     def test_current_conditional_registrations(self):
@@ -43,6 +44,10 @@ class InventoryTest(unittest.TestCase):
         for name in ("add_drum_kit_track", "add_rhythm_kit_track", "load_drum_kit"):
             self.assertEqual(inventory[name]["kind"], "change")
             self.assertEqual(inventory[name]["requires"], "local run with factory kits")
+        for name in ("draft_user_tool", "draft_tool_patch"):
+            self.assertEqual(inventory[name]["kind"], "change")
+            self.assertIn("owner review", inventory[name]["requires"])
+            self.assertNotIn(name, advertised)
         for name in ("add_plugin_effect", "add_plugin_instrument", "set_track_instrument_plugin"):
             self.assertEqual(inventory[name]["kind"], "change")
             self.assertIn("project edit permission", inventory[name]["requires"])
@@ -51,6 +56,9 @@ class InventoryTest(unittest.TestCase):
             self.assertEqual(inventory[name]["kind"], "change")
             self.assertIn("explicit script permission", inventory[name]["requires"])
             self.assertNotIn(name, advertised)
+        self.assertEqual(inventory["annotate_version"]["kind"], "change")
+        self.assertIn("owner confirmation", inventory["annotate_version"]["requires"])
+        self.assertNotIn("annotate_version", advertised)
         self.assertEqual(inventory["load_mosaic_preset"], {
             "kind": "change", "source": "crates/scripts/src/mosaic.rs",
             "requires": "local run with factory Mosaic presets",
@@ -95,6 +103,10 @@ class InventoryTest(unittest.TestCase):
             ("worker.rs", "state.borrow().plugin_catalog.enables(name)", "true"),
             ("worker.rs", "!plugin_edits.iter().any", "plugin_edits.iter().any"),
             ("factory_presets.rs", '"apply_user_preset"', '"replacement"'),
+            ("project_history.rs", '"annotate_version"', '"replacement"'),
+            ("worker.rs", "can_annotate.then_some", "true.then_some"),
+            ("worker.rs", "!can_annotate && name", "false && name"),
+            ("worker.rs", "tool_id.is_none() && state.borrow().project.can_annotate_versions", "true"),
             ("worker.rs", "user_preset_edits.then_some", "true.then_some"),
             ("worker.rs", "!user_preset_edits && name", "false && name"),
             ("worker.rs", "if tool_id.is_none() && state.borrow().local_run {", "if true {"),

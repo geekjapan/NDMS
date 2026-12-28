@@ -157,6 +157,48 @@ fn repitch_preserves_marker_placement_in_a_trimmed_tempo_mapped_clip() {
 }
 
 #[test]
+fn implicit_warp_end_plays_from_the_saved_start_to_the_last_marker() {
+    let tempo = TempoMap::constant(60.0).unwrap();
+    let mut frames = vec![[0.0; 2]; 1000];
+    frames[250] = [1.0, 0.0];
+    frames[750] = [0.0, 1.0];
+    let audio = source(1000, frames);
+    let mut shape = json!({
+        "warpEnabled": 1,
+        "warpMode": 5,
+        "warpPlayStart": 0.125,
+        "warpMarkers": [{"src":0,"beat":0},{"src":1000,"beat":1}]
+    });
+    for authored_end in [None, Some(0.0)] {
+        if let Some(end) = authored_end {
+            shape["warpPlayEnd"] = json!(end);
+        }
+        let clip = Clip::prepare(&shape, Arc::clone(&audio), 1000, &tempo, true).unwrap();
+        assert_eq!(clip.end_frame(), 875);
+        let mut output = vec![[0.0; 2]; 1000];
+        clip.mix(&mut output, 0..1000);
+        assert_eq!(output[125], [1.0, 0.0]);
+        assert_eq!(output[625], [0.0, 1.0]);
+        assert!(output[875..].iter().all(|frame| *frame == [0.0; 2]));
+    }
+}
+
+#[test]
+fn implicit_warp_tail_keeps_a_playable_window_near_its_endpoint() {
+    let tempo = TempoMap::constant(120.0).unwrap();
+    let shape = json!({
+        "warpEnabled": 1,
+        "warpMode": 5,
+        "warpPlayStart": 0.75,
+        "warpPlayEnd": 0.0,
+        "warpMarkers": [{"src":0,"beat":0},{"src":48000,"beat":0.750001}]
+    });
+    let audio = source(48_000, vec![[0.25; 2]; 48_000]);
+    let clip = Clip::prepare(&shape, audio, 48_000, &tempo, true).unwrap();
+    assert_eq!(clip.end_frame(), 2);
+}
+
+#[test]
 fn malformed_markers_unknown_modes_and_unbounded_caches_are_rejected() {
     let tempo = TempoMap::constant(60.0).unwrap();
     let audio = source(1000, vec![[0.0; 2]; 1000]);
