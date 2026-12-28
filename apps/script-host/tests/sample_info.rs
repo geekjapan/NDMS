@@ -1056,6 +1056,64 @@ fn chamber_impulse_response_uses_staged_device_order_and_one_undo() {
 }
 
 #[test]
+fn chamber_impulse_response_keeps_the_approved_four_channels() {
+    let host = host();
+    let cancel = Cancellation::default();
+    let mut session = ProjectSession::new(document(json!([
+        {"type":0,"devices":[{"builtinKind":20}]}
+    ])));
+    let manifest = session.document().manifest().clone();
+    let source = r#"
+        tool({can:'change',run() {
+            const trackId = nota.get_overview().tracks[0].id;
+            const {path} = nota.search_samples({}).samples[0];
+            return nota.load_device_file({trackId,deviceIndex:0,path});
+        }});
+    "#;
+    host.approve(Fingerprint::of(source).unwrap());
+    let run = host
+        .prepare(&session, source, json!({}))
+        .unwrap()
+        .with_shared_samples(shared_catalog(), || true)
+        .unwrap()
+        .with_sample_import("ndms-sample:a1".into(), None, || {
+            let left = pcm_audio(2, 48_000, 64, &[16_384, -8192]);
+            let right = pcm_audio(2, 48_000, 64, &[-24_576, 32_767]);
+            Ok(PreparedAudio::stage_chamber_ir(
+                left.audio().clone(),
+                4,
+                Some(right.audio().clone()),
+            )
+            .unwrap())
+        })
+        .unwrap();
+    let edit = host.execute(run, &cancel).unwrap();
+    let committed = host.commit(&mut session, edit, &cancel).unwrap();
+    assert_eq!(committed.result, true);
+    let row = &session.document().manifest()["tracks"][0]["devices"][0];
+    let state = session
+        .document()
+        .resolve_bundle_file(row["state"].as_str().unwrap())
+        .unwrap();
+    let bytes = fs::read(state).unwrap();
+    assert_eq!(row["params"][6], 1.0);
+    assert_eq!(u32::from_le_bytes(bytes[28..32].try_into().unwrap()), 4);
+    assert_eq!(
+        bytes[36..52]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
+            .collect::<Vec<_>>(),
+        [0.5, -0.25, -0.75, 32767.0 / 32768.0],
+    );
+    session.undo(committed.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &manifest);
+    assert!(!session.can_undo());
+}
+
+#[test]
 fn chamber_impulse_response_rejects_invalid_or_unapproved_calls_atomically() {
     let host = host();
     let cancel = Cancellation::default();

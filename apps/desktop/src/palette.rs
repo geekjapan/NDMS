@@ -9,7 +9,7 @@ use ndms_session::{ClipId, DeviceKind, Stamp, TrackId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::editor::Editor;
+use crate::editor::{Editor, EnvelopeCommand, EnvelopeContext, EnvelopeTarget};
 use crate::record::RecordingAction;
 use crate::scripting::PaletteTool;
 use crate::settings::Shortcut;
@@ -22,6 +22,7 @@ pub(crate) use devices::{Insert, UndoNotice};
 pub(crate) struct Palette {
     generation: u64,
     target: Option<(Stamp, ClipId)>,
+    envelope_target: Option<EnvelopeTarget>,
     query: String,
     index: usize,
     selected_tool: Option<PaletteTool>,
@@ -225,6 +226,7 @@ pub(crate) enum PaletteCommand {
     ShowScripts,
     GraphicsSettings,
     ImportCustomDevice,
+    Envelope(EnvelopeCommand),
 }
 
 enum ResultItem<'a> {
@@ -433,7 +435,8 @@ impl Desktop {
                         workspace.selected_track(),
                     ),
                 });
-            self.palette = Some(Palette::new(workspace, target, modular));
+            let envelope = self.envelope_context().map(|context| context.target);
+            self.palette = Some(Palette::new(workspace, target, modular, envelope));
         }
         ctx.request_repaint();
     }
@@ -567,6 +570,24 @@ impl Desktop {
                 shortcut: String::new(),
             },
         ];
+        let envelope = self.envelope_context().filter(|context| {
+            self.palette
+                .as_ref()
+                .and_then(|palette| palette.envelope_target)
+                == Some(context.target)
+        });
+        let envelope_commands =
+            EnvelopeCommand::ALL.map(|(command, name, aliases)| ResultItem::Command {
+                command: PaletteCommand::Envelope(command),
+                category: tr("Audio envelope"),
+                name: tr(name),
+                aliases,
+                enabled: can_edit && envelope.is_some_and(|context| context.can(command)),
+                shortcut: self
+                    .settings
+                    .current
+                    .label(ctx, Shortcut::envelope(command)),
+            });
         let palette = self.palette.as_mut().expect("checked open palette");
         if workspace.session.stamp().generation != palette.generation {
             self.toggle_palette(ctx);
@@ -602,7 +623,7 @@ impl Desktop {
                     &tools,
                     can_edit.then_some(workspace),
                     can_insert.then_some((plugins.as_slice(), user_presets.as_slice())),
-                    commands,
+                    commands.into_iter().chain(envelope_commands),
                     &mut self.palette_usage,
                 )
             }
@@ -717,6 +738,50 @@ impl Desktop {
         ctx.request_repaint();
     }
 
+    fn envelope_context(&self) -> Option<EnvelopeContext> {
+        let workspace = self.workspace.as_ref()?;
+        if !self.editor_visible && !workspace.editor.is_floating() {
+            return None;
+        }
+        let current = match self.view {
+            crate::View::Arrangement => {
+                let selection = workspace.arrangement.selection?;
+                workspace.session.clip_id(
+                    selection.track,
+                    ndms_session::ClipKind::Audio,
+                    selection.clip?,
+                )?
+            }
+            crate::View::Session => {
+                let (track, scene) = self.studio.selected_clip_slot(&workspace.session)?;
+                workspace.session.session_clip_id(track, scene)?
+            }
+            _ => return None,
+        };
+        workspace
+            .editor
+            .envelope_context(workspace.session.stamp())
+            .filter(|context| context.target.clip == current)
+    }
+
+    pub(crate) fn open_envelope_command(
+        &mut self,
+        target: EnvelopeTarget,
+        command: EnvelopeCommand,
+        ctx: &Context,
+    ) {
+        if self.palette_available()
+            && !self.recording.busy()
+            && self
+                .envelope_context()
+                .is_some_and(|context| context.target == target && context.can(command))
+            && let Some(workspace) = &mut self.workspace
+        {
+            workspace.editor.queue_envelope_command(target, command);
+            ctx.request_repaint();
+        }
+    }
+
     pub(crate) fn open_palette_transform(
         &mut self,
         stamp: Stamp,
@@ -749,10 +814,12 @@ impl Palette {
         workspace: &Workspace,
         device_target: devices::Target,
         modular: Option<ModularTarget>,
+        envelope_target: Option<EnvelopeTarget>,
     ) -> Self {
         Self {
             generation: workspace.session.stamp().generation,
             target: palette_target(workspace),
+            envelope_target,
             query: String::new(),
             index: 0,
             selected_tool: None,
@@ -766,13 +833,13 @@ impl Palette {
         }
     }
 
-    fn search<const N: usize>(
+    fn search<'a>(
         &mut self,
         ui: &mut Ui,
-        tools: &[PaletteTool],
-        workspace: Option<&Workspace>,
-        device_entries: Option<(&[devices::Entry], &[devices::Entry])>,
-        commands: [ResultItem<'_>; N],
+        tools: &'a [PaletteTool],
+        workspace: Option<&'a Workspace>,
+        device_entries: Option<(&'a [devices::Entry], &'a [devices::Entry])>,
+        commands: impl Iterator<Item = ResultItem<'a>>,
         usage: &mut Usage,
     ) -> Option<Action> {
         let (up, down, enter, enter_press, apply_mode, mode, tab) = ui.input_mut(|input| {
@@ -905,11 +972,7 @@ impl Palette {
                         target,
                     }),
             )
-            .chain(
-                commands
-                    .into_iter()
-                    .filter(|item| workspace.is_some() || item.enabled()),
-            )
+            .chain(commands.filter(|item| workspace.is_some() || item.enabled()))
             .chain(tracks)
             .chain(nodes)
             .chain(devices);
@@ -1133,6 +1196,9 @@ impl Palette {
             ResultItem::Command { command, .. } => {
                 usage.record(UsageKey::Command(*command), true);
                 Some(match command {
+                    PaletteCommand::Envelope(command) => {
+                        Action::AudioEnvelopeCommand(self.envelope_target?, *command)
+                    }
                     PaletteCommand::TapTempo => Action::TapTempo(ui.input(|input| input.time)),
                     PaletteCommand::RetryTake => Action::Recording(RecordingAction::RetryTake),
                     PaletteCommand::ToggleAutomationMode => Action::ToggleAutomationMode,

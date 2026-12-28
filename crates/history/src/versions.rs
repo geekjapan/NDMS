@@ -10,7 +10,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use chrono::{SecondsFormat, Utc};
-use ndms_project::ProjectDocument;
+use ndms_project::{MAX_CUSTOM_SAMPLE_BYTES, ProjectDocument};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -30,6 +30,7 @@ const MAX_OBJECT: u64 = 64 * 1024 * 1024;
 const MAX_COMPRESSED: u64 = MAX_OBJECT + 1024 * 1024;
 const MAX_SNAPSHOT: u64 = 256 * 1024 * 1024;
 const MAX_SCRIPT: u64 = 16 * 1024 * 1024;
+const MAX_CUSTOM_SAMPLE_WAV: u64 = MAX_CUSTOM_SAMPLE_BYTES as u64 + 44;
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -675,6 +676,7 @@ fn verify_unversioned_assets(
     manifest: &Value,
     validation: AssetValidation,
 ) -> Result<(), HistoryError> {
+    let mut verified_samples = HashSet::new();
     for (field, prefix) in [
         ("items", "scripting/"),
         ("devices", "custom/"),
@@ -702,11 +704,11 @@ fn verify_unversioned_assets(
                 },
                 reason,
             };
-            if !path.strip_prefix(prefix).is_some_and(portable_name) {
+            let Some(name) = path.strip_prefix(prefix).filter(|name| portable_name(name)) else {
                 return Err(failure(
                     "the manifest does not reference a valid bundle file",
                 ));
-            }
+            };
             let file = io::file_if_present(root, Path::new(path))?
                 .ok_or_else(|| failure("the current bundle does not contain the file"))?;
             if field == "items" {
@@ -726,6 +728,31 @@ fn verify_unversioned_assets(
                 if !hash.eq_ignore_ascii_case(expected) {
                     return Err(failure(
                         "the file no longer matches the historical script fingerprint",
+                    ));
+                }
+            } else if field == "samples" {
+                let expected = fingerprint
+                    .as_str()
+                    .filter(|hash| hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit()))
+                    .filter(|hash| name.strip_suffix(".wav") == Some(*hash))
+                    .ok_or_else(|| failure("the filename does not match the sample fingerprint"))?;
+                if !verified_samples.insert(expected) {
+                    continue;
+                }
+                let path = root.join(path);
+                let size = file.metadata().map_err(|e| io::io_at(&path, e))?.len();
+                if size > MAX_CUSTOM_SAMPLE_WAV {
+                    return Err(HistoryError::SizeLimit(path));
+                }
+                let mut hash = Sha256::new();
+                let read = std::io::copy(&mut file.take(MAX_CUSTOM_SAMPLE_WAV + 1), &mut hash)
+                    .map_err(|e| io::io_at(&path, e))?;
+                if read > MAX_CUSTOM_SAMPLE_WAV {
+                    return Err(HistoryError::SizeLimit(path));
+                }
+                if !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(expected) {
+                    return Err(failure(
+                        "the file no longer matches the historical sample fingerprint",
                     ));
                 }
             }

@@ -4,8 +4,6 @@ use std::sync::mpsc::TrySendError;
 use std::task::Poll;
 use std::time::Instant;
 
-use ndms_plugins::PluginState;
-
 use super::*;
 
 #[derive(Clone)]
@@ -75,7 +73,10 @@ impl crate::devices_editor::DeviceEditor {
         let Some(editor) = &mut self.plugins.editor else {
             return Ok(false);
         };
-        if !editor.target.matches(session, &self.plugins.binaries) {
+        if !editor
+            .target
+            .matches(session, &self.plugins.binaries, &self.plugins.rack_approved)
+        {
             return Err("The plug-in editor belongs to an earlier device state.".into());
         }
         if editor.phase == Phase::CaptureFailed {
@@ -111,9 +112,11 @@ impl crate::devices_editor::DeviceEditor {
             );
             return Poll::Ready(Err(error));
         };
-        let Some(session) =
-            session.filter(|session| editor.target.matches(session, &self.plugins.binaries))
-        else {
+        let Some(session) = session.filter(|session| {
+            editor
+                .target
+                .matches(session, &self.plugins.binaries, &self.plugins.rack_approved)
+        }) else {
             return Poll::Ready(Err(
                 "The project changed or cannot be edited during this save.".into(),
             ));
@@ -129,21 +132,13 @@ impl crate::devices_editor::DeviceEditor {
                 };
                 let target = &mut editor.target;
                 let previous = session.stamp();
-                let stamp = DeviceEditorEdit::HostedState {
-                    command: Command::SetHostedPluginState {
-                        device: target.device,
-                        expected_state: target.reference.clone(),
-                        bytes: snapshot.state.as_bytes().to_vec(),
-                    },
-                    plugin: target.plugin,
-                    changed,
-                }
-                .apply(session)
-                .map_err(|error| error.to_string())?;
-                let (_, value) = session
-                    .hosted_device(target.track, target.device, target.plugin)
+                let stamp = target
+                    .state_edit(snapshot.state.as_bytes().to_vec(), changed)
+                    .apply(session)
+                    .map_err(|error| error.to_string())?;
+                target.saved = target
+                    .current_state(session)
                     .ok_or("The plug-in device disappeared during save.")?;
-                target.reference = state_reference(value)?;
                 editor.snapshot = Some(snapshot);
                 Ok(stamp != previous)
             })),
@@ -167,7 +162,11 @@ impl crate::devices_editor::DeviceEditor {
             return;
         }
         if capture.reopen
-            && session.is_some_and(|session| editor.target.matches(session, &self.plugins.binaries))
+            && session.is_some_and(|session| {
+                editor
+                    .target
+                    .matches(session, &self.plugins.binaries, &self.plugins.rack_approved)
+            })
             && editor.request.try_send(HostCommand::Reopen).is_ok()
         {
             editor.phase = Phase::Opening;

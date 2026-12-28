@@ -351,6 +351,18 @@ impl Renderer {
         emit_meter: impl FnMut(crate::NodeId, u64, &[Frame]),
         emit_session: impl crate::SessionObserver,
     ) -> Result<(), RenderError> {
+        self.process_device_with_track_monitor(output, cue, emit_meter, emit_session, None)
+    }
+
+    /// Replace the selected raw track spans before inserts and routing.
+    pub fn process_device_with_track_monitor(
+        &mut self,
+        output: &mut [Frame],
+        cue: Option<&mut [Frame]>,
+        emit_meter: impl FnMut(crate::NodeId, u64, &[Frame]),
+        emit_session: impl crate::SessionObserver,
+        monitor: Option<&mut crate::MonitorSource<'_>>,
+    ) -> Result<(), RenderError> {
         if cue.as_ref().is_some_and(|cue| cue.len() != output.len()) {
             return Err(RenderError::InvalidSetting(
                 "invalid simulated device output".into(),
@@ -362,7 +374,7 @@ impl Renderer {
             (|_, _, _| {}, emit_meter),
             emit_session,
             false,
-            (None, false),
+            (monitor, false),
         );
         self.check_fault()
     }

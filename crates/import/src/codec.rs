@@ -48,6 +48,88 @@ pub struct DecodedAudio {
     pub metadata: AudioMetadata,
 }
 
+/// Chamber's first input pair (LL/LR), plus its right input pair (RL/RR) when present.
+pub struct DecodedChamberIr {
+    pub audio: Audio,
+    pub right_input: Option<Audio>,
+    pub metadata: AudioMetadata,
+}
+
+/// Decode a bounded Chamber source while retaining its four convolution paths in file order.
+pub fn decode_chamber_ir(
+    file: File,
+    max_frames: usize,
+    cancelled: impl Fn() -> bool,
+) -> Result<DecodedChamberIr, ImportError> {
+    let blocks = AudioBlocks::open_channels(file, true)?;
+    let mut metadata = blocks.metadata();
+    if metadata.channels != 4 {
+        let decoded = decode_blocks(blocks, max_frames, cancelled)?;
+        return Ok(DecodedChamberIr {
+            audio: decoded.audio,
+            right_input: None,
+            metadata: decoded.metadata,
+        });
+    }
+    // Four-channel PCM consumes twice as much memory as a stereo source.
+    let max_frames = max_frames / 2;
+    if metadata
+        .frames
+        .is_some_and(|frames| frames > max_frames as u64)
+    {
+        return Err(ImportError::TooLarge);
+    }
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    let mut append = |frames: &[[f32; 4]]| {
+        if cancelled() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+        }
+        if frames.len() > max_frames - left.len() {
+            return Err(ImportError::TooLarge);
+        }
+        left.try_reserve(frames.len())
+            .map_err(|_| ImportError::TooLarge)?;
+        right
+            .try_reserve(frames.len())
+            .map_err(|_| ImportError::TooLarge)?;
+        for &[ll, lr, rl, rr] in frames {
+            if ![ll, lr, rl, rr].iter().all(|sample| sample.is_finite()) {
+                return Err(ImportError::InvalidAudio("non-finite sample"));
+            }
+            left.push([ll, lr]);
+            right.push([rl, rr]);
+        }
+        Ok(())
+    };
+    let count = match blocks.source {
+        BlockSource::Wav(mut reader) => {
+            let mut block = vec![[0.0; 4]; reader.len().min(8192)];
+            let mut offset = 0;
+            while offset < reader.len() {
+                let count = reader.read_quad_frames(offset, &mut block)?;
+                append(&block[..count])?;
+                offset += count;
+            }
+            offset as u64
+        }
+        BlockSource::Compressed(stream) => {
+            stream.read_samples_up_to(u64::MAX, |samples| append(samples.as_chunks::<4>().0))?
+        }
+        BlockSource::Aiff(_) => unreachable!("AIFF sources currently have at most two channels"),
+    };
+    metadata.frames = Some(count);
+    let audio = |frames| Audio {
+        sample_rate: metadata.sample_rate,
+        frames,
+    };
+    Ok(DecodedChamberIr {
+        audio: audio(left),
+        right_input: Some(audio(right)),
+        metadata,
+    })
+}
+
 /// Decode content-detected WAV, AIFF, FLAC or MP3 to stereo float frames and the original channel count.
 pub fn decode(path: &Path) -> Result<(Audio, u16), ImportError> {
     decode_file(open_file(path)?)
@@ -57,6 +139,78 @@ pub fn decode(path: &Path) -> Result<(Audio, u16), ImportError> {
 pub fn decode_file(file: File) -> Result<(Audio, u16), ImportError> {
     let decoded = decode_file_with_metadata(file)?;
     Ok((decoded.audio, decoded.metadata.channels))
+}
+
+/// Decode the first `max_seconds` of mono or stereo WAV, AIFF, FLAC or MP3 as mono float32 WAV.
+/// Reject a prefix whose PCM payload exceeds `max_pcm_bytes` (excluding the RIFF header).
+pub fn decode_mono_wav_prefix(
+    file: File,
+    max_seconds: usize,
+    max_pcm_bytes: usize,
+) -> Result<Vec<u8>, ImportError> {
+    const HEADER_BYTES: usize = 44;
+    let blocks = AudioBlocks::open(file)?;
+    let metadata = blocks.metadata();
+    let sample_rate = metadata.sample_rate;
+    if !(8_000..=384_000).contains(&sample_rate) {
+        return Err(ImportError::Unsupported(
+            "expected a sample rate of 8–384 kHz",
+        ));
+    }
+    let max_frames = max_seconds.saturating_mul(sample_rate as usize) as u64;
+    if max_frames < 2 {
+        return Err(ImportError::InvalidAudio(
+            "expected at least two audio frames",
+        ));
+    }
+    let max_pcm_bytes = max_pcm_bytes
+        .min((u32::MAX - 36) as usize)
+        .min(usize::MAX - HEADER_BYTES);
+    let max_output_bytes = HEADER_BYTES + max_pcm_bytes;
+    let mut wav = Vec::new();
+    if let Some(frames) = metadata.frames {
+        let frames = frames.min(max_frames);
+        if frames > (max_pcm_bytes / 4) as u64 {
+            return Err(ImportError::TooLarge);
+        }
+        wav.try_reserve_exact(HEADER_BYTES + frames as usize * 4)
+            .map_err(|_| ImportError::TooLarge)?;
+    }
+    Audio {
+        sample_rate,
+        frames: Vec::new(),
+    }
+    .write_wav_to(&mut wav, 1)?;
+
+    let frames = blocks.read_up_to(max_frames, |block| {
+        let bytes = block.frames.len() * 4;
+        if bytes > max_output_bytes - wav.len() {
+            return Err(ImportError::TooLarge);
+        }
+        let needed = wav.len() + bytes;
+        if needed > wav.capacity() {
+            let capacity = wav
+                .capacity()
+                .saturating_mul(2)
+                .min(max_output_bytes)
+                .max(needed);
+            wav.try_reserve_exact(capacity - wav.len())
+                .map_err(|_| ImportError::TooLarge)?;
+        }
+        for [left, right] in &block.frames {
+            wav.extend_from_slice(&(left * 0.5 + right * 0.5).to_le_bytes());
+        }
+        Ok(())
+    })?;
+    if frames < 2 {
+        return Err(ImportError::InvalidAudio(
+            "expected at least two audio frames",
+        ));
+    }
+    let data_bytes = (wav.len() - HEADER_BYTES) as u32;
+    wav[4..8].copy_from_slice(&(data_bytes + 36).to_le_bytes());
+    wav[40..44].copy_from_slice(&data_bytes.to_le_bytes());
+    Ok(wav)
 }
 
 /// Decode a complete input off the audio thread, applying source-signaled gapless trim.
@@ -83,7 +237,14 @@ fn decode_bounded(
     max_frames: usize,
     cancelled: impl Fn() -> bool,
 ) -> Result<DecodedAudio, ImportError> {
-    let blocks = AudioBlocks::open(file)?;
+    decode_blocks(AudioBlocks::open(file)?, max_frames, cancelled)
+}
+
+fn decode_blocks(
+    blocks: AudioBlocks,
+    max_frames: usize,
+    cancelled: impl Fn() -> bool,
+) -> Result<DecodedAudio, ImportError> {
     let mut metadata = blocks.metadata();
     if metadata
         .frames
@@ -132,10 +293,18 @@ enum BlockSource {
 
 impl AudioBlocks {
     pub(crate) fn open(file: File) -> Result<Self, ImportError> {
+        Self::open_channels(file, false)
+    }
+
+    fn open_channels(file: File, chamber: bool) -> Result<Self, ImportError> {
         let (file, header) = probe_source(file)?;
         let (source, metadata) = match header {
             SourceHeader::Wav => {
-                let reader = WavReader::open(file)?;
+                let reader = if chamber {
+                    WavReader::open_chamber(file)?
+                } else {
+                    WavReader::open(file)?
+                };
                 if reader.is_empty() {
                     return Err(ImportError::InvalidAudio("no audio frames"));
                 }
@@ -155,7 +324,7 @@ impl AudioBlocks {
                 (BlockSource::Aiff(reader), metadata)
             }
             SourceHeader::Other => {
-                let stream = PacketStream::open(file, false, true)?;
+                let stream = PacketStream::open(file, false, true, chamber)?;
                 let metadata = stream.metadata;
                 (BlockSource::Compressed(stream), metadata)
             }
@@ -169,47 +338,45 @@ impl AudioBlocks {
 
     pub(crate) fn read(
         self,
+        emit: impl FnMut(&Audio) -> Result<(), ImportError>,
+    ) -> Result<u64, ImportError> {
+        self.read_up_to(u64::MAX, emit)
+    }
+
+    fn read_up_to(
+        self,
+        max_frames: u64,
         mut emit: impl FnMut(&Audio) -> Result<(), ImportError>,
     ) -> Result<u64, ImportError> {
-        let mut frames = 0;
         let mut block = Audio {
             sample_rate: self.metadata.sample_rate,
             frames: Vec::new(),
         };
-        match self.source {
+        let frames = match self.source {
             BlockSource::Wav(mut reader) => {
-                frames = read_pcm_blocks(&mut block, &mut emit, |start, out| {
+                read_pcm_blocks(&mut block, max_frames, &mut emit, |start, out| {
                     Ok(reader.read_frames(start as usize, out)?)
-                })?;
+                })?
             }
             BlockSource::Aiff(mut reader) => {
-                frames = read_pcm_blocks(&mut block, &mut emit, |start, out| {
+                read_pcm_blocks(&mut block, max_frames, &mut emit, |start, out| {
                     reader.read_frames(start, out)
-                })?;
+                })?
             }
-            BlockSource::Compressed(mut stream) => {
-                while let Some((timestamp, samples)) = stream.next_samples()? {
-                    if timestamp != frames {
-                        return Err(ImportError::InvalidAudio("discontinuous packet timestamps"));
-                    }
+            BlockSource::Compressed(stream) => {
+                return stream.read_samples_up_to(max_frames, |samples| {
                     block.frames.clear();
                     append_frames(samples, self.metadata.channels, &mut block.frames)?;
-                    frames = frames
-                        .checked_add(block.frames.len() as u64)
-                        .ok_or(ImportError::TooLarge)?;
-                    if self.metadata.frames.is_some_and(|count| frames > count) {
-                        return Err(ImportError::InvalidAudio(
-                            "decoded frame count exceeds source length",
-                        ));
-                    }
-                    emit(&block)?;
-                }
-                if stream.decoder.finalize().verify_ok == Some(false) {
-                    return Err(ImportError::InvalidAudio("audio checksum mismatch"));
-                }
+                    emit(&block)
+                });
             }
-        }
-        if frames == 0 || self.metadata.frames.is_some_and(|count| count != frames) {
+        };
+        if frames == 0
+            || self
+                .metadata
+                .frames
+                .is_some_and(|count| count.min(max_frames) != frames)
+        {
             return Err(ImportError::InvalidAudio(
                 "missing or incomplete audio frames",
             ));
@@ -220,12 +387,14 @@ impl AudioBlocks {
 
 fn read_pcm_blocks(
     block: &mut Audio,
+    max_frames: u64,
     mut emit: impl FnMut(&Audio) -> Result<(), ImportError>,
     mut read: impl FnMut(u64, &mut [[f32; 2]]) -> Result<usize, ImportError>,
 ) -> Result<u64, ImportError> {
     let mut frames = 0;
-    block.frames.resize(8192, [0.0; 2]);
-    while block.frames.len() == 8192 {
+    while frames < max_frames {
+        let requested = (max_frames - frames).min(8192) as usize;
+        block.frames.resize(requested, [0.0; 2]);
         let count = read(frames, &mut block.frames)?;
         if count == 0 {
             break;
@@ -233,6 +402,9 @@ fn read_pcm_blocks(
         block.frames.truncate(count);
         emit(block)?;
         frames += count as u64;
+        if count < requested {
+            break;
+        }
     }
     Ok(frames)
 }
@@ -256,6 +428,7 @@ impl Preview {
             _ => PreviewSource::Packets(PacketStream::open(
                 file,
                 header == SourceHeader::Wav,
+                false,
                 false,
             )?),
         };
@@ -347,7 +520,7 @@ struct PacketStream {
 }
 
 impl PacketStream {
-    fn open(file: File, wav: bool, verify: bool) -> Result<Self, ImportError> {
+    fn open(file: File, wav: bool, verify: bool, chamber: bool) -> Result<Self, ImportError> {
         let source = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
         let format = symphonia::default::get_probe()
             .format(
@@ -379,7 +552,14 @@ impl PacketStream {
         let channels = match params.channels.map(|channels| channels.count()) {
             Some(1) => 1,
             Some(2) => 2,
-            _ => return Err(ImportError::Unsupported("expected mono or stereo")),
+            Some(4) if chamber => 4,
+            _ => {
+                return Err(ImportError::Unsupported(if chamber {
+                    "expected mono, stereo, or four-channel audio"
+                } else {
+                    "expected mono or stereo"
+                }));
+            }
         };
         // Validate MP3 trim counts before subtracting them from the encoded length.
         let delay = u64::from(params.delay.unwrap_or(0));
@@ -424,6 +604,44 @@ impl PacketStream {
             buffer: None,
             metadata,
         })
+    }
+
+    fn read_samples_up_to(
+        mut self,
+        max_frames: u64,
+        mut emit: impl FnMut(&[f32]) -> Result<(), ImportError>,
+    ) -> Result<u64, ImportError> {
+        let channels = usize::from(self.metadata.channels);
+        let expected = self.metadata.frames;
+        let mut frames = 0;
+        while let Some((timestamp, samples)) = self.next_samples()? {
+            if timestamp != frames {
+                return Err(ImportError::InvalidAudio("discontinuous packet timestamps"));
+            }
+            let next = frames
+                .checked_add((samples.len() / channels) as u64)
+                .ok_or(ImportError::TooLarge)?;
+            if expected.is_some_and(|count| next > count) {
+                return Err(ImportError::InvalidAudio(
+                    "decoded frame count exceeds source length",
+                ));
+            }
+            let end = next.min(max_frames);
+            emit(&samples[..(end - frames) as usize * channels])?;
+            frames = end;
+            if frames == max_frames && expected.is_none_or(|len| len > frames) {
+                return Ok(frames);
+            }
+        }
+        if self.decoder.finalize().verify_ok == Some(false) {
+            return Err(ImportError::InvalidAudio("audio checksum mismatch"));
+        }
+        if frames == 0 || expected.is_some_and(|count| count.min(max_frames) != frames) {
+            return Err(ImportError::InvalidAudio(
+                "missing or incomplete audio frames",
+            ));
+        }
+        Ok(frames)
     }
 
     fn next_samples(&mut self) -> Result<Option<(u64, &[f32])>, ImportError> {

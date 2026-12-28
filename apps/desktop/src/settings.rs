@@ -19,7 +19,7 @@ pub(crate) use translations::Translation;
 mod user_theme_tests;
 use shortcuts::Slot;
 
-use crate::{scripting::PaletteTool, theme};
+use crate::{editor::EnvelopeCommand, scripting::PaletteTool, theme};
 
 const MAX_PERFORMANCE_MIDI_INPUTS: usize = 16;
 
@@ -88,12 +88,56 @@ pub enum Shortcut {
     OctaveUp,
     VelocityDown,
     VelocityUp,
+    #[serde(rename = "envelope.selectAll")]
+    EnvelopeSelectAll,
+    #[serde(rename = "envelope.invertSelection")]
+    EnvelopeInvertSelection,
+    #[serde(rename = "envelope.clearSelection")]
+    EnvelopeClearSelection,
+    #[serde(rename = "envelope.pasteBetween")]
+    EnvelopePasteBetween,
+    #[serde(rename = "envelope.reverseTime")]
+    EnvelopeReverseTime,
+    #[serde(rename = "envelope.flipValues")]
+    EnvelopeFlipValues,
+    #[serde(rename = "envelope.insertShape")]
+    EnvelopeInsertShape,
+    #[serde(rename = "envelope.cleanUp")]
+    EnvelopeCleanUp,
+    #[serde(rename = "envelope.reset")]
+    EnvelopeReset,
+    #[serde(rename = "envelope.resetRange")]
+    EnvelopeResetRange,
+    #[serde(rename = "envelope.resetAll")]
+    EnvelopeResetAll,
     UserTool([u8; 16]),
 }
 
 use Shortcut::*;
 
 impl Shortcut {
+    pub(crate) const fn envelope(command: EnvelopeCommand) -> Self {
+        match command {
+            EnvelopeCommand::SelectAll => Self::EnvelopeSelectAll,
+            EnvelopeCommand::InvertSelection => Self::EnvelopeInvertSelection,
+            EnvelopeCommand::ClearSelection => Self::EnvelopeClearSelection,
+            EnvelopeCommand::PasteBetween => Self::EnvelopePasteBetween,
+            EnvelopeCommand::ReverseTime => Self::EnvelopeReverseTime,
+            EnvelopeCommand::FlipValues => Self::EnvelopeFlipValues,
+            EnvelopeCommand::InsertShape => Self::EnvelopeInsertShape,
+            EnvelopeCommand::CleanUp => Self::EnvelopeCleanUp,
+            EnvelopeCommand::Reset => Self::EnvelopeReset,
+            EnvelopeCommand::ResetRange => Self::EnvelopeResetRange,
+            EnvelopeCommand::ResetAll => Self::EnvelopeResetAll,
+        }
+    }
+
+    fn is_envelope(self) -> bool {
+        EnvelopeCommand::ALL
+            .iter()
+            .any(|(command, ..)| Self::envelope(*command) == self)
+    }
+
     fn is_fixed(self) -> bool {
         self == Quit && cfg!(target_os = "macos")
     }
@@ -124,6 +168,13 @@ const PIANO: [(Shortcut, &str, Key); 17] = [
 fn commands() -> impl Iterator<Item = (Shortcut, &'static str, KeyboardShortcut)> {
     command_bindings()
         .filter(|(id, ..)| *id != OpenMenu || crate::workspace_ui::app_menu::PLATFORM_HAS_MENU_KEY)
+}
+
+fn shortcut_commands<'a>() -> impl Iterator<Item = (Shortcut, &'a str)> {
+    commands()
+        .map(|(id, name, _)| (id, name))
+        .chain(EnvelopeCommand::ALL.map(|(command, name, _)| (Shortcut::envelope(command), name)))
+        .map(|(id, name)| (id, name as &'a str))
 }
 
 fn command_bindings() -> impl Iterator<Item = (Shortcut, &'static str, KeyboardShortcut)> {
@@ -311,6 +362,18 @@ impl Language {
         match english {
             "File" => "ファイル",
             "Edit" => "編集",
+            "Audio envelope" => "オーディオエンベロープ",
+            "Select all envelope points" => "エンベロープの全点を選択",
+            "Invert envelope selection" => "エンベロープの選択を反転",
+            "Clear envelope selection" => "エンベロープの選択を解除",
+            "Paste between envelope points" => "エンベロープの点の間に貼り付け",
+            "Reverse envelope time" => "エンベロープの時間を反転",
+            "Flip envelope values" => "エンベロープの値を反転",
+            "Insert envelope shape…" => "エンベロープの形状を挿入…",
+            "Clean up envelope…" => "エンベロープを整理…",
+            "Reset envelope" => "エンベロープをリセット",
+            "Reset envelope range" => "エンベロープの範囲をリセット",
+            "Reset all envelopes of the clip" => "クリップの全エンベロープをリセット",
             "View" => "表示",
             "Menu" => "メニュー",
             "Open menu" => "メニューを開く",
@@ -414,6 +477,8 @@ impl Language {
             "Double length" => "長さを2倍にする",
             "Halve length" => "長さを半分にする",
             "Session Inspector" => "セッションインスペクター",
+            "Input monitoring" => "入力モニター",
+            "Auto" => "自動",
             "Select a scene or slot to inspect." => {
                 "確認するシーンまたはスロットを選択してください。"
             }
@@ -1547,8 +1612,7 @@ impl Preferences {
         }
         prefs.shortcuts.retain(|&id, binding| {
             Some(*binding) != Slot::Primary.default_binding(id)
-                && !id.is_fixed()
-                && valid_replacement(id, *binding)
+                && shortcuts::valid_capture(id, Slot::Primary, *binding)
         });
         prefs.alternate_shortcuts.retain(|&id, binding| {
             !id.is_fixed()

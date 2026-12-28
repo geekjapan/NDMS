@@ -250,3 +250,81 @@ pub extern "C" fn nota_device_action(
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CString;
+
+    use super::*;
+    use crate::{
+        devices::{nota_track_add_builtin_device, state_io::nota_device_get_state},
+        nota_engine_add_audio_track, nota_engine_create, nota_engine_destroy,
+    };
+
+    #[test]
+    fn chamber_abi_loads_wav_flac_and_mp3_with_quad_state_intact() {
+        struct Engine(*mut NotaEngine);
+        impl Drop for Engine {
+            fn drop(&mut self) {
+                nota_engine_destroy(self.0);
+            }
+        }
+        let engine = Engine(nota_engine_create());
+        let track = nota_engine_add_audio_track(engine.0);
+        let index = nota_track_add_builtin_device(engine.0, track, CHAMBER as i32);
+        assert_eq!(index, 0);
+        let temp = tempfile::tempdir().unwrap();
+        let wav = temp.path().join("impulse.wav");
+        ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.25; 2]; 64],
+        }
+        .write_wav_with_channels(&wav, 1)
+        .unwrap();
+        let flac = temp.path().join("impulse.flac");
+        std::fs::write(
+            &flac,
+            include_bytes!("../../../import/tests/fixtures/chamber-quad.flac"),
+        )
+        .unwrap();
+        let mp3 = temp.path().join("impulse.mp3");
+        std::fs::write(
+            &mp3,
+            include_bytes!("../../../import/tests/fixtures/impulses.mp3"),
+        )
+        .unwrap();
+        for (path, channels) in [(wav, 1), (flac, 4), (mp3, 1)] {
+            let path = CString::new(path.to_str().unwrap()).unwrap();
+            assert_eq!(
+                unsafe { nota_device_load_file(engine.0, track, index, path.as_ptr()) },
+                NotaResult::Ok,
+            );
+            let size =
+                unsafe { nota_device_get_state(engine.0, track, index, std::ptr::null_mut(), 0) };
+            assert!(size > 35);
+            let mut bytes = vec![0; size as usize];
+            assert_eq!(
+                unsafe { nota_device_get_state(engine.0, track, index, bytes.as_mut_ptr(), size) },
+                size,
+            );
+            assert_eq!(&bytes[..4], b"CHMB");
+            assert_eq!(&bytes[16..23], b"impulse");
+            assert_eq!(
+                u32::from_le_bytes(bytes[27..31].try_into().unwrap()),
+                channels
+            );
+            if channels == 4 {
+                assert_eq!(
+                    bytes[35..51]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(f32::from_le_bytes)
+                        .collect::<Vec<_>>(),
+                    [0.25, -0.5, 0.75, -0.25],
+                );
+            }
+        }
+    }
+}

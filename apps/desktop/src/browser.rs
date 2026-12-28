@@ -52,7 +52,7 @@ use library::{Entry, Preferences, Scan, normalize, scan, supported};
 use navigation::{Files, KeyAction, Mode, Row};
 use presets::PresetState;
 
-const AUDIO_EXTENSIONS: &[&str] = &["wav", "aif", "aiff", "flac", "mp3"];
+pub(crate) const AUDIO_EXTENSIONS: &[&str] = &["wav", "aif", "aiff", "flac", "mp3"];
 
 pub(crate) struct BrowserAudio(pub PathBuf);
 

@@ -11,6 +11,7 @@ members = [
     "crates/catalog",
     "crates/clip",
     "crates/custom",
+    "crates/dispatch-main",
     "crates/effects",
     "crates/engine",
     "crates/export",
@@ -43,3 +44,6 @@ version = "0.1.0"
 
 [profile.release]
 debug = "line-tables-only"
+
+[patch.crates-io]
+dispatch = { path = "crates/dispatch-main" }

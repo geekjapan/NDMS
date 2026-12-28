@@ -868,11 +868,20 @@ impl Renderer {
 
     /// Process live voices and the existing mixer while keeping the arrangement playhead still.
     /// Cue, when supplied, must have the Main buffer length.
-    pub fn process_live_preview(&mut self, main: &mut [Frame], mut cue: Option<&mut [Frame]>) {
+    pub fn process_live_preview(&mut self, main: &mut [Frame], cue: Option<&mut [Frame]>) {
+        self.process_live_preview_with_track_monitor(main, cue, None);
+    }
+
+    pub fn process_live_preview_with_track_monitor(
+        &mut self,
+        main: &mut [Frame],
+        mut cue: Option<&mut [Frame]>,
+        monitor: Option<&mut crate::MonitorSource<'_>>,
+    ) {
         if !main.is_empty() && self.mixer.has_automation() {
             self.mixer.hold_automation_at(Some(self.position));
         }
-        let audible = self.has_audible_preview();
+        let audible = monitor.is_some() || self.has_audible_preview();
         if (!audible && !self.needs_stopped_idle_render())
             || cue.as_ref().is_some_and(|cue| cue.len() != main.len())
         {
@@ -891,7 +900,14 @@ impl Renderer {
             clock.hold(Some(transport_frame));
         }
         self.position = self.preview_frame.unwrap_or(transport_frame);
-        self.process_block(main, cue.as_deref_mut(), (|_, _, _| {}, |_, _, _| {}), true);
+        self.process_segments(
+            main,
+            cue.as_deref_mut(),
+            (|_, _, _| {}, |_, _, _| {}),
+            |_| {},
+            true,
+            (monitor, false),
+        );
         if !audible {
             main.fill([0.0; 2]);
             if let Some(cue) = cue {

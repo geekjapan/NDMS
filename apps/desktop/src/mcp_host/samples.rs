@@ -4,7 +4,6 @@ use std::sync::mpsc;
 
 use eframe::egui::{self, Context};
 use ndms_mcp::{HostAction, HostRequest, HostRequestError, PreparedSampleLoad, SampleDestination};
-use ndms_project::PreparedAudio;
 use ndms_session::{ProjectSession, SampleInstrumentKind};
 
 use crate::analysis::AnalysisPanel;
@@ -80,7 +79,12 @@ impl Reviews {
         };
         if self.pending.is_some()
             || self.staging.is_some()
-            || analysis.mcp_sample_candidate(&action.reference).is_none()
+            || analysis
+                .mcp_sample_candidate(&action.reference)
+                .is_none_or(|sample| {
+                    sample.right_input.is_some()
+                        && !matches!(action.destination, SampleDestination::Chamber { .. })
+                })
         {
             request.finish(Err(HostRequestError::Unavailable), session.stamp());
         } else {
@@ -178,9 +182,7 @@ impl Reviews {
                     .spawn(move || {
                         if work.is_cancelled() {
                             work.reject(HostRequestError::Disconnected);
-                        } else if let Ok(asset) =
-                            PreparedAudio::stage(candidate.audio.clone(), candidate.channels)
-                        {
+                        } else if let Ok(asset) = candidate.prepare() {
                             if let Ok(edit) = work.prepare(asset) {
                                 let _ = sender.send(edit);
                             }

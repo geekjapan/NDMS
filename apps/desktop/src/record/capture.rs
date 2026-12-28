@@ -48,7 +48,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ndms_engine::NodeId;
+use ndms_engine::{HardwareMonitorRoute, NodeId};
 use ndms_io::{
     ChannelPair, Input, InputChannels, InputDevice, InputMonitor, InputRoute, InputStatus,
     OutputMonitor,
@@ -772,12 +772,20 @@ impl Capture {
         let monitors: Vec<_> = selected_audio
             .iter()
             .zip(&mappings)
-            .filter_map(|((index, _), channels)| {
-                (tracks[*index]["monitor"].as_bool() == Some(true)).then_some(*channels)
+            .filter_map(|((index, (first, width)), channels)| {
+                let track = session.track_id(*index)?;
+                (tracks[*index]["monitor"].as_bool() == Some(true)).then_some((
+                    HardwareMonitorRoute {
+                        track_id: track.into(),
+                        first_channel: *first,
+                        width: *width,
+                    },
+                    *channels,
+                ))
             })
             .collect();
         let (input_monitor, output_monitor, monitor_note) = match monitors.as_slice() {
-            [channels] if monitor_rate == Some(rate) => {
+            [(route, channels)] if monitor_rate == Some(rate) => {
                 let (input, output) =
                     ndms_recording::monitor_pair(4_096).map_err(|error| error.to_string())?;
                 (
@@ -787,6 +795,7 @@ impl Capture {
                     }),
                     Some(OutputMonitor {
                         generation: origin.stamp.generation,
+                        track: Some(*route),
                         gain: 0.25,
                         sink: output,
                     }),

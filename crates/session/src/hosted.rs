@@ -161,6 +161,19 @@ pub fn read_hosted_plugin_state(
     Ok(PluginState::from_bytes(plugin, bytes)?)
 }
 
+pub(crate) fn validate_state(plugin: PluginId, bytes: &[u8]) -> Result<(), SessionError> {
+    if bytes.len() > 32 * 1024
+        || (matches!(
+            plugin,
+            PluginId::AppleLowPass | PluginId::AuInstrument { .. }
+        ) && (bytes.len() < 40 || !bytes.starts_with(b"bplist00")))
+    {
+        return Err(PluginError::InvalidState.into());
+    }
+    PluginState::from_bytes(plugin, bytes.to_vec())?;
+    Ok(())
+}
+
 pub(crate) fn set_state(
     edit: &mut Candidate<'_>,
     device_id: DeviceId,
@@ -186,15 +199,7 @@ pub(crate) fn set_state(
             "plugin state changed since it was captured",
         ));
     }
-    if bytes.len() > 32 * 1024
-        || (matches!(
-            plugin,
-            PluginId::AppleLowPass | PluginId::AuInstrument { .. }
-        ) && (bytes.len() < 40 || !bytes.starts_with(b"bplist00")))
-    {
-        return Err(PluginError::InvalidState.into());
-    }
-    PluginState::from_bytes(plugin, bytes.to_vec())?;
+    validate_state(plugin, bytes)?;
     if let Some(reference) = reference {
         let path = edit.document.resolve_bundle_file(reference)?;
         let mut file = std::fs::File::open(path)?;

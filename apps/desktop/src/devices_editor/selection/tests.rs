@@ -628,3 +628,124 @@ fn a_move_cannot_silently_disconnect_a_direct_or_nested_sidechain() {
     assert!(!effect_uses_sidechain(&nested, DeviceKind::Audio, 0, 1));
     assert!(!effect_uses_sidechain(&nested, DeviceKind::Midi, 0, 2));
 }
+
+#[test]
+fn f0463_cross_section_clipboard_replaces_instrument_and_remaps_destination_controls() {
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,
+                "tracks":[
+                    {"name":"Source","type":1,
+                     "midiEffects":[{"kind":0,"params":[1.0],"ccDestDevice":0,"ccDestParam":0}],
+                     "instrument":{"kind":0,"bypassed":true,"folded":true,"preset":"Synthetic"},
+                     "devices":[{"builtinKind":4,"params":[0.4]}]},
+                    {"name":"Destination","type":1,
+                     "instrument":{"kind":2},
+                     "midiEffects":[{"kind":4},{"kind":0,"ccDestDevice":1,"ccDestParam":0}],
+                     "devices":[{"builtinKind":16},{"builtinKind":3}],
+                     "automation":[{"target":2,"deviceIndex":1,"paramIndex":0,"points":[{"beat":0.0,"value":0.25}]}],
+                     "modulators":[{"id":1,"kind":0}],
+                     "cvLinks":[{"source":1,"device":1,"param":0,"targetKind":0}],
+                     "midiClips":[{"startBeat":0.0,"lengthBeats":4.0,"notes":[{"pitch":60,"start":0.0,"length":0.5}]}]},
+                    {"name":"Audio only","type":0}
+                ]
+            }))
+            .unwrap(),
+    );
+    let source = session.track_id(0).unwrap();
+    let destination = session.track_id(1).unwrap();
+    let audio = session.track_id(2).unwrap();
+    let before = session.document().manifest().clone();
+    let old_instrument = session
+        .device_id(destination, DeviceKind::Instrument, 0)
+        .unwrap();
+    let old_delay = session
+        .device_id(destination, DeviceKind::Audio, 1)
+        .unwrap();
+    let old_arp = session.device_id(destination, DeviceKind::Midi, 1).unwrap();
+    let mut ui = Inspector::new();
+
+    for (label, button, modifiers) in [
+        ("Arpeggiator", PointerButton::Primary, Modifiers::NONE),
+        ("Utility", PointerButton::Primary, Modifiers::SHIFT),
+        ("Utility", PointerButton::Secondary, Modifiers::NONE),
+        ("Copy", PointerButton::Primary, Modifiers::NONE),
+    ] {
+        assert!(
+            ui.click(&session, source, label, button, modifiers)
+                .is_empty()
+        );
+    }
+    assert!(!session.can_undo());
+
+    assert!(
+        ui.click(
+            &session,
+            audio,
+            "Audio Effects",
+            PointerButton::Primary,
+            Modifiers::NONE
+        )
+        .is_empty()
+    );
+    let paste = || RawInput {
+        events: vec![Event::Paste(String::new())],
+        ..RawInput::default()
+    };
+    let (_, commands) = ui.raw(&session, audio, paste());
+    session.apply(session.stamp(), &commands).unwrap();
+    let audio_row = &session.document().manifest()["tracks"][2];
+    assert_eq!(audio_row["devices"][0]["params"], json!([0.4]));
+    assert!(audio_row["instrument"].is_null());
+    assert!(audio_row["midiEffects"].is_null());
+    session.undo(session.stamp()).unwrap();
+
+    for (label, modifiers) in [
+        ("Velocity", Modifiers::NONE),
+        ("EQ Three", Modifiers::COMMAND),
+    ] {
+        assert!(
+            ui.click(
+                &session,
+                destination,
+                label,
+                PointerButton::Primary,
+                modifiers
+            )
+            .is_empty()
+        );
+    }
+    let (_, commands) = ui.raw(&session, destination, paste());
+    session.apply(session.stamp(), &commands).unwrap();
+    let manifest = session.document().manifest();
+    let row = &manifest["tracks"][1];
+    assert_eq!(manifest["tracks"][0], before["tracks"][0]);
+    assert_eq!(row["midiClips"], before["tracks"][1]["midiClips"]);
+    assert_eq!(row["instrument"], before["tracks"][0]["instrument"]);
+    assert_eq!(row["midiEffects"][1]["params"][0], 1.0);
+    assert!(row["midiEffects"][1]["ccDestDevice"].is_null());
+    assert_eq!(row["midiEffects"][2]["ccDestDevice"], 2);
+    assert_eq!(row["devices"][1]["params"], json!([0.4]));
+    assert_eq!(row["automation"][0]["deviceIndex"], 2);
+    assert_eq!(row["cvLinks"][0]["device"], 2);
+    assert_ne!(
+        session.device_id(destination, DeviceKind::Instrument, 0),
+        Some(old_instrument)
+    );
+    assert_eq!(
+        session.device_id(destination, DeviceKind::Audio, 2),
+        Some(old_delay)
+    );
+    assert_eq!(
+        session.device_id(destination, DeviceKind::Midi, 2),
+        Some(old_arp)
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert_eq!(
+        session.device_id(destination, DeviceKind::Instrument, 0),
+        Some(old_instrument)
+    );
+    assert!(!session.can_undo());
+}

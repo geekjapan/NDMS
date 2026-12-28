@@ -834,6 +834,7 @@ impl<'a> Candidate<'a> {
             InsertCustomDevice { .. }
             | SetCustomDeviceSource { .. }
             | SetCustomDeviceParameter { .. }
+            | SetCustomDeviceSamples { .. }
             | SetCustomDeviceSample { .. }
             | PutScript { .. }
             | RemoveScript { .. } => crate::program_authoring::apply(self, command)?,

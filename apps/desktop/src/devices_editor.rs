@@ -336,7 +336,6 @@ impl DeviceEditor {
 }
 
 pub(crate) enum DeviceEditorEdit {
-    Local(Command),
     Compare(CompareEdit),
     HostedState {
         command: Command,
@@ -351,9 +350,6 @@ impl DeviceEditorEdit {
         session: &mut ProjectSession,
     ) -> Result<Stamp, ndms_session::SessionError> {
         match self {
-            Self::Local(command) => {
-                session.apply_manual(session.stamp(), std::slice::from_ref(command))
-            }
             Self::Compare(edit) => edit.apply(session),
             Self::HostedState {
                 command,
@@ -430,9 +426,6 @@ impl DeviceEditor {
         ctx: &egui::Context,
         session: Option<&ProjectSession>,
     ) -> Option<DeviceEditorEdit> {
-        if let Some(command) = self.custom.take_command(session) {
-            return Some(DeviceEditorEdit::Local(command));
-        }
         #[cfg(any(
             target_os = "macos",
             all(
@@ -534,8 +527,23 @@ impl DeviceEditor {
     ))]
     pub(crate) fn take_rack_hosted_request(
         &mut self,
+        enabled: bool,
     ) -> Option<(RackHostedRequest, Option<ndms_plugins::ApprovedBinary>)> {
+        if self.plugins.rack_request.as_ref()?.0.enabled != enabled {
+            return None;
+        }
         self.plugins.rack_request.take()
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    pub(crate) fn revoke_rack_plugin_editor(&mut self, device: DeviceId) {
+        self.plugins.revoke_rack_editor(device);
     }
 
     pub(crate) fn poll_runtime_approval(&mut self) -> Option<HostedApproval> {
@@ -839,17 +847,19 @@ impl DeviceEditor {
                                 egui::Label::new(theme::strong(stage_label(stage), 13.0))
                                     .sense(egui::Sense::click()),
                             );
-                            if stage != DeviceKind::Instrument {
-                                self.stage_clipboard(
-                                    ui,
-                                    &stage_label,
+                            self.stage_clipboard(
+                                ui,
+                                &stage_label,
+                                Chain {
                                     session,
                                     track,
-                                    stage,
-                                    values.len(),
-                                    commands,
-                                );
-                            }
+                                    tracks,
+                                    node,
+                                    len: values.len(),
+                                    language,
+                                },
+                                commands,
+                            );
                             device_drop::drop_on(
                                 ui,
                                 stage_label.rect,

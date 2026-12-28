@@ -46,6 +46,33 @@ class LocalDependencyTest(unittest.TestCase):
                 original = root / "crates/mcp/resources/skills" / Path(path).name
                 self.assertEqual(sha256(Path(out) / path), sha256(original))
 
+    def test_only_the_pinned_local_dispatch_uses_the_ndms_notice(self):
+        root = Path(__file__).resolve().parents[2]
+        manifest = "crates/dispatch-main/Cargo.toml"
+        package = {
+            "name": "dispatch", "version": "0.2.0+ndms.1", "source": None,
+            "license": "AGPL-3.0-only", "repository": None, "manifest_path": str(root / manifest),
+        }
+        with tempfile.TemporaryDirectory() as out:
+            def inventory():
+                metadata = json.dumps({"packages": [package]})
+                with patch("inventory.text", side_effect=[metadata, f"dispatch v{package['version']}"]):
+                    [record] = collect(root, "aarch64-apple-darwin", Path(out))
+                    return record
+
+            local = inventory()
+            self.assertEqual(local["local_manifest"], manifest)
+            [copied] = local["notices"]
+            self.assertEqual(sha256(Path(out) / copied), sha256((root / manifest).with_name("NOTICE")))
+            package["manifest_path"] = str(Path(out) / "other/Cargo.toml")
+            with self.assertRaisesRegex(ValueError, "Unexpected local dispatch"):
+                inventory()
+            package.update(version="0.2.0", source="registry+https://github.com/rust-lang/crates.io-index")
+            external = inventory()
+            self.assertNotIn("local_manifest", external)
+            self.assertEqual(external["notices"], [])
+            self.assertEqual(external["notice_review"], "NO NOTICE FILE IN CARGO SOURCE")
+
     def test_windows_arm_host_carries_upstream_licenses(self):
         root = Path(__file__).resolve().parents[2]
         name = "plughost-formats-winarm"

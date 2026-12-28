@@ -356,6 +356,7 @@ enum Action {
     ToggleClipTrackMode,
     RunPaletteTool(scripting::ScriptAction),
     OpenPaletteTransform(ndms_session::Stamp, ndms_session::ClipId, &'static str),
+    AudioEnvelopeCommand(editor::EnvelopeTarget, editor::EnvelopeCommand),
     Script(scripting::ScriptAction),
     ReviewCustomDevice(ndms_session::Stamp, custom_devices::ReviewTarget),
     MasterCustomDevice(custom_devices::Action),
@@ -599,6 +600,7 @@ impl Desktop {
         app.settings
             .apply_startup_language_override(std::env::var_os("NOTA_UI_LANGUAGE").as_deref());
         app.settings.initialize_graphics(graphics, creation);
+        app.midi_monitor = midi_monitor::Monitor::load(creation.storage, state_root.as_deref());
         app.startup = Some(startup::Launch::start(
             &creation.egui_ctx,
             recent,
@@ -606,7 +608,6 @@ impl Desktop {
             state_root,
         )?);
         app.startup_notes_pending = true;
-        app.midi_monitor = midi_monitor::Monitor::load(creation.storage);
         app.recording.restore_loop_record_mode(creation.storage);
         app.settings.apply_stored_appearance(&creation.egui_ctx);
         #[cfg(target_os = "macos")]
@@ -1628,19 +1629,57 @@ impl Desktop {
                 }
             }
         }
+        let device = session.rack_effect_id(request.rack, request.chain, request.slot);
         match self.playback.set_rack_hosted(session, request, binary) {
             Ok(released) => {
                 self.cancel_freeze();
                 if request.enabled {
                     self.revision_changed(ctx);
-                } else if released {
-                    self.tempo_recording.cancel();
-                    self.finish_parameter_recording(ctx);
-                    self.status("Rack plug-in approval revoked. Audio output stopped.");
+                } else {
+                    if let Some(device) = device {
+                        self.device_editor.revoke_rack_plugin_editor(device);
+                    }
+                    if released {
+                        self.tempo_recording.cancel();
+                        self.finish_parameter_recording(ctx);
+                        self.status("Rack plug-in approval revoked. Audio output stopped.");
+                    }
                 }
                 ctx.request_repaint();
             }
             Err(error) => self.error("Could not change rack plug-in approval", error),
+        }
+    }
+
+    fn dispatch_pending_rack_revocation(&mut self, _ctx: &Context) {
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        if let Some((request, binary)) = self.device_editor.take_rack_hosted_request(false) {
+            self.dispatch(Action::RackHosted(request, binary), _ctx);
+        }
+    }
+
+    fn poll_plugin_editor(&mut self, ctx: &Context, deferred: &mut Vec<Action>) {
+        self.dispatch_pending_rack_revocation(ctx);
+        let session = self.workspace.as_ref().map(|workspace| &workspace.session);
+        match self.device_editor.poll_plugin(ctx, session) {
+            Some(edit @ devices_editor::DeviceEditorEdit::HostedState { .. }) => {
+                self.dispatch(Action::DeviceEditorEdit(edit), ctx);
+            }
+            Some(edit) => deferred.push(Action::DeviceEditorEdit(edit)),
+            None => {}
+        }
+    }
+
+    fn dispatch_frame_actions(&mut self, ctx: &Context, actions: Vec<Action>) {
+        self.dispatch_pending_rack_revocation(ctx);
+        for action in actions {
+            self.dispatch(action, ctx);
         }
     }
 
@@ -2343,6 +2382,16 @@ impl Desktop {
             .session;
         use custom_devices::{Action, Notice, library::Card};
 
+        if let Action::LoadSample {
+            stamp,
+            device,
+            slot,
+            source,
+        } = action
+        {
+            self.begin_custom_sample(ctx, stamp, device.id, slot, source)?;
+            return Ok(None);
+        }
         if let Action::Library {
             stamp,
             device,
@@ -2881,6 +2930,9 @@ impl Desktop {
             Action::OpenPaletteTransform(stamp, clip, name) => {
                 self.open_palette_transform(stamp, clip, name, ctx);
             }
+            Action::AudioEnvelopeCommand(target, command) => {
+                self.open_envelope_command(target, command, ctx);
+            }
             Action::RunPaletteTool(action) => {
                 if self.palette_available() && !self.recording.busy() {
                     self.scripts_visible = true;
@@ -3214,15 +3266,6 @@ impl Desktop {
                 }
             }
             Action::DeviceEditorEdit(edit) => {
-                if let devices_editor::DeviceEditorEdit::Local(command) = &edit
-                    && let Some(accepted) =
-                        self.record_parameter_release(None, std::slice::from_ref(command), ctx)
-                {
-                    if accepted {
-                        self.device_editor.finish_edit(edit);
-                    }
-                    return;
-                }
                 let mut accepted = false;
                 self.edit(ctx, |session| {
                     let result = edit.apply(session);
@@ -3903,6 +3946,7 @@ impl Desktop {
         self.typing_input(ctx);
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         {
+            self.midi_monitor.finish_profile_ui(ctx);
             self.performance_midi_input(ctx);
             self.poll_midi_controller(ctx);
         }
@@ -4470,14 +4514,7 @@ impl eframe::App for Desktop {
                 let result = self.apply_custom_device_action(action, ctx);
                 self.device_editor.receive_custom_notice(result);
             }
-            let session = self.workspace.as_ref().map(|workspace| &workspace.session);
-            match self.device_editor.poll_plugin(ctx, session) {
-                Some(edit @ devices_editor::DeviceEditorEdit::HostedState { .. }) => {
-                    self.dispatch(Action::DeviceEditorEdit(edit), ctx);
-                }
-                Some(edit) => deferred.push(Action::DeviceEditorEdit(edit)),
-                None => {}
-            }
+            self.poll_plugin_editor(ctx, &mut deferred);
             if let Some(approval) = self.device_editor.poll_runtime_approval() {
                 deferred.push(Action::HostedApproval(approval));
             }
@@ -4488,7 +4525,7 @@ impl eframe::App for Desktop {
                     any(target_arch = "x86_64", target_arch = "aarch64")
                 )
             ))]
-            if let Some((request, binary)) = self.device_editor.take_rack_hosted_request() {
+            if let Some((request, binary)) = self.device_editor.take_rack_hosted_request(true) {
                 deferred.push(Action::RackHosted(request, binary));
             }
         }
@@ -4525,9 +4562,7 @@ impl eframe::App for Desktop {
         self.finish_frame_input(ctx, recording_after_typing);
         self.tool_keyboard_shortcuts(ctx, &mut deferred);
         actions.extend(deferred);
-        for action in actions {
-            self.dispatch(action, ctx);
-        }
+        self.dispatch_frame_actions(ctx, actions);
         self.finish_parameter_pointer(ctx);
         if let Some(request) = self.device_editor.effect_request.take()
             && let Err(error) = self.card_request(ctx, request)

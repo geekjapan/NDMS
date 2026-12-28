@@ -1160,7 +1160,7 @@ impl HostedPlan {
     unix,
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
-fn same_binary(left: Option<&ApprovedBinary>, right: Option<&ApprovedBinary>) -> bool {
+pub(crate) fn same_binary(left: Option<&ApprovedBinary>, right: Option<&ApprovedBinary>) -> bool {
     match (left, right) {
         (None, None) => true,
         (Some(left), Some(right)) => left.same_approval(right),
@@ -1757,6 +1757,8 @@ impl Playback {
         let prepared = negotiation.and_then(|negotiation| {
             let mut renderer =
                 Renderer::prepare(document.as_ref(), negotiation.config().sample_rate)?;
+            renderer.silence_master_monitor_inputs(Self::master_monitor_inputs(session));
+            renderer.set_hardware_monitor_routes(Self::hardware_monitor_routes(session));
             let device_meters = DeviceMeters::observe(&mut renderer, target)?;
             let peaks = renderer.observe_track_peaks();
             let meters = renderer.observe_mixer_levels()?;
@@ -2941,6 +2943,7 @@ impl Playback {
         recording: RecordingActivity,
         mut on_launch: impl FnMut(StudioPlayback),
     ) {
+        self.custom_permissions.release_unused_samples();
         if self.external_midi.graph_dirty
             && self.output.is_some()
             && self.pending.is_none()
@@ -3746,6 +3749,8 @@ fn prepare_graph(
 ) -> Result<GraphRequest, String> {
     let plan = plan.into();
     let document = plan.project(Playback::live_recording_document(session)?.into_owned())?;
+    let silent_inputs = Playback::master_monitor_inputs(session);
+    let hardware_routes = Playback::hardware_monitor_routes(session);
     let target = stamp(session);
     let warm_beat = match &destination {
         GraphDestination::Open { start_at, .. } => start_at.unwrap_or(0.0),
@@ -3780,6 +3785,8 @@ fn prepare_graph(
                 plan.plan
                     .prepare_live(&document, rate, callback_frames, previous, &worker_cancel);
             let result = prepared.and_then(|mut graph| {
+                graph.renderer.silence_master_monitor_inputs(silent_inputs);
+                graph.renderer.set_hardware_monitor_routes(hardware_routes);
                 if worker_cancel.load(Ordering::Acquire) {
                     return Err("Playback preparation cancelled.".into());
                 }
@@ -4064,7 +4071,17 @@ impl Devices {
                     saved.write(draft);
                     self.editing_device = editing_device;
                 }
-                let channels = device.and_then(|device| device.output_channels).unwrap_or(0);
+                #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+                ui.vertical(|ui| wasapi::select_mode(ui, &mut route.mode));
+                let live = playback.output.as_ref()
+                    .filter(|output| output.is_available()
+                        && playback.route.mode.is_exclusive() == route.mode.is_exclusive())
+                    .map(Output::config);
+                let channels = output_routing::device_output_channels(
+                    device_id.as_deref(),
+                    device.and_then(|device| device.output_channels),
+                    live,
+                );
                 let before = OutputPairs::from(draft);
                 ui.add_enabled_ui(!playback.preparing && !capture_active && channels >= 2, |ui| {
                     ui.horizontal(|ui| {
@@ -4096,11 +4113,6 @@ impl Devices {
                     available.write(&mut candidate.settings);
                 }
                 let routing = candidate.settings.validate_channels(channels);
-                #[cfg(any(all(windows, target_pointer_width = "64"), test))]
-                {
-                    ui.vertical(|ui| wasapi::select_mode(ui, &mut route.mode));
-                    candidate.mode = route.mode.clone();
-                }
                 let changed = candidate != playback.route;
                 let label = if playback.output.is_none() {
                     "Connect output"

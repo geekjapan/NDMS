@@ -168,6 +168,23 @@ impl Capture {
             self.state.fail(InputProblem::CaptureClock);
             return;
         };
+        // The take clock gates the journal, not the user-approved live input.
+        if let Ok(data) = samples
+            && data.len() == frames.saturating_mul(self.channels)
+        {
+            self.publish_monitor(data, &convert);
+        }
+        self.process_record_samples(device_frame, host_time, frames, samples, convert);
+    }
+
+    fn process_record_samples<T: Copy>(
+        &mut self,
+        device_frame: i64,
+        host_time: Option<u64>,
+        frames: usize,
+        samples: Result<&[T], i32>,
+        convert: impl Fn(T) -> f32,
+    ) {
         if let Some((clock, rate)) = &self.output_clock
             && self.device_start.is_none()
         {
@@ -219,7 +236,7 @@ impl Capture {
                 return;
             };
             self.device_start = Some(origin);
-            self.process_samples(Some(device_frame), aligned_host, frames, samples, convert);
+            self.process_record_samples(device_frame, aligned_host, frames, samples, convert);
             return;
         }
         let origin = *self.device_start.get_or_insert(device_frame);
@@ -300,7 +317,11 @@ impl Capture {
                         .frame(&data[offset..offset + channels], &convert)
                 });
         }
+    }
+
+    fn publish_monitor<T: Copy>(&mut self, data: &[T], convert: impl Fn(T) -> f32) {
         if let Some(monitor) = &mut self.monitor {
+            let channels = self.channels;
             let mut stereo = [[0.0; 2]; 128];
             for data in data.chunks(channels * stereo.len()) {
                 let count = data.len() / channels;
@@ -359,6 +380,173 @@ mod tests {
         CAPTURE_HEAP_OPS.set(Some(0));
         run();
         CAPTURE_HEAP_OPS.replace(None).unwrap()
+    }
+
+    #[test]
+    fn f0859_mixed_take_keeps_raw_physical_and_records_post_fader_monitor_on_master() {
+        use crate::{Counters, OutputConfig, OutputMonitor, monitor, write_output};
+        use ndms_engine::{HardwareMonitorRoute, NodeId, Renderer};
+        use ndms_project::ProjectDocument;
+        use ndms_realtime::GraphStamp;
+
+        const RATE: u32 = 48_000;
+        const START: u64 = 1_024;
+        const FRAMES: usize = 32;
+        let scratch = tempfile::tempdir().unwrap();
+        Audio {
+            sample_rate: RATE,
+            frames: vec![[0.25, -0.125]; 2_048],
+        }
+        .write_wav(&scratch.path().join("clips.wav"))
+        .unwrap();
+        let document = ProjectDocument::new()
+            .with_asset_roots(&[scratch.path().to_owned()])
+            .unwrap()
+            .with_manifest(serde_json::json!({
+                "formatVersion": 39,
+                "tracks": [
+                    {"type": 0, "volume": 0.5, "audioClips": [{"sample": "clips.wav"}]},
+                    {"type": 0, "recordInput": -1, "audioClips": [{"sample": "clips.wav"}]}
+                ]
+            }))
+            .unwrap();
+        let route = HardwareMonitorRoute {
+            track_id: 1,
+            first_channel: 1,
+            width: 2,
+        };
+        let mut renderer = Renderer::prepare(&document, RATE).unwrap();
+        renderer.set_hardware_monitor_routes(vec![(route, 0)]);
+        renderer.silence_master_monitor_inputs(vec![1]);
+        let stamp = GraphStamp {
+            generation: 1,
+            revision: 1,
+        };
+        let (mut control, mut output) = ndms_realtime::connect(renderer, stamp);
+        let mut bus = control
+            .start_bus_capture(stamp, NodeId::Master, FRAMES)
+            .unwrap();
+        let (mut stream, recorder) = open(
+            scratch.path(),
+            RecordingConfig {
+                generation: stamp.generation,
+                sample_rate: RATE,
+                start_frame: START,
+                punch_in: None,
+                punch_out: None,
+                loop_frames: None,
+                project_loop: None,
+                audio: vec![
+                    AudioRoute {
+                        track: 0,
+                        channels: 2,
+                        source: Source::Physical {
+                            input_frames: 0,
+                            output_frames: 0,
+                        },
+                    },
+                    AudioRoute {
+                        track: 1,
+                        channels: 2,
+                        source: Source::Internal,
+                    },
+                ],
+                midi: vec![],
+                session_slots: false,
+                audio_queue_frames: FRAMES,
+                event_queue_capacity: FRAMES,
+            },
+        )
+        .unwrap();
+        let (monitor_in, monitor_out) = monitor_pair(FRAMES).unwrap();
+        let channels = InputChannels::Stereo(ChannelPair { left: 1, right: 2 });
+        let mut capture = Capture::new(
+            3,
+            stamp.generation,
+            START,
+            vec![InputRoute {
+                channels,
+                sink: stream.audio.remove(0),
+            }],
+            Some(InputMonitor {
+                channels,
+                sink: monitor_in,
+            }),
+        )
+        .unwrap();
+        let (mut monitor_control, _, mut monitor_output) = monitor::connect();
+        monitor_control
+            .set(Some(OutputMonitor {
+                generation: stamp.generation,
+                track: Some(route),
+                gain: 0.25,
+                sink: monitor_out,
+            }))
+            .unwrap();
+        let config = OutputConfig {
+            device_id: String::new(),
+            device_name: String::new(),
+            sample_rate: RATE,
+            channels: 2,
+            pair: ChannelPair::default(),
+            cue_pair: None,
+            buffer_frames: None,
+            latency_frames: None,
+            sample_format: "f32".into(),
+        };
+        let counters = Counters::default();
+        control.seek(START);
+        control.play();
+        let mut samples = [0.0; 3 * FRAMES];
+        samples[3 * 11..3 * 12].copy_from_slice(&[0.875, 0.5, -0.25]);
+        let mut rendered = [0.0; 2 * FRAMES];
+        assert_eq!(
+            heap_ops_during(|| {
+                capture.process(Some(0), Some(1), FRAMES, Ok(&samples));
+                write_output(
+                    &mut output,
+                    &mut rendered,
+                    &config,
+                    &counters,
+                    &mut monitor_output,
+                    std::convert::identity,
+                );
+            }),
+            0
+        );
+
+        bus.seal();
+        let mut bus_pcm = [[0.0; 2]; FRAMES];
+        assert_eq!(bus.read(&mut bus_pcm), FRAMES);
+        assert_eq!(bus.dropped_frames(), 0);
+        assert_eq!(
+            stream.audio[0].push(stamp.generation, START, &bus_pcm),
+            FRAMES
+        );
+        let recording = recorder.finish(START + FRAMES as u64).unwrap();
+        let [take] = recording.takes() else {
+            panic!("expected one mixed take")
+        };
+        let [physical, master] = take.audio.as_slice() else {
+            panic!("expected two take destinations")
+        };
+        assert_eq!((take.start_frame, take.frame_count), (START, FRAMES as u64));
+        let mut expected_physical = [[0.0; 2]; FRAMES];
+        expected_physical[11] = [0.5, -0.25];
+        let mut expected_master = [[0.0; 2]; FRAMES];
+        let center = std::f32::consts::FRAC_1_SQRT_2;
+        expected_master[11] = [0.0625 * center, -0.03125 * center];
+        assert_eq!(bus_pcm, expected_master);
+        assert!(rendered.chunks_exact(2).eq(expected_master));
+        for (route, track, expected) in [
+            (physical, 0, expected_physical),
+            (master, 1, expected_master),
+        ] {
+            assert_eq!((route.track, route.missing_frames), (track, 0));
+            let audio = Audio::read(&route.path).unwrap();
+            assert_eq!(audio.sample_rate, RATE);
+            assert_eq!(audio.frames, expected);
+        }
     }
 
     #[test]
@@ -454,16 +642,33 @@ mod tests {
             })
             .collect();
         let clock = crate::RecordingClock::default();
-        let mut capture = Capture::new(1, 1, 100, routes, None).unwrap();
+        let (sink, mut monitor) = monitor_pair(16).unwrap();
+        let mut capture = Capture::new(
+            1,
+            1,
+            100,
+            routes,
+            Some(InputMonitor {
+                channels: InputChannels::Mono(0),
+                sink,
+            }),
+        )
+        .unwrap();
         capture.sync_to_output(clock.clone().after_count_in(3), 48_000);
         capture.process(Some(30), Some(10_000), 2, Ok(&[1.0; 2]));
         assert_eq!(capture.state.status().next_frame, 100);
+        let mut before = [[0.0; 2]; 2];
+        assert_eq!(monitor.mix(1, &mut before, 1.0), 2);
+        assert_eq!(before, [[1.0; 2]; 2]);
         clock.start(20_000);
         let crossing = [0.875, 0.875, 0.875, 0.75, 0.75, -0.25, 0.125];
         CAPTURE_HEAP_OPS.set(Some(0));
         capture.process(Some(32), Some(20_000), crossing.len(), Ok(&crossing));
         assert_eq!(CAPTURE_HEAP_OPS.replace(None), Some(0));
         assert_eq!(capture.state.status().next_frame, 104);
+        let mut monitored = [[0.0; 2]; 7];
+        assert_eq!(monitor.mix(1, &mut monitored, 1.0), crossing.len());
+        assert_eq!(monitored, crossing.map(|sample| [sample; 2]));
         let recording = recorder.finish(102).unwrap();
         let take = &recording.takes()[0];
         assert_eq!(take.start_frame, 100);

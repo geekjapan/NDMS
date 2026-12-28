@@ -72,6 +72,33 @@ fn load_sample(assignment: PreparedSampleAssignment, path: &Path) -> Result<Edit
         .map_err(|error| error.to_string())
 }
 
+fn load_chamber_ir(
+    assignment: PreparedSampleAssignment,
+    path: &Path,
+) -> Result<EditPreview, String> {
+    if !path
+        .metadata()
+        .map_err(|error| error.to_string())?
+        .is_file()
+    {
+        return Err("Choose a regular audio file.".into());
+    }
+    let source = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let input =
+        ndms_import::decode_chamber_ir(source, PreparedAudio::MAX_VERIFIED_FRAMES, || false)
+            .map_err(|error| error.to_string())?;
+    let asset = PreparedAudio::stage_chamber_ir(
+        Arc::new(input.audio),
+        input.metadata.channels,
+        input.right_input.map(Arc::new),
+    )
+    .map_err(|error| error.to_string())?;
+    assignment
+        .prepare(asset)
+        .map(|(edit, _)| edit)
+        .map_err(|error| error.to_string())
+}
+
 fn write_wave(path: &Path, audio: Audio, channels: u16) -> Result<(), String> {
     if audio.frames.is_empty() {
         return Err("The captured waveform is empty.".into());
@@ -156,6 +183,69 @@ impl Desktop {
         {
             return Err("Finish the current operation before editing a device.".into());
         }
+        Ok(())
+    }
+
+    pub(super) fn begin_custom_sample(
+        &mut self,
+        ctx: &Context,
+        stamp: Stamp,
+        device: ndms_session::DeviceId,
+        slot: u8,
+        source: crate::browser::AudioDrop,
+    ) -> Result<(), String> {
+        self.check_card_file_edit()?;
+        if self.card_job.is_some()
+            || self.strata_capture.is_some()
+            || self.browser.importing_audio()
+        {
+            return Err("Another audio file is still being processed.".into());
+        }
+        let session = &self
+            .workspace
+            .as_ref()
+            .ok_or("The project has closed.")?
+            .session;
+        if stamp != session.stamp() {
+            return Err(
+                "The project changed. Open the current instrument before loading a sample.".into(),
+            );
+        }
+        let snapshot = session.command_snapshot();
+        self.start_card_job(ctx, false, move || {
+            use crate::browser::AudioDrop;
+            let wav = match source {
+                AudioDrop::File(path) | AudioDrop::Library(path) => {
+                    crate::custom_devices::import::sample(&path)?
+                }
+                AudioDrop::Factory(drop) if drop.stamp == stamp => {
+                    let (mut audio, _) = drop.sound.render();
+                    for frame in &mut audio.frames {
+                        frame[0] = frame[0] * 0.5 + frame[1] * 0.5;
+                    }
+                    let mut wav = Vec::new();
+                    audio
+                        .write_wav_to(&mut wav, 1)
+                        .map_err(|error| error.to_string())?;
+                    wav
+                }
+                _ => {
+                    return Err(
+                        "Drop a sample from the current browser or a local audio file.".into(),
+                    );
+                }
+            };
+            let edit = snapshot
+                .preview_custom_sample(device, slot, &wav)
+                .map_err(|e| e.to_string())?;
+            Ok(Completed::Edit {
+                expected: stamp,
+                applied_to: None,
+                label: "instrument sample",
+                edit: Box::new(edit),
+            })
+        })?;
+        self.status("Preparing the instrument sample…");
         Ok(())
     }
 
@@ -307,7 +397,7 @@ impl Desktop {
                     )
                     .map_err(|error| error.to_string())?;
                 self.start_card_job(ctx, false, move || {
-                    load_sample(assignment, &path).map(|edit| Completed::Edit {
+                    load_chamber_ir(assignment, &path).map(|edit| Completed::Edit {
                         expected: stamp,
                         applied_to: None,
                         label: "Chamber impulse response",

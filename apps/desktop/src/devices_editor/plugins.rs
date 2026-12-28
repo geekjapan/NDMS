@@ -9,15 +9,16 @@ use eframe::egui::{self, Context, Ui};
 use ndms_mcp::{HostRequest, HostRequestError};
 use ndms_plugins::PluginDescriptor;
 use ndms_plugins::{
-    ApprovedBinary, OpenCancellation, PluginError, PluginHost, PluginId, PluginInfo, StagedBinary,
+    ApprovedBinary, OpenCancellation, PluginError, PluginHost, PluginId, PluginInfo, PluginState,
+    StagedBinary,
 };
 use ndms_project::ProjectDocument;
-use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, TrackId};
+use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, TrackId};
 
 use super::{BinarySelection, Card, DeviceEditorEdit, HostedApproval, read_hosted_state};
 use crate::{
     midi_monitor::hosted,
-    playback::{hosted_loading, installed_worker as worker},
+    playback::{hosted_loading, installed_worker as worker, same_binary},
     theme,
 };
 
@@ -51,7 +52,7 @@ pub(super) struct PluginInspector {
     pub(super) focus: Option<super::HostedFocus>,
     approval: Option<HostedApproval>,
     pub(super) rack_request: Option<(super::RackHostedRequest, Option<ApprovedBinary>)>,
-    pub(super) rack_approved: std::collections::HashSet<DeviceId>,
+    pub(super) rack_approved: HashMap<DeviceId, Option<ApprovedBinary>>,
     allowed: HashMap<(u64, DeviceId), Option<ApprovedBinary>>,
     binaries: BinaryInspector,
     notice: Option<(DeviceId, String)>,
@@ -105,9 +106,15 @@ struct Target {
     track: TrackId,
     device: DeviceId,
     generation: u64,
-    reference: Option<String>,
+    saved: SavedState,
     plugin: PluginId,
     binary: Option<ApprovedBinary>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum SavedState {
+    Insert(Option<String>),
+    Rack { rack: DeviceId, bytes: Arc<[u8]> },
 }
 
 #[derive(PartialEq, Eq)]
@@ -156,7 +163,8 @@ enum HostEvent {
 
 impl ActiveEditor {
     fn midi_enabled(&self) -> bool {
-        self.capture.is_none()
+        matches!(self.target.saved, SavedState::Insert(_))
+            && self.capture.is_none()
             && self.mcp.is_none()
             && matches!(
                 self.phase,
@@ -178,7 +186,7 @@ impl super::DeviceEditor {
         let editor = self.plugins.editor.as_ref()?;
         editor
             .target
-            .matches(session, &self.plugins.binaries)
+            .matches(session, &self.plugins.binaries, &self.plugins.rack_approved)
             .then_some(())?;
         editor.midi_surface()
     }
@@ -190,7 +198,12 @@ impl super::DeviceEditor {
         edits: Vec<hosted::Edit>,
     ) {
         let Some(editor) = self.plugins.editor.as_mut().filter(|editor| {
-            editor.midi_enabled() && editor.target.matches(session, &self.plugins.binaries)
+            editor.midi_enabled()
+                && editor.target.matches(
+                    session,
+                    &self.plugins.binaries,
+                    &self.plugins.rack_approved,
+                )
         }) else {
             return;
         };
@@ -256,9 +269,9 @@ impl PluginInspector {
     ) {
         let plugin = request.plugin;
         let device = session.rack_effect_id(request.rack, request.chain, request.slot);
-        let approved = device.is_some_and(|id| self.rack_approved.contains(&id));
+        let approved = device.and_then(|id| self.rack_approved.get(&id));
         let binary = self.effect_approval(plugin);
-        if binary.is_none() && !approved {
+        if binary.is_none() && approved.is_none() {
             ui.label(theme::secondary(
                 "Review the effect binary to enable processing.",
             ));
@@ -266,8 +279,11 @@ impl PluginInspector {
                 .choose_for_device(ui, session, request.track, plugin);
             return;
         }
-        if !approved || bypassed {
-            let label = if approved {
+        let approved_binary = approved
+            .zip(binary.as_ref())
+            .is_some_and(|(approved, binary)| same_binary(approved.as_ref(), binary.as_ref()));
+        if !approved_binary || bypassed {
+            let label = if approved_binary {
                 "Enable effect"
             } else {
                 "Allow this plug-in to process audio"
@@ -275,14 +291,14 @@ impl PluginInspector {
             if ui
                 .add_enabled(binary.is_some(), egui::Button::new(label))
                 .clicked()
-                && let Some(binary) = binary
+                && let Some(binary) = binary.clone()
             {
                 request.enabled = true;
                 self.rack_request = Some((request, binary));
                 ui.ctx().request_repaint();
             }
         }
-        if approved && ui.button("Revoke processing approval").clicked() {
+        if approved.is_some() && ui.button("Revoke processing approval").clicked() {
             request.enabled = false;
             self.rack_request = Some((request, None));
             ui.ctx().request_repaint();
@@ -293,6 +309,60 @@ impl PluginInspector {
         {
             self.playback_load_action = Some((request.stamp, request.track, device, action));
             ui.ctx().request_repaint();
+        }
+        let Some(device) = device else {
+            return;
+        };
+        let Some(leaf) = session.hosted_rack_effect(request.track, request.rack, device, plugin)
+        else {
+            return;
+        };
+        let Some(binary) = binary.filter(|_| approved_binary && supports_native_editor(plugin))
+        else {
+            return;
+        };
+        let target = Target {
+            track: request.track,
+            device,
+            plugin,
+            generation: request.stamp.generation,
+            saved: SavedState::Rack {
+                rack: request.rack,
+                bytes: leaf.state,
+            },
+            binary,
+        };
+        if !target.matches(session, &self.binaries, &self.rack_approved) {
+            return;
+        }
+        self.show_editor_notice(ui, device);
+        if self.show_load_failure(ui, session, device) {
+            return;
+        }
+        if self.editor.is_some() {
+            self.show_editor_controls(ui, session, device, plugin, ViewState::default());
+        } else if open_editor_button(ui, self.pending_open.is_none()) {
+            self.pending_open = Some((target, true));
+            ui.ctx().request_repaint();
+        }
+    }
+
+    pub(super) fn revoke_rack_editor(&mut self, device: DeviceId) {
+        self.rack_approved.remove(&device);
+        self.failed_loads.remove(&device);
+        if self
+            .pending_open
+            .as_ref()
+            .is_some_and(|(target, _)| target.device == device)
+        {
+            self.pending_open = None;
+        }
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.target.device == device)
+        {
+            self.editor = None;
         }
     }
 
@@ -366,7 +436,7 @@ impl PluginInspector {
         };
         let binary = self.binaries.approved(plugin).cloned();
         match Target::from_card(session, track, card, plugin, binary) {
-            Ok(target) if target.matches(session, &self.binaries) => {
+            Ok(target) if target.matches(session, &self.binaries, &self.rack_approved) => {
                 self.pending_open = Some((target, native));
                 true
             }
@@ -451,11 +521,16 @@ impl PluginInspector {
         }
 
         self.failed_loads.retain(|_, failure| {
-            session.is_some_and(|session| failure.target.matches(session, &self.binaries))
+            session.is_some_and(|session| {
+                failure
+                    .target
+                    .matches(session, &self.binaries, &self.rack_approved)
+            })
         });
         if let Some((target, native_first)) = self.pending_open.take()
             && self.editor.is_none()
-            && let Some(session) = session.filter(|session| target.matches(session, &self.binaries))
+            && let Some(session) = session
+                .filter(|session| target.matches(session, &self.binaries, &self.rack_approved))
         {
             self.failed_loads.remove(&target.device);
             match start_editor(session, target.clone(), native_first) {
@@ -483,8 +558,11 @@ impl PluginInspector {
         }
 
         let editor = self.editor.as_mut()?;
-        if !session.is_some_and(|session| editor.target.matches(session, &self.binaries))
-            || editor.mcp.as_ref().is_some_and(HostRequest::is_cancelled)
+        if !session.is_some_and(|session| {
+            editor
+                .target
+                .matches(session, &self.binaries, &self.rack_approved)
+        }) || editor.mcp.as_ref().is_some_and(HostRequest::is_cancelled)
         {
             if let Some(session) = session {
                 editor.finish_mcp(Err(HostRequestError::Disconnected), session.stamp());
@@ -565,22 +643,13 @@ impl PluginInspector {
                 changed,
                 close_warning,
             }) => {
-                let expected_state = editor.target.reference.clone();
-                let plugin = editor.target.plugin;
+                let edit = editor.target.state_edit(bytes, changed);
                 if let Some(error) = close_warning {
                     self.notice = Some((device, error));
                 }
                 self.editor = None;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                Some(DeviceEditorEdit::HostedState {
-                    command: Command::SetHostedPluginState {
-                        device,
-                        expected_state,
-                        bytes,
-                    },
-                    plugin,
-                    changed,
-                })
+                Some(edit)
             }
             Ok(HostEvent::Closed) => {
                 self.editor = None;
@@ -727,7 +796,10 @@ impl PluginInspector {
         };
         let binary = self.binaries.approved(plugin).cloned();
         let current = self.editor.as_ref().filter(|editor| {
-            editor.target.device == card.id && editor.target.matches(session, &self.binaries)
+            editor.target.device == card.id
+                && editor
+                    .target
+                    .matches(session, &self.binaries, &self.rack_approved)
         });
         let info = current.and_then(|editor| editor.parameters.info.as_ref());
         let descriptor = info.map(|info| &info.descriptor).or_else(|| {
@@ -782,13 +854,7 @@ impl PluginInspector {
             });
             ui.ctx().request_repaint();
         }
-        if let Some((_, message)) = self
-            .notice
-            .as_ref()
-            .filter(|(device, _)| *device == card.id)
-        {
-            ui.label(egui::RichText::new(message).color(theme::WARNING));
-        }
+        self.show_editor_notice(ui, card.id);
         if let Some(status) = self.playback_loads.get(&(track, card.id)) {
             if let Some(action) = status.show(ui, card.stage == DeviceKind::Instrument) {
                 self.playback_load_action = Some((session.stamp(), track, card.id, action));
@@ -799,23 +865,7 @@ impl PluginInspector {
                 return;
             }
         }
-        if let Some(failure) = self
-            .failed_loads
-            .get(&card.id)
-            .filter(|failure| failure.target.matches(session, &self.binaries))
-        {
-            ui.colored_label(theme::WARNING, "Plug-in couldn't load.");
-            ui.label(theme::secondary(&failure.reason));
-            if ui
-                .add_enabled(
-                    self.editor.is_none() && self.pending_open.is_none(),
-                    egui::Button::new("Try again"),
-                )
-                .clicked()
-                && self.queue_editor(session, track, card.id, plugin, failure.native)
-            {
-                ui.ctx().request_repaint();
-            }
+        if self.show_load_failure(ui, session, card.id) {
             return;
         }
         let mut view = ViewState::load(ui);
@@ -832,8 +882,70 @@ impl PluginInspector {
             view.full = !view.full;
             view.store(ui);
         }
+        if self.editor.is_some() {
+            self.show_editor_controls(ui, session, card.id, plugin, view);
+        } else {
+            if view.full {
+                ui.label(theme::secondary(
+                    "Load plug-in parameters to use MIDI Learn mappings for this device.",
+                ));
+            }
+            let parameters = view.full && ui.button("Load plug-in parameters").clicked();
+            let native = supports_native_editor(plugin)
+                && open_editor_button(ui, self.pending_open.is_none());
+            if !parameters && !native {
+                return;
+            }
+            if self.queue_editor(session, track, card.id, plugin, native) {
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+
+    fn show_editor_notice(&self, ui: &mut Ui, device: DeviceId) {
+        if let Some((_, message)) = self.notice.as_ref().filter(|(id, _)| *id == device) {
+            ui.label(egui::RichText::new(message).color(theme::WARNING));
+        }
+    }
+
+    fn show_load_failure(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        device: DeviceId,
+    ) -> bool {
+        let Some(failure) = self.failed_loads.get(&device).filter(|failure| {
+            failure
+                .target
+                .matches(session, &self.binaries, &self.rack_approved)
+        }) else {
+            return false;
+        };
+        ui.colored_label(theme::WARNING, "Plug-in couldn't load.");
+        ui.label(theme::secondary(&failure.reason));
+        if ui
+            .add_enabled(
+                self.editor.is_none() && self.pending_open.is_none(),
+                egui::Button::new("Try again"),
+            )
+            .clicked()
+        {
+            self.pending_open = Some((failure.target.clone(), failure.native));
+            ui.ctx().request_repaint();
+        }
+        true
+    }
+
+    fn show_editor_controls(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        device: DeviceId,
+        plugin: PluginId,
+        mut view: ViewState,
+    ) {
         if let Some(editor) = self.editor.as_mut() {
-            if editor.target.device != card.id {
+            if editor.target.device != device {
                 ui.label(theme::secondary("Another plug-in editor is open."));
                 return;
             }
@@ -944,7 +1056,10 @@ impl PluginInspector {
                     }
                     if view.full {
                         let target = editor.target.midi_device();
-                        let current = editor.target.matches(session, &self.binaries);
+                        let current =
+                            editor
+                                .target
+                                .matches(session, &self.binaries, &self.rack_approved);
                         let learn = editor.midi_enabled() && current;
                         if let Some(focus) = editor.parameters.show(
                             ui,
@@ -958,28 +1073,6 @@ impl PluginInspector {
                         view.store(ui);
                     }
                 }
-            }
-        } else {
-            if view.full {
-                ui.label(theme::secondary(
-                    "Load plug-in parameters to use MIDI Learn mappings for this device.",
-                ));
-            }
-            let parameters = view.full && ui.button("Load plug-in parameters").clicked();
-            let native = supports_native_editor(plugin)
-                && ui
-                    .button("Open editor")
-                    .on_hover_text(if cfg!(target_os = "linux") {
-                        "Allow this plug-in to access your X11 display for this editor session."
-                    } else {
-                        "Open the plug-in's own editor."
-                    })
-                    .clicked();
-            if !parameters && !native {
-                return;
-            }
-            if self.queue_editor(session, track, card.id, plugin, native) {
-                ui.ctx().request_repaint();
             }
         }
     }
@@ -1003,6 +1096,16 @@ impl PluginInspector {
             self.queue_editor(session, track, card.id, plugin, true);
         }
     }
+}
+
+fn open_editor_button(ui: &mut Ui, enabled: bool) -> bool {
+    ui.add_enabled(enabled, egui::Button::new("Open editor"))
+        .on_hover_text(if cfg!(target_os = "linux") {
+            "Allow this plug-in to access your X11 display for this editor session."
+        } else {
+            "Open the plug-in's own editor."
+        })
+        .clicked()
 }
 
 fn supports_native_editor(plugin: PluginId) -> bool {
@@ -1055,26 +1158,90 @@ impl Target {
             track,
             device: card.id,
             generation: session.stamp().generation,
-            reference: state_reference(card.value)?,
+            saved: SavedState::Insert(state_reference(card.value)?),
             plugin,
             binary,
         })
     }
 
-    fn matches(&self, session: &ProjectSession, binaries: &BinaryInspector) -> bool {
-        let same_binary = match (self.binary.as_ref(), binaries.approved(self.plugin)) {
-            (None, None) => self.plugin == APPROVED,
-            (Some(selected), Some(current)) => selected.same_approval(current),
-            _ => false,
-        };
-        if session.stamp().generation != self.generation || !same_binary {
+    fn matches(
+        &self,
+        session: &ProjectSession,
+        binaries: &BinaryInspector,
+        rack_approved: &HashMap<DeviceId, Option<ApprovedBinary>>,
+    ) -> bool {
+        if session.stamp().generation != self.generation
+            || !same_binary(self.binary.as_ref(), binaries.approved(self.plugin))
+            || (self.binary.is_none() && self.plugin != APPROVED)
+        {
             return false;
         }
-        session
-            .hosted_device(self.track, self.device, self.plugin)
-            .is_some_and(|(_, value)| {
-                state_reference(value).is_ok_and(|reference| reference == self.reference)
-            })
+        if let SavedState::Rack { .. } = self.saved
+            && !rack_approved
+                .get(&self.device)
+                .is_some_and(|binary| same_binary(self.binary.as_ref(), binary.as_ref()))
+        {
+            return false;
+        }
+        self.current_state(session)
+            .is_some_and(|state| state == self.saved)
+    }
+
+    fn current_state(&self, session: &ProjectSession) -> Option<SavedState> {
+        match self.saved {
+            SavedState::Insert(_) => {
+                let (_, value) = session.hosted_device(self.track, self.device, self.plugin)?;
+                Some(SavedState::Insert(state_reference(value).ok()?))
+            }
+            SavedState::Rack { rack, .. } => {
+                let leaf =
+                    session.hosted_rack_effect(self.track, rack, self.device, self.plugin)?;
+                Some(SavedState::Rack {
+                    rack,
+                    bytes: leaf.state,
+                })
+            }
+        }
+    }
+
+    fn state_edit(&self, bytes: Vec<u8>, changed: Vec<u32>) -> DeviceEditorEdit {
+        let command = match &self.saved {
+            SavedState::Insert(reference) => Command::SetHostedPluginState {
+                device: self.device,
+                expected_state: reference.clone(),
+                bytes,
+            },
+            SavedState::Rack {
+                rack,
+                bytes: expected_state,
+            } => Command::EditRack {
+                rack: *rack,
+                edit: RackEdit::SetHostedEffectState {
+                    device: self.device,
+                    plugin_id: self.plugin,
+                    expected_state: expected_state.clone(),
+                    bytes,
+                },
+            },
+        };
+        DeviceEditorEdit::HostedState {
+            command,
+            plugin: self.plugin,
+            changed,
+        }
+    }
+
+    fn initial_state(&self, doc: &ProjectDocument) -> Result<Option<PluginState>, String> {
+        match &self.saved {
+            SavedState::Insert(reference) => reference
+                .as_deref()
+                .map(|reference| read_hosted_state(doc, self.plugin, reference))
+                .transpose(),
+            SavedState::Rack { bytes, .. } if bytes.is_empty() => Ok(None),
+            SavedState::Rack { bytes, .. } => PluginState::from_bytes(self.plugin, bytes.to_vec())
+                .map(Some)
+                .map_err(|error| error.to_string()),
+        }
     }
 }
 
@@ -1155,25 +1322,41 @@ fn automation_parameters(session: &ProjectSession, target: &Target) -> Vec<u32> 
     let Some(track) = session.track_index(target.track) else {
         return Vec::new();
     };
-    let Some((slot, _)) = session.hosted_device(target.track, target.device, target.plugin) else {
-        return Vec::new();
+    let owner = &session.document().manifest()["tracks"][track];
+    let lanes = crate::song::array(&owner["automation"]).iter();
+    let parameters = match target.saved {
+        SavedState::Insert(_) => {
+            let Some((slot, _)) = session.hosted_device(target.track, target.device, target.plugin)
+            else {
+                return Vec::new();
+            };
+            let slot = slot.map_or(-1, |slot| slot as i64);
+            lanes
+                .filter_map(|lane| {
+                    (lane["target"] == 3
+                        && lane["deviceIndex"].as_i64().unwrap_or(-1) == slot
+                        && lane["chain"].is_null()
+                        && lane["slot"].is_null()
+                        && !crate::song::array(&lane["points"]).is_empty())
+                    .then_some(())?;
+                    target
+                        .plugin
+                        .automation_parameter_number(lane["pluginParamId"].as_str()?)
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+        }
+        SavedState::Rack { rack, .. } => {
+            let Some(leaf) =
+                session.hosted_rack_effect(target.track, rack, target.device, target.plugin)
+            else {
+                return Vec::new();
+            };
+            lanes
+                .filter_map(|lane| leaf.active_automation_parameter(lane, target.plugin))
+                .collect()
+        }
     };
-    let slot = slot.map_or(-1, |slot| slot as i64);
-    crate::song::array(&session.document().manifest()["tracks"][track]["automation"])
-        .iter()
-        .filter(|lane| {
-            lane["target"] == 3
-                && lane["deviceIndex"].as_i64().unwrap_or(-1) == slot
-                && lane["chain"].is_null()
-                && lane["slot"].is_null()
-                && !crate::song::array(&lane["points"]).is_empty()
-        })
-        .filter_map(|lane| {
-            target
-                .plugin
-                .automation_parameter_number(lane["pluginParamId"].as_str()?)
-        })
-        .collect::<std::collections::BTreeSet<_>>()
+    parameters
         .into_iter()
         .take(ndms_plugins::wire::MAX_EVENTS)
         .collect()
@@ -1198,11 +1381,7 @@ fn run_editor(
 ) -> Result<(), String> {
     let plugin = target.plugin;
     let binary = target.binary.as_ref();
-    let initial = target
-        .reference
-        .as_deref()
-        .map(|reference| read_hosted_state(doc, plugin, reference))
-        .transpose()?;
+    let initial = target.initial_state(doc)?;
     if open_cancelled(&commands) {
         let _ = event.send(HostEvent::Closed);
         return Ok(());
@@ -1475,7 +1654,7 @@ mod tests {
         let (target, native) = plugins.pending_open.take().unwrap();
         assert!(native);
         assert_eq!(target.device, device);
-        assert!(target.matches(&session, &plugins.binaries));
+        assert!(target.matches(&session, &plugins.binaries, &plugins.rack_approved));
     }
 
     #[test]

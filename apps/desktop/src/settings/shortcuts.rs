@@ -99,6 +99,21 @@ impl Preferences {
         self.set_slot(UserTool(id), Slot::Primary, Some(binding));
     }
 
+    pub(crate) fn envelope_bindings(&self) -> Vec<(EnvelopeCommand, KeyboardShortcut)> {
+        EnvelopeCommand::ALL
+            .into_iter()
+            .flat_map(|(command, ..)| {
+                Slot::ALL.into_iter().filter_map(move |slot| {
+                    let id = Shortcut::envelope(command);
+                    let binding = self.slot_binding(id, slot)?;
+                    (valid_capture(id, slot, binding)
+                        && self.conflicts_for(id, slot, binding).is_empty())
+                    .then_some((command, binding))
+                })
+            })
+            .collect()
+    }
+
     fn reset_shortcut(&mut self, id: Shortcut) {
         self.shortcuts.remove(&id);
         self.cleared_shortcuts.remove(&id);
@@ -106,7 +121,7 @@ impl Preferences {
     }
 
     fn reset_shortcuts(&mut self) {
-        for (id, ..) in commands() {
+        for (id, _) in shortcut_commands() {
             self.reset_shortcut(id);
         }
         self.shortcuts.retain(|id, _| !matches!(id, UserTool(_)));
@@ -185,8 +200,8 @@ impl Preferences {
         slot: Slot,
         binding: KeyboardShortcut,
     ) -> Vec<(Shortcut, Slot)> {
-        commands()
-            .map(|(other, ..)| other)
+        shortcut_commands()
+            .map(|(other, _)| other)
             .chain(self.tool_ids())
             .flat_map(|other| Slot::ALL.map(|other_slot| (other, other_slot)))
             .filter(|&(other, other_slot)| {
@@ -479,7 +494,8 @@ impl Editor {
             ui.checkbox(&mut self.edited_only, tr("Edited only"));
             if ui
                 .add_enabled(
-                    commands().any(|(id, ..)| prefs.is_edited(id)) || prefs.has_tool_shortcuts(),
+                    shortcut_commands().any(|(id, _)| prefs.is_edited(id))
+                        || prefs.has_tool_shortcuts(),
                     egui::Button::new(tr("Reset all shortcuts…")),
                 )
                 .clicked()
@@ -503,7 +519,7 @@ impl Editor {
         egui::ScrollArea::vertical().max_height(275.0).show(ui, |ui| {
             let mut shown = false;
             let mut shown_tools = false;
-            for (id, name) in commands().map(|(id, name, _)| (id, name)).chain(
+            for (id, name) in shortcut_commands().chain(
                 tools.iter().filter_map(|tool| Some((UserTool(tool.stable_id?), tool.title.as_str()))),
             ) {
                 let editing = matches!(self.edit, Some(Edit::Capture(current, ..) | Edit::Reset(current)) if current == id);
@@ -649,9 +665,9 @@ impl Editor {
                         .find(|tool| tool.stable_id == Some(id))
                         .map_or_else(|| tr("Your tools"), |tool| tool.title.as_str()),
                 ),
-                _ => commands()
-                    .find(|(command, ..)| *command == other)
-                    .map(|(_, name, _)| tr(name)),
+                _ => shortcut_commands()
+                    .find(|(command, _)| *command == other)
+                    .map(|(_, name)| tr(name)),
             };
             if let Some(name) = name {
                 let key = prefs
@@ -688,6 +704,11 @@ impl Editor {
 pub(super) fn valid_capture(id: Shortcut, slot: Slot, binding: KeyboardShortcut) -> bool {
     let key = binding.logical_key;
     let modifiers = binding.modifiers;
+    if id.is_envelope()
+        && binding == KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::P)
+    {
+        return false;
+    }
     if matches!(id, UserTool(_))
         && (binding == KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::P)
             || (modifiers == Modifiers::COMMAND

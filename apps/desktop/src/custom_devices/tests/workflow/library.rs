@@ -228,6 +228,216 @@ fn f2402_device_library_rejects_stale_entries_and_roundtrips_samples() {
 }
 
 #[test]
+fn f2392_large_sample_roundtrips_through_saved_device_library() {
+    roundtrip_large_sample(48_000, 90 * 48_000 * 4, Card::Save);
+}
+
+#[test]
+#[ignore = "writes and verifies ten minutes of 48 kHz PCM and its portable package"]
+fn f2392_ten_minute_sample_roundtrips_through_saved_device_library() {
+    roundtrip_large_sample(48_000, 600 * 48_000 * 4, Card::SaveAs("Long Take".into()));
+}
+
+#[test]
+#[ignore = "writes and verifies two 128 MiB PCM payloads at 96 kHz"]
+fn f2392_exact_pcm_limit_is_not_charged_for_the_wav_header() {
+    roundtrip_large_sample(96_000, ndms_custom::MAX_SAMPLE_PCM_BYTES as u32, Card::Save);
+}
+
+fn roundtrip_large_sample(rate: u32, pcm_bytes: u32, first_save: Card) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (mut session, _) = project(&root.join("Origin.nota"));
+    let instrument = device(&session, DeviceKind::Instrument);
+    let mut wav = mono_wav();
+    wav[24..28].copy_from_slice(&rate.to_le_bytes());
+    wav[28..32].copy_from_slice(&(rate * 4).to_le_bytes());
+    wav[4..8].copy_from_slice(&(pcm_bytes + 36).to_le_bytes());
+    wav[40..44].copy_from_slice(&pcm_bytes.to_le_bytes());
+    wav.resize(pcm_bytes as usize + 44, 0);
+    let preview = session
+        .command_snapshot()
+        .preview_custom_sample(instrument.id, 0, &wav)
+        .unwrap();
+    session.commit_preview(preview).unwrap();
+    let review = Review::read(&session, instrument).unwrap();
+
+    let mut library = Library::default();
+    library.configure(Some(&root)).unwrap();
+    let rename = library
+        .apply_card(
+            &session,
+            session.stamp(),
+            instrument,
+            &review,
+            None,
+            first_save,
+        )
+        .unwrap();
+    if let Some(rename) = rename {
+        session.commit_preview(rename).unwrap();
+        let renamed = Review::read(&session, instrument).unwrap();
+        assert!(renamed.source.contains("Long Take"));
+        assert_eq!(renamed.samples, review.samples);
+    }
+    let review = Review::read(&session, instrument).unwrap();
+    let saved = library.entries()[0].clone();
+    let key = saved.key();
+    let file = library
+        .path()
+        .unwrap()
+        .join(key.strip_prefix("patch:").unwrap());
+    let portable = crate::custom_devices::import::draft(&file, Kind::Instrument).unwrap();
+    assert_eq!(portable.samples[0].1, wav);
+    drop(portable);
+    assert!(!library.path().unwrap().join(".samples").exists());
+    wav[44..48].copy_from_slice(&0.75_f32.to_le_bytes());
+    let digest = ProgramDigest::of(&wav);
+    assert_ne!(review.samples[0], *digest.as_bytes());
+    let preview = session
+        .command_snapshot()
+        .preview_custom_sample(instrument.id, 0, &wav)
+        .unwrap();
+    drop(wav);
+    session.commit_preview(preview).unwrap();
+    let review = Review::read(&session, instrument).unwrap();
+    library
+        .apply_card(
+            &session,
+            session.stamp(),
+            instrument,
+            &review,
+            Some(&saved),
+            Card::Save,
+        )
+        .unwrap();
+    let saved = library.entries()[0].clone();
+    assert_eq!(saved.key(), key);
+    assert_eq!(library.entries().len(), 1);
+
+    library.move_to_trash(&saved).unwrap();
+    assert!(library.entries().is_empty());
+    let mut reopened = Library::default();
+    reopened.configure(Some(&root)).unwrap();
+    let removed = reopened.trash_page(None).unwrap().entries.pop().unwrap();
+    reopened.restore_from_trash(&removed).unwrap();
+    let restored = reopened.entries()[0].clone();
+
+    let exported = root.join("TenMinute.notadevice");
+    reopened.export(&exported, &restored).unwrap();
+    let encoded = fs::metadata(&exported).unwrap().len();
+    assert!(encoded > u64::from(pcm_bytes) * 4 / 3);
+    if pcm_bytes >= 600 * 48_000 * 4 {
+        assert!(encoded > 128 * 1024 * 1024);
+    }
+    let mut imported = Library::default();
+    imported
+        .configure(Some(&root.join("OtherLibrary")))
+        .unwrap();
+    imported.import(&exported).unwrap();
+    imported.refresh().unwrap();
+
+    let mut receiver = ProjectSession::new(ProjectDocument::new());
+    let command = imported
+        .activate(&receiver, None, &imported.entries()[0])
+        .unwrap();
+    receiver.apply_manual(receiver.stamp(), &[command]).unwrap();
+    let received = Review::read(&receiver, device(&receiver, DeviceKind::Instrument)).unwrap();
+    assert_eq!(received.source, review.source);
+    assert_eq!(received.samples[0], *digest.as_bytes());
+    let inserted = device(&receiver, DeviceKind::Instrument);
+    assert!(
+        crate::custom_devices::Approvals::default()
+            .reviews(&receiver)
+            .pending
+            .iter()
+            .any(|target| target.location.approvable() == Some(inserted.into()))
+    );
+    receiver.undo(receiver.stamp()).unwrap();
+    assert!(receiver.track_id(0).is_none());
+
+    if pcm_bytes as usize == ndms_custom::MAX_SAMPLE_PCM_BYTES {
+        assert!(
+            session
+                .command_snapshot()
+                .preview_custom_sample(instrument.id, 1, &mono_wav())
+                .is_err()
+        );
+    } else {
+        let stamp = session.stamp();
+        assert!(
+            session
+                .apply_manual(
+                    stamp,
+                    &[Command::SetCustomDeviceSample {
+                        device: instrument.id,
+                        slot: 1,
+                        wav: Some(mono_wav()),
+                    }]
+                )
+                .is_err()
+        );
+        assert_eq!(stamp, session.stamp());
+        // A short local edit coexists with the large WAV. Use Saved restores both slots at once.
+        let preview = session
+            .command_snapshot()
+            .preview_custom_sample(instrument.id, 1, &mono_wav())
+            .unwrap();
+        session.commit_preview(preview).unwrap();
+        let changed = Review::read(&session, instrument).unwrap();
+        let stamp = session.stamp();
+        let preview = reopened
+            .apply_card(
+                &session,
+                stamp,
+                instrument,
+                &changed,
+                Some(&restored),
+                Card::UseSaved,
+            )
+            .unwrap()
+            .unwrap();
+        session.commit_preview(preview).unwrap();
+        assert_eq!(session.stamp().revision, stamp.revision + 1);
+        assert_eq!(
+            Review::read(&session, instrument).unwrap().samples,
+            review.samples
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(
+            Review::read(&session, instrument).unwrap().samples,
+            changed.samples
+        );
+    }
+    use std::io::{Seek, SeekFrom, Write};
+    let mut corrupt = fs::OpenOptions::new().write(true).open(&file).unwrap();
+    corrupt.seek(SeekFrom::End(-64)).unwrap();
+    corrupt.write_all(b"B").unwrap();
+    drop(corrupt);
+    assert!(
+        reopened
+            .activate(&receiver, None, &restored)
+            .err()
+            .unwrap()
+            .contains("fingerprint")
+    );
+    let corrupt_export = root.join("Corrupt.notadevice");
+    assert!(
+        reopened
+            .export(&corrupt_export, &restored)
+            .unwrap_err()
+            .contains("fingerprint")
+    );
+    assert!(!corrupt_export.exists());
+    reopened.move_to_trash(&restored).unwrap();
+    let broken = reopened.trash_page(None).unwrap().entries.pop().unwrap();
+    assert!(reopened.restore_from_trash(&broken).is_err());
+    assert!(reopened.entries().is_empty());
+    assert!(!file.exists());
+    assert_eq!(reopened.trash_page(None).unwrap().entries.len(), 1);
+}
+
+#[test]
 fn f2402_library_trash_refuses_replaced_files_and_collisions_and_keeps_embedded_samples() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();

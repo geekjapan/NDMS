@@ -67,6 +67,19 @@ pub fn card_metadata(source: &str) -> Result<Option<String>, Diagnostic> {
     lower::module_card(&syntax::parse(source)?)
 }
 
+/// Returns the names of an instrument's declared sample slots in slot order.
+/// The source must pass the same checks as normal compilation.
+pub fn sample_names(source: &str) -> Result<Vec<String>, Diagnostic> {
+    let syntax = syntax::parse(source)?;
+    let lowered = lower::build(&syntax, &[])?;
+    encode_verified(&lowered, None)?;
+    Ok(lowered
+        .sample_names
+        .into_iter()
+        .map(str::to_owned)
+        .collect())
+}
+
 /// Compiles a bounded subset of Nota's DSP source into verified NCDP v1 bytes.
 pub fn compile(source: &str) -> Result<Vec<u8>, Diagnostic> {
     compile_with_slots(source, &[])
@@ -101,7 +114,14 @@ fn compile_program(
     }
     let syntax = syntax::parse(source)?;
     let lowered = lower::build(&syntax, prior_slots)?;
-    let bytes = wire::encode(&lowered, patch);
+    encode_verified(&lowered, patch)
+}
+
+fn encode_verified(
+    lowered: &lower::Lowered<'_>,
+    patch: Option<&str>,
+) -> Result<Vec<u8>, Diagnostic> {
+    let bytes = wire::encode(lowered, patch);
     let checked = crate::validate_bytes(&bytes);
     if let Err(error) = checked {
         let at = match error {

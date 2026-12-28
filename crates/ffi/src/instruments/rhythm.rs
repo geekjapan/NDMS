@@ -1203,13 +1203,34 @@ pub(crate) fn source_chamber_ir(path: &Path) -> Result<Vec<u8>, NotaResult> {
     if file.metadata().map_err(|_| INVALID)?.len() > MAX_DEVICE_STATE as u64 {
         return Err(INVALID);
     }
-    let (audio, channels) = ndms_media::Audio::read_wav_file(&file).map_err(|_| INVALID)?;
     let name = path
         .file_stem()
         .and_then(|stem| stem.to_str())
         .ok_or(INVALID)?;
-    let bytes = ndms_effects::encode_chamber_ir(name, &audio.frames, audio.sample_rate, channels)
+    // Match the largest decoded frame count of the previously accepted PCM16 mono WAVs.
+    let input = ndms_import::decode_chamber_ir(file, MAX_DEVICE_STATE / 2, || false)
         .map_err(|_| INVALID)?;
+    if input.metadata.format == ndms_import::InputFormat::Aiff {
+        return Err(INVALID);
+    }
+    let audio = input.audio;
+    let bytes = if let Some(right) = input.right_input {
+        let frames = audio
+            .frames
+            .iter()
+            .zip(&right.frames)
+            .map(|(&[ll, lr], &[rl, rr])| [ll, lr, rl, rr])
+            .collect::<Vec<_>>();
+        ndms_effects::encode_chamber_ir(name, &frames, audio.sample_rate, 4)
+    } else {
+        ndms_effects::encode_chamber_ir(
+            name,
+            &audio.frames,
+            audio.sample_rate,
+            input.metadata.channels,
+        )
+    }
+    .map_err(|_| INVALID)?;
     (bytes.len() <= MAX_DEVICE_STATE)
         .then_some(bytes)
         .ok_or(INVALID)

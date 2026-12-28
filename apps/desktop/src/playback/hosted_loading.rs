@@ -593,14 +593,14 @@ impl Playback {
     pub(crate) fn rack_hosted_approvals(
         &self,
         session: &ProjectSession,
-    ) -> std::collections::HashSet<DeviceId> {
+    ) -> HashMap<DeviceId, Option<ApprovedBinary>> {
         self.hosted_permissions
             .iter()
             .filter_map(|consent| {
                 let HostedOwner::Rack { device, .. } = consent.owner else {
                     return None;
                 };
-                resolve_consent(session, consent).map(|_| device)
+                resolve_consent(session, consent).map(|_| (device, consent.binary.clone()))
             })
             .collect()
     }
@@ -978,7 +978,13 @@ mod tests {
         let remaining = playback.hosted_plan(&session).unwrap();
         assert_eq!(remaining.inserts.len(), 1);
         assert_eq!(remaining.inserts[0].rack_address().unwrap().slot, 0);
-        assert_eq!(playback.rack_hosted_approvals(&session), [sibling].into());
+        assert_eq!(
+            playback
+                .rack_hosted_approvals(&session)
+                .into_keys()
+                .collect::<Vec<_>>(),
+            [sibling]
+        );
 
         session
             .apply(
@@ -1015,7 +1021,13 @@ mod tests {
         assert!(playback.rack_hosted_approvals(&session).is_empty());
         assert!(!playback.hosted_plan(&session).unwrap().is_active());
         session.undo(session.stamp()).unwrap();
-        assert_eq!(playback.rack_hosted_approvals(&session), [sibling].into());
+        assert_eq!(
+            playback
+                .rack_hosted_approvals(&session)
+                .into_keys()
+                .collect::<Vec<_>>(),
+            [sibling]
+        );
         let document = session.document().clone();
         session.replace(document);
         assert!(!playback.hosted_plan(&session).unwrap().is_active());

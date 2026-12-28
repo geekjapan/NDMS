@@ -2,7 +2,7 @@
 
 # NDMS のローカル配布物
 
-最初に、対象の Rust ターゲットで次の 4 パッケージを Release ビルドする。5 本の実行ファイルを同じディレクトリにそろえる。
+既存の実行ファイルを使う場合は、対象の Rust ターゲットで次の 4 パッケージを Release ビルドする。5 本の実行ファイルを同じディレクトリにそろえる。
 ターゲット用の C/C++ ツールチェーンを用意する。Signalsmith の静的 DSP ライブラリは C++20 でコンパイルされる。
 
 ```sh
@@ -16,6 +16,21 @@ cargo build --release --locked --target TARGET -p ndms-cli -p ndms-desktop -p nd
 | macOS アプリと DMG | `aarch64-apple-darwin`、`x86_64-apple-darwin` | macOS の `hdiutil`、`lipo`、`otool` |
 | Windows セットアップ | `x86_64-pc-windows-msvc`、`aarch64-pc-windows-msvc` | NSIS の `makensis`、LLVM の `llvm-objdump`、7-Zip の `7z` |
 | Linux AppImage | `x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu` | GNU Binutils の `readelf`、`appimagetool`（`file` が必要）、SquashFS の `unsquashfs`、対象 CPU 用のローカル type-2 ランタイム |
+
+## ソースを同梱するビルド
+
+配布物に対応するプロジェクトのソースを残す場合は、ビルド対象を Git にコミットし、実行ファイルのディレクトリを省いて `--from-source` を指定する。次は Mac の例。
+
+```sh
+scratch=$(mktemp -d)
+python3 -B tools/package/package.py build --from-source aarch64-apple-darwin "$scratch/macos-arm64"
+```
+
+`stage` でも同じ指定を使える。ツールは HEAD から `NDMS-source.tar.gz` を作り、各ファイルの内容と実行属性をコミットの Git オブジェクトと照合する。照合済みのファイルだけを一時ディレクトリへ書き出し、そこで Cargo の Release ビルドを実行する。ビルド先は組み立てごとに作る一時ディレクトリ内の `target` で、`CARGO_TARGET_DIR` を共有しない。コンパイラは `RUSTC` か、未指定なら `PATH` 上の `rustc` を使用する。
+
+アーカイブは `package.json` と同じ場所に入る。`source.binary_build_source` にコミット、コンパイラと Cargo の版、出力先を除く Cargo の引数、アーカイブと実行ファイル 5 本の SHA-256 を記録する。既存のバイナリを渡して組み立てた場合、この欄は `UNVERIFIED` になる。
+
+この記録で確認できるのはローカルのビルドと同梱ソースの対応まで。環境変数や Cargo の設定、コンパイララッパーなどのビルド環境全体は記録しない。Cargo レジストリの依存ソースや OS の SDK はアーカイブに含まれない。依存の配布条件、第三者が検証できる署名、公開した配布物と更新先は別途確認する。
 
 ## 組み立てと確認
 
@@ -105,7 +120,7 @@ nix-shell packaging/nix/shell.nix -I nixpkgs=/path/to/pinned/nixpkgs
 
 ## 配布判定に必要な証拠
 
-`package.json` に対象、版、実行ファイルの依存、ソースのコミットと作業差分の有無、Cargo.lock と各ファイルの SHA-256 を記録する。対象の Cargo 通常依存とビルド依存、取得済み告知、組み込みフォント候補を記録し、Signalsmith Stretch と Linear の MIT 告知を同梱する。入力されたバイナリとソースの対応確認、Cargo 配布物に告知ファイルがない依存の確認、AppImage ランタイムの告知確認、対応ソースの提供は出荷前の残作業となる。
+`package.json` に対象、版、実行ファイルの依存、ソースのコミットと作業差分の有無、Cargo.lock と各ファイルの SHA-256 を記録する。対象の Cargo 通常依存とビルド依存、取得済み告知、組み込みフォント候補を記録し、Signalsmith Stretch と Linear の MIT 告知を同梱する。既存のバイナリを使う場合はビルド来歴と対応ソースの提供を確認する。告知ファイルがない依存や AppImage ランタイムの告知も出荷前に確認する。
 
 ステージまたは展開済みの配布物は、記録済みの `package.json` の SHA-256 と、組み立て時のソースチェックアウトを指定して照合する。ステージのディレクトリ名には、対象に応じて `NDMS.app`、`NDMS`、`NDMS.AppDir` を使う。Cargo の依存ソースと対象形式の検査ツールをローカルに用意する。
 
@@ -113,7 +128,7 @@ nix-shell packaging/nix/shell.nix -I nixpkgs=/path/to/pinned/nixpkgs
 python3 -B tools/package/check_distribution.py aarch64-apple-darwin "$stage" "$manifest_sha256" "$source_checkout"
 ```
 
-実行ファイルを起動せず、ネイティブ依存と収録ファイル、Cargo の依存一覧と告知、デスクトップに埋め込まれたフォント候補とスキル資料を照合する。ローカル更新の名前空間と対象を記録する。差異があれば終了コード 1 を返す。照合できた項目と未解決の項目を JSON に記録した場合は終了コード 2 を返す。告知の配布条件の確認、バイナリのビルド来歴、対応ソースの提供、公開更新先の確認には別途証拠が必要となる。
+実行ファイルを起動せず、ネイティブ依存と収録ファイル、Cargo の依存一覧と告知、デスクトップに埋め込まれたフォント候補とスキル資料を照合する。ローカル更新の名前空間と対象を記録する。差異があれば終了コード 1 を返す。照合できた項目と未解決の項目を JSON に記録した場合は終了コード 2 を返す。`--from-source` の場合は、記録した各実行ファイルと同梱ソースを再照合する。告知の配布条件、対応するソースの提供と公開更新先の確認には別途証拠が必要になる。
 
 Cargo 配布物に告知ファイルがない場合は `cargo-notices/index.json` の収録元を照合する。同じクレート名と版で、Cargo 配布物の VCS コミットと取得済み告知の SHA-256 が一致した場合だけ、固定した上流ソースの告知を同梱する。この照合はオフラインで行う。
 
@@ -121,4 +136,6 @@ Cargo 配布物に告知ファイルがない場合は `cargo-notices/index.json
 
 署名対象はアプリ、実行ファイル、生成した配布物。署名、公証、更新配布、更新失敗時の復旧、設定の分離、6 対象の実機確認はローカル組み立てとは別に記録する。実機での初回起動、録音、編集、書き出し、再読込の合否には、それぞれの操作証拠が必要となる。
 
-`2f157c7` の依存を対象に告知ファイルの有無を検査した。Linux arm64 / x64 では 350 / 351 件、Windows arm64 / x64 では 282 / 283 件で未発見 0 件。macOS arm64 / x64 では 308 / 309 件のうち各 1 件が未発見だった。`dispatch 0.2.0` はマニフェストの MIT 表記を確認できたが、対応するソースの版に独立した告知ファイルが見つからなかった。この件数はファイルの検出結果で、配布可否を判定するものではない。
+現在は Apple 向けの `objc2-foundation` が使う `Queue::main().exec_sync` を、`dispatch2` に委譲する [NDMS の互換クレート](../crates/dispatch-main/NOTICE) で提供する。依存の一覧ではリポジトリ内のマニフェストと一致するときだけ、その告知を採用する。
+
+以前の `2f157c7` の依存を対象に告知ファイルの有無を検査した。Linux arm64 / x64 では 350 / 351 件、Windows arm64 / x64 では 282 / 283 件で未発見 0 件。macOS arm64 / x64 では 308 / 309 件のうち各 1 件が未発見だった。`dispatch 0.2.0` はマニフェストの MIT 表記を確認できたが、対応するソースの版に独立した告知ファイルが見つからなかった。この件数はファイルの検出結果で、配布可否を判定するものではない。

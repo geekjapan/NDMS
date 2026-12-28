@@ -71,7 +71,7 @@ impl Sound {
         &self.kit.pads[self.pad].name
     }
 
-    pub(super) fn render(self) -> (Audio, u16) {
+    pub(crate) fn render(self) -> (Audio, u16) {
         self.kit.render_pad(self.pad).expect("factory catalog pad")
     }
 

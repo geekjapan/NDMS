@@ -228,6 +228,7 @@ pub(super) enum LearnTarget {
     CueLevel,
     Session(super::session_launch::Learn),
     Tool(tool_learn::Pick),
+    Rack(super::rack_learn::Pick),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -792,6 +793,7 @@ impl Preferences {
         hosted: Option<&hosted::Surface<'_>>,
     ) -> Result<(), &'static str> {
         let (parameter, scope) = match target {
+            LearnTarget::Rack(_) => return Err("Select a mute or solo button in the rack."),
             LearnTarget::Session(_) => return Err("Select a launch button in the Session grid."),
             LearnTarget::Selected(parameter) => (parameter, Scope::Selected),
             LearnTarget::Tool(pick) => {
@@ -1252,6 +1254,8 @@ pub(super) struct Edits {
     pub launches: Vec<super::session_launch::Edge>,
     pub tools: Vec<tool_learn::Trigger>,
     pub launch_mappings: Vec<Command>,
+    pub rack_mix: BTreeMap<super::rack_learn::Target, (bool, bool)>,
+    pub rack_mappings: Vec<Command>,
 }
 
 impl Edits {
@@ -1364,6 +1368,13 @@ impl Edits {
                     }),
             )
             .chain(self.launch_mappings)
+            .chain(self.rack_mappings)
+            .chain(
+                self.rack_mix
+                    .into_iter()
+                    .filter(|(_, (old, new))| old != new)
+                    .map(|(target, (_, new))| target.mix(new)),
+            )
             .chain(
                 self.cue_level
                     .filter(|(old, new)| (old - new).abs() > f64::EPSILON)

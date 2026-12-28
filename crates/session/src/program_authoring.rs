@@ -72,10 +72,10 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             };
             let device = edit.ids.0[track].devices(*kind)[*index];
             set_device_source(edit, device, source)?;
-            for (slot, wav) in samples {
-                sample::set(edit, device, *slot, Some(wav))?;
-            }
-            Ok(())
+            sample::set_local(edit, device, samples, false)
+        }
+        Command::SetCustomDeviceSamples { device, samples } => {
+            sample::set_local(edit, *device, samples, true)
         }
         Command::SetCustomDeviceSource { device, source } => {
             set_device_source(edit, *device, source)

@@ -1085,6 +1085,12 @@ pub enum Command {
         parameter_id: u32,
         normalized: f32,
     },
+    /// Locally verified package WAVs do not pass through command JSON.
+    #[serde(skip)]
+    SetCustomDeviceSamples {
+        device: DeviceId,
+        samples: std::sync::Arc<[(u8, Vec<u8>)]>,
+    },
     SetCustomDeviceSample {
         device: DeviceId,
         slot: u8,

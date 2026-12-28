@@ -314,7 +314,7 @@ impl<'a> Compiler<'a> {
         Ok((name, card))
     }
 
-    fn global_declaration(&mut self, binding: &syntax::Binding) -> Result<(), Diagnostic> {
+    fn global_declaration(&mut self, binding: &'a syntax::Binding) -> Result<(), Diagnostic> {
         let value = binding.value.as_ref();
         let global = if binding.mutable {
             let initial = value
@@ -364,11 +364,7 @@ impl<'a> Compiler<'a> {
                 }
                 "table" => Global::Buffer(self.table(args, *at)?),
                 "sample" => {
-                    let slot = self
-                        .globals
-                        .values()
-                        .filter(|symbol| matches!(symbol, Global::Sample(_)))
-                        .count();
+                    let slot = self.sample_names.len();
                     if self.image.kind != Kind::Instrument
                         || !args.is_empty()
                         || slot >= MAX_SAMPLES
@@ -377,6 +373,7 @@ impl<'a> Compiler<'a> {
                             at.error("sample() is available for up to eight instrument slots")
                         );
                     }
+                    self.sample_names.push(&binding.name);
                     Global::Sample(slot)
                 }
                 _ => Global::Constant(self.fixed(value.expect("call expression"))?),

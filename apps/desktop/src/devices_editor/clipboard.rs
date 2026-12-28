@@ -39,13 +39,14 @@ pub(super) fn menu(
     ui: &mut Ui,
     can_copy: bool,
     can_paste: bool,
+    can_duplicate: bool,
     has_child: bool,
 ) -> Option<Action> {
     [
         ("Copy", Action::Copy, can_copy),
         ("Cut", Action::Cut, can_copy),
         ("Paste", Action::Paste, can_paste),
-        ("Duplicate", Action::Duplicate, can_copy),
+        ("Duplicate", Action::Duplicate, can_duplicate),
         ("Delete", Action::Delete, has_child),
     ]
     .into_iter()
@@ -103,6 +104,17 @@ pub(super) fn apply(
             report(ui, session.stamp(), Some(error.to_string()));
             false
         }
+    }
+}
+
+pub(super) fn paste_notice(skipped: usize, drops_routes: bool) -> Option<String> {
+    match (skipped, drops_routes) {
+        (0, false) => None,
+        (0, true) => Some("Pasted without external routing.".into()),
+        (skipped, false) => Some(format!("Skipped {skipped} incompatible devices.")),
+        (skipped, true) => Some(format!(
+            "Skipped {skipped} incompatible devices. Pasted without external routing."
+        )),
     }
 }
 

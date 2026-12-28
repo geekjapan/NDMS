@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::fs;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -195,6 +196,154 @@ fn checkout_reports_a_changed_unversioned_script() {
         fs::read_to_string(script).unwrap(),
         "// A later script body"
     );
+}
+
+#[test]
+fn long_custom_sample_survives_named_save_and_checkout_and_detects_a_tampered_tail() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.nota");
+    let document = fixture(&source, 39);
+    let sample_dir = source.join("custom/samples");
+    fs::create_dir_all(&sample_dir).unwrap();
+    let pending = sample_dir.join("sample.wav");
+    let pcm_bytes = 16_u32 * 1024 * 1024 + 4;
+    let rate = 192_000_u32;
+    let mut header = Vec::with_capacity(44);
+    header.extend(b"RIFF");
+    header.extend((pcm_bytes + 36).to_le_bytes());
+    header.extend(b"WAVEfmt ");
+    header.extend(16_u32.to_le_bytes());
+    header.extend(3_u16.to_le_bytes());
+    header.extend(1_u16.to_le_bytes());
+    header.extend(rate.to_le_bytes());
+    header.extend((rate * 4).to_le_bytes());
+    header.extend(4_u16.to_le_bytes());
+    header.extend(32_u16.to_le_bytes());
+    header.extend(b"data");
+    header.extend(pcm_bytes.to_le_bytes());
+    fs::write(&pending, &header).unwrap();
+    let bytes = u64::from(pcm_bytes) + 44;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&pending)
+        .unwrap()
+        .set_len(bytes)
+        .unwrap();
+    let mut hash = Sha256::new();
+    hash.update(&header);
+    for _ in 0..(pcm_bytes / 4096) {
+        hash.update([0_u8; 4096]);
+    }
+    hash.update([0_u8; 4]);
+    let fingerprint = format!("{:x}", hash.finalize());
+    let reference = format!("custom/samples/{fingerprint}.wav");
+    fs::rename(pending, source.join(&reference)).unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["scripting"]["samples"] = json!([{"file": reference, "fingerprint": fingerprint}]);
+    put_manifest(&source, &manifest);
+
+    let saved_path = temp.path().join("saved.nota");
+    let document = ProjectDocument::open(&source).unwrap();
+    save_version(&document, &saved_path, None).unwrap();
+    let version = read_history(&saved_path).unwrap().head.unwrap();
+    let restored_path = temp.path().join("restored.nota");
+    let restored = checkout_version(&saved_path, &version, &restored_path).unwrap();
+    assert_eq!(
+        restored.manifest()["scripting"]["samples"][0]["file"],
+        reference
+    );
+    assert_eq!(
+        fs::metadata(restored_path.join(&reference)).unwrap().len(),
+        bytes
+    );
+
+    let mut tampered = fs::OpenOptions::new()
+        .write(true)
+        .open(saved_path.join(&reference))
+        .unwrap();
+    tampered.seek(SeekFrom::End(-4)).unwrap();
+    tampered.write_all(&1_f32.to_le_bytes()).unwrap();
+    drop(tampered);
+    let rejected = temp.path().join("rejected.nota");
+    assert!(matches!(
+        checkout_version(&saved_path, &version, &rejected),
+        Err(HistoryError::UnversionedState { path, .. }) if path == Path::new(&reference)
+    ));
+    assert!(!rejected.exists());
+    assert!(commit_version(&saved_path, None).unwrap().is_none());
+}
+
+#[test]
+fn checkout_rejects_mismatched_sample_names_and_keeps_separate_size_limits() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.nota");
+    let document = fixture(&source, 39);
+    let sample_dir = source.join("custom/samples");
+    fs::create_dir_all(&sample_dir).unwrap();
+    let mut manifest = document.manifest().clone();
+    let content = b"synthetic sidecar";
+    let fingerprint = format!("{:x}", Sha256::digest(content));
+    let reference = format!("custom/samples/{fingerprint}.wav");
+    let rejected = temp.path().join("rejected.nota");
+    fs::write(source.join(&reference), content).unwrap();
+    let row = json!({"file":reference,"fingerprint":fingerprint});
+    manifest["scripting"]["samples"] = json!([row, row]);
+    put_manifest(&source, &manifest);
+    let both = commit_version(&source, None).unwrap().unwrap();
+    checkout_version(&source, &both.id, &temp.path().join("duplicate.nota")).unwrap();
+    manifest["scripting"]["samples"][1]["fingerprint"] = json!("0".repeat(64));
+    put_manifest(&source, &manifest);
+    let bad = commit_version(&source, None).unwrap().unwrap();
+    assert!(matches!(
+        checkout_version(&source, &bad.id, &rejected),
+        Err(HistoryError::UnversionedState { path, .. }) if path == Path::new(&reference)
+    ));
+    assert!(!rejected.exists());
+    fs::remove_file(source.join(&reference)).unwrap();
+    for alias in [
+        format!("custom/samples/./{fingerprint}.wav"),
+        format!("custom/samples/{}.wav", fingerprint.to_uppercase()),
+        format!("custom/samples/{fingerprint}.js"),
+    ] {
+        fs::write(source.join(&alias), content).unwrap();
+        manifest["scripting"]["samples"] = json!([{"file": alias, "fingerprint": fingerprint}]);
+        put_manifest(&source, &manifest);
+        let version = commit_version(&source, None).unwrap().unwrap();
+        assert!(matches!(
+            checkout_version(&source, &version.id, &rejected),
+            Err(HistoryError::UnversionedState { path, .. }) if path == Path::new(&alias)
+        ));
+        assert!(!rejected.exists());
+        fs::remove_file(source.join(&alias)).unwrap();
+    }
+
+    manifest["scripting"]["samples"][0]["file"] = json!(reference);
+    put_manifest(&source, &manifest);
+    let version = commit_version(&source, None).unwrap().unwrap();
+    assert!(matches!(
+        checkout_version(&source, &version.id, &rejected),
+        Err(HistoryError::UnversionedState { path, .. }) if path == Path::new(&reference)
+    ));
+    assert!(!rejected.exists());
+
+    fs::File::create(source.join(&reference))
+        .unwrap()
+        .set_len(128 * 1024 * 1024 + 45)
+        .unwrap();
+    assert!(matches!(
+        checkout_version(&source, &version.id, &rejected),
+        Err(HistoryError::SizeLimit(path)) if path.ends_with(&reference)
+    ));
+    assert!(!rejected.exists());
+
+    fs::File::create(source.join(SCRIPT))
+        .unwrap()
+        .set_len(16 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(matches!(
+        commit_version(&source, None),
+        Err(HistoryError::SizeLimit(path)) if path.ends_with(SCRIPT)
+    ));
 }
 
 #[test]

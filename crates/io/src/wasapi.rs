@@ -2,8 +2,9 @@
 // Windows WASAPI output transport for the Nota port. See AUTHORS.
 
 use crate::{
-    Counters, IoError, MonitorEndpoint, Output, OutputConfig, OutputNegotiation, OutputProblem,
-    OutputSettings, asio, backend_error,
+    ChannelPair, Counters, IoError, MonitorEndpoint, Output, OutputConfig, OutputNegotiation,
+    OutputProblem, OutputSettings, asio, backend_error,
+    output_channels::{initialize_wasapi_layout, wasapi_layouts},
     wasapi_format::{PacketErrors, frames_for_period, packed_i24, padded_i24, period_for_frames},
     write_output,
 };
@@ -24,7 +25,7 @@ use std::{
 use windows::{
     Win32::{
         Devices::Properties::DEVPKEY_Device_FriendlyName,
-        Foundation::{CloseHandle, HANDLE, S_OK, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Foundation::{CloseHandle, E_INVALIDARG, HANDLE, S_OK, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Media::{
             Audio::*,
             KernelStreaming::{
@@ -69,6 +70,28 @@ impl Output {
             device: asio::Device::WasapiExclusive(device),
             config,
         })
+    }
+}
+
+impl OutputNegotiation {
+    /// Apply device-specific pairs after the exclusive layout is known and before playback starts.
+    pub fn set_wasapi_output_pairs(
+        &mut self,
+        pair: ChannelPair,
+        cue_pair: Option<ChannelPair>,
+    ) -> Result<(), IoError> {
+        if !matches!(self.device, asio::Device::WasapiExclusive(_)) {
+            return Err(IoError::UnsupportedOutputConfig);
+        }
+        OutputSettings {
+            pair,
+            cue_pair,
+            ..Default::default()
+        }
+        .validate_channels(self.config.channels)?;
+        self.config.pair = pair;
+        self.config.cue_pair = cue_pair;
+        Ok(())
     }
 }
 
@@ -225,6 +248,7 @@ impl Device {
                 return Err(backend_error("start WASAPI exclusive output", error));
             }
         }
+        counters.set_output_pairs(config.pair, config.cue_pair);
         renderer
             .send(Render {
                 endpoint,
@@ -270,13 +294,18 @@ fn prepare_client(
         None
     };
     let device = resolve_device(&enumerator, requested.as_ref())?;
-    let probe = activate_client(&device)?;
-    let format = select_format(&probe, settings)?;
-    let periods = device_periods(&probe, settings.buffer_frames, format.rate())?;
+    let (mut client, format) = initialize_wasapi_layout(|limit| {
+        stop.check_startup()?;
+        let probe = activate_client(&device)?;
+        let format = select_format(&probe, settings, stop, limit)?;
+        let initialized = device_periods(&probe, settings.buffer_frames, format.rate())
+            .and_then(|periods| initialize_client(&device, probe, format, periods, stop))
+            .map(|client| (client, format));
+        Ok((format.wave.Format.nChannels, initialized))
+    })?;
     let endpoint_id = device_string(&device)?;
     let id = DeviceId::new(HostId::Wasapi, &endpoint_id).to_string();
     let name = friendly_name(&device).unwrap_or(endpoint_id);
-    let mut client = initialize_client(&device, probe, format, periods, stop)?;
     client._default_watch = watch;
     let config = OutputConfig {
         device_id: id,
@@ -533,7 +562,7 @@ impl Format {
             unsafe { client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, self.ptr(), None) };
         match status {
             S_OK => Ok(Some(self)),
-            AUDCLNT_E_UNSUPPORTED_FORMAT => Ok(None),
+            AUDCLNT_E_UNSUPPORTED_FORMAT | E_INVALIDARG => Ok(None),
             code if code.is_ok() => Ok(None),
             code => Err(backend_error(
                 "check WASAPI exclusive format",
@@ -557,7 +586,12 @@ fn default_mask(channels: u16) -> u32 {
     }
 }
 
-fn select_format(client: &IAudioClient, settings: &OutputSettings) -> Result<Format, IoError> {
+fn select_format(
+    client: &IAudioClient,
+    settings: &OutputSettings,
+    stop: &Event,
+    limit: u16,
+) -> Result<Format, IoError> {
     // SAFETY: GetMixFormat returns a COM allocation with cbSize bytes beyond the base header.
     let mix = unsafe {
         let ptr = client
@@ -582,12 +616,6 @@ fn select_format(client: &IAudioClient, settings: &OutputSettings) -> Result<For
     };
     let preferred_rate = mix.Format.nSamplesPerSec;
     let preferred_channels = mix.Format.nChannels;
-    let required_channels = [Some(settings.pair), settings.cue_pair]
-        .into_iter()
-        .flatten()
-        .map(|pair| pair.left.max(pair.right) + 1)
-        .max()
-        .unwrap_or(2);
 
     let ext = mix.Format.wFormatTag == WAVE_FORMAT_EXTENSIBLE as u16
         && mix.Format.cbSize >= EXTENSION_SIZE;
@@ -606,8 +634,6 @@ fn select_format(client: &IAudioClient, settings: &OutputSettings) -> Result<For
                 pcm.tag == mix.Format.wFormatTag
             }
     });
-    // Keep the device layout first, then request other layouts that contain the same Main and Cue indices.
-    let channels = [preferred_channels, required_channels, 2, 4, 6, 8];
     let rates = [
         settings.sample_rate.unwrap_or(preferred_rate),
         preferred_rate,
@@ -620,10 +646,8 @@ fn select_format(client: &IAudioClient, settings: &OutputSettings) -> Result<For
         if rate == 0 || rates[..i].contains(&rate) {
             continue;
         }
-        for (i, &channels_count) in channels.iter().enumerate() {
-            if channels_count < required_channels || channels[..i].contains(&channels_count) {
-                continue;
-            }
+        for channels_count in wasapi_layouts(settings, limit) {
+            stop.check_startup()?;
             let mask = if ext && channels_count == preferred_channels {
                 mix.dwChannelMask
             } else {

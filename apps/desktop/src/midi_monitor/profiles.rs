@@ -3,26 +3,30 @@
 // Bundled profiles are adapted from Nota ea4778c2, src/managed/Nota.App/Controllers/Profiles.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use ndms_custom::ProgramDigest;
 use serde_json::{Value, json};
 
 use super::mapping::{Control, Kind};
 use super::surface::Protocol;
 
 mod arturia;
+mod editor;
 mod runtime;
 pub(super) use arturia::{MINILAB_MAIN, MINILAB_MCU, minilab_main_output, paired_minilab};
+pub(super) use editor::{Editor, Overrides};
 pub(super) use runtime::{Pickup, Runtime, Target};
 
 pub(super) const MIXER_ID: &str = "midi-mixer";
 pub(super) const MIXER_NAME: &str = "MIDI Mixer";
 const LAUNCHKEY_ID: &str = "novation.launchkey-mk3";
 const MAX_FILES: usize = 16;
+const MAX_DIRECTORY_ENTRIES: usize = 256;
 const MAX_BYTES: u64 = 64 * 1024;
 const MAX_CONTROLS: usize = 128;
 const MAX_PATTERNS: usize = 16;
@@ -85,6 +89,7 @@ struct Declaration {
     encoder: Encoder,
 }
 
+#[derive(Clone)]
 struct PortPattern {
     text: String,
     start: bool,
@@ -123,6 +128,13 @@ impl PortPattern {
     }
 }
 
+#[derive(Clone)]
+struct ProfileKey {
+    location: String,
+    definition: String,
+}
+
+#[derive(Clone)]
 pub(super) struct Profile {
     pub id: String,
     pub name: String,
@@ -132,6 +144,8 @@ pub(super) struct Profile {
     pickup: bool,
     patterns: Vec<PortPattern>,
     controls: BTreeMap<Control, Declaration>,
+    original_controls: Option<BTreeMap<Control, Declaration>>,
+    assignment_key: Option<ProfileKey>,
 }
 
 impl Profile {
@@ -169,6 +183,8 @@ impl Profile {
 pub(super) struct ProfileFiles {
     revision: u64,
     files: Vec<SelectedFile>,
+    managed: Vec<(PathBuf, Vec<u8>)>,
+    managed_warnings: Vec<String>,
     selection_warnings: Vec<String>,
 }
 
@@ -194,6 +210,31 @@ impl ProfileFiles {
         }
     }
 
+    pub fn reload_managed(&mut self, folder: &Path) {
+        self.managed.clear();
+        self.managed_warnings.clear();
+        let files = match managed_files(folder) {
+            Ok(files) => files,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+            Err(error) => {
+                self.managed_warnings
+                    .push(if error.kind() == io::ErrorKind::InvalidData {
+                        format!("Controller folder exceeds {MAX_FILES} profiles or {MAX_DIRECTORY_ENTRIES} entries.")
+                    } else {
+                        "Controller folder could not be read.".into()
+                    });
+                return;
+            }
+        };
+        for file in files {
+            let label = file_label(Path::new(&file.name));
+            match file.read() {
+                Ok(bytes) => self.managed.push((file.path, bytes)),
+                Err(error) => self.managed_warnings.push(format!("{label}: {error}")),
+            }
+        }
+    }
+
     pub fn count(&self) -> usize {
         self.files.len()
     }
@@ -206,9 +247,12 @@ impl ProfileFiles {
 struct SelectedFile {
     name: OsString,
     #[cfg(unix)]
-    parent: std::os::fd::OwnedFd,
-    #[cfg(not(unix))]
+    parent: Arc<std::os::fd::OwnedFd>,
     path: PathBuf,
+    #[cfg(windows)]
+    managed_parent: Option<Arc<Vec<File>>>,
+    #[cfg(unix)]
+    managed: bool,
 }
 
 fn file_label(path: &Path) -> String {
@@ -223,6 +267,92 @@ fn file_label(path: &Path) -> String {
         .unwrap_or_else(|| "Profile".into())
 }
 
+fn profile_name(name: &OsStr) -> bool {
+    let label = name.to_string_lossy();
+    Path::new(name)
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        && !label.eq_ignore_ascii_case("pages.json")
+        && !label.eq_ignore_ascii_case("overrides.json")
+}
+
+fn bounded_names(names: impl Iterator<Item = io::Result<OsString>>) -> io::Result<Vec<OsString>> {
+    let mut found = Vec::new();
+    for (index, name) in names.enumerate() {
+        let name = name?;
+        if index == MAX_DIRECTORY_ENTRIES {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if profile_name(&name) {
+            if found.len() == MAX_FILES {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            found.push(name);
+        }
+    }
+    found.sort_unstable();
+    Ok(found)
+}
+
+#[cfg(unix)]
+fn managed_files(path: &Path) -> io::Result<Vec<SelectedFile>> {
+    use rustix::fs::{Dir, Mode, OFlags, open, openat};
+    use std::{os::unix::ffi::OsStrExt, path::Component};
+
+    let path = std::path::absolute(path)?;
+    let mut parts = path.components();
+    if parts.next() != Some(Component::RootDir) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut folder = open("/", flags, Mode::empty())?;
+    for (depth, part) in parts.enumerate() {
+        let Component::Normal(name) = part else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        if depth >= 64 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        folder = openat(&folder, name, flags, Mode::empty())?;
+    }
+    let parent = Arc::new(folder);
+    let names = bounded_names(
+        Dir::read_from(parent.as_ref())?.filter_map(|entry| match entry {
+            Ok(entry) => {
+                let name = entry.file_name().to_bytes();
+                (!matches!(name, b"." | b"..")).then(|| Ok(OsStr::from_bytes(name).to_owned()))
+            }
+            Err(error) => Some(Err(error.into())),
+        }),
+    )?;
+    Ok(names
+        .into_iter()
+        .map(|name| SelectedFile {
+            path: path.join(&name),
+            name,
+            parent: Arc::clone(&parent),
+            managed: true,
+        })
+        .collect())
+}
+
+#[cfg(windows)]
+fn managed_files(path: &Path) -> io::Result<Vec<SelectedFile>> {
+    let path = std::path::absolute(path)?;
+    let handles = Arc::new(ndms_project::windows_files::lock_directory(&path, false)?);
+    let names =
+        bounded_names(std::fs::read_dir(&path)?.map(|entry| entry.map(|entry| entry.file_name())))?;
+    Ok(names
+        .into_iter()
+        .map(|name| SelectedFile {
+            path: path.join(&name),
+            name,
+            managed_parent: Some(Arc::clone(&handles)),
+        })
+        .collect())
+}
+
 impl SelectedFile {
     fn new(path: &Path) -> Result<Self, &'static str> {
         let name = path
@@ -230,12 +360,7 @@ impl SelectedFile {
             .filter(|_| path.is_absolute())
             .map(std::ffi::OsStr::to_os_string)
             .ok_or("Choose a JSON profile file.")?;
-        let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
-        let label = name.to_string_lossy();
-        if !extension.eq_ignore_ascii_case("json")
-            || label.eq_ignore_ascii_case("pages.json")
-            || label.eq_ignore_ascii_case("overrides.json")
-        {
+        if !profile_name(&name) {
             return Err("Expected a controller profile JSON file.");
         }
         #[cfg(unix)]
@@ -251,18 +376,31 @@ impl SelectedFile {
         Ok(Self {
             name,
             #[cfg(unix)]
-            parent,
-            #[cfg(not(unix))]
+            parent: Arc::new(parent),
             path: path.to_owned(),
+            #[cfg(windows)]
+            managed_parent: None,
+            #[cfg(unix)]
+            managed: false,
         })
     }
 
     fn open(&self) -> io::Result<File> {
         #[cfg(unix)]
         {
-            use rustix::fs::{Mode, OFlags, openat};
+            use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
+            if self.managed {
+                let metadata = statat(
+                    self.parent.as_ref(),
+                    self.name.as_os_str(),
+                    AtFlags::SYMLINK_NOFOLLOW,
+                )?;
+                if FileType::from_raw_mode(metadata.st_mode) != FileType::RegularFile {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+            }
             openat(
-                &self.parent,
+                self.parent.as_ref(),
                 self.name.as_os_str(),
                 OFlags::RDONLY
                     | OFlags::NOFOLLOW
@@ -278,6 +416,10 @@ impl SelectedFile {
         {
             use std::os::windows::fs::OpenOptionsExt;
             const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            if let Some(handles) = &self.managed_parent {
+                let parent = handles.last().ok_or(io::ErrorKind::InvalidInput)?;
+                return ndms_project::windows_files::open_dependency(parent, Path::new(&self.name));
+            }
             if !std::fs::symlink_metadata(&self.path)?.is_file() {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
@@ -298,6 +440,13 @@ impl SelectedFile {
             .map_err(|_| "Cannot inspect profile file.")?;
         if !metadata.is_file() {
             return Err("Expected a regular file.");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if self.managed && metadata.nlink() != 1 {
+                return Err("Expected a profile file without hard links.");
+            }
         }
         #[cfg(windows)]
         {
@@ -336,12 +485,24 @@ impl Catalog {
     pub fn load(files: &ProfileFiles) -> Self {
         let mut catalog = Self {
             profiles: Vec::new(),
-            warnings: files.selection_warnings.clone(),
+            warnings: files
+                .managed_warnings
+                .iter()
+                .chain(&files.selection_warnings)
+                .cloned()
+                .collect(),
         };
+        for (path, bytes) in &files.managed {
+            let key = ProgramDigest::of(path.as_os_str().as_encoded_bytes());
+            catalog.add(bytes, &file_label(path), true, format!("managed:{key}"));
+        }
         for file in &files.files {
             let label = file_label(Path::new(&file.name));
             match file.read() {
-                Ok(bytes) => catalog.add(&bytes, &label, true),
+                Ok(bytes) => {
+                    let key = ProgramDigest::of(file.path.as_os_str().as_encoded_bytes());
+                    catalog.add(&bytes, &label, true, format!("selected:{key}"));
+                }
                 Err(error) => catalog.warnings.push(format!("{label}: {error}")),
             }
         }
@@ -363,7 +524,7 @@ impl Catalog {
                 include_bytes!("profiles/novation.launchkey-mk3.json").as_slice(),
             ),
         ] {
-            catalog.add(bytes, label, false);
+            catalog.add(bytes, label, false, format!("shipped:{label}"));
         }
         for (id, name, protocol, pickup, patterns) in [
             (
@@ -401,14 +562,16 @@ impl Catalog {
                     .filter_map(|pattern| PortPattern::parse(pattern))
                     .collect(),
                 controls: BTreeMap::new(),
+                original_controls: None,
+                assignment_key: None,
             }));
         }
         catalog
     }
 
-    fn add(&mut self, bytes: &[u8], label: &str, user: bool) {
+    fn add(&mut self, bytes: &[u8], label: &str, user: bool, location: String) {
         let mut warn = |warning: &str| self.warnings.push(format!("{label}: {warning}"));
-        let profile = match parse(bytes, user, &mut warn) {
+        let profile = match parse(bytes, user, location, &mut warn) {
             Ok(profile) => profile,
             Err(error) => return warn(error),
         };
@@ -423,6 +586,14 @@ impl Catalog {
             return;
         }
         self.profiles.push(Arc::new(profile));
+    }
+
+    pub fn apply_assignments(&mut self, overrides: &Overrides) {
+        for profile in &mut self.profiles {
+            if let Err(error) = overrides.apply(Arc::make_mut(profile)) {
+                self.warnings.push(format!("{}: {error}", profile.id));
+            }
+        }
     }
 
     pub fn explicit(&self, id: &str) -> Option<&Arc<Profile>> {
@@ -499,7 +670,12 @@ impl Catalog {
     }
 }
 
-fn parse(bytes: &[u8], user: bool, warn: &mut impl FnMut(&str)) -> Result<Profile, &'static str> {
+fn parse(
+    bytes: &[u8],
+    user: bool,
+    location: String,
+    warn: &mut impl FnMut(&str),
+) -> Result<Profile, &'static str> {
     let root: Value = serde_json::from_slice(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes))
         .map_err(|_| "Invalid profile JSON.")?;
     if root["format"].as_u64() != Some(1) {
@@ -613,6 +789,11 @@ fn parse(bytes: &[u8], user: bool, warn: &mut impl FnMut(&str)) -> Result<Profil
         pickup: root["pickup"] != false,
         patterns,
         controls,
+        original_controls: None,
+        assignment_key: Some(ProfileKey {
+            location,
+            definition: ProgramDigest::of(root.to_string().as_bytes()).to_string(),
+        }),
     })
 }
 
@@ -814,6 +995,57 @@ mod tests {
         );
         assert!(runtime.rematch(&local, input, true));
         assert!(!runtime.launchkey_mode(input, output));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn f1055_user_profile_folder_bounds_scan_and_refuses_links() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let folder = root.join("controllers");
+        std::fs::create_dir(&folder)?;
+        let outside = root.join("outside.json");
+        std::fs::write(&outside, b"{}")?;
+        std::os::unix::fs::symlink(&outside, folder.join("link.json"))?;
+        std::fs::hard_link(&outside, folder.join("hard.json"))?;
+        std::fs::write(folder.join("pages.json"), b"{}")?;
+        let mut files = ProfileFiles::default();
+        files.reload_managed(&folder);
+        assert_eq!(
+            Catalog::load(&files).warnings,
+            [
+                "hard.json: Expected a profile file without hard links.",
+                "link.json: Profile file could not be opened as a regular file.",
+            ]
+        );
+
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&folder, &link)?;
+        files.reload_managed(&link);
+        assert_eq!(
+            Catalog::load(&files).warnings,
+            ["Controller folder could not be read."]
+        );
+
+        for number in 0..MAX_FILES {
+            std::fs::write(folder.join(format!("{number}.json")), b"{}")?;
+        }
+        files.reload_managed(&folder);
+        assert_eq!(
+            Catalog::load(&files).warnings,
+            ["Controller folder exceeds 16 profiles or 256 entries."]
+        );
+        let many = root.join("many");
+        std::fs::create_dir(&many)?;
+        for number in 0..=MAX_DIRECTORY_ENTRIES {
+            std::fs::write(many.join(format!("{number}.txt")), b"")?;
+        }
+        files.reload_managed(&many);
+        assert_eq!(
+            Catalog::load(&files).warnings,
+            ["Controller folder exceeds 16 profiles or 256 entries."]
+        );
         Ok(())
     }
 

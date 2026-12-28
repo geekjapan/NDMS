@@ -46,9 +46,22 @@ pub(super) struct Sharing {
 
 pub(crate) struct SampleCandidate {
     pub(crate) audio: Arc<Audio>,
+    pub(crate) right_input: Option<Arc<Audio>>,
     pub(crate) channels: u16,
     pub(crate) name: String,
     pub(crate) detected_root: Option<u8>,
+}
+
+impl SampleCandidate {
+    pub(crate) fn prepare(
+        &self,
+    ) -> Result<ndms_project::PreparedAudio, ndms_project::ProjectError> {
+        ndms_project::PreparedAudio::stage_chamber_ir(
+            Arc::clone(&self.audio),
+            self.channels,
+            self.right_input.clone(),
+        )
+    }
 }
 
 impl AsRef<[[f32; 2]]> for SampleCandidate {
@@ -190,7 +203,7 @@ impl AnalysisPanel {
                 "Share metadata for approved instrument samples",
             );
         }
-        if (instruments || server.has_toolset("session"))
+        if (instruments || server.has_toolset("session") || server.has_toolset("devices"))
             && self.sharing.samples == Grant::Published
             && !self.sharing.candidates.is_empty()
         {

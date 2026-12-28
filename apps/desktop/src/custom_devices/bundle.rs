@@ -13,8 +13,8 @@ use super::BundleIdentity;
 
 pub(super) const SOURCE_LIMIT: usize = 262_144;
 const STATE_LIMIT: usize = 1024;
-pub(super) const SAMPLE_BYTES: usize = 16 << 20;
-pub(super) const WAV_HEADER: usize = 44;
+pub(super) const SAMPLE_BYTES: usize = ndms_custom::MAX_SAMPLE_PCM_BYTES;
+pub(super) const WAV_HEADER: usize = ndms_custom::sample_wav::HEADER;
 
 pub(super) struct Stored {
     pub(super) identity: BundleIdentity,
@@ -93,7 +93,7 @@ pub(super) fn read_bounded(file: File, reference: &str, limit: usize) -> Result<
             "{reference}: expected a regular file of at most {limit} bytes."
         ));
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
     file.take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("{reference}: {error}"))?;
@@ -122,38 +122,72 @@ pub(super) fn unpack(mut source: String) -> (String, Vec<u32>) {
     (source, Vec::new())
 }
 
+fn open_sample(
+    document: &ProjectDocument,
+    digest: ProgramDigest,
+    budget: usize,
+) -> Result<(File, usize), String> {
+    let expected = format!("custom/samples/{digest}.wav");
+    let reference = reference(document, "samples", &digest.to_string(), &expected)?;
+    let path = document
+        .resolve_bundle_file(reference)
+        .map_err(|e| e.to_string())?;
+    let file = open_regular(&path).map_err(|e| format!("{reference}: {e}"))?;
+    let metadata = file.metadata().map_err(|e| format!("{reference}: {e}"))?;
+    if !metadata.is_file() || metadata.len() > (budget + WAV_HEADER) as u64 {
+        return Err(format!(
+            "{reference}: expected a regular WAV within the remaining sample budget."
+        ));
+    }
+    Ok((file, metadata.len() as usize))
+}
+
+// Only read the duration here. Approval verifies every frame and the full fingerprint.
+pub(super) fn sample_seconds(document: &ProjectDocument, fingerprint: [u8; 32]) -> Option<f64> {
+    let (mut file, size) = open_sample(
+        document,
+        ProgramDigest::from_bytes(fingerprint),
+        ndms_custom::MAX_SAMPLE_PCM_BYTES,
+    )
+    .ok()?;
+    let bytes = size.checked_sub(WAV_HEADER)?;
+    let mut header = [0; WAV_HEADER];
+    file.read_exact(&mut header).ok()?;
+    let rate = ndms_custom::sample_wav::sample_rate(&header, bytes)?;
+    Some((bytes / 4) as f64 / f64::from(rate))
+}
+
 pub(super) fn samples(
     document: &ProjectDocument,
     wanted: &[[u8; 32]; 8],
+    available: usize,
 ) -> Result<[Option<CustomSample>; 8], String> {
     let mut result = std::array::from_fn(|_| None);
-    let mut remaining = SAMPLE_BYTES;
+    let mut remaining = available.min(ndms_custom::MAX_SAMPLE_PCM_BYTES);
     for (fingerprint, slot) in wanted.iter().zip(&mut result) {
         if *fingerprint == [0; 32] {
             continue;
         }
-        let Sample { rate, pcm, .. } = sample(document, *fingerprint, &mut remaining)?;
+        let digest = ProgramDigest::from_bytes(*fingerprint);
+        let (file, size) = open_sample(document, digest, remaining)?;
+        let (rate, data) = ndms_custom::sample_wav::read_verified(file, size, digest)
+            .map_err(|e| format!("custom/samples/{digest}.wav: {e}"))?;
+        remaining -= size_of_val(data.as_ref());
         *slot = Some(CustomSample {
             rate,
             channels: 1,
-            data: pcm.into(),
+            data,
             fingerprint: *fingerprint,
         });
     }
     Ok(result)
 }
 
-pub(super) struct Sample {
-    pub(super) wav: Vec<u8>,
-    rate: u32,
-    pcm: Vec<f32>,
-}
-
-pub(super) fn sample(
+pub(super) fn package_sample(
     document: &ProjectDocument,
     fingerprint: [u8; 32],
     remaining: &mut usize,
-) -> Result<Sample, String> {
+) -> Result<Vec<u8>, String> {
     let digest = ProgramDigest::from_bytes(fingerprint);
     let expected = format!("custom/samples/{digest}.wav");
     let reference = reference(document, "samples", &digest.to_string(), &expected)?;
@@ -163,45 +197,24 @@ pub(super) fn sample(
             "{reference}: WAV fingerprint does not match the saved sample."
         ));
     }
-    let (rate, pcm) = pcm(&wav).ok_or_else(|| {
-        format!(
-            "{reference}: expected finite mono 32-bit float WAV, 8–384 kHz, at most 30 seconds."
-        )
-    })?;
+    if !valid_package_sample(&wav) {
+        return Err(format!(
+            "{reference}: expected finite mono 32-bit float WAV, 8–384 kHz, at most 600 seconds."
+        ));
+    }
     *remaining -= wav.len() - WAV_HEADER;
-    Ok(Sample { wav, rate, pcm })
+    Ok(wav)
 }
 
-pub(super) fn pcm(bytes: &[u8]) -> Option<(u32, Vec<f32>)> {
-    let header = bytes.get(..WAV_HEADER)?;
-    let data = &bytes[WAV_HEADER..];
-    let u32_at = |n| u32::from_le_bytes(header[n..n + 4].try_into().unwrap());
-    let u16_at = |n| u16::from_le_bytes(header[n..n + 2].try_into().unwrap());
-    let rate = u32_at(24);
-    if &header[..4] != b"RIFF"
-        || u32_at(4) as usize != bytes.len() - 8
-        || &header[8..16] != b"WAVEfmt "
-        || u32_at(16) != 16
-        || u16_at(20) != 3
-        || u16_at(22) != 1
-        || !(8_000..=384_000).contains(&rate)
-        || u32_at(28) != rate * 4
-        || u16_at(32) != 4
-        || u16_at(34) != 32
-        || &header[36..40] != b"data"
-        || u32_at(40) as usize != data.len()
-        || data.len() < 8
-        || !data.len().is_multiple_of(4)
-        || data.len() / 4 > rate as usize * 30
-    {
-        return None;
-    }
-    let samples = data
-        .chunks_exact(4)
-        .map(|sample| f32::from_le_bytes(sample.try_into().unwrap()))
-        .map(|sample| sample.is_finite().then_some(sample))
-        .collect::<Option<Vec<_>>>()?;
-    Some((rate, samples))
+pub(super) fn valid_package_sample(bytes: &[u8]) -> bool {
+    let Some(data) = bytes.get(WAV_HEADER..) else {
+        return false;
+    };
+    data.len() >= 8
+        && ndms_custom::sample_wav::sample_rate(bytes, data.len()).is_some()
+        && data
+            .chunks_exact(4)
+            .all(|frame| f32::from_le_bytes(frame.try_into().unwrap()).is_finite())
 }
 
 #[cfg(unix)]

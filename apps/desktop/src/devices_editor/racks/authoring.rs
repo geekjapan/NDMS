@@ -759,8 +759,32 @@ impl ChainControls {
             });
         }
         ui.horizontal_wrapped(|ui| {
-            check(ui, "Mute chain", self.mute, |mute| mix.mute = Some(mute));
-            check(ui, "Solo chain", self.solo, |solo| mix.solo = Some(solo));
+            for (solo, label, value, change) in [
+                (false, "Mute chain", self.mute, &mut mix.mute),
+                (true, "Solo chain", self.solo, &mut mix.solo),
+            ] {
+                #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                if edit.outer_chain.is_none()
+                    && crate::midi_monitor::rack_learn::select(
+                        ui,
+                        if kind == RackKind::Drum {
+                            if solo { "Solo pad" } else { "Mute pad" }
+                        } else {
+                            label
+                        },
+                        edit.stamp,
+                        crate::midi_monitor::rack_learn::Target {
+                            rack: edit.rack,
+                            chain,
+                            solo,
+                        },
+                    )
+                {
+                    continue;
+                }
+                let _ = solo;
+                check(ui, label, value, |value| *change = Some(value));
+            }
         });
         if mix != Mix::default() {
             edit.apply(RackEdit::SetChainMix {

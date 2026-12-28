@@ -454,7 +454,7 @@ pub(super) fn waveform(
             grid,
             clock: None,
         };
-        tools.interact(&response, target, frame, out);
+        tools.interact(&response, target, frame, position, out);
     }
     if commit {
         out.push(Command::SetAudioClipWarp {

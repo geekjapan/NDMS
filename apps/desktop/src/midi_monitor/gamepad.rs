@@ -18,7 +18,7 @@ use crate::playback::MappedSource;
 use super::{
     GamepadActivity, hosted,
     mapping::{Binding, Edits, LearnTarget, Preferences, ValueChange},
-    session_launch,
+    rack_learn, session_launch,
 };
 
 const AXIS_LEARN_THRESHOLD: i32 = 24;
@@ -266,6 +266,14 @@ impl State {
             let control = PadControl::Button(edge.button);
             let source = MappedSource::Gamepad(edge.pad);
             if !edge.pressed {
+                if receiving && mapping && attached(edge.pad) {
+                    rack_learn::apply(
+                        learner.rack_mappings,
+                        control.launch_source(),
+                        (true, false),
+                        &mut edits,
+                    );
+                }
                 if launch_receiving
                     && attached(edge.pad)
                     && let Some(launch) = launch
@@ -317,6 +325,14 @@ impl State {
                 activity.buttons.insert(
                     (edge.pad, edge.button),
                     session_launch::label(session, *target),
+                );
+            }
+            if live && mapping && !captured {
+                rack_learn::apply(
+                    learner.rack_mappings,
+                    control.launch_source(),
+                    (false, true),
+                    &mut edits,
                 );
             }
             if let Some(binding) = learner.preferences.gamepad_binding(control, session) {
@@ -376,6 +392,18 @@ impl State {
                 activity
                     .axes
                     .insert(axis.pad, session_launch::label(session, *target));
+            }
+            if receiving
+                && mapping
+                && !captured
+                && let Some(edges) = axis.change.edges
+            {
+                rack_learn::apply(
+                    learner.rack_mappings,
+                    axis.control.launch_source(),
+                    edges,
+                    &mut edits,
+                );
             }
             if let Some(binding) = learner.preferences.gamepad_binding(axis.control, session) {
                 if receiving && !captured {
@@ -455,6 +483,7 @@ impl Routing<'_> {
 }
 
 pub(super) struct Learner<'a> {
+    pub rack_mappings: &'a rack_learn::Mappings,
     pub preferences: &'a mut Preferences,
     pub pending: &'a mut Option<LearnTarget>,
     pub error: &'a mut Option<&'static str>,
@@ -473,6 +502,9 @@ impl Learner<'_> {
             return false;
         };
         let result = match target {
+            LearnTarget::Rack(pick) => pick
+                .bind(session, control.launch_source())
+                .map(|command| edits.rack_mappings.push(command)),
             LearnTarget::Session(learn) => session_launch::learn_command(
                 learn,
                 LaunchMapping::new(control.launch_source()),

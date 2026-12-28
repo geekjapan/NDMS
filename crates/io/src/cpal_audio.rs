@@ -2,7 +2,10 @@
 
 use crate::{
     AudioDeviceInfo, Counters, IoError, MonitorEndpoint, OutputConfig, OutputProblem,
-    OutputSettings, backend_error, verify_setting, write_output,
+    OutputSettings, backend_error,
+    cpal_startup::{Startup, try_layouts},
+    output_channels::{MAX_OUTPUT_CHANNELS, cpal_layouts},
+    verify_setting, write_output,
 };
 use cpal::{
     BufferSize, DeviceId, ErrorKind, FromSample, I24, Sample, SampleFormat, SizedSample,
@@ -23,6 +26,73 @@ pub(crate) fn pulse_buffer(device_id: &str) -> Option<u32> {
         .parse::<DeviceId>()
         .is_ok_and(|id| id.host() == cpal::HostId::PulseAudio)
         .then_some(1024)
+}
+
+#[cfg(target_os = "linux")]
+fn alsa_raw_target(id: &DeviceId) -> Option<DeviceId> {
+    if id.host() != cpal::HostId::Alsa {
+        return None;
+    }
+    let suffix = id.id().strip_prefix("plughw:")?;
+    Some(DeviceId::new(id.host(), format!("hw:{suffix}")))
+}
+
+fn alsa_hardware_width(id: &DeviceId) -> Option<u16> {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = alsa_raw_target(id)?;
+        return cpal::host_from_id(raw.host())
+            .ok()?
+            .device_by_id(&raw)?
+            .supported_output_configs()
+            .ok()?
+            .filter(|config| !config.sample_format().is_dsd())
+            .map(|config| config.channels())
+            .max();
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = id;
+        None
+    }
+}
+
+fn output_channel_limit(
+    id: &DeviceId,
+    native_channels: Option<u16>,
+    hardware_channels: Option<u16>,
+    settings: Option<&OutputSettings>,
+) -> u16 {
+    #[cfg(target_os = "linux")]
+    {
+        match id.host() {
+            // PulseAudio advertises remixable stream widths even on a two-channel sink.
+            cpal::HostId::PulseAudio => {
+                return native_channels.unwrap_or(0).min(MAX_OUTPUT_CHANNELS);
+            }
+            // ALSA plugins can remix all 64 advertised lanes into a stereo device.
+            cpal::HostId::Alsa if !id.id().starts_with("hw:") => {
+                if let Some(channels) = hardware_channels {
+                    return channels.min(MAX_OUTPUT_CHANNELS);
+                }
+                let requested = settings.map_or(0, |settings| {
+                    [Some(settings.pair), settings.cue_pair]
+                        .into_iter()
+                        .flatten()
+                        .map(|pair| pair.left.max(pair.right).saturating_add(1))
+                        .max()
+                        .unwrap_or(0)
+                });
+                return native_channels
+                    .unwrap_or(0)
+                    .max(requested)
+                    .min(MAX_OUTPUT_CHANNELS);
+            }
+            _ => {}
+        }
+    }
+    let _ = (id, native_channels, hardware_channels, settings);
+    MAX_OUTPUT_CHANNELS
 }
 
 pub(crate) fn enumerate() -> Result<Vec<AudioDeviceInfo>, IoError> {
@@ -51,11 +121,21 @@ pub(crate) fn enumerate() -> Result<Vec<AudioDeviceInfo>, IoError> {
         };
         let input = device.default_input_config().ok();
         let output = device.default_output_config().ok();
+        let default_channels = output.as_ref().map(SupportedStreamConfig::channels);
+        let limit = output_channel_limit(&id, default_channels, alsa_hardware_width(&id), None);
         let output_channels = device
             .supported_output_configs()
-            .ok()
-            .and_then(|configs| configs.map(|config| config.channels()).max())
-            .or_else(|| output.as_ref().map(SupportedStreamConfig::channels));
+            .into_iter()
+            .flatten()
+            .filter(|config| !config.sample_format().is_dsd())
+            .map(|config| config.channels())
+            .chain(
+                output
+                    .filter(|config| !config.sample_format().is_dsd())
+                    .map(|config| config.channels()),
+            )
+            .filter(|&channels| channels != 0 && channels <= limit)
+            .max();
         result.push(AudioDeviceInfo {
             is_default_input: Some(&id) == default_input.as_ref(),
             is_default_output: Some(&id) == default_output.as_ref(),
@@ -73,9 +153,10 @@ pub(crate) fn enumerate() -> Result<Vec<AudioDeviceInfo>, IoError> {
 
 pub(crate) struct Device {
     native: cpal::Device,
-    stream_config: StreamConfig,
-    sample_format: SampleFormat,
+    layouts: Vec<SupportedStreamConfig>,
 }
+
+type Render = (AudioEndpoint, MonitorEndpoint);
 
 impl Device {
     pub(crate) fn prepare(settings: &OutputSettings) -> Result<(Self, OutputConfig), IoError> {
@@ -96,10 +177,9 @@ impl Device {
                 .default_output_device()
                 .ok_or(IoError::NoDefaultOutput)?,
         };
-        let device_id = native
+        let id = native
             .id()
-            .map_err(|error| backend_error("get device ID", error))?
-            .to_string();
+            .map_err(|error| backend_error("get device ID", error))?;
         let device_name = native
             .description()
             .map_err(|error| backend_error("get device name", error))?
@@ -113,94 +193,127 @@ impl Device {
             backend_error("get default configuration", error)
         })?;
         let sample_rate = settings.sample_rate.unwrap_or(preferred.sample_rate());
-        let supports = |channels: u16, format: SampleFormat, range: &SupportedBufferSize| {
-            settings.validate_channels(channels).is_ok()
-                && !format.is_dsd()
-                && settings.buffer_frames.is_none_or(|requested| match range {
-                    SupportedBufferSize::Range { min, max } => (*min..=*max).contains(&requested),
-                    SupportedBufferSize::Unknown => true,
-                })
+        let limit = output_channel_limit(
+            &id,
+            Some(preferred.channels()),
+            alsa_hardware_width(&id),
+            Some(settings),
+        );
+        let allows_pcm =
+            |channels: u16, format: SampleFormat| channels <= limit && !format.is_dsd();
+        let supports = |config: &SupportedStreamConfig| {
+            allows_pcm(config.channels(), config.sample_format())
+                && config.sample_rate() == sample_rate
+                && settings.validate_channels(config.channels()).is_ok()
+                && settings
+                    .buffer_frames
+                    .is_none_or(|requested| match config.buffer_size() {
+                        SupportedBufferSize::Range { min, max } => {
+                            (*min..=*max).contains(&requested)
+                        }
+                        SupportedBufferSize::Unknown => true,
+                    })
         };
-        let config = if preferred.sample_rate() == sample_rate
-            && supports(
-                preferred.channels(),
-                preferred.sample_format(),
-                preferred.buffer_size(),
-            ) {
-            preferred
-        } else {
-            let formats = native
-                .supported_output_configs()
-                .map_err(|error| backend_error("get output configurations", error))?
-                .collect::<Vec<_>>();
-            let max_channels = formats
-                .iter()
-                .map(|format| format.channels())
-                .max()
-                .unwrap_or(0);
-            settings.validate_channels(max_channels.max(preferred.channels()))?;
-
-            formats
-                .into_iter()
-                .filter(|format| {
-                    supports(
-                        format.channels(),
-                        format.sample_format(),
-                        format.buffer_size(),
-                    )
-                })
-                .filter_map(|format| format.try_with_sample_rate(sample_rate))
-                .min_by_key(|format| {
-                    (
-                        format.sample_format() != preferred.sample_format(),
-                        format.sample_format() != SampleFormat::F32,
-                        format.channels(),
-                    )
-                })
-                .ok_or(IoError::UnsupportedOutputConfig)?
+        let default = supports(&preferred).then_some(preferred);
+        let formats = match native.supported_output_configs() {
+            Ok(formats) => formats.collect::<Vec<_>>(),
+            Err(_) if default.is_some() => Vec::new(),
+            Err(error) => return Err(backend_error("get output configurations", error)),
         };
-        let sample_format = config.sample_format();
-        let mut stream_config = config.config();
-        let requested = settings.buffer_frames;
-        #[cfg(target_os = "linux")]
-        let requested = requested.or_else(|| pulse_buffer(&device_id));
-        if let Some(frames) = requested {
-            stream_config.buffer_size = BufferSize::Fixed(frames);
-        }
+        let channels = formats
+            .iter()
+            .filter(|format| allows_pcm(format.channels(), format.sample_format()))
+            .map(|format| format.channels())
+            .chain(
+                allows_pcm(preferred.channels(), preferred.sample_format())
+                    .then_some(preferred.channels()),
+            )
+            .max()
+            .ok_or(IoError::UnsupportedOutputConfig)?;
+        settings.validate_channels(channels)?;
+        let compatible = formats
+            .iter()
+            .copied()
+            .filter_map(|format| format.try_with_sample_rate(sample_rate))
+            .filter(supports);
+        let layouts = cpal_layouts(default, compatible, |config| {
+            (
+                config.channels(),
+                config.sample_format() != preferred.sample_format(),
+                config.sample_format() != SampleFormat::F32,
+            )
+        });
+        let widest = layouts
+            .first()
+            .copied()
+            .ok_or(IoError::UnsupportedOutputConfig)?;
         Ok((
-            Self {
-                native,
-                stream_config,
-                sample_format,
-            },
+            Self { native, layouts },
             OutputConfig {
-                device_id,
+                device_id: id.to_string(),
                 device_name,
                 sample_rate,
-                channels: config.channels(),
+                channels: widest.channels(),
                 pair: settings.pair,
                 cue_pair: settings.cue_pair,
                 buffer_frames: settings.buffer_frames,
                 latency_frames: None,
-                sample_format: sample_format.to_string(),
+                sample_format: widest.sample_format().to_string(),
             },
         ))
     }
 
     pub(crate) fn start(
         self,
-        mut config: OutputConfig,
+        config: OutputConfig,
         endpoint: AudioEndpoint,
-        counters: Arc<Counters>,
+        counters: &mut Arc<Counters>,
         monitor: MonitorEndpoint,
     ) -> Result<(Stream, OutputConfig), IoError> {
+        let start = |format, counters, renderer| {
+            let (mut stream, config) = match self.open(&config, format, counters) {
+                Ok(result) => result,
+                Err(error) => return Err((error, Some(renderer))),
+            };
+            stream.startup.attach(renderer)?;
+            Ok((stream, config))
+        };
+        let (stream, config) = try_layouts(&self.layouts, (endpoint, monitor), start)?;
+        *counters = Arc::clone(&stream.startup.counters);
+        Ok((stream, config))
+    }
+
+    fn open(
+        &self,
+        config: &OutputConfig,
+        format: SupportedStreamConfig,
+        counters: Arc<Counters>,
+    ) -> Result<(Stream, OutputConfig), IoError> {
+        let mut config = config.clone();
+        config.channels = format.channels();
+        config.sample_format = format.sample_format().to_string();
+        let mut stream_config = format.config();
+        let requested = config.buffer_frames;
+        #[cfg(target_os = "linux")]
+        let requested = requested.or_else(|| pulse_buffer(&config.device_id));
+        if let Some(frames) = requested {
+            stream_config.buffer_size = BufferSize::Fixed(frames);
+        }
+
+        // A failed open must leave the endpoint available for the fallback.
+        let (startup, render) = Startup::new(counters);
         let shared_config = config.clone();
         macro_rules! build {
             ($sample:ty) => {
-                self.build::<$sample>(shared_config, endpoint, counters, monitor)
+                self.build::<$sample>(
+                    stream_config,
+                    shared_config,
+                    Arc::clone(&startup.counters),
+                    render,
+                )
             };
         }
-        let stream = match self.sample_format {
+        let stream = match format.sample_format() {
             SampleFormat::F32 => build!(f32),
             SampleFormat::F64 => build!(f64),
             SampleFormat::I8 => build!(i8),
@@ -225,23 +338,37 @@ impl Device {
         stream
             .play()
             .map_err(|error| backend_error("start output", error))?;
-        Ok((Stream(stream), config))
+        Ok((
+            Stream {
+                native: stream,
+                startup,
+            },
+            config,
+        ))
     }
 
     fn build<T>(
         &self,
+        stream_config: StreamConfig,
         config: OutputConfig,
-        mut endpoint: AudioEndpoint,
         counters: Arc<Counters>,
-        mut monitor: MonitorEndpoint,
+        mut render: rtrb::Consumer<Render>,
     ) -> Result<cpal::Stream, cpal::Error>
     where
         T: SizedSample + FromSample<f32>,
     {
         let errors = Arc::clone(&counters);
+        let mut active = None;
         self.native.build_output_stream(
-            self.stream_config,
+            stream_config,
             move |output: &mut [T], info| {
+                if active.is_none() {
+                    active = render.pop().ok();
+                }
+                let Some((endpoint, monitor)) = &mut active else {
+                    output.fill(pcm_sample::<T>(0.0));
+                    return;
+                };
                 let time = info.timestamp();
                 let delay = time.playback.saturating_duration_since(time.callback);
                 let frames = (delay.as_secs_f64() * f64::from(config.sample_rate)).round() as u32;
@@ -253,11 +380,11 @@ impl Device {
                     Relaxed,
                 );
                 write_output(
-                    &mut endpoint,
+                    endpoint,
                     output,
                     &config,
                     &counters,
-                    &mut monitor,
+                    monitor,
                     pcm_sample::<T>,
                 );
             },
@@ -292,18 +419,20 @@ fn pcm_sample<T: SizedSample + FromSample<f32>>(sample: f32) -> T {
     Sample::from_sample(sample)
 }
 
-pub(crate) struct Stream(cpal::Stream);
+pub(crate) struct Stream {
+    native: cpal::Stream,
+    startup: Startup<Render>,
+}
 
 impl Stream {
     pub(crate) fn problem(&self) -> Option<OutputProblem> {
-        // Disconnection is delivered by CPAL's error callback.
-        None
+        self.startup.problem()
     }
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        let _ = self.0.pause();
+        let _ = self.native.pause();
     }
 }
 
@@ -317,6 +446,39 @@ mod tests {
         assert_eq!(pulse_buffer("pulseaudio:ndms"), Some(1024));
         assert_eq!(pulse_buffer("alsa:pulse"), None);
         assert_eq!(pulse_buffer("alsa:default"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn device_channel_limits_keep_automatic_aliases_at_their_default_width() {
+        use crate::ChannelPair;
+
+        let pulse = DeviceId::new(cpal::HostId::PulseAudio, "test");
+        let alsa_alias = DeviceId::new(cpal::HostId::Alsa, "default");
+        let alsa_plug = DeviceId::new(cpal::HostId::Alsa, "plughw:CARD=test,DEV=0");
+        let alsa_raw = DeviceId::new(cpal::HostId::Alsa, "hw:CARD=test,DEV=0");
+        assert_eq!(alsa_raw_target(&alsa_plug), Some(alsa_raw.clone()));
+        assert_eq!(alsa_raw_target(&alsa_alias), None);
+        let explicit = OutputSettings {
+            cue_pair: Some(ChannelPair { left: 8, right: 9 }),
+            ..Default::default()
+        };
+        assert_eq!(
+            output_channel_limit(&pulse, Some(2), None, Some(&explicit)),
+            2
+        );
+        assert_eq!(output_channel_limit(&pulse, Some(1), None, None), 1);
+        assert_eq!(output_channel_limit(&alsa_alias, Some(2), None, None), 2);
+        assert_eq!(
+            output_channel_limit(&alsa_alias, Some(2), None, Some(&explicit)),
+            10
+        );
+        assert_eq!(output_channel_limit(&alsa_raw, Some(2), None, None), 64);
+        assert_eq!(output_channel_limit(&alsa_plug, Some(2), Some(8), None), 8);
+        assert_eq!(
+            output_channel_limit(&alsa_plug, Some(2), Some(8), Some(&explicit)),
+            8
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@
 
 pub(crate) mod articulation;
 pub(crate) mod audio_tools;
+pub(crate) use audio_tools::{EnvelopeCommand, EnvelopeContext, EnvelopeTarget};
 pub(crate) mod audio_view;
 mod clip_set;
 mod fold;
@@ -254,6 +255,25 @@ impl Editor {
 
     pub(crate) fn clip_envelope_preview(&self, stamp: Stamp) -> Option<(ClipId, u64, &Command)> {
         (self.page == Page::Clip).then(|| self.audio_tools.preview(stamp))?
+    }
+
+    pub(crate) fn envelope_context(&self, stamp: Stamp) -> Option<EnvelopeContext> {
+        self.audio_tools
+            .context
+            .filter(|context| self.page == Page::Clip && context.target.stamp == stamp)
+    }
+
+    pub(crate) fn queue_envelope_command(
+        &mut self,
+        target: EnvelopeTarget,
+        command: EnvelopeCommand,
+    ) {
+        self.audio_tools.queued = Some((target, command));
+    }
+
+    pub(crate) fn set_envelope_shortcuts(&mut self, prefs: Option<&crate::settings::Preferences>) {
+        self.audio_tools.bindings =
+            prefs.map_or_else(Vec::new, crate::settings::Preferences::envelope_bindings);
     }
 
     pub(crate) fn automation_preview(&self, stamp: Stamp) -> Option<&AutomationPreview> {
@@ -612,6 +632,7 @@ impl Editor {
     ) -> (Vec<Command>, Option<TrackId>) {
         let position = transport.beat;
         self.grid_available = false;
+        self.audio_tools.context = None;
         self.adsr_value_preview = None;
         if let Some(take) = transport.recording
             && let Some(track) = song.track(take.track)
@@ -2635,6 +2656,17 @@ impl Editor {
             }
         };
         let mut panel = self.clip_panel.audio;
+        self.audio_tools.begin(ui, target, &mut panel);
+        let sample_sections = [
+            (Section::Clip, 8.0),
+            (Section::Playback, 4.0),
+            (Section::Warp, 4.0),
+            (Section::Adsr, 9.0),
+            (Section::EnvelopeTransform, 8.0),
+            (Section::EnvelopeShapes, 7.0),
+            (Section::EnvelopeCleanUp, 6.0),
+        ];
+        let keep_envelope_section = self.audio_tools.envelope();
         let mut adsr_handles = false;
         let mut value_preview = None;
         let bounds = if panel.shown {
@@ -2642,12 +2674,11 @@ impl Editor {
                 ui,
                 self.clip_panel_side,
                 &mut panel,
-                &[
-                    (Section::Clip, 8.0),
-                    (Section::Playback, 4.0),
-                    (Section::Warp, 4.0),
-                    (Section::Adsr, 9.0),
-                ],
+                if keep_envelope_section {
+                    &sample_sections
+                } else {
+                    &sample_sections[..4]
+                },
                 Section::Clip,
                 |ui, section, picked| match section {
                     Section::Clip => clip_controls(ui, out, true),
@@ -2662,6 +2693,13 @@ impl Editor {
                     Section::Adsr => {
                         adsr_handles = picked;
                         adsr_control(ui, target, out, true, &mut value_preview);
+                    }
+                    Section::EnvelopeTransform
+                    | Section::EnvelopeShapes
+                    | Section::EnvelopeCleanUp => {
+                        if picked {
+                            self.audio_tools.panel_section(ui, target, section);
+                        }
                     }
                     _ => unreachable!(),
                 },
@@ -2846,7 +2884,7 @@ impl Editor {
         }
         if envelope {
             self.audio_tools
-                .interact(&response, target, edit_frame, out);
+                .interact(&response, target, edit_frame, position, out);
         }
         if response.has_focus() {
             painter.rect_stroke(rect, 4.0, Stroke::new(1.0, SUBTLE), StrokeKind::Inside);
@@ -3381,26 +3419,33 @@ fn roll_arrow(ui: &Ui, modifiers: Modifiers, key: Key) -> bool {
 }
 
 fn take_key(ui: &Ui, pattern: Modifiers, key: Key, repeats: bool) -> bool {
-    ui.input_mut(|input| {
-        let mut pressed = false;
-        input.events.retain(|event| {
-            if let egui::Event::Key {
-                key: event_key,
-                pressed: true,
-                modifiers,
-                repeat,
-                ..
-            } = event
-                && *event_key == key
-                && modifiers.matches_exact(pattern)
-            {
-                pressed |= repeats || !repeat;
-                return false;
-            }
-            true
-        });
-        pressed
-    })
+    ui.input_mut(|input| take_key_input(input, pattern, key, repeats))
+}
+
+fn take_key_input(
+    input: &mut egui::InputState,
+    pattern: Modifiers,
+    key: Key,
+    repeats: bool,
+) -> bool {
+    let mut pressed = false;
+    input.events.retain(|event| {
+        if let egui::Event::Key {
+            key: event_key,
+            pressed: true,
+            modifiers,
+            repeat,
+            ..
+        } = event
+            && *event_key == key
+            && modifiers.matches_exact(pattern)
+        {
+            pressed |= repeats || !repeat;
+            return false;
+        }
+        true
+    });
+    pressed
 }
 
 fn paint_note_preview(painter: &egui::Painter, rect: Rect) {

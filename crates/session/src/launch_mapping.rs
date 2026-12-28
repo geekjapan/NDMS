@@ -44,7 +44,7 @@ impl LaunchMapping {
         }
     }
 
-    fn valid(self) -> bool {
+    pub(crate) fn valid(self) -> bool {
         let valid_source = match self.source {
             LaunchSource::Cc { channel, number } => channel < 16 && number < 120,
             LaunchSource::Note { channel, number } => channel < 16 && number < 128,
@@ -55,7 +55,15 @@ impl LaunchMapping {
         valid_source && (0.0..=1.0).contains(&self.min) && (0.0..=1.0).contains(&self.max)
     }
 
-    fn read(row: &Value) -> Option<Self> {
+    pub(crate) fn wire_source(self) -> (u8, u8, i32) {
+        match self.source {
+            LaunchSource::Cc { channel, number } => (0, channel, i32::from(number)),
+            LaunchSource::Note { channel, number } => (1, channel, i32::from(number)),
+            LaunchSource::Gamepad(number) => (2, 0, number),
+        }
+    }
+
+    pub(crate) fn read(row: &Value) -> Option<Self> {
         let channel = || u8::try_from(row.get("Channel").map_or(Some(0), Value::as_u64)?).ok();
         let number = row["Number"].as_i64()?;
         let source = match row.get("SourceKind").map_or(Some(0), Value::as_u64)? {
@@ -149,11 +157,7 @@ pub(crate) fn edit(
         rows.retain(|row| !matches_target(row));
         return Ok(());
     };
-    let (source_kind, channel, number) = match mapping.source {
-        LaunchSource::Cc { channel, number } => (0, channel, i32::from(number)),
-        LaunchSource::Note { channel, number } => (1, channel, i32::from(number)),
-        LaunchSource::Gamepad(number) => (2, 0, number),
-    };
+    let (source_kind, channel, number) = mapping.wire_source();
     let updated = json!({
         "Kind": kind,
         "TrackIndex": track.map_or(-1, |index| index as i64),
@@ -178,12 +182,12 @@ pub(crate) fn edit(
 }
 
 // Scoped mappings belong to the phone controls for that track.
-fn global(row: &Value) -> bool {
+pub(crate) fn global(row: &Value) -> bool {
     row.get("ScopeTrackIndex")
         .is_none_or(|scope| scope.as_i64() == Some(-1))
 }
 
-fn editable(document: &mut ProjectDocument) -> Result<&mut Vec<Value>, SessionError> {
+pub(crate) fn editable(document: &mut ProjectDocument) -> Result<&mut Vec<Value>, SessionError> {
     document.edit_midi_map().ok_or(SessionError::InvalidEdit(
         "cannot modify an unreadable or unverified MIDI map",
     ))
@@ -223,7 +227,7 @@ pub(crate) fn remap_tracks(
     Ok(())
 }
 
-fn row_index(row: &Value, field: &str) -> Option<usize> {
+pub(crate) fn row_index(row: &Value, field: &str) -> Option<usize> {
     usize::try_from(row[field].as_u64()?).ok()
 }
 

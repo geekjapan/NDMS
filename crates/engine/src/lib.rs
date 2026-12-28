@@ -220,7 +220,7 @@ pub enum RenderError {
 }
 
 type Frame = [f32; 2];
-type MonitorSource<'a> = dyn FnMut(usize, u64, &mut [Frame]) -> bool + 'a;
+pub type MonitorSource<'a> = dyn FnMut(usize, u64, &mut [Frame]) -> bool + 'a;
 const MIX_FRAMES: usize = 256;
 
 /// Readback handles that can be retained after the prepared renderer moves to audio.
@@ -247,6 +247,14 @@ pub struct InstrumentParameterEdit {
     pub value: f32,
 }
 
+/// Connects one authorized hardware channel pick to a stable track in a live graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HardwareMonitorRoute {
+    pub track_id: u64,
+    pub first_channel: u16,
+    pub width: u8,
+}
+
 /// A prepared arrangement renderer. Build and drop it on the control thread.
 pub struct Renderer {
     sample_rate: f64,
@@ -261,6 +269,8 @@ pub struct Renderer {
     duration: u64,
     external_midi_clock: Option<(Arc<ExternalMidiClock>, bool)>,
     tracks: Vec<TrackSource>,
+    silent_monitor_inputs: Vec<usize>,
+    hardware_monitor_routes: Vec<(HardwareMonitorRoute, usize)>,
     hybrid: Option<parallel::HybridLease>,
     mixer: Mixer,
     effects: Effects,
@@ -629,6 +639,24 @@ impl Renderer {
         )
     }
 
+    /// Silence these raw sources in this live graph to prevent Master feedback.
+    pub fn silence_master_monitor_inputs(&mut self, mut tracks: Vec<usize>) {
+        tracks.sort_unstable();
+        self.silent_monitor_inputs = tracks;
+    }
+
+    pub fn set_hardware_monitor_routes(&mut self, mut routes: Vec<(HardwareMonitorRoute, usize)>) {
+        routes.sort_unstable();
+        self.hardware_monitor_routes = routes;
+    }
+
+    pub fn hardware_monitor_track(&self, route: HardwareMonitorRoute) -> Option<usize> {
+        self.hardware_monitor_routes
+            .binary_search_by_key(&route, |&(route, _)| route)
+            .ok()
+            .map(|index| self.hardware_monitor_routes[index].1)
+    }
+
     /// Overwrite the output and advance the playhead without allocating or performing I/O.
     pub fn process(&mut self, output: &mut [[f32; 2]]) {
         self.process_outputs(output, None, (|_, _, _| {}, |_, _, _| {}), |_| {});
@@ -725,19 +753,6 @@ impl Renderer {
         emit: impl SessionObserver,
     ) {
         self.process_segments(output, cue, observers, emit, false, (None, false));
-    }
-
-    fn process_block(
-        &mut self,
-        output: &mut [Frame],
-        cue: Option<&mut [Frame]>,
-        observers: (
-            impl FnMut(NodeId, u64, &[Frame]),
-            impl FnMut(NodeId, u64, &[Frame]),
-        ),
-        preview: bool,
-    ) {
-        self.process_segments(output, cue, observers, |_| {}, preview, (None, false));
     }
 
     fn process_segments(
@@ -944,6 +959,7 @@ impl Renderer {
                 arrangement_running,
                 offline_pool,
                 session_audio,
+                silent_monitor_inputs,
                 routing_activity,
                 ..
             } = self;
@@ -1026,9 +1042,11 @@ impl Renderer {
                             keys.pool = Some(&pool.threads);
                             keys.prepared = pool.prepared(index, start);
                         }
-                        if monitor
-                            .as_deref_mut()
-                            .is_some_and(|replace| replace(index, start, frames))
+                        if !matches!(track, TrackSource::Frozen { .. })
+                            && (silent_monitor_inputs.binary_search(&index).is_ok()
+                                || monitor
+                                    .as_deref_mut()
+                                    .is_some_and(|replace| replace(index, start, frames)))
                         {
                             return;
                         }

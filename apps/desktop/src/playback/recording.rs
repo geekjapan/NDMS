@@ -94,7 +94,7 @@ impl Playback {
         if !tracks.iter().any(capture_monitor) {
             return Ok(document);
         }
-        // Physical monitoring is mixed by the output device. Master cannot monitor itself.
+        // Physical sources require a recording-authorized input. Master is silenced in the live graph.
         let mut manifest = document.manifest().clone();
         if let Some(tracks) = manifest["tracks"].as_array_mut() {
             for track in tracks.iter_mut().filter(|track| capture_monitor(track)) {
@@ -105,6 +105,49 @@ impl Playback {
             .with_manifest(manifest)
             .map(Cow::Owned)
             .map_err(|error| error.to_string())
+    }
+
+    pub(super) fn master_monitor_inputs(session: &ndms_session::ProjectSession) -> Vec<usize> {
+        session.document().manifest()["tracks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, track)| {
+                track["monitor"] == true
+                    && track["type"].as_i64().unwrap_or_default() == 0
+                    && track["recordInput"].as_i64() == Some(-1)
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    pub(super) fn hardware_monitor_routes(
+        session: &ndms_session::ProjectSession,
+    ) -> Vec<(ndms_engine::HardwareMonitorRoute, usize)> {
+        session.document().manifest()["tracks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, track)| {
+                track["monitor"] == true
+                    && track["type"].as_i64().unwrap_or_default() == 0
+                    && (track["recordInput"].is_null() || track["recordInput"].as_i64() == Some(0))
+            })
+            .filter_map(|(index, track)| {
+                let id = session.track_id(index)?;
+                let (first_channel, width) = crate::record::hardware_channels(track).ok()?;
+                Some((
+                    ndms_engine::HardwareMonitorRoute {
+                        track_id: id.into(),
+                        first_channel,
+                        width,
+                    },
+                    index,
+                ))
+            })
+            .collect()
     }
 
     pub(crate) fn prepare_arrangement_bus(
@@ -606,6 +649,81 @@ mod tests {
     use ndms_session::{ProjectSession, SessionTakePlan};
     use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn f0859_master_monitor_is_silent_and_auto_plays_clips() {
+        use super::super::{GraphChange, GraphDestination, prepare_graph, stamp};
+
+        let fixture = tempfile::tempdir().unwrap();
+        Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.25, -0.125]; 2_048],
+        }
+        .write_wav(&fixture.path().join("monitor.wav"))
+        .unwrap();
+        let ctx = eframe::egui::Context::default();
+        let playback = Playback::default();
+        let center = std::f32::consts::FRAC_1_SQRT_2;
+        for (monitor, expected) in [(true, [0.25, -0.125]), (false, [0.5, -0.25])] {
+            let session = ProjectSession::new(
+                ProjectDocument::new()
+                    .with_asset_roots(&[fixture.path().to_owned()])
+                    .unwrap()
+                    .with_manifest(json!({
+                        "formatVersion": 39,
+                        "tracks": [
+                            {"type": 0, "audioClips": [{"sample": "monitor.wav"}]},
+                            {"type": 0, "recordInput": -1, "monitor": monitor,
+                                "audioClips": [{"sample": "monitor.wav"}]},
+                            {"type": 0, "monitor": true, "inputFirst": 2, "inputWidth": 2}
+                        ]
+                    }))
+                    .unwrap(),
+            );
+            let job = prepare_graph(
+                &ctx,
+                &session,
+                playback.hosted_plan(&session).unwrap(),
+                48_000,
+                Some(128),
+                Vec::new(),
+                GraphDestination::Publish {
+                    beat: 0.0,
+                    change: GraphChange::Replace,
+                },
+            )
+            .unwrap();
+            let (target, graph) = job
+                .result
+                .recv_timeout(std::time::Duration::from_secs(4))
+                .unwrap();
+            assert_eq!(target, stamp(&session));
+            let (mut graph, _) = graph.unwrap();
+            let route = ndms_engine::HardwareMonitorRoute {
+                track_id: session.track_id(2).unwrap().into(),
+                first_channel: 1,
+                width: 2,
+            };
+            assert_eq!(graph.renderer.hardware_monitor_track(route), Some(2));
+            assert_eq!(
+                graph
+                    .renderer
+                    .hardware_monitor_track(ndms_engine::HardwareMonitorRoute {
+                        first_channel: 0,
+                        ..route
+                    }),
+                None
+            );
+            graph.renderer.seek(1_024);
+            let mut frames = [[0.0; 2]; 16];
+            graph.renderer.process(&mut frames);
+            assert_eq!(frames, [expected.map(|sample| sample * center); 16]);
+            assert_eq!(
+                session.document().manifest()["tracks"][1]["monitor"],
+                monitor
+            );
+        }
+    }
 
     #[test]
     fn f0885_cancel_after_sibling_commit_reaches_the_graph_running_the_track() {

@@ -323,6 +323,13 @@ pub(crate) fn assign(
             "prepared sample exceeds frame or MIDI root bounds",
         ));
     }
+    if asset.chamber_right_input().is_some()
+        && !matches!(target, PreparedSampleTarget::Chamber { .. })
+    {
+        return Err(SessionError::InvalidEdit(
+            "four-channel audio requires a Chamber device",
+        ));
+    }
     match target {
         PreparedSampleTarget::ImportedAudio { target, name } => {
             import_audio(candidate, target, asset, &name)
@@ -513,12 +520,17 @@ fn load_chamber(
     }
     asset.verify()?;
     let audio = asset.audio();
-    let state = ndms_effects::encode_chamber_ir(
-        name,
-        &audio.frames,
-        audio.sample_rate,
-        asset.channels(),
-    )
+    let state = if let Some(right) = asset.chamber_right_input() {
+        let quad = audio
+            .frames
+            .iter()
+            .zip(&right.frames)
+            .map(|(&[ll, lr], &[rl, rr])| [ll, lr, rl, rr])
+            .collect::<Vec<_>>();
+        ndms_effects::encode_chamber_ir(name, &quad, audio.sample_rate, 4)
+    } else {
+        ndms_effects::encode_chamber_ir(name, &audio.frames, audio.sample_rate, asset.channels())
+    }
     .map_err(|_| SessionError::InvalidEdit("sample is not a valid Chamber impulse response"))?;
     let mut staged = row.clone();
     let defaults = ndms_effects::builtin_parameters(CHAMBER).expect("Chamber parameters");

@@ -31,6 +31,17 @@ fn frame(
     live: Option<&MidiEffectObserver>,
     events: Vec<Event>,
 ) -> (Vec<egui::epaint::ClippedShape>, Vec<Command>) {
+    frame_at(ctx, session, effect, live, events, None)
+}
+
+fn frame_at(
+    ctx: &egui::Context,
+    session: &ProjectSession,
+    effect: MidiEffectKind,
+    live: Option<&MidiEffectObserver>,
+    events: Vec<Event>,
+    time: Option<f64>,
+) -> (Vec<egui::epaint::ClippedShape>, Vec<Command>) {
     let tracks = session.document().manifest()["tracks"].as_array().unwrap();
     let track = session.track_id(0).unwrap();
     let node = &tracks[0];
@@ -53,6 +64,7 @@ fn frame(
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(206.0, 1100.0))),
             events,
+            time,
             ..Default::default()
         },
         |ctx| {
@@ -116,6 +128,82 @@ fn six_midi_panels_switch_size_and_show_graphs_in_a_narrow_dock() {
         let value = &session.document().manifest()["tracks"][0]["midiEffects"][0];
         assert_eq!(parameter_values(value).unwrap()[view_index(effect)], 0.0);
     }
+}
+
+#[test]
+fn length_gate_preview_rerolls_at_the_bar_and_highlights_only_while_sounding() {
+    let effect = MidiEffectKind::NoteLength;
+    let ctx = test_context();
+    let mut session = project(effect);
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Midi, 0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetDeviceParameter {
+                device,
+                index: 8,
+                value: 0.5,
+            }],
+        )
+        .unwrap();
+
+    let accent = egui::Color32::from_rgb(255, 66, 145);
+    ctx.style_mut(|style| style.visuals.selection.stroke.color = accent);
+    let first = |session: &ProjectSession, time, mini: bool| {
+        use egui::epaint::Shape;
+        let (shapes, _) = frame_at(&ctx, session, effect, None, vec![], Some(time));
+        let height = if mini { 70.0 } else { 115.0 };
+        let top = shapes
+            .iter()
+            .filter(|shape| shape.clip_rect.height() == height)
+            .find_map(|shape| match &shape.shape {
+                Shape::Rect(rect)
+                    if rect.stroke.is_empty()
+                        && (5.0..25.0).contains(&rect.rect.height())
+                        && rect.corner_radius == egui::CornerRadius::ZERO =>
+                {
+                    Some(rect)
+                }
+                _ => None,
+            })
+            .expect("first output gate");
+        (top.rect.width(), top.fill == accent)
+    };
+
+    let (first_bar, lit) = first(&session, 0.05, false);
+    assert!(lit, "the first output is sounding");
+    let (same_bar, lit) = first(&session, 0.385, false);
+    assert!(!lit, "the first output has ended");
+    assert_eq!(same_bar, first_bar);
+    let (second_bar, lit) = first(&session, 2.05, false);
+    assert!(lit);
+    assert!((second_bar - first_bar).abs() > 1.0);
+
+    let beat_id = egui::Id::new(crate::workspace_ui::PLAYING_BEAT_ID);
+    ctx.data_mut(|data| data.insert_temp(beat_id, 0.1_f64));
+    assert_eq!(first(&session, 3.0, false), (first_bar, true));
+
+    let (shapes, _) = frame_at(&ctx, &session, effect, None, vec![], Some(3.1));
+    let small = text_position(&shapes, "S");
+    let (_, commands) = frame_at(&ctx, &session, effect, None, click(small), Some(3.2));
+    assert_eq!(commands.len(), 1);
+    session.apply(session.stamp(), &commands).unwrap();
+    let (mini, lit) = first(&session, 3.3, true);
+    assert!(lit);
+    assert_eq!(mini, first_bar);
+
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetDeviceBypass {
+                device,
+                bypassed: true,
+            }],
+        )
+        .unwrap();
+    ctx.data_mut(|data| data.insert_temp(beat_id, 4.1_f64));
+    assert_eq!(first(&session, 3.4, true), (mini, false));
 }
 
 #[test]

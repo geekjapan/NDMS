@@ -44,7 +44,7 @@ impl Fixture {
                 track,
                 device,
                 generation: session.stamp().generation,
-                reference: None,
+                saved: SavedState::Insert(None),
                 plugin: APPROVED,
                 binary: None,
             },
@@ -640,5 +640,427 @@ fn hosted_midi_held_values_reach_the_editor_before_a_project_snapshot() {
     assert_eq!(
         saved_state(&fixture.source).as_deref(),
         Some(snapshot(40).state.as_bytes())
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn f1647_rack_project_save_overrides_only_the_edited_automation() {
+    rack_editor_case(RackEditorCase::ProjectSave);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn f1647_rack_editor_save_overrides_only_the_edited_automation() {
+    rack_editor_case(RackEditorCase::EditorSave);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn f1647_rack_revocation_prevents_a_same_frame_project_snapshot() {
+    rack_editor_case(RackEditorCase::Revoke);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn f1647_pending_rack_revocation_precedes_a_held_editor_save_response() {
+    rack_editor_case(RackEditorCase::RevokeBeforeSaved);
+}
+
+#[cfg(target_os = "macos")]
+enum RackEditorCase {
+    ProjectSave,
+    EditorSave,
+    Revoke,
+    RevokeBeforeSaved,
+}
+
+#[cfg(target_os = "macos")]
+fn rack_editor_case(case: RackEditorCase) {
+    use crate::devices_editor::RackHostedRequest;
+    use serde_json::json;
+
+    fn paint(
+        fixture: &mut Fixture,
+        mut request: RackHostedRequest,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let session = &fixture.app.workspace.as_ref().unwrap().session;
+        request.stamp = session.stamp();
+        fixture.ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(240.0, 400.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    fixture
+                        .app
+                        .device_editor
+                        .plugins
+                        .show_rack_effect(ui, session, request, false);
+                });
+            },
+        )
+    }
+
+    fn click(fixture: &mut Fixture, request: RackHostedRequest, label: &str) {
+        let output = paint(fixture, request, vec![]);
+        let button = crate::devices_editor::tests::text_position(&output.shapes, label);
+        let _ = paint(
+            fixture,
+            request,
+            [
+                egui::Event::PointerMoved(button),
+                egui::Event::PointerButton {
+                    pos: button,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: button,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+            .to_vec(),
+        );
+    }
+
+    let mut fixture = Fixture::new();
+    let mut editor = fixture.app.device_editor.plugins.editor.take().unwrap();
+    let session = &mut fixture.app.workspace.as_mut().unwrap().session;
+    let track = session.track_id(1).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::InsertDevice {
+                track,
+                kind: DeviceKind::Audio,
+                builtin_kind: 5,
+                index: 1,
+            }],
+        )
+        .unwrap();
+    let rack = session.device_id(track, DeviceKind::Audio, 1).unwrap();
+    let edit = |edit| Command::EditRack { rack, edit };
+    session
+        .apply(
+            session.stamp(),
+            &[
+                edit(RackEdit::AddChain {
+                    instrument_kind: None,
+                }),
+                edit(RackEdit::AddHostedEffect {
+                    chain: 0,
+                    plugin_id: APPROVED,
+                }),
+                edit(RackEdit::AddHostedEffect {
+                    chain: 0,
+                    plugin_id: APPROVED,
+                }),
+            ],
+        )
+        .unwrap();
+    let points = json!([{"beat": 0.0, "value": 0.1, "curve": 0.0}]);
+    let lane = |slot, id: u32| {
+        json!({
+            "target": 3, "deviceIndex": 1, "chain": 0, "slot": slot,
+            "pluginParamId": APPROVED.automation_parameter_id(id), "points": points,
+        })
+    };
+    let mut manifest = session.document().manifest().clone();
+    let mut suppressed = lane(0, 17);
+    suppressed["suppressRead"] = json!(true);
+    manifest["tracks"][1]["automation"] = json!([
+        lane(0, 17),
+        lane(0, 18),
+        lane(1, 17),
+        lane(1, 20),
+        suppressed
+    ]);
+    session.replace(session.document().with_manifest(manifest).unwrap());
+    let track = session.track_id(1).unwrap();
+    let rack = session.device_id(track, DeviceKind::Audio, 1).unwrap();
+    let edit = |edit| Command::EditRack { rack, edit };
+    let mut request = RackHostedRequest {
+        stamp: session.stamp(),
+        track,
+        rack,
+        rack_slot: 1,
+        chain: 0,
+        slot: 0,
+        plugin: APPROVED,
+        enabled: true,
+    };
+    fixture.ctx.enable_accesskit();
+    let unapproved = paint(&mut fixture, request, vec![]);
+    assert!(
+        !unapproved
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Open editor") && !node.is_disabled())
+    );
+    fixture
+        .app
+        .dispatch(Action::RackHosted(request, None), &fixture.ctx);
+    let session = &fixture.app.workspace.as_ref().unwrap().session;
+    let device = session.rack_effect_id(rack, 0, 0).unwrap();
+    fixture.app.device_editor.sync_hosted_loading(
+        &fixture.ctx,
+        Some(session),
+        &mut fixture.app.playback,
+    );
+    click(&mut fixture, request, "Open editor");
+    let (target, native) = fixture
+        .app
+        .device_editor
+        .plugins
+        .pending_open
+        .take()
+        .unwrap();
+    assert!(native);
+    assert_eq!(target.device, device);
+    assert!(
+        target
+            .initial_state(fixture.session().document())
+            .unwrap()
+            .is_none()
+    );
+    editor.target = target.clone();
+    fixture.app.device_editor.plugins.editor = Some(editor);
+
+    let ids = automation_parameters(fixture.session(), &target);
+    assert_eq!(ids, [17, 18]);
+    let session = &mut fixture.app.workspace.as_mut().unwrap().session;
+    session
+        .apply(
+            session.stamp(),
+            &[edit(RackEdit::MoveChild {
+                chain: 0,
+                kind: DeviceKind::Audio,
+                slot: 0,
+                index: 1,
+            })],
+        )
+        .unwrap();
+    request.slot = 1;
+    request.stamp = session.stamp();
+    let saved_points = fixture.session().document().manifest()["tracks"][1]["automation"].clone();
+    assert_eq!(saved_points[0]["slot"], 1);
+    assert_eq!(saved_points[2]["slot"], 0);
+    assert_eq!(automation_parameters(fixture.session(), &target), ids);
+
+    if matches!(
+        case,
+        RackEditorCase::Revoke | RackEditorCase::RevokeBeforeSaved
+    ) {
+        if matches!(case, RackEditorCase::RevokeBeforeSaved) {
+            click(&mut fixture, request, "Save plug-in settings");
+            assert!(matches!(
+                fixture.requests.try_recv(),
+                Ok(HostCommand::Save(None))
+            ));
+        }
+        click(&mut fixture, request, "Revoke processing approval");
+        if matches!(case, RackEditorCase::RevokeBeforeSaved) {
+            fixture
+                .events
+                .send(HostEvent::Saved {
+                    bytes: snapshot(7).state.as_bytes().to_vec(),
+                    changed: vec![17],
+                    close_warning: None,
+                })
+                .unwrap();
+            let mut deferred = Vec::new();
+            fixture.app.poll_plugin_editor(&fixture.ctx, &mut deferred);
+            assert!(deferred.is_empty());
+            assert_eq!(fixture.session().stamp(), request.stamp);
+        }
+        fixture
+            .app
+            .dispatch_frame_actions(&fixture.ctx, vec![Action::Save]);
+        assert!(
+            !fixture
+                .app
+                .playback
+                .rack_hosted_approvals(fixture.session())
+                .contains_key(&device)
+        );
+        assert!(!fixture.session().has_automation_overrides());
+        assert!(fixture.app.pending_project_save.is_none());
+        assert!(!fixture.app.device_editor.has_plugin_editor());
+        assert!(matches!(
+            fixture.requests.try_recv(),
+            Err(TryRecvError::Disconnected)
+        ));
+        assert!(
+            fixture
+                .events
+                .send(HostEvent::Saved {
+                    bytes: snapshot(7).state.as_bytes().to_vec(),
+                    changed: vec![17],
+                    close_warning: None,
+                })
+                .is_err()
+        );
+        let loaded = ProjectSession::new(ProjectDocument::open(&fixture.source).unwrap());
+        let rack = loaded
+            .device_id(loaded.track_id(1).unwrap(), DeviceKind::Audio, 1)
+            .unwrap();
+        assert_eq!(
+            loaded.rack_state(rack).unwrap().chains[0].effects[1]
+                .payload
+                .bytes(),
+            Some(&[][..])
+        );
+        return;
+    }
+
+    let before = ids.iter().map(|&id| (id, 0.25)).collect::<Vec<_>>();
+    let mut capture = snapshot(7);
+    capture.values = vec![(17, 0.75), (18, 0.25)];
+    let delta = capture.changed_since(None, &before);
+    match case {
+        RackEditorCase::ProjectSave => {
+            fixture.app.dispatch(Action::Save, &fixture.ctx);
+            let (prior, reply) = fixture.reply_channel();
+            assert!(prior.is_none());
+            fixture.finish_native_capture(reply, Ok(delta));
+            fixture.assert_reopens();
+        }
+        RackEditorCase::EditorSave => {
+            click(&mut fixture, request, "Save plug-in settings");
+            assert!(matches!(
+                fixture.requests.try_recv(),
+                Ok(HostCommand::Save(None))
+            ));
+            let (captured, changed) = delta.unwrap();
+            fixture
+                .events
+                .send(HostEvent::Saved {
+                    bytes: captured.state.as_bytes().to_vec(),
+                    changed,
+                    close_warning: None,
+                })
+                .unwrap();
+            let edit = fixture
+                .app
+                .device_editor
+                .poll_plugin(
+                    &fixture.ctx,
+                    fixture
+                        .app
+                        .workspace
+                        .as_ref()
+                        .map(|workspace| &workspace.session),
+                )
+                .unwrap();
+            fixture
+                .app
+                .dispatch(Action::DeviceEditorEdit(edit), &fixture.ctx);
+            assert!(!fixture.app.device_editor.has_plugin_editor());
+            fixture.app.dispatch(Action::Save, &fixture.ctx);
+        }
+        RackEditorCase::Revoke | RackEditorCase::RevokeBeforeSaved => unreachable!(),
+    }
+    assert!(!fixture.session().is_dirty());
+    let assert_override = |session: &ProjectSession, slot: usize| {
+        let live = crate::playback::Playback::live_recording_document(session).unwrap();
+        let lanes = &live.manifest()["tracks"][1]["automation"];
+        assert_eq!(lanes[0]["slot"], slot);
+        assert_eq!(lanes[0]["points"], json!([]));
+        for lane in 1..5 {
+            assert_eq!(lanes[lane]["points"], points);
+        }
+    };
+    assert_override(fixture.session(), 1);
+    assert_eq!(
+        fixture.session().document().manifest()["tracks"][1]["automation"],
+        saved_points
+    );
+
+    let loaded = ProjectSession::new(ProjectDocument::open(&fixture.source).unwrap());
+    assert_eq!(
+        loaded.document().manifest()["tracks"][1]["automation"],
+        saved_points
+    );
+    assert!(!loaded.has_automation_overrides());
+    let loaded_track = loaded.track_id(1).unwrap();
+    let loaded_rack = loaded
+        .device_id(loaded_track, DeviceKind::Audio, 1)
+        .unwrap();
+    let loaded = loaded.rack_state(loaded_rack).unwrap();
+    let children = &loaded.chains[0].effects;
+    assert_eq!(children[0].payload.bytes(), Some(&[][..]));
+    assert_eq!(
+        children[1].payload.bytes(),
+        Some(snapshot(7).state.as_bytes())
+    );
+    let stale = target.state_edit(snapshot(8).state.as_bytes().to_vec(), Vec::new());
+    if let Some(editor) = &fixture.app.device_editor.plugins.editor {
+        assert_eq!(
+            editor
+                .target
+                .initial_state(fixture.session().document())
+                .unwrap()
+                .unwrap()
+                .as_bytes(),
+            snapshot(7).state.as_bytes()
+        );
+    }
+    let session = &mut fixture.app.workspace.as_mut().unwrap().session;
+    let saved = session.stamp();
+    assert!(stale.apply(session).is_err());
+    assert_eq!(session.stamp(), saved);
+    session
+        .apply(
+            saved,
+            &[edit(RackEdit::MoveChild {
+                chain: 0,
+                kind: DeviceKind::Audio,
+                slot: 1,
+                index: 0,
+            })],
+        )
+        .unwrap();
+    assert_override(session, 0);
+    session.undo(session.stamp()).unwrap();
+    assert_override(session, 1);
+    session.undo(session.stamp()).unwrap();
+    assert!(
+        session
+            .hosted_rack_effect(track, rack, device, APPROVED)
+            .unwrap()
+            .state
+            .is_empty()
+    );
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(
+        &*session
+            .hosted_rack_effect(track, rack, device, APPROVED)
+            .unwrap()
+            .state,
+        snapshot(7).state.as_bytes()
+    );
+    assert_override(session, 1);
+    assert_eq!(
+        session
+            .reenable_automation(session.stamp(), Some(track), Some(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        session.playback_document().unwrap().manifest()["tracks"][1]["automation"],
+        saved_points
     );
 }

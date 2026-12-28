@@ -73,6 +73,12 @@ pub(crate) enum Action {
         stamp: Stamp,
         device: Target,
     },
+    LoadSample {
+        stamp: Stamp,
+        device: Device,
+        slot: u8,
+        source: crate::browser::AudioDrop,
+    },
     Export {
         stamp: Stamp,
         device: Device,
@@ -130,6 +136,7 @@ pub(crate) struct Review {
     pub(crate) source: String,
     pub(crate) validation: Result<ProgramDescription, String>,
     pub(crate) samples: [[u8; 32]; 8],
+    pub(crate) sample_labels: Vec<String>,
     generation: u64,
     master_chain: Option<ProgramDigest>,
     identity: BundleIdentity,
@@ -172,6 +179,8 @@ pub(crate) struct Reviews<'a> {
 #[derive(Default)]
 pub(crate) struct Approvals {
     active: BTreeMap<GrantKey, Consent>,
+    // Old render graphs may retain samples after the corresponding grant is revoked.
+    resident_samples: Vec<std::sync::Weak<[f32]>>,
     remembered: Remembered,
     review_targets: Option<(Stamp, Vec<ReviewTarget>)>,
 }
@@ -232,6 +241,12 @@ pub(crate) fn kind(stage: DeviceKind, value: &Value) -> Option<Kind> {
 impl Approvals {
     pub(crate) fn clear(&mut self) {
         self.active.clear();
+        self.release_unused_samples();
+    }
+
+    pub(crate) fn release_unused_samples(&mut self) {
+        // Weak slice handles keep the PCM allocation alive after the last graph has gone.
+        self.resident_samples.retain(|data| data.strong_count() > 0);
     }
 
     pub(crate) fn load(&mut self, storage: Option<&dyn eframe::Storage>) {
@@ -342,6 +357,7 @@ impl Approvals {
         let stamp = match &action {
             Action::Inspect { stamp, .. }
             | Action::Export { stamp, .. }
+            | Action::LoadSample { stamp, .. }
             | Action::Library { stamp, .. }
             | Action::Approve { stamp, .. }
             | Action::Remember { stamp, .. }
@@ -385,6 +401,7 @@ impl Approvals {
                 package::write(&path, session.document(), &review)?;
                 Ok(Notice::Exported(device))
             }
+            Action::LoadSample { .. } => Err("Load the sample through the device editor.".into()),
             Action::Library { .. } => Err("Use the local device library.".into()),
             Action::Approve { review, .. } | Action::Remember { review, .. } => {
                 if !review.matches(session) {
@@ -484,7 +501,22 @@ impl Approvals {
         if let Some(telemetry) = self.telemetry(&review, session.stamp()) {
             return Ok(telemetry.clone());
         }
-        let samples = bundle::samples(session.document(), &review.samples)?;
+        self.release_unused_samples();
+        let used: usize = self
+            .resident_samples
+            .iter()
+            // A Weak retains the allocation if the render thread drops the last Arc here.
+            .map(|w| w.as_ptr().len() * size_of::<f32>())
+            .sum();
+        // Two fully loaded instruments can overlap their replacements during graph handoff.
+        const BUDGET: usize = ndms_custom::MAX_SAMPLE_PCM_BYTES * 4;
+        let samples = bundle::samples(
+            session.document(),
+            &review.samples,
+            BUDGET.saturating_sub(used),
+        )?;
+        self.resident_samples
+            .extend(samples.iter().flatten().map(|s| Arc::downgrade(&s.data)));
         let token = Approval::for_reviewed_digest(ProgramDigest::from_bytes(key.program));
         let program =
             Program::load(&review.bytes, Some(token.clone())).map_err(|error| error.to_string())?;
@@ -648,7 +680,7 @@ impl Approvals {
                     },
                 );
                 plan.programs
-                    .register(instance, program, samples, telemetry)
+                    .register_verified(instance, program, samples, telemetry)
                     .map_err(|error| error.to_string())?;
             }
             Ok(plan)
@@ -772,8 +804,29 @@ impl Review {
             .sample_fingerprints()
             .copied()
             .unwrap_or_default();
+        let sample_labels = if expected == Kind::Instrument && validation.is_ok() {
+            ndms_custom::compiler::sample_names(&source)
+                .unwrap_or_default()
+                .into_iter()
+                .zip(samples)
+                .map(|(name, fingerprint)| {
+                    if fingerprint == [0; 32] {
+                        name
+                    } else if let Some(seconds) =
+                        bundle::sample_seconds(session.document(), fingerprint)
+                    {
+                        format!("{name} · {seconds:.2} s")
+                    } else {
+                        format!("{name} · Missing or invalid WAV")
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Arc::new(Self {
             target,
+            sample_labels,
             source,
             validation,
             samples,

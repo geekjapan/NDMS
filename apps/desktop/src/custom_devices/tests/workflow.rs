@@ -6,6 +6,7 @@ use crate::{Desktop, Transition};
 
 mod export;
 mod library;
+mod samples;
 
 use super::{DeviceKind, Notice, ProgramDigest, ProjectSession, RATE, device, mono_wav, project};
 
@@ -61,6 +62,14 @@ impl Editor {
     }
 
     fn frame(&mut self, events: Vec<Event>) -> Vec<egui::epaint::ClippedShape> {
+        self.frame_with_files(events, vec![])
+    }
+
+    fn frame_with_files(
+        &mut self,
+        events: Vec<Event>,
+        dropped_files: Vec<egui::DroppedFile>,
+    ) -> Vec<egui::epaint::ClippedShape> {
         let action = match self.picked_file.take() {
             Some(path) => self.app.device_editor.poll_custom_action_with_file(path),
             None => self.app.device_editor.poll_custom_action(),
@@ -78,6 +87,7 @@ impl Editor {
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 1000.0))),
                 events,
+                dropped_files,
                 ..Default::default()
             },
             |ctx| {

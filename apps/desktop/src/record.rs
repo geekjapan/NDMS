@@ -707,17 +707,12 @@ impl Desktop {
                     bus: bus.is_some(),
                 },
             )?;
-            capture
-                .arm_rolling(&mut self.playback, bus, follow_session)
-                .map_err(|error| {
-                    format!(
-                        "{error} Recovery journal: {}",
-                        capture.directory().display()
-                    )
-                })?;
-            if let Some(monitor) = monitor {
-                capture.monitor_result(self.playback.set_record_monitor(Some(monitor)));
-            }
+            self.start_monitored_arrangement(
+                &mut capture,
+                monitor,
+                bus.is_some(),
+                |capture, playback| capture.arm_rolling(playback, bus, follow_session),
+            )?;
             capture
         } else {
             let bars = self.recording.settings.count_in_bars;
@@ -735,6 +730,7 @@ impl Desktop {
                         .prepare_arrangement_bus(&workspace.session, source)
                 })
                 .transpose()?;
+            let mixed = bus.is_some();
             let (mut capture, monitor) = Capture::start(
                 &root,
                 origin,
@@ -747,27 +743,53 @@ impl Desktop {
                     count_in,
                 },
             )?;
-            if capture.owns_count_in_transport() {
-                capture
-                    .arm_stopped(&mut self.playback, follow_session)
-                    .map_err(|error| {
-                        format!(
-                            "{error} Recovery journal: {}",
-                            capture.directory().display()
-                        )
-                    })?;
-            } else if let Some((frame, beat)) = capture.arrangement_bus_start() {
-                self.playback.start_arrangement_bus(frame, beat);
-            }
-            if let Some(monitor) = monitor {
-                capture.monitor_result(self.playback.set_record_monitor(Some(monitor)));
-            }
+            self.start_monitored_arrangement(&mut capture, monitor, mixed, |capture, playback| {
+                if capture.owns_count_in_transport() {
+                    capture.arm_stopped(playback, follow_session)?;
+                } else if let Some((frame, beat)) = capture.arrangement_bus_start() {
+                    playback.start_arrangement_bus(frame, beat);
+                }
+                Ok(())
+            })?;
             capture
         };
         if capture.takes_parameters() {
             self.midi_monitor.end_automation_pass();
         }
         self.recording.phase = Phase::Capturing(Box::new(capture));
+        Ok(())
+    }
+
+    fn start_monitored_arrangement(
+        &mut self,
+        capture: &mut Capture,
+        monitor: Option<ndms_io::OutputMonitor>,
+        has_bus: bool,
+        start: impl FnOnce(&mut Capture, &mut Playback) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let recovery = |error: &str| {
+            format!(
+                "{error} Recovery journal: {}",
+                capture.directory().display()
+            )
+        };
+        if let Some(monitor) = monitor {
+            // The callback observes transport control before consuming the monitor queue.
+            let result = self.playback.set_record_monitor(Some(monitor));
+            if has_bus && let Err(error) = &result {
+                return Err(recovery(error));
+            }
+            capture.monitor_result(result);
+        }
+        if let Err(error) = start(capture, &mut self.playback) {
+            if capture.monitoring() {
+                let _ = self.playback.set_record_monitor(None);
+            }
+            return Err(format!(
+                "{error} Recovery journal: {}",
+                capture.directory().display()
+            ));
+        }
         Ok(())
     }
 

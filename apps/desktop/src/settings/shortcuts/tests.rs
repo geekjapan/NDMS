@@ -592,3 +592,43 @@ fn f2043_quit_is_rebindable_off_macos_and_still_uses_the_dirty_exit_guard() {
             .contains(&egui::ViewportCommand::Close)
     );
 }
+
+#[test]
+fn envelope_shortcuts_are_assignable_persistent_and_reserve_the_palette_chord() {
+    let mut pane = SettingsPane::new();
+    pane.ctx
+        .memory_mut(|memory| memory.request_focus(egui::Id::new("ndms.shortcut-filter")));
+    pane.frame(vec![Event::Text("reverse envelope time".into())]);
+    pane.click("Reverse envelope time · Primary shortcut · —");
+    let chord = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::ALT, Key::R);
+    pane.press(chord.logical_key, chord.modifiers);
+    pane.click("Confirm");
+    pane.click("Apply");
+
+    let mut store = super::super::tests::Store::default();
+    eframe::set_value(&mut store, "preferences", &pane.settings.current);
+    let mut prefs = Preferences::load(Some(&store));
+    assert_eq!(
+        prefs.envelope_bindings(),
+        [(EnvelopeCommand::ReverseTime, chord)]
+    );
+    assert!(
+        serde_json::to_string(&prefs)
+            .unwrap()
+            .contains("envelope.reverseTime")
+    );
+    let mut editor = Editor::default();
+    let reserved = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::P);
+    propose(
+        &mut editor,
+        &mut prefs,
+        EnvelopeReverseTime,
+        Slot::Alternative,
+        reserved,
+    );
+    editor.confirm(&mut prefs);
+    assert_eq!(
+        prefs.envelope_bindings(),
+        [(EnvelopeCommand::ReverseTime, chord)]
+    );
+}

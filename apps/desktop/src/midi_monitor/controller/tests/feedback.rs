@@ -220,3 +220,109 @@ fn mcu_feedback_stops_retrying_when_output_is_disabled_or_removed() {
         assert!(controller.feedback.is_none());
     }
 }
+
+#[test]
+fn rack_midi_learn_feedback_preserves_reachable_claims_and_explicit_mappings() {
+    use ndms_session::{DeviceKind, RackEdit};
+
+    let mut project = session();
+    let track = project.track_id(0).unwrap();
+    project
+        .apply_manual(
+            project.stamp(),
+            &[
+                Command::InsertDevice {
+                    track,
+                    kind: DeviceKind::Audio,
+                    builtin_kind: 4,
+                    index: 0,
+                },
+                Command::InsertDevice {
+                    track,
+                    kind: DeviceKind::Audio,
+                    builtin_kind: 5,
+                    index: 1,
+                },
+            ],
+        )
+        .unwrap();
+    let rack = project.device_id(track, DeviceKind::Audio, 1).unwrap();
+    project
+        .apply_manual(
+            project.stamp(),
+            &[Command::EditRack {
+                rack,
+                edit: RackEdit::AddChain {
+                    instrument_kind: None,
+                },
+            }],
+        )
+        .unwrap();
+    let ctx = Context::default();
+    let arrange = |slot, chain| {
+        let mut doc = project.document().clone();
+        doc.edit_midi_map().unwrap().push(serde_json::json!({
+            "Kind": 13, "TrackIndex": 0, "DeviceIndex": slot, "ParamIndex": chain,
+            "SourceKind": 0, "Channel": 0, "Number": 7
+        }));
+        ProjectSession::new(doc)
+    };
+    for (slot, chain, valid) in [(0, 0, false), (1, 9, false), (1, 0, true)] {
+        let project = arrange(slot, chain);
+        let track = project.track_id(0).unwrap();
+        let rack = project.device_id(track, DeviceKind::Audio, 1).unwrap();
+        let mut controller = controller("Rack MIDI Test Input", "Rack MIDI Test Output", None);
+        controller.preferences.auto_mixer = true;
+        let poll = |controller: &mut Controller| {
+            controller.poll(
+                &ctx,
+                Some(&project),
+                Some(track),
+                true,
+                &mut |_, _, _, _| {},
+            )
+        };
+        assert!(poll(&mut controller).is_empty());
+        let packets = &output(&mut controller).packets;
+        let auto_feedback = [0xb0, 7, 85];
+        assert_eq!(packets.contains(&auto_feedback.to_vec()), !valid);
+        assert!(packets.contains(&vec![0xb0, 10, 64]));
+
+        if valid {
+            let port = controller.preferences.source.clone().unwrap();
+            controller
+                .preferences
+                .bind(
+                    port,
+                    Control {
+                        kind: Kind::Cc,
+                        channel: 0,
+                        number: 7,
+                    },
+                    LearnTarget::Selected(Parameter::Pan),
+                    &project,
+                    None,
+                )
+                .unwrap();
+            assert!(poll(&mut controller).is_empty());
+            assert!(output(&mut controller).packets.contains(&vec![0xb0, 7, 64]));
+        }
+        controller.queue_physical_for_test(&project, &[[0xb0, 7, 127]]);
+        let commands = poll(&mut controller);
+        let expected = if valid {
+            vec![
+                Command::SetPan { track, value: 1.0 },
+                crate::midi_monitor::rack_learn::Target {
+                    rack,
+                    chain: 0,
+                    solo: false,
+                }
+                .mix(true),
+            ]
+        } else {
+            vec![Command::SetVolume { track, value: 1.5 }]
+        };
+        assert_eq!(commands, expected);
+        assert_eq!(project.document().midi_map_rows().len(), 1);
+    }
+}

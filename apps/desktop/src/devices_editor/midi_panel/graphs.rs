@@ -169,29 +169,51 @@ pub(super) fn length(ui: &mut Ui, panel: &Panel<'_>, bpm: f32) {
         (2.35, 0.58, 62.0, 76.0),
         (3.08, 0.83, 69.0, 100.0),
     ];
+    const BAR: f32 = 4.0;
+    const WINDOW: f32 = 5.0;
+    const MIN_LENGTH: f32 = 1.0 / 256.0;
     let accent = panel.accent(ui);
     let line = ui.visuals().widgets.noninteractive.bg_stroke.color;
+    let idle = ui.visuals().widgets.noninteractive.fg_stroke.color;
+    let bypassed = panel.card.value["bypassed"].as_bool().unwrap_or(false);
     ui.label("Gate · input / output");
     let (well, painter) = plot(ui, if panel.mini { 70.0 } else { 115.0 }, Sense::hover());
-    let r = well.rect.shrink(4.0);
-    grid(&painter, r, 4, 0, line);
-    let input = panel.scope.first().copied().unwrap_or(-1.0) as i32;
-    let actual = panel.scope.len() >= 7 && panel.scope[3] >= 0.0;
-    let time = ui.input(|i| i.time) as f32 * bpm / 60.0;
+    let r = well
+        .rect
+        .shrink2(vec2(4.0_f32.min(well.rect.width() * 0.25), 4.0));
+    let x = |beat: f32| (beat / WINDOW).clamp(0.0, 1.0);
+    painter.rect_filled(
+        Rect::from_two_pos(mark(r, x(BAR), 0.0), r.right_top()),
+        0.0,
+        line.gamma_multiply(0.35),
+    );
+    grid(&painter, r, WINDOW as usize, 0, line);
+
+    let playing_beat =
+        ui.data(|data| data.get_temp::<f64>(egui::Id::new(crate::workspace_ui::PLAYING_BEAT_ID)));
+    let clock_id = ui.id().with("gate-preview-clock");
+    let beat = if bypassed {
+        ui.data(|data| data.get_temp::<f64>(clock_id))
+            .unwrap_or(0.0)
+    } else {
+        let beat = playing_beat.unwrap_or_else(|| ui.input(|i| i.time) * f64::from(bpm) / 60.0);
+        ui.data_mut(|data| data.insert_temp(clock_id, beat));
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(40));
+        beat
+    };
+    let bar_index = (beat / f64::from(BAR)).floor();
+    let phase = beat.rem_euclid(f64::from(BAR)) as f32;
+    let trigger_off = panel.on(5);
+    let legato = panel.on(9);
+    let clip = panel.on(10);
+    let starts = NOTES.map(|(start, held, _, _)| if trigger_off { start + held } else { start });
+    let jitter = panel.p(8).clamp(0.0, 1.0);
     for (i, &(start, held, pitch, velocity)) in NOTES.iter().enumerate() {
-        let (held, pitch, velocity) = if i == 0 && input >= 0 {
-            (
-                panel.scope[2].max(0.0),
-                input as f32,
-                panel.scope[1] * 127.0,
-            )
-        } else {
-            (held, pitch, velocity)
-        };
-        let start_out = start + if panel.on(5) { held } else { 0.0 };
+        let start_out = starts[i];
         let mut length = match panel.i(2) {
-            1 => panel.p(3) * bpm / 60_000.0,
-            2 => held * panel.p(4) / 100.0,
+            1 => panel.p(3).clamp(1.0, 2000.0) * bpm / 60_000.0,
+            2 => held * panel.p(4).clamp(1.0, 200.0) / 100.0,
             _ => {
                 [0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 0.75, 2.0 / 3.0][panel.i(11).clamp(0, 7) as usize]
                     * panel.p(1).clamp(0.05, 2.0)
@@ -199,43 +221,51 @@ pub(super) fn length(ui: &mut Ui, panel: &Panel<'_>, bpm: f32) {
         };
         length *= (1.0 + panel.p(6) * (velocity - 64.0) / 64.0).max(0.05);
         length *= (1.0 - panel.p(7) * (pitch - 60.0) / 24.0).max(0.05);
-        let cap = if panel.on(10) { 4.0 } else { f32::INFINITY };
-        let next = NOTES.get(i + 1).map_or(4.0, |note| note.0);
-        if panel.on(9) {
-            length = length.max(next - start_out);
-        }
-        let duration = if i == 0 && actual && panel.scope[3] as i32 == input {
-            panel.scope[4]
+        let cap = if clip || legato { BAR } else { f32::INFINITY };
+        let end = |duration: f32| (start_out + duration).min(cap).max(start_out + MIN_LENGTH);
+        let (out, lo, hi) = if legato {
+            let next = starts
+                .iter()
+                .copied()
+                .filter(|&next| next > start_out)
+                .fold(BAR, f32::min);
+            (end(next - start_out), 0.0, 0.0)
         } else {
-            length
+            // LengthGateViz.cs at ea4778c2 seeds the demo per note and bar.
+            let hash = ((i + 1) as f64 * 12.9898 + bar_index * 78.233).sin() * 43758.5453;
+            let roll = ((hash - hash.floor()) * 2.0 - 1.0) as f32;
+            (
+                end(length * (1.0 + jitter * roll)),
+                end(length * (1.0 - jitter)),
+                end(length * (1.0 + jitter)),
+            )
         };
         let y = 0.9 - i as f32 * 0.18;
-        let band = |a: f32, b: f32, dy: f32| {
-            Rect::from_two_pos(mark(r, a / 4.0, y), mark(r, b / 4.0, y - dy))
+        let band = |a: f32, b: f32, top: f32, bottom: f32| {
+            Rect::from_two_pos(mark(r, x(a), y - top), mark(r, x(b), y - bottom))
         };
+        if hi > lo {
+            painter.rect_filled(band(lo, hi, 0.035, 0.065), 0.0, accent.gamma_multiply(0.25));
+        }
+        let lit = !bypassed && (start_out..out).contains(&phase);
+        let fill = if lit {
+            accent
+        } else {
+            idle.gamma_multiply(if bypassed { 0.35 } else { 0.65 })
+        };
+        painter.rect_filled(band(start_out, out, 0.0, 0.095), 0.0, fill);
         painter.rect_stroke(
-            band(start, start + held, 0.12),
+            band(start, start + held, 0.0, 0.12),
             0.0,
             Stroke::new(1.0, line),
             StrokeKind::Inside,
         );
-        let jitter = panel.p(8);
-        painter.rect_filled(
-            band(
-                (start_out + length * (1.0 - jitter)).min(cap),
-                (start_out + length * (1.0 + jitter)).min(cap),
-                0.12,
-            ),
-            0.0,
-            accent.gamma_multiply(0.25),
-        );
-        painter.rect_filled(
-            band(start_out, (start_out + duration).min(cap), 0.095),
-            0.0,
-            accent,
-        );
     }
-    if actual {
+    painter.line_segment(
+        [mark(r, x(phase), 0.0), mark(r, x(phase), 1.0)],
+        Stroke::new(1.0, accent),
+    );
+    if panel.scope.len() >= 7 && panel.scope[3] >= 0.0 {
         ui.label(format!(
             "{} · {:.2} beats out · {:.0} sounding",
             super::pitch(panel.scope[3] as i32),
@@ -243,11 +273,7 @@ pub(super) fn length(ui: &mut Ui, panel: &Panel<'_>, bpm: f32) {
             panel.scope[5]
         ));
     } else {
-        let x = (time / 4.0).fract();
-        painter.line_segment([mark(r, x, 0.0), mark(r, x, 1.0)], Stroke::new(1.0, accent));
         ui.label("Gate preview");
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(40));
     }
 }
 

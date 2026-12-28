@@ -1219,3 +1219,642 @@ fn audio_clip_split_at_beat_keeps_reversed_warp_trim_and_envelope() {
         json!([original])
     );
 }
+
+struct EnvelopeView {
+    ctx: Context,
+    assets: Assets,
+    editor: Editor,
+}
+
+impl EnvelopeView {
+    fn new() -> Self {
+        let ctx = Context::default();
+        crate::theme::install(&ctx);
+        let mut editor = Editor::default();
+        editor.grid_settings.snap = false;
+        Self {
+            ctx,
+            assets: assets(vec![[0.25, -0.25]; 96_000]),
+            editor,
+        }
+    }
+
+    fn draw(
+        &mut self,
+        session: &ProjectSession,
+        clip: usize,
+        position: f64,
+        events: Vec<Event>,
+    ) -> (FullOutput, Vec<Command>) {
+        let song = Song::read(session, &self.assets);
+        let selection = Some(Selection {
+            track: song.tracks[0].id,
+            clip: Some(clip),
+        });
+        let modifiers = events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                Event::PointerButton { modifiers, .. } | Event::Key { modifiers, .. } => {
+                    Some(*modifiers)
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        let mut commands = Vec::new();
+        let output = self.ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(780.0, 420.0))),
+                events,
+                modifiers,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    commands =
+                        self.editor
+                            .show(ui, session, &song, &self.assets, selection, position);
+                });
+            },
+        );
+        (output, commands)
+    }
+
+    fn click(
+        &mut self,
+        session: &ProjectSession,
+        clip: usize,
+        position: f64,
+        output: &FullOutput,
+        label: &str,
+    ) -> (FullOutput, Vec<Command>) {
+        let mut events = click_tool(output, label);
+        let release = events.pop().unwrap();
+        let (_, mut commands) = self.draw(session, clip, position, events);
+        commands.extend(self.draw(session, clip, position, vec![release]).1);
+        let (output, edits) = self.draw(session, clip, position, vec![]);
+        commands.extend(edits);
+        (output, commands)
+    }
+}
+
+fn envelope_key(key: Key, modifiers: Modifiers) -> Event {
+    Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }
+}
+
+fn envelope_click(pos: Pos2, modifiers: Modifiers, pressed: bool) -> Event {
+    Event::PointerButton {
+        button: PointerButton::Primary,
+        pos,
+        modifiers,
+        pressed,
+    }
+}
+
+fn envelope_path(output: &FullOutput) -> &[Pos2] {
+    output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            Shape::Path(path)
+                if path.stroke.color == egui::epaint::ColorMode::Solid(AMBER)
+                    && path.points.len() >= 2 =>
+            {
+                Some(path.points.as_slice())
+            }
+            _ => None,
+        })
+        .expect("drawn audio envelope")
+}
+
+#[test]
+fn envelope_menu_transforms_and_inserts_shapes_as_separate_undo_steps() {
+    let initial = json!([
+        {"beat": 0.0, "value": 0.2, "curve": 0.35},
+        {"beat": 1.0, "value": 0.35, "curve": -0.6},
+        {"beat": 4.0, "value": 0.8, "curve": 0.0}
+    ]);
+    let mut session = session(json!({
+        "sample": SAMPLE, "startBeat": 0, "lengthFrames": 96_000, "volumeEnvelope": initial
+    }));
+    let authored = |session: &ProjectSession| {
+        session.document().manifest()["tracks"][0]["audioClips"][0]["volumeEnvelope"].clone()
+    };
+    let mut view = EnvelopeView::new();
+    let (output, _) = view.draw(&session, 0, 0.0, vec![]);
+    let (output, _) = view.click(&session, 0, 0.0, &output, "Envelope");
+    let line = envelope_path(&output);
+    let pointer = line[0].lerp(*line.last().unwrap(), 0.4) + vec2(0.0, 30.0);
+    view.draw(
+        &session,
+        0,
+        0.0,
+        vec![
+            Event::PointerMoved(pointer),
+            button(pointer, true),
+            button(pointer, false),
+        ],
+    );
+    let (output, commands) = view.draw(
+        &session,
+        0,
+        0.0,
+        vec![envelope_key(Key::A, Modifiers::COMMAND)],
+    );
+    assert!(commands.is_empty());
+    let (output, _) = view.click(&session, 0, 0.0, &output, "Edit envelope");
+    let (_, commands) = view.click(&session, 0, 0.0, &output, "Reverse time");
+    assert_eq!(commands.len(), 1);
+    session.apply(session.stamp(), &commands).unwrap();
+    let reversed = authored(&session);
+    assert_eq!(reversed[0], json!({"beat":0.0,"value":0.8,"curve":0.6}));
+    assert_eq!(reversed[1], json!({"beat":3.0,"value":0.35,"curve":-0.35}));
+    assert_eq!(reversed[2]["value"], 0.2);
+
+    let (output, _) = view.draw(&session, 0, 0.0, vec![]);
+    let (output, _) = view.click(&session, 0, 0.0, &output, "Edit envelope");
+    view.click(&session, 0, 0.0, &output, "Shapes");
+    let (output, commands) = view.draw(&session, 0, 0.0, vec![]);
+    assert!(commands.is_empty());
+    assert!(view.editor.clip_envelope_preview(session.stamp()).is_none());
+    assert!(output.shapes.iter().any(|shape| matches!(
+        &shape.shape, Shape::Path(path) if path.stroke.color == egui::epaint::ColorMode::Solid(SUBTLE)
+            && path.points.len() > 100
+    )), "shape preview draws before inserting");
+    assert_eq!(authored(&session), reversed);
+    let (_, commands) = view.click(&session, 0, 0.0, &output, "Insert shape");
+    assert_eq!(commands.len(), 1);
+    session.apply(session.stamp(), &commands).unwrap();
+    let shaped = authored(&session);
+    assert_eq!(shaped.as_array().unwrap().len(), 17);
+    assert_eq!(shaped[0]["value"], 0.2);
+    assert_eq!(shaped[4]["beat"], 1.0);
+    assert!((shaped[4]["value"].as_f64().unwrap() - 0.9).abs() < 1e-12);
+    assert_eq!(shaped[16]["beat"], 4.0);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(authored(&session), reversed);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(authored(&session), initial);
+}
+
+#[test]
+fn envelope_range_clipboard_converts_volume_to_pan_on_another_clip() {
+    let initial = json!([
+        {"beat": 0.0, "value": 0.25, "curve": 0.0},
+        {"beat": 4.0, "value": 0.75, "curve": 0.0}
+    ]);
+    let mut session = session(json!({
+        "sample": SAMPLE, "startBeat": 0, "lengthFrames": 96_000, "volumeEnvelope": initial
+    }));
+    let mut manifest = session.document().manifest().clone();
+    manifest["tracks"][0]["audioClips"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "sample": SAMPLE, "startBeat": 8, "lengthFrames": 96_000,
+            "panEnvelope": [{"beat": 0.0, "value": 0.0}, {"beat": 4.0, "value": 0.0}]
+        }));
+    session = ProjectSession::new(session.document().with_manifest(manifest).unwrap());
+    let mut view = EnvelopeView::new();
+    let (output, _) = view.draw(&session, 0, 0.0, vec![]);
+    let (output, _) = view.click(&session, 0, 0.0, &output, "Envelope");
+    let line = envelope_path(&output);
+    let start = line[0].lerp(*line.last().unwrap(), 0.25) + vec2(0.0, -20.0);
+    let end = line[0].lerp(*line.last().unwrap(), 0.75) + vec2(0.0, -20.0);
+    view.draw(
+        &session,
+        0,
+        0.0,
+        vec![
+            Event::PointerMoved(start),
+            envelope_click(start, Modifiers::SHIFT, true),
+        ],
+    );
+    view.draw(&session, 0, 0.0, vec![Event::PointerMoved(end)]);
+    view.draw(
+        &session,
+        0,
+        0.0,
+        vec![envelope_click(end, Modifiers::SHIFT, false)],
+    );
+    assert!(view.draw(&session, 0, 0.0, vec![Event::Copy]).1.is_empty());
+    assert!(!session.can_undo());
+
+    let (output, _) = view.draw(&session, 1, 9.0, vec![]);
+    let (output, _) = view.click(&session, 1, 9.0, &output, "Volume");
+    let (output, _) = view.click(&session, 1, 9.0, &output, "Pan");
+    let (output, _) = view.click(&session, 1, 9.0, &output, "Edit envelope");
+    let (_, commands) = view.click(&session, 1, 9.0, &output, "Paste replacing");
+    assert_eq!(commands.len(), 1);
+    let target = session
+        .clip_id(
+            session.track_id(0).unwrap(),
+            ndms_session::ClipKind::Audio,
+            1,
+        )
+        .unwrap();
+    let [
+        Command::SetClipEnvelope {
+            clip,
+            lane: ndms_session::ClipEnvelopeLane::Pan,
+            points,
+        },
+    ] = commands.as_slice()
+    else {
+        panic!("paste must write only the selected Pan envelope: {commands:?}");
+    };
+    assert_eq!(*clip, target);
+    assert_eq!(points.len(), 6);
+    assert!((points[2].beat - 1.0).abs() < 1e-10);
+    assert!((points[2].value + 0.25).abs() < 1e-5);
+    assert!((points[3].beat - 3.0).abs() < 1e-5);
+    assert!((points[3].value - 0.25).abs() < 1e-5);
+    assert_eq!(points[0].value, 0.0);
+    assert_eq!(points[5].value, 0.0);
+    session.apply(session.stamp(), &commands).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["audioClips"][0]["volumeEnvelope"],
+        initial
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["audioClips"][1]["panEnvelope"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn envelope_point_and_segment_drag_play_the_draft_and_restore_on_escape() {
+    let temp = tempfile::tempdir().unwrap();
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.25, -0.25]; 96_000],
+    }
+    .write_wav_with_channels(&temp.path().join("synthetic.wav"), 2)
+    .unwrap();
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["tracks"] = json!([{"type": 0, "audioClips": [{
+        "sample": "synthetic.wav", "startBeat": 0, "lengthFrames": 96_000,
+        "volumeEnvelope": [{"beat": 0.0, "value": 0.2}, {"beat": 4.0, "value": 0.8}]
+    }]}]);
+    std::fs::write(temp.path().join("project.json"), manifest.to_string()).unwrap();
+    let session = ProjectSession::new(ProjectDocument::open(temp.path()).unwrap());
+    let stamp = session.stamp();
+    let graph = ndms_realtime::GraphStamp {
+        generation: stamp.generation,
+        revision: stamp.revision,
+    };
+    let renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+    let (mut control, mut audio) = ndms_realtime::connect(renderer, graph);
+    control.play();
+    let mut view = EnvelopeView::new();
+    view.assets.waveforms.insert(
+        "synthetic.wav".into(),
+        view.assets.waveforms[SAMPLE].clone(),
+    );
+    let (output, _) = view.draw(&session, 0, 0.0, vec![]);
+    let (output, _) = view.click(&session, 0, 0.0, &output, "Envelope");
+    let line = envelope_path(&output);
+    let start = line[0];
+    let middle = start.lerp(*line.last().unwrap(), 0.5);
+    let mut samples = [[0.0; 2]; 32];
+
+    for from in [start, middle] {
+        control.seek_beat(2.0);
+        audio.process(&mut samples);
+        let before = samples[0];
+        assert!((before[0] - 0.25 * std::f32::consts::FRAC_1_SQRT_2 * 0.5).abs() < 1e-5);
+        view.draw(
+            &session,
+            0,
+            0.0,
+            vec![Event::PointerMoved(from), button(from, true)],
+        );
+        let (_, edits) = view.draw(
+            &session,
+            0,
+            0.0,
+            vec![Event::PointerMoved(from - vec2(0.0, 20.0))],
+        );
+        assert!(edits.is_empty() && !session.can_undo());
+        let (_, _, command) = view
+            .editor
+            .clip_envelope_preview(stamp)
+            .expect("mouse drag reaches playback preview");
+        let candidate = session
+            .preview(stamp, std::slice::from_ref(command))
+            .unwrap();
+        let preview =
+            ndms_engine::MidiPreview::prepare_clip_envelopes(candidate.document(), 48_000.0, 0, 0)
+                .unwrap();
+        control.preview_midi(graph, preview).unwrap();
+        control.seek_beat(2.0);
+        audio.process(&mut samples);
+        assert!(
+            samples[0][0] > before[0] + 0.005,
+            "{before:?} → {:?}",
+            samples[0]
+        );
+
+        let (_, edits) = view.draw(
+            &session,
+            0,
+            0.0,
+            vec![envelope_key(Key::Escape, Modifiers::NONE)],
+        );
+        assert!(edits.is_empty() && view.editor.clip_envelope_preview(stamp).is_none());
+        control.cancel_midi_preview();
+        control.seek_beat(2.0);
+        audio.process(&mut samples);
+        assert_eq!(samples[0], before);
+        view.draw(&session, 0, 0.0, vec![button(from, false)]);
+    }
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn envelope_cleanup_previews_the_point_count_and_undo_restores_the_curve() {
+    let initial = (0..=8)
+        .map(|i| {
+            json!({
+                "beat": f64::from(i) * 0.5,
+                "value": 0.2 + f64::from(i) * 0.075,
+                "curve": 0.0
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut session = session(json!({
+        "sample": SAMPLE, "startBeat": 0, "lengthFrames": 96_000, "volumeEnvelope": initial
+    }));
+    let mut view = EnvelopeView::new();
+    let (output, _) = view.draw(&session, 0, 0.0, vec![]);
+    let (output, _) = view.click(&session, 0, 0.0, &output, "Envelope");
+    let (output, _) = view.click(&session, 0, 0.0, &output, "Edit envelope");
+    let (output, _) = view.click(&session, 0, 0.0, &output, "Clean up");
+    let amount = envelope_field(&output, "Simplify");
+    let moved = amount + vec2(24.0, 0.0);
+    view.draw(
+        &session,
+        0,
+        0.0,
+        vec![Event::PointerMoved(amount), button(amount, true)],
+    );
+    let (_, edits) = view.draw(&session, 0, 0.0, vec![Event::PointerMoved(moved)]);
+    assert!(edits.is_empty());
+    let (output, edits) = view.draw(&session, 0, 0.0, vec![button(moved, false)]);
+    assert!(edits.is_empty() && !session.can_undo());
+    assert!(output.shapes.iter().any(|shape| matches!(
+        &shape.shape, Shape::Text(text) if text.galley.text() == "9 → 2 points"
+    )));
+    let (_, edits) = view.click(&session, 0, 0.0, &output, "Apply clean up");
+    assert_eq!(edits.len(), 1);
+    session.apply(session.stamp(), &edits).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["audioClips"][0]["volumeEnvelope"],
+        json!([initial[0], initial[8]])
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["audioClips"][0]["volumeEnvelope"],
+        json!(initial)
+    );
+    assert!(!session.can_undo());
+}
+
+fn envelope_field(output: &FullOutput, label_name: &str) -> Pos2 {
+    let labels = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            Shape::Text(text) => Some((text.galley.text(), text.visual_bounding_rect())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let label = labels
+        .iter()
+        .find(|(text, _)| *text == label_name)
+        .unwrap()
+        .1;
+    labels
+        .iter()
+        .find(|(_, rect)| {
+            rect.left() > label.right() && (rect.center().y - label.center().y).abs() < 3.0
+        })
+        .unwrap()
+        .1
+        .center()
+}
+
+#[test]
+fn envelope_transform_amount_auditions_then_commits_once_and_cancels_when_stale() {
+    let initial = json!([
+        {"beat": 0.5, "value": 0.25},
+        {"beat": 1.5, "value": 0.5},
+        {"beat": 2.5, "value": 0.65}
+    ]);
+    let mut session = session(json!({
+        "sample": SAMPLE, "startBeat": 0, "lengthFrames": 96_000, "volumeEnvelope": initial
+    }));
+    let mut view = EnvelopeView::new();
+    let (output, _) = view.draw(&session, 0, 0.0, vec![]);
+    let (output, _) = view.click(&session, 0, 0.0, &output, "Envelope");
+    let line = envelope_path(&output);
+    let pointer = line[0].lerp(*line.last().unwrap(), 0.45) + vec2(0.0, 35.0);
+    view.draw(
+        &session,
+        0,
+        0.0,
+        vec![
+            Event::PointerMoved(pointer),
+            button(pointer, true),
+            button(pointer, false),
+        ],
+    );
+    let (output, _) = view.draw(
+        &session,
+        0,
+        0.0,
+        vec![envelope_key(Key::A, Modifiers::COMMAND)],
+    );
+    let (output, _) = view.click(&session, 0, 0.0, &output, "Edit envelope");
+    let (output, _) = view.click(&session, 0, 0.0, &output, "Transform");
+    let field = envelope_field(&output, "Stretch time");
+    let moved = field + vec2(20.0, 0.0);
+    view.draw(
+        &session,
+        0,
+        0.0,
+        vec![Event::PointerMoved(field), button(field, true)],
+    );
+    assert!(
+        view.draw(&session, 0, 0.0, vec![Event::PointerMoved(moved)])
+            .1
+            .is_empty()
+    );
+    let (_, _, pending) = view
+        .editor
+        .clip_envelope_preview(session.stamp())
+        .expect("held transform auditions");
+    let pending = pending.clone();
+    let Command::SetClipEnvelope { clip, points, .. } = &pending else {
+        panic!("expected envelope edit");
+    };
+    assert!(points[0].beat < 0.49 && points[2].beat > 2.51);
+    assert_eq!(points[1].beat, 1.5);
+    assert!((points[0].beat + points[2].beat - 3.0).abs() < 1e-10);
+    assert!(!session.can_undo());
+    let (_, edits) = view.draw(&session, 0, 0.0, vec![button(moved, false)]);
+    assert_eq!(edits, std::slice::from_ref(&pending));
+    assert!(view.editor.clip_envelope_preview(session.stamp()).is_none());
+    session.apply(session.stamp(), &edits).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["audioClips"][0]["volumeEnvelope"],
+        initial
+    );
+
+    let (output, _) = view.draw(&session, 0, 0.0, vec![]);
+    view.click(&session, 0, 0.0, &output, "Edit envelope");
+    view.draw(
+        &session,
+        0,
+        0.0,
+        vec![
+            Event::PointerMoved(pointer),
+            button(pointer, true),
+            button(pointer, false),
+        ],
+    );
+    let (output, _) = view.draw(
+        &session,
+        0,
+        0.0,
+        vec![envelope_key(Key::A, Modifiers::COMMAND)],
+    );
+    let (output, _) = view.click(&session, 0, 0.0, &output, "Edit envelope");
+    let field = envelope_field(&output, "Stretch time");
+    view.draw(
+        &session,
+        0,
+        0.0,
+        vec![Event::PointerMoved(field), button(field, true)],
+    );
+    view.draw(
+        &session,
+        0,
+        0.0,
+        vec![Event::PointerMoved(field + vec2(20.0, 0.0))],
+    );
+    assert!(view.editor.clip_envelope_preview(session.stamp()).is_some());
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetClipGain {
+                clip: *clip,
+                gain: 0.75,
+            }],
+        )
+        .unwrap();
+    assert!(
+        view.draw(
+            &session,
+            0,
+            0.0,
+            vec![button(field + vec2(20.0, 0.0), false)]
+        )
+        .1
+        .is_empty()
+    );
+    assert!(view.editor.clip_envelope_preview(session.stamp()).is_none());
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["audioClips"][0]["volumeEnvelope"],
+        initial
+    );
+}
+
+#[test]
+fn escape_during_envelope_amount_drag_preserves_the_time_selection() {
+    let session = session(json!({
+        "sample": SAMPLE, "startBeat": 0, "lengthFrames": 96_000,
+        "volumeEnvelope": [{"beat": 0.0, "value": 0.25}, {"beat": 4.0, "value": 0.75}]
+    }));
+    let mut view = EnvelopeView::new();
+    let (output, _) = view.draw(&session, 0, 0.0, vec![]);
+    let (output, _) = view.click(&session, 0, 0.0, &output, "Envelope");
+    let path = envelope_path(&output);
+    let start = path[0].lerp(*path.last().unwrap(), 0.25) + vec2(0.0, -20.0);
+    let end = path[0].lerp(*path.last().unwrap(), 0.75) + vec2(0.0, -20.0);
+    view.draw(
+        &session,
+        0,
+        0.0,
+        vec![
+            Event::PointerMoved(start),
+            envelope_click(start, Modifiers::SHIFT, true),
+        ],
+    );
+    view.draw(&session, 0, 0.0, vec![Event::PointerMoved(end)]);
+    view.draw(
+        &session,
+        0,
+        0.0,
+        vec![envelope_click(end, Modifiers::SHIFT, false)],
+    );
+    let (output, edits) = view.draw(&session, 0, 0.0, vec![Event::Copy]);
+    assert!(edits.is_empty());
+    assert!(
+        view.editor
+            .envelope_context(session.stamp())
+            .unwrap()
+            .can(EnvelopeCommand::ResetRange)
+    );
+    let (output, _) = view.click(&session, 0, 0.0, &output, "Edit envelope");
+    let (output, _) = view.click(&session, 0, 0.0, &output, "Transform");
+    let field = envelope_field(&output, "Tilt");
+    let moved = field + vec2(20.0, 0.0);
+    view.draw(
+        &session,
+        0,
+        0.0,
+        vec![Event::PointerMoved(field), button(field, true)],
+    );
+    assert!(
+        view.draw(&session, 0, 0.0, vec![Event::PointerMoved(moved)])
+            .1
+            .is_empty()
+    );
+    assert!(view.editor.clip_envelope_preview(session.stamp()).is_some());
+    assert!(
+        view.draw(
+            &session,
+            0,
+            0.0,
+            vec![envelope_key(Key::Escape, Modifiers::NONE)]
+        )
+        .1
+        .is_empty()
+    );
+    assert!(view.editor.clip_envelope_preview(session.stamp()).is_none());
+    assert!(
+        view.draw(&session, 0, 0.0, vec![button(moved, false)])
+            .1
+            .is_empty()
+    );
+    assert!(
+        view.editor
+            .envelope_context(session.stamp())
+            .unwrap()
+            .can(EnvelopeCommand::ResetRange)
+    );
+    assert!(!session.can_undo());
+}

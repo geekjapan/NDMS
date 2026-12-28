@@ -151,6 +151,15 @@ fn groups_audio_and_midi_separately_and_preserves_unaffected_devices() {
 
 #[test]
 fn loads_chamber_impulse_only_from_a_current_owner_approval() {
+    loads_chamber_impulse(2);
+}
+
+#[test]
+fn loads_true_stereo_chamber_impulse_with_public_text_and_undo() {
+    loads_chamber_impulse(4);
+}
+
+fn loads_chamber_impulse(channels: u16) {
     use std::sync::Arc;
 
     use ndms_mcp::{
@@ -167,7 +176,8 @@ fn loads_chamber_impulse_only_from_a_current_owner_approval() {
     let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
     let track = session.track_id(0).unwrap();
     let mut server =
-        McpServer::start_with_toolsets(0, Toolsets::parse("devices,library").unwrap()).unwrap();
+        McpServer::start_with_toolsets(0, Toolsets::parse("core,devices,library").unwrap())
+            .unwrap();
     let client = Client(server.local_addr());
     let reference = "ndms-sample:synthetic-impulse";
     let args = |index, path| json!({"trackId":track,"deviceIndex":index,"path":path});
@@ -196,12 +206,21 @@ fn loads_chamber_impulse_only_from_a_current_owner_approval() {
     server.poll(&mut session);
     let mut frames = vec![[0.0; 2]; 96];
     frames[12] = [1.0, 0.5];
-    let asset = PreparedAudio::stage(
+    let right = (channels == 4).then(|| {
+        let mut frames = vec![[0.0; 2]; 96];
+        frames[12] = [-0.25, -0.75];
+        Arc::new(ndms_media::Audio {
+            frames,
+            sample_rate: 48_000,
+        })
+    });
+    let asset = PreparedAudio::stage_chamber_ir(
         Arc::new(ndms_media::Audio {
             frames,
             sample_rate: 48_000,
         }),
-        2,
+        channels,
+        right,
     )
     .unwrap();
     let before = session.stamp();
@@ -257,7 +276,31 @@ fn loads_chamber_impulse_only_from_a_current_owner_approval() {
     assert_eq!(&bytes[..4], b"CHMB");
     assert!(!bytes.windows(8).any(|bytes| bytes == b"/private"));
     ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
-    session.undo(session.stamp()).unwrap();
+    assert_eq!(
+        u32::from_le_bytes(bytes[28..32].try_into().unwrap()),
+        u32::from(channels)
+    );
+    if channels == 4 {
+        let text_args =
+            json!({"device":{"track":track,"chain":"audio","index":0},"text":[0,1,2,10]});
+        owner(&mut server, &mut session, |client| {
+            let read = || result(&client.tool("get_device_state", text_args.clone(), None));
+            let loaded = read();
+            assert_eq!(loaded["texts"]["0"], "Sample 1");
+            assert_eq!(loaded["texts"]["1"], "USER");
+            assert_eq!(loaded["texts"]["2"], "Sample 1");
+            let catalog = loaded["texts"]["10"].as_str().unwrap();
+            assert_eq!(catalog.lines().count(), 16);
+            result(&client.tool("undo", json!({}), None));
+            let undone = read();
+            assert_eq!(undone["texts"]["0"], "Concert Hall · Wide");
+            assert_eq!(undone["texts"]["1"], "HALL");
+            assert_eq!(undone["texts"]["2"], "");
+            assert_eq!(undone["texts"]["10"], catalog);
+        });
+    } else {
+        session.undo(session.stamp()).unwrap();
+    }
     assert!(session.document().manifest()["tracks"][0]["devices"][0]["state"].is_null());
 }
 

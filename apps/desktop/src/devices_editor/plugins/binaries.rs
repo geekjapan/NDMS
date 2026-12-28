@@ -671,7 +671,11 @@ mod tests {
                 .unwrap()
                 .bypassed
         );
-        assert!(app.playback.rack_hosted_approvals(session).contains(&child));
+        assert!(
+            app.playback
+                .rack_hosted_approvals(session)
+                .contains_key(&child)
+        );
         let stamp = session.stamp();
         app.dispatch(
             crate::Action::RackHosted(
@@ -868,7 +872,7 @@ mod tests {
         let (target, native) = inspector.pending_open.take().unwrap();
         assert_eq!(target.device, device);
         assert!(native);
-        assert!(target.matches(&session, &inspector.binaries));
+        assert!(target.matches(&session, &inspector.binaries, &inspector.rack_approved));
         assert!(inspector.allowed.is_empty());
     }
 

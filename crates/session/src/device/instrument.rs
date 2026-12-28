@@ -105,9 +105,10 @@ fn uses_instrument_rack_routes(manifest: &Value, source: usize) -> bool {
             row["kind"].as_i64() == Some(0)
                 && rack_cc_destination(row, "ccDestDevice", "ccDestChain")
         })
-        || items(&track["nestedCcRoutes"])
-            .iter()
-            .any(|route| rack_cc_destination(route, "destDevice", "destChain"))
+        || items(&track["nestedCcRoutes"]).iter().any(|route| {
+            instrument_rack_host(&route["host"])
+                || rack_cc_destination(route, "destDevice", "destChain")
+        })
         || items(&manifest["tracks"])
             .iter()
             .enumerate()

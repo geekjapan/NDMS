@@ -10,10 +10,14 @@ mod audition;
 mod core_audio;
 #[cfg(not(target_os = "macos"))]
 mod cpal_audio;
+#[cfg(any(test, not(target_os = "macos")))]
+mod cpal_startup;
 pub mod gamepad;
 mod input;
 mod midi;
 mod monitor;
+#[cfg(any(test, not(target_os = "macos")))]
+mod output_channels;
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",
@@ -457,16 +461,13 @@ impl OutputNegotiation {
         stereo: Option<StereoMaster>,
     ) -> Result<Output, IoError> {
         let (control, endpoint) = ndms_realtime::connect(renderer, stamp);
-        let counters = Arc::new(Counters::default());
+        let mut counters = Arc::new(Counters::default());
         let (monitor, audition, mut monitor_endpoint) = monitor::connect();
         monitor_endpoint.mix = mix;
         monitor_endpoint.stereo = stereo;
-        let (stream, config) = self.device.start(
-            self.config,
-            endpoint,
-            Arc::clone(&counters),
-            monitor_endpoint,
-        )?;
+        let (stream, config) =
+            self.device
+                .start(self.config, endpoint, &mut counters, monitor_endpoint)?;
         Ok(Output {
             stream: Some(stream),
             control,
@@ -743,9 +744,15 @@ impl Output {
     /// A started stream whose backend has not reported invalidation.
     pub fn is_available(&self) -> bool {
         #[cfg(all(windows, target_pointer_width = "64"))]
-        if let Some(audio::Stream::WasapiExclusive(stream)) = &self.stream
-            && let Some(problem) = stream.problem()
-        {
+        let problem = match &self.stream {
+            Some(audio::Stream::WasapiExclusive(stream)) => stream.problem(),
+            Some(audio::Stream::System(stream)) => stream.problem(),
+            _ => None,
+        };
+        #[cfg(not(any(target_os = "macos", all(windows, target_pointer_width = "64"))))]
+        let problem = self.stream.as_ref().and_then(audio::Stream::problem);
+        #[cfg(not(target_os = "macos"))]
+        if let Some(problem) = problem {
             self.counters.invalidate(problem);
         }
         self.stream.is_some() && self.counters.problem().is_none()
@@ -864,40 +871,10 @@ fn write_output<T: Copy>(
     }
     let started = Instant::now();
     let cpu_start = thread_cpu_nanos();
-    monitor.refresh();
-    let audition = monitor.audition.refresh();
-    let convert = |sample| convert(normalized(sample));
-    let stereo = monitor.stereo.as_ref().filter(|stereo| stereo.is_enabled());
     let (main, cue) = counters.output_pairs(config);
-    if cue.is_some()
-        || audition
-        || monitor.active.is_some()
-        || monitor.mix.is_some()
-        || stereo.is_some()
-    {
-        let mix_main = |_, _, _, frames: &mut [[f32; 2]]| {
-            if let Some(active) = &mut monitor.active {
-                active.sink.mix(active.generation, frames, active.gain);
-            }
-            if audition {
-                monitor.audition.render(frames, config.sample_rate);
-            }
-            if let Some(mix) = &mut monitor.mix {
-                mix(frames);
-            }
-            if let Some(stereo) = stereo {
-                stereo.observe(frames, config.sample_rate);
-            }
-        };
-        if let Some(cue) = cue {
-            let routes = [main.left, main.right, cue.left, cue.right].map(usize::from);
-            endpoint.process_interleaved_with_cue(output, channels, routes, convert, mix_main);
-        } else {
-            endpoint.process_interleaved_with_monitor(output, channels, convert, mix_main);
-        }
-    } else {
-        endpoint.process_interleaved_with(output, channels, convert);
-    }
+    let routes = cue.map(|cue| [main.left, main.right, cue.left, cue.right].map(usize::from));
+    let callback = endpoint.begin_device_callback(output, channels, routes);
+    render_output(callback, monitor, config, cue.is_some(), convert);
     if cue.is_none() && main != ChannelPair::default() {
         route_pair(output, channels, main, silence);
     }
@@ -910,6 +887,65 @@ fn write_output<T: Copy>(
     if frames > 0 {
         let ratio = started.elapsed().as_secs_f64() * f64::from(config.sample_rate) / frames as f64;
         counters.record_load(ratio as f32);
+    }
+}
+
+fn render_output<T: Copy>(
+    callback: ndms_realtime::DeviceCallback<'_, T>,
+    monitor: &mut MonitorEndpoint,
+    config: &OutputConfig,
+    separate_cue: bool,
+    convert: impl Fn(f32) -> T,
+) {
+    monitor.refresh();
+    let audition = monitor.audition.refresh();
+    let convert = |sample| convert(normalized(sample));
+    let stereo = monitor.stereo.as_ref().filter(|stereo| stereo.is_enabled());
+    if separate_cue
+        || audition
+        || monitor.active.is_some()
+        || monitor.mix.is_some()
+        || stereo.is_some()
+    {
+        let (mut track_input, mut main_input) = match monitor.active.as_mut() {
+            Some(active) if active.track.is_some() => (Some(active), None),
+            active => (None, active),
+        };
+        let target = track_input
+            .as_ref()
+            .and_then(|active| active.track.map(|route| (active.generation, route)));
+        let mut used = false;
+        let mut read = |frames: &mut [[f32; 2]]| {
+            used = track_input
+                .as_mut()
+                .is_some_and(|active| active.sink.mix_live(active.generation, frames, active.gain));
+            used
+        };
+        let track_monitor = target.map(|(generation, route)| ndms_realtime::DeviceTrackMonitor {
+            generation,
+            route,
+            read: &mut read,
+        });
+        let mut mix_main = |_, _, _, frames: &mut [[f32; 2]]| {
+            if let Some(active) = main_input.as_mut() {
+                active.sink.mix(active.generation, frames, active.gain);
+            }
+            if audition {
+                monitor.audition.render(frames, config.sample_rate);
+            }
+            if let Some(mix) = &mut monitor.mix {
+                mix(frames);
+            }
+            if let Some(stereo) = stereo {
+                stereo.observe(frames, config.sample_rate);
+            }
+        };
+        callback.render(convert, Some(&mut mix_main), track_monitor);
+        if !used && let Some(active) = track_input {
+            active.sink.discard();
+        }
+    } else {
+        callback.render(convert, None, None);
     }
 }
 

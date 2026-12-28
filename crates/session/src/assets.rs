@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use ndms_project::{ProjectDocument, ProjectError, StreamedAudio};
+use ndms_project::{ProjectDocument, ProjectError, ScriptSidecarRebase, StreamedAudio};
 use serde_json::Value;
 
 use crate::{EditPreview, ProjectSession, SessionError};
@@ -151,6 +151,7 @@ impl Rebase {
         &self,
         document: &ProjectDocument,
         previous: Option<&Path>,
+        sidecars: Option<&mut ScriptSidecarRebase>,
     ) -> Result<ProjectDocument, SessionError> {
         let mut manifest = document.manifest().clone();
         if let Some(uid) = self.base.manifest().get("uid") {
@@ -161,12 +162,10 @@ impl Rebase {
                 path.clone_from(next);
             }
         });
-        let rebased = match previous {
-            Some(previous) if document.root() == self.base.root() => self
-                .base
-                .with_ephemeral_assets_from_previous_bundle(document, previous)?,
-            _ => self.base.with_ephemeral_assets_from(document)?,
-        };
+        let previous = previous.filter(|_| document.root() == self.base.root());
+        let rebased = self
+            .base
+            .with_ephemeral_assets_for_rebase(document, previous, sidecars)?;
         let mut rebased = rebased.with_session_manifest(manifest)?;
         rebased.rebase_pattern_rows(document);
         rebased.rebase_midi_map(document);

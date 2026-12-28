@@ -67,11 +67,13 @@ impl PluginInspector {
                     track: action.address.track,
                     device,
                     generation: stamp.generation,
-                    reference: state_reference(node).ok()?,
+                    saved: SavedState::Insert(state_reference(node).ok()?),
                     plugin,
                     binary: self.binaries.approved(plugin).cloned(),
                 };
-                target.matches(session, &self.binaries).then_some(target)
+                target
+                    .matches(session, &self.binaries, &self.rack_approved)
+                    .then_some(target)
             });
         let Some(target) = target else {
             request.finish(Err(HostRequestError::Unavailable), stamp);
@@ -81,7 +83,9 @@ impl PluginInspector {
             if editor.target.device != target.device
                 || editor.mcp.is_some()
                 || editor.capture.is_some()
-                || !editor.target.matches(session, &self.binaries)
+                || !editor
+                    .target
+                    .matches(session, &self.binaries, &self.rack_approved)
             {
                 request.finish(Err(HostRequestError::Unavailable), stamp);
                 return;

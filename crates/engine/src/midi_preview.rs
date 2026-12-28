@@ -9,7 +9,7 @@ use ndms_mixer::{Automation, MixTarget, Mixer};
 use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
 
-use crate::{MIX_FRAMES, RenderError, Renderer, prepare::loop_window};
+use crate::{MIX_FRAMES, RenderError, Renderer, WarpClipId, prepare::loop_window};
 
 /// A staged playback edit prepared without opening assets, instruments or plug-ins.
 pub struct MidiPreview {
@@ -21,8 +21,7 @@ pub struct MidiPreview {
 enum PreviewEdit {
     Midi(Box<MidiSchedule>),
     Clip {
-        track: usize,
-        index: usize,
+        target: WarpClipId,
         curves: ClipEnvelopes,
     },
     Mixer {
@@ -115,29 +114,61 @@ impl MidiPreview {
         track: usize,
         ordinal: usize,
     ) -> Result<Self, RenderError> {
-        let manifest = document.manifest();
-        let clips = manifest["tracks"][track]["audioClips"]
-            .as_array()
-            .ok_or_else(|| RenderError::InvalidSetting("Missing preview track".into()))?;
-        let clip = clips
-            .get(ordinal)
-            .filter(|clip| clip["active"].as_bool() != Some(false))
-            .ok_or_else(|| RenderError::InvalidSetting("Missing active preview clip".into()))?;
-        // The renderer retains manifest order but omits inactive clips.
-        let index = clips[..ordinal]
-            .iter()
-            .filter(|clip| clip["active"].as_bool() != Some(false))
-            .count();
+        Self::prepare_clip_envelopes_at(
+            document,
+            sample_rate,
+            WarpClipId::Arrangement {
+                track,
+                clip: ordinal,
+            },
+        )
+    }
+
+    pub fn prepare_clip_envelopes_at(
+        document: &ProjectDocument,
+        sample_rate: f64,
+        target: WarpClipId,
+    ) -> Result<Self, RenderError> {
+        let tracks = &document.manifest()["tracks"];
+        let invalid = || RenderError::InvalidSetting("Missing active preview clip".into());
+        let (clip, target) = match target {
+            WarpClipId::Arrangement { track, clip } => {
+                let clips = tracks[track]["audioClips"].as_array().ok_or_else(invalid)?;
+                let row = clips.get(clip).ok_or_else(invalid)?;
+                // The renderer retains manifest order but omits inactive clips.
+                let index = clips[..clip]
+                    .iter()
+                    .filter(|row| row["active"].as_bool() != Some(false))
+                    .count();
+                (row, WarpClipId::Arrangement { track, clip: index })
+            }
+            WarpClipId::Session { track, scene } => {
+                let mut slots = tracks[track]["sessionSlots"]
+                    .as_array()
+                    .ok_or_else(invalid)?
+                    .iter()
+                    .filter(|slot| {
+                        slot["scene"]
+                            .as_u64()
+                            .or_else(|| slot["scene"].is_null().then_some(0))
+                            == Some(scene as u64)
+                    });
+                let row = &slots.next().ok_or_else(invalid)?["audio"];
+                if !row.is_object() || slots.next().is_some() {
+                    return Err(invalid());
+                }
+                (row, target)
+            }
+        };
+        if clip["active"].as_bool() == Some(false) {
+            return Err(invalid());
+        }
         let curves = ClipEnvelopes::prepare(clip)
             .map_err(|error| RenderError::InvalidSetting(error.to_string()))?;
         Ok(Self {
-            edit: PreviewEdit::Clip {
-                track,
-                index,
-                curves,
-            },
+            edit: PreviewEdit::Clip { target, curves },
             sample_rate,
-            tracks: manifest["tracks"].as_array().map_or(0, Vec::len),
+            tracks: tracks.as_array().map_or(0, Vec::len),
         })
     }
 
@@ -149,14 +180,9 @@ impl MidiPreview {
     pub fn replaces(&self, previous: &Self) -> bool {
         match (&self.edit, &previous.edit) {
             (PreviewEdit::Midi(_), PreviewEdit::Midi(_)) => true,
-            (
-                PreviewEdit::Clip { track, index, .. },
-                PreviewEdit::Clip {
-                    track: old_track,
-                    index: old_index,
-                    ..
-                },
-            ) => track == old_track && index == old_index,
+            (PreviewEdit::Clip { target, .. }, PreviewEdit::Clip { target: old, .. }) => {
+                target == old
+            }
             (PreviewEdit::Mixer { target, .. }, PreviewEdit::Mixer { target: old, .. }) => {
                 target == old
             }
@@ -187,17 +213,26 @@ impl Renderer {
                 swap(&mut self.midi_preview, &mut prepared.preview);
                 true
             }
-            PreviewEdit::Clip {
-                track,
-                index,
-                curves,
-            } => {
-                let Some(crate::TrackSource::Clips(clips)) = self.tracks.get_mut(*track) else {
-                    return false;
+            PreviewEdit::Clip { target, curves } => {
+                let clip = match *target {
+                    WarpClipId::Arrangement { track, clip } => {
+                        let Some(crate::TrackSource::Clips(clips)) = self.tracks.get_mut(track)
+                        else {
+                            return false;
+                        };
+                        clips.get_mut(clip)
+                    }
+                    WarpClipId::Session { track, scene } => self
+                        .session_audio
+                        .as_mut()
+                        .and_then(|tracks| tracks.get_mut(track))
+                        .and_then(|slots| {
+                            let index =
+                                slots.binary_search_by_key(&scene, |slot| slot.scene).ok()?;
+                            Some(&mut slots[index].clip)
+                        }),
                 };
-                clips
-                    .get_mut(*index)
-                    .is_some_and(|clip| clip.swap_envelopes(curves))
+                clip.is_some_and(|clip| clip.swap_envelopes(curves))
             }
             PreviewEdit::Mixer {
                 target,

@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ndms_project::{ProjectDocument, ProjectError};
+use ndms_project::{ProjectDocument, ProjectError, ScriptSidecarRebase};
 use serde_json::json;
 
 const STATE_NAME: &str = "plugin-states/ba7816bf8f01cfea414140de5dae2223.bin";
@@ -268,4 +268,199 @@ fn replacing_a_shared_plugin_state_preserves_the_duplicate_and_undo_snapshot() {
         fs::read(snapshot.resolve_bundle_file(&reference).unwrap()).unwrap(),
         b"shared"
     );
+}
+
+#[test]
+fn long_custom_sample_survives_rebase_and_reuses_identical_sidecars() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let directory = tempfile::tempdir().unwrap();
+    let source_root = empty_bundle(directory.path(), "source.nota");
+    let saved_root = empty_bundle(directory.path(), "saved.nota");
+    let fingerprint = "a".repeat(64);
+    let reference = format!("custom/samples/{fingerprint}.wav");
+    let source_path = source_root.join(&reference);
+    let saved_path = saved_root.join(&reference);
+    let pcm_size = 16 * 1024 * 1024 + 4_u32;
+    let wav_size = u64::from(pcm_size) + 44;
+    let mut header = *b"RIFF\x00\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x03\x00\x01\x00\x80\xbb\x00\x00\x00\xee\x02\x00\x04\x00\x20\x00data\x00\x00\x00\x00";
+    header[4..8].copy_from_slice(&(pcm_size + 36).to_le_bytes());
+    header[40..44].copy_from_slice(&pcm_size.to_le_bytes());
+    for (path, last) in [(&source_path, 0.25_f32), (&saved_path, 0.5_f32)] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut file = fs::File::create(path).unwrap();
+        file.write_all(&header).unwrap();
+        file.seek(SeekFrom::Start(wav_size - 4)).unwrap();
+        file.write_all(&last.to_le_bytes()).unwrap();
+    }
+
+    let source = ProjectDocument::open(&source_root).unwrap();
+    let mut manifest = source.manifest().clone();
+    manifest["scripting"] = json!({
+        "items": [],
+        "samples": [{"fingerprint": fingerprint, "file": reference}]
+    });
+    let source = source.with_manifest(manifest).unwrap();
+    let saved = ProjectDocument::open(&saved_root).unwrap();
+    let rebased = saved.with_ephemeral_assets_from(&source).unwrap();
+    let staged = rebased.staged_script_sidecar(&reference).unwrap();
+    let mut file = fs::File::open(staged).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), wav_size);
+    let mut actual_header = [0; 44];
+    file.read_exact(&mut actual_header).unwrap();
+    assert_eq!(actual_header, header);
+    file.seek(SeekFrom::End(-4)).unwrap();
+    let mut last = [0; 4];
+    file.read_exact(&mut last).unwrap();
+    assert_eq!(f32::from_le_bytes(last), 0.25);
+
+    let identical = rebased
+        .with_script_sidecar(&reference, &fs::read(&source_path).unwrap())
+        .unwrap();
+    assert_eq!(identical.staged_script_sidecar(&reference), Some(staged));
+    let copied = source.with_ephemeral_assets_from(&identical).unwrap();
+    assert_eq!(copied.staged_script_sidecar(&reference), Some(staged));
+    assert!(
+        rebased
+            .without_staged_script_sidecar(&reference)
+            .staged_script_sidecar(&reference)
+            .is_none()
+    );
+
+    fs::copy(&source_path, &saved_path).unwrap();
+    assert!(
+        saved
+            .with_ephemeral_assets_from(&source)
+            .unwrap()
+            .staged_script_sidecar(&reference)
+            .is_none()
+    );
+    assert!(
+        saved
+            .with_ephemeral_assets_from_previous_bundle(&identical, &source_root)
+            .unwrap()
+            .staged_script_sidecar(&reference)
+            .is_none()
+    );
+}
+
+#[test]
+fn custom_sample_sidecar_limit_includes_only_the_wav_header_extra() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = empty_bundle(directory.path(), "limit.nota");
+    let digest = "b".repeat(64);
+    let reference = format!("custom/samples/{digest}.wav");
+    let path = root.join(&reference);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let file = fs::File::create(&path).unwrap();
+    let limit = 128 * 1024 * 1024 + 44;
+    assert_eq!(ndms_project::MAX_CUSTOM_SAMPLE_BYTES, limit - 44);
+    file.set_len(limit as u64).unwrap();
+    let document = ProjectDocument::open(&root).unwrap();
+    assert!(document.with_script_sidecar(&reference, b"fixture").is_ok());
+
+    file.set_len(limit as u64 + 1).unwrap();
+    assert!(matches!(
+        document.with_script_sidecar(&reference, b"fixture"),
+        Err(ProjectError::InvalidManifest(_))
+    ));
+    let large_source = vec![b' '; 256 * 1024 + 1];
+    for name in [
+        format!("custom/{digest}.js"),
+        "scripting/4e50fffe-43ae-4b2b-9599-1860d06cf441.patch.json".into(),
+    ] {
+        assert!(matches!(
+            document.with_script_sidecar(&name, &large_source),
+            Err(ProjectError::InvalidManifest(_))
+        ));
+    }
+    assert!(matches!(
+        document.with_script_sidecar(&format!("samples/{digest}.wav"), b"fixture"),
+        Err(ProjectError::UnsafeReference(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn custom_sample_sidecars_require_regular_files_inside_the_bundle() {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = empty_bundle(directory.path(), "linked.nota");
+    let reference = format!("custom/samples/{}.wav", "c".repeat(64));
+    let path = root.join(&reference);
+    fs::create_dir_all(&path).unwrap();
+    let document = ProjectDocument::open(&root).unwrap();
+    assert!(matches!(
+        document.with_script_sidecar(&reference, b"fixture"),
+        Err(ProjectError::NotFile(_))
+    ));
+    fs::remove_dir(&path).unwrap();
+    let outside = directory.path().join("outside.wav");
+    fs::write(&outside, b"fixture").unwrap();
+    symlink(&outside, &path).unwrap();
+    assert!(matches!(
+        document.with_script_sidecar(&reference, b"fixture"),
+        Err(ProjectError::UnsafeReference(_))
+    ));
+
+    fs::remove_file(&path).unwrap();
+    fs::write(root.join("inside.wav"), b"fixture").unwrap();
+    symlink("../../inside.wav", &path).unwrap();
+    assert!(
+        document
+            .with_script_sidecar(&reference, b"fixture")
+            .unwrap()
+            .staged_script_sidecar(&reference)
+            .is_none()
+    );
+}
+
+#[test]
+fn shared_rebase_preserves_distinct_bundle_and_private_sidecar_variants() {
+    let scratch = tempfile::tempdir().unwrap();
+    let saved_root = empty_bundle(scratch.path(), "saved.nota");
+    let older_root = empty_bundle(scratch.path(), "older.nota");
+    let newer_root = empty_bundle(scratch.path(), "newer.nota");
+    let id = "0d683091-381c-444d-8f0c-b08a90bacf3a";
+    let reference = format!("scripting/{id}.js");
+    let manifest = json!({
+        "formatVersion": 39,
+        "scripting": {"items": [{"id": id, "file": reference}]}
+    });
+    let write = |root: &Path, bytes: &[u8]| {
+        let path = root.join(&reference);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+        ProjectDocument::open(root)
+            .unwrap()
+            .with_manifest(manifest.clone())
+            .unwrap()
+    };
+    let saved = write(&saved_root, b"saved");
+    let older = write(&older_root, b"older");
+    let newer = write(&newer_root, b"newer");
+    let private = newer.with_script_sidecar(&reference, b"local").unwrap();
+    let mut rebase = ScriptSidecarRebase::default();
+    for (source, previous, expected) in [
+        (&older, None, b"older"),
+        (&newer, None, b"newer"),
+        (&private, Some(newer_root.as_path()), b"local"),
+        (&newer, None, b"newer"),
+    ] {
+        let rebased = saved
+            .with_ephemeral_assets_for_rebase(source, previous, Some(&mut rebase))
+            .unwrap();
+        assert_eq!(
+            fs::read(rebased.resolve_bundle_file(&reference).unwrap()).unwrap(),
+            expected
+        );
+    }
+
+    let file = fs::File::create(newer_root.join(&reference)).unwrap();
+    file.set_len(256 * 1024 + 1).unwrap();
+    assert!(matches!(
+        saved.with_ephemeral_assets_for_rebase(&newer, None, Some(&mut rebase)),
+        Err(ProjectError::InvalidManifest(_))
+    ));
 }

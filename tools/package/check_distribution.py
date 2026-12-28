@@ -15,6 +15,7 @@ sys.dont_write_bytecode = True
 from inventory import collect, collect_notices, release_version, sha256, source
 from package import BUNDLE_ID, MANIFEST, TARGETS, file_inventory, file_names, layout, verify_package
 from update import check_manifest
+from source_build import ARCHIVE, verify_build
 
 
 def skill_sources(repo):
@@ -61,6 +62,13 @@ def reconcile(target, stage, manifest_digest, repo):
                 raise ValueError(f"Missing or changed notice: {name}")
 
     allowed = set(notices) | {"LICENSE", "AUTHORS", "Cargo.lock"}
+    skills = skill_sources(repo)
+    # include_str! sees the archived bytes, even on a checkout with Git CRLF conversion.
+    archived = dict.fromkeys(path.relative_to(repo).as_posix() for path in skills.values())
+    build = verify_build(repo, target, recorded_source, resources / ARCHIVE, binaries, file_names(kind),
+                         assets=archived)
+    if build is not None:
+        allowed.add(ARCHIVE)
     resources_prefix = resources.relative_to(stage).as_posix() + "/"
     unclassified = [
         name for name in document["files"]
@@ -75,8 +83,8 @@ def reconcile(target, stage, manifest_digest, repo):
                     raise ValueError(f"Font source changed during reconciliation: {name}")
                 font_results[name] = bool(data) and payload.find(data) >= 0
             skill_results = {}
-            for name, path in skill_sources(repo).items():
-                data = path.read_bytes()
+            for name, path in skills.items():
+                data = archived[path.relative_to(repo).as_posix()] if build else path.read_bytes()
                 skill_results[name] = bool(data) and payload.find(data) >= 0
 
     unresolved = {
@@ -85,10 +93,12 @@ def reconcile(target, stage, manifest_digest, repo):
         "font_candidates_absent_from_desktop": [name for name, present in font_results.items() if not present],
         "bundled_skill_assets_absent_from_desktop": [name for name, present in skill_results.items() if not present],
         "unclassified_resources": unclassified,
-        "distribution_evidence_missing": [
-            "binary_build_source", "corresponding_source_delivery", "published_update_destination",
-        ],
+        "distribution_evidence_missing": ["published_update_destination", "corresponding_source_delivery"],
     }
+    if build is None:
+        unresolved["distribution_evidence_missing"].append("binary_build_source")
+    else:
+        checkout["binary_build_source"] = build
     if not fonts:
         unresolved["distribution_evidence_missing"].append("embedded_font_inventory")
     if checkout["checkout_dirty"]:

@@ -479,6 +479,27 @@ impl ProjectSession {
         Some(self.current.ids.0[track].clips(kind).get(index)?.id)
     }
 
+    /// Resolve a playable audio clip in the same document used by the preview graph.
+    pub fn active_audio_clip_address(&self, id: ClipId) -> Option<ndms_engine::WarpClipId> {
+        use ndms_engine::WarpClipId;
+        let tracks = &self.document().manifest()["tracks"];
+        for (track, ids) in self.current.ids.0.iter().enumerate() {
+            if let Some(clip) = ids.audio.iter().position(|row| row.id == id) {
+                return (tracks[track]["audioClips"][clip]["active"].as_bool() != Some(false))
+                    .then_some(WarpClipId::Arrangement { track, clip });
+            }
+            if let Some(index) = ids.slots.iter().position(|row| row.id == id) {
+                let row = &tracks[track]["sessionSlots"][index];
+                let scene = usize::try_from(row["scene"].as_u64().unwrap_or(0)).ok()?;
+                return (row["audio"].is_object()
+                    && row["audio"]["active"].as_bool() != Some(false)
+                    && self.session_clip_id(ids.id, scene) == Some(id))
+                .then_some(WarpClipId::Session { track, scene });
+            }
+        }
+        None
+    }
+
     pub fn session_clip_id(&self, track: TrackId, scene: usize) -> Option<ClipId> {
         self.current
             .ids
@@ -741,13 +762,18 @@ impl ProjectSession {
     ) -> Result<(), SessionError> {
         let revision = self.next_revision()?;
         let rebase = assets::Rebase::new(self.document(), document)?;
-        let map = |snapshot: &Snapshot| -> Result<History, SessionError> {
+        let mut sidecars = ndms_project::ScriptSidecarRebase::default();
+        let mut map = |snapshot: &Snapshot| -> Result<History, SessionError> {
             Ok(History::Snapshot(Snapshot {
-                document: Arc::new(rebase.apply(&snapshot.document, previous)?),
+                document: Arc::new(rebase.apply(
+                    &snapshot.document,
+                    previous,
+                    Some(&mut sidecars),
+                )?),
                 ids: snapshot.ids.clone(),
             }))
         };
-        let undo = History::map_snapshots(&self.current, self.undo.iter(), map)?.into();
+        let undo = History::map_snapshots(&self.current, self.undo.iter(), &mut map)?.into();
         let redo = History::map_snapshots(&self.current, self.redo.iter(), map)?;
         self.undo = undo;
         self.redo = redo;
@@ -825,7 +851,7 @@ impl ProjectSession {
         let rebase = assets::Rebase::from_baseline(&projection, document, baseline)?;
         let map = |snapshot: &Snapshot| -> Result<History, SessionError> {
             Ok(History::Snapshot(Snapshot {
-                document: Arc::new(rebase.apply(&snapshot.document, None)?),
+                document: Arc::new(rebase.apply(&snapshot.document, None, None)?),
                 ids: snapshot.ids.clone(),
             }))
         };

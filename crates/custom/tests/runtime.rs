@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ndms_custom::{
-    Approval, Error, Frame, Kind, ProcessContext, Program, ProgramDigest, SavedState,
+    Approval, Error, Frame, Kind, MAX_SAMPLE_PCM_BYTES, MAX_SAMPLE_SECONDS, ProcessContext,
+    Program, ProgramDigest, SavedState, compiler::compile,
 };
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::path::Path;
+use std::sync::Arc;
 
 const RATE: u32 = 48_000;
 const BLOCK: usize = 128;
@@ -540,6 +542,148 @@ fn exact_approval_state_and_asset_bounds() {
         instrument.set_sample(1, RATE, 1, &vec![0.0; RATE as usize * 31]),
         Err(Error::Limit(_))
     ));
+}
+
+#[test]
+fn verified_pcm_validates_before_replacing_stereo_data() {
+    let bytes = compile(
+        r#"
+        const wave = sample();
+        export default device({
+            kind: "instrument",
+            voice: {
+                process() {
+                    return [wave.read(1.5, 0), wave.read(wave.length - 1, 1)];
+                },
+            },
+        });
+        "#,
+    )
+    .unwrap();
+    let program = load(&bytes);
+    let mut instrument = program.prepare(RATE, BLOCK).unwrap();
+    let mut wanted = [[0; 32]; 8];
+    let fingerprint = [1; 32];
+    wanted[0] = fingerprint;
+    let state =
+        SavedState::from_parts(*program.source_fingerprint(), vec![], Some(wanted)).unwrap();
+    instrument.restore_state(&state).unwrap();
+
+    let stereo = Arc::from([0.0, 0.0, 0.25, -0.25, 0.75, -0.75].as_slice());
+    instrument
+        .set_verified_sample_arc(0, RATE, 2, Arc::clone(&stereo), fingerprint)
+        .unwrap();
+    for (rate, channels, data, digest, error) in [
+        (
+            7_999,
+            2,
+            Arc::clone(&stereo),
+            fingerprint,
+            Error::Format("sample layout"),
+        ),
+        (
+            RATE,
+            2,
+            Arc::from([0.0].as_slice()),
+            fingerprint,
+            Error::Format("sample layout"),
+        ),
+        (
+            RATE,
+            2,
+            Arc::from([0.0, f32::NAN].as_slice()),
+            fingerprint,
+            Error::Format("non-finite sample"),
+        ),
+        (
+            RATE,
+            2,
+            Arc::clone(&stereo),
+            [2; 32],
+            Error::Format("sample fingerprint does not match saved slot"),
+        ),
+        (
+            RATE,
+            2,
+            Arc::from([]),
+            fingerprint,
+            Error::Format("missing verified sample"),
+        ),
+    ] {
+        assert_eq!(
+            instrument.set_verified_sample_arc(0, rate, channels, data, digest),
+            Err(error)
+        );
+    }
+    assert_eq!(instrument.saved_state(), state);
+    let events = [MidiEvent {
+        frame_offset: 0,
+        track: 0,
+        role: 0,
+        channel: 0,
+        kind: MidiEventKind::NoteOn {
+            note_id: 1,
+            pitch: 60,
+            velocity: 1.0,
+        },
+    }];
+    let mut output = [[0.0; 2]];
+    realtime(|| instrument.process_instrument(&mut output, &events, context(0))).unwrap();
+    assert_eq!(output, [[0.5, -0.75]]);
+    assert_eq!(Arc::strong_count(&stereo), 2);
+}
+
+#[test]
+fn verified_pcm_duration_and_budget_apply_across_slots() {
+    let program = load(&voice_program());
+    let mut instrument = program.prepare(RATE, BLOCK).unwrap();
+    let fingerprint = [1; 32];
+    let state = SavedState::from_parts(
+        *program.source_fingerprint(),
+        vec![],
+        Some([fingerprint; 8]),
+    )
+    .unwrap();
+    instrument.restore_state(&state).unwrap();
+
+    let pcm = Arc::<[f32]>::from(vec![0.0; 8_001 * MAX_SAMPLE_SECONDS]);
+    assert_eq!(
+        instrument.set_verified_sample_arc(0, 8_000, 1, Arc::clone(&pcm), fingerprint),
+        Err(Error::Limit("sample duration"))
+    );
+    for slot in 0..6 {
+        instrument
+            .set_verified_sample_arc(slot, 8_001, 1, Arc::clone(&pcm), fingerprint)
+            .unwrap();
+    }
+    assert_eq!(
+        instrument.set_verified_sample_arc(6, 8_001, 1, Arc::clone(&pcm), fingerprint),
+        Err(Error::Limit("sample byte limit"))
+    );
+    instrument
+        .set_verified_sample_arc(5, 8_001, 1, Arc::clone(&pcm), fingerprint)
+        .unwrap();
+    assert_eq!(
+        instrument.set_verified_sample(6, RATE, 1, &[0.0], fingerprint),
+        Err(Error::Limit("sample byte limit"))
+    );
+    assert_eq!(
+        instrument.set_verified_sample(6, 8_001, 1, &pcm, fingerprint),
+        Err(Error::Limit("sample duration"))
+    );
+    let remaining = MAX_SAMPLE_PCM_BYTES / size_of::<f32>() - 6 * pcm.len();
+    let shorter = Arc::<[f32]>::from(vec![0.0; remaining / 2]);
+    for slot in 6..8 {
+        instrument
+            .set_verified_sample_arc(slot, 8_001, 1, Arc::clone(&shorter), fingerprint)
+            .unwrap();
+    }
+    assert_eq!(
+        instrument.set_verified_sample_arc(7, 8_001, 1, Arc::clone(&pcm), fingerprint),
+        Err(Error::Limit("sample byte limit"))
+    );
+    assert_eq!(Arc::strong_count(&shorter), 3);
+    assert_eq!(Arc::strong_count(&pcm), 7);
 }
 
 #[test]

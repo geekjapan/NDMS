@@ -812,7 +812,7 @@ mod tests {
                     draft: Some(Draft {
                         stamp,
                         source: source.to_owned(),
-                        samples: Vec::new(),
+                        samples: Default::default(),
                         patch_editor: Default::default(),
                         validation: None,
                         submitted: false,

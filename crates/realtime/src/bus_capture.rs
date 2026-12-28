@@ -435,12 +435,13 @@ impl Writer {
         frames: &mut [Frame],
         cue: Option<&mut [Frame]>,
         emit: impl SessionObserver,
+        monitor: Option<&mut ndms_engine::MonitorSource<'_>>,
     ) -> bool {
         let source = self.node;
         let start = self.publication.load() & FRAMES_MASK;
         let mut received = 0;
         let mut written = 0;
-        let result = renderer.process_device_observed(
+        let result = renderer.process_device_with_track_monitor(
             frames,
             cue,
             |node, _, samples| {
@@ -452,6 +453,7 @@ impl Writer {
                 }
             },
             emit,
+            monitor,
         );
         if result.is_err() {
             self.publication.fail(BusCaptureFault::RenderFailed);
@@ -576,7 +578,7 @@ mod tests {
         let writer = audio.writer(stamp, 0, false, |_| unreachable!()).unwrap();
         writer.stage(0, &[[0.25, -0.25]]);
         writer.publication.publish(1, 0);
-        assert!(!writer.render(&mut renderer, &mut rejected, Some(&mut []), |_| {}));
+        assert!(!writer.render(&mut renderer, &mut rejected, Some(&mut []), |_| {}, None));
         assert_eq!(capture.fault(), Some(BusCaptureFault::RenderFailed));
         assert_eq!(capture.available_frames(), 1);
         assert_eq!(capture.read(&mut rejected), 1);

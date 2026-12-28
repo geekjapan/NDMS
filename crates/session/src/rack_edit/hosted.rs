@@ -3,11 +3,13 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use ndms_plugins::PluginId;
-use ndms_racks::RackState;
+use ndms_racks::{Payload, RackState};
+use serde_json::Value;
 
 use crate::{
-    DeviceId, DeviceKind, ProjectSession, RackEdit, TrackId, device, edit::Candidate,
-    identity::DevicePosition,
+    DeviceId, DeviceKind, ProjectSession, RackEdit, SessionError, TrackId, device,
+    edit::Candidate,
+    identity::{DevicePosition, Identities as SessionIdentities},
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -34,9 +36,23 @@ pub struct RackEffectPosition {
     pub state: Arc<[u8]>,
 }
 
+impl RackEffectPosition {
+    pub fn active_automation_parameter(&self, lane: &Value, plugin: PluginId) -> Option<u32> {
+        (lane["target"].as_i64() == Some(3)
+            && lane["deviceIndex"].as_u64() == Some(self.rack_slot as u64)
+            && lane["chain"].as_u64() == Some(self.chain as u64)
+            && lane["slot"].as_u64() == Some(self.slot as u64)
+            && lane["suppressRead"] != true
+            && !crate::identity::items(&lane["points"]).is_empty())
+        .then_some(())?;
+        plugin.automation_parameter_number(lane["pluginParamId"].as_str()?)
+    }
+}
+
 impl ProjectSession {
     pub fn rack_effect_id(&self, rack: DeviceId, chain: usize, slot: usize) -> Option<DeviceId> {
-        let (_, identities) = self.hosted_rack_identities(rack)?;
+        let (_, identities) =
+            hosted_rack_identities(self.document().manifest(), &self.current.ids, rack)?;
         Some(identities.children.get(&(chain, slot))?.id)
     }
 
@@ -47,34 +63,89 @@ impl ProjectSession {
         effect: DeviceId,
         plugin: PluginId,
     ) -> Option<RackEffectPosition> {
-        let (position, identities) = self.hosted_rack_identities(rack)?;
-        if self.track_id(position.track) != Some(track) {
-            return None;
-        }
-        let ((chain, slot), leaf) = identities
-            .children
-            .iter()
-            .find(|(_, leaf)| leaf.id == effect && leaf.plugin == plugin)?;
-        let node = device::node(self.document().manifest(), position);
-        Some(RackEffectPosition {
-            track: position.track,
-            rack_slot: position.index,
-            chain: *chain,
-            slot: *slot,
-            bypassed: leaf.bypassed || node["bypassed"] == true,
-            state: leaf.state.clone(),
-        })
+        let leaf = effect_position(
+            self.document().manifest(),
+            &self.current.ids,
+            rack,
+            effect,
+            plugin,
+        )?;
+        (self.track_id(leaf.track) == Some(track)).then_some(leaf)
     }
+}
 
-    fn hosted_rack_identities(&self, rack: DeviceId) -> Option<(DevicePosition, &Identities)> {
-        let position = self.current.ids.device_position(rack)?;
-        let node = device::node(self.document().manifest(), position);
-        let identities = self.current.ids.1.get(&rack)?;
-        (position.kind == DeviceKind::Audio
-            && node["builtinKind"] == 5
-            && node["state"].as_str() == identities.reference.as_deref())
-        .then_some((position, identities))
+pub(crate) fn effect_position(
+    manifest: &Value,
+    ids: &SessionIdentities,
+    rack: DeviceId,
+    effect: DeviceId,
+    plugin: PluginId,
+) -> Option<RackEffectPosition> {
+    let (position, identities) = hosted_rack_identities(manifest, ids, rack)?;
+    let ((chain, slot), leaf) = identities
+        .children
+        .iter()
+        .find(|(_, leaf)| leaf.id == effect && leaf.plugin == plugin)?;
+    let node = device::node(manifest, position);
+    Some(RackEffectPosition {
+        track: position.track,
+        rack_slot: position.index,
+        chain: *chain,
+        slot: *slot,
+        bypassed: leaf.bypassed || node["bypassed"] == true,
+        state: leaf.state.clone(),
+    })
+}
+
+fn hosted_rack_identities<'a>(
+    manifest: &Value,
+    ids: &'a SessionIdentities,
+    rack: DeviceId,
+) -> Option<(DevicePosition, &'a Identities)> {
+    let position = ids.device_position(rack)?;
+    let node = device::node(manifest, position);
+    let identities = ids.1.get(&rack)?;
+    (position.kind == DeviceKind::Audio
+        && node["builtinKind"] == 5
+        && node["state"].as_str() == identities.reference.as_deref())
+    .then_some((position, identities))
+}
+
+pub(crate) fn set_state(
+    batch: &Candidate<'_>,
+    rack: DeviceId,
+    state: &mut RackState,
+    device: DeviceId,
+    plugin: PluginId,
+    expected: &[u8],
+    bytes: &[u8],
+) -> Result<bool, SessionError> {
+    let stale = || SessionError::InvalidEdit("rack plug-in state changed since it was captured");
+    let identities = batch.ids.1.get(&rack).ok_or_else(stale)?;
+    let position = device::position(batch, rack)?;
+    if device::get(batch, position)["state"].as_str() != identities.reference.as_deref() {
+        return Err(stale());
     }
+    let ((chain, slot), _) = identities
+        .children
+        .iter()
+        .find(|(_, leaf)| leaf.id == device && leaf.plugin == plugin)
+        .ok_or_else(stale)?;
+    let child = state
+        .chains
+        .get_mut(*chain)
+        .and_then(|chain| chain.effects.get_mut(*slot))
+        .filter(|child| child.kind == -1 && child.plugin_id == plugin.to_string())
+        .ok_or_else(stale)?;
+    if child.payload.bytes() != Some(expected) {
+        return Err(stale());
+    }
+    crate::hosted::validate_state(plugin, bytes)?;
+    if bytes == expected {
+        return Ok(false);
+    }
+    child.payload = Payload::Bytes(bytes.to_vec());
+    Ok(true)
 }
 
 pub(crate) fn update(

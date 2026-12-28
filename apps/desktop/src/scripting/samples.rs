@@ -31,7 +31,8 @@ pub(super) struct Selection {
 impl Selection {
     pub(super) fn attach(self, run: ScriptRun) -> Result<ScriptRun, ScriptError> {
         run.with_sample_import(self.reference, self.sample.detected_root, move || {
-            ndms_project::PreparedAudio::stage(self.sample.audio.clone(), self.sample.channels)
+            self.sample
+                .prepare()
                 .map_err(|_| ScriptError::Input("could not stage the approved sample"))
         })
     }

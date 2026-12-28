@@ -48,14 +48,36 @@ impl StagedState {
         bytes: &[u8],
         directory: Arc<tempfile::TempDir>,
     ) -> Result<Self, ProjectError> {
+        Self::write_in(directory, |file| {
+            file.write_all(bytes)?;
+            Ok(bytes.len() as u64)
+        })
+    }
+
+    pub(super) fn from_reader(mut reader: impl Read, size: u64) -> Result<Self, ProjectError> {
+        Self::write_in(Self::directory()?, |file| {
+            let written = io::copy(&mut reader.by_ref().take(size + 1), file)?;
+            if written != size {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "sidecar size changed during staging",
+                ));
+            }
+            Ok(written)
+        })
+    }
+
+    fn write_in(
+        directory: Arc<tempfile::TempDir>,
+        write: impl FnOnce(&mut File) -> io::Result<u64>,
+    ) -> Result<Self, ProjectError> {
         let mut file = tempfile::NamedTempFile::new_in(directory.path())
             .map_err(|source| ProjectError::io(directory.path(), source))?;
         let path = file
             .path()
             .canonicalize()
             .map_err(|source| ProjectError::io(file.path(), source))?;
-        file.write_all(bytes)
-            .map_err(|source| ProjectError::io(&path, source))?;
+        let size = write(file.as_file_mut()).map_err(|source| ProjectError::io(&path, source))?;
         #[cfg(unix)]
         {
             let mut permissions = file
@@ -72,7 +94,7 @@ impl StagedState {
             _file: Arc::new(file.into_temp_path()),
             _directory: directory,
             path,
-            size: bytes.len() as u64,
+            size,
         })
     }
 
@@ -200,19 +222,21 @@ pub(crate) fn verify_contents(
     size: u64,
     reference: &str,
 ) -> Result<(), ProjectError> {
-    let matched =
-        contents_match(path, expected, size).map_err(|source| ProjectError::io(path, source))?;
+    let io_error = |source| ProjectError::io(path, source);
+    let file = File::open(path).map_err(io_error)?;
+    let matched = file.metadata().map_err(io_error)?.len() == size
+        && contents_match(file, expected, size).map_err(io_error)?;
     if !matched {
         return Err(ProjectError::PluginStateCollision(reference.to_owned()));
     }
     Ok(())
 }
 
-fn contents_match(path: &Path, mut expected: impl Read, mut size: u64) -> io::Result<bool> {
-    let mut file = File::open(path)?;
-    if file.metadata()?.len() != size {
-        return Ok(false);
-    }
+pub(super) fn contents_match(
+    mut file: impl Read,
+    mut expected: impl Read,
+    mut size: u64,
+) -> io::Result<bool> {
     let mut actual = [0; 8192];
     let mut compare = [0; 8192];
     while size > 0 {

@@ -9,6 +9,7 @@ mod format;
 mod instance;
 pub mod intrinsics;
 mod midi;
+pub mod sample_wav;
 mod state;
 mod verify;
 mod vm;
@@ -24,6 +25,11 @@ pub use instance::{Instance, ProcessContext};
 pub use state::SavedState;
 
 pub type Frame = [f32; 2];
+
+/// Maximum duration of a host-verified instrument sample.
+pub const MAX_SAMPLE_SECONDS: usize = 600;
+/// Aggregate decoded PCM budget across one instrument's sample slots.
+pub const MAX_SAMPLE_PCM_BYTES: usize = 128 * 1024 * 1024;
 
 /// The digest of all program bytes, independent of the source fingerprint carried in META.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

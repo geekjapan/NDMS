@@ -10,7 +10,9 @@ use ndms_custom::{Kind, ProgramDigest};
 use serde::{Deserialize, Serialize};
 
 use super::{Review, bundle};
-use bundle::{SAMPLE_BYTES, SOURCE_LIMIT, WAV_HEADER, open_regular, pcm, read_bounded};
+use bundle::{
+    SAMPLE_BYTES, SOURCE_LIMIT, WAV_HEADER, open_regular, read_bounded, valid_package_sample,
+};
 
 const FORMAT: &str = "nota.device";
 const FORMAT_VERSION: u32 = 1;
@@ -42,7 +44,7 @@ pub(super) struct Package {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) samples: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    sample_data: BTreeMap<String, String>,
+    pub(super) sample_data: BTreeMap<String, String>,
 }
 
 pub(super) fn read(path: &Path, expected: Kind) -> Result<DraftFile, String> {
@@ -126,7 +128,7 @@ impl Package {
             if ProgramDigest::of(&wav).to_string() != *fingerprint {
                 return Err(format!("WAV fingerprint does not match sample slot {at}."));
             }
-            if pcm(&wav).is_none() {
+            if !valid_package_sample(&wav) {
                 return Err(format!(
                     "Sample slot {at} is not a supported mono float WAV."
                 ));
@@ -181,7 +183,7 @@ pub(super) fn from_project(
                 slots.push(String::new());
             } else {
                 let key = ProgramDigest::from_bytes(*fingerprint).to_string();
-                let wav = bundle::sample(document, *fingerprint, &mut remaining)?.wav;
+                let wav = bundle::package_sample(document, *fingerprint, &mut remaining)?;
                 data.entry(key.clone())
                     .or_insert_with(|| STANDARD.encode(wav));
                 slots.push(key);
@@ -207,15 +209,28 @@ pub(super) fn export(path: &Path, package: &Package) -> Result<(), String> {
     if !path.is_absolute() || !has_extension(path) {
         return Err("Select a local .notadevice destination.".into());
     }
-    let text = serialize(package)?;
     let parent = path
         .parent()
         .ok_or("Select a local .notadevice destination.")?;
     let mut output = tempfile::NamedTempFile::new_in(parent)
         .map_err(|error| format!("Could not stage the device export: {}", error.kind()))?;
-    output
-        .write_all(text.as_bytes())
-        .map_err(|error| format!("Could not write the device export: {}", error.kind()))?;
+    {
+        let mut writer = std::io::BufWriter::new(output.as_file_mut());
+        serde_json::to_writer(&mut writer, package)
+            .map_err(|error| format!("Could not write the device export: {error}"))?;
+        writer
+            .flush()
+            .map_err(|error| format!("Could not write the device export: {}", error.kind()))?;
+    }
+    if output
+        .as_file()
+        .metadata()
+        .map_err(|e| e.to_string())?
+        .len()
+        > PACKAGE_LIMIT as u64
+    {
+        return Err("The device export exceeds the package size limit.".into());
+    }
     output
         .as_file()
         .sync_all()

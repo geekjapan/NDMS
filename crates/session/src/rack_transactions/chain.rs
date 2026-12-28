@@ -17,6 +17,7 @@ pub(super) fn apply(
     owner: LinkOwner,
     host: i32,
     edit: &RackEdit,
+    chain_remap: &mut Option<Vec<Option<usize>>>,
 ) -> Result<bool, SessionError> {
     match edit {
         RackEdit::SetChainMix {
@@ -77,6 +78,7 @@ pub(super) fn apply(
                 instrument_kind.unwrap_or(-1)
             };
             let instrument = instrument(rack.kind, kind)?;
+            *chain_remap = Some((0..rack.chains.len()).map(Some).collect());
             rack.chains.push(Chain {
                 instrument,
                 ..Chain::default()
@@ -94,6 +96,7 @@ pub(super) fn apply(
                 .map(|index| (index != position).then(|| index - usize::from(index > position)))
                 .collect();
             links::remap_chains(manifest, owner, host, &map)?;
+            *chain_remap = Some(map);
             rack.chains.remove(position);
             rack.mappings.retain_mut(|mapping| {
                 if mapping.chain == position as i32 {

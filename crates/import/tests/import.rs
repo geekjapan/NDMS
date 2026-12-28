@@ -4,7 +4,8 @@ use std::fs::{self, File};
 use std::io::{Seek, SeekFrom, Write};
 
 use ndms_import::{
-    ImportJob, InputFormat, Preview, Waveform, decode, decode_with_metadata, stage_import,
+    ImportError, ImportJob, InputFormat, Preview, Waveform, decode, decode_chamber_ir,
+    decode_mono_wav_prefix, decode_with_metadata, stage_import,
 };
 use ndms_media::Audio;
 
@@ -82,6 +83,141 @@ fn decodes_real_flac_and_mp3_by_content_with_gapless_frame_positions() {
     let (canonical, channels) = Audio::read_with_channels(&staged.wav_path).unwrap();
     assert_eq!(channels, lossy.metadata.channels);
     assert_eq!(canonical.frames, lossy.audio.frames);
+}
+
+#[test]
+fn chamber_flac_retains_both_input_pairs_and_enforces_decode_limits() {
+    let mut fixture = tempfile::tempfile().unwrap();
+    // Generated from 64 frames of four-channel 48 kHz PCM16 with two sparse impulses.
+    fixture
+        .write_all(include_bytes!("fixtures/chamber-quad.flac"))
+        .unwrap();
+    let open = || fixture.try_clone().unwrap();
+    let decoded = decode_chamber_ir(open(), 128, || false).unwrap();
+    assert_eq!(decoded.metadata.format, InputFormat::Flac);
+    assert_eq!(decoded.metadata.channels, 4);
+    assert_eq!(decoded.metadata.sample_rate, 48_000);
+    assert_eq!(decoded.metadata.frames, Some(64));
+    let mut expected_left = vec![[0.0; 2]; 64];
+    let mut expected_right = expected_left.clone();
+    expected_left[0] = [0.25, -0.5];
+    expected_right[0] = [0.75, -0.25];
+    expected_left[15] = [0.0, 0.25];
+    expected_right[15] = [0.0, -0.75];
+    assert_eq!(decoded.audio.frames, expected_left);
+    assert_eq!(decoded.right_input.unwrap().frames, expected_right);
+    assert!(ndms_import::decode_file(open()).is_err());
+    assert!(matches!(
+        decode_chamber_ir(open(), 127, || false),
+        Err(ImportError::TooLarge)
+    ));
+    assert!(
+        matches!(decode_chamber_ir(open(), 128, || true), Err(ImportError::Io(error)) if error.kind() == std::io::ErrorKind::Interrupted)
+    );
+}
+
+#[test]
+fn mono_wav_keeps_first_frames_and_rejects_a_prefix_over_budget() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("sound.bin");
+    let mut frames = vec![[0.0; 2]; 8001];
+    frames[0] = [0.75, -0.25];
+    frames[1] = [f32::MAX; 2];
+    frames[7999] = [0.0, -1.0];
+    Audio {
+        sample_rate: 8000,
+        frames,
+    }
+    .write_wav(&path)
+    .unwrap();
+    let mut tail = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    tail.seek(SeekFrom::End(-4)).unwrap();
+    tail.write_all(&f32::NAN.to_le_bytes()).unwrap();
+
+    let decode =
+        |seconds, budget| decode_mono_wav_prefix(File::open(&path).unwrap(), seconds, budget);
+    let wav = decode(1, 32_000).unwrap();
+    assert_eq!(wav.len(), 44 + 32_000);
+    assert_eq!(&wav[20..24], &[3, 0, 1, 0]);
+    assert_eq!(&wav[34..36], &[32, 0]);
+    let (actual, channels) = Audio::read_wav_bytes_with_decoded_limit(&wav, 64_000).unwrap();
+    assert_eq!(channels, 1);
+    assert_eq!(actual.sample_rate, 8000);
+    assert_eq!(actual.frames.len(), 8000);
+    assert_eq!(actual.frames[0], [0.25; 2]);
+    assert_eq!(actual.frames[1], [f32::MAX; 2]);
+    assert_eq!(actual.frames[7999], [-0.5; 2]);
+    assert!(matches!(decode(1, 31_999), Err(ImportError::TooLarge)));
+    assert!(matches!(
+        decode(2, 32_004),
+        Err(ImportError::Wave(ndms_media::MediaError::NonFiniteSample {
+            frame: 8000,
+            channel: 1
+        }))
+    ));
+}
+
+#[test]
+fn mono_wav_rejects_invalid_rate_and_too_few_frames() {
+    let root = tempfile::tempdir().unwrap();
+    for (rate, frames) in [(7999, 2), (384001, 2), (48000, 1)] {
+        let path = root.path().join(format!("{rate}.wav"));
+        Audio {
+            sample_rate: rate,
+            frames: vec![[0.0; 2]; frames],
+        }
+        .write_wav(&path)
+        .unwrap();
+        assert!(matches!(
+            decode_mono_wav_prefix(File::open(path).unwrap(), 600, 8),
+            Err(ImportError::Unsupported(_) | ImportError::InvalidAudio(_))
+        ));
+    }
+}
+
+#[test]
+fn mono_wav_accepts_compressed_sources_and_bounds_unknown_length_mp3() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("samples.bin");
+    let mut untagged = MP3.to_vec();
+    let info = untagged
+        .windows(4)
+        .position(|window| window == b"Info")
+        .unwrap();
+    untagged[info..info + 4].fill(0);
+
+    for (data, known_length) in [(FLAC, true), (MP3, true), (untagged.as_slice(), false)] {
+        fs::write(&path, data).unwrap();
+        let expected = decode_with_metadata(&path).unwrap();
+        assert_eq!(
+            Preview::open(&path).unwrap().metadata().frames.is_some(),
+            known_length
+        );
+        let budget = expected.audio.frames.len() * 4;
+        let decode = |budget| decode_mono_wav_prefix(File::open(&path).unwrap(), 1, budget);
+        let wav = decode(budget).unwrap();
+        assert_eq!(wav.len(), 44 + budget);
+        let (actual, channels) =
+            Audio::read_wav_bytes_with_decoded_limit(&wav, (budget * 2) as u64).unwrap();
+        assert_eq!(channels, 1);
+        assert_eq!(actual.sample_rate, expected.audio.sample_rate);
+        assert_eq!(actual.frames, expected.audio.frames);
+        assert!(matches!(decode(budget - 1), Err(ImportError::TooLarge)));
+    }
+
+    let first_packet = untagged
+        .windows(2)
+        .position(|bytes| bytes == [0xff, 0xfb])
+        .unwrap();
+    let repeated_packets = untagged[first_packet..].repeat(9);
+    fs::write(&path, repeated_packets).unwrap();
+    let full = decode_with_metadata(&path).unwrap();
+    assert!(full.audio.frames.len() > 44_100);
+    let budget = 44_100 * 4;
+    let wav = decode_mono_wav_prefix(File::open(&path).unwrap(), 1, budget).unwrap();
+    let (prefix, _) = Audio::read_wav_bytes_with_decoded_limit(&wav, budget as u64).unwrap();
+    assert_eq!(prefix.frames.len(), 44_100);
+    assert_eq!(prefix.frames, full.audio.frames[..44_100]);
 }
 
 #[test]

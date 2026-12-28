@@ -3,9 +3,9 @@
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use eframe::egui::Context;
-use ndms_engine::{MidiPreview, MixTarget, NodeId};
+use ndms_engine::{MidiPreview, MixTarget, NodeId, WarpClipId};
 use ndms_realtime::{Control, GraphStamp, PublishError};
-use ndms_session::{AutomationTarget, ClipId, ClipKind, Command, ProjectSession};
+use ndms_session::{AutomationTarget, ClipId, Command, ProjectSession};
 use ndms_transport::TempoMap;
 
 use crate::editor::AutomationPreview;
@@ -23,8 +23,8 @@ struct Key {
 enum Edit {
     Piano(u64),
     Clip {
-        track: usize,
-        ordinal: usize,
+        target: WarpClipId,
+        clip: ClipId,
         edit: u64,
     },
     Automation {
@@ -42,18 +42,7 @@ impl Key {
                 (Edit::Automation { gesture: a, .. }, Edit::Automation { gesture: b, .. }) => {
                     a == b
                 }
-                (
-                    Edit::Clip {
-                        track: a,
-                        ordinal: b,
-                        ..
-                    },
-                    Edit::Clip {
-                        track: c,
-                        ordinal: d,
-                        ..
-                    },
-                ) => a == c && b == d,
+                (Edit::Clip { clip: a, .. }, Edit::Clip { clip: b, .. }) => a == b,
                 _ => false,
             }
     }
@@ -80,30 +69,15 @@ impl<'a> Request<'a> {
         edit: u64,
         command: &'a Command,
     ) -> Option<Self> {
-        for (track, data) in session.document().manifest()["tracks"]
-            .as_array()?
-            .iter()
-            .enumerate()
-        {
-            let Some(clips) = data["audioClips"].as_array() else {
-                continue;
-            };
-            for (ordinal, item) in clips.iter().enumerate() {
-                if session.clip_id(session.track_id(track)?, ClipKind::Audio, ordinal) == Some(clip)
-                {
-                    return (item["active"].as_bool() != Some(false)).then_some(Self {
-                        session,
-                        edit: Edit::Clip {
-                            track,
-                            ordinal,
-                            edit,
-                        },
-                        commands: std::slice::from_ref(command),
-                    });
-                }
-            }
-        }
-        None
+        Some(Self {
+            session,
+            edit: Edit::Clip {
+                target: session.active_audio_clip_address(clip)?,
+                clip,
+                edit,
+            },
+            commands: std::slice::from_ref(command),
+        })
     }
 
     pub(crate) fn automation(
@@ -167,11 +141,22 @@ impl PianoPreview {
         };
         let audio = control.snapshot();
         let request = request.filter(|request| {
+            let session_clip = matches!(
+                request.edit,
+                Edit::Clip {
+                    target: WarpClipId::Session { .. },
+                    ..
+                }
+            );
             audio.stamp == stamp(request.session)
-                && !audio.session_slots_active
-                && audio.pending_scene.is_none()
-                && audio.active_scene.is_none()
                 && !control.count_in_pending()
+                && if session_clip {
+                    audio.session_slots_active || audio.active_scene.is_some()
+                } else {
+                    !audio.session_slots_active
+                        && audio.pending_scene.is_none()
+                        && audio.active_scene.is_none()
+                }
         });
         let wanted = request.as_ref().map(|request| Key {
             graph: stamp(request.session),
@@ -224,7 +209,24 @@ impl PianoPreview {
             && self.submitted != Some(key)
         {
             let snapshot = request.session.command_snapshot();
-            let commands = request.commands.to_vec();
+            let mut commands = request.commands.to_vec();
+            if let Edit::Clip {
+                target: WarpClipId::Session { track, scene },
+                clip,
+                ..
+            } = key.edit
+            {
+                let track = request
+                    .session
+                    .track_id(track)
+                    .ok_or("Missing Session preview track")?;
+                commands = vec![Command::EditSessionClip {
+                    track,
+                    scene,
+                    clip,
+                    edits: commands,
+                }];
+            }
             let manual_tempo = request.session.manual_tempo_bpm();
             let ctx = ctx.clone();
             let (sender, receiver) = mpsc::channel();
@@ -236,12 +238,11 @@ impl PianoPreview {
                         .map_err(|error| error.to_string())
                         .and_then(|candidate| {
                             match key.edit {
-                                Edit::Clip { track, ordinal, .. } => {
-                                    MidiPreview::prepare_clip_envelopes(
+                                Edit::Clip { target, .. } => {
+                                    MidiPreview::prepare_clip_envelopes_at(
                                         candidate.document(),
                                         key.rate,
-                                        track,
-                                        ordinal,
+                                        target,
                                     )
                                 }
                                 Edit::Automation {
@@ -366,6 +367,15 @@ mod tests {
     }
     #[test]
     fn audio_clip_envelope_preview_changes_rolling_pcm_then_restores_it() {
+        check_clip_preview(false);
+    }
+
+    #[test]
+    fn session_clip_envelope_preview_follows_the_scene_and_rolls_back_without_an_edit() {
+        check_clip_preview(true);
+    }
+
+    fn check_clip_preview(session_slot: bool) {
         let dir = tempfile::tempdir().unwrap();
         ndms_media::Audio {
             sample_rate: 48_000,
@@ -378,10 +388,27 @@ mod tests {
             {"sample":"synthetic.wav","startBeat":0,"lengthFrames":480000,"active":false},
             {"sample":"synthetic.wav","startBeat":0,"lengthFrames":480000}
         ]}]);
+        if session_slot {
+            manifest["sceneCount"] = json!(5);
+            // Manifest order intentionally differs from the prepared slot order.
+            let row = &mut manifest["tracks"][0];
+            let mut clip = row["audioClips"][1].clone();
+            clip["gain"] = json!(0.5);
+            row["sessionSlots"] = json!([
+                {"scene":4, "lengthBeats":8, "quant":0, "loop":true, "audio":clip},
+                {"scene":0, "lengthBeats":8, "quant":0, "loop":true, "audio":row["audioClips"][1]}
+            ]);
+        }
         std::fs::write(dir.path().join("project.json"), manifest.to_string()).unwrap();
         let session = ProjectSession::new(ProjectDocument::open(dir.path()).unwrap());
         let track = session.track_id(0).unwrap();
-        let clip = session.clip_id(track, ClipKind::Audio, 1).unwrap();
+        let inactive = session.clip_id(track, ClipKind::Audio, 0).unwrap();
+        assert!(session.active_audio_clip_address(inactive).is_none());
+        let clip = if session_slot {
+            session.session_clip_id(track, 4).unwrap()
+        } else {
+            session.clip_id(track, ClipKind::Audio, 1).unwrap()
+        };
         let command = Command::SetClipEnvelope {
             clip,
             lane: ndms_session::ClipEnvelopeLane::Volume,
@@ -394,6 +421,9 @@ mod tests {
         let renderer = Renderer::prepare(session.document(), 48_000).unwrap();
         let (mut control, mut audio) = connect(renderer, stamp(&session));
         control.play();
+        if session_slot {
+            control.queue_slot(stamp(&session), 0, 4).unwrap();
+        }
         let ctx = Context::default();
         let mut preview = PianoPreview::default();
         let mut samples = [[0.0; 2]; 128];
@@ -401,7 +431,7 @@ mod tests {
             audio.process(&mut samples);
         }
         let before = samples[0];
-        let expected = 0.25 * std::f32::consts::FRAC_1_SQRT_2;
+        let expected = if session_slot { 0.125 } else { 0.25 } * std::f32::consts::FRAC_1_SQRT_2;
         assert!(
             (before[0] - expected).abs() < 1e-6 && (before[1] + expected).abs() < 1e-6,
             "{before:?}"

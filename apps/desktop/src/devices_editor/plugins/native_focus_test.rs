@@ -12,7 +12,7 @@ use ndms_project::ProjectDocument;
 use ndms_session::{DeviceKind, TrackKind};
 use winit::platform::x11::EventLoopBuilderExtX11;
 
-use super::super::{HostCommand, Phase, Target, editor_worker};
+use super::super::{HostCommand, Phase, SavedState, Target, editor_worker};
 use super::{BinaryFormat, BinaryInspector};
 use crate::devices_editor::{DeviceEditor, read_hosted_state};
 use crate::{Action, Desktop, Modal, Transition};
@@ -207,7 +207,7 @@ fn approve_fixture(
         track,
         device: session.device_id(track, DeviceKind::Audio, 0).unwrap(),
         generation,
-        reference: None,
+        saved: SavedState::Insert(None),
         plugin: PLUGIN,
         binary: Some(binary.clone()),
     }

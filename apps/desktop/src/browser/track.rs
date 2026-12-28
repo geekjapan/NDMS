@@ -18,6 +18,7 @@ pub(crate) struct Controls<'a> {
     pub(crate) freeze: freeze::Availability,
     pub(crate) language: Language,
     pub(crate) can_edit: bool,
+    pub(crate) cue_output: crate::mixer::CueOutput,
     pub(crate) input_layout: Option<crate::record::input_setup::InputLayout<'a>>,
 }
 
@@ -110,6 +111,27 @@ impl State {
                                     _ => Command::SetArmed { track, value },
                                 });
                             }
+                        }
+                        let fallback = crate::mixer::CueOutput::Disabled;
+                        let cue_output = controls
+                            .as_ref()
+                            .map_or(&fallback, |controls| &controls.cue_output);
+                        if cue_output.show_track_keys(tracks) {
+                            let fallback_name = format!("Track {}", index + 1);
+                            let name = track_name(node, &fallback_name);
+                            ui.add_enabled_ui(
+                                controls.as_ref().is_none_or(|controls| controls.can_edit),
+                                |ui| {
+                                    crate::mixer::cue_key(
+                                        ui,
+                                        [24.0, 24.0],
+                                        track,
+                                        name,
+                                        node["cue"] == true,
+                                        &mut commands,
+                                    );
+                                },
+                            );
                         }
                     });
 

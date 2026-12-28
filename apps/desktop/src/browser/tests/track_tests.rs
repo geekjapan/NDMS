@@ -156,6 +156,75 @@ fn f1741_track_inspector_changes_only_the_selected_row_and_restores_height_on_re
     );
 }
 
+#[test]
+fn f0418_track_inspector_edits_the_shared_cue_state_and_reopens() {
+    let mut ui = Inspector::open(document(json!([
+        {"type":0,"name":"Lead","volume":0.7},
+        {"type":2,"name":"Room","returnIndex":0}
+    ])));
+    ui.click("Lead");
+    ui.app.view = crate::View::Modular;
+    ui.click("Track inspector");
+    assert!(control(&ui.frame(), "Cue Lead").is_none());
+
+    let session = &ui.app.workspace.as_ref().unwrap().session;
+    let room = session.track_id(1).unwrap();
+    ui.app.dispatch(
+        crate::Action::PanelCommands(
+            session.stamp(),
+            vec![Command::SetCue {
+                track: room,
+                value: true,
+            }],
+        ),
+        &ui.ctx,
+    );
+    let cue = "Cue Lead";
+    let frame = ui.frame();
+    assert_eq!(
+        control(&frame, cue).unwrap().toggled(),
+        Some(egui::accesskit::Toggled::False)
+    );
+    ui.click(cue);
+    assert_eq!(ui.manifest()["tracks"][0]["cue"], true);
+    assert_eq!(ui.manifest()["tracks"][0]["volume"], 0.7);
+    assert_eq!(ui.manifest()["tracks"][1]["cue"], true);
+    ui.app.browser_visible = false;
+    ui.app.view = crate::View::Arrangement;
+    assert_eq!(
+        control(&ui.frame(), cue).unwrap().toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+    ui.app.browser_visible = true;
+    ui.app.view = crate::View::Modular;
+
+    ui.app.dispatch(crate::Action::Undo, &ui.ctx);
+    assert_eq!(
+        control(&ui.frame(), cue).unwrap().toggled(),
+        Some(egui::accesskit::Toggled::False)
+    );
+    ui.app.dispatch(crate::Action::Redo, &ui.ctx);
+    assert_eq!(
+        control(&ui.frame(), cue).unwrap().toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+
+    let temporary = tempfile::tempdir().unwrap();
+    let path = temporary.path().join("cue.nota");
+    ui.save(&path);
+    let mut reopened = Inspector::open(ProjectDocument::open(&path).unwrap());
+    reopened.click("Lead");
+    reopened.app.view = crate::View::Modular;
+    reopened.click("Track inspector");
+    assert_eq!(
+        control(&reopened.frame(), cue).unwrap().toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+    reopened.click(cue);
+    assert_eq!(reopened.manifest()["tracks"][0]["cue"], false);
+    assert_eq!(reopened.manifest()["tracks"][1]["cue"], true);
+}
+
 fn wait_for(mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(8);
     while !condition() {

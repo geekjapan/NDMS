@@ -339,11 +339,12 @@ pub(crate) fn run(
                 let state = voice
                     .as_mut()
                     .map_or(&mut machine.sites, |voice| &mut voice.sites);
-                if !intrinsic.call(
+                if !intrinsic.call_kernel(
                     &input[..inputs],
                     &mut r[b..b + outputs],
                     &mut state[site.offset..site.offset + site.size],
                     &mut context,
+                    true,
                 ) {
                     return Err(Error::Fault("invalid intrinsic call"));
                 }

@@ -18,6 +18,7 @@ mod project_key;
 mod projection;
 pub use project_key::ProjectKey;
 mod scripting;
+pub use scripting::{MAX_CUSTOM_SAMPLE_BYTES, ScriptSidecarRebase};
 mod soundfont;
 pub use soundfont::ImportedSoundFont;
 mod staged_state;
@@ -458,6 +459,34 @@ impl ProjectDocument {
 
     /// Replaces exact sample grants and shares plugin state from another snapshot.
     pub fn with_ephemeral_assets_from(&self, source: &Self) -> Result<Self, ProjectError> {
+        self.with_ephemeral_assets_for_rebase(source, None, None)
+    }
+
+    /// Rebase a snapshot whose bundle was moved to `previous` by an in-place save.
+    pub fn with_ephemeral_assets_from_previous_bundle(
+        &self,
+        source: &Self,
+        previous: &Path,
+    ) -> Result<Self, ProjectError> {
+        self.with_ephemeral_assets_for_rebase(source, Some(previous), None)
+    }
+
+    /// Rebase one snapshot using the sidecar reads shared by the current save.
+    pub fn with_ephemeral_assets_for_rebase(
+        &self,
+        source: &Self,
+        previous: Option<&Path>,
+        mut rebase: Option<&mut ScriptSidecarRebase>,
+    ) -> Result<Self, ProjectError> {
+        let moved_source;
+        let source = if let Some(previous) = previous {
+            let mut moved = source.clone();
+            moved.bundle = Some(SearchRoot::new(previous)?);
+            moved_source = moved;
+            &moved_source
+        } else {
+            source
+        };
         for (reference, state) in &source.staged_states {
             if let Some(path) = self.state_on_disk(reference)? {
                 state.verify_against(&path, reference)?;
@@ -468,21 +497,11 @@ impl ProjectDocument {
         document.prepared_audio.clone_from(&source.prepared_audio);
         document.staged_states.clone_from(&source.staged_states);
         document.state_directory.clone_from(&source.state_directory);
-        document.rebase_script_sidecars(source)?;
+        document.rebase_script_sidecars(source, rebase.as_deref_mut())?;
         document.validate()?;
-        Ok(document)
-    }
-
-    /// Rebase a snapshot whose bundle was moved to `previous` by an in-place save.
-    pub fn with_ephemeral_assets_from_previous_bundle(
-        &self,
-        source: &Self,
-        previous: &Path,
-    ) -> Result<Self, ProjectError> {
-        let mut source = source.clone();
-        source.bundle = Some(SearchRoot::new(previous)?);
-        let mut document = self.with_ephemeral_assets_from(&source)?;
-        document.reconcile_script_edits(self, &source)?;
+        if previous.is_some() {
+            document.reconcile_script_edits(self, source, rebase)?;
+        }
         Ok(document)
     }
 

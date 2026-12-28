@@ -23,7 +23,7 @@ use std::sync::atomic::Ordering::{AcqRel, Acquire, Release, SeqCst};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64};
 
 pub use ndms_engine::SessionMeter;
-use ndms_engine::{NodeId, Renderer, SceneError};
+use ndms_engine::{HardwareMonitorRoute, MonitorSource, NodeId, Renderer, SceneError};
 use rtrb::{Consumer, Producer, RingBuffer};
 use session::{Command as SessionCommand, SessionAudio, SessionControl};
 
@@ -41,6 +41,44 @@ const SCRATCH_FRAMES: usize = 128;
 pub struct GraphStamp {
     pub generation: u64,
     pub revision: u64,
+}
+
+/// An interleaved callback after it has consumed the published transport commands.
+pub struct DeviceCallback<'a, T> {
+    endpoint: &'a mut AudioEndpoint,
+    output: &'a mut [T],
+    channels: usize,
+    routes: Option<[usize; 4]>,
+    valid: bool,
+}
+
+impl<T: Copy> DeviceCallback<'_, T> {
+    pub fn render(
+        self,
+        mut convert: impl FnMut(f32) -> T,
+        monitor: Option<&mut MonitorHook<'_>>,
+        track_monitor: Option<DeviceTrackMonitor<'_>>,
+    ) {
+        if !self.valid {
+            self.output.fill(convert(0.0));
+            return;
+        }
+        self.endpoint.render_device(
+            self.output,
+            self.channels,
+            self.routes,
+            convert,
+            monitor,
+            track_monitor,
+        );
+    }
+}
+
+/// Input audio owned by the output callback, bound to one project and hardware route.
+pub struct DeviceTrackMonitor<'a> {
+    pub generation: u64,
+    pub route: HardwareMonitorRoute,
+    pub read: &'a mut dyn FnMut(&mut [[f32; 2]]) -> bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1770,7 +1808,7 @@ impl AudioEndpoint {
         self.begin_block(output.len());
         let hybrid_began = self.begin_hybrid_callback(output.len());
         let mut peak = [0.0; 2];
-        self.render_frames(output, None, &mut peak, &mut None);
+        self.render_frames(output, None, &mut peak, &mut None, None);
         if self.faulted {
             output.fill([0.0; 2]);
             peak = [0.0; 2];
@@ -1790,7 +1828,7 @@ impl AudioEndpoint {
         channels: usize,
         convert: impl FnMut(f32) -> T,
     ) {
-        self.process_device(output, channels, None, convert, None);
+        self.process_device(output, channels, None, convert, None, None);
     }
 
     /// The hook sees the stereo mix before device conversion, including while transport is stopped.
@@ -1803,7 +1841,7 @@ impl AudioEndpoint {
         convert: impl FnMut(f32) -> T,
         mut monitor: impl FnMut(GraphStamp, u64, bool, &mut [[f32; 2]]),
     ) {
-        self.process_device(output, channels, None, convert, Some(&mut monitor));
+        self.process_device(output, channels, None, convert, Some(&mut monitor), None);
     }
 
     /// Render Main L/R and Cue L/R to four distinct device channels in one pass.
@@ -1813,16 +1851,37 @@ impl AudioEndpoint {
         output: &mut [T],
         channels: usize,
         routes: [usize; 4],
-        mut convert: impl FnMut(f32) -> T,
-        mut monitor: impl FnMut(GraphStamp, u64, bool, &mut [[f32; 2]]),
+        convert: impl FnMut(f32) -> T,
+        monitor: impl FnMut(GraphStamp, u64, bool, &mut [[f32; 2]]),
     ) {
-        for (i, channel) in routes.iter().enumerate() {
-            if *channel >= channels || routes[..i].contains(channel) {
-                output.fill(convert(0.0));
-                return;
-            }
-        }
-        self.process_device(output, channels, Some(routes), convert, Some(&mut monitor));
+        self.process_interleaved_with_device_monitor(
+            output,
+            channels,
+            Some(routes),
+            convert,
+            monitor,
+            None,
+        );
+    }
+
+    /// Route an approved physical input through its track before the device mix hook.
+    pub fn process_interleaved_with_device_monitor<T: Copy>(
+        &mut self,
+        output: &mut [T],
+        channels: usize,
+        routes: Option<[usize; 4]>,
+        convert: impl FnMut(f32) -> T,
+        mut monitor: impl FnMut(GraphStamp, u64, bool, &mut [[f32; 2]]),
+        track_monitor: Option<DeviceTrackMonitor<'_>>,
+    ) {
+        self.process_device(
+            output,
+            channels,
+            routes,
+            convert,
+            Some(&mut monitor),
+            track_monitor,
+        );
     }
 
     fn process_device<T: Copy>(
@@ -1830,11 +1889,52 @@ impl AudioEndpoint {
         output: &mut [T],
         channels: usize,
         routes: Option<[usize; 4]>,
+        convert: impl FnMut(f32) -> T,
+        monitor: Option<&mut MonitorHook<'_>>,
+        track_monitor: Option<DeviceTrackMonitor<'_>>,
+    ) {
+        self.begin_device_callback(output, channels, routes).render(
+            convert,
+            monitor,
+            track_monitor,
+        );
+    }
+
+    /// Consume transport commands before the device reads inputs published before those commands.
+    pub fn begin_device_callback<'a, T>(
+        &'a mut self,
+        output: &'a mut [T],
+        channels: usize,
+        routes: Option<[usize; 4]>,
+    ) -> DeviceCallback<'a, T> {
+        let valid = routes.is_none_or(|routes| {
+            routes
+                .iter()
+                .enumerate()
+                .all(|(i, channel)| *channel < channels && !routes[..i].contains(channel))
+        });
+        if valid {
+            self.begin_block(output.len().checked_div(channels).unwrap_or(0));
+        }
+        DeviceCallback {
+            endpoint: self,
+            output,
+            channels,
+            routes,
+            valid,
+        }
+    }
+
+    fn render_device<T: Copy>(
+        &mut self,
+        output: &mut [T],
+        channels: usize,
+        routes: Option<[usize; 4]>,
         mut convert: impl FnMut(f32) -> T,
         mut monitor: Option<&mut MonitorHook<'_>>,
+        mut track_monitor: Option<DeviceTrackMonitor<'_>>,
     ) {
         let callback_frames = output.len().checked_div(channels).unwrap_or(0);
-        self.begin_block(callback_frames);
         let hybrid_began = self.begin_hybrid_callback(callback_frames);
         let silence = convert(0.0);
         let mut peak = [0.0; 2];
@@ -1866,6 +1966,7 @@ impl AudioEndpoint {
                     routes.map(|_| &mut cue[..frames.len()]),
                     &mut peak,
                     &mut monitor,
+                    track_monitor.as_mut(),
                 );
                 if self.faulted {
                     output.fill(silence);
@@ -2331,9 +2432,25 @@ impl AudioEndpoint {
         mut cue: Option<&mut [[f32; 2]]>,
         peak: &mut [f32; 2],
         monitor: &mut Option<&mut MonitorHook<'_>>,
+        track_monitor: Option<&mut DeviceTrackMonitor<'_>>,
     ) {
         let graph = self.active.as_ref().expect("active graph");
         let (stamp, position) = (graph.stamp, graph.renderer.position());
+        let mut track_monitor = track_monitor
+            .filter(|monitor| monitor.generation == stamp.generation)
+            .and_then(|monitor| {
+                let track = graph.renderer.hardware_monitor_track(monitor.route)?;
+                Some((track, &mut *monitor.read))
+            });
+        let has_track_monitor = track_monitor.is_some();
+        let mut source = |track, _, frames: &mut [[f32; 2]]| {
+            let Some((_, read)) = track_monitor.as_mut().filter(|(index, _)| *index == track)
+            else {
+                return false;
+            };
+            read(frames)
+        };
+        let mut source: Option<&mut MonitorSource<'_>> = has_track_monitor.then_some(&mut source);
         let prefix_len = self.count_in.prefix_len(frames.len());
         if !frames.is_empty()
             && self.count_in.is_active()
@@ -2386,13 +2503,14 @@ impl AudioEndpoint {
                     }
                 }
             }
-            if boundary.is_some()
-                && self
-                    .active
-                    .as_ref()
-                    .is_some_and(|graph| graph.renderer.has_live_preview())
+            if has_track_monitor
+                || (boundary.is_some()
+                    && self
+                        .active
+                        .as_ref()
+                        .is_some_and(|graph| graph.renderer.has_live_preview()))
             {
-                self.mix_count_in_preview(prefix, cue_prefix.as_deref_mut());
+                self.mix_count_in_preview(prefix, cue_prefix.as_deref_mut(), source.as_deref_mut());
             }
             sanitize_and_measure(prefix, peak);
             if let Some(cue) = cue_prefix {
@@ -2434,7 +2552,7 @@ impl AudioEndpoint {
             cue = cue_tail;
         }
 
-        self.render_transport(frames, cue, peak);
+        self.render_transport(frames, cue, peak, source);
         if !self.faulted
             && !frames.is_empty()
             && let Some(hook) = monitor.as_deref_mut()
@@ -2444,7 +2562,12 @@ impl AudioEndpoint {
         }
     }
 
-    fn mix_count_in_preview(&mut self, main: &mut [[f32; 2]], mut cue: Option<&mut [[f32; 2]]>) {
+    fn mix_count_in_preview(
+        &mut self,
+        main: &mut [[f32; 2]],
+        mut cue: Option<&mut [[f32; 2]]>,
+        mut source: Option<&mut MonitorSource<'_>>,
+    ) {
         let mut live = [[0.0; 2]; SCRATCH_FRAMES];
         let mut live_cue = [[0.0; 2]; SCRATCH_FRAMES];
         for (chunk, frames) in main.chunks_mut(SCRATCH_FRAMES).enumerate() {
@@ -2455,7 +2578,11 @@ impl AudioEndpoint {
             });
             let live_cue = &mut live_cue[..frames.len()];
             if !self.run_renderer(|renderer, _, _, _| {
-                renderer.process_live_preview(live, cue.as_ref().map(|_| &mut *live_cue));
+                renderer.process_live_preview_with_track_monitor(
+                    live,
+                    cue.as_ref().map(|_| &mut *live_cue),
+                    source.as_deref_mut(),
+                );
             }) {
                 return;
             }
@@ -2477,6 +2604,7 @@ impl AudioEndpoint {
         frames: &mut [[f32; 2]],
         mut cue: Option<&mut [[f32; 2]]>,
         peak: &mut [f32; 2],
+        source: Option<&mut MonitorSource<'_>>,
     ) {
         let playing = self.playing;
         let render_stamp = self.active.as_ref().expect("active graph").render_stamp;
@@ -2495,25 +2623,37 @@ impl AudioEndpoint {
                     };
                     let emit = session.performance(stamp);
                     if let Some(writer) = writer {
-                        if !writer.render(renderer, frames, cue.as_deref_mut(), emit) {
+                        if !writer.render(renderer, frames, cue.as_deref_mut(), emit, source) {
                             frames.fill([0.0; 2]);
                             if let Some(cue) = cue.as_deref_mut() {
                                 cue.fill([0.0; 2]);
                             }
                         }
-                    } else if let Some(cue) = cue.as_deref_mut() {
+                    } else if cue.is_some() || source.is_some() {
                         if renderer
-                            .process_device_observed(frames, Some(cue), |_, _, _| {}, emit)
+                            .process_device_with_track_monitor(
+                                frames,
+                                cue.as_deref_mut(),
+                                |_, _, _| {},
+                                emit,
+                                source,
+                            )
                             .is_err()
                         {
                             frames.fill([0.0; 2]);
-                            cue.fill([0.0; 2]);
+                            if let Some(cue) = cue.as_deref_mut() {
+                                cue.fill([0.0; 2]);
+                            }
                         }
                     } else {
                         renderer.process_with_session_observer(frames, emit);
                     }
                 } else {
-                    renderer.process_live_preview(frames, cue.as_deref_mut());
+                    renderer.process_live_preview_with_track_monitor(
+                        frames,
+                        cue.as_deref_mut(),
+                        source,
+                    );
                 }
                 if !faulted && renderer.faulted() {
                     session.render_fault(stamp, position);

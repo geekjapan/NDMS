@@ -7,12 +7,12 @@ use crate::intrinsics::{self, SampleView};
 use crate::midi::{Midi, Timing};
 use crate::verify::{self, MAX_BLOCK_COST};
 use crate::vm::{self, Machine, Signal, VoiceMemory};
-use crate::{Error, Frame, Program, SavedState};
+use crate::{Error, Frame, MAX_SAMPLE_PCM_BYTES, MAX_SAMPLE_SECONDS, Program, SavedState};
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 use std::sync::Arc;
 
 pub(crate) const MAX_EVENTS_PER_BLOCK: usize = 512;
-const MAX_SAMPLE_BYTES: usize = 16 << 20;
+const MAX_BORROWED_SAMPLE_BYTES: usize = 16 << 20;
 const MAX_BPM: f64 = 1000.0;
 
 #[derive(Clone, Copy, Debug)]
@@ -106,7 +106,7 @@ struct Sample {
     channels: usize,
     sample_rate: u32,
     fingerprint: [u8; 32],
-    data: Vec<f32>,
+    data: Arc<[f32]>,
 }
 
 impl Instrument {
@@ -461,29 +461,63 @@ impl Instance {
         data: &[f32],
         fingerprint: [u8; 32],
     ) -> Result<(), Error> {
+        self.install_sample(slot, rate, channels, data, fingerprint, false)
+    }
+
+    /// Adopts the host's immutable interleaved PCM for the fingerprint in a restored slot.
+    /// The host verifies the fingerprint against the WAV bytes before supplying the PCM.
+    pub fn set_verified_sample_arc(
+        &mut self,
+        slot: usize,
+        rate: u32,
+        channels: usize,
+        data: Arc<[f32]>,
+        fingerprint: [u8; 32],
+    ) -> Result<(), Error> {
+        self.install_sample(slot, rate, channels, data, fingerprint, true)
+    }
+
+    fn install_sample(
+        &mut self,
+        slot: usize,
+        rate: u32,
+        channels: usize,
+        data: impl AsRef<[f32]> + Into<Arc<[f32]>>,
+        fingerprint: [u8; 32],
+        shared: bool,
+    ) -> Result<(), Error> {
         if self.instrument.is_none() {
             return Err(Error::WrongKind);
         }
+        let pcm = data.as_ref();
         if slot >= MAX_SAMPLES
             || !(8000..=384_000).contains(&rate)
             || !(1..=2).contains(&channels)
-            || !data.len().is_multiple_of(channels)
+            || !pcm.len().is_multiple_of(channels)
         {
             return Err(Error::Format("sample layout"));
         }
         let expected = self.wanted_samples[slot];
-        if expected != [0; 32] && expected != fingerprint {
+        if (shared || expected != [0; 32]) && expected != fingerprint {
             return Err(Error::Format(
                 "sample fingerprint does not match saved slot",
             ));
         }
-        if data.is_empty() {
+        if shared && (fingerprint == [0; 32] || pcm.is_empty()) {
+            return Err(Error::Format("missing verified sample"));
+        }
+        if pcm.is_empty() {
             self.samples[slot] = None;
             self.wanted_samples[slot] = fingerprint;
             return Ok(());
         }
-        let frames = data.len() / channels;
-        if frames > (rate as usize) * 30 {
+        let (max_seconds, max_bytes) = if shared {
+            (MAX_SAMPLE_SECONDS, MAX_SAMPLE_PCM_BYTES)
+        } else {
+            (30, MAX_BORROWED_SAMPLE_BYTES)
+        };
+        let frames = pcm.len() / channels;
+        if frames > rate as usize * max_seconds {
             return Err(Error::Limit("sample duration"));
         }
         let used: usize = self
@@ -493,10 +527,10 @@ impl Instance {
             .filter(|(index, _)| *index != slot)
             .filter_map(|(_, sample)| sample.as_ref().map(|sample| sample.data.len()))
             .sum();
-        if data.len() > MAX_SAMPLE_BYTES / size_of::<f32>() - used {
+        if pcm.len() > (max_bytes / size_of::<f32>()).saturating_sub(used) {
             return Err(Error::Limit("sample byte limit"));
         }
-        if data.iter().any(|sample| !sample.is_finite()) {
+        if pcm.iter().any(|sample| !sample.is_finite()) {
             return Err(Error::Format("non-finite sample"));
         }
         self.samples[slot] = Some(Sample {
@@ -504,9 +538,7 @@ impl Instance {
             channels,
             sample_rate: rate,
             fingerprint,
-            data: (0..channels)
-                .flat_map(|channel| data[channel..].iter().step_by(channels).copied())
-                .collect(),
+            data: data.into(),
         });
         self.wanted_samples[slot] = fingerprint;
         Ok(())

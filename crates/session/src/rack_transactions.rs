@@ -4,6 +4,7 @@
 
 mod chain;
 mod mapping;
+pub(crate) mod midi_learn;
 
 use ndms_racks::{Payload, RackKind, RackState, grouping::DRUM_BASE, links::LinkOwner};
 use serde::{Deserialize, Serialize};
@@ -64,6 +65,11 @@ pub enum RackEdit {
         solo: Option<bool>,
         transpose: Option<i16>,
     },
+    SetChainMidiMapping {
+        chain: usize,
+        solo: bool,
+        mapping: Option<crate::LaunchMapping>,
+    },
     SetChainName {
         chain: usize,
         name: String,
@@ -109,6 +115,13 @@ pub enum RackEdit {
         chain: usize,
         slot: usize,
         plugin_id: crate::PluginId,
+    },
+    #[serde(skip)]
+    SetHostedEffectState {
+        device: DeviceId,
+        plugin_id: crate::PluginId,
+        expected_state: std::sync::Arc<[u8]>,
+        bytes: Vec<u8>,
     },
     RemoveChild {
         chain: usize,
@@ -219,7 +232,28 @@ pub(crate) fn apply(
             .as_str()
             .map(str::to_owned)
     });
+    if let RackEdit::SetChainMidiMapping {
+        chain,
+        solo,
+        mapping,
+    } = *edit
+    {
+        if outer_chain.is_some() || (mapping.is_some() && rack.chains.get(chain).is_none()) {
+            return Err(SessionError::InvalidEdit("unknown rack MIDI Learn target"));
+        }
+        batch.sync_track_sidecars()?;
+        return midi_learn::edit(
+            batch.document.to_mut(),
+            position.track,
+            host,
+            chain,
+            solo,
+            mapping,
+        );
+    }
+    let mut chain_remap = None;
     let changed = match edit {
+        RackEdit::SetChainMidiMapping { .. } => unreachable!(),
         RackEdit::ActivateHostedEffect {
             chain,
             slot,
@@ -242,6 +276,27 @@ pub(crate) fn apply(
                 .ok_or(SessionError::InvalidEdit("the rack effect changed"))?;
             child.bypassed = false;
             true
+        }
+        RackEdit::SetHostedEffectState {
+            device,
+            plugin_id,
+            expected_state,
+            bytes,
+        } => {
+            if previous_reference.is_none() {
+                return Err(SessionError::InvalidEdit(
+                    "expected a direct audio effect rack",
+                ));
+            }
+            rack_edit::hosted::set_state(
+                batch,
+                id,
+                rack,
+                *device,
+                *plugin_id,
+                expected_state,
+                bytes,
+            )?
         }
         RackEdit::SetMacro { index, value, name } => {
             set_macro(rack, *index, *value, name.as_deref())?
@@ -379,18 +434,28 @@ pub(crate) fn apply(
         | RackEdit::AddChild { .. }
         | RackEdit::AddHostedEffect { .. }
         | RackEdit::RemoveChild { .. }
-        | RackEdit::SetChildBypass { .. } => {
-            chain::apply(rack, &mut batch.manifest, owner, host, edit)?
-        }
+        | RackEdit::SetChildBypass { .. } => chain::apply(
+            rack,
+            &mut batch.manifest,
+            owner,
+            host,
+            edit,
+            &mut chain_remap,
+        )?,
         RackEdit::MoveChain { .. }
         | RackEdit::DuplicateChain { .. }
         | RackEdit::MoveChild { .. }
         | RackEdit::MoveChildToChain { .. }
         | RackEdit::DuplicateChild { .. }
         | RackEdit::SetDeviceParameter { .. }
-        | RackEdit::SetDeviceParameters { .. } => {
-            rack_edit::apply_operation(rack, &mut batch.manifest, owner, host, edit)?
-        }
+        | RackEdit::SetDeviceParameters { .. } => rack_edit::apply_operation(
+            rack,
+            &mut batch.manifest,
+            owner,
+            host,
+            edit,
+            &mut chain_remap,
+        )?,
         RackEdit::EditMosaic { chain, edit } => {
             let node = device::get(batch, position);
             if !node["pluginId"].is_null() && node["pluginId"] != "" {
@@ -406,6 +471,16 @@ pub(crate) fn apply(
         | RackEdit::SetMapping { .. } => mapping::apply(rack, edit)?,
     };
     if changed {
+        if outer_chain.is_none()
+            && let Some(remap) = chain_remap
+        {
+            batch.sync_track_sidecars()?;
+            midi_learn::remap_chains(batch.document.to_mut(), position.track, host, &remap)?;
+            if position.kind == DeviceKind::Instrument {
+                // A reorder can leave the serialized state unchanged for identical chains.
+                batch.ids.0[position.track].instrument_part_layout = crate::identity::next_id();
+            }
+        }
         rack_edit::stage(batch, position, &root)?;
         if let Some(previous) = previous_reference {
             rack_edit::hosted::update(batch, id, position, previous.as_deref(), &root, edit);

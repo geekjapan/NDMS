@@ -417,6 +417,8 @@ mod tests {
                 user: false,
                 pickup: false,
                 patterns: vec![],
+                original_controls: None,
+                assignment_key: None,
                 controls: BTreeMap::from([
                     (
                         encoder,

@@ -468,6 +468,14 @@ pub(crate) fn insert_instrument(
     }
     if pristine {
         remap(edit, track, DeviceKind::Instrument, &[None])?;
+    } else if !edit.document.midi_map_rows().is_empty() {
+        edit.sync_track_sidecars()?;
+        crate::rack_transactions::midi_learn::remap_devices(
+            edit.document.to_mut(),
+            track,
+            DeviceKind::Instrument,
+            &[None],
+        )?;
     }
     let node = &mut edit.manifest["tracks"][track];
     object(node, "track")?.insert("instrument".into(), instrument);
@@ -493,6 +501,15 @@ fn replace_builtin_instrument(
     }
     let track = edit.track_index(track)?;
     validate_builtin_instrument_replacement(edit, track)?;
+    if !edit.document.midi_map_rows().is_empty() {
+        edit.sync_track_sidecars()?;
+        crate::rack_transactions::midi_learn::remap_devices(
+            edit.document.to_mut(),
+            track,
+            DeviceKind::Instrument,
+            &[None],
+        )?;
+    }
     replace_instrument_row(
         &mut edit.manifest,
         track,
@@ -590,6 +607,14 @@ pub(crate) fn insert(
         .collect();
     if index != count {
         remap(edit, track, kind, &mapping)?;
+    } else if !edit.document.midi_map_rows().is_empty() {
+        edit.sync_track_sidecars()?;
+        crate::rack_transactions::midi_learn::remap_devices(
+            edit.document.to_mut(),
+            track,
+            kind,
+            &mapping,
+        )?;
     }
     list(&mut edit.manifest["tracks"][track], field(kind))?.insert(index, effect);
     edit.ids.0[track]
@@ -988,6 +1013,13 @@ pub(crate) fn remap(
     kind: DeviceKind,
     mapping: &[Option<usize>],
 ) -> Result<(), SessionError> {
+    edit.sync_track_sidecars()?;
+    crate::rack_transactions::midi_learn::remap_devices(
+        edit.document.to_mut(),
+        track,
+        kind,
+        mapping,
+    )?;
     let owner = &mut edit.manifest["tracks"][track];
     rewrite_rows(owner, "automation", |lane| {
         let Some(address) = automation_address(lane) else {

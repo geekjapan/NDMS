@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{McpServer, ProjectDocument, ProjectSession, json, owner, recent, result};
+use super::{McpServer, ProjectDocument, ProjectSession, Toolsets, json, owner, recent, result};
 use ndms_racks::{Chain, Child, RackKind, RackState};
 
 #[test]
@@ -10,14 +10,40 @@ fn authored_audio_text_tracks_current_values_with_no_observer() {
     manifest["tracks"] = json!([{"type":0,"devices":[{"builtinKind":4,"params":[-6.0],"bypassed":true},{"builtinKind":1}]}]);
     let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
     let track = session.track_id(0).unwrap();
-    let mut server = McpServer::start(0).unwrap();
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("devices").unwrap()).unwrap();
     owner(&mut server, &mut session, |client| {
+        let definitions = client.request("tools/list", json!({}));
+        let tools = definitions["result"]["tools"].as_array().unwrap();
+        assert!(!tools.iter().any(|tool| tool["name"] == "get_device_text"));
+        let state_tool = tools
+            .iter()
+            .find(|tool| tool["name"] == "get_device_state")
+            .unwrap();
+        assert_eq!(state_tool["annotations"]["readOnlyHint"], true);
+        assert_eq!(state_tool["annotations"]["destructiveHint"], false);
+        assert_eq!(state_tool["inputSchema"]["required"], json!(["device"]));
+        assert_eq!(
+            state_tool["inputSchema"]["properties"]["text"],
+            json!({"type":["array","null"],"items":{"type":"integer"},"default":null})
+        );
+
         let device = json!({"track":track,"chain":"audio","rack":null});
-        let reply = result(&client.tool(
+        let baseline = client.tool("get_device_state", json!({"device":device}), None);
+        assert!(result(&baseline)["texts"].is_null());
+        let legacy = client.tool(
+            "get_device_text",
+            json!({"trackId":track,"deviceIndex":0,"id":0}),
+            None,
+        );
+        assert_eq!(legacy["error"]["code"], -32602);
+        let read = client.tool(
             "get_device_state",
             json!({"device":device,"text":[0,1,2,2,400,-1]}),
             None,
-        ));
+        );
+        assert_eq!(recent(&read), recent(&baseline));
+        let reply = result(&read);
         assert!(reply["summary"].as_str().unwrap().contains("gain -6.0 dB"));
         assert_eq!(reply["texts"].as_object().unwrap().len(), 5);
         assert_eq!(reply["texts"]["0"], reply["summary"]);

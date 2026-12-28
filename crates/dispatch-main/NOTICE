@@ -1,0 +1,12 @@
+NDMS dispatch compatibility package (dispatch 0.2.0+ndms.1)
+
+This package is an original part of NDMS, licensed under AGPL-3.0-only
+(see the repository's LICENSE). It contains no code from the registry
+dispatch crate. Cargo uses the same package name to satisfy the dependency
+in objc2-foundation 0.2.2, which winit pulls in for Apple targets.
+
+Its only API is Queue::main().exec_sync for a synchronous closure with a
+return value. It delegates to the separately licensed dispatch2 crate.
+
+Remove this package and its Cargo patch when the NDMS dependency graph no
+longer requires registry dispatch 0.2.

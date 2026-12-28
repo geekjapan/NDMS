@@ -295,6 +295,129 @@ fn exchanged_save_restores_script_bytes_and_removals_across_history() {
 }
 
 #[test]
+fn picked_samples_are_revision_bound_and_retire_only_unshared_unsaved_sidecars() {
+    let mut session = new_session();
+    let device = insert(&mut session, DeviceKind::Instrument, 20);
+    apply(
+        &mut session,
+        &[Command::SetCustomDeviceSource {
+            device,
+            source: INSTRUMENT.into(),
+        }],
+    );
+    let frames = 8_000u32 * 31;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + frames * 4).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16_u32.to_le_bytes());
+    wav.extend([3, 0, 1, 0]);
+    wav.extend(8_000u32.to_le_bytes());
+    wav.extend(32_000u32.to_le_bytes());
+    wav.extend([4, 0, 32, 0]);
+    wav.extend(b"data");
+    wav.extend((frames * 4).to_le_bytes());
+    wav.resize(44 + frames as usize * 4, 0);
+    let before = session.stamp();
+    assert!(
+        session
+            .apply(
+                before,
+                &[Command::SetCustomDeviceSample {
+                    device,
+                    slot: 2,
+                    wav: Some(wav.clone())
+                }]
+            )
+            .is_err()
+    );
+    for other in [2, 8] {
+        let invalid = Command::SetCustomDeviceSamples {
+            device,
+            samples: vec![(2, wav.clone()), (other, wav.clone())].into(),
+        };
+        assert!(serde_json::to_value(&invalid).is_err());
+        assert!(session.apply(before, &[invalid]).is_err());
+        assert_eq!(session.stamp(), before);
+    }
+    let stale = session
+        .command_snapshot()
+        .preview_custom_sample(device, 5, &wav)
+        .unwrap();
+    assert_eq!(session.stamp(), before);
+    let shared = format!("custom/samples/{}.wav", ProgramDigest::of(&wav));
+    for slot in [2, 3] {
+        let edit = session
+            .command_snapshot()
+            .preview_custom_sample(device, slot, &wav)
+            .unwrap();
+        session.commit_preview(edit).unwrap();
+    }
+    let both = session.stamp();
+    assert!(session.commit_preview(stale).is_err());
+    assert_eq!(session.stamp(), both);
+
+    wav[44..48].copy_from_slice(&0.75f32.to_le_bytes());
+    let replacement = format!("custom/samples/{}.wav", ProgramDigest::of(&wav));
+    let edit = session
+        .command_snapshot()
+        .preview_custom_sample(device, 2, &wav)
+        .unwrap();
+    session.commit_preview(edit).unwrap();
+    assert!(session.document().staged_script_sidecar(&shared).is_some());
+    apply(
+        &mut session,
+        &[Command::SetCustomDeviceSample {
+            device,
+            slot: 3,
+            wav: None,
+        }],
+    );
+    assert!(session.document().staged_script_sidecar(&shared).is_none());
+    assert!(
+        session
+            .document()
+            .staged_script_sidecar(&replacement)
+            .is_some()
+    );
+    let files = &session.document().manifest()["scripting"]["samples"];
+    assert_eq!(files.as_array().unwrap().len(), 1);
+    assert_eq!(files[0]["file"], replacement);
+    session.undo(session.stamp()).unwrap();
+    assert!(session.document().staged_script_sidecar(&shared).is_some());
+    session.redo(session.stamp()).unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let destination = folder.path().join("Picked.nota");
+    session
+        .mark_saved_as(ndms_storage::save_as(session.document(), &destination).unwrap())
+        .unwrap();
+    let reopened = ProjectDocument::open(&destination).unwrap();
+    assert_eq!(
+        fs::read(reopened.resolve_bundle_file(&replacement).unwrap()).unwrap(),
+        wav
+    );
+    assert!(!destination.join(&shared).exists());
+    apply(
+        &mut session,
+        &[Command::SetCustomDeviceSample {
+            device,
+            slot: 2,
+            wav: None,
+        }],
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(
+        fs::read(
+            session
+                .document()
+                .resolve_bundle_file(&replacement)
+                .unwrap()
+        )
+        .unwrap(),
+        wav
+    );
+}
+
+#[test]
 fn sample_sidecar_and_state_survive_save_and_undo() {
     let mut session = new_session();
     let device = insert(&mut session, DeviceKind::Instrument, 20);
@@ -382,4 +505,108 @@ fn sample_sidecar_and_state_survive_save_and_undo() {
             .unwrap()[3],
         *digest.as_bytes()
     );
+}
+
+#[test]
+fn saved_sample_rebase_keeps_undo_redo_bytes_after_bundle_exchange() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("Source.nota");
+    let destination = scratch.path().join("Destination.nota");
+    let prepared = scratch.path().join("Prepared.nota");
+    let previous = scratch.path().join("Previous.nota");
+    let wav = |value: f32| {
+        let mut bytes = Vec::from(*b"RIFF\x28\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x03\x00\x01\x00\x80\xbb\x00\x00\x00\xee\x02\x00\x04\x00\x20\x00data\x04\x00\x00\x00");
+        bytes.extend_from_slice(&value.to_le_bytes());
+        bytes
+    };
+    let original = wav(0.25);
+    let updated = wav(0.5);
+    let original_ref = format!("custom/samples/{}.wav", ProgramDigest::of(&original));
+    let updated_ref = format!("custom/samples/{}.wav", ProgramDigest::of(&updated));
+    let sample = |device, bytes: &[u8]| Command::SetCustomDeviceSample {
+        device,
+        slot: 3,
+        wav: Some(bytes.into()),
+    };
+    let mut session = new_session();
+    let device = insert(&mut session, DeviceKind::Instrument, 20);
+    apply(
+        &mut session,
+        &[
+            Command::SetCustomDeviceSource {
+                device,
+                source: INSTRUMENT.into(),
+            },
+            sample(device, &original),
+        ],
+    );
+    let mut session =
+        ProjectSession::new(ndms_storage::save_as(session.document(), &source).unwrap());
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let rename = |name: &str| Command::RenameTrack {
+        track,
+        name: name.into(),
+    };
+    apply(&mut session, &[rename("First")]);
+    apply(&mut session, &[rename("Second")]);
+    apply(&mut session, &[sample(device, &updated)]);
+    apply(&mut session, &[rename("Future")]);
+    session.undo(session.stamp()).unwrap();
+
+    let saved = ndms_storage::save_as(session.document(), &destination).unwrap();
+    session.mark_saved_as(saved).unwrap();
+    assert!(!session.is_dirty());
+    let check = |session: &ProjectSession, name: &str, reference: &str, expected: &[u8]| {
+        let document = session.document();
+        assert_eq!(document.root(), destination.canonicalize().unwrap());
+        assert_eq!(session.track_id(0), Some(track));
+        assert_eq!(document.manifest()["tracks"][0]["name"], name);
+        let state = authored_state(document, &document.manifest()["tracks"][0]["instrument"]);
+        assert_eq!(
+            state.sample_fingerprints().unwrap()[3],
+            *ProgramDigest::of(expected).as_bytes()
+        );
+        assert!(
+            document.manifest()["scripting"]["samples"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["file"] == reference)
+        );
+        let path = document.resolve_bundle_file(reference).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), expected);
+        path
+    };
+
+    session.redo(session.stamp()).unwrap();
+    check(&session, "Future", &updated_ref, &updated);
+    session.undo(session.stamp()).unwrap();
+    check(&session, "Second", &updated_ref, &updated);
+    session.undo(session.stamp()).unwrap();
+    let retained = check(&session, "Second", &original_ref, &original);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(check(&session, "First", &original_ref, &original), retained);
+    session.redo(session.stamp()).unwrap();
+
+    ndms_storage::save_as(session.document(), &prepared).unwrap();
+    fs::rename(&destination, &previous).unwrap();
+    fs::rename(&prepared, &destination).unwrap();
+    let saved = ProjectDocument::open(&destination).unwrap();
+    session.mark_saved_after_exchange(saved, &previous).unwrap();
+    assert!(!session.is_dirty());
+    fs::remove_dir_all(&previous).unwrap();
+
+    let on_disk = check(&session, "Second", &original_ref, &original);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(check(&session, "First", &original_ref, &original), on_disk);
+    session.redo(session.stamp()).unwrap();
+    assert!(!session.is_dirty());
+    session.redo(session.stamp()).unwrap();
+    let retained = check(&session, "Second", &updated_ref, &updated);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(check(&session, "Future", &updated_ref, &updated), retained);
+    assert_eq!(fs::read(destination.join(&original_ref)).unwrap(), original);
+    assert_eq!(fs::read(destination.join(&updated_ref)).unwrap(), updated);
+    assert_eq!(fs::read(source.join(&original_ref)).unwrap(), original);
 }

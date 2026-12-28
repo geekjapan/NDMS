@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use crate::edit::{Candidate, list, object};
 use crate::identity::{DevicePosition, items};
+use crate::rack_transactions::midi_learn;
 use crate::{Command, DeviceId, DeviceKind, SessionError};
 
 use super::{
@@ -85,6 +86,11 @@ pub(super) fn transfer(
         })?
     };
 
+    let moved = if copy {
+        Vec::new()
+    } else {
+        midi_learn::take_device_rows(edit, source)?
+    };
     let id = if copy {
         DeviceId::new()
     } else {
@@ -104,13 +110,24 @@ pub(super) fn transfer(
             .remove(source.index)
     };
 
+    let mapping = (0..target_count)
+        .map(|old| Some(old + usize::from(old >= index)))
+        .collect::<Vec<_>>();
     if index != target_count {
-        let mapping = (0..target_count)
-            .map(|old| Some(old + usize::from(old >= index)))
-            .collect::<Vec<_>>();
         remap(edit, destination, source.kind, &mapping)?;
+    } else if !edit.document.midi_map_rows().is_empty() {
+        edit.sync_track_sidecars()?;
+        midi_learn::remap_devices(edit.document.to_mut(), destination, source.kind, &mapping)?;
     }
-
+    midi_learn::append_device_rows(
+        edit,
+        DevicePosition {
+            track: destination,
+            index,
+            kind: source.kind,
+        },
+        moved,
+    )?;
     let target = &mut edit.manifest["tracks"][destination];
     clear_self_key(&mut effect, "sidechainSource", "sidechainPart", destination);
     list(target, field(source.kind))?.insert(index, effect);
@@ -194,6 +211,16 @@ fn transfer_instrument(
             direct_instrument_lane(lane) || nested_lane(lane)
         })?
     };
+    let dest = DevicePosition {
+        track: destination,
+        index: 0,
+        kind: DeviceKind::Instrument,
+    };
+    midi_learn::take_device_rows(edit, dest)?;
+    if !copy {
+        let moved = midi_learn::take_device_rows(edit, source)?;
+        midi_learn::append_device_rows(edit, dest, moved)?;
+    }
     replace_instrument_row(&mut edit.manifest, destination, instrument)?;
     let target = &mut edit.manifest["tracks"][destination];
     if !lanes.is_empty() {

@@ -353,8 +353,7 @@ impl ProjectSession {
             let start = number(&row, "startBeat", 0.)?;
             let placement = audio_placement(&row, &geometry, &tempo, start, true)?;
             if let Some((device, _)) = sampler
-                && let Some((region, program)) =
-                    sampler_clip_warp(&row, geometry, &tempo, placement.start())?
+                && let Some((region, program)) = sampler_clip_warp(&row, geometry)?
             {
                 let (audio, channels) = input.read_region(region)?;
                 let asset = PreparedAudio::stage(Arc::new(audio), channels)?;
@@ -410,8 +409,6 @@ impl ProjectSession {
 fn sampler_clip_warp(
     row: &Value,
     geometry: AudioGeometry,
-    tempo: &TempoMap,
-    timeline_start: f64,
 ) -> Result<Option<(Range<usize>, SamplerProgram)>, SessionError> {
     if row["warpEnabled"]
         .as_i64()
@@ -433,6 +430,14 @@ fn sampler_clip_warp(
         None if row["warpMode"].is_null() => 2,
         _ => return Ok(None),
     };
+    if row["warpMarkers"]
+        .as_array()
+        .is_some_and(|markers| markers.len() > MAX_WARP_MARKERS)
+    {
+        return Err(SessionError::InvalidEdit(
+            "sampler import exceeds its warp marker limit",
+        ));
+    }
     let (offset, frames) = source_region(row, geometry.frames)?;
     let mut anchors = ndms_clip::warp_window_markers(
         row,
@@ -451,16 +456,11 @@ fn sampler_clip_warp(
         *frame = frame.round_ties_even() - first;
         *beat -= start;
     }
-    let supported = |markers: &[[f64; 2]]| {
-        sampler_warp_slopes_supported(markers, geometry.sample_rate, tempo, timeline_start)
-    };
-    if !supported(&anchors) {
-        return Ok(None);
-    }
-    let markers = bounded_sampler_warp(anchors);
-    if !supported(&markers) {
-        return Ok(None);
-    }
+    // Keep the play-window endpoints when multiple anchors round to the same frame.
+    let last = anchors.pop().unwrap();
+    anchors.retain(|&[frame, beat]| frame < last[0] && beat < last[1]);
+    anchors.dedup_by(|a, b| a[0] == b[0] || a[1] == b[1]);
+    anchors.push(last);
 
     let beats = end - start;
     let mut program = SamplerProgram::default();
@@ -468,29 +468,8 @@ fn sampler_clip_warp(
     program.warp_mode = mode;
     program.source_bpm =
         (beats * 60. * f64::from(geometry.sample_rate) / region.len() as f64).clamp(20., 400.);
-    program.set_warp_markers(markers);
+    program.set_warp_markers(bounded_sampler_warp(anchors));
     Ok(Some((region, program)))
-}
-
-fn sampler_warp_slopes_supported(
-    markers: &[[f64; 2]],
-    rate: u32,
-    tempo: &TempoMap,
-    timeline_start: f64,
-) -> bool {
-    let mut changes = tempo.change_beats().peekable();
-    markers.array_windows().all(|[[from, start], [to, end]]| {
-        let ratio_per_bpm = (to - from) / ((end - start) * 60. * f64::from(rate));
-        let start = timeline_start + start;
-        let end = timeline_start + end;
-        let can_play = |bpm| (0.1..=10.).contains(&(ratio_per_bpm * bpm));
-        while changes.next_if(|beat| *beat <= start).is_some() {}
-        // Both sides of an interior tempo jump must fit the Sampler's stretch range.
-        can_play(tempo.bpm_at(start))
-            && can_play(tempo.bpm_before(end))
-            && std::iter::from_fn(|| changes.next_if(|beat| *beat < end))
-                .all(|beat| can_play(tempo.bpm_before(beat)) && can_play(tempo.bpm_at(beat)))
-    })
 }
 
 fn bounded_sampler_warp(markers: Vec<[f64; 2]>) -> Vec<[f64; 2]> {

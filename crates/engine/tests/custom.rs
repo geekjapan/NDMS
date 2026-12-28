@@ -2,9 +2,11 @@
 
 use std::sync::Arc;
 
-use ndms_custom::{Approval, Program, ProgramDigest};
+use ndms_custom::{Approval, Program, ProgramDigest, SavedState};
 use ndms_engine::Renderer;
-use ndms_engine::custom::{CustomPrograms, CustomTelemetry, DIGEST_FIELD, INSTANCE_FIELD};
+use ndms_engine::custom::{
+    CustomPrograms, CustomSample, CustomTelemetry, DIGEST_FIELD, INSTANCE_FIELD,
+};
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
 use serde_json::{Value, json};
@@ -138,6 +140,91 @@ fn custom_midi_and_instrument_render_in_normal_arrangement() {
     let mut disabled = Renderer::prepare(&inactive, RATE).unwrap();
     disabled.process(&mut plain);
     assert_eq!(plain, [[0.0; 2]; 128]);
+}
+
+#[test]
+fn verified_long_pcm_is_shared_across_live_and_offline_graphs() {
+    let bytes = ndms_custom::compiler::compile(
+        r#"
+        const wave = sample();
+        export default device({
+            kind: "instrument",
+            voices: 2,
+            voice: {
+                process() {
+                    const tail = wave.read(wave.length - 1, 0);
+                    return [tail, -tail];
+                }
+            }
+        });
+        "#,
+    )
+    .unwrap();
+    let approval = Approval::for_reviewed_digest(ProgramDigest::of(&bytes));
+    let program = Program::load(&bytes, Some(approval)).unwrap();
+    let fingerprint = [1; 32];
+    let mut fingerprints = [[0; 32]; 8];
+    fingerprints[0] = fingerprint;
+    let state =
+        SavedState::from_parts(*program.source_fingerprint(), vec![], Some(fingerprints)).unwrap();
+    let mut pcm = vec![0.0; 8_000 * 31];
+    *pcm.last_mut().unwrap() = 0.25;
+    let pcm = Arc::<[f32]>::from(pcm);
+    let mut samples = std::array::from_fn(|_| None);
+    samples[0] = Some(CustomSample {
+        rate: 8_000,
+        channels: 1,
+        data: Arc::clone(&pcm),
+        fingerprint,
+    });
+
+    let mut instrument = reference("kind", 20, 1, &bytes);
+    instrument["state"] = json!("state.bin");
+    let manifest = json!({
+        "formatVersion":39,
+        "tracks":[{
+            "type":1, "volume":1.0, "pan":0.0,
+            "instrument":instrument,
+            "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[
+                {"pitch":60,"start":0,"length":0.5,"velocity":1.0},
+                {"pitch":64,"start":0,"length":0.5,"velocity":1.0}
+            ]}]
+        }]
+    });
+    let folder = tempfile::tempdir().unwrap();
+    let song = folder.path().join("custom.nota");
+    std::fs::create_dir(&song).unwrap();
+    std::fs::write(song.join("project.json"), manifest.to_string()).unwrap();
+    std::fs::write(song.join("state.bin"), state.to_bytes()).unwrap();
+    let document = ProjectDocument::open(&song).unwrap();
+
+    let telemetry = Arc::new(CustomTelemetry::default());
+    let mut grants = CustomPrograms::default();
+    grants
+        .register(1, program.clone(), samples.clone(), Arc::clone(&telemetry))
+        .unwrap();
+    assert!(Renderer::prepare_with_custom(&document, RATE, &grants).is_err());
+    grants
+        .register_verified(1, program, samples, Arc::clone(&telemetry))
+        .unwrap();
+    assert_eq!(Arc::strong_count(&pcm), 2);
+    let mut live = Renderer::prepare_with_custom(&document, RATE, &grants).unwrap();
+    assert_eq!(Arc::strong_count(&pcm), 3);
+    let offline = grants.for_offline();
+    let mut offline_graph = Renderer::prepare_with_custom(&document, RATE, &offline).unwrap();
+    assert_eq!(Arc::strong_count(&pcm), 5);
+    drop(offline);
+    drop(grants);
+    assert_eq!(Arc::strong_count(&pcm), 3);
+
+    let mut rendered = [[0.0; 2]; 128];
+    let mut offline_rendered = [[0.0; 2]; 128];
+    live.process(&mut rendered);
+    offline_graph.process(&mut offline_rendered);
+    let peak = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
+    assert_eq!(rendered[32], [peak, -peak]);
+    assert_eq!(rendered, offline_rendered);
+    assert_eq!(telemetry.active_voices(), 2);
 }
 
 #[test]

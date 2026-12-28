@@ -102,9 +102,16 @@ def collect(repo, triple, resources, *, font_sources=None):
     dependencies = []
     for key in sorted(packages):
         package = packages[key]
-        if package["source"] is None and package["name"] != "plughost-formats-winarm":
+        local_dispatch = package["source"] is None and package["name"] == "dispatch"
+        if local_dispatch:
+            manifest = Path("crates/dispatch-main/Cargo.toml")
+            if key[1] != "0.2.0+ndms.1" or Path(package["manifest_path"]).resolve() != repo.resolve() / manifest:
+                raise ValueError("Unexpected local dispatch source")
+        elif package["source"] is None and package["name"] != "plughost-formats-winarm":
             continue
         record = dependency_files(package, resources)
+        if local_dispatch:
+            record["local_manifest"] = manifest.as_posix()
         if not record["notices"] and key in exact_sources:
             group, entry = exact_sources[key]
             record.update(supplement_notices(package, group, entry, notice_store, resources))

@@ -586,8 +586,8 @@ fn hosted_card_can_extend_skip_and_retry_only_the_loading_device() {
     let (retry, native) = inspector.pending_open.take().unwrap();
     assert_eq!(retry.device, active.id);
     assert!(!native);
-    assert_eq!(
-        retry.reference,
-        active.value["state"].as_str().map(str::to_owned)
-    );
+    let super::super::SavedState::Insert(reference) = retry.saved else {
+        panic!("retry should restore this track insert");
+    };
+    assert_eq!(reference.as_deref(), active.value["state"].as_str());
 }

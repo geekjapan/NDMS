@@ -188,7 +188,7 @@ impl Device {
         self,
         config: OutputConfig,
         mut endpoint: AudioEndpoint,
-        counters: Arc<Counters>,
+        counters: &mut Arc<Counters>,
         mut monitor: MonitorEndpoint,
     ) -> Result<(Stream, OutputConfig), IoError> {
         let mut driver = match self {
@@ -197,15 +197,18 @@ impl Device {
                 return Ok((Stream::System(stream), config));
             }
             Self::WasapiExclusive(device) => {
-                let (stream, config) = device.start(config, endpoint, counters, monitor)?;
+                let (stream, config) =
+                    device.start(config, endpoint, Arc::clone(counters), monitor)?;
                 return Ok((Stream::WasapiExclusive(stream), config));
             }
             Self::Silent => {
-                let clock = silent::Clock::start(config.clone(), endpoint, counters, monitor)?;
+                let clock =
+                    silent::Clock::start(config.clone(), endpoint, Arc::clone(counters), monitor)?;
                 return Ok((Stream::Silent(clock), config));
             }
             Self::Asio(driver) => *driver,
         };
+        let counters = Arc::clone(counters);
         let info = driver.config();
         let (input, mut writer) = if info.active_inputs.iter().any(|&v| v) {
             let (lease, writer) = capture::register(

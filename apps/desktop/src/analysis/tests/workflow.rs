@@ -107,6 +107,79 @@ fn paints(frame: &egui::FullOutput, expected: &str) -> bool {
 }
 
 #[test]
+fn device_only_sample_loading_needs_a_separate_owner_grant() {
+    use ndms_mcp::{McpServer, Toolsets};
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("source.wav");
+    let nearby = scratch.path().join("impulse.wav");
+    tone(&source, 440.0, 1.0);
+    tone(&nearby, 442.0, 1.0);
+    let Output::Matches { profiles, .. } = jobs::run_with_samples(
+        Operation::Similarity,
+        &source,
+        &[nearby],
+        None,
+        true,
+        &mut Job {
+            cancellation: &Cancellation::default(),
+            progress: &mut |_| {},
+        },
+    )
+    .unwrap() else {
+        panic!("expected similarity results")
+    };
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("library,devices").unwrap()).unwrap();
+    assert!(!server.has_toolset("session") && !server.has_toolset("instruments"));
+    let mut owner = Panel::new();
+    assert!(server.has_toolset("devices") && profiles[0].audio.is_some());
+    owner.panel.latest_samples = Some(profiles);
+    owner.panel.share_samples(&mut server).unwrap();
+    let samples = mcp_tool_value(&server, "search_samples", serde_json::json!({}));
+    let id = samples["samples"][0]["path"].as_str().unwrap();
+    assert!(owner.panel.mcp_sample_candidate(id).is_none());
+    let frame = |owner: &mut Panel, server: &mut McpServer, events| {
+        owner.ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 700.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| owner.panel.mcp_sharing(ui, server));
+            },
+        )
+    };
+    let mut output = frame(&mut owner, &mut server, vec![]);
+    for (label, approved) in [
+        ("Review approved sample loading requests", true),
+        ("Revoke candidates", false),
+    ] {
+        let click = egui::Event::AccessKitActionRequest(accesskit::ActionRequest {
+            target: node(&output, label).0,
+            action: accesskit::Action::Click,
+            data: None,
+        });
+        output = frame(&mut owner, &mut server, vec![click]);
+        owner
+            .panel
+            .sync_sample_loads(
+                &mut server,
+                ndms_session::Stamp {
+                    generation: 1,
+                    revision: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(owner.panel.mcp_sample_candidate(id).is_some(), approved);
+    }
+    assert!(!has_tool(&server, "search_samples"));
+}
+
+#[test]
 fn incomplete_models_show_status_and_cannot_start_analysis() {
     let mut ui = Panel::new();
     let scratch = tempfile::tempdir().unwrap();

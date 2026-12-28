@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 use super::lower::Lowered;
 
-pub(super) fn encode(lowered: &Lowered, patch: Option<&str>) -> Vec<u8> {
+pub(super) fn encode(lowered: &Lowered<'_>, patch: Option<&str>) -> Vec<u8> {
     let image = &lowered.image;
     let name = &lowered.name;
     let card = lowered.card.as_deref();

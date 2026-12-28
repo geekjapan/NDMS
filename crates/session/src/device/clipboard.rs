@@ -2,10 +2,10 @@
 // Device clipboard semantics follow Nota RackCard.Clipboard.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, io, sync::Arc};
 
 use ndms_racks::{
-    Child, Payload,
+    Child, Payload, RackKind, RackState,
     grouping::DRUM_BASE,
     links::{self, LinkOwner},
 };
@@ -14,13 +14,15 @@ use serde_json::{Value, json};
 use crate::{
     DeviceId, DeviceKind, ProjectSession, SessionError, TrackId,
     edit::{Candidate, list},
+    identity::{DevicePosition, items},
     rack_edit,
-    rack_transactions::nested_drum,
+    rack_transactions::{midi_learn, nested_drum},
 };
 
 use super::{
-    code, field, get, node, position, read_native_state_with_limit, remap,
-    validate_sidechain_capacity, validate_sidechain_part,
+    code, field, get, node, position, read_native_state_with_limit, remap, replace_instrument_row,
+    replaceable_rack, validate_builtin_instrument_replacement, validate_sidechain_capacity,
+    validate_sidechain_part,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,16 +59,92 @@ struct Snapshot {
     generation: u64,
     kind: DeviceKind,
     child: Child,
+    track_row: Option<Value>,
     key: Option<Sidechain>,
+    rack_keys: Vec<RackSidechain>,
     cc: bool,
 }
 
 #[derive(Debug, PartialEq)]
 struct Sidechain {
     source: Option<TrackId>,
-    part: Option<u8>,
+    part: Option<SourcePart>,
+    retired_part: bool,
     tap_pre: bool,
     gain: Option<f64>,
+}
+
+#[derive(Debug, PartialEq)]
+struct RackSidechain {
+    row: Value,
+    source: Option<TrackId>,
+    part: Option<SourcePart>,
+}
+
+#[derive(Debug, PartialEq)]
+struct SourcePart {
+    slot: u8,
+    instrument: DeviceId,
+    layout: u64,
+    rack_state: Option<String>,
+}
+
+impl SourcePart {
+    fn capture(
+        session: &ProjectSession,
+        source: Option<TrackId>,
+        slot: Option<u8>,
+        budget: &mut ClipboardBudget,
+    ) -> Result<Option<Self>, SessionError> {
+        let Some(slot) = slot else {
+            return Ok(None);
+        };
+        let track =
+            source
+                .and_then(|id| session.track_index(id))
+                .ok_or(SessionError::InvalidEdit(
+                    "sidechain part needs a source track",
+                ))?;
+        let identity = &session.current.ids.0[track];
+        let instrument = identity.instrument.ok_or(SessionError::InvalidEdit(
+            "sidechain part needs an instrument",
+        ))?;
+        let node = &session.document().manifest()["tracks"][track]["instrument"];
+        let rack_state = Self::rack_state(node);
+        if let Some(reference) = rack_state {
+            io::Write::write_all(budget, reference.as_bytes())
+                .map_err(|_| SessionError::InvalidEdit("device clipboard is too large"))?;
+        }
+        Ok(Some(Self {
+            slot,
+            instrument,
+            layout: identity.instrument_part_layout,
+            rack_state: rack_state.map(str::to_owned),
+        }))
+    }
+
+    fn rack_state(node: &Value) -> Option<&str> {
+        if matches!(node["kind"].as_i64(), Some(3 | 4)) {
+            node["state"].as_str()
+        } else {
+            None
+        }
+    }
+
+    fn resolve(&self, edit: &Candidate<'_>, track: Option<usize>) -> Result<u8, SessionError> {
+        let stale = || SessionError::InvalidEdit("copied sidechain part has changed");
+        let track = track.ok_or_else(stale)?;
+        let identity = &edit.ids.0[track];
+        let node = &edit.manifest["tracks"][track]["instrument"];
+        if identity.instrument != Some(self.instrument)
+            || identity.instrument_part_layout != self.layout
+            || Self::rack_state(node) != self.rack_state.as_deref()
+        {
+            return Err(stale());
+        }
+        validate_sidechain_part(edit, Some(track), self.slot)?;
+        Ok(self.slot)
+    }
 }
 
 impl DeviceSnapshot {
@@ -74,8 +152,16 @@ impl DeviceSnapshot {
         self.0.kind
     }
 
+    pub fn supports_track_device(kind: DeviceKind, row: &Value) -> bool {
+        code(row, kind).is_ok_and(|builtin| supported(kind, builtin))
+    }
+
     pub fn can_paste_in_rack(&self) -> bool {
-        self.0.kind == DeviceKind::Midi || self.0.child.payload.bytes() == Some(&[])
+        match self.0.kind {
+            DeviceKind::Midi => true,
+            DeviceKind::Audio => self.0.child.payload.bytes() == Some(&[]),
+            DeviceKind::Instrument => false,
+        }
     }
 
     pub fn has_external_key(&self) -> bool {
@@ -87,27 +173,63 @@ impl DeviceSnapshot {
     }
 }
 
+const MAX_CLIPBOARD_BYTES: u64 = 128 * 1024 * 1024;
+
+struct ClipboardBudget(u64);
+
+impl io::Write for ClipboardBudget {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len() as u64)
+            .ok_or_else(|| io::Error::other("device clipboard is too large"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl ProjectSession {
+    pub fn snapshot_track_devices(
+        &self,
+        devices: impl IntoIterator<Item = DeviceId>,
+    ) -> Result<Vec<DeviceSnapshot>, SessionError> {
+        let mut budget = ClipboardBudget(MAX_CLIPBOARD_BYTES);
+        devices
+            .into_iter()
+            .map(|id| self.snapshot_with_budget(DeviceClipboardSource::Track(id), &mut budget))
+            .collect()
+    }
+
     pub fn snapshot_device(
         &self,
         source: DeviceClipboardSource,
     ) -> Result<DeviceSnapshot, SessionError> {
+        self.snapshot_with_budget(source, &mut ClipboardBudget(MAX_CLIPBOARD_BYTES))
+    }
+
+    fn snapshot_with_budget(
+        &self,
+        source: DeviceClipboardSource,
+        budget: &mut ClipboardBudget,
+    ) -> Result<DeviceSnapshot, SessionError> {
         let manifest = self.document().manifest();
         let ids = &self.current.ids;
-        let (kind, child, key, cc) = match source {
+        let mut rack_keys = Vec::new();
+        let (kind, child, track_row, key, cc) = match source {
             DeviceClipboardSource::Track(id) => {
                 let pos = ids
                     .device_position(id)
                     .ok_or(SessionError::UnknownDevice(id))?;
                 let row = node(manifest, pos);
                 let builtin = code(row, pos.kind)?;
-                if !supported(pos.kind, builtin)
-                    || row
-                        .get("pluginId")
-                        .is_some_and(|id| !id.is_null() && id != "")
-                {
+                if !supported(pos.kind, builtin) {
                     return Err(unsupported());
                 }
+                serde_json::to_writer(&mut *budget, row)
+                    .map_err(|_| SessionError::InvalidEdit("device clipboard is too large"))?;
                 let params = if pos.kind == DeviceKind::Midi {
                     ndms_midi_effects::parameter_values(row)?
                 } else {
@@ -117,37 +239,78 @@ impl ProjectSession {
                         None => Vec::new(),
                     }
                 };
-                const MAX_STATE_BYTES: u64 = 128 * 1024 * 1024;
+                let state = read_native_state_with_limit(self.document(), row, budget.0)?
+                    .unwrap_or_default();
+                budget.0 -= state.len() as u64;
+                let preview = read_native_state_with_limit(
+                    self.document(),
+                    &json!({"state": row["preview"]}),
+                    budget.0,
+                )?
+                .unwrap_or_default();
+                budget.0 -= preview.len() as u64;
+                if pos.kind == DeviceKind::Instrument && matches!(builtin, 3 | 4) {
+                    let kind = if builtin == 3 {
+                        RackKind::Instrument
+                    } else {
+                        RackKind::Drum
+                    };
+                    let root = if state.is_empty() {
+                        RackState::empty(kind)
+                    } else {
+                        RackState::decode(kind, &state)?
+                    };
+                    if !replaceable_rack(&root) {
+                        return Err(unsupported());
+                    }
+                    rack_keys = capture_rack_sidechains(
+                        self,
+                        &manifest["tracks"][pos.track],
+                        root,
+                        budget,
+                    )?;
+                }
                 let child = Child {
                     kind: builtin,
                     bypassed: row["bypassed"].as_bool().unwrap_or(false),
                     params,
-                    payload: Payload::Bytes(
-                        read_native_state_with_limit(self.document(), row, MAX_STATE_BYTES)?
-                            .unwrap_or_default(),
-                    ),
-                    preview: read_native_state_with_limit(
-                        self.document(),
-                        &json!({"state": row["preview"]}),
-                        MAX_STATE_BYTES,
-                    )?
-                    .unwrap_or_default(),
+                    payload: Payload::Bytes(state),
+                    preview,
                     ..Child::default()
                 };
-                let key = DeviceKind::builtin_sidechain(builtin).then(|| Sidechain {
-                    source: track_id(self, &row["sidechainSource"]),
-                    part: row["sidechainPart"]
+                let sidechain = match pos.kind {
+                    DeviceKind::Instrument => builtin == 11,
+                    DeviceKind::Audio => DeviceKind::builtin_sidechain(builtin),
+                    DeviceKind::Midi => false,
+                };
+                let key = if sidechain {
+                    let source = track_id(self, &row["sidechainSource"]);
+                    let slot = row["sidechainPart"]
                         .as_u64()
-                        .and_then(|part| u8::try_from(part).ok()),
-                    tap_pre: row["sidechainTapPre"].as_bool().unwrap_or(false),
-                    gain: row["sidechainGain"].as_f64(),
-                });
+                        .map(u8::try_from)
+                        .transpose()
+                        .map_err(|_| SessionError::InvalidEdit("invalid sidechain part"))?;
+                    Some(Sidechain {
+                        source,
+                        part: SourcePart::capture(self, source, slot, budget)?,
+                        retired_part: row["sidechainPart"] == -2,
+                        tap_pre: row["sidechainTapPre"].as_bool().unwrap_or(false),
+                        gain: row["sidechainGain"].as_f64(),
+                    })
+                } else {
+                    None
+                };
                 let cc = pos.kind == DeviceKind::Midi
                     && row["ccDestDevice"]
                         .as_i64()
                         .is_some_and(|target| target != -2)
                     && row["ccDestParam"].as_u64().is_some();
-                (pos.kind, child, key, cc)
+                let track_row = if row.is_null() {
+                    json!({})
+                } else {
+                    row.clone()
+                };
+                (pos.kind, child, Some(track_row), key, cc)
             }
             DeviceClipboardSource::Rack {
                 rack,
@@ -178,19 +341,32 @@ impl ProjectSession {
                 .clone();
                 let bus = &manifest["tracks"][pos.track];
                 let key = if kind == DeviceKind::Audio {
-                    let mut routes = links::nested_sidechains(bus)?.into_iter().filter(|route| {
-                        route.host == host && route.chain == chain && route.slot == slot as i32
-                    });
+                    let mut routes = items(&bus["nestedSidechains"])
+                        .iter()
+                        .zip(links::nested_sidechains(bus)?)
+                        .filter(|(_, route)| {
+                            route.host == host && route.chain == chain && route.slot == slot as i32
+                        });
                     let key = routes.next();
                     if routes.next().is_some() {
                         return Err(SessionError::InvalidEdit("ambiguous rack child sidechain"));
                     }
-                    key.map(|route| Sidechain {
-                        source: route.source.and_then(|index| self.track_id(index)),
-                        part: route.part.and_then(|part| u8::try_from(part).ok()),
-                        tap_pre: route.tap_pre,
-                        gain: Some(f64::from(route.gain_db)),
+                    key.map(|(row, route)| {
+                        let source = route.source.and_then(|index| self.track_id(index));
+                        let slot = route
+                            .part
+                            .map(u8::try_from)
+                            .transpose()
+                            .map_err(|_| SessionError::InvalidEdit("invalid sidechain part"))?;
+                        Ok::<_, SessionError>(Sidechain {
+                            source,
+                            part: SourcePart::capture(self, source, slot, budget)?,
+                            retired_part: row["part"] == -2,
+                            tap_pre: route.tap_pre,
+                            gain: Some(f64::from(route.gain_db)),
+                        })
                     })
+                    .transpose()?
                 } else {
                     None
                 };
@@ -198,17 +374,76 @@ impl ProjectSession {
                     && links::nested_cc_routes(bus)?.iter().any(|route| {
                         route.host == host && route.chain == chain && route.index == slot
                     });
-                (kind, child, key, cc)
+                (kind, child, None, key, cc)
             }
         };
         Ok(DeviceSnapshot(Arc::new(Snapshot {
             generation: self.stamp().generation,
             kind,
             child,
+            track_row,
             key,
+            rack_keys,
             cc,
         })))
     }
+}
+
+fn instrument_rack_host(host: i64) -> bool {
+    host == -1 || host <= i64::from(DRUM_BASE)
+}
+
+fn capture_rack_sidechains(
+    session: &ProjectSession,
+    bus: &Value,
+    mut root: RackState,
+    budget: &mut ClipboardBudget,
+) -> Result<Vec<RackSidechain>, SessionError> {
+    let invalid = || SessionError::InvalidEdit("invalid rack clipboard sidechain");
+    let mut addresses = BTreeSet::new();
+    items(&bus["nestedSidechains"])
+        .iter()
+        .zip(links::nested_sidechains(bus)?)
+        .filter(|(_, route)| instrument_rack_host(i64::from(route.host)))
+        .map(|(row, route)| {
+            let rack = if route.host == -1 {
+                &mut root
+            } else {
+                let outer = (i64::from(DRUM_BASE) - i64::from(route.host)) as usize;
+                nested_drum(&mut root, outer)?
+            };
+            let chain = rack.chains.get(route.chain).ok_or_else(invalid)?;
+            let accepts = if route.slot == -1 {
+                route.host == -1 && chain.instrument.kind == 11
+            } else {
+                chain.effects.get(route.slot as usize).is_some_and(|child| {
+                    DeviceKind::builtin_sidechain(child.kind)
+                        && (route.part.is_none()
+                            || DeviceKind::builtin_sidechain_part(child.kind, |index| {
+                                child.params.get(index).copied()
+                            }))
+                })
+            };
+            if !accepts || !addresses.insert((route.host, route.chain, route.slot)) {
+                return Err(invalid());
+            }
+            let source = route
+                .source
+                .map(|index| session.track_id(index).ok_or_else(invalid))
+                .transpose()?;
+            let part = route
+                .part
+                .map(|part| u8::try_from(part).map_err(|_| invalid()))
+                .transpose()?;
+            serde_json::to_writer(&mut *budget, row)
+                .map_err(|_| SessionError::InvalidEdit("device clipboard is too large"))?;
+            Ok(RackSidechain {
+                row: row.clone(),
+                source,
+                part: SourcePart::capture(session, source, part, budget)?,
+            })
+        })
+        .collect()
 }
 
 fn track_id(session: &ProjectSession, index: &Value) -> Option<TrackId> {
@@ -221,12 +456,14 @@ fn supported(kind: DeviceKind, builtin: i32) -> bool {
     match kind {
         DeviceKind::Audio => !matches!(builtin, 5 | 28) && kind.supports_builtin_effect(builtin),
         DeviceKind::Midi => builtin != 6 && kind.supports_builtin_effect(builtin),
-        DeviceKind::Instrument => false,
+        DeviceKind::Instrument => {
+            u32::try_from(builtin).is_ok_and(DeviceKind::supports_builtin_instrument)
+        }
     }
 }
 
 fn unsupported() -> SessionError {
-    SessionError::InvalidEdit("clipboard supports built-in audio and MIDI inserts")
+    SessionError::InvalidEdit("device is unsupported by the clipboard")
 }
 
 pub(super) fn paste(
@@ -285,8 +522,9 @@ fn paste_track(
 ) -> Result<(), SessionError> {
     let track = edit.track_index(track)?;
     let count = edit.ids.0[track].devices(clip.kind).len();
-    if index > count
-        || (clip.kind == DeviceKind::Midi && edit.manifest["tracks"][track]["type"] != 1)
+    if (clip.kind == DeviceKind::Instrument && index != 0)
+        || index > count
+        || (clip.kind != DeviceKind::Audio && edit.manifest["tracks"][track]["type"] != 1)
     {
         return Err(SessionError::InvalidEdit(
             "incompatible device clipboard destination",
@@ -298,17 +536,36 @@ fn paste_track(
     } else {
         "kind"
     };
-    let mut row = json!({(key): child.kind, "params": child.params, "bypassed": child.bypassed});
+    let mut row = clip.track_row.clone().unwrap_or_else(
+        || json!({(key): child.kind, "params": child.params, "bypassed": child.bypassed}),
+    );
+    let fields = crate::edit::object(&mut row, "device")?;
+    fields.insert(key.into(), json!(child.kind));
+    for field in [
+        "state",
+        "preview",
+        "sidechainSource",
+        "sidechainPart",
+        "ccDestDevice",
+        "ccDestParam",
+        "ccDestChain",
+        "ccDestSlot",
+    ] {
+        fields.remove(field);
+    }
     if let Some(key) = &clip.key {
-        let source = key
-            .source
-            .and_then(|id| edit.track_index(id).ok())
-            .filter(|&source| source != track);
-        if let Some(source) = source {
+        let source = key.source.and_then(|id| edit.track_index(id).ok());
+        let part = key
+            .part
+            .as_ref()
+            .map(|part| part.resolve(edit, source))
+            .transpose()?;
+        if let Some(source) = source.filter(|&source| source != track) {
             row["sidechainSource"] = json!(source);
-            if let Some(part) = key.part {
-                validate_sidechain_part(edit, Some(source), part)?;
+            if let Some(part) = part {
                 row["sidechainPart"] = json!(part);
+            } else if key.retired_part {
+                row["sidechainPart"] = json!(-2);
             }
         }
         row["sidechainTapPre"] = json!(key.tap_pre);
@@ -317,7 +574,7 @@ fn paste_track(
         }
     }
     if clip.kind == DeviceKind::Midi {
-        row["params"] = json!(ndms_midi_effects::parameter_values(&row)?);
+        row["params"] = json!(child.params);
     }
     for (field, bytes) in [
         ("state", child.payload.bytes().ok_or_else(unsupported)?),
@@ -327,15 +584,18 @@ fn paste_track(
             row[field] = json!(edit.stage_tracked_state(bytes)?);
         }
     }
+    let source = row["sidechainSource"]
+        .as_u64()
+        .map(|source| source as usize);
+    if clip.kind == DeviceKind::Instrument {
+        return replace_instrument(edit, track, row, source, &clip.rack_keys);
+    }
     if index < count {
         let map: Vec<_> = (0..count)
             .map(|old| Some(old + usize::from(old >= index)))
             .collect();
         remap(edit, track, clip.kind, &map)?;
     }
-    let source = row["sidechainSource"]
-        .as_u64()
-        .map(|source| source as usize);
     list(&mut edit.manifest["tracks"][track], field(clip.kind))?.insert(index, row);
     edit.ids.0[track]
         .device_chain_mut(clip.kind)
@@ -345,4 +605,532 @@ fn paste_track(
         edit.validate_audio_routes = true;
     }
     Ok(())
+}
+
+fn replace_instrument(
+    edit: &mut Candidate<'_>,
+    track: usize,
+    row: Value,
+    mut source: Option<usize>,
+    rack_keys: &[RackSidechain],
+) -> Result<(), SessionError> {
+    validate_builtin_instrument_replacement(edit, track)?;
+    let keys = rack_keys
+        .iter()
+        .map(|key| {
+            let mut row = key.row.clone();
+            if let Some(id) = key.source {
+                let resolved = edit.track_index(id)?;
+                if resolved == track {
+                    return Err(SessionError::InvalidEdit(
+                        "rack sidechain needs a different track",
+                    ));
+                }
+                if let Some(part) = &key.part {
+                    row["part"] = json!(part.resolve(edit, Some(resolved))?);
+                }
+                row["source"] = json!(resolved);
+                source = source.or(Some(resolved));
+            }
+            Ok(row)
+        })
+        .collect::<Result<Vec<_>, SessionError>>()?;
+    if items(&edit.manifest["tracks"][track]["automation"])
+        .iter()
+        .any(|lane| {
+            lane["chain"].as_u64().is_some() && super::automation_targets_instrument_slot(lane)
+        })
+    {
+        return Err(SessionError::InvalidEdit(
+            "target rack has automated children",
+        ));
+    }
+    midi_learn::take_device_rows(
+        edit,
+        DevicePosition {
+            track,
+            kind: DeviceKind::Instrument,
+            index: 0,
+        },
+    )?;
+    replace_instrument_row(&mut edit.manifest, track, row)?;
+    let bus = &mut edit.manifest["tracks"][track];
+    if !keys.is_empty() || !bus["nestedSidechains"].is_null() {
+        let routes = list(bus, "nestedSidechains")?;
+        routes.retain(|row| !row["host"].as_i64().is_some_and(instrument_rack_host));
+        routes.extend(keys);
+    }
+    validate_sidechain_capacity(edit, source)?;
+    edit.ids.0[track].instrument = Some(DeviceId::new());
+    edit.validate_audio_routes = true;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Command;
+
+    #[test]
+    fn f0463_clipboard_payload_budget_checks_binary_state_and_totals() {
+        let (document, reference) = ndms_project::ProjectDocument::new()
+            .with_plugin_state(&[1; 64])
+            .unwrap();
+        let source = json!({"kind":0,"state":reference});
+        let session = ProjectSession::new(
+            document
+                .with_manifest(json!({
+                    "formatVersion":39,
+                    "tracks":[
+                        {"type":1,"instrument":source},
+                        {"type":1,"instrument":source}
+                    ]
+                }))
+                .unwrap(),
+        );
+        let device = |index| {
+            let track = session.track_id(index).unwrap();
+            DeviceClipboardSource::Track(
+                session.device_id(track, DeviceKind::Instrument, 0).unwrap(),
+            )
+        };
+        let row_bytes = serde_json::to_vec(&source).unwrap().len() as u64;
+        assert!(
+            session
+                .snapshot_with_budget(device(0), &mut ClipboardBudget(row_bytes + 63))
+                .is_err()
+        );
+        let mut budget = ClipboardBudget(2 * row_bytes + 127);
+        assert!(session.snapshot_with_budget(device(0), &mut budget).is_ok());
+        assert!(
+            session
+                .snapshot_with_budget(device(1), &mut budget)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn f0463_invalid_destination_rolls_back_the_whole_paste() {
+        let mut session = ProjectSession::new(
+            ndms_project::ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion":39,
+                    "tracks":[
+                        {"type":1,"instrument":{"kind":0,"bypassed":true},"devices":[{"builtinKind":4}]},
+                        {"type":0},
+                        {"type":1,"instrument":{"kind":-2}}
+                    ]
+                }))
+                .unwrap(),
+        );
+        let source = session.track_id(0).unwrap();
+        let target = session.track_id(1).unwrap();
+        let empty = session.track_id(2).unwrap();
+        let instrument = session
+            .device_id(source, DeviceKind::Instrument, 0)
+            .unwrap();
+        let audio = session.device_id(source, DeviceKind::Audio, 0).unwrap();
+        let snapshots = session.snapshot_track_devices([audio, instrument]).unwrap();
+        let paste = |track, snapshot| Command::PasteDeviceClipboard {
+            destination: DeviceClipboardDestination::Track { track, index: 0 },
+            snapshot,
+        };
+        session
+            .apply(
+                session.stamp(),
+                &[Command::RemoveDevice { device: instrument }],
+            )
+            .unwrap();
+        let stamp = session.stamp();
+        let before = session.document().manifest().clone();
+        assert!(
+            session
+                .apply(
+                    stamp,
+                    &[
+                        paste(target, snapshots[0].clone()),
+                        paste(target, snapshots[1].clone()),
+                    ]
+                )
+                .is_err()
+        );
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &before);
+        session
+            .apply(stamp, &[paste(empty, snapshots[1].clone())])
+            .unwrap();
+        let instrument = &session.document().manifest()["tracks"][2]["instrument"];
+        assert_eq!(instrument["kind"], 0);
+        assert_eq!(instrument["bypassed"], true);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+    }
+
+    fn paste_instrument(track: TrackId, snapshot: DeviceSnapshot) -> Command {
+        Command::PasteDeviceClipboard {
+            destination: DeviceClipboardDestination::Track { track, index: 0 },
+            snapshot,
+        }
+    }
+
+    #[test]
+    fn f0463_rack_clipboard_restores_child_sidechains_after_source_track_reorder() {
+        let chain = || ndms_racks::Chain {
+            effects: vec![Child {
+                kind: 1,
+                ..Child::default()
+            }],
+            ..Default::default()
+        };
+        let mut drum = RackState::empty(RackKind::Drum);
+        drum.chains.push(chain());
+        let mut root = RackState::empty(RackKind::Instrument);
+        let mut outer = chain();
+        outer.instrument = Child {
+            kind: 4,
+            payload: Payload::Rack(Box::new(drum)),
+            ..Child::default()
+        };
+        root.chains.push(outer);
+        let (document, reference) = ndms_project::ProjectDocument::new()
+            .with_plugin_state(&root.encode().unwrap())
+            .unwrap();
+        let mut session = ProjectSession::new(
+            document
+                .with_manifest(json!({
+                    "formatVersion":39,
+                    "tracks":[
+                        {"type":1,"instrument":{"kind":3,"state":reference},
+                         "nestedSidechains":[{"host":-1,"chain":0,"slot":0,"source":1,"gainDb":3.0},
+                             {"host":-100000,"chain":0,"slot":0,"source":1,"tapPre":true}]},
+                        {"type":1,"instrument":{"kind":0}},
+                        {"type":1,"instrument":{"kind":0}}
+                    ]
+                }))
+                .unwrap(),
+        );
+        let rack = session
+            .device_id(session.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+            .unwrap();
+        let key = session.track_id(1).unwrap();
+        let target = session.track_id(2).unwrap();
+        let snapshot = session
+            .snapshot_device(DeviceClipboardSource::Track(rack))
+            .unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[Command::MoveTrack {
+                    track: key,
+                    index: 0,
+                }],
+            )
+            .unwrap();
+
+        let stamp = session.stamp();
+        let before = session.document().manifest().clone();
+        assert!(
+            session
+                .apply(stamp, &[paste_instrument(key, snapshot.clone())])
+                .is_err()
+        );
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &before);
+
+        session
+            .apply(stamp, &[paste_instrument(target, snapshot)])
+            .unwrap();
+        let target = session.track_index(target).unwrap();
+        let key = session.track_index(key).unwrap();
+        assert_eq!(key, 0);
+        assert_eq!(
+            session.document().manifest()["tracks"][target]["nestedSidechains"],
+            json!([
+                {"host":-1,"chain":0,"slot":0,"source":key,"gainDb":3.0},
+                {"host":-100000,"chain":0,"slot":0,"source":key,"tapPre":true}
+            ])
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+    }
+
+    #[test]
+    fn f0463_flux_clipboard_rejects_a_seventeenth_sidechain_key() {
+        let mut tracks = vec![
+            json!({"type":1,"instrument":{"kind":11,"sidechainSource":1}}),
+            json!({"type":0}),
+            json!({"type":1,"instrument":{"kind":0}}),
+        ];
+        tracks.extend((3..19).map(|_| json!({"type":0})));
+        let mut effects: Vec<_> = (3..18)
+            .map(|source| json!({"builtinKind":1,"sidechainSource":source}))
+            .collect();
+        effects.push(json!({"builtinKind":1}));
+        tracks.push(json!({"type":0,"devices":effects}));
+        let mut session = ProjectSession::new(
+            ndms_project::ProjectDocument::new()
+                .with_manifest(json!({"formatVersion":39,"tracks":tracks}))
+                .unwrap(),
+        );
+        let flux = session
+            .device_id(session.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+            .unwrap();
+        let target = session.track_id(2).unwrap();
+        let device = session
+            .device_id(session.track_id(19).unwrap(), DeviceKind::Audio, 15)
+            .unwrap();
+        let snapshot = session
+            .snapshot_device(DeviceClipboardSource::Track(flux))
+            .unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[
+                    Command::SetInstrumentSidechain {
+                        device: flux,
+                        source: None,
+                        part: None,
+                    },
+                    Command::SetDeviceSidechain {
+                        device,
+                        source: session.track_id(18),
+                    },
+                ],
+            )
+            .unwrap();
+        let stamp = session.stamp();
+        let before = session.document().manifest().clone();
+        let paste = paste_instrument(target, snapshot);
+        assert_eq!(super::super::sidechain_keys(&before).len(), 16);
+        assert!(matches!(
+            session.apply(stamp, std::slice::from_ref(&paste)),
+            Err(SessionError::InvalidEdit(
+                "all sixteen sidechain routes are in use"
+            ))
+        ));
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &before);
+        session
+            .apply(
+                stamp,
+                &[Command::SetDeviceSidechain {
+                    device,
+                    source: None,
+                }],
+            )
+            .unwrap();
+        let before = session.document().manifest().clone();
+        session.apply(session.stamp(), &[paste]).unwrap();
+        assert_eq!(
+            session.document().manifest()["tracks"][2]["instrument"]["sidechainSource"],
+            1
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+    }
+
+    #[test]
+    fn f0463_flux_clipboard_keeps_a_retired_part_silent() {
+        let mut rack = RackState::empty(RackKind::Drum);
+        rack.chains.push(ndms_racks::Chain::default());
+        let (document, reference) = ndms_project::ProjectDocument::new()
+            .with_plugin_state(&rack.encode().unwrap())
+            .unwrap();
+        let mut session = ProjectSession::new(document.with_manifest(json!({
+            "formatVersion":39,
+            "tracks":[{"type":1,"instrument":{"kind":11,"sidechainSource":1,"sidechainPart":0}},
+                {"type":1,"instrument":{"kind":4,"state":reference}},
+                {"type":1,"instrument":{"kind":0}}]
+        })).unwrap());
+        let flux = session
+            .device_id(session.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+            .unwrap();
+        let key = session.track_id(1).unwrap();
+        let target = session.track_id(2).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[Command::ReplaceBuiltinInstrument {
+                    track: key,
+                    kind: 0,
+                }],
+            )
+            .unwrap();
+        let before = session.document().manifest().clone();
+        assert_eq!(before["tracks"][0]["instrument"]["sidechainPart"], -2);
+        let snapshot = session
+            .snapshot_device(DeviceClipboardSource::Track(flux))
+            .unwrap();
+        session
+            .apply(session.stamp(), &[paste_instrument(target, snapshot)])
+            .unwrap();
+        let pasted = &session.document().manifest()["tracks"][2]["instrument"];
+        assert_eq!(pasted["sidechainSource"], 1);
+        assert_eq!(pasted["sidechainPart"], -2);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+    }
+
+    #[test]
+    fn f0463_clipboard_cannot_replace_a_rack_with_an_outgoing_arp_route() {
+        let mut rack = RackState::empty(RackKind::Instrument);
+        rack.chains.push(ndms_racks::Chain {
+            midi: vec![Child {
+                kind: 0,
+                ..Child::default()
+            }],
+            ..Default::default()
+        });
+        let (document, reference) = ndms_project::ProjectDocument::new()
+            .with_plugin_state(&rack.encode().unwrap())
+            .unwrap();
+        let mut session = ProjectSession::new(document.with_manifest(json!({
+            "formatVersion":39,
+            "tracks":[{"type":1,"instrument":{"kind":0}},
+                {"type":1,"instrument":{"kind":3,"state":reference},"devices":[{"builtinKind":4}],
+                 "nestedCcRoutes":[{"host":-1,"chain":0,"index":0,"destDevice":0,"param":0}]}]
+        })).unwrap());
+        let synth = session
+            .device_id(session.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+            .unwrap();
+        let target = session.track_id(1).unwrap();
+        let snapshot = session
+            .snapshot_device(DeviceClipboardSource::Track(synth))
+            .unwrap();
+        let stamp = session.stamp();
+        let before = session.document().manifest().clone();
+        assert!(matches!(
+            session.apply(stamp, &[paste_instrument(target, snapshot)]),
+            Err(SessionError::InvalidEdit(
+                "instrument rack has routed children"
+            ))
+        ));
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &before);
+        assert!(!session.can_undo());
+    }
+
+    #[test]
+    fn f0463_clipboard_blocks_stale_rack_parts_even_with_identical_chain_state() {
+        let mut key_rack = RackState::empty(RackKind::Drum);
+        key_rack.chains.resize(2, ndms_racks::Chain::default());
+        let mut listener_rack = RackState::empty(RackKind::Instrument);
+        listener_rack.chains.push(ndms_racks::Chain {
+            effects: vec![Child {
+                kind: 1,
+                ..Child::default()
+            }],
+            ..Default::default()
+        });
+        let (document, key_state) = ndms_project::ProjectDocument::new()
+            .with_plugin_state(&key_rack.encode().unwrap())
+            .unwrap();
+        let (document, listener_state) = document
+            .with_plugin_state(&listener_rack.encode().unwrap())
+            .unwrap();
+        let mut session = ProjectSession::new(
+            document
+                .with_manifest(json!({
+                    "formatVersion":39,
+                    "tracks":[
+                        {"type":1,"instrument":{"kind":11,"sidechainSource":2,"sidechainPart":0}},
+                        {"type":1,"instrument":{"kind":3,"state":listener_state},
+                         "nestedSidechains":[{"host":-1,"chain":0,"slot":0,"source":2,"part":0}]},
+                        {"type":1,"instrument":{"kind":4,"state":key_state}},
+                        {"type":1,"instrument":{"kind":0}}
+                    ]
+                }))
+                .unwrap(),
+        );
+        let [flux, listener, key, target] =
+            [0, 1, 2, 3].map(|index| session.track_id(index).unwrap());
+        let source_device = |track| session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let key_device = source_device(key);
+        let snapshots = session
+            .snapshot_track_devices([source_device(flux), source_device(listener)])
+            .unwrap();
+        let key_snapshot = session
+            .snapshot_device(DeviceClipboardSource::Track(key_device))
+            .unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[Command::MoveTrack {
+                    track: key,
+                    index: 0,
+                }],
+            )
+            .unwrap();
+        let key_row = session.track_index(key).unwrap();
+        let flux_row = session.track_index(flux).unwrap();
+        let listener_row = session.track_index(listener).unwrap();
+        let target_row = session.track_index(target).unwrap();
+
+        for (snapshot, path) in snapshots.iter().zip(["instrument", "nestedSidechains"]) {
+            session
+                .apply(
+                    session.stamp(),
+                    &[paste_instrument(target, snapshot.clone())],
+                )
+                .unwrap();
+            let pasted = &session.document().manifest()["tracks"][target_row][path];
+            if path == "instrument" {
+                assert_eq!(pasted["sidechainSource"], key_row);
+                assert_eq!(pasted["sidechainPart"], 0);
+            } else {
+                assert_eq!(pasted[0]["source"], key_row);
+                assert_eq!(pasted[0]["part"], 0);
+            }
+            session.undo(session.stamp()).unwrap();
+        }
+
+        let rejects_old_parts = |session: &mut ProjectSession| {
+            let stamp = session.stamp();
+            let before = session.document().manifest().clone();
+            for snapshot in &snapshots {
+                assert!(matches!(
+                    session.apply(stamp, &[paste_instrument(target, snapshot.clone())]),
+                    Err(SessionError::InvalidEdit(
+                        "copied sidechain part has changed"
+                    ))
+                ));
+                assert_eq!(session.stamp(), stamp);
+                assert_eq!(session.document().manifest(), &before);
+            }
+        };
+
+        session
+            .apply(
+                session.stamp(),
+                &[Command::MoveRackChain {
+                    rack: key_device,
+                    chain: 0,
+                    index: 1,
+                }],
+            )
+            .unwrap();
+        let tracks = &session.document().manifest()["tracks"];
+        assert_eq!(
+            session.device_id(key, DeviceKind::Instrument, 0),
+            Some(key_device)
+        );
+        assert_eq!(tracks[key_row]["instrument"]["state"], key_state);
+        assert_eq!(tracks[flux_row]["instrument"]["sidechainPart"], 1);
+        assert_eq!(tracks[listener_row]["nestedSidechains"][0]["part"], 1);
+        rejects_old_parts(&mut session);
+        session.undo(session.stamp()).unwrap();
+
+        session
+            .apply(session.stamp(), &[paste_instrument(key, key_snapshot)])
+            .unwrap();
+        let tracks = &session.document().manifest()["tracks"];
+        assert_ne!(
+            session.device_id(key, DeviceKind::Instrument, 0),
+            Some(key_device)
+        );
+        assert_eq!(tracks[key_row]["instrument"]["state"], key_state);
+        assert_eq!(tracks[flux_row]["instrument"]["sidechainPart"], -2);
+        assert_eq!(tracks[listener_row]["nestedSidechains"][0]["part"], -2);
+        rejects_old_parts(&mut session);
+    }
 }

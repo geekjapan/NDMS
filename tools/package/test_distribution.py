@@ -40,7 +40,7 @@ class DistributionTest(unittest.TestCase):
             self.write(name, name.encode())
         self.write("packaging/cargo-notices/index.json", b"[]")
         self.write("crates/mcp/src/tools/skills/catalog.rs", b'[skill!("genre/example"), skill!("genre/missing")]')
-        self.write("crates/mcp/resources/skills/genre/example.md", b"Bundled documentation fixture.")
+        self.write("crates/mcp/resources/skills/genre/example.md", b"Bundled documentation fixture.\n")
         self.write("crates/mcp/resources/skills/genre/missing.md", b"Documentation absent from this binary.")
         self.write("crates/mcp/resources/skills/aliases.json", b'{"fixture":true}')
 
@@ -79,7 +79,7 @@ class DistributionTest(unittest.TestCase):
         for name in file_names(self.kind):
             (binaries / name).write_bytes(b"synthetic executable")
         (binaries / "ndms-desktop").write_bytes(
-            b'synthetic executable | Bundled font fixture | Bundled documentation fixture. | {"fixture":true}'
+            b'synthetic executable | Bundled font fixture | Bundled documentation fixture.\n | {"fixture":true}'
         )
         stage_package(self.target, binaries, self.stage)
 
@@ -117,6 +117,99 @@ class DistributionTest(unittest.TestCase):
         self.assertEqual(report["unresolved"]["cargo_notices_missing"], ["missing 1.0.0"])
         self.assertEqual(report["unresolved"]["bundled_skill_assets_absent_from_desktop"], ["genre/missing.md"])
         self.assertIn("published_update_destination", report["unresolved"]["distribution_evidence_missing"])
+
+    def build_source_stage(self):
+        import os
+        from native import command
+        from source_build import compile_source
+
+        def build(*args, **kwargs):
+            if args[:2] != ("cargo", "build"):
+                return command(*args, **kwargs)
+            # Exercise real Git export and staging, with fixture executables for the foreign target.
+            self.assertEqual((kwargs["cwd"] / "Cargo.lock").read_bytes(), b"Cargo.lock")
+            self.assertFalse((kwargs["cwd"] / "ignored-local-data").exists())
+            self.assertIn("--offline", args)
+            self.assertIn("--locked", args)
+            self.assertEqual(Path(args[-1]), work / "target")
+            self.assertEqual(kwargs["env"]["RUSTC"], str(compiler))
+            self.assertEqual(kwargs["env"]["CARGO_BUILD_BUILD_DIR"], str(work / "target"))
+            binaries = Path(args[-1]) / self.target / "release"
+            binaries.mkdir(parents=True)
+            for name in file_names(self.kind):
+                (binaries / name).write_bytes((self.root / "binaries" / name).read_bytes())
+
+        compiler = Path(sys.executable).absolute()
+        def version(tool, *args, **kwargs):
+            return "rustc fixture" if tool == str(compiler) else native_text(tool, *args, **kwargs)
+
+        work = self.root / "assembly"
+        work.mkdir()
+        self.write("ignored-local-data", b"do not distribute")
+        with (
+            patch("source_build.command", side_effect=build),
+            patch("source_build.text", side_effect=version),
+            patch.dict(os.environ, {"CARGO_TARGET_DIR": str(self.root / "target"), "RUSTC": str(compiler)}),
+        ):
+            binaries, archive, record = compile_source(self.repo, self.target, work, file_names(self.kind))
+        self.stage = self.root / "source-stage" / "NDMS.AppDir"
+        _, self.resources = layout(self.stage, self.kind)
+        self.manifest = self.resources / MANIFEST
+        stage_package(self.target, binaries, self.stage, source_build=(archive, record))
+
+    def test_archive_and_local_build_are_checked_separately_from_publication(self):
+        self.build_source_stage()
+        code, stdout, stderr = self.check()
+        self.assertEqual((code, stderr), (2, ""))
+        report = json.loads(stdout)
+        self.assertEqual(report["unresolved"]["distribution_evidence_missing"],
+                         ["published_update_destination", "corresponding_source_delivery"])
+        self.assertNotIn("unclassified_resources", report["unresolved"])
+        build = report["source_checkout"]["binary_build_source"]
+        self.assertEqual(build["rustc"], "rustc fixture")
+        self.assertGreater(build["source_files"], 10)
+        self.assertEqual(set(build["executables"]), set(file_names(self.kind)))
+        desktop = layout(self.stage, self.kind)[0] / "ndms-desktop"
+        desktop.write_bytes(b"different build")
+        document = json.loads(self.manifest.read_bytes())
+        document["files"] = file_inventory(self.stage, self.manifest)
+        self.manifest.write_text(json.dumps(document))
+        code, _, stderr = self.check()
+        self.assertEqual(code, 1)
+        self.assertIn("differs from the recorded local Cargo build", stderr)
+
+    def test_archived_skills_are_verified_before_checkout_newline_conversion(self):
+        subprocess.run(["git", "config", "--local", "core.autocrlf", "true"], cwd=self.repo, check=True)
+        path = "crates/mcp/resources/skills/genre/example.md"
+        self.write(path, b"Bundled documentation fixture.\r\n")
+        subprocess.run(["git", "add", "--", path], cwd=self.repo, check=True)
+        self.build_source_stage()
+        code, stdout, stderr = self.check()
+        self.assertEqual((code, stderr), (2, ""))
+        self.assertEqual(json.loads(stdout)["unresolved"]["bundled_skill_assets_absent_from_desktop"],
+                         ["genre/missing.md"])
+
+    def test_rejects_archive_of_other_revision_even_with_updated_manifest_hashes(self):
+        import tarfile
+        from source_build import ARCHIVE
+        self.build_source_stage()
+        archive = self.resources / ARCHIVE
+        with tarfile.open(archive, "w:gz") as changed:
+            item = tarfile.TarInfo("Cargo.lock")
+            item.size = len(b"Cargo.lock")
+            changed.addfile(item, io.BytesIO(b"cargo.lock"))
+        document = json.loads(self.manifest.read_bytes())
+        document["source"]["binary_build_source"]["archive_sha256"] = sha256(archive)
+        document["files"] = file_inventory(self.stage, self.manifest)
+        self.manifest.write_text(json.dumps(document))
+        code, _, stderr = self.check()
+        self.assertEqual(code, 1)
+        self.assertIn("Source entry differs from Git: Cargo.lock", stderr)
+
+    def test_dirty_checkout_cannot_claim_a_source_build(self):
+        self.write("Cargo.lock", b"working copy changed")
+        with self.assertRaisesRegex(ValueError, "Commit local source changes"):
+            self.build_source_stage()
 
     def test_rejects_notice_with_recomputed_manifest_checksums(self):
         notice = self.resources / "notices/fonts-1.0.0/LICENSE"

@@ -1163,3 +1163,245 @@ fn f1666_palette_inserts_approved_binary_instruments_bypassed() {
         );
     }
 }
+
+#[test]
+fn audio_envelope_palette_and_remapped_shortcut_obey_editor_context_and_undo() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    let initial = json!([
+        {"beat": 0.0, "value": 0.2, "curve": 0.4},
+        {"beat": 1.0, "value": 0.35, "curve": -0.6},
+        {"beat": 4.0, "value": 0.8, "curve": 0.0}
+    ]);
+    let doc = ndms_project::ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39, "transport": {"bpm":120},
+            "tracks": [
+                {"type": 0, "audioClips": [{"sample": "synthetic.wav", "lengthFrames": 96_000,
+                    "volumeEnvelope": initial,
+                    "panEnvelope": [{"beat": 0.0, "value": 0.5}],
+                    "adsr": {"attack": 0.2}}]},
+                {"type": 1, "midiClips": [{"startBeat": 0, "lengthBeats": 4,
+                    "notes": [{"pitch": 64, "start": 0.0, "length": 1.0}]}]}
+            ]
+        }))
+        .unwrap();
+    let mut ws = Workspace::new(doc, &ctx, false);
+    ws.assets.waveforms.insert(
+        "synthetic.wav".into(),
+        Ok(std::sync::Arc::new(crate::song::Waveform::from_audio(
+            ndms_media::Audio {
+                sample_rate: 48_000,
+                frames: vec![[0.2; 2]; 96_000],
+            },
+        ))),
+    );
+    ws.song = crate::song::Song::read(&ws.session, &ws.assets);
+    let audio_track = ws.session.track_id(0).unwrap();
+    let midi_track = ws.session.track_id(1).unwrap();
+    ws.arrangement.selection = Some(crate::arrangement::Selection {
+        track: audio_track,
+        clip: Some(0),
+    });
+    app.workspace = Some(ws);
+    app.editor_visible = true;
+    let chord = egui::KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::ALT, Key::R);
+    app.settings.current = serde_json::from_value(json!({
+        "shortcuts": {"envelope.reverseTime": chord}
+    }))
+    .unwrap();
+
+    let (nodes, _) = frame(&mut app, &ctx, vec![]);
+    let envelope = nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("Envelope"))
+        .unwrap()
+        .0;
+    let request = |action, target| {
+        egui::Event::AccessKitActionRequest(ActionRequest {
+            action,
+            target,
+            data: None,
+        })
+    };
+    frame(&mut app, &ctx, vec![request(AccessAction::Click, envelope)]);
+
+    let result = |nodes: &[(NodeId, Node)], caption: &str| {
+        nodes
+            .iter()
+            .find(|(_, node)| node.label().is_some_and(|label| label.starts_with(caption)))
+            .map(|(_, node)| node.is_disabled())
+            .unwrap_or_else(|| {
+                panic!(
+                    "Missing {caption}: {:?}",
+                    nodes
+                        .iter()
+                        .filter_map(|(_, node)| node.label())
+                        .collect::<Vec<_>>()
+                )
+            })
+    };
+    let select = "Select all envelope points   ·   Audio envelope";
+    let reverse = "Reverse envelope time   ·   Audio envelope";
+    let search = |app: &mut Desktop, text: &str| {
+        open(app, &ctx);
+        frame(app, &ctx, vec![egui::Event::Text(text.into())]).0
+    };
+    assert!(result(
+        &search(&mut app, "> reverse envelope time"),
+        reverse
+    ));
+    frame(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
+    assert!(!result(
+        &search(&mut app, "> select all envelope points"),
+        select
+    ));
+    let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert!(matches!(
+        actions.as_slice(),
+        [Action::AudioEnvelopeCommand(_, EnvelopeCommand::SelectAll)]
+    ));
+    actions
+        .into_iter()
+        .for_each(|action| app.dispatch(action, &ctx));
+    let (_, actions) = frame(&mut app, &ctx, vec![]);
+    assert!(actions.is_empty());
+    assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+
+    let (_, actions) = frame(
+        &mut app,
+        &ctx,
+        vec![key(chord.logical_key, chord.modifiers | Modifiers::SHIFT)],
+    );
+    assert!(actions.is_empty());
+    assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+
+    let (nodes, actions) = frame(
+        &mut app,
+        &ctx,
+        vec![key(chord.logical_key, chord.modifiers)],
+    );
+    assert!(
+        matches!(actions.as_slice(), [Action::PanelCommands(_, edits)] if edits.len() == 1),
+        "{:?}",
+        nodes
+            .iter()
+            .filter_map(|(_, n)| n.label())
+            .collect::<Vec<_>>()
+    );
+    actions
+        .into_iter()
+        .for_each(|action| app.dispatch(action, &ctx));
+    let manifest = |app: &Desktop| {
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()
+            .clone()
+    };
+    assert_eq!(
+        manifest(&app)["tracks"][0]["audioClips"][0]["volumeEnvelope"][0],
+        json!({"beat":0.0,"value":0.8,"curve":0.6})
+    );
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(
+        manifest(&app)["tracks"][0]["audioClips"][0]["volumeEnvelope"],
+        initial
+    );
+    assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+
+    let reset = "Reset all envelopes of the clip   ·   Audio envelope";
+    frame(&mut app, &ctx, vec![]);
+    assert!(
+        !node(
+            &search(&mut app, "> reset all envelopes of the clip"),
+            reset
+        )
+        .is_disabled()
+    );
+    let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+    actions
+        .into_iter()
+        .for_each(|action| app.dispatch(action, &ctx));
+    let (_, actions) = frame(&mut app, &ctx, vec![]);
+    assert!(matches!(actions.as_slice(), [Action::PanelCommands(_, edits)] if edits.len() == 3));
+    actions
+        .into_iter()
+        .for_each(|action| app.dispatch(action, &ctx));
+    let cleared = manifest(&app);
+    let clip = &cleared["tracks"][0]["audioClips"][0];
+    assert!(
+        ["volumeEnvelope", "panEnvelope", "adsr"]
+            .iter()
+            .all(|field| clip[*field].is_null())
+    );
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(
+        manifest(&app)["tracks"][0]["audioClips"][0]["volumeEnvelope"],
+        initial
+    );
+    assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+
+    let shapes = "Insert envelope shape…   ·   Audio envelope";
+    frame(&mut app, &ctx, vec![]);
+    assert!(!result(
+        &search(&mut app, "> insert envelope shape"),
+        shapes
+    ));
+    let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert!(matches!(
+        actions.as_slice(),
+        [Action::AudioEnvelopeCommand(
+            _,
+            EnvelopeCommand::InsertShape
+        )]
+    ));
+    actions
+        .into_iter()
+        .for_each(|action| app.dispatch(action, &ctx));
+    frame(&mut app, &ctx, vec![]);
+    let (nodes, actions) = frame(&mut app, &ctx, vec![]);
+    assert!(actions.is_empty());
+    node(&nodes, "Insert shape");
+    let waveform = nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Audio clip envelope"))
+        .unwrap()
+        .0;
+    let (nodes, actions) = frame(&mut app, &ctx, vec![request(AccessAction::Focus, waveform)]);
+    assert!(actions.is_empty());
+    node(&nodes, "Insert shape");
+    assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+
+    let cleanup = "Clean up envelope…   ·   Audio envelope";
+    assert!(!result(&search(&mut app, "> clean up envelope"), cleanup));
+    let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert!(matches!(
+        actions.as_slice(),
+        [Action::AudioEnvelopeCommand(_, EnvelopeCommand::CleanUp)]
+    ));
+    actions
+        .into_iter()
+        .for_each(|action| app.dispatch(action, &ctx));
+    frame(&mut app, &ctx, vec![]);
+    let (nodes, actions) = frame(&mut app, &ctx, vec![]);
+    assert!(actions.is_empty());
+    node(&nodes, "Apply clean up");
+
+    app.workspace.as_mut().unwrap().arrangement.selection = Some(crate::arrangement::Selection {
+        track: midi_track,
+        clip: Some(0),
+    });
+    let (_, actions) = frame(
+        &mut app,
+        &ctx,
+        vec![key(chord.logical_key, chord.modifiers)],
+    );
+    assert!(actions.is_empty());
+    assert!(result(
+        &search(&mut app, "> reverse envelope time"),
+        reverse
+    ));
+}

@@ -26,7 +26,7 @@ pub struct IntrinsicArg {
 
 #[derive(Clone, Copy, Debug)]
 pub struct SampleView<'a> {
-    /// Channel-major samples. Channel n starts at n times the frame count.
+    /// Public intrinsic calls expect channel-major PCM. Channel n starts at n times the frame count.
     pub data: &'a [f32],
     pub frames: usize,
     pub channels: usize,
@@ -50,7 +50,12 @@ impl Default for IntrinsicContext<'_> {
     }
 }
 
-type Kernel = fn(&[f64], &mut [f64], &mut [f64], &mut IntrinsicContext<'_>);
+struct KernelContext<'a, 'b> {
+    audio: &'a mut IntrinsicContext<'b>,
+    interleaved_samples: bool,
+}
+
+type Kernel = fn(&[f64], &mut [f64], &mut [f64], &mut KernelContext<'_, '_>);
 
 #[derive(Debug)]
 pub struct Intrinsic {
@@ -86,6 +91,17 @@ impl Intrinsic {
         state: &mut [f64],
         context: &mut IntrinsicContext<'_>,
     ) -> bool {
+        self.call_kernel(input, output, state, context, false)
+    }
+
+    pub(crate) fn call_kernel(
+        &self,
+        input: &[f64],
+        output: &mut [f64],
+        state: &mut [f64],
+        context: &mut IntrinsicContext<'_>,
+        interleaved_samples: bool,
+    ) -> bool {
         let (Some(kernel), Some(output), Some(state)) = (
             self.kernel,
             output.get_mut(..usize::from(self.outputs)),
@@ -99,7 +115,15 @@ impl Intrinsic {
         {
             return false;
         }
-        kernel(input, output, state, context);
+        kernel(
+            input,
+            output,
+            state,
+            &mut KernelContext {
+                audio: context,
+                interleaved_samples,
+            },
+        );
         true
     }
 }

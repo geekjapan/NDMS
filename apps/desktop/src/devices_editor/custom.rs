@@ -22,7 +22,6 @@ mod patch;
 pub(super) struct Inspector {
     request: Option<Action>,
     file_request: Option<(Stamp, Device, Asset)>,
-    imported_sample: Option<(Stamp, Command)>,
     current: Option<Selection>,
     mcp_draft: Option<(Device, Draft, String)>,
     faceplate: faceplate::Editor,
@@ -52,7 +51,7 @@ struct Selection {
 struct Draft {
     stamp: Stamp,
     source: String,
-    samples: Vec<(u8, Vec<u8>)>,
+    samples: Arc<[(u8, Vec<u8>)]>,
     patch_editor: patch::Editor,
     validation: Option<Result<(), String>>,
     submitted: bool,
@@ -99,7 +98,7 @@ impl Inspector {
             Draft {
                 stamp,
                 source: source.to_owned(),
-                samples: Vec::new(),
+                samples: Arc::default(),
                 patch_editor: patch::Editor::default(),
                 validation: None,
                 submitted: false,
@@ -116,8 +115,8 @@ impl Inspector {
                 .add_filter("Custom DSP", &["js", "notadevice"])
                 .pick_file(),
             Asset::Sample(_) => crate::chooser::FileDialog::new()
-                .set_title("Load a WAV into the custom instrument")
-                .add_filter("WAV", &["wav"])
+                .set_title("Load an instrument sample")
+                .add_filter("WAV, AIFF, FLAC and MP3", crate::browser::AUDIO_EXTENSIONS)
                 .pick_file(),
             Asset::Export => crate::files::choose_destination(
                 "Export custom device",
@@ -154,7 +153,7 @@ impl Inspector {
                         selection.draft = Some(Draft {
                             stamp,
                             source: file.source,
-                            samples: file.samples,
+                            samples: file.samples.into(),
                             patch_editor: patch::Editor::default(),
                             validation: None,
                             submitted: false,
@@ -165,36 +164,17 @@ impl Inspector {
                     }
                     Err(error) => selection.feedback = Some(Err(error)),
                 },
-                Asset::Sample(slot) => match crate::custom_devices::import::sample(&path) {
-                    Ok(wav) => {
-                        self.imported_sample = Some((
-                            stamp,
-                            Command::SetCustomDeviceSample {
-                                device: device.id,
-                                slot,
-                                wav: Some(wav),
-                            },
-                        ));
-                    }
-                    Err(error) => selection.feedback = Some(Err(error)),
-                },
+                Asset::Sample(slot) => {
+                    return Some(Action::LoadSample {
+                        stamp,
+                        device,
+                        slot,
+                        source: crate::browser::AudioDrop::File(path),
+                    });
+                }
             }
         }
         self.request.take()
-    }
-
-    pub(super) fn take_command(&mut self, session: Option<&ProjectSession>) -> Option<Command> {
-        let (stamp, command) = self.imported_sample.take()?;
-        if session.is_some_and(|session| session.stamp() == stamp) {
-            Some(command)
-        } else {
-            if let Some(selection) = &mut self.current {
-                selection.feedback = Some(Err(
-                    "The project changed before the sample could be added.".into(),
-                ));
-            }
-            None
-        }
     }
 
     pub(super) fn receive(&mut self, result: Result<Option<Notice>, String>) {
@@ -384,7 +364,7 @@ impl Inspector {
                     stamp,
                     source: review
                         .map_or_else(|| starter(kind).to_owned(), |review| review.source.clone()),
-                    samples: Vec::new(),
+                    samples: Arc::default(),
                     patch_editor: patch::Editor::default(),
                     validation: None,
                     submitted: false,
@@ -556,11 +536,17 @@ impl Inspector {
                 ui.label(RichText::new(error).color(WARNING));
             }
         }
-        if kind == Kind::Instrument && review.validation.is_ok() {
+        if kind == Kind::Instrument
+            && review.validation.is_ok()
+            && (!review.sample_labels.is_empty() || review.samples.iter().any(|d| *d != [0; 32]))
+        {
             ui.collapsing("Sample slots", |ui| {
                 for (slot, fingerprint) in review.samples.iter().enumerate() {
+                    let declared = review.sample_labels.get(slot);
+                    if declared.is_none() && *fingerprint == [0; 32] { continue; }
                     ui.push_id(slot, |ui| {
-                        ui.horizontal_wrapped(|ui| {
+                        let row = ui.horizontal_wrapped(|ui| {
+                            ui.label(declared.map_or("Unused slot", String::as_str));
                             let empty = *fingerprint == [0; 32];
                             let label = if empty {
                                 format!("Slot {} · Empty", slot + 1)
@@ -573,7 +559,8 @@ impl Inspector {
                                 ProgramDigest::from_bytes(*fingerprint).to_string()
                             });
                             let slot = slot as u8;
-                            if ui.button("Load WAV…").clicked() {
+                            if declared.is_some() && ui.button("Load sample…")
+                                .on_hover_text("Choose or drop audio here. Uses the first 10 minutes as mono, up to 128 MiB per instrument.").clicked() {
                                 self.file_request = Some((stamp, device, Asset::Sample(slot)));
                             }
                             if !empty && ui.button("Remove").clicked() {
@@ -584,6 +571,12 @@ impl Inspector {
                                 });
                             }
                         });
+                        if declared.is_some()
+                            && let Some((source, _)) = crate::browser::take_audio_drop(ui, row.response.rect)
+                        {
+                            self.request = Some(Action::LoadSample { stamp, device, slot: slot as u8, source });
+                            ui.ctx().request_repaint();
+                        }
                     });
                 }
             });
@@ -719,19 +712,10 @@ fn edit_source(ui: &mut Ui, selection: &mut Selection, kind: Kind, commands: &mu
                     device: selection.device.id,
                     source: draft.source.clone(),
                 });
-                // Release the old sample space before applying the replacement slots.
-                for (slot, _) in &draft.samples {
-                    commands.push(Command::SetCustomDeviceSample {
+                if !draft.samples.is_empty() {
+                    commands.push(Command::SetCustomDeviceSamples {
                         device: selection.device.id,
-                        slot: *slot,
-                        wav: None,
-                    });
-                }
-                for (slot, wav) in &draft.samples {
-                    commands.push(Command::SetCustomDeviceSample {
-                        device: selection.device.id,
-                        slot: *slot,
-                        wav: Some(wav.clone()),
+                        samples: Arc::clone(&draft.samples),
                     });
                 }
                 draft.submitted = true;

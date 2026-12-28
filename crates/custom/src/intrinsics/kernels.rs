@@ -4,17 +4,17 @@
 
 use std::f64::consts::{PI, TAU};
 
-use super::{IntrinsicContext, MAX_SAMPLE_SLOTS, MAX_TAPS, SampleView};
+use super::{KernelContext, MAX_SAMPLE_SLOTS, MAX_TAPS, SampleView};
 
-pub(super) fn mix(i: &[f64], o: &mut [f64], _: &mut [f64], _: &mut IntrinsicContext<'_>) {
+pub(super) fn mix(i: &[f64], o: &mut [f64], _: &mut [f64], _: &mut KernelContext<'_, '_>) {
     o[0] = i[0] + (i[1] - i[0]) * i[2];
 }
 
-pub(super) fn db_to_gain(i: &[f64], o: &mut [f64], _: &mut [f64], _: &mut IntrinsicContext<'_>) {
+pub(super) fn db_to_gain(i: &[f64], o: &mut [f64], _: &mut [f64], _: &mut KernelContext<'_, '_>) {
     o[0] = 10.0_f64.powf(i[0] / 20.0);
 }
 
-pub(super) fn gain_to_db(i: &[f64], o: &mut [f64], _: &mut [f64], _: &mut IntrinsicContext<'_>) {
+pub(super) fn gain_to_db(i: &[f64], o: &mut [f64], _: &mut [f64], _: &mut KernelContext<'_, '_>) {
     let gain = i[0].abs();
     o[0] = if gain <= 1e-6 {
         -120.0
@@ -23,11 +23,11 @@ pub(super) fn gain_to_db(i: &[f64], o: &mut [f64], _: &mut [f64], _: &mut Intrin
     };
 }
 
-pub(super) fn midi_to_hz(i: &[f64], o: &mut [f64], _: &mut [f64], _: &mut IntrinsicContext<'_>) {
+pub(super) fn midi_to_hz(i: &[f64], o: &mut [f64], _: &mut [f64], _: &mut KernelContext<'_, '_>) {
     o[0] = 440.0 * ((i[0] - 69.0) / 12.0).exp2();
 }
 
-pub(super) fn hz_to_midi(i: &[f64], o: &mut [f64], _: &mut [f64], _: &mut IntrinsicContext<'_>) {
+pub(super) fn hz_to_midi(i: &[f64], o: &mut [f64], _: &mut [f64], _: &mut KernelContext<'_, '_>) {
     o[0] = if i[0] <= 0.0 {
         0.0
     } else {
@@ -35,11 +35,11 @@ pub(super) fn hz_to_midi(i: &[f64], o: &mut [f64], _: &mut [f64], _: &mut Intrin
     };
 }
 
-pub(super) fn cents2ratio(i: &[f64], o: &mut [f64], _: &mut [f64], _: &mut IntrinsicContext<'_>) {
+pub(super) fn cents2ratio(i: &[f64], o: &mut [f64], _: &mut [f64], _: &mut KernelContext<'_, '_>) {
     o[0] = (i[0] / 1200.0).exp2();
 }
 
-pub(super) fn sign(i: &[f64], o: &mut [f64], _: &mut [f64], _: &mut IntrinsicContext<'_>) {
+pub(super) fn sign(i: &[f64], o: &mut [f64], _: &mut [f64], _: &mut KernelContext<'_, '_>) {
     o[0] = if i[0] > 0.0 {
         1.0
     } else if i[0] < 0.0 {
@@ -49,8 +49,8 @@ pub(super) fn sign(i: &[f64], o: &mut [f64], _: &mut [f64], _: &mut IntrinsicCon
     };
 }
 
-pub(super) fn one_pole(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut IntrinsicContext<'_>) {
-    let coefficient = (-TAU * i[1].max(0.0) / c.sample_rate).exp();
+pub(super) fn one_pole(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut KernelContext<'_, '_>) {
+    let coefficient = (-TAU * i[1].max(0.0) / c.audio.sample_rate).exp();
     s[0] = i[0] + coefficient * (s[0] - i[0]);
     o[0] = s[0];
 }
@@ -59,11 +59,11 @@ fn time_coefficient(milliseconds: f64, sample_rate: f64) -> f64 {
     (-1000.0 / (milliseconds.max(0.01) * sample_rate)).exp()
 }
 
-pub(super) fn smooth(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut IntrinsicContext<'_>) {
+pub(super) fn smooth(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut KernelContext<'_, '_>) {
     let time = i[1].max(0.01);
     if time != s[1] {
         s[1] = time;
-        s[2] = time_coefficient(time, c.sample_rate);
+        s[2] = time_coefficient(time, c.audio.sample_rate);
     }
     s[0] = i[0] + s[2] * (s[0] - i[0]);
     o[0] = s[0];
@@ -88,24 +88,24 @@ fn svf_tick(x: f64, hz: f64, q: f64, s: &mut [f64], rate: f64) -> [f64; 3] {
     [v2, v1, x - k * v1 - v2]
 }
 
-pub(super) fn lowpass(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut IntrinsicContext<'_>) {
-    o[0] = svf_tick(i[0], i[1], i[2], s, c.sample_rate)[0];
+pub(super) fn lowpass(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut KernelContext<'_, '_>) {
+    o[0] = svf_tick(i[0], i[1], i[2], s, c.audio.sample_rate)[0];
 }
 
-pub(super) fn highpass(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut IntrinsicContext<'_>) {
-    o[0] = svf_tick(i[0], i[1], i[2], s, c.sample_rate)[2];
+pub(super) fn highpass(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut KernelContext<'_, '_>) {
+    o[0] = svf_tick(i[0], i[1], i[2], s, c.audio.sample_rate)[2];
 }
 
-pub(super) fn bandpass(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut IntrinsicContext<'_>) {
-    o[0] = svf_tick(i[0], i[1], i[2], s, c.sample_rate)[1];
+pub(super) fn bandpass(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut KernelContext<'_, '_>) {
+    o[0] = svf_tick(i[0], i[1], i[2], s, c.audio.sample_rate)[1];
 }
 
-pub(super) fn svf(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut IntrinsicContext<'_>) {
-    o.copy_from_slice(&svf_tick(i[0], i[1], i[2], s, c.sample_rate));
+pub(super) fn svf(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut KernelContext<'_, '_>) {
+    o.copy_from_slice(&svf_tick(i[0], i[1], i[2], s, c.audio.sample_rate));
 }
 
-pub(super) fn ladder(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut IntrinsicContext<'_>) {
-    let g = (PI * (filter_frequency(i[1], c.sample_rate, 0.45) / c.sample_rate)).tan();
+pub(super) fn ladder(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut KernelContext<'_, '_>) {
+    let g = (PI * (filter_frequency(i[1], c.audio.sample_rate, 0.45) / c.audio.sample_rate)).tan();
     let gain = g / (1.0 + g);
     let k = 4.0 * i[2].clamp(0.0, 1.0);
     let sigma = (gain * gain * gain * s[0] + gain * gain * s[1] + gain * s[2] + s[3]) / (1.0 + g);
@@ -118,14 +118,14 @@ pub(super) fn ladder(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut IntrinsicC
     o[0] = value;
 }
 
-pub(super) fn biquad(i: &[f64], o: &mut [f64], s: &mut [f64], _: &mut IntrinsicContext<'_>) {
+pub(super) fn biquad(i: &[f64], o: &mut [f64], s: &mut [f64], _: &mut KernelContext<'_, '_>) {
     let output = i[1] * i[0] + s[0];
     s[0] = i[2] * i[0] - i[4] * output + s[1];
     s[1] = i[3] * i[0] - i[5] * output;
     o[0] = output;
 }
 
-pub(super) fn allpass(i: &[f64], o: &mut [f64], s: &mut [f64], _: &mut IntrinsicContext<'_>) {
+pub(super) fn allpass(i: &[f64], o: &mut [f64], s: &mut [f64], _: &mut KernelContext<'_, '_>) {
     let coefficient = i[1].clamp(-0.999, 0.999);
     let output = -coefficient * i[0] + s[0];
     s[0] = i[0] + coefficient * output;
@@ -177,23 +177,23 @@ fn poly_blep(mut phase: f64, dt: f64) -> f64 {
     0.0
 }
 
-pub(super) fn phasor(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut IntrinsicContext<'_>) {
-    o[0] = advance(s, i[0], c.sample_rate);
+pub(super) fn phasor(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut KernelContext<'_, '_>) {
+    o[0] = advance(s, i[0], c.audio.sample_rate);
 }
 
-pub(super) fn sine(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut IntrinsicContext<'_>) {
-    o[0] = sin_turn(advance(s, i[0], c.sample_rate));
+pub(super) fn sine(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut KernelContext<'_, '_>) {
+    o[0] = sin_turn(advance(s, i[0], c.audio.sample_rate));
 }
 
-pub(super) fn saw(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut IntrinsicContext<'_>) {
-    let phase = advance(s, i[0], c.sample_rate);
-    o[0] = 2.0 * phase - 1.0 - poly_blep(phase, i[0].abs() / c.sample_rate);
+pub(super) fn saw(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut KernelContext<'_, '_>) {
+    let phase = advance(s, i[0], c.audio.sample_rate);
+    o[0] = 2.0 * phase - 1.0 - poly_blep(phase, i[0].abs() / c.audio.sample_rate);
 }
 
-pub(super) fn square(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut IntrinsicContext<'_>) {
-    let dt = i[0].abs() / c.sample_rate;
+pub(super) fn square(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut KernelContext<'_, '_>) {
+    let dt = i[0].abs() / c.audio.sample_rate;
     let width = i[1].clamp(0.01, 0.99);
-    let phase = advance(s, i[0], c.sample_rate);
+    let phase = advance(s, i[0], c.audio.sample_rate);
     let high = if phase < width { 1.0 } else { -1.0 };
     let second = phase - width;
     o[0] = high + poly_blep(phase, dt) - poly_blep(second - second.floor(), dt);
@@ -203,8 +203,8 @@ fn triangle(phase: f64) -> f64 {
     4.0 * (phase - 0.5).abs() - 1.0
 }
 
-pub(super) fn tri(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut IntrinsicContext<'_>) {
-    o[0] = triangle(advance(s, i[0], c.sample_rate));
+pub(super) fn tri(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut KernelContext<'_, '_>) {
+    o[0] = triangle(advance(s, i[0], c.audio.sample_rate));
 }
 
 fn xorshift(mut state: u32) -> u32 {
@@ -213,7 +213,7 @@ fn xorshift(mut state: u32) -> u32 {
     state ^ (state << 5)
 }
 
-pub(super) fn noise(_: &[f64], o: &mut [f64], s: &mut [f64], _: &mut IntrinsicContext<'_>) {
+pub(super) fn noise(_: &[f64], o: &mut [f64], s: &mut [f64], _: &mut KernelContext<'_, '_>) {
     let mut seed = s[0] as u32;
     if seed == 0 {
         seed = 22_222;
@@ -222,8 +222,8 @@ pub(super) fn noise(_: &[f64], o: &mut [f64], s: &mut [f64], _: &mut IntrinsicCo
     o[0] = s[0] / 2_147_483_647.5 - 1.0;
 }
 
-pub(super) fn lfo(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut IntrinsicContext<'_>) {
-    let phase = advance(s, i[0], c.sample_rate);
+pub(super) fn lfo(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut KernelContext<'_, '_>) {
+    let phase = advance(s, i[0], c.audio.sample_rate);
     o[0] = match i[1] as i32 {
         1 => triangle(phase),
         2 => 2.0 * phase - 1.0,
@@ -242,11 +242,11 @@ pub(super) fn envelope_follower(
     i: &[f64],
     o: &mut [f64],
     s: &mut [f64],
-    c: &mut IntrinsicContext<'_>,
+    c: &mut KernelContext<'_, '_>,
 ) {
     let level = i[0].abs();
     let time = if level > s[0] { i[1] } else { i[2] };
-    s[0] = level + time_coefficient(time, c.sample_rate) * (s[0] - level);
+    s[0] = level + time_coefficient(time, c.audio.sample_rate) * (s[0] - level);
     o[0] = s[0];
 }
 
@@ -254,7 +254,7 @@ pub(super) fn sample_and_hold(
     i: &[f64],
     o: &mut [f64],
     s: &mut [f64],
-    _: &mut IntrinsicContext<'_>,
+    _: &mut KernelContext<'_, '_>,
 ) {
     if i[1] > 0.5 && s[1] <= 0.5 {
         s[0] = i[0];
@@ -263,11 +263,11 @@ pub(super) fn sample_and_hold(
     o[0] = s[0];
 }
 
-pub(super) fn tap(i: &[f64], o: &mut [f64], _: &mut [f64], c: &mut IntrinsicContext<'_>) {
+pub(super) fn tap(i: &[f64], o: &mut [f64], _: &mut [f64], c: &mut KernelContext<'_, '_>) {
     let index = i[1] as i32;
     if i[1].is_finite()
         && (0..MAX_TAPS).contains(&index)
-        && let Some(write) = &mut c.tap_write
+        && let Some(write) = &mut c.audio.tap_write
     {
         let value = i[0] as f32;
         write(index, if value.is_finite() { value } else { 0.0 });
@@ -275,7 +275,7 @@ pub(super) fn tap(i: &[f64], o: &mut [f64], _: &mut [f64], c: &mut IntrinsicCont
     o[0] = i[0];
 }
 
-pub(super) fn random(i: &[f64], o: &mut [f64], s: &mut [f64], _: &mut IntrinsicContext<'_>) {
+pub(super) fn random(i: &[f64], o: &mut [f64], s: &mut [f64], _: &mut KernelContext<'_, '_>) {
     let mut seed = s[0] as u32;
     if seed == 0 {
         let requested = (finite_or_zero(i[0]).abs() % 4_294_967_296.0) as u32;
@@ -305,7 +305,7 @@ const SCALES: [[i32; 7]; 7] = [
     [0, 2, 3, 5, 7, 8, 11],
 ];
 
-pub(super) fn quantize(i: &[f64], o: &mut [f64], _: &mut [f64], _: &mut IntrinsicContext<'_>) {
+pub(super) fn quantize(i: &[f64], o: &mut [f64], _: &mut [f64], _: &mut KernelContext<'_, '_>) {
     let pitch = bounded_integer(i[0], 1e6);
     let root = bounded_integer(i[1], 1e6).rem_euclid(12);
     let scale = bounded_integer(i[2], 8.0).clamp(0, 7) as usize;
@@ -334,7 +334,7 @@ const CHORDS: [[i32; 4]; 8] = [
     [0, 7, 12, 19],
 ];
 
-pub(super) fn chord_note(i: &[f64], o: &mut [f64], _: &mut [f64], _: &mut IntrinsicContext<'_>) {
+pub(super) fn chord_note(i: &[f64], o: &mut [f64], _: &mut [f64], _: &mut KernelContext<'_, '_>) {
     let chord = bounded_integer(i[1], 8.0).clamp(0, 7) as usize;
     let index = bounded_integer(i[2], 4096.0);
     let octave = index.div_euclid(4);
@@ -342,7 +342,7 @@ pub(super) fn chord_note(i: &[f64], o: &mut [f64], _: &mut [f64], _: &mut Intrin
     o[0] = finite_or_zero(i[0]).round() + f64::from(CHORDS[chord][step] + 12 * octave);
 }
 
-pub(super) fn counter(i: &[f64], o: &mut [f64], s: &mut [f64], _: &mut IntrinsicContext<'_>) {
+pub(super) fn counter(i: &[f64], o: &mut [f64], s: &mut [f64], _: &mut KernelContext<'_, '_>) {
     let length = finite_or_zero(i[0]).floor().max(1.0);
     let n = if s[0] >= 0.0 && s[0] < length {
         s[0]
@@ -363,7 +363,7 @@ fn samples(milliseconds: f64, rate: f64) -> f64 {
     finite_or_zero(milliseconds).max(0.0) * 0.001 * rate
 }
 
-pub(super) fn adsr(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut IntrinsicContext<'_>) {
+pub(super) fn adsr(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut KernelContext<'_, '_>) {
     let gate = i[0] >= 0.5;
     let sustain = finite_or_zero(i[3]).clamp(0.0, 1.0);
     let mut stage = s[0] as i32;
@@ -373,12 +373,12 @@ pub(super) fn adsr(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut IntrinsicCon
     }
     if !gate && !matches!(stage, IDLE | RELEASE) {
         stage = RELEASE;
-        let len = samples(i[4], c.sample_rate);
+        let len = samples(i[4], c.audio.sample_rate);
         s[2] = if len > 0.0 { level / len } else { level };
     }
     match stage {
         ATTACK => {
-            let len = samples(i[1], c.sample_rate);
+            let len = samples(i[1], c.audio.sample_rate);
             level = if len > 0.0 { level + 1.0 / len } else { 1.0 };
             if level >= 1.0 {
                 stage = DECAY;
@@ -386,7 +386,7 @@ pub(super) fn adsr(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut IntrinsicCon
             }
         }
         DECAY => {
-            let len = samples(i[2], c.sample_rate);
+            let len = samples(i[2], c.audio.sample_rate);
             level = if len > 0.0 {
                 level - (1.0 - sustain) / len
             } else {
@@ -427,14 +427,19 @@ fn slot_of<'a>(slot: f64, views: &'a [SampleView<'a>]) -> Option<SampleView<'a>>
         .then_some(view)
 }
 
-fn sample_at(view: SampleView<'_>, channel: usize, position: f64) -> f64 {
+fn sample_at(view: SampleView<'_>, channel: usize, position: f64, interleaved: bool) -> f64 {
     if !(0.0..=(view.frames - 1) as f64).contains(&position) {
         return 0.0;
     }
     let index = position as usize;
-    let base = channel.min(view.channels - 1) * view.frames;
-    let first = f64::from(view.data[base + index]);
-    let second = f64::from(view.data[base + (index + 1).min(view.frames - 1)]);
+    let channel = channel.min(view.channels - 1);
+    let (base, stride) = if interleaved {
+        (channel, view.channels)
+    } else {
+        (channel * view.frames, 1)
+    };
+    let first = f64::from(view.data[base + index * stride]);
+    let second = f64::from(view.data[base + (index + 1).min(view.frames - 1) * stride]);
     first + (position - index as f64) * (second - first)
 }
 
@@ -448,37 +453,44 @@ fn step(view: SampleView<'_>, rate: f64, speed: f64, looping: bool, s: &mut [f64
     (0.0..length).contains(&position).then_some(position)
 }
 
-pub(super) fn sample_play(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut IntrinsicContext<'_>) {
+pub(super) fn sample_play(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut KernelContext<'_, '_>) {
     o[0] = 0.0;
-    if let Some(view) = slot_of(i[0], c.samples)
-        && let Some(position) = step(view, c.sample_rate, i[1], i[2] >= 0.5, s)
+    if let Some(view) = slot_of(i[0], c.audio.samples)
+        && let Some(position) = step(view, c.audio.sample_rate, i[1], i[2] >= 0.5, s)
     {
         o[0] = (0..view.channels)
-            .map(|channel| sample_at(view, channel, position))
+            .map(|channel| sample_at(view, channel, position, c.interleaved_samples))
             .sum::<f64>()
             / view.channels as f64;
     }
 }
 
-pub(super) fn sample_play2(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut IntrinsicContext<'_>) {
+pub(super) fn sample_play2(i: &[f64], o: &mut [f64], s: &mut [f64], c: &mut KernelContext<'_, '_>) {
     o.fill(0.0);
-    if let Some(view) = slot_of(i[0], c.samples)
-        && let Some(position) = step(view, c.sample_rate, i[1], i[2] >= 0.5, s)
+    if let Some(view) = slot_of(i[0], c.audio.samples)
+        && let Some(position) = step(view, c.audio.sample_rate, i[1], i[2] >= 0.5, s)
     {
-        o[0] = sample_at(view, 0, position);
-        o[1] = sample_at(view, 1, position);
+        o[0] = sample_at(view, 0, position, c.interleaved_samples);
+        o[1] = sample_at(view, 1, position, c.interleaved_samples);
     }
 }
 
-pub(super) fn sample_read(i: &[f64], o: &mut [f64], _: &mut [f64], c: &mut IntrinsicContext<'_>) {
+pub(super) fn sample_read(i: &[f64], o: &mut [f64], _: &mut [f64], c: &mut KernelContext<'_, '_>) {
     let channel = finite_or_zero(i[2]).clamp(0.0, 1.0) as usize;
-    o[0] = slot_of(i[0], c.samples).map_or(0.0, |view| sample_at(view, channel, i[1]));
+    o[0] = slot_of(i[0], c.audio.samples).map_or(0.0, |view| {
+        sample_at(view, channel, i[1], c.interleaved_samples)
+    });
 }
 
-pub(super) fn sample_length(i: &[f64], o: &mut [f64], _: &mut [f64], c: &mut IntrinsicContext<'_>) {
-    o[0] = slot_of(i[0], c.samples).map_or(0.0, |view| view.frames as f64);
+pub(super) fn sample_length(
+    i: &[f64],
+    o: &mut [f64],
+    _: &mut [f64],
+    c: &mut KernelContext<'_, '_>,
+) {
+    o[0] = slot_of(i[0], c.audio.samples).map_or(0.0, |view| view.frames as f64);
 }
 
-pub(super) fn sample_rate(i: &[f64], o: &mut [f64], _: &mut [f64], c: &mut IntrinsicContext<'_>) {
-    o[0] = slot_of(i[0], c.samples).map_or(0.0, |view| view.sample_rate);
+pub(super) fn sample_rate(i: &[f64], o: &mut [f64], _: &mut [f64], c: &mut KernelContext<'_, '_>) {
+    o[0] = slot_of(i[0], c.audio.samples).map_or(0.0, |view| view.sample_rate);
 }

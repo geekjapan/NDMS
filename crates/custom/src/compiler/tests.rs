@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::compile;
+use super::{compile, sample_names};
 use crate::{
     Error, Program,
     format::{self, Kind, Op, Role},
@@ -176,6 +176,64 @@ fn instrument_stereo_processing_uses_voice_state_and_sample_slots() {
     );
     let sample = crate::intrinsics::find_by_name("samplePlay2").unwrap();
     assert_eq!(image.sites[0].intrinsic, sample.id);
+}
+
+#[test]
+fn sample_names_include_unused_slots_in_declaration_order() {
+    let source = r#"
+        // const ignored = sample();
+        const Zeta = sample();
+        const pitch = 1;
+        const alpha_2 = sample();
+        export default device({
+            kind: "instrument", name: "sample()", voices: 4,
+            voice: { process() { return alpha_2.play(1, pitch); } },
+        });
+    "#;
+    assert_eq!(sample_names(source).unwrap(), ["Zeta", "alpha_2"]);
+
+    for source in [
+        "export default device({ kind: 'instrument', voice: { process() { return 0; } } });",
+        "export default device({});",
+        "export default device({ kind: 'midi' });",
+    ] {
+        assert!(sample_names(source).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn sample_names_require_valid_compiled_source() {
+    let device =
+        "export default device({ kind: 'instrument', voice: { process() { return 0; } } });";
+    let mut source = (0..8)
+        .map(|index| format!("const s{index} = sample();"))
+        .collect::<String>();
+    source.push_str(device);
+    assert_eq!(
+        sample_names(&source).unwrap(),
+        ["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"]
+    );
+
+    for source in [
+        format!("const s8 = sample(); {source}"),
+        format!("const hit = sample(1); {device}"),
+        format!("const hit = sample(); const hit = sample(); {device}"),
+        format!("const hit = sample(; {device}"),
+        "const hit = sample(); export default device({});".into(),
+        "const hit = sample(); export default device({kind: 'instrument', voice: {process() {
+            let s = 0;
+            for (let i = 0; i < 256; i++) {
+                for (let j = 0; j < 256; j++) { s = s + 1; }
+            }
+            return s;
+        }}});"
+            .into(),
+    ] {
+        assert_eq!(
+            sample_names(&source).unwrap_err(),
+            compile(&source).unwrap_err()
+        );
+    }
 }
 
 #[test]

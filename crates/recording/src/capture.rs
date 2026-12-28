@@ -761,6 +761,24 @@ impl MonitorInput {
 }
 
 impl MonitorOutput {
+    /// Discard buffered input while its authorized track route is unavailable.
+    pub fn discard(&mut self) {
+        let count = self.0.slots();
+        self.0
+            .read_chunk(count)
+            .expect("monitor queue slots")
+            .commit_all();
+    }
+
+    /// Return false when the stream is closed and its track should resume playback.
+    pub fn mix_live(&mut self, generation: u64, output: &mut [[f32; 2]], gain: f32) -> bool {
+        if self.0.is_abandoned() {
+            return false;
+        }
+        self.mix(generation, output, gain);
+        true
+    }
+
     pub fn mix(&mut self, generation: u64, output: &mut [[f32; 2]], gain: f32) -> usize {
         let mut count = 0;
         for _ in 0..self.0.slots() {

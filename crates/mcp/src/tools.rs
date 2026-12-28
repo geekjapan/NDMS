@@ -523,7 +523,7 @@ static TOOLS: &[Tool] = &[
     ),
     tool!("stop", ["core"], Transport, "Stop playback."),
     tool!("seek", ["core"], Transport, "Move the playhead to the given song beat.", "beat":"number"),
-    tool!("load_device_file", ["devices"], HostChange, "Request owner approval to load an approved mono or stereo audio reference as the Chamber impulse response.", "trackId":"integer", "deviceIndex":"integer", "path":"string"),
+    tool!("load_device_file", ["devices"], HostChange, "Request owner approval to load an approved mono, stereo or four-channel true-stereo audio reference as the Chamber impulse response.", "trackId":"integer", "deviceIndex":"integer", "path":"string"),
     tool!("group_devices", ["devices"], Change, "Group a contiguous run of built-in devices into a single rack in one undo step.", "trackId":"integer", "midiFirst":"integer?" = -1, "midiCount":"integer?" = 0, "withInstrument":"boolean?" = false, "fxFirst":"integer?" = -1, "fxCount":"integer?" = 0),
     tool!("ungroup_rack", ["devices"], Change, "Restore devices from a one-chain rack in order, dropping its macros and chain mix.", "trackId":"integer", "chain":"string", "index":"integer?" = 0),
     tool!("set_effect_rack_mode", ["devices"], Change, "Select audio rack mode: parallel, series, or select.", "trackId":"integer", "deviceIndex":"integer", "mode":"integer"),
@@ -764,7 +764,7 @@ static TOOLS: &[Tool] = &[
     tool!("close_plugin_editor", ["plugins"], HostChange, "Ask the owner to close the approved device's native editor (-1 selects the instrument).", "trackId":"integer","deviceIndex":"integer"),
     tool!("run_device_action", ["devices", "instruments", "plugins"], HostChange, "Run a built-in device command. Supply action from describe_device actions or id from numberedActions, with its optional arguments. Returns the action result or device state after the graph acknowledges the command.", "device":"device", "action":"string?", "id":"integer?", "intArg":"integer?" = 0, "floatArg":"number?" = 0),
     tool!("describe_device", ["devices", "instruments", "plugins"], Read, "Describe a built-in device or rack child, its raw parameters, and any supported profile values.", "device":"device", "group":"string?", "offset":"integer?" = 0, "limit":"integer?"),
-    tool!("get_device_state", ["devices", "instruments", "plugins"], Read, "Read a built-in device. Use raw=true to include parameter values.", "device":"device", "raw":"boolean?" = false, "text":"text_indices?", "options":"object?"),
+    tool!("get_device_state", ["devices", "instruments", "plugins"], Read, "Read a built-in device. Top-level built-in audio effects report a summary (text ID 0) and a reading (ID 1). Pass text as an array of IDs to return them in texts, keyed by ID. See the device skill in get_skill for supported IDs. Use raw=true to include parameter values.", "device":"device", "raw":"boolean?" = false, "text":"text_indices?", "options":"object?"),
     tool!("set_device_params", ["devices", "instruments", "plugins"], Change, "Apply built-in profile values or raw parameter edits atomically and read back the state.", "device":"device", "values":"object?", "part":"string?", "partIndex":"any?", "raw":"raw?"),
     tool!(
         "list_device_kinds",

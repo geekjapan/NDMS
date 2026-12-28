@@ -26,6 +26,8 @@ mod minilab;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod profiles;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub(crate) mod rack_learn;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod surface;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) use surface::DeviceKnob;
@@ -71,6 +73,10 @@ pub struct Monitor {
     profile_files: profiles::ProfileFiles,
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     profiles: profiles::Catalog,
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    profile_folder: Option<std::path::PathBuf>,
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    profile_overrides: profiles::Overrides,
 }
 
 impl Monitor {
@@ -105,13 +111,22 @@ impl Monitor {
         }
     }
 
-    pub fn load(_storage: Option<&dyn eframe::Storage>) -> Self {
+    pub fn load(
+        _storage: Option<&dyn eframe::Storage>,
+        _state_root: Option<&std::path::Path>,
+    ) -> Self {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        return Self {
-            controller: Controller::load(_storage),
-            companion: Controller::load_at(_storage, COMPANION_STORAGE.0, COMPANION_STORAGE.1),
-            ..Self::default()
-        };
+        {
+            let mut monitor = Self {
+                controller: Controller::load(_storage),
+                companion: Controller::load_at(_storage, COMPANION_STORAGE.0, COMPANION_STORAGE.1),
+                profile_folder: _state_root.map(|root| root.join("controllers")),
+                profile_overrides: profiles::Overrides::load(_storage),
+                ..Self::default()
+            };
+            monitor.reload_local_profiles();
+            monitor
+        }
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         Self::default()
     }
@@ -120,6 +135,7 @@ impl Monitor {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         {
             self.controller.save(_storage);
+            self.profile_overrides.save(_storage);
             self.companion
                 .save_at(_storage, COMPANION_STORAGE.0, COMPANION_STORAGE.1);
         }
@@ -188,10 +204,12 @@ impl Monitor {
                         .add_filter("Controller profiles", &["json"])
                         .pick_files();
                 }
+                if (self.profile_folder.is_some() || self.profile_files.count() > 0)
+                    && ui.button("Reload profiles").clicked()
+                {
+                    self.reload_local_profiles();
+                }
                 if self.profile_files.count() > 0 {
-                    if ui.button("Reload profiles").clicked() {
-                        self.reload_profiles(|| true);
-                    }
                     if ui.button("Clear selected files").clicked() {
                         picked = Some(Vec::new());
                     }
@@ -201,8 +219,17 @@ impl Monitor {
             if let Some(paths) = picked {
                 self.select_profile_files(paths);
             }
+            if let Some(folder) = &self.profile_folder {
+                ui.label(format!("User profiles folder: {}", folder.display()));
+            }
             if self.controller.input_connected() {
                 self.controller.show_profile(ui, &self.profiles);
+                if self
+                    .controller
+                    .show_profile_editor(ui, &mut self.profile_overrides)
+                {
+                    self.reload_profiles(|| true);
+                }
             }
             for warning in &self.profiles.warnings {
                 ui.label(warning);
@@ -300,11 +327,20 @@ impl Monitor {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    fn reload_local_profiles(&mut self) {
+        if let Some(folder) = &self.profile_folder {
+            self.profile_files.reload_managed(folder);
+        }
+        self.reload_profiles(|| true);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub(crate) fn reload_profiles(
         &mut self,
         still_approved: impl FnOnce() -> bool,
     ) -> Option<serde_json::Value> {
-        let profiles = profiles::Catalog::load(&self.profile_files);
+        let mut profiles = profiles::Catalog::load(&self.profile_files);
+        profiles.apply_assignments(&self.profile_overrides);
         if !still_approved() {
             return None;
         }
@@ -335,6 +371,12 @@ impl Monitor {
         {
             self.controller.sync_project(_session);
             hosted::prepare_card(_ctx, self.controller.card_controls(_session));
+            rack_learn::prepare(
+                _ctx,
+                (self.controller.learn_rack || self.controller.learn_armed)
+                    && self.controller.learn_input_available()
+                    && _session.is_some(),
+            );
             cue_learn::prepare(
                 _ctx,
                 _session
@@ -580,6 +622,11 @@ impl Monitor {
             }
         }
         (commands, launches, tools)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(crate) fn finish_profile_ui(&mut self, ctx: &Context) {
+        self.controller.finish_profile_ui(ctx);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -2915,4 +2962,225 @@ fn f1055_minilab_companion_play_does_not_route_to_the_primary_session_mapping() 
         .queue_physical_for_test(session, &[[0x90, 94, 127]]);
     let (_, launches, _) = poll(monitor, &mut app.device_editor);
     assert_eq!(launches.len(), 1);
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn f1055_user_profile_assignments_learn_move_and_survive_restart() {
+    use crate::midi_inputs::Delivery;
+    use eframe::egui::{self, Event, FullOutput, RawInput, accesskit};
+    use ndms_io::{MidiEvent, MidiInputPoll};
+    use ndms_project::ProjectDocument;
+    use serde_json::json;
+
+    #[derive(Default)]
+    struct Storage(std::collections::BTreeMap<String, String>);
+    impl eframe::Storage for Storage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.to_owned(), value);
+        }
+        fn flush(&mut self) {}
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let folder = root.join("controllers");
+    std::fs::create_dir(&folder).unwrap();
+    let config = json!({
+        "format": 1, "name": "Synthetic", "id": "behringer.x-touch-mini",
+        "match": {"portNames": ["^Synthetic Mixer$"]}, "pickup": false,
+        "controls": [
+            {"role": "fader", "index": 1, "message": "cc", "channel": 1, "number": 7},
+            {"role": "fader", "index": 2, "message": "cc", "channel": 1, "number": 8}
+        ]
+    });
+    let path = folder.join("surface.json");
+    std::fs::write(&path, config.to_string()).unwrap();
+    std::fs::write(folder.join("pages.json"), "{}").unwrap();
+    std::fs::write(folder.join("overrides.json"), "{}").unwrap();
+    let session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "tracks": [{"type": 0, "name": "One"}, {"type": 0, "name": "Two"}]
+            }))
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut monitor = Monitor::load(None, Some(&root));
+    assert!(monitor.profile_scope().is_none());
+    assert!(monitor.profiles.warnings.is_empty());
+    assert_eq!(
+        monitor.profiles.matched("Synthetic Mixer").unwrap().name,
+        "Synthetic"
+    );
+    let set_source = |monitor: &mut Monitor| {
+        monitor.controller.preferences.source = Some(mapping::Port {
+            id: 1,
+            name: "Synthetic Mixer".into(),
+        });
+        monitor.controller.rematch_profile(&monitor.profiles);
+        monitor.controller.queue_timed_for_test(&session, [], true);
+    };
+    set_source(&mut monitor);
+    let mut musical = monitor.controller.input_for_test().musical_peer_for_test();
+    let frame = |monitor: &mut Monitor, events| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(280.0, 420.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                let mut budget = Monitor::PACKET_LIMIT;
+                monitor.poll_hosted(
+                    ctx,
+                    (Some(&session), Some(track)),
+                    (true, false, &[], &mut budget),
+                    true,
+                    &mut crate::devices_editor::DeviceEditor::default(),
+                    |_, _, _, _| {},
+                );
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if monitor
+                        .controller
+                        .show_profile_editor(ui, &mut monitor.profile_overrides)
+                    {
+                        monitor.reload_profiles(|| true);
+                    }
+                });
+                monitor.finish_profile_ui(ctx);
+            },
+        )
+    };
+    let click = |monitor: &mut Monitor, output: &FullOutput, label| {
+        let action = accesskit::Action::Click;
+        let target = output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label) && node.supports_action(action))
+            .map(|(id, _)| *id)
+            .unwrap_or_else(|| panic!("missing clickable control {label}"));
+        frame(
+            monitor,
+            vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
+                action,
+                target,
+                data: None,
+            })],
+        )
+    };
+    let queue = |monitor: &Monitor, status, number, value| {
+        let word = u32::from_be_bytes([0x20, status, number, value]);
+        let packet = MidiEvent::new(ndms_io::midi_host_time(), &[word]).unwrap();
+        monitor
+            .controller
+            .input_for_test()
+            .queue_packet_for_test(packet);
+        packet
+    };
+    let apply = |monitor: &mut Monitor, number| {
+        queue(monitor, 0xB0, number, 127);
+        monitor
+            .controller
+            .poll_with_hosted(
+                &ctx,
+                (Some(&session), Some(track)),
+                (true, false),
+                (None, None),
+                &mut |_, _, _, _| {},
+                None,
+            )
+            .0
+    };
+
+    let output = frame(&mut monitor, vec![]);
+    let press = queue(&monitor, 0x90, 60, 127);
+    assert_eq!(
+        musical.poll_musical(),
+        Delivery::Midi(MidiInputPoll::Event(press))
+    );
+    let output = click(&mut monitor, &output, "Edit controller assignments…");
+    let release = queue(&monitor, 0x80, 60, 0);
+    assert_eq!(
+        musical.poll_musical(),
+        Delivery::Midi(MidiInputPoll::Event(release))
+    );
+    let output = click(&mut monitor, &output, "Learn assignment");
+    assert!(matches!(
+        musical.poll_musical(),
+        Delivery::SurfaceClaimed(_)
+    ));
+    assert!(
+        output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.value()
+                == Some("Move a control or press a button on this MIDI input."))
+    );
+    frame(&mut monitor, vec![]);
+    let edits = apply(&mut monitor, 8);
+    assert!(edits.is_empty(), "learning routed mixer edits: {edits:?}");
+    assert_eq!(musical.poll_musical(), Delivery::Midi(MidiInputPoll::Empty));
+    let press = queue(&monitor, 0x90, 61, 127);
+    assert_eq!(
+        musical.poll_musical(),
+        Delivery::Midi(MidiInputPoll::Event(press))
+    );
+    let output = frame(&mut monitor, vec![]);
+    let output = click(&mut monitor, &output, "Move here");
+    click(&mut monitor, &output, "Save assignments");
+    assert!(apply(&mut monitor, 7).is_empty());
+    assert_eq!(
+        apply(&mut monitor, 8),
+        [Command::SetVolume { track, value: 1.5 }]
+    );
+
+    let mut storage = Storage::default();
+    monitor.save(&mut storage);
+    let mut restarted = Monitor::load(Some(&storage), Some(&root));
+    set_source(&mut restarted);
+    assert!(apply(&mut restarted, 7).is_empty());
+    assert_eq!(
+        apply(&mut restarted, 8),
+        [Command::SetVolume { track, value: 1.5 }]
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), config.to_string());
+
+    let mut changed = config;
+    changed["controls"][0]["number"] = json!(9);
+    std::fs::write(path, changed.to_string()).unwrap();
+    restarted.reload_profiles(|| true);
+    assert_eq!(
+        apply(&mut restarted, 8),
+        [Command::SetVolume { track, value: 1.5 }]
+    );
+    restarted.reload_local_profiles();
+    assert_eq!(
+        restarted.profiles.warnings,
+        ["behringer.x-touch-mini: Saved assignments no longer match this profile."]
+    );
+    assert_eq!(
+        apply(&mut restarted, 9),
+        [Command::SetVolume { track, value: 1.5 }]
+    );
 }

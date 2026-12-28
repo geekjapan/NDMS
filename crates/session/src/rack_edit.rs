@@ -193,6 +193,7 @@ pub(super) fn apply_operation(
     owner: LinkOwner,
     host: i32,
     operation: &RackEdit,
+    chain_remap: &mut Option<Vec<Option<usize>>>,
 ) -> Result<bool, SessionError> {
     match operation {
         RackEdit::MoveChain { chain, index } => {
@@ -201,15 +202,20 @@ pub(super) fn apply_operation(
                 return Ok(false);
             }
             links::remap_chains(manifest, owner, host, &mapping)?;
+            *chain_remap = Some(mapping);
         }
         RackEdit::DuplicateChain { chain, index } => {
             let count = state.chains.len();
             let at = state.duplicate_chain(*chain)?;
             links::duplicate_chain(manifest, owner, host, *chain, count)?;
-            if at != *index {
+            let inserted = (0..count).map(|old| old + usize::from(old >= at));
+            *chain_remap = Some(if at == *index {
+                inserted.map(Some).collect()
+            } else {
                 let mapping = state.move_chain(at, *index)?;
                 links::remap_chains(manifest, owner, host, &mapping)?;
-            }
+                inserted.map(|index| mapping[index]).collect()
+            });
         }
         RackEdit::MoveChild {
             chain,

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{OutputMode, OutputRoute};
+use super::{OutputMode, OutputPairs, OutputRoute};
 use crate::theme::WARNING;
 use eframe::egui::{RichText, Ui};
-use ndms_io::IoError;
+use ndms_io::{IoError, OutputSettings};
 
 const EXCLUSIVE_IMPACT: &str =
     "WASAPI exclusive mode may prevent other applications from playing audio on this device.";
@@ -53,6 +53,27 @@ impl OutputRoute {
     }
 }
 
+fn negotiate_exclusive_profile<T>(
+    settings: &OutputSettings,
+    saved: Option<OutputPairs>,
+    mut negotiate: impl FnMut(&OutputSettings) -> Result<T, IoError>,
+) -> Result<T, IoError> {
+    let Some(saved) = saved else {
+        return negotiate(settings);
+    };
+    let mut settings = settings.clone();
+    saved.write(&mut settings);
+    match negotiate(&settings) {
+        Err(IoError::UnsupportedOutputConfig | IoError::AudioBackend { .. })
+            if saved != OutputPairs::default() =>
+        {
+            OutputPairs::default().write(&mut settings);
+            negotiate(&settings)
+        }
+        result => result,
+    }
+}
+
 #[cfg(all(windows, target_pointer_width = "64"))]
 impl super::Playback {
     pub(super) fn connect_wasapi_exclusive(
@@ -62,7 +83,14 @@ impl super::Playback {
         mut route: OutputRoute,
     ) -> Result<(), String> {
         let pairs_device = self.restore_output_pairs(&mut route);
-        let negotiation = match ndms_io::Output::negotiate_wasapi_exclusive(&route.settings) {
+        let saved = pairs_device
+            .as_deref()
+            .and_then(|id| self.output_pairs.get(id).copied());
+        let mut negotiation = match negotiate_exclusive_profile(
+            &route.settings,
+            saved,
+            ndms_io::Output::negotiate_wasapi_exclusive,
+        ) {
             Ok(negotiation) => negotiation,
             Err(error) => {
                 return match route.wasapi_fallback(&error) {
@@ -72,6 +100,13 @@ impl super::Playback {
             }
         };
         Self::verify_pairs_device(pairs_device.as_deref(), &negotiation)?;
+        if let Some(saved) = saved {
+            let available = saved.available(negotiation.config().channels);
+            negotiation
+                .set_wasapi_output_pairs(available.main, available.cue)
+                .map_err(|error| error.to_string())?;
+            available.write(&mut route.settings);
+        }
         let plan = self.hosted_plan(session)?;
         self.prepare_open(ctx, session, plan, negotiation, route, None)
     }
@@ -80,10 +115,17 @@ impl super::Playback {
         &mut self,
         ctx: &eframe::egui::Context,
         session: &ndms_session::ProjectSession,
-        route: OutputRoute,
+        mut route: OutputRoute,
     ) -> Result<(), String> {
+        let devices = (!self.output_pairs.is_empty())
+            .then(ndms_io::enumerate_audio)
+            .and_then(Result::ok);
+        let pairs_device = devices
+            .as_deref()
+            .and_then(|devices| self.apply_saved_device_pairs(&mut route.settings, devices));
         let negotiation = ndms_io::Output::negotiate(&route.settings)
             .map_err(|error| route.mode.open_error(error))?;
+        Self::verify_pairs_device(pairs_device, &negotiation)?;
         let plan = self.hosted_plan(session)?;
         self.prepare_open(ctx, session, plan, negotiation, route, None)
     }
@@ -101,9 +143,85 @@ mod tests {
         self,
         accesskit::{Action as AccessAction, ActionRequest},
     };
-    use ndms_io::{AudioDeviceInfo, ChannelPair, DeviceInventory, MidiInventory, OutputSettings};
+    use ndms_io::{AudioDeviceInfo, ChannelPair, DeviceInventory, MidiInventory};
     use ndms_project::ProjectDocument;
     use ndms_session::ProjectSession;
+
+    #[test]
+    fn exclusive_profile_tries_the_saved_pairs_before_relaxing_them() {
+        let saved = OutputPairs {
+            main: ChannelPair::default(),
+            cue: Some(ChannelPair { left: 6, right: 7 }),
+        };
+        let settings = OutputSettings {
+            sample_rate: Some(44_100),
+            ..Default::default()
+        };
+        let mut tried = Vec::new();
+        let selected_rate = negotiate_exclusive_profile(&settings, Some(saved), |settings| {
+            tried.push(OutputPairs::from(settings));
+            Ok(if settings.cue_pair.is_some() {
+                48_000
+            } else {
+                44_100
+            })
+        })
+        .unwrap();
+        assert_eq!(selected_rate, 48_000);
+        assert_eq!(tried, [saved]);
+
+        tried.clear();
+        let selected_rate = negotiate_exclusive_profile(&settings, Some(saved), |settings| {
+            tried.push(OutputPairs::from(settings));
+            if settings.cue_pair.is_some() {
+                return Err(IoError::UnsupportedOutputConfig);
+            }
+            Ok(44_100)
+        })
+        .unwrap();
+        assert_eq!(selected_rate, 44_100);
+        assert_eq!(tried, [saved, OutputPairs::default()]);
+    }
+
+    #[test]
+    fn shared_fallback_uses_the_saved_profile_at_the_shared_width() {
+        let mut playback = Playback::default();
+        let saved = OutputPairs {
+            main: ChannelPair { left: 4, right: 5 },
+            cue: Some(ChannelPair { left: 6, right: 7 }),
+        };
+        let id = "wasapi:test".to_string();
+        assert!(playback.set_output_pairs(id.clone(), saved));
+        let shared = [AudioDeviceInfo {
+            id: id.clone(),
+            name: "Test output".into(),
+            is_default_output: true,
+            is_default_input: false,
+            input_channels: None,
+            output_channels: Some(2),
+            sample_rate: Some(48_000),
+            buffer_frames: None,
+        }];
+        let mut fallback = OutputSettings::default();
+        saved.write(&mut fallback);
+        assert_eq!(
+            playback.apply_saved_device_pairs(&mut fallback, &shared),
+            Some(id.as_str())
+        );
+        assert_eq!(OutputPairs::from(&fallback), OutputPairs::default());
+        assert_eq!(playback.output_pairs.get(&id), Some(&saved));
+
+        let mut explicit = OutputSettings {
+            device_id: Some("wasapi:other".into()),
+            ..Default::default()
+        };
+        saved.write(&mut explicit);
+        assert_eq!(
+            playback.apply_saved_device_pairs(&mut explicit, &shared),
+            None
+        );
+        assert_eq!(OutputPairs::from(&explicit), saved);
+    }
 
     #[test]
     fn exclusive_mode_requires_an_explicit_connection_action() {

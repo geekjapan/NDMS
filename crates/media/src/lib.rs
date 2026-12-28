@@ -89,7 +89,7 @@ impl Audio {
     }
 }
 
-fn validate_frame(samples: [f32; 2], frame: usize) -> Result<(), MediaError> {
+fn validate_frame<const N: usize>(samples: [f32; N], frame: usize) -> Result<(), MediaError> {
     for (channel, sample) in samples.into_iter().enumerate() {
         if !sample.is_finite() {
             return Err(MediaError::NonFiniteSample { frame, channel });

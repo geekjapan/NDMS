@@ -54,6 +54,9 @@ pub(super) enum Section {
     Playback,
     Warp,
     Adsr,
+    EnvelopeTransform,
+    EnvelopeShapes,
+    EnvelopeCleanUp,
     #[serde(other)]
     Unknown,
 }
@@ -69,6 +72,9 @@ impl Section {
             Self::Playback => "Playback",
             Self::Warp => "Warp",
             Self::Adsr => "ADSR",
+            Self::EnvelopeTransform => "Transform",
+            Self::EnvelopeShapes => "Shapes",
+            Self::EnvelopeCleanUp => "Clean up",
             Self::Unknown => unreachable!(),
         }
     }
@@ -83,6 +89,9 @@ impl Section {
             Self::Playback => "▶",
             Self::Warp => "↔",
             Self::Adsr => "∿",
+            Self::EnvelopeTransform => "↕",
+            Self::EnvelopeShapes => "∧",
+            Self::EnvelopeCleanUp => "⊝",
             Self::Unknown => unreachable!(),
         }
     }
@@ -188,25 +197,34 @@ pub(super) fn show(
     spacing.item_spacing.y = 1.0;
     spacing.interact_size = egui::vec2(25.0, height);
     spacing.button_padding = egui::vec2(2.0, 1.0);
-    for (index, &(section, _)) in sections.iter().enumerate() {
-        let response = rail_ui
-            .add_sized(
-                [25.0, height],
-                egui::Button::selectable(index == picked, section.icon()),
-            )
-            .on_hover_text(section.name());
-        response.widget_info(|| {
-            WidgetInfo::selected(
-                WidgetType::SelectableLabel,
-                true,
-                index == picked,
-                section.name(),
-            )
-        });
-        if response.clicked() {
-            picked = index;
-            panel.picked = section;
+    let mut buttons = |rail_ui: &mut Ui| {
+        for (index, &(section, _)) in sections.iter().enumerate() {
+            let response = rail_ui
+                .add_sized(
+                    [25.0, height],
+                    egui::Button::selectable(index == picked, section.icon()),
+                )
+                .on_hover_text(section.name());
+            response.widget_info(|| {
+                WidgetInfo::selected(
+                    WidgetType::SelectableLabel,
+                    true,
+                    index == picked,
+                    section.name(),
+                )
+            });
+            if response.clicked() {
+                picked = index;
+                panel.picked = section;
+            }
         }
+    };
+    if sections.len() as f32 * (height + 1.0) > rail.height() + 1.0 {
+        egui::ScrollArea::vertical()
+            .max_height(rail.height().max(0.0))
+            .show(&mut rail_ui, buttons);
+    } else {
+        buttons(&mut rail_ui);
     }
 
     let mut contents_ui = ui.new_child(

@@ -1,0 +1,14 @@
+[package]
+name = "dispatch"
+version = "0.2.0+ndms.1"
+edition = "2024"
+rust-version = "1.95"
+license = "AGPL-3.0-only"
+publish = false
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+dispatch2 = { version = "0.3.1", default-features = false, features = ["alloc", "objc2"] }
+
+[[test]]
+name = "main_queue"
+harness = false

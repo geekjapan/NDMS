@@ -48,6 +48,7 @@ pub struct CustomPrograms(HashMap<u64, Entry>);
 struct Entry {
     program: Program,
     samples: [Option<CustomSample>; 8],
+    verified_samples: bool,
     telemetry: Arc<CustomTelemetry>,
 }
 
@@ -59,6 +60,28 @@ impl CustomPrograms {
         samples: [Option<CustomSample>; 8],
         telemetry: Arc<CustomTelemetry>,
     ) -> Result<(), CustomError> {
+        self.insert(instance, program, samples, telemetry, false)
+    }
+
+    /// Registers host-verified PCM matching the fingerprints in the instrument's state.
+    pub fn register_verified(
+        &mut self,
+        instance: u64,
+        program: Program,
+        samples: [Option<CustomSample>; 8],
+        telemetry: Arc<CustomTelemetry>,
+    ) -> Result<(), CustomError> {
+        self.insert(instance, program, samples, telemetry, true)
+    }
+
+    fn insert(
+        &mut self,
+        instance: u64,
+        program: Program,
+        samples: [Option<CustomSample>; 8],
+        telemetry: Arc<CustomTelemetry>,
+        verified_samples: bool,
+    ) -> Result<(), CustomError> {
         if instance == 0 || (self.0.len() == MAX_INSTANCES && !self.0.contains_key(&instance)) {
             return Err(CustomError::Invalid("instance identifier or capacity"));
         }
@@ -67,6 +90,7 @@ impl CustomPrograms {
             Entry {
                 program,
                 samples,
+                verified_samples,
                 telemetry,
             },
         );
@@ -93,6 +117,7 @@ impl CustomPrograms {
                         Entry {
                             program: entry.program.clone(),
                             samples: entry.samples.clone(),
+                            verified_samples: entry.verified_samples,
                             telemetry: Arc::new(CustomTelemetry::default()),
                         },
                     )
@@ -154,13 +179,23 @@ impl CustomPrograms {
         let wanted = runtime.saved_state();
         for (i, sample) in entry.samples.iter().enumerate() {
             if let Some(sample) = sample {
-                runtime.set_verified_sample(
-                    i,
-                    sample.rate,
-                    sample.channels,
-                    &sample.data,
-                    sample.fingerprint,
-                )?;
+                if entry.verified_samples {
+                    runtime.set_verified_sample_arc(
+                        i,
+                        sample.rate,
+                        sample.channels,
+                        sample.data.clone(),
+                        sample.fingerprint,
+                    )?;
+                } else {
+                    runtime.set_verified_sample(
+                        i,
+                        sample.rate,
+                        sample.channels,
+                        &sample.data,
+                        sample.fingerprint,
+                    )?;
+                }
             } else if wanted
                 .sample_fingerprints()
                 .is_some_and(|slots| slots[i] != [0; 32])

@@ -144,6 +144,111 @@ fn chamber_import_is_one_edit_and_rejects_a_changed_project_and_wrong_device() {
 }
 
 #[test]
+fn chamber_import_preserves_quad_paths_in_playback_save_undo_and_reopen() {
+    use std::io::Write;
+
+    use ndms_effects::{Effect, ProcessContext};
+    use ndms_project::ProjectDocument;
+
+    let ctx = Context::default();
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("anonymous-quad.wav");
+    let mut wav = std::fs::File::create(&source).unwrap();
+    let mut kernel = vec![[0.0_f32; 4]; 4096];
+    kernel[0][0] = 0.25;
+    kernel[1024][1] = -0.5;
+    kernel[1536][2] = 0.75;
+    kernel[2048][3] = -1.0;
+    let bytes = (kernel.len() * 16) as u32;
+    wav.write_all(b"RIFF").unwrap();
+    wav.write_all(&(36 + bytes).to_le_bytes()).unwrap();
+    wav.write_all(b"WAVEfmt ").unwrap();
+    wav.write_all(&16_u32.to_le_bytes()).unwrap();
+    wav.write_all(&3_u16.to_le_bytes()).unwrap();
+    wav.write_all(&4_u16.to_le_bytes()).unwrap();
+    wav.write_all(&48_000_u32.to_le_bytes()).unwrap();
+    wav.write_all(&(48_000_u32 * 16).to_le_bytes()).unwrap();
+    wav.write_all(&16_u16.to_le_bytes()).unwrap();
+    wav.write_all(&32_u16.to_le_bytes()).unwrap();
+    wav.write_all(b"data").unwrap();
+    wav.write_all(&bytes.to_le_bytes()).unwrap();
+    for &sample in kernel.as_flattened() {
+        wav.write_all(&sample.to_le_bytes()).unwrap();
+    }
+    drop(wav);
+
+    assert!(ndms_import::decode(&source).is_err());
+    let mut app = desk(&ctx, 20);
+    let request = target(&app, EffectRequest::LoadIr(Some(source.clone())));
+    app.card_request(&ctx, request).unwrap();
+    finish(&mut app, &ctx, false);
+    std::fs::remove_file(source).unwrap();
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let render = |document: &ProjectDocument| {
+        let row = &document.manifest()["tracks"][0]["devices"][0];
+        assert_eq!(row["params"][6], 1.0);
+        let path = document
+            .resolve_bundle_file(row["state"].as_str().unwrap())
+            .unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(&bytes[16..24], b"Sample 1");
+        assert_eq!(u32::from_le_bytes(bytes[28..32].try_into().unwrap()), 4);
+        assert_eq!(u32::from_le_bytes(bytes[32..36].try_into().unwrap()), 4096);
+        assert!(
+            bytes[36..]
+                .chunks_exact(4)
+                .map(|sample| f32::from_le_bytes(sample.try_into().unwrap()))
+                .eq(kernel.as_flattened().iter().copied())
+        );
+        let mut row = row.clone();
+        for (index, value) in [(0, 0.0), (3, 0.0), (11, 0.0), (43, 1.0)] {
+            row["params"][index] = serde_json::json!(value);
+        }
+        [0, 1].map(|input| {
+            let mut effect = Effect::prepare_with_state(&row, Some(&bytes), 48_000, 128).unwrap();
+            assert_eq!(effect.device_text(0).as_deref(), Some("Sample 1"));
+            let mut output = vec![[0.0; 2]; 4096];
+            output[0][input] = 1.0;
+            for (block, frames) in output.chunks_mut(128).enumerate() {
+                effect.process(
+                    frames,
+                    ProcessContext {
+                        start_frame: (block * 128) as u64,
+                        beat: 0.0,
+                        bpm: 120.0,
+                        playing: true,
+                        beats_per_bar: 4.0,
+                        sidechain: None,
+                    },
+                );
+            }
+            output
+        })
+    };
+    let output = render(session.document());
+    assert!(output[0][0][0] > 0.0);
+    assert!(output[0][1024][1] < -0.01);
+    assert!(output[1][1536][0] > 0.01);
+    assert!(output[1][2048][1] < -0.01);
+    for (input, sample) in [(0, 1536), (0, 2048), (1, 1024)] {
+        assert!(
+            output[input][sample]
+                .iter()
+                .all(|value| value.abs() < 1.0e-5)
+        );
+    }
+
+    let saved = directory.path().join("chamber.nota");
+    ndms_storage::save_as(session.document(), &saved).unwrap();
+    let stamp = session.undo(session.stamp()).unwrap();
+    assert!(!session.can_undo());
+    assert!(session.document().manifest()["tracks"][0]["devices"][0]["state"].is_null());
+    session.redo(stamp).unwrap();
+    assert_eq!(render(session.document()), output);
+    assert_eq!(render(&ProjectDocument::open(&saved).unwrap()), output);
+}
+
+#[test]
 fn lens_controls_run_only_on_the_prepared_local_processor() {
     use ndms_engine::{BuiltinDeviceAction, BuiltinDeviceOutcome, EffectId, NodeId, Renderer};
     let ctx = Context::default();

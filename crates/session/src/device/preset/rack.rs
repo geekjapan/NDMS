@@ -195,11 +195,20 @@ pub(in crate::device) fn apply(
                 .filter_map(|row| row["sample"].as_str().map(str::to_owned))
                 .collect();
             edit.sample_prune_candidates.extend(old_samples);
+            let host = rack_edit::host(position)?;
+            let removed = vec![None; before.chains.len()];
             links::remap_chains(
                 &mut edit.manifest,
                 links::LinkOwner::Track(track),
-                rack_edit::host(position)?,
-                &vec![None; before.chains.len()],
+                host,
+                &removed,
+            )?;
+            edit.sync_track_sidecars()?;
+            crate::rack_transactions::midi_learn::remap_chains(
+                edit.document.to_mut(),
+                track,
+                host,
+                &removed,
             )?;
             (track, index)
         }

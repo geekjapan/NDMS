@@ -423,3 +423,55 @@ fn f1022_gamepad_axis_return_to_rest_records_until_stop() {
     assert_eq!(points[2], serde_json::json!({"beat":4.0,"value":0.0}));
     assert_eq!(points[3], serde_json::json!({"beat":8.0,"value":0.0}));
 }
+
+#[test]
+fn rack_midi_learn_gamepad_button_press_toggles_drum_pad_once() {
+    use crate::midi_monitor::rack_learn::Target;
+    use ndms_session::{DeviceKind, RackEdit};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut project = session(&temp.path().join("gamepad.nota"), "Other");
+    let (_, rack) = super::rack_learn::rack(&mut project, DeviceKind::Instrument, 4);
+    project
+        .apply_manual(
+            project.stamp(),
+            &[Command::EditRack {
+                rack,
+                edit: RackEdit::AddChain {
+                    instrument_kind: None,
+                },
+            }],
+        )
+        .unwrap();
+    let mut controller = Controller::default();
+    let mut input = Input::new();
+    let sample = |buttons: &[usize]| [pad(1, buttons, [0.0; AXES])];
+    input.drive(&mut controller, &mut project, 1, &sample(&[]));
+    controller.learn_rack = true;
+    let ctx = Context::default();
+    super::rack_learn::pick(
+        &ctx,
+        &project,
+        Target {
+            rack,
+            chain: 0,
+            solo: false,
+        },
+        "Mute pad",
+    );
+    assert!(
+        controller
+            .poll(&ctx, Some(&project), None, true, &mut |_, _, _, _| {})
+            .is_empty()
+    );
+
+    input.drive(&mut controller, &mut project, 50, &sample(&[0]));
+    assert_eq!(project.rack_midi_mappings().count(), 1);
+    assert!(!project.rack_state(rack).unwrap().chains[0].mute);
+    input.drive(&mut controller, &mut project, 1, &sample(&[]));
+    input.drive(&mut controller, &mut project, 1, &sample(&[0]));
+    assert!(project.rack_state(rack).unwrap().chains[0].mute);
+    input.drive(&mut controller, &mut project, 1, &sample(&[0]));
+    input.drive(&mut controller, &mut project, 1, &sample(&[]));
+    assert!(project.rack_state(rack).unwrap().chains[0].mute);
+}

@@ -73,6 +73,7 @@ pub(crate) struct TrackIdentity {
     pub audio_devices: Vec<DeviceId>,
     pub midi_devices: Vec<DeviceId>,
     pub instrument: Option<DeviceId>,
+    pub instrument_part_layout: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -277,6 +278,7 @@ impl TrackIdentity {
                 || track["instrument"].is_null() && track["type"].as_u64() == Some(1))
                 && track["instrument"]["kind"].as_i64() != Some(-2))
             .then(DeviceId::new),
+            instrument_part_layout: 0,
             midi: items(&track["midiClips"])
                 .iter()
                 .map(ClipIdentity::from_clip)

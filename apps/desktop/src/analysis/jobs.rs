@@ -193,8 +193,7 @@ pub(super) fn run_model(
     }
 }
 
-fn read_audio(path: &Path, job: &mut Job<'_>) -> Result<(PathBuf, Audio, u16), AnalysisError> {
-    job.cancellation.check()?;
+fn audio_path(path: &Path) -> Result<PathBuf, AnalysisError> {
     if !path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -218,8 +217,19 @@ fn read_audio(path: &Path, job: &mut Job<'_>) -> Result<(PathBuf, Audio, u16), A
     if metadata.len() > MAX_SOURCE_BYTES {
         return Err(AnalysisError::Audio("the selected file exceeds 64 MiB"));
     }
-    let mut reader = Preview::open(&path)
+    Ok(path)
+}
+
+fn read_audio(path: &Path, job: &mut Job<'_>) -> Result<(PathBuf, Audio, u16), AnalysisError> {
+    job.cancellation.check()?;
+    let path = audio_path(path)?;
+    let reader = Preview::open(&path)
         .map_err(|_| AnalysisError::Audio("cannot read the selected WAV, FLAC or MP3 audio"))?;
+    let (audio, channels) = read_preview(reader, job)?;
+    Ok((path, audio, channels))
+}
+
+fn read_preview(mut reader: Preview, job: &mut Job<'_>) -> Result<(Audio, u16), AnalysisError> {
     let metadata = reader.metadata();
     if !(8000..=192_000).contains(&metadata.sample_rate) {
         return Err(AnalysisError::Audio(
@@ -269,12 +279,51 @@ fn read_audio(path: &Path, job: &mut Job<'_>) -> Result<(PathBuf, Audio, u16), A
         ));
     }
     Ok((
-        path,
         Audio {
             sample_rate: metadata.sample_rate,
             frames,
         },
         metadata.channels.min(2),
+    ))
+}
+
+fn read_candidate(
+    path: &Path,
+    job: &mut Job<'_>,
+) -> Result<(Audio, u16, Option<Audio>), AnalysisError> {
+    let path = audio_path(path)?;
+    if let Ok(reader) = Preview::open(&path) {
+        let (audio, channels) = read_preview(reader, job)?;
+        return Ok((audio, channels, None));
+    }
+    let invalid = AnalysisError::Audio("cannot read the selected WAV, FLAC or MP3 audio");
+    let file = fs::File::open(&path).map_err(|_| invalid)?;
+    if file
+        .metadata()
+        .map_err(|_| AnalysisError::Audio("cannot read the selected audio"))?
+        .len()
+        > MAX_SOURCE_BYTES
+    {
+        return Err(AnalysisError::Audio("the selected file exceeds 64 MiB"));
+    }
+    let decoded = ndms_import::decode_chamber_ir(file, 2 * MAX_SECONDS as usize * 192_000, || {
+        job.cancellation.is_cancelled()
+    });
+    job.cancellation.check()?;
+    let decoded = decoded.map_err(|_| AnalysisError::Audio("cannot decode the selected audio"))?;
+    let rate = decoded.metadata.sample_rate;
+    if decoded.right_input.is_none()
+        || !(8_000..=192_000).contains(&rate)
+        || decoded.audio.frames.len() as u64 > MAX_SECONDS * u64::from(rate)
+    {
+        return Err(AnalysisError::Audio(
+            "expected four-channel audio up to 30 seconds at 8–192 kHz",
+        ));
+    }
+    Ok((
+        decoded.audio,
+        decoded.metadata.channels,
+        decoded.right_input,
     ))
 }
 
@@ -305,18 +354,24 @@ fn find_similar(
         if let Ok(resolved) = path.canonicalize()
             && paths.insert(resolved)
         {
-            let profile = read_audio(path, job).and_then(|(_, audio, channels)| {
+            let profile = read_candidate(path, job).and_then(|(audio, channels, right_input)| {
                 let duration_sec = audio.frames.len() as f64 / f64::from(audio.sample_rate);
                 let timbre = timbre(&audio, job)?;
                 let name = file_label(path);
                 let bytes = audio
                     .frames
                     .capacity()
+                    .saturating_add(
+                        right_input
+                            .as_ref()
+                            .map_or(0, |audio| audio.frames.capacity()),
+                    )
                     .saturating_mul(size_of::<[f32; 2]>());
                 let audio = (retain_audio && retained + bytes <= MAX_RETAINED_AUDIO).then(|| {
                     retained += bytes;
                     Arc::new(super::sharing::SampleCandidate {
                         audio: Arc::new(audio),
+                        right_input: right_input.map(Arc::new),
                         channels,
                         name: name.clone(),
                         detected_root: path
@@ -406,4 +461,49 @@ pub(super) fn save(
             "Could not save the project. Choose an unused .nota path in a writable folder.".into(),
         ),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn chamber_quad_candidate_keeps_four_channels_for_the_owner_grant() {
+    let temp = tempfile::tempdir().unwrap();
+    let anchor = temp.path().join("anchor.wav");
+    Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.125; 2]; 64],
+    }
+    .write_wav(&anchor)
+    .unwrap();
+    let candidate = temp.path().join("candidate.flac");
+    fs::write(
+        &candidate,
+        include_bytes!("../../../../crates/import/tests/fixtures/chamber-quad.flac"),
+    )
+    .unwrap();
+    let Output::Matches {
+        profiles, skipped, ..
+    } = run_with_samples(
+        Operation::Similarity,
+        &anchor,
+        &[candidate],
+        None,
+        true,
+        &mut Job {
+            cancellation: &Cancellation::default(),
+            progress: &mut |_| {},
+        },
+    )
+    .unwrap()
+    else {
+        panic!("expected a retained audio candidate");
+    };
+    assert_eq!(skipped, 0);
+    assert_eq!(profiles.len(), 1);
+    let asset = profiles[0].audio.as_ref().unwrap().prepare().unwrap();
+    asset.verify().unwrap();
+    assert_eq!(asset.audio().frames[0], [0.25, -0.5]);
+    assert_eq!(
+        asset.chamber_right_input().unwrap().frames[0],
+        [0.75, -0.25]
+    );
 }

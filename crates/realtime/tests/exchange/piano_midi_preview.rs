@@ -211,6 +211,74 @@ fn master_volume_and_pan_previews_use_their_own_curves_and_cancel_in_place() {
 }
 
 #[test]
+fn session_envelope_preview_replaces_and_restores_only_the_selected_slot_without_allocating() {
+    use ndms_engine::WarpClipId;
+
+    let source = super::impulse();
+    let mut manifest = source.manifest().clone();
+    manifest["sceneCount"] = json!(5);
+    manifest["tracks"].as_array_mut().unwrap().truncate(1);
+    let track = &mut manifest["tracks"][0];
+    let clip = track["audioClips"][0].clone();
+    track["sessionSlots"] = json!([
+        {"scene":4,"quant":0,"lengthBeats":0.25,"loop":true,"audio":clip},
+        {"scene":0,"quant":0,"lengthBeats":4,"audio":clip}
+    ]);
+    let original = source.with_manifest(manifest).unwrap();
+    let render = || connect(Renderer::prepare(&original, RATE).unwrap(), FIRST);
+    let (mut control, mut audio) = render();
+    let (mut reference, mut clean) = render();
+    for sender in [&mut control, &mut reference] {
+        sender.play();
+        sender.queue_slot(FIRST, 0, 4).unwrap();
+    }
+    // One quarter of a beat at 120 BPM includes both calibration impulses.
+    let mut expected = vec![[0.; 2]; (RATE / 8) as usize];
+    let mut actual = expected.clone();
+    clean.process(&mut expected);
+    audio.process(&mut actual);
+    assert_eq!(actual, expected);
+
+    let preview = |target, value| {
+        let mut candidate = original.manifest().clone();
+        candidate["tracks"][0]["sessionSlots"][0]["audio"]["volumeEnvelope"] =
+            json!([{"beat":0, "value":value}]);
+        MidiPreview::prepare_clip_envelopes_at(
+            &original.with_manifest(candidate).unwrap(),
+            RATE.into(),
+            target,
+        )
+        .unwrap()
+    };
+    let slot = WarpClipId::Session { track: 0, scene: 4 };
+    assert!(
+        !preview(slot, 0.5).replaces(&preview(WarpClipId::Arrangement { track: 0, clip: 0 }, 0.5))
+    );
+    for (address, level) in [
+        (slot, 0.25_f32),
+        (slot, 0.5),
+        (WarpClipId::Session { track: 0, scene: 0 }, 1.0),
+        (slot, 0.0),
+    ] {
+        control
+            .preview_midi(FIRST, preview(address, level))
+            .unwrap();
+        clean.process(&mut expected);
+        assert_eq!(memory_operations(|| audio.process(&mut actual)), (0, 0));
+        assert!(!control.midi_preview_rejected());
+        assert!(expected.iter().flatten().any(|sample| sample.abs() > 1e-4));
+        for (sample, baseline) in actual.iter().flatten().zip(expected.iter().flatten()) {
+            assert!((*sample - *baseline * level).abs() < 1e-6);
+        }
+    }
+    control.cancel_midi_preview();
+    clean.process(&mut expected);
+    assert_eq!(memory_operations(|| audio.process(&mut actual)), (0, 0));
+    assert_eq!(actual, expected);
+    assert_eq!(control.snapshot().stamp, FIRST);
+}
+
+#[test]
 fn folding_between_note_preview_and_the_audio_block_still_plays_the_preview() {
     let mut base = Renderer::prepare(&document(None, true), RATE).unwrap();
     let readback = base.observe_instruments().unwrap().unwrap();

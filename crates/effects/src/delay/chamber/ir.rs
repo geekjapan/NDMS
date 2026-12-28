@@ -298,13 +298,17 @@ fn invalid_state(reason: &str) -> EffectError {
     EffectError::Invalid(format!("Chamber IR state: {reason}"))
 }
 
-pub fn encode_user(
+pub fn encode_user<const N: usize>(
     name: &str,
-    frames: &[[f32; 2]],
+    frames: &[[f32; N]],
     sample_rate: u32,
     channels: u16,
 ) -> Result<Vec<u8>, EffectError> {
-    if !(1..=2).contains(&channels) || sample_rate == 0 || name.len() > 4096 {
+    if !matches!(channels, 1 | 2 | 4)
+        || usize::from(channels) > N
+        || sample_rate == 0
+        || name.len() > 4096
+    {
         return Err(invalid_state("invalid sample rate, channel count, or name"));
     }
     let frames_iter = || {

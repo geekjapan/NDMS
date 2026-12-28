@@ -216,6 +216,36 @@ fn length_uses_known_duration_and_releases_once() {
 }
 
 #[test]
+fn length_triggers_legato_on_release_and_stops_at_the_bar() {
+    let mut p = defaults(MidiEffectKind::NoteLength);
+    p[5] = 1.0; // Note-off trigger.
+    p[9] = 1.0; // Legato.
+    p[10] = 1.0; // Clip to bar.
+    let mut fx = prepare(json!([{"kind":3,"params":p}]));
+    let moves = [
+        note(4800, true, 60, 99, 12),
+        note(12_000, false, 60, 0, 12),
+        note(14_400, true, 64, 88, 13),
+        note(19_200, false, 64, 0, 13),
+    ];
+    assert_eq!(
+        run(&mut fx, 72_000, 24_000, &moves),
+        [
+            note(12_000, true, 60, 99, 12),
+            note(19_200, false, 60, 0, 12),
+            note(19_200, true, 64, 88, 13),
+        ]
+    );
+    assert_eq!(run(&mut fx, 96_000, 512, &[]), [note(0, false, 64, 0, 13)]);
+    assert!(run(&mut fx, 96_512, 512, &[]).is_empty());
+
+    let before_bar = run(&mut fx, 72_000, 24_000, &moves);
+    assert_eq!(before_bar.len(), 3);
+    fx.reset();
+    assert!(run(&mut fx, 96_000, 512, &[]).is_empty());
+}
+
+#[test]
 fn chord_and_scale_follow_chain_order() {
     let mut chord = defaults(MidiEffectKind::Chord);
     chord[6] = 0.0;

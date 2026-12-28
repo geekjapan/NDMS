@@ -86,7 +86,10 @@ impl Candidate<'_> {
             self.grouping_budget.as_mut(),
         )?);
         if let LinkOwner::Track(track) = owner {
-            let ids = &mut self.ids.0[track];
+            self.sync_track_sidecars()?;
+            if instrument {
+                remap_rack_devices(self, track, DeviceKind::Instrument, &[None])?;
+            }
             for (kind, run, insert) in [
                 (DeviceKind::Midi, plan.midi, plan.family == Family::Midi),
                 (
@@ -96,11 +99,27 @@ impl Candidate<'_> {
                 ),
             ] {
                 let Run { first, count } = run;
-                ids.device_chain_mut(kind)
+                if count != 0 {
+                    let old_count = self.ids.0[track].devices(kind).len();
+                    let mapping: Vec<_> = (0..old_count)
+                        .map(|old| {
+                            if old < first {
+                                Some(old)
+                            } else if old >= first + count {
+                                Some(old - count + usize::from(insert))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    remap_rack_devices(self, track, kind, &mapping)?;
+                }
+                self.ids.0[track]
+                    .device_chain_mut(kind)
                     .splice(first..first + count, insert.then(DeviceId::new));
             }
             if instrument {
-                ids.instrument = Some(DeviceId::new());
+                self.ids.0[track].instrument = Some(DeviceId::new());
             }
         }
         Ok((plan.kind, plan.index))
@@ -164,7 +183,32 @@ impl Candidate<'_> {
             index,
             &rack,
         )?;
+        self.document = Cow::Owned(document);
         if let LinkOwner::Track(track) = owner {
+            self.sync_track_sidecars()?;
+            if family == Family::Instrument {
+                remap_rack_devices(self, track, DeviceKind::Instrument, &[None])?;
+                if result.audio_count > 0 {
+                    let mapping: Vec<_> = (0..self.ids.0[track].audio_devices.len())
+                        .map(|old| Some(old + result.audio_count))
+                        .collect();
+                    remap_rack_devices(self, track, DeviceKind::Audio, &mapping)?;
+                }
+            } else {
+                let (stage, inserted) = if family == Family::Effect {
+                    (DeviceKind::Audio, result.audio_count)
+                } else {
+                    (DeviceKind::Midi, result.midi_count)
+                };
+                let mapping: Vec<_> = (0..self.ids.0[track].devices(stage).len())
+                    .map(|old| match old.cmp(&index) {
+                        std::cmp::Ordering::Less => Some(old),
+                        std::cmp::Ordering::Equal => None,
+                        std::cmp::Ordering::Greater => Some(old - 1 + inserted),
+                    })
+                    .collect();
+                remap_rack_devices(self, track, stage, &mapping)?;
+            }
             let ids = &mut self.ids.0[track];
             let audio_ids = (0..result.audio_count).map(|_| DeviceId::new());
             let midi_ids = (0..result.midi_count).map(|_| DeviceId::new());
@@ -182,7 +226,6 @@ impl Candidate<'_> {
                 }
             }
         }
-        self.document = Cow::Owned(document);
         Ok(result)
     }
 
@@ -191,6 +234,20 @@ impl Candidate<'_> {
             self.track_index(id).map(LinkOwner::Track)
         })
     }
+}
+
+fn remap_rack_devices(
+    edit: &mut Candidate<'_>,
+    track: usize,
+    kind: DeviceKind,
+    mapping: &[Option<usize>],
+) -> Result<(), SessionError> {
+    crate::rack_transactions::midi_learn::remap_devices(
+        edit.document.to_mut(),
+        track,
+        kind,
+        mapping,
+    )
 }
 
 fn bus(manifest: &Value, owner: LinkOwner) -> &Value {

@@ -20,6 +20,7 @@ pub struct PreparedAudio {
     path: PathBuf,
     audio: Arc<Audio>,
     channels: u16,
+    chamber_right_input: Option<Box<Self>>,
     info: Arc<OnceLock<PreparedAudioInfo>>,
     backing: Arc<Metadata>,
     _directory: Arc<tempfile::TempDir>,
@@ -118,6 +119,7 @@ impl StreamedAudio {
             path: self.path.clone(),
             audio,
             channels: self.source.channels,
+            chamber_right_input: None,
             info: Arc::new(OnceLock::new()),
             backing: Arc::new(backing),
             _directory: Arc::clone(&self._directory),
@@ -186,13 +188,54 @@ impl PreparedAudio {
             path,
             audio,
             channels,
+            chamber_right_input: None,
             info: Arc::new(OnceLock::new()),
             backing: Arc::new(backing),
             _directory: Arc::new(directory),
         })
     }
 
+    /// Stage both stereo pairs of a true-stereo Chamber source under the same edit capability.
+    pub fn stage_chamber_ir(
+        audio: Arc<Audio>,
+        channels: u16,
+        right_input: Option<Arc<Audio>>,
+    ) -> Result<Self, ProjectError> {
+        match right_input {
+            Some(right)
+                if channels == 4
+                    && audio.sample_rate == right.sample_rate
+                    && audio.frames.len() == right.frames.len()
+                    && audio.frames.len() <= Self::MAX_VERIFIED_FRAMES / 2 =>
+            {
+                let mut asset = Self::stage(audio, 2)?;
+                asset.chamber_right_input = Some(Box::new(Self::stage(right, 2)?));
+                Ok(asset)
+            }
+            None => Self::stage(audio, channels),
+            Some(_) => Err(ProjectError::InvalidManifest(
+                "invalid true-stereo Chamber audio".into(),
+            )),
+        }
+    }
+
+    pub fn chamber_right_input(&self) -> Option<&Audio> {
+        self.chamber_right_input
+            .as_ref()
+            .map(|input| input.audio.as_ref())
+    }
+
+    fn require_mono_or_stereo(&self) -> Result<(), ProjectError> {
+        if self.chamber_right_input.is_some() {
+            return Err(ProjectError::InvalidManifest(
+                "four-channel audio requires a Chamber device".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn streamed(&self) -> Result<StreamedAudio, ProjectError> {
+        self.require_mono_or_stereo()?;
         self.check_backing()?;
         let source = open_disk(&self.path)?;
         self.check_backing()?;
@@ -249,6 +292,9 @@ impl PreparedAudio {
         {
             return Err(ProjectError::UnsafeReference(self.path.clone()));
         }
+        if let Some(right) = &self.chamber_right_input {
+            right.check_backing()?;
+        }
         Ok(())
     }
 
@@ -262,6 +308,9 @@ impl PreparedAudio {
         if path != self.path || read_info(&path)? != self.info() {
             return Err(ProjectError::UnsafeReference(self.path.clone()));
         }
+        if let Some(right) = &self.chamber_right_input {
+            right.verify()?;
+        }
         self.check_backing()
     }
 }
@@ -269,6 +318,7 @@ impl PreparedAudio {
 impl ProjectDocument {
     /// Attach only the exact private WAV grant supplied by a prepared asset.
     pub fn with_prepared_audio_asset(&self, asset: PreparedAudio) -> Result<Self, ProjectError> {
+        asset.require_mono_or_stereo()?;
         asset.verify()?;
         let mut document = self.clone();
         document.keep_prepared_audio(asset);
@@ -330,6 +380,7 @@ impl ProjectDocument {
         asset: PreparedAudio,
         beat: f64,
     ) -> Result<(Self, usize), ProjectError> {
+        asset.require_mono_or_stereo()?;
         if !beat.is_finite() {
             return Err(ProjectError::InvalidManifest(
                 "invalid clip placement".into(),

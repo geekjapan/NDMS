@@ -244,6 +244,45 @@ fn invalid_sample_commands_leave_the_whole_batch_uncommitted() {
 }
 
 #[test]
+fn chamber_quad_cannot_be_attached_as_session_or_arrangement_audio() {
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{"type":0,"name":"Audio"}]);
+    let document = document.with_manifest(manifest).unwrap();
+    let mut session = ProjectSession::new(document.clone());
+    let track = session.track_id(0).unwrap();
+    let stereo = |frame| {
+        Arc::new(Audio {
+            sample_rate: 48_000,
+            frames: vec![frame; 64],
+        })
+    };
+    let quad =
+        PreparedAudio::stage_chamber_ir(stereo([0.25, -0.5]), 4, Some(stereo([-0.25, 0.75])))
+            .unwrap();
+    let stamp = session.stamp();
+    let rejected = session.apply(
+        stamp,
+        &[
+            Command::SetTempo { bpm: 132.0 },
+            Command::add_prepared_session_audio(track, 0, quad.clone(), 1.0),
+        ],
+    );
+    assert!(rejected.is_err());
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), document.manifest());
+    assert_eq!(session.document().sample_files().count(), 0);
+    assert!(!session.can_undo());
+    assert!(document.with_prepared_audio_asset(quad.clone()).is_err());
+    assert!(
+        document
+            .with_prepared_audio_clip(0, quad.clone(), 0.0)
+            .is_err()
+    );
+    assert!(quad.streamed().is_err());
+}
+
+#[test]
 fn prepared_session_audio_saves_only_final_slot_assets() {
     let document = ProjectDocument::new();
     let mut manifest = document.manifest().clone();

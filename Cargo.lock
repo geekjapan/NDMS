@@ -1253,9 +1253,10 @@ dependencies = [
 
 [[package]]
 name = "dispatch"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd0c93bb4b0c6d9b77f4435b0ae98c24d17f1c45b2ff844c6151a07256ca923b"
+version = "0.2.0+ndms.1"
+dependencies = [
+ "dispatch2",
+]
 
 [[package]]
 name = "dispatch2"

@@ -18,14 +18,18 @@ use super::{
 const MAX_CODE: usize = 65_536;
 const MAX_INLINE_DEPTH: usize = 16;
 
-pub(super) struct Lowered {
+pub(super) struct Lowered<'a> {
     pub image: Image,
     pub name: String,
     pub card: Option<String>,
     pub slots: Vec<u32>,
+    pub sample_names: Vec<&'a str>,
 }
 
-pub(super) fn build(module: &syntax::Module, prior_slots: &[u32]) -> Result<Lowered, Diagnostic> {
+pub(super) fn build<'a>(
+    module: &'a syntax::Module,
+    prior_slots: &[u32],
+) -> Result<Lowered<'a>, Diagnostic> {
     Compiler::new(prior_slots).build(module)
 }
 
@@ -86,6 +90,7 @@ struct Compiler<'a> {
     constants: HashMap<u64, usize>,
     slots: Vec<u32>,
     functions: HashMap<&'a str, &'a Function>,
+    sample_names: Vec<&'a str>,
     buffer_bytes: usize,
     site_slots: usize,
     sidechain: bool,
@@ -116,19 +121,21 @@ impl<'a> Compiler<'a> {
             constants: HashMap::new(),
             slots: prior_slots.to_vec(),
             functions: HashMap::new(),
+            sample_names: Vec::new(),
             buffer_bytes: 0,
             site_slots: 0,
             sidechain: false,
         }
     }
 
-    fn build(mut self, module: &'a syntax::Module) -> Result<Lowered, Diagnostic> {
+    fn build(mut self, module: &'a syntax::Module) -> Result<Lowered<'a>, Diagnostic> {
         let (name, card) = self.device(module)?;
         Ok(Lowered {
             image: self.image,
             name,
             card,
             slots: self.slots,
+            sample_names: self.sample_names,
         })
     }
 

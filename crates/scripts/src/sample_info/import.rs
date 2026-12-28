@@ -150,7 +150,11 @@ impl Grant {
             name: self.name,
             detected: self.detected,
             sample_id: PreparedSampleInfo::id_for(info),
-            channels: info.channels,
+            channels: if audio.chamber_right_input().is_some() {
+                4
+            } else {
+                info.channels
+            },
             frames: info.frames,
             sample_rate: info.sample_rate,
             slot_bpm: project.transport.bpm,
@@ -232,7 +236,7 @@ pub(crate) fn stage_destination(
         } => {
             const CHAMBER: i32 = 20;
             const USER_IR_MODE: usize = 6;
-            let name = approved_source(project, path, used)?.name.clone();
+            let name = approved_source(project, path, used, true)?.name.clone();
             let device = if track_id == 0 {
                 project
                     .master_devices
@@ -267,7 +271,7 @@ pub(crate) fn stage_destination(
             scene,
             ref path,
         } => {
-            let source = approved_source(project, path, used)?;
+            let source = approved_source(project, path, used, false)?;
             let length =
                 source.frames as f64 / f64::from(source.sample_rate) * source.slot_bpm / 60.0;
             arrangement.stage_sample_slot(track_id, scene, length)?;
@@ -279,7 +283,7 @@ pub(crate) fn stage_destination(
             ref path,
             root_note,
         } => {
-            let name = approved_source(project, path, used)?.name.clone();
+            let name = approved_source(project, path, used, false)?.name.clone();
             if root_note > 127
                 || !project.racks.contains_key(&track_id)
                 || project
@@ -305,7 +309,7 @@ pub(crate) fn stage_destination(
             voice,
             ref path,
         } => {
-            let name = approved_source(project, path, used)?.name.clone();
+            let name = approved_source(project, path, used, false)?.name.clone();
             let voice = voice.clamp(0, 7) as u8;
             project
                 .rhythm_controls_for_edit(track_id)?
@@ -322,13 +326,22 @@ fn approved_source<'a>(
     project: &'a ProjectView,
     path: &str,
     used: &mut usize,
+    chamber: bool,
 ) -> Result<&'a Descriptor, &'static str> {
     let source = project
         .sample_import
         .as_ref()
         .filter(|source| source.reference == path)
         .ok_or("sample is not approved for this local run")?;
-    *used = used.saturating_add(source.frames);
+    if source.channels == 4 && !chamber {
+        return Err("four-channel audio requires a Chamber device");
+    }
+    let frames = if source.channels == 4 {
+        source.frames * 2
+    } else {
+        source.frames
+    };
+    *used = used.saturating_add(frames);
     if *used > 16_000_000 {
         return Err("sample assignments exceed the frame limit");
     }
@@ -367,7 +380,7 @@ impl<'a> Assignment<'a> {
         track: u32,
         used: &mut usize,
     ) -> Result<(u8, String), &'static str> {
-        let source = approved_source(project, &self.args.path, used)?;
+        let source = approved_source(project, &self.args.path, used, false)?;
         let root = source
             .detected
             .filter(|_| self.args.detect_root)

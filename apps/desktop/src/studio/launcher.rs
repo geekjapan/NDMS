@@ -27,6 +27,7 @@ mod slot_length;
 const EDIT_WIDTH: f32 = 27.0;
 const EDIT_GAP: f32 = 4.0;
 const CUE_WIDTH: f32 = 22.0;
+const MONITOR_WIDTH: f32 = 36.0;
 const SCENE_WIDTH: f32 = 196.0;
 const TRACK_WIDTH: f32 = 150.0;
 const ROW_HEIGHT: f32 = 34.0;
@@ -57,6 +58,7 @@ struct TrackColumn {
     ancestors: Vec<TrackId>,
     armed: bool,
     cued: bool,
+    monitor: bool,
     edit_link: bool,
     color: i64,
     effective_color: usize,
@@ -204,6 +206,7 @@ impl SessionGrid {
                     ancestors: ancestors(session, source, track_index),
                     armed: track["armed"] == true,
                     cued: track["cue"] == true,
+                    monitor: track["monitor"] == true,
                     edit_link: track["editLink"] == true,
                     color: track["colorIndex"].as_i64().unwrap_or(-1),
                     effective_color: track_palette_index(source, track_index),
@@ -695,6 +698,22 @@ impl SessionGrid {
                         });
                     }
                 });
+                if tracks.iter().any(|track| track.kind == TrackKind::Audio) {
+                    ui.horizontal(|ui| {
+                        lane_cell(ui, SCENE_WIDTH, |ui| {
+                            ui.label(theme::secondary(
+                                controls.track_menu.language.text("Input monitoring"),
+                            ));
+                        });
+                        for &track in tracks {
+                            lane_cell(ui, track_width, |ui| {
+                                ui.push_id(("monitor", track.id), |ui| {
+                                    controls.monitor_track(ui, track);
+                                });
+                            });
+                        }
+                    });
+                }
                 ui.separator();
                 egui::ScrollArea::vertical()
                     .id_salt("session-scenes")
@@ -745,7 +764,12 @@ impl SessionGrid {
     ) {
         let language = controls.track_menu.language;
         let track_width = (ui.available_width() * 0.26).clamp(74.0, TRACK_WIDTH);
-        let end_width = 98.0 + controls.cue_room();
+        let monitor_room = if tracks.iter().any(|track| track.kind == TrackKind::Audio) {
+            2.0 * (MONITOR_WIDTH + EDIT_GAP)
+        } else {
+            0.0
+        };
+        let end_width = 98.0 + controls.cue_room() + monitor_room;
         let scroll = egui::ScrollArea::vertical()
             .id_salt("session-lanes")
             .animated(false)
@@ -779,6 +803,7 @@ impl SessionGrid {
                                 .id_salt("session-scene-columns")
                                 .animated(false)
                                 .max_width(grid_width)
+                                .min_scrolled_width(0.0)
                                 .auto_shrink([false, true])
                                 .show_viewport(ui, |ui, viewport| {
                                     let stride = SCENE_WIDTH + spacing.x;
@@ -838,6 +863,11 @@ impl SessionGrid {
                             lane_cell(ui, end_width, |ui| {
                                 let Some(track) = row.checked_sub(1).map(|index| tracks[index])
                                 else {
+                                    if monitor_room > 0.0 {
+                                        ui.label(theme::secondary(
+                                            language.text("Input monitoring"),
+                                        ));
+                                    }
                                     return;
                                 };
                                 ui.push_id((track.id, controls.stamp.revision), |ui| {
@@ -859,6 +889,7 @@ impl SessionGrid {
                                         controls.input.select_track = Some(track.id);
                                         controls.input.open_mixer = true;
                                     }
+                                    controls.monitor_track(ui, track);
                                 });
                             });
                         }
@@ -1439,6 +1470,38 @@ impl GridControls<'_> {
                 &mut self.input.commands,
             );
         }
+    }
+
+    fn monitor_track(&mut self, ui: &mut Ui, track: &TrackColumn) {
+        if track.kind != TrackKind::Audio {
+            return;
+        }
+        let language = self.track_menu.language;
+        ui.add_enabled_ui(!self.runtime.session_recording, |ui| {
+            ui.spacing_mut().item_spacing.x = EDIT_GAP;
+            ui.spacing_mut().button_padding.x = 4.0;
+            for (value, mode) in [(true, "In"), (false, "Auto")] {
+                let selected = track.monitor == value;
+                let response = ui.add_sized(
+                    [MONITOR_WIDTH, 28.0],
+                    Button::selectable(selected, language.text(mode)).truncate(),
+                );
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::SelectableLabel,
+                        response.enabled(),
+                        selected,
+                        format!("{} · {}", language.text(mode), track.name),
+                    )
+                });
+                if crate::workspace_ui::project_focus(ui, response).clicked() && !selected {
+                    self.input.commands.push(Command::SetInputMonitor {
+                        track: track.id,
+                        value,
+                    });
+                }
+            }
+        });
     }
 
     fn stop_track(&mut self, grid: &SessionGrid, ui: &mut Ui, track: &TrackColumn) {

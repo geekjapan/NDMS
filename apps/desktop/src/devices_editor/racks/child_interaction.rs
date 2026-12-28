@@ -152,7 +152,7 @@ pub(super) fn header(
                 let can_paste = snapshots(ui, location.stamp, rack_kind, chain, index)
                     .next()
                     .is_some();
-                action = clipboard::menu(ui, child.can_copy, can_paste, true);
+                action = clipboard::menu(ui, child.can_copy, can_paste, child.can_copy, true);
             });
             if let Some(action) = action {
                 run(
@@ -267,6 +267,7 @@ fn run(
         let (session, outer_chain, commands) = edit.clipboard_context();
         let mut batch = Vec::new();
         let mut drops_routes = false;
+        let total = clipboard::get(ui.ctx(), session.stamp()).len();
         let snapshots: Vec<_> = snapshots(ui, session.stamp(), rack_kind, chain, index).collect();
         for kind in [DeviceKind::Midi, DeviceKind::Audio] {
             let at = child
@@ -290,13 +291,17 @@ fn run(
                 });
             }
         }
-        clipboard::apply(
-            ui,
-            session,
-            commands,
-            batch,
-            drops_routes.then_some("Pasted without external routing."),
-        );
+        let skipped = total - batch.len();
+        if batch.is_empty() && skipped > 0 {
+            clipboard::report(
+                ui,
+                session.stamp(),
+                Some("This chain cannot take the copied devices.".into()),
+            );
+            return;
+        }
+        let notice = clipboard::paste_notice(skipped, drops_routes);
+        clipboard::apply(ui, session, commands, batch, notice.as_deref());
         return;
     }
 

@@ -30,6 +30,7 @@ fn local_sample_script_uses_scoped_mcp_metadata_and_restores_edits() {
                 sample_rate: 48_000,
                 frames: vec![[0.777, 0.777]],
             }),
+            right_input: None,
             channels: 2,
             name: name.into(),
             detected_root: Some(60),

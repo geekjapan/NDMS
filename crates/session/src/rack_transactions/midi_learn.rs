@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Rack MIDI target addresses follow Nota MidiLearn.cs at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use ndms_project::ProjectDocument;
+use serde_json::{Value, json};
+
+use crate::{
+    DeviceId, DeviceKind, LaunchMapping, ProjectSession, SessionError, TrackId, edit::Candidate,
+    identity::DevicePosition,
+};
+
+const MUTE: u64 = 13;
+const SOLO: u64 = 14;
+
+impl ProjectSession {
+    pub fn rack_midi_mappings(
+        &self,
+    ) -> impl Iterator<Item = (TrackId, DeviceId, usize, bool, LaunchMapping)> + '_ {
+        self.document().midi_map_rows().iter().filter_map(|row| {
+            if !crate::launch_mapping::global(row) {
+                return None;
+            }
+            let (index, host, chain, solo) = address(row)?;
+            let track = self.track_id(index)?;
+            let (stage, slot) = match host {
+                -1 => (DeviceKind::Instrument, 0),
+                0.. => (DeviceKind::Audio, host as usize),
+                -99_999..=-1000 => (
+                    DeviceKind::Midi,
+                    usize::try_from(-1000_i64 - i64::from(host)).ok()?,
+                ),
+                _ => return None,
+            };
+            let rack = self.device_id(track, stage, slot)?;
+            Some((track, rack, chain, solo, LaunchMapping::read(row)?))
+        })
+    }
+}
+
+fn address(row: &Value) -> Option<(usize, i32, usize, bool)> {
+    let solo = match row["Kind"].as_u64()? {
+        MUTE => false,
+        SOLO => true,
+        _ => return None,
+    };
+    Some((
+        crate::launch_mapping::row_index(row, "TrackIndex")?,
+        i32::try_from(row["DeviceIndex"].as_i64()?).ok()?,
+        crate::launch_mapping::row_index(row, "ParamIndex")?,
+        solo,
+    ))
+}
+
+pub(super) fn edit(
+    document: &mut ProjectDocument,
+    track: usize,
+    host: i32,
+    chain: usize,
+    solo: bool,
+    mapping: Option<LaunchMapping>,
+) -> Result<(), SessionError> {
+    if mapping.is_some_and(|mapping| !mapping.valid()) {
+        return Err(SessionError::InvalidEdit("invalid rack MIDI mapping"));
+    }
+    let rows = crate::launch_mapping::editable(document)?;
+    let matches_target = |row: &Value| {
+        crate::launch_mapping::global(row) && address(row) == Some((track, host, chain, solo))
+    };
+    let Some(mapping) = mapping else {
+        rows.retain(|row| !matches_target(row));
+        return Ok(());
+    };
+    let (source, channel, number) = mapping.wire_source();
+    let updated = json!({
+        "Kind": if solo { SOLO } else { MUTE },
+        "TrackIndex": track,
+        "DeviceIndex": host,
+        "ParamIndex": chain,
+        "SourceKind": source,
+        "Channel": channel,
+        "Number": number,
+        "RangeMin": mapping.min,
+        "RangeMax": mapping.max,
+        "Invert": mapping.invert,
+    });
+    rows.retain(|row| !matches_target(row));
+    rows.push(updated);
+    Ok(())
+}
+
+pub(crate) fn remap_chains(
+    document: &mut ProjectDocument,
+    track: usize,
+    host: i32,
+    old_to_new: &[Option<usize>],
+) -> Result<(), SessionError> {
+    remap(document, |row, (owner, rack, chain, _)| {
+        if (owner, rack) != (track, host) {
+            return true;
+        }
+        if let Some(Some(new)) = old_to_new.get(chain) {
+            row["ParamIndex"] = json!(new);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+pub(crate) fn remap_devices(
+    document: &mut ProjectDocument,
+    track: usize,
+    kind: DeviceKind,
+    old_to_new: &[Option<usize>],
+) -> Result<(), SessionError> {
+    remap(document, |row, (owner, host, _, _)| {
+        if owner != track {
+            return true;
+        }
+        let slot = match (kind, host) {
+            (DeviceKind::Instrument, -1) => 0,
+            (DeviceKind::Audio, 0..) => host as usize,
+            (DeviceKind::Midi, -99_999..=-1000) => (-1000 - host) as usize,
+            _ => return true,
+        };
+        if let Some(Some(new)) = old_to_new.get(slot) {
+            row["DeviceIndex"] = json!(match kind {
+                DeviceKind::Instrument => -1,
+                DeviceKind::Audio => *new as i64,
+                DeviceKind::Midi => -1000 - *new as i64,
+            });
+            true
+        } else {
+            false
+        }
+    })
+}
+
+fn remap(
+    document: &mut ProjectDocument,
+    mut update: impl FnMut(&mut Value, (usize, i32, usize, bool)) -> bool,
+) -> Result<(), SessionError> {
+    if document
+        .midi_map_rows()
+        .iter()
+        .any(|row| address(row).is_some())
+    {
+        crate::launch_mapping::editable(document)?
+            .retain_mut(|row| address(row).is_none_or(|addr| update(row, addr)));
+    }
+    Ok(())
+}
+
+pub(crate) fn take_device_rows(
+    edit: &mut Candidate<'_>,
+    source: DevicePosition,
+) -> Result<Vec<Value>, SessionError> {
+    let host = crate::rack_edit::host(source)?;
+    let matches = |row: &Value| {
+        address(row).is_some_and(|(track, rack, _, _)| (track, rack) == (source.track, host))
+    };
+    if edit.document.midi_map_rows().is_empty() {
+        return Ok(Vec::new());
+    }
+    edit.sync_track_sidecars()?;
+    if !edit.document.midi_map_rows().iter().any(matches) {
+        return Ok(Vec::new());
+    }
+    Ok(crate::launch_mapping::editable(edit.document.to_mut())?
+        .extract_if(.., |row| matches(row))
+        .collect())
+}
+
+pub(crate) fn append_device_rows(
+    edit: &mut Candidate<'_>,
+    dest: DevicePosition,
+    mut moved: Vec<Value>,
+) -> Result<(), SessionError> {
+    if !moved.is_empty() {
+        let host = crate::rack_edit::host(dest)?;
+        for row in &mut moved {
+            row["TrackIndex"] = json!(dest.track);
+            row["DeviceIndex"] = json!(host);
+        }
+        crate::launch_mapping::editable(edit.document.to_mut())?.append(&mut moved);
+    }
+    Ok(())
+}

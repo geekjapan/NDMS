@@ -553,6 +553,8 @@ pub(crate) fn renderer(
         bypass_fade_track: None,
         duration,
         tracks: prepared,
+        silent_monitor_inputs: Vec::new(),
+        hardware_monitor_routes: Vec::new(),
         hybrid: None,
         mixer,
         effects,

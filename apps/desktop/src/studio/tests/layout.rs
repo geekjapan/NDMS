@@ -501,6 +501,107 @@ fn f0418_session_cue_fits_both_orientations_and_works_with_an_unavailable_pair()
 }
 
 #[test]
+fn f0859_session_input_monitor_changes_only_audio_tracks_and_persists() {
+    let project = ProjectDocument::new();
+    let mut manifest = project.manifest().clone();
+    manifest["sceneCount"] = json!(1);
+    manifest["tracks"] = json!([
+        {"type":1,"name":"Bass"},
+        {"type":0,"name":"Audio"},
+        {"type":2,"name":"Room","returnIndex":0}
+    ]);
+    let session = ProjectSession::new(project.with_manifest(manifest).unwrap());
+    let mut view = SessionView::new(570.0, session);
+    let track = view.session.track_id(1).unwrap();
+    let input_label = "In · Audio";
+    let auto_label = "Auto · Audio";
+    let (_, tree) = view.frame(vec![]);
+    let input = control(&tree, input_label).1;
+    assert_eq!(input.toggled(), Some(accesskit::Toggled::False));
+    assert_eq!(
+        control(&tree, auto_label).1.toggled(),
+        Some(accesskit::Toggled::True)
+    );
+    assert!(
+        tree.nodes
+            .iter()
+            .all(|(_, node)| { !matches!(node.label(), Some("In · Bass" | "Auto · Room")) })
+    );
+
+    let bounds = input.bounds().unwrap();
+    assert!(bounds.x0 >= 0.0 && bounds.x1 <= f64::from(view.width));
+    let point = egui::pos2(
+        ((bounds.x0 + bounds.x1) / 2.0) as f32,
+        ((bounds.y0 + bounds.y1) / 2.0) as f32,
+    );
+    view.frame(length_pointer(point, true, egui::Modifiers::NONE));
+    let (input, _) = view.frame(length_pointer(point, false, egui::Modifiers::NONE));
+    assert_eq!(
+        input.commands,
+        [Command::SetInputMonitor { track, value: true }]
+    );
+    assert!(input.playback.is_none() && input.select_track.is_none());
+    view.session
+        .apply(view.session.stamp(), &input.commands)
+        .unwrap();
+
+    view.width = 350.0;
+    view.preferences.session_grid = Across;
+    view.preferences.dock_placement.track_headers =
+        crate::workspace_ui::dock::TrackHeadersSide::Right;
+    view.runtime.launch = Err("Audio output is unavailable".into());
+    let (_, tree) = view.frame(vec![]);
+    let (in_id, input) = control(&tree, input_label);
+    let auto = control(&tree, auto_label).1;
+    assert_eq!(input.toggled(), Some(accesskit::Toggled::True));
+    assert_eq!(auto.toggled(), Some(accesskit::Toggled::False));
+    let bounds = auto.bounds().unwrap();
+    assert!(bounds.x1 <= f64::from(view.width), "{bounds:?}");
+    assert!(view.frame(activate(in_id)).0.commands.is_empty());
+
+    view.runtime.session_recording = true;
+    let (_, tree) = view.frame(vec![]);
+    let (auto_id, auto) = control(&tree, auto_label);
+    assert!(auto.is_disabled());
+    assert!(view.frame(activate(auto_id)).0.commands.is_empty());
+    view.runtime.session_recording = false;
+
+    view.focus(auto_label);
+    let input = view.key(egui::Key::Enter);
+    assert_eq!(
+        input.commands,
+        [Command::SetInputMonitor {
+            track,
+            value: false
+        }]
+    );
+    view.session
+        .apply(view.session.stamp(), &input.commands)
+        .unwrap();
+    view.session.undo(view.session.stamp()).unwrap();
+    let (_, tree) = view.frame(vec![]);
+    assert_eq!(
+        control(&tree, input_label).1.toggled(),
+        Some(accesskit::Toggled::True)
+    );
+
+    let temporary = tempfile::tempdir().unwrap();
+    let path = temporary.path().join("monitor.nota");
+    ndms_storage::save_as(view.session.document(), &path).unwrap();
+    let mut reopened = SessionView::new(
+        570.0,
+        ProjectSession::new(ProjectDocument::open(&path).unwrap()),
+    );
+    let (_, tree) = reopened.frame(vec![]);
+    assert_eq!(
+        control(&tree, input_label).1.toggled(),
+        Some(accesskit::Toggled::True)
+    );
+    assert!(reopened.session.document().manifest()["tracks"][0]["monitor"].is_null());
+    assert!(reopened.session.document().manifest()["tracks"][2]["monitor"].is_null());
+}
+
+#[test]
 fn f2112_right_session_headers_keep_narrow_tracks_and_launch_controls_reachable() {
     let mut view = SessionView::new(350.0, session());
     view.preferences.session_grid = Across;

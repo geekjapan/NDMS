@@ -36,16 +36,19 @@ impl Device {
         self,
         config: OutputConfig,
         endpoint: AudioEndpoint,
-        counters: Arc<Counters>,
+        counters: &mut Arc<Counters>,
         monitor: MonitorEndpoint,
     ) -> Result<(Stream, OutputConfig), IoError> {
         match self {
             Self::Native(device) => {
+                #[cfg(target_os = "macos")]
+                let counters = Arc::clone(counters);
                 let (stream, config) = device.start(config, endpoint, counters, monitor)?;
                 Ok((Stream::Native(stream), config))
             }
             Self::Silent => {
-                let clock = silent::Clock::start(config.clone(), endpoint, counters, monitor)?;
+                let clock =
+                    silent::Clock::start(config.clone(), endpoint, Arc::clone(counters), monitor)?;
                 Ok((Stream::Silent(clock), config))
             }
         }

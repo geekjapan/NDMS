@@ -7,6 +7,14 @@ use ndms_session::{ClipEnvelopeLane as Lane, ClipEnvelopePoint as Point};
 
 use super::{SelectedClip, audio_view::primary_release, tools::Tool, *};
 
+mod commands;
+mod controls;
+mod edits;
+
+pub(crate) use commands::{EnvelopeCommand, EnvelopeContext, EnvelopeTarget};
+use controls::{Action, Controls, Handle};
+use edits::{Bounds, Item, TimeRange, Transform};
+
 const TOOLS: [(Tool, Key, &str); 5] = [
     (Tool::Select, Key::Num1, "Select"),
     (Tool::Draw, Key::Num2, "Draw"),
@@ -32,6 +40,14 @@ pub(super) struct AudioTools {
     last_lane: Option<Lane>,
     selected: BTreeSet<usize>,
     selection_points: Vec<Point>,
+    target: Option<(ClipId, u64)>,
+    controls: Controls,
+    menu_beat: f64,
+    panel_request: Option<(EnvelopeTarget, side_panel::Section)>,
+    escaped_amount: bool,
+    pub(super) context: Option<EnvelopeContext>,
+    pub(super) queued: Option<(EnvelopeTarget, EnvelopeCommand)>,
+    pub(super) bindings: Vec<(EnvelopeCommand, egui::KeyboardShortcut)>,
     line: Line,
     held: Option<Gesture>,
     revision: u64,
@@ -53,27 +69,36 @@ struct Gesture {
     last: Pos2,
     kind: Grab,
     draft: Vec<Point>,
+    before: (BTreeSet<usize>, Option<TimeRange>),
 }
 
 enum Grab {
-    Move(Vec<Point>, BTreeSet<usize>),
+    Move(usize, Vec<Point>, BTreeSet<usize>),
     Point(usize, Vec<Point>),
     Bend(usize),
     Line(Point, Vec<Point>),
+    Time(Option<TimeRange>),
+    Range(Vec<Item>),
+    Handle(Handle, Vec<Item>),
     Erase,
     Frame(BTreeSet<usize>, bool),
 }
 
 impl AudioTools {
     pub(super) fn cancel(&mut self) {
-        self.held = None;
+        if let Some(held) = self.held.take() {
+            (self.selected, self.controls.range) = held.before;
+        }
         self.preview = None;
+        self.controls.cancel();
     }
 
     pub(super) fn clear_target(&mut self) {
         self.cancel();
         self.selected.clear();
         self.selection_points.clear();
+        self.controls.range = None;
+        self.context = None;
     }
 
     pub(super) fn preview(&self, stamp: Stamp) -> Option<(ClipId, u64, &Command)> {
@@ -81,7 +106,57 @@ impl AudioTools {
         (*held == stamp).then_some((*clip, self.revision, command))
     }
 
+    pub(super) fn begin(
+        &mut self,
+        ui: &Ui,
+        target: SelectedClip<'_>,
+        panel: &mut side_panel::Panel,
+    ) {
+        let owner = (target.id, target.session.stamp());
+        self.escaped_amount =
+            self.controls.holding_amount(owner) && ui.input(|input| input.key_pressed(Key::Escape));
+        let identity = (target.id, owner.1.generation);
+        if self.target != Some(identity) {
+            self.clear_target();
+            self.target = Some(identity);
+        }
+        self.controls.begin_frame(owner);
+        if let Some((address, section)) = self.panel_request.take()
+            && address.clip == target.id
+            && address.stamp == owner.1
+            && Some(address.lane) == self.lane
+        {
+            panel.shown = true;
+            panel.picked = section;
+        }
+    }
+
+    pub(super) fn panel_section(
+        &mut self,
+        ui: &mut Ui,
+        target: SelectedClip<'_>,
+        section: side_panel::Section,
+    ) {
+        if let Some(lane) = self.lane {
+            let bounds = Bounds {
+                lane,
+                length: target.clip.end - target.clip.start,
+            };
+            let authored = read_points(target.data, lane);
+            self.sync_selection(&authored);
+            let items = self.items(&authored, bounds);
+            self.controls.panel_section(
+                ui,
+                section,
+                &items,
+                bounds,
+                (target.id, target.session.stamp()),
+            );
+        }
+    }
+
     pub(super) fn bar(&mut self, ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) {
+        let owner = (target.id, target.session.stamp());
         if target.session_slot.is_some() && self.primary == Tool::Split {
             self.primary = Tool::Select;
         }
@@ -122,6 +197,25 @@ impl AudioTools {
                     self.clear_target();
                     out.push(command(target.id, lane, Vec::new()));
                 }
+            }
+            if let Some(lane) = self.lane {
+                let bounds = Bounds {
+                    lane,
+                    length: target.clip.end - target.clip.start,
+                };
+                ui.add_enabled_ui(self.held.is_none() && bounds.length > 0.0, |ui| {
+                    egui::containers::menu::MenuButton::new("Edit envelope")
+                        .config(
+                            egui::containers::menu::MenuConfig::new()
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+                        )
+                        .ui(ui, |ui| {
+                            let authored = read_points(target.data, lane);
+                            self.sync_selection(&authored);
+                            let items = self.items(&authored, bounds);
+                            self.controls.menu(ui, &items, bounds, owner);
+                        });
+                });
             }
             let mut palette = |ui: &mut Ui| {
                 for (tool, key, label) in TOOLS {
@@ -189,6 +283,7 @@ impl AudioTools {
         response: &Response,
         target: SelectedClip<'_>,
         frame: Frame<'_>,
+        playhead: f64,
         out: &mut Vec<Command>,
     ) {
         let (Some(lane), rect) = (self.lane, frame.rect) else {
@@ -199,20 +294,31 @@ impl AudioTools {
             return;
         }
         let owner = (target.id, target.session.stamp());
+        self.controls.finish_frame();
+        let address = EnvelopeTarget {
+            clip: target.id,
+            stamp: owner.1,
+            lane,
+        };
+        let queued = self
+            .queued
+            .take()
+            .filter(|(expected, _)| *expected == address);
+        let previous_commands = out.len();
         let authored = read_points(target.data, lane);
-        if self.held.is_none() && self.selection_points != authored {
-            self.selected = authored
-                .iter()
-                .enumerate()
-                .filter_map(|(index, point)| {
-                    self.selected
-                        .iter()
-                        .any(|&previous| self.selection_points.get(previous) == Some(point))
-                        .then_some(index)
-                })
-                .collect();
-            self.selection_points.clone_from(&authored);
-        }
+        self.sync_selection(&authored);
+        let bounds = Bounds {
+            lane,
+            length: frame.length,
+        };
+        self.controls.range = self
+            .controls
+            .range
+            .and_then(|r| TimeRange::between(r.start, r.end, bounds));
+        let items = self.items(&authored, bounds);
+        self.context = response
+            .enabled()
+            .then(|| self.command_context(address, &items));
         let (focused, escape, pressed, down, mods) = response.ctx.input(|input| {
             (
                 input.focused,
@@ -222,8 +328,20 @@ impl AudioTools {
                 input.modifiers,
             )
         });
-        if !focused || escape || self.held.as_ref().is_some_and(|held| held.owner != owner) {
-            self.clear_target();
+        if !focused
+            || escape
+            || self.escaped_amount
+            || self.held.as_ref().is_some_and(|held| held.owner != owner)
+        {
+            if self.escaped_amount
+                || self.controls.holding_amount(owner)
+                || self.held.as_ref().is_some_and(|held| held.owner == owner)
+            {
+                self.cancel();
+            } else {
+                self.clear_target();
+            }
+            return self.paint(response, frame, lane, &authored, None);
         } else if pressed
             && (response.is_pointer_button_down_on() || response.clicked_by(PointerButton::Primary))
             && let Some(pointer) = response
@@ -231,10 +349,13 @@ impl AudioTools {
                 .filter(|p| rect.contains(*p))
         {
             response.request_focus();
+            self.controls.cancel();
             let at = frame.point(lane, pointer, mods.alt);
+            let toggle = mods.command || mods.ctrl;
             if self.primary == Tool::Split {
                 split(target, frame.origin + at.beat, out);
             } else {
+                let before = (self.selected.clone(), self.controls.range);
                 let nearest = authored
                     .iter()
                     .enumerate()
@@ -248,10 +369,21 @@ impl AudioTools {
                         segment_value(authored[i], authored[i + 1], frame.raw_beat(pointer.x));
                     (frame.y(lane, value) - pointer.y).abs() <= GRAB
                 });
+                let range = self.controls.range;
+                let handle = if range.is_none() && self.primary == Tool::Select {
+                    controls::selection_frame(frame, lane, &items)
+                        .and_then(|rect| Handle::hit(rect, pointer))
+                } else {
+                    None
+                };
                 let mut draft = authored.clone();
                 let kind = match self.primary {
-                    Tool::Erase => Grab::Erase,
+                    Tool::Erase => {
+                        self.controls.range = None;
+                        Grab::Erase
+                    }
                     Tool::Line => {
+                        self.controls.range = None;
                         let mut start = at;
                         if (pointer.x - frame.x(0.0)).abs() <= 2.0 * GRAB {
                             start.beat = 0.0;
@@ -264,12 +396,21 @@ impl AudioTools {
                         }
                         Grab::Line(start, authored.clone())
                     }
+                    Tool::Select
+                        if !toggle
+                            && !mods.shift
+                            && let Some(range) =
+                                range.filter(|range| range.holds(frame.raw_beat(pointer.x))) =>
+                    {
+                        Grab::Range(edits::cut(&items, range, bounds))
+                    }
                     _ if let Some(index) = nearest => {
-                        if mods.command {
+                        self.controls.range = None;
+                        if toggle {
                             if !self.selected.insert(index) {
                                 self.selected.remove(&index);
                             }
-                            return self.paint(response, frame, lane, &authored);
+                            return self.paint(response, frame, lane, &authored, None);
                         }
                         if !self.selected.contains(&index) {
                             if !mods.shift {
@@ -277,20 +418,28 @@ impl AudioTools {
                             }
                             self.selected.insert(index);
                         }
-                        Grab::Move(authored.clone(), self.selected.clone())
+                        Grab::Move(index, authored.clone(), self.selected.clone())
                     }
+                    _ if let Some(handle) = handle => Grab::Handle(handle, items.clone()),
                     _ if let Some(index) = curve
-                        && !mods.any() =>
+                        && !toggle
+                        && !mods.shift =>
                     {
+                        self.controls.range = None;
                         Grab::Bend(index)
                     }
                     Tool::Draw => {
+                        self.controls.range = None;
                         let index = draft.partition_point(|point| point.beat < at.beat);
                         draft.insert(index, at);
                         self.selected = BTreeSet::from([index]);
                         Grab::Point(index, draft.clone())
                     }
-                    _ => Grab::Frame(self.selected.clone(), mods.shift || mods.command),
+                    _ if mods.shift && !toggle => Grab::Time(range),
+                    _ => {
+                        self.controls.range = None;
+                        Grab::Frame(self.selected.clone(), toggle)
+                    }
                 };
                 self.held = Some(Gesture {
                     owner,
@@ -298,6 +447,7 @@ impl AudioTools {
                     last: pointer,
                     kind,
                     draft,
+                    before,
                 });
             }
         }
@@ -314,19 +464,28 @@ impl AudioTools {
             }) {
                 let at = frame.point(lane, pointer, modifiers.alt);
                 match &held.kind {
-                    Grab::Move(base, selected) if held.from.distance(pointer) > 3.0 => {
+                    Grab::Move(index, base, selected) if held.from.distance(pointer) > 3.0 => {
                         let origin = frame.point(lane, held.from, true);
-                        move_points(
-                            &mut held.draft,
-                            base,
-                            selected,
-                            frame,
-                            lane,
-                            at.beat - origin.beat,
-                            at.value - origin.value,
-                        );
+                        let cursor = frame.point(lane, pointer, true);
+                        let delta = pointer - held.from;
+                        let horizontal = !modifiers.shift || delta.x.abs() >= delta.y.abs();
+                        let vertical = !modifiers.shift || delta.y.abs() > delta.x.abs();
+                        let mut beats = 0.0;
+                        if horizontal && delta.x.abs() > 3.0 {
+                            beats = cursor.beat - origin.beat;
+                            if !modifiers.alt {
+                                let beat = frame.origin + base[*index].beat;
+                                beats = frame.grid.snap(beat + beats) - beat;
+                            }
+                        }
+                        let level = if vertical {
+                            cursor.value - origin.value
+                        } else {
+                            0.0
+                        };
+                        move_points(&mut held.draft, base, selected, frame, lane, beats, level);
                     }
-                    Grab::Move(base, _) => held.draft.clone_from(base),
+                    Grab::Move(_, base, _) => held.draft.clone_from(base),
                     Grab::Point(index, base) => {
                         held.draft.clone_from(base);
                         held.draft[*index] = at;
@@ -334,23 +493,91 @@ impl AudioTools {
                     Grab::Bend(index) if held.from.distance(pointer) > 3.0 => {
                         let a = authored[*index];
                         let b = authored[*index + 1];
-                        if a.value != b.value {
-                            let t = ((at.beat - a.beat) / (b.beat - a.beat)).clamp(0.01, 0.99);
-                            let wanted =
-                                ((at.value - a.value) / (b.value - a.value)).clamp(0.0, 1.0);
-                            let (mut low, mut high) = (-1.0, 1.0);
-                            for _ in 0..20 {
-                                let curve = (low + high) * 0.5;
-                                if fraction(t, curve) < wanted {
-                                    low = curve;
-                                } else {
-                                    high = curve;
+                        let curve = curve_for_midpoint(a.value, b.value, at.value);
+                        if self.selected.contains(index) && self.selected.contains(&(index + 1)) {
+                            for i in 0..authored.len().saturating_sub(1) {
+                                if self.selected.contains(&i) && self.selected.contains(&(i + 1)) {
+                                    held.draft[i].curve = curve;
                                 }
                             }
-                            held.draft[*index].curve = (low + high) * 0.5;
+                        } else {
+                            held.draft[*index].curve = curve;
                         }
                     }
-                    Grab::Bend(index) => held.draft[*index].curve = authored[*index].curve,
+                    Grab::Bend(_) => held.draft.clone_from(&authored),
+                    Grab::Time(before) => {
+                        self.controls.range = if held.from.distance(pointer) > 3.0 {
+                            TimeRange::between(
+                                frame.beat(held.from.x, modifiers.alt),
+                                at.beat,
+                                bounds,
+                            )
+                        } else {
+                            *before
+                        };
+                        if let Some(range) = self.controls.range {
+                            self.selected = authored
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, point)| range.holds(point.beat).then_some(i))
+                                .collect();
+                        } else if held.from.distance(pointer) > 3.0 {
+                            self.selected.clear();
+                        }
+                    }
+                    Grab::Range(base) => {
+                        if held.from.distance(pointer) > 3.0 {
+                            let origin = frame.point(lane, held.from, true);
+                            let start = controls::points(base);
+                            let picked = base
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, item)| item.selected.then_some(i))
+                                .collect();
+                            held.draft.clone_from(&start);
+                            move_points(
+                                &mut held.draft,
+                                &start,
+                                &picked,
+                                frame,
+                                lane,
+                                0.0,
+                                at.value - origin.value,
+                            );
+                            if held.draft == start {
+                                held.draft.clone_from(&authored);
+                            }
+                        } else {
+                            held.draft.clone_from(&authored);
+                        }
+                    }
+                    Grab::Handle(handle, base) => {
+                        if held.from.distance(pointer) > 3.0
+                            && let Some(transform) = handle.transform(
+                                base,
+                                frame,
+                                [pointer, held.from],
+                                modifiers.alt,
+                                lane,
+                                self.controls.db,
+                            )
+                        {
+                            let result = transform.apply(base, bounds);
+                            self.selected = result
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, item)| item.selected.then_some(i))
+                                .collect();
+                            held.draft = controls::points(&result);
+                        } else {
+                            self.selected = base
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, item)| item.selected.then_some(i))
+                                .collect();
+                            held.draft.clone_from(&authored);
+                        }
+                    }
                     Grab::Line(start, base) => {
                         held.draft = ramp(*start, at, base, self.line, frame)
                     }
@@ -358,16 +585,18 @@ impl AudioTools {
                         distance_from_stroke(frame.position(lane, *point), held.last, pointer)
                             > GRAB
                     }),
-                    Grab::Frame(before, extend) => {
+                    Grab::Frame(before, toggle) => {
                         let area = Rect::from_two_pos(held.from, pointer);
-                        self.selected = if *extend {
-                            before.clone()
-                        } else {
-                            BTreeSet::new()
-                        };
-                        self.selected.extend(authored.iter().enumerate().filter_map(
-                            |(i, point)| area.contains(frame.position(lane, *point)).then_some(i),
-                        ));
+                        self.selected = authored
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, point)| {
+                                let visible = (0.0..=frame.length).contains(&point.beat);
+                                let inside = area.contains(frame.position(lane, *point));
+                                (visible && (inside ^ (*toggle && before.contains(&i))))
+                                    .then_some(i)
+                            })
+                            .collect();
                     }
                 }
                 held.last = pointer;
@@ -379,7 +608,10 @@ impl AudioTools {
                 if release.is_some() {
                     let held = self.held.take().expect("active gesture");
                     if let Some(draft) = draft {
-                        if matches!(held.kind, Grab::Move(..) | Grab::Point(..) | Grab::Bend(..)) {
+                        if matches!(
+                            held.kind,
+                            Grab::Move(..) | Grab::Point(..) | Grab::Bend(..) | Grab::Handle(..)
+                        ) {
                             self.selected = ordering
                                 .iter()
                                 .enumerate()
@@ -402,106 +634,323 @@ impl AudioTools {
                 self.cancel();
             }
         }
-        if response.has_focus() && self.held.is_none() && !self.selected.is_empty() {
-            let modifiers = Modifiers::NONE;
-            let direction = [
-                (Key::ArrowLeft, -1.0, 0.0),
-                (Key::ArrowRight, 1.0, 0.0),
-                (Key::ArrowUp, 0.0, 0.01),
-                (Key::ArrowDown, 0.0, -0.01),
-            ]
-            .into_iter()
-            .find(|(key, _, _)| roll_arrow_from_audio(response, modifiers, *key));
-            if let Some((_, time, level)) = direction {
-                let mut points = authored.clone();
-                let step = frame.grid.step(frame.origin);
-                move_points(
-                    &mut points,
-                    &authored,
-                    &self.selected,
-                    frame,
-                    lane,
-                    time * step,
-                    level,
-                );
-                if points != authored {
-                    let picked: Vec<_> = self
-                        .selected
-                        .iter()
-                        .filter_map(|&i| points.get(i).copied())
-                        .collect();
-                    points.sort_by(|a, b| a.beat.total_cmp(&b.beat));
-                    self.selected = points
+        let mut visual = None;
+        if self.held.is_none() && out.len() == previous_commands {
+            if response.secondary_clicked()
+                && let Some(pointer) = response.interact_pointer_pos()
+            {
+                self.menu_beat = frame.beat(pointer.x, mods.alt);
+            }
+            self.controls
+                .context_menu(response, self.selected.len(), self.menu_beat);
+            let mut items = self.items(&authored, bounds);
+            let context = self.command_context(address, &items);
+            let chosen = queued
+                .map(|(_, command)| command)
+                .filter(|&command| context.can(command))
+                .or_else(|| {
+                    (response.enabled()
+                        && response.has_focus()
+                        && !egui::Popup::is_any_open(&response.ctx))
+                    .then(|| {
+                        response.ctx.input_mut(|input| {
+                            self.bindings.iter().find_map(|&(command, binding)| {
+                                (context.can(command)
+                                    && take_key_input(
+                                        input,
+                                        binding.modifiers,
+                                        binding.logical_key,
+                                        false,
+                                    ))
+                                .then_some(command)
+                            })
+                        })
+                    })
+                    .flatten()
+                });
+            if let Some(command) = chosen {
+                let mut commands = self.activate_command(command, &context, response, target);
+                if !commands.is_empty() {
+                    out.append(&mut commands);
+                    return self.paint(response, frame, lane, &authored, None);
+                }
+            } else if response.has_focus() {
+                self.controls.keyboard(response);
+            }
+            if let Some(action) = self.controls.pending.take() {
+                items = self.controls.apply(action, &items, frame, bounds, playhead);
+                response.request_focus();
+                visual = Some(self.write_items(target.id, lane, &authored, &items, out));
+            } else if response.has_focus()
+                && (items.iter().any(|item| item.selected) || self.controls.range.is_some())
+            {
+                let direction = [
+                    (Key::ArrowLeft, -1.0, 0.0),
+                    (Key::ArrowRight, 1.0, 0.0),
+                    (Key::ArrowUp, 0.0, 1.0),
+                    (Key::ArrowDown, 0.0, -1.0),
+                ]
+                .into_iter()
+                .find(|(key, _, _)| roll_arrow_from_audio(response, Modifiers::NONE, *key));
+                if let Some((_, time, level)) = direction {
+                    let cut = self
+                        .controls
+                        .range
+                        .map(|range| edits::cut(&items, range, bounds));
+                    let base = cut.as_deref().unwrap_or(&items);
+                    let before = controls::points(base);
+                    let picked = base
                         .iter()
                         .enumerate()
-                        .filter_map(|(index, point)| picked.contains(point).then_some(index))
+                        .filter_map(|(i, item)| item.selected.then_some(i))
                         .collect();
-                    self.selection_points.clone_from(&points);
-                    out.push(command(target.id, lane, points));
+                    let mut points = before.clone();
+                    let step = frame.grid.step(frame.origin);
+                    move_points(
+                        &mut points,
+                        &before,
+                        &picked,
+                        frame,
+                        lane,
+                        if cut.is_some() { 0.0 } else { time * step },
+                        level * 0.02 * (1.0 - minimum(lane)),
+                    );
+                    if points != before {
+                        items = base
+                            .iter()
+                            .zip(points)
+                            .map(|(item, point)| Item { point, ..*item })
+                            .collect();
+                        edits::sort(&mut items);
+                        visual = Some(self.write_items(target.id, lane, &authored, &items, out));
+                    }
                 }
             }
-            if response.ctx.input_mut(|input| {
-                input.consume_key(modifiers, Key::Delete)
-                    || input.consume_key(modifiers, Key::Backspace)
-            }) {
-                let points = authored
-                    .iter()
-                    .copied()
-                    .enumerate()
-                    .filter_map(|(i, point)| (!self.selected.contains(&i)).then_some(point))
-                    .collect();
-                self.selected.clear();
-                out.push(command(target.id, lane, points));
+            if visual.is_none()
+                && let Some((draft, live)) = self.controls.preview(&items, bounds)
+            {
+                let points = controls::points(&draft);
+                if points != authored {
+                    if live {
+                        self.set_preview(owner, Some(command(target.id, lane, points.clone())));
+                    }
+                    visual = Some(points);
+                }
+                if !live || visual.is_none() {
+                    self.preview = None;
+                }
+            } else {
+                self.preview = None;
             }
         }
+        let resulting = visual
+            .as_deref()
+            .filter(|_| out.len() > previous_commands)
+            .unwrap_or(&authored);
+        self.context =
+            (response.enabled() && self.held.is_none() && !self.controls.holding_amount(owner))
+                .then(|| self.command_context(address, &self.items(resulting, bounds)));
+        let drawn = self.held.as_ref().map_or_else(
+            || visual.as_deref().unwrap_or(&authored),
+            |held| &held.draft,
+        );
+        let guide = visual
+            .as_deref()
+            .filter(|_| out.len() == previous_commands && self.preview.is_none());
         self.paint(
             response,
             frame,
             lane,
-            self.held.as_ref().map_or(&authored, |held| &held.draft),
+            if guide.is_some() { &authored } else { drawn },
+            guide,
         );
     }
 
-    fn paint(&self, response: &Response, frame: Frame<'_>, lane: Lane, points: &[Point]) {
+    fn command_context(&self, target: EnvelopeTarget, items: &[Item]) -> EnvelopeContext {
+        EnvelopeContext {
+            target,
+            points: items.iter().filter(|item| item.point.beat >= 0.0).count(),
+            selected: items.iter().filter(|item| item.selected).count(),
+            range: self.controls.range.is_some(),
+            clipboard: self.controls.has_copy(),
+        }
+    }
+
+    fn activate_command(
+        &mut self,
+        action: EnvelopeCommand,
+        context: &EnvelopeContext,
+        response: &Response,
+        target: SelectedClip<'_>,
+    ) -> Vec<Command> {
+        use EnvelopeCommand::*;
+        self.preview = None;
+        response.request_focus();
+        self.controls.pending = match action {
+            SelectAll => Some(Action::All),
+            InvertSelection => Some(Action::Invert),
+            ClearSelection => Some(Action::Clear),
+            PasteBetween => Some(Action::Paste {
+                between: true,
+                at: None,
+            }),
+            ReverseTime => Some(Action::Transform(Transform::Reverse)),
+            FlipValues => Some(Action::Transform(Transform::Flip)),
+            ResetRange => Some(Action::ResetRange),
+            InsertShape | CleanUp => {
+                let section = if action == InsertShape {
+                    side_panel::Section::EnvelopeShapes
+                } else {
+                    side_panel::Section::EnvelopeCleanUp
+                };
+                self.panel_request = Some((context.target, section));
+                response.ctx.request_repaint();
+                None
+            }
+            Reset | ResetAll => {
+                self.clear_target();
+                let mut edits = [
+                    context.target.lane,
+                    if context.target.lane == Lane::Volume {
+                        Lane::Pan
+                    } else {
+                        Lane::Volume
+                    },
+                ]
+                .into_iter()
+                .take(if action == Reset { 1 } else { 2 })
+                .filter(|lane| !target.data[lane.field()].is_null())
+                .map(|lane| command(target.id, lane, Vec::new()))
+                .collect::<Vec<_>>();
+                if action == ResetAll && !target.data["adsr"].is_null() {
+                    edits.push(Command::SetAudioClipAdsr {
+                        clip: target.id,
+                        adsr: ClipAdsr::default(),
+                    });
+                }
+                return edits;
+            }
+        };
+        Vec::new()
+    }
+
+    fn sync_selection(&mut self, authored: &[Point]) {
+        if self.held.is_none() && self.selection_points != authored {
+            self.selected = authored
+                .iter()
+                .enumerate()
+                .filter_map(|(index, point)| {
+                    self.selected
+                        .iter()
+                        .any(|&previous| self.selection_points.get(previous) == Some(point))
+                        .then_some(index)
+                })
+                .collect();
+            self.selection_points = authored.to_vec();
+        }
+    }
+
+    fn items(&self, points: &[Point], bounds: Bounds) -> Vec<Item> {
+        points
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, point)| Item {
+                selected: (0.0..=bounds.length).contains(&point.beat)
+                    && self.controls.range.map_or_else(
+                        || self.selected.contains(&i),
+                        |range| range.holds(point.beat),
+                    ),
+                point,
+            })
+            .collect()
+    }
+
+    fn set_preview(&mut self, owner: (ClipId, Stamp), draft: Option<Command>) {
+        if self.preview.as_ref().map(|(_, old)| old) != draft.as_ref() {
+            self.revision = self.revision.wrapping_add(1);
+            self.preview = draft.map(|command| (owner, command));
+        }
+    }
+
+    fn write_items(
+        &mut self,
+        clip: ClipId,
+        lane: Lane,
+        authored: &[Point],
+        items: &[Item],
+        out: &mut Vec<Command>,
+    ) -> Vec<Point> {
+        let points = controls::points(items);
+        self.selected = items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| item.selected.then_some(i))
+            .collect();
+        self.selection_points.clone_from(&points);
+        if points != authored {
+            out.push(command(clip, lane, points.clone()));
+        }
+        points
+    }
+
+    fn paint(
+        &self,
+        response: &Response,
+        frame: Frame<'_>,
+        lane: Lane,
+        points: &[Point],
+        guide: Option<&[Point]>,
+    ) {
         let painter = response
             .ctx
             .layer_painter(response.layer_id)
             .with_clip_rect(frame.rect.intersect(response.interact_rect));
         let stroke = Stroke::new(1.5, AMBER);
-        let mut sorted = points.to_vec();
-        sorted.sort_by(|a, b| a.beat.total_cmp(&b.beat));
-        let mut line = vec![pos2(
-            frame.x(0.0),
-            frame.y(lane, value_at(&sorted, lane, 0.0)),
-        )];
-        for pair in sorted.windows(2) {
-            let a = pair[0];
-            let b = pair[1];
-            let begin = a.beat.max(0.0);
-            let end = b.beat.min(frame.length);
-            if end < begin {
-                continue;
-            }
-            for i in 0..=12 {
-                let beat = egui::lerp(begin..=end, f64::from(i) / 12.0);
-                line.push(pos2(
-                    frame.x(beat),
-                    frame.y(lane, segment_value(a, b, beat)),
-                ));
+        if let Some(range) = self.controls.range {
+            painter.rect_filled(
+                Rect::from_min_max(
+                    pos2(frame.x(range.start), frame.rect.top()),
+                    pos2(frame.x(range.end), frame.rect.bottom()),
+                ),
+                0.0,
+                AMBER.gamma_multiply(0.17),
+            );
+        }
+        paint_curve(&painter, frame, lane, points, stroke);
+        if let Some(guide) = guide.filter(|guide| *guide != points) {
+            paint_curve(&painter, frame, lane, guide, Stroke::new(2.0, SUBTLE));
+        }
+        if self.controls.range.is_none()
+            && self.primary == Tool::Select
+            && let Some(rect) = controls::selection_frame(
+                frame,
+                lane,
+                &self.items(
+                    points,
+                    Bounds {
+                        lane,
+                        length: frame.length,
+                    },
+                ),
+            )
+        {
+            painter.rect_stroke(rect, 0.0, Stroke::new(1.0, SUBTLE), StrokeKind::Inside);
+            for (_, center) in Handle::positions(rect) {
+                painter.rect_filled(Rect::from_center_size(center, vec2(6.0, 6.0)), 1.0, SUBTLE);
             }
         }
-        if let Some(point) = sorted.first().filter(|_| sorted.len() == 1) {
-            line.push(frame.position(lane, *point));
-        }
-        line.push(pos2(
-            frame.x(frame.length),
-            frame.y(lane, value_at(&sorted, lane, frame.length)),
-        ));
-        painter.add(egui::Shape::line(line, stroke));
         for (i, &point) in points.iter().enumerate() {
             painter.circle_filled(
                 frame.position(lane, point),
-                if self.selected.contains(&i) { 5.0 } else { 3.5 },
+                if self.controls.range.map_or_else(
+                    || self.selected.contains(&i),
+                    |range| range.holds(point.beat),
+                ) {
+                    5.0
+                } else {
+                    3.5
+                },
                 AMBER,
             );
         }
@@ -519,13 +968,52 @@ impl AudioTools {
             {
                 paint_value(&painter, frame, lane, *point);
             }
-            if let Grab::Move(_, ref picked) = held.kind
-                && let Some(point) = picked.first().and_then(|&i| held.draft.get(i))
+            if let Grab::Move(i, _, _) = held.kind
+                && let Some(point) = held.draft.get(i)
             {
                 paint_value(&painter, frame, lane, *point);
             }
         }
     }
+}
+
+fn paint_curve(
+    painter: &egui::Painter,
+    frame: Frame<'_>,
+    lane: Lane,
+    points: &[Point],
+    stroke: Stroke,
+) {
+    let mut sorted = points.to_vec();
+    sorted.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+    let mut line = vec![pos2(
+        frame.x(0.0),
+        frame.y(lane, value_at(&sorted, lane, 0.0)),
+    )];
+    for pair in sorted.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        let begin = a.beat.max(0.0);
+        let end = b.beat.min(frame.length);
+        if end < begin {
+            continue;
+        }
+        for i in 0..=12 {
+            let beat = egui::lerp(begin..=end, f64::from(i) / 12.0);
+            line.push(pos2(
+                frame.x(beat),
+                frame.y(lane, segment_value(a, b, beat)),
+            ));
+        }
+    }
+    if let Some(point) = sorted.first().filter(|_| sorted.len() == 1) {
+        line.push(frame.position(lane, *point));
+    }
+    line.push(pos2(
+        frame.x(frame.length),
+        frame.y(lane, value_at(&sorted, lane, frame.length)),
+    ));
+    painter.add(egui::Shape::line(line, stroke));
 }
 
 fn roll_arrow_from_audio(response: &Response, modifiers: Modifiers, key: Key) -> bool {
@@ -695,6 +1183,14 @@ fn segment_value(a: Point, b: Point, beat: f64) -> f64 {
         a.value..=b.value,
         fraction((beat - a.beat) / (b.beat - a.beat), a.curve),
     )
+}
+
+fn curve_for_midpoint(left: f64, right: f64, value: f64) -> f64 {
+    if (right - left).abs() < 1e-4 {
+        return 0.0;
+    }
+    let share = ((value - left) / (right - left)).clamp(0.01, 0.99);
+    (-0.25 * (share.recip() - 1.0).ln()).clamp(-1.0, 1.0)
 }
 
 fn fraction(t: f64, curve: f64) -> f64 {

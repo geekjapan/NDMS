@@ -21,6 +21,12 @@ pub(crate) enum ManualTarget {
     MasterPan,
     Parameter(DeviceId, usize),
     HostedParameter(DeviceId, crate::PluginId, u32),
+    RackHostedParameter {
+        rack: DeviceId,
+        device: DeviceId,
+        plugin: crate::PluginId,
+        parameter: u32,
+    },
     Tempo,
 }
 
@@ -67,6 +73,19 @@ impl ManualTarget {
                 parameter_id = Some(ParameterId::Plugin(plugin, parameter));
                 (Some(pos.track), 3, index, -1)
             }
+            Self::RackHostedParameter {
+                rack,
+                device,
+                plugin,
+                parameter,
+            } => {
+                let leaf =
+                    crate::rack_edit::hosted::effect_position(manifest, ids, rack, device, plugin)?;
+                let track = Some(leaf.track);
+                return locate_lane(manifest, track, |lane| {
+                    leaf.active_automation_parameter(lane, plugin) == Some(parameter)
+                });
+            }
             Self::Parameter(device, parameter) => {
                 let pos = ids.device_position(device)?;
                 let (target, device) = match pos.kind {
@@ -85,28 +104,35 @@ impl ManualTarget {
                 (Some(pos.track), target, device, parameter as i64)
             }
         };
-        let owner = automation_owner(manifest, track);
-        let mut matching = items(&owner["automation"])
-            .iter()
-            .enumerate()
-            .filter(|(_, lane)| {
-                lane.is_object()
-                    && lane["target"].as_i64().unwrap_or(0) == target
-                    && lane["deviceIndex"].as_i64().unwrap_or(-1) == device
-                    && lane["chain"].is_null()
-                    && if let Some(id) = parameter_id {
-                        id.matches(lane)
-                    } else {
-                        lane["slot"].is_null()
-                            && lane["paramIndex"].as_i64().unwrap_or(-1) == parameter
-                    }
-            });
-        let (index, lane) = matching.next()?;
-        (matching.next().is_none()
-            && lane["suppressRead"] != true
-            && !items(&lane["points"]).is_empty())
-        .then_some((track, index))
+        locate_lane(manifest, track, |lane| {
+            lane.is_object()
+                && lane["target"].as_i64().unwrap_or(0) == target
+                && lane["deviceIndex"].as_i64().unwrap_or(-1) == device
+                && lane["chain"].is_null()
+                && if let Some(id) = parameter_id {
+                    id.matches(lane)
+                } else {
+                    lane["slot"].is_null() && lane["paramIndex"].as_i64().unwrap_or(-1) == parameter
+                }
+        })
     }
+}
+
+fn locate_lane(
+    manifest: &Value,
+    track: Option<usize>,
+    matches: impl Fn(&Value) -> bool,
+) -> Option<(Option<usize>, usize)> {
+    let owner = automation_owner(manifest, track);
+    let mut matching = items(&owner["automation"])
+        .iter()
+        .enumerate()
+        .filter(|(_, lane)| matches(lane));
+    let (index, lane) = matching.next()?;
+    (matching.next().is_none()
+        && lane["suppressRead"] != true
+        && !items(&lane["points"]).is_empty())
+    .then_some((track, index))
 }
 
 impl crate::edit::Candidate<'_> {
@@ -256,17 +282,35 @@ impl ProjectSession {
         plugin: crate::PluginId,
         parameters: &[u32],
     ) -> Result<Stamp, SessionError> {
-        let Command::SetHostedPluginState { device, .. } = *state else {
-            return Err(SessionError::InvalidEdit(
-                "expected a manual hosted state edit",
-            ));
+        let (rack, device) = match *state {
+            Command::SetHostedPluginState { device, .. } => {
+                if self.plugin_id(device)? != Some(plugin) {
+                    return Err(SessionError::InvalidEdit("hosted device identity changed"));
+                }
+                (None, device)
+            }
+            Command::EditRack {
+                rack,
+                edit:
+                    crate::RackEdit::SetHostedEffectState {
+                        device, plugin_id, ..
+                    },
+            } if plugin_id == plugin => (Some(rack), device),
+            _ => {
+                return Err(SessionError::InvalidEdit(
+                    "expected a manual hosted state edit",
+                ));
+            }
         };
-        if self.plugin_id(device)? != Some(plugin) {
-            return Err(SessionError::InvalidEdit("hosted device identity changed"));
-        }
-        let targets = parameters
-            .iter()
-            .map(|&id| ManualTarget::HostedParameter(device, plugin, id));
+        let targets = parameters.iter().map(|&parameter| match rack {
+            Some(rack) => ManualTarget::RackHostedParameter {
+                rack,
+                device,
+                plugin,
+                parameter,
+            },
+            None => ManualTarget::HostedParameter(device, plugin, parameter),
+        });
         self.apply_with_overrides(expected, targets, |session| {
             session.apply(expected, std::slice::from_ref(state))
         })

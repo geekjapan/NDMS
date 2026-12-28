@@ -7,6 +7,15 @@ use ndms_engine::ClickDestination;
 const STORAGE_KEY: &str = "audio_output_pairs";
 const CLICK_STORAGE_KEY: &str = "audio_output_click";
 
+pub(super) fn device_output_channels(
+    device_id: Option<&str>,
+    reported: Option<u16>,
+    live: Option<&ndms_io::OutputConfig>,
+) -> u16 {
+    live.filter(|output| !output.is_silent() && Some(output.device_id.as_str()) == device_id)
+        .map_or(reported.unwrap_or(0), |output| output.channels)
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct ClickOutput {
     destination: ClickDestination,
@@ -181,17 +190,22 @@ impl Playback {
         settings: &mut OutputSettings,
         devices: &'a [AudioDeviceInfo],
     ) -> Option<&'a str> {
-        if let Some(device) = select_device(devices, settings.device_id.as_deref())
-            && let Some(pairs) = self.output_pairs.get(&device.id)
-            && let Some(channels) = device.output_channels
-        {
-            pairs.available(channels).write(settings);
-            return Some(&device.id);
-        }
-        if settings.device_id.is_none() && !self.output_pairs.is_empty() {
+        let restored = self.apply_saved_device_pairs(settings, devices);
+        if restored.is_none() && settings.device_id.is_none() && !self.output_pairs.is_empty() {
             OutputPairs::default().write(settings);
         }
-        None
+        restored
+    }
+
+    pub(super) fn apply_saved_device_pairs<'a>(
+        &self,
+        settings: &mut OutputSettings,
+        devices: &'a [AudioDeviceInfo],
+    ) -> Option<&'a str> {
+        let device = select_device(devices, settings.device_id.as_deref())?;
+        let pairs = self.output_pairs.get(&device.id)?;
+        pairs.available(device.output_channels?).write(settings);
+        Some(&device.id)
     }
 
     pub(super) fn restore_output_pairs(&self, route: &mut OutputRoute) -> Option<String> {
@@ -330,6 +344,29 @@ mod tests {
             self.0.insert(key.to_owned(), value);
         }
         fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn f0031_output_picker_uses_the_connected_devices_negotiated_channels() {
+        let output = ndms_io::OutputConfig {
+            device_id: "wasapi:synthetic-endpoint".into(),
+            device_name: "Synthetic output".into(),
+            channels: 8,
+            sample_rate: 48_000,
+            pair: ChannelPair::default(),
+            cue_pair: None,
+            buffer_frames: None,
+            latency_frames: None,
+            sample_format: "f32".into(),
+        };
+        let id = Some(output.device_id.as_str());
+        assert_eq!(device_output_channels(id, Some(2), Some(&output)), 8);
+        assert_eq!(device_output_channels(id, Some(12), Some(&output)), 8);
+        assert_eq!(device_output_channels(id, None, Some(&output)), 8);
+        assert_eq!(
+            device_output_channels(Some("wasapi:other"), Some(4), Some(&output)),
+            4
+        );
     }
 
     #[test]

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::fs;
+use std::fs::{self, File};
 
-use ndms_import::{ImportError, InputFormat, Preview, decode_with_metadata, stage_import};
+use ndms_import::{
+    ImportError, InputFormat, Preview, decode_mono_wav_prefix, decode_with_metadata, stage_import,
+};
 use ndms_media::Audio;
 
 const RATE_44100: [u8; 10] = [0x40, 0x0e, 0xac, 0x44, 0, 0, 0, 0, 0, 0];
@@ -64,6 +66,16 @@ fn decodes_seeks_and_stages_stereo_aiff_with_exact_pcm() {
     assert_eq!(decoded.metadata.sample_rate, 48000);
     assert_eq!(decoded.metadata.frames, Some(9001));
     assert_eq!(decoded.audio.frames, expected);
+
+    let wav = decode_mono_wav_prefix(File::open(&path).unwrap(), 1, 9001 * 4).unwrap();
+    let (mono, channels) = Audio::read_wav_bytes_with_decoded_limit(&wav, 9001 * 8).unwrap();
+    assert_eq!(channels, 1);
+    assert_eq!(mono.sample_rate, 48000);
+    assert_eq!(mono.frames.len(), 9001);
+    assert_eq!(mono.frames[0], [0.125; 2]);
+    assert_eq!(mono.frames[8191], [-0.125; 2]);
+    assert_eq!(mono.frames[8192], [0.0625; 2]);
+    assert_eq!(mono.frames[9000], [0.0625; 2]);
 
     let mut preview = Preview::open(&path).unwrap();
     assert_eq!(preview.metadata(), decoded.metadata);

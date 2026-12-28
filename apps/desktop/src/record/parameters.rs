@@ -355,9 +355,6 @@ impl Desktop {
             Action::PanelCommands(stamp, commands) => {
                 *stamp == session.stamp() && !commands.is_empty() && commands.iter().all(recordable)
             }
-            Action::DeviceEditorEdit(crate::devices_editor::DeviceEditorEdit::Local(command)) => {
-                recordable(command)
-            }
             Action::ControlAutomation(
                 stamp,
                 crate::control_automation::Request::Reset(command),

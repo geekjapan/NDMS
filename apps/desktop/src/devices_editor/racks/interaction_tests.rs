@@ -1475,3 +1475,101 @@ fn f1647_rack_plugin_submenu_places_a_bypassed_effect_without_a_host() {
         .unwrap();
     assert_eq!(reopened.rack_state(rack).unwrap(), edited);
 }
+
+#[test]
+fn f0463_cross_section_clipboard_pastes_supported_sections_into_existing_rack_chain() {
+    use crate::devices_editor::{clipboard, tests::frame_with_events_at_height};
+    use ndms_racks::Chain;
+
+    let mut state = RackState::empty(RackKind::Instrument);
+    state.chains.push(Chain {
+        name: "Destination chain".into(),
+        instrument: Child {
+            kind: 0,
+            ..Child::default()
+        },
+        midi: vec![Child {
+            kind: 0,
+            ..Child::default()
+        }],
+        effects: vec![
+            Child {
+                kind: 16,
+                ..Child::default()
+            },
+            Child {
+                kind: 3,
+                ..Child::default()
+            },
+        ],
+        ..Chain::default()
+    });
+    let (document, reference) = ProjectDocument::new()
+        .with_plugin_state(&state.encode().unwrap())
+        .unwrap();
+    let mut session = ProjectSession::new(document.with_manifest(json!({
+        "formatVersion":39,
+        "tracks":[
+            {"type":1,"midiEffects":[{"kind":4}],"instrument":{"kind":0},
+             "devices":[{"builtinKind":4,"params":[0.5],"bypassed":true}]},
+            {"type":1,"instrument":{"kind":3,"state":reference},
+             "automation":[{"target":2,"deviceIndex":-1,"chain":0,"slot":1,"paramIndex":0,"points":[]}],
+             "nestedCcRoutes":[{"host":-1,"chain":0,"index":0,"destDevice":-1,"destChain":0,"destSlot":1,"param":0}],
+             "modulators":[{"id":1,"kind":0}],
+             "cvLinks":[{"source":1,"device":-1,"targetKind":0,"targetChain":0,"targetSlot":1,"param":0}]}
+        ]
+    })).unwrap());
+    let source = session.track_id(0).unwrap();
+    let destination = session.track_id(1).unwrap();
+    let rack = session
+        .device_id(destination, DeviceKind::Instrument, 0)
+        .unwrap();
+    let before = session.document().manifest().clone();
+    let state = session.rack_state(rack).unwrap();
+    let ctx = test_context();
+    let mut editor = DeviceEditor::default();
+    let snapshots = [DeviceKind::Midi, DeviceKind::Instrument, DeviceKind::Audio]
+        .map(|kind| session.device_id(source, kind, 0).unwrap());
+    let snapshots = session.snapshot_track_devices(snapshots).unwrap();
+    clipboard::set(&ctx, session.stamp(), snapshots);
+    let paint = |editor: &mut DeviceEditor, events| {
+        frame_with_events_at_height(&ctx, editor, &session, destination, events, 1200.0)
+    };
+    let click = |editor: &mut DeviceEditor, label| {
+        let (output, _) = paint(editor, vec![]);
+        let pos = text_position(&output.shapes, label);
+        assert!(
+            paint(
+                editor,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    pointer_button(pos, true),
+                    pointer_button(pos, false),
+                ]
+            )
+            .1
+            .is_empty()
+        );
+    };
+    click(&mut editor, "Instrument Rack");
+    load(&mut editor, &session, destination);
+    click(&mut editor, "Destination chain");
+    click(&mut editor, "EQ Three");
+    let (_, commands) = paint(&mut editor, vec![egui::Event::Paste(String::new())]);
+    session.apply(session.stamp(), &commands).unwrap();
+    let pasted = session.rack_state(rack).unwrap();
+    assert_eq!(pasted.chains[0].instrument, state.chains[0].instrument);
+    assert_eq!(pasted.chains[0].midi[0], state.chains[0].midi[0]);
+    assert_eq!(pasted.chains[0].midi[1].kind, 4);
+    assert_eq!(pasted.chains[0].effects[1].kind, 4);
+    assert!(pasted.chains[0].effects[1].bypassed);
+    assert_eq!(pasted.chains[0].effects[1].params, vec![0.5]);
+    let row = &session.document().manifest()["tracks"][1];
+    assert_eq!(row["automation"][0]["slot"], 2);
+    assert_eq!(row["nestedCcRoutes"][0]["destSlot"], 2);
+    assert_eq!(row["cvLinks"][0]["targetSlot"], 2);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert_eq!(session.rack_state(rack).unwrap(), state);
+    assert!(!session.can_undo());
+}

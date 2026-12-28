@@ -16,6 +16,7 @@ sys.dont_write_bytecode = True
 
 from inventory import collect, collect_notices, release_version, sha256, source
 from native import command, inspect, text, version
+from source_build import ARCHIVE, compile_source, verify_build
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = ROOT / "packaging"
@@ -60,7 +61,7 @@ def file_inventory(stage, manifest):
     return result
 
 
-def stage_package(triple, binaries, stage):
+def stage_package(triple, binaries, stage, *, source_build=None):
     kind, _ = TARGETS[triple]
     executable_dir, resources = layout(stage, kind)
     dependencies = {}
@@ -95,6 +96,11 @@ def stage_package(triple, binaries, stage):
         shutil.copyfile(CONFIG / "linux/ndms.png", stage / ".DirIcon")
         (stage / "AppRun").chmod(0o755)
 
+    if source_build is not None:
+        archive, record = source_build
+        shutil.copyfile(archive, resources / ARCHIVE)
+        source_inventory["binary_build_source"] = record
+        verify_build(ROOT, triple, source_inventory, resources / ARCHIVE, executable_dir, file_names(kind))
     third_party = collect(ROOT, triple, resources)
     if sha256(ROOT / "Cargo.lock") != source_inventory["cargo_lock_sha256"]:
         raise ValueError("Cargo.lock changed while collecting dependencies")
@@ -258,7 +264,11 @@ def assemble(args):
             payload = work / "payload"
             payload.mkdir()
             stage = payload / stage_name
-            document = stage_package(args.target, args.binaries.resolve(), stage)
+            if args.from_source:
+                binaries, archive, record = compile_source(ROOT, args.target, work, file_names(kind))
+                document = stage_package(args.target, binaries, stage, source_build=(archive, record))
+            else:
+                document = stage_package(args.target, args.binaries.resolve(), stage)
             artifact = None
             if args.operation == "build":
                 artifact = work / f"NDMS-{document['version']}-{args.target}{extension}"
@@ -286,11 +296,16 @@ def main():
             operation.add_argument("stage", type=Path)
             operation.add_argument("--smoke", action="store_true", help="execute only CLI and desktop --version")
         else:
-            operation.add_argument("binaries", type=Path, help="directory containing all five release binaries")
+            operation.add_argument("--from-source", action="store_true",
+                                   help="build from a clean Git archive and include that archive")
+            operation.add_argument("binaries", type=Path, nargs="?",
+                                   help="directory containing all five prebuilt binaries")
             operation.add_argument("output", type=Path, help="new output directory")
         if name == "build":
             operation.add_argument("--appimage-runtime", type=Path)
     args = parser.parse_args()
+    if args.operation != "verify" and args.from_source == (args.binaries is not None):
+        parser.error("Specify either a binary directory or --from-source")
     try:
         if args.operation == "verify":
             document = verify_package(args.target, args.stage)

@@ -50,6 +50,8 @@ mod transport_readouts_tests;
 mod theme_offscreen;
 pub(crate) use theme_offscreen::render_theme;
 
+pub(crate) const PLAYING_BEAT_ID: &str = "playing-beat";
+
 pub(super) struct RecentProject {
     pub(super) path: PathBuf,
     title: String,
@@ -200,6 +202,14 @@ impl Desktop {
         self.footer(ctx, actions);
         let mut mixer_visible = false;
         self.device_editor.rack_plugin_visibility = self.settings.current.plugin_visibility.clone();
+        ctx.data_mut(|data| {
+            let id = egui::Id::new(PLAYING_BEAT_ID);
+            if self.playback.playing {
+                data.insert_temp(id, self.playback.beat);
+            } else {
+                data.remove::<f64>(id);
+            }
+        });
         self.device_editor.device_meters = self
             .workspace
             .as_ref()
@@ -1258,6 +1268,7 @@ impl Desktop {
                             freeze,
                             language: self.settings.preview().ui_language(),
                             can_edit,
+                            cue_output: mixer::CueOutput::read(&self.playback),
                             input_layout: self
                                 .recording
                                 .input_layout(self.playback.asio_input(), &self.settings.current),
@@ -1579,6 +1590,14 @@ impl Desktop {
                     }
                 }
                 workspace.editor.dock_tabs = true;
+                workspace.editor.set_envelope_shortcuts(
+                    (!blocked
+                        && self.palette.is_none()
+                        && !self.settings.is_open()
+                        && !self.ime_active
+                        && !self.ime_input)
+                        .then_some(&self.settings.current),
+                );
                 workspace.editor.show_time = self.settings.current.transport_show_time;
                 workspace.editor.set_pattern_playing(self.playback.playing);
                 workspace.editor.grid_settings = self.settings.current.clip_grid;
@@ -1679,6 +1698,9 @@ impl Desktop {
             .workspace
             .as_mut()
             .expect("clip editor requires a project");
+        workspace
+            .editor
+            .set_envelope_shortcuts(shortcuts.filter(|_| editing));
         workspace.editor.show_time = self.settings.current.transport_show_time;
         workspace.editor.set_pattern_playing(self.playback.playing);
         workspace.editor.grid_settings = self.settings.current.clip_grid;

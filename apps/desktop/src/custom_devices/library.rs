@@ -15,6 +15,7 @@ use ndms_session::{Command, DeviceKind, EditPreview, ProjectSession, Stamp, Trac
 use super::{Device, Review, package};
 use package::{DraftFile, Package};
 
+mod samples;
 mod trash;
 pub(crate) use trash::TrashPage;
 
@@ -43,6 +44,7 @@ pub(crate) struct Entry {
     pub(crate) description: String,
     source: ProgramDigest,
     samples: Vec<String>,
+    payload: usize,
 }
 
 pub(crate) enum Card {
@@ -234,7 +236,7 @@ impl Library {
             let entry = expected
                 .filter(|entry| differs(entry, review))
                 .ok_or("There is no different saved copy to use.")?;
-            let draft = self.recheck(entry)?.draft(entry.kind)?;
+            let draft = self.draft(entry)?;
             let mut commands = vec![Command::SetCustomDeviceSource {
                 device: device.id,
                 source: draft.source,
@@ -248,11 +250,10 @@ impl Library {
                     });
                 }
             }
-            for (slot, wav) in draft.samples {
-                commands.push(Command::SetCustomDeviceSample {
+            if !draft.samples.is_empty() {
+                commands.push(Command::SetCustomDeviceSamples {
                     device: device.id,
-                    slot,
-                    wav: Some(wav),
+                    samples: draft.samples.into(),
                 });
             }
             return session
@@ -295,23 +296,16 @@ impl Library {
             None
         };
         if let Some(entry) = replacing {
-            let previous = recheck(&directory, entry)?;
+            let previous = recheck_index(&directory, entry)?;
             package.id = previous.id;
             package.author = previous.author;
             package.version = previous.version;
             package.description = previous.description;
         }
         let file = replacing.map_or_else(|| filename(&package.id), |entry| entry.file.clone());
-        let text = package::serialize(&package)?;
-        current.check_write(replacing, text.len())?;
-        let staged = directory.stage(&text).map_err(access)?;
-        if let Some(entry) = replacing {
-            recheck(&directory, entry)?;
-            staged.replace(&file).map_err(access)?;
-        } else {
-            staged.publish_new(&file).map_err(access)?;
-        }
-        self.record(&directory, file, &text, &package)?;
+        let (text, payload) =
+            samples::publish(&directory, &current, replacing, &file, &mut package)?;
+        self.record(&directory, file, &text, payload, &package)?;
         Ok(preview)
     }
 
@@ -347,18 +341,15 @@ impl Library {
             package.id = ndms_scripts::new_script_id();
             file = filename(&package.id);
         }
-        let text = package::serialize(&package)?;
-        listing(&directory)?.check_write(None, text.len())?;
-        directory
-            .stage(&text)
-            .map_err(access)?
-            .publish_new(&file)
-            .map_err(access)?;
-        self.record(&directory, file, &text, &package)
+        let current = listing(&directory)?;
+        let (text, payload) = samples::publish(&directory, &current, None, &file, &mut package)?;
+        self.record(&directory, file, &text, payload, &package)
     }
 
     pub(crate) fn export(&self, path: &Path, entry: &Entry) -> Result<(), String> {
-        package::export(path, &self.recheck(entry)?)
+        let package = self.recheck(entry)?;
+        package.draft(entry.kind)?;
+        package::export(path, &package)
     }
 
     pub(crate) fn activate(
@@ -385,7 +376,7 @@ impl Library {
         track: Option<TrackId>,
         index: usize,
     ) -> Result<Command, String> {
-        let DraftFile { source, samples } = self.recheck(entry)?.draft(entry.kind)?;
+        let DraftFile { source, samples } = self.draft(entry)?;
         Ok(Command::InsertCustomDevice {
             track,
             kind: entry.stage(),
@@ -395,8 +386,13 @@ impl Library {
         })
     }
 
+    fn draft(&self, entry: &Entry) -> Result<DraftFile, String> {
+        self.recheck(entry)?.draft(entry.kind)
+    }
+
     fn recheck(&self, entry: &Entry) -> Result<Package, String> {
-        recheck(&self.directory(false)?.ok_or_else(changed)?, entry)
+        let directory = self.directory(false)?.ok_or_else(changed)?;
+        recheck(&directory, entry)
     }
 
     fn record(
@@ -404,10 +400,11 @@ impl Library {
         directory: &LibraryDirectory,
         file: String,
         text: &str,
+        payload: usize,
         package: &Package,
     ) -> Result<(), String> {
         let file_identity = directory.file_identity(OsStr::new(&file)).map_err(access)?;
-        let entry = summary(directory, file, file_identity, text, package)?;
+        let entry = summary(directory, file, file_identity, text, payload, package)?;
         self.entries
             .retain(|current| current.directory == entry.directory && current.file != entry.file);
         self.entries.push(entry);
@@ -424,20 +421,32 @@ struct Listing {
     entries: Vec<Entry>,
     files: usize,
     bytes: usize,
+    payload: usize,
     next: Option<(String, String)>,
 }
 
 impl Listing {
-    fn check_write(&self, replacing: Option<&Entry>, bytes: usize) -> Result<(), String> {
+    fn check_write(
+        &self,
+        replacing: Option<&Entry>,
+        bytes: usize,
+        payload: usize,
+    ) -> Result<(), String> {
         let files = self.files + usize::from(replacing.is_none());
         let bytes = self.bytes - replacing.map_or(0, |entry| entry.bytes) + bytes;
-        check_capacity(files, bytes)
+        let payload = self.payload - replacing.map_or(0, |entry| entry.payload) + payload;
+        check_capacity(files, bytes, payload)
     }
 }
 
-fn check_capacity(files: usize, bytes: usize) -> Result<(), String> {
+fn check_capacity(files: usize, bytes: usize, payload: usize) -> Result<(), String> {
     if files > MAX_FILES {
         return Err("The device library is limited to 512 files.".into());
+    }
+    if payload > samples::MAX_PAYLOAD {
+        return Err(
+            "The saved device library is limited to 128 MiB of additional sample audio.".into(),
+        );
     }
     if bytes > MAX_BYTES {
         return Err("The device library is limited to 128 MiB of package data.".into());
@@ -485,14 +494,16 @@ fn scan(
         };
         let files = listing.files + 1;
         let read = if files <= MAX_FILES {
-            directory
-                .read_with_identity(OsStr::new(file), package::PACKAGE_LIMIT)
-                .ok()
+            samples::read_index(directory, OsStr::new(file)).ok()
         } else {
             None
         };
-        let bytes = listing.bytes + read.as_ref().map_or(0, |(text, _)| text.len());
-        if let Err(error) = check_capacity(files, bytes) {
+        let bytes = listing.bytes
+            + read
+                .as_ref()
+                .map_or(0, |(text, _, payload)| samples::index_bytes(text, *payload));
+        let payload = listing.payload + read.as_ref().map_or(0, |(_, _, len)| *len);
+        if let Err(error) = check_capacity(files, bytes, payload) {
             if allow_next {
                 listing.next = Some((file.into(), error));
                 break;
@@ -501,9 +512,10 @@ fn scan(
         }
         listing.files = files;
         listing.bytes = bytes;
-        if let Some((text, file_identity)) = read
+        listing.payload = payload;
+        if let Some((text, file_identity, len)) = read
             && let Ok(package) = Package::parse(&text)
-            && let Ok(entry) = summary(directory, file.into(), file_identity, &text, &package)
+            && let Ok(entry) = summary(directory, file.into(), file_identity, &text, len, &package)
         {
             listing.entries.push(entry);
         }
@@ -522,6 +534,7 @@ fn summary(
     file: String,
     file_identity: LibraryFileIdentity,
     text: &str,
+    payload: usize,
     package: &Package,
 ) -> Result<Entry, String> {
     if !id_from_filename(&file).is_some_and(|id| id.eq_ignore_ascii_case(&package.id)) {
@@ -541,27 +554,51 @@ fn summary(
         directory: directory.identity(),
         file_identity,
         digest: ProgramDigest::of(text.as_bytes()),
-        bytes: text.len(),
+        bytes: samples::index_bytes(text, payload),
         source: ProgramDigest::of(package.source.as_bytes()),
         samples: package.samples.clone(),
+        payload,
         name: package.name.clone(),
         description: package.description.chars().take(512).collect(),
         kind: package.kind()?,
     })
 }
 
-fn recheck(directory: &LibraryDirectory, entry: &Entry) -> Result<Package, String> {
-    if directory.identity() != entry.directory {
-        return Err(changed());
-    }
-    let (text, file_identity) = directory
-        .read_with_identity(OsStr::new(&entry.file), package::PACKAGE_LIMIT)
-        .map_err(|_| changed())?;
+fn recheck_index(directory: &LibraryDirectory, entry: &Entry) -> Result<Package, String> {
+    let (text, identity, payload) = samples::read_index(directory, OsStr::new(&entry.file))?;
     directory.check_current().map_err(access)?;
-    if file_identity != entry.file_identity || ProgramDigest::of(text.as_bytes()) != entry.digest {
+    if entry.directory != directory.identity()
+        || entry.file_identity != identity
+        || entry.payload != payload
+        || ProgramDigest::of(text.as_bytes()) != entry.digest
+    {
         return Err(changed());
     }
     Package::parse(&text)
+}
+
+fn recheck(directory: &LibraryDirectory, entry: &Entry) -> Result<Package, String> {
+    if entry.payload == 0 {
+        return recheck_index(directory, entry);
+    }
+    if directory.identity() != entry.directory {
+        return Err(changed());
+    }
+    let (file, identity) = directory
+        .open_file_with_identity(OsStr::new(&entry.file))
+        .map_err(|_| changed())?;
+    if identity != entry.file_identity {
+        return Err(changed());
+    }
+    let bytes = super::bundle::read_bounded(file, &entry.file, package::PACKAGE_LIMIT)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| changed())?;
+    let package = Package::parse(text)?;
+    let header = samples::checked_header(text, entry, &package)?;
+    directory.check_current().map_err(access)?;
+    if ProgramDigest::of(header.as_bytes()) != entry.digest {
+        return Err(changed());
+    }
+    Ok(package)
 }
 
 fn changed() -> String {

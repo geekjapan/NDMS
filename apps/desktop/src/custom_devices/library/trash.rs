@@ -37,12 +37,13 @@ impl Library {
             .filter(|directory| directory.identity() == entry.directory)
             .ok_or_else(changed)?;
         let _lock = directory.update_lock().map_err(access)?;
-        recheck(&directory, entry)?;
+        super::recheck_index(&directory, entry)?;
         let trash = self.trash_directory(true)?.ok_or_else(changed)?;
         move_entry(
             &directory,
             entry,
             &trash,
+            false,
             "A copy with the same ID is already in Library Trash. Both copies were kept.",
         )?;
         self.entries.retain(|current| current != entry);
@@ -58,12 +59,14 @@ impl Library {
         let directory = self.directory(false)?.ok_or_else(changed)?;
         let _lock = directory.update_lock().map_err(access)?;
         let trash = self.trash_directory(false)?.ok_or_else(changed)?;
-        listing(&directory)?.check_write(None, entry.bytes)?;
-        recheck(&trash, entry)?;
+        listing(&directory)?.check_write(None, entry.bytes, entry.payload)?;
+        // A broken file must not enter the live library, even if interrupted after rename.
+        recheck(&trash, entry)?.draft(entry.kind)?;
         move_entry(
             &trash,
             entry,
             &directory,
+            true,
             "A saved device with the same ID is already in the library. Move the Trash copy to another folder if you want to import it as a separate device.",
         )?;
         let mut restored = entry.clone();
@@ -90,6 +93,7 @@ fn move_entry(
     source: &LibraryDirectory,
     entry: &Entry,
     destination: &LibraryDirectory,
+    restoring: bool,
     occupied: &str,
 ) -> Result<(), String> {
     source
@@ -98,17 +102,23 @@ fn move_entry(
             io::ErrorKind::AlreadyExists => occupied.to_owned(),
             _ => access(error),
         })?;
-    verify_move(source, entry, destination)
+    verify_move(source, entry, destination, restoring)
 }
 
 fn verify_move(
     source: &LibraryDirectory,
     entry: &Entry,
     destination: &LibraryDirectory,
+    restoring: bool,
 ) -> Result<(), String> {
     let mut moved = entry.clone();
     moved.directory = destination.identity();
-    if recheck(destination, &moved).is_ok() {
+    let verification = if restoring {
+        recheck(destination, &moved).and_then(|package| package.draft(entry.kind).map(drop))
+    } else {
+        super::recheck_index(destination, &moved).map(drop)
+    };
+    if verification.is_ok() {
         return Ok(());
     }
     if destination
@@ -154,13 +164,13 @@ mod tests {
         fs::write(&live_file, &original).unwrap();
         let identity = live.file_identity(OsStr::new(&filename)).unwrap();
         let package = Package::parse(&original).unwrap();
-        let entry = summary(&live, filename, identity, &original, &package).unwrap();
+        let entry = summary(&live, filename, identity, &original, 0, &package).unwrap();
         live.move_checked_to(OsStr::new(&entry.file), identity, &trash)
             .unwrap();
         let edited = original.replace("Original", "External edit");
         fs::write(&trash_file, &edited).unwrap();
         assert!(
-            verify_move(&live, &entry, &trash)
+            verify_move(&live, &entry, &trash, false)
                 .unwrap_err()
                 .contains("returned")
         );
@@ -170,7 +180,7 @@ mod tests {
         live.move_checked_to(OsStr::new(&entry.file), identity, &trash)
             .unwrap();
         fs::write(&live_file, "another file").unwrap();
-        let error = verify_move(&live, &entry, &trash).unwrap_err();
+        let error = verify_move(&live, &entry, &trash, false).unwrap_err();
         assert!(error.contains("Check for"));
         assert!(error.contains(&trash.path().display().to_string()));
         assert_eq!(fs::read_to_string(&live_file).unwrap(), "another file");
