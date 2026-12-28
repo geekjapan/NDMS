@@ -1,10 +1,10 @@
 # Rust 版の検証記録
 
-[元版の機能別の検証記録](features.md) に、[4dfcfc4](https://github.com/geekjapan/NDMS/commit/4dfcfc4dc1cf034cb968cbffc8465c7467a1736c) の時点で確認した 293 項目の内訳と差分をまとめた。27 項目の一致を確認し、147 項目に差があった。107 項目は確認不足、12 項目は実機や実モデルなどの前提がそろっていない。
+[元版の機能別の検証記録](features.md)では、[a629e12](https://github.com/geekjapan/NDMS/commit/a629e127d9916ce87ccd3f818b5ca26901b4755b) と元版の 293 項目を照合した。44 項目で一致を確認し、87 項目に差があった。152 項目は確認不足、10 項目は実機や実モデルなどの前提がそろっていない。表には重複を除いて 699 件の試験へのリンクがある。
 
 [ロードマップ](../roadmap.md) の実操作は [300 件の試験一覧](operations.md) で確認できる。以下に計測条件と詳しい結果を示す。合成データだけを使った。比較先は [Nota の固定版](https://github.com/geekjapan/nota/tree/ea4778c2d0b1048340542d955fdaec28642636e7)。特記のない実測は macOS arm64、Apple M4 Pro、Rust 1.95.0 の Release ビルドで行った。
 
-[48a12e9](https://github.com/geekjapan/NDMS/commit/48a12e9c058980c9d70cf1e58f5d27ee4ce62294) の macOS arm64 ビルドで整形検査、警告をエラー扱いにした Clippy、リリースビルドを通過した。通常テストは 1,960 件成功、0 件失敗、106 件除外。除外分のうち 99 件は必要な環境を指定して別途成功した。実画面を開く 5 件、CoreMIDI と音声出力を使う 2 件はこの版では実行していない。各行にはその計測に使った版を示す。
+[a629e12](https://github.com/geekjapan/NDMS/commit/a629e127d9916ce87ccd3f818b5ca26901b4755b) では macOS arm64 の通常テストが 2,962 件成功、0 件失敗、127 件除外。整形検査、Clippy、リリース構成の重点試験 18 件も通過した。Linux arm64 の追加試験は 22 件、Windows x64 の Wine では Unix 専用の 1 件を除く 21 件が成功。仮想画面と合成データを使った結果であり、物理機器や Windows 実機での操作は別に確認する。
 
 [元版クライアントの検証](#元版クライアントの検証)では、同じコミットのライブラリで固定版の C# テスト 280 メソッド、計 4,618 項目を両方のエンジンで確認した。物理入出力と実際の編集窓を必要とするテストは含めていない。
 
@@ -18,9 +18,9 @@
 | [P02](https://github.com/geekjapan/NDMS/issues/3) | [90cec27](https://github.com/geekjapan/NDMS/commit/90cec27a91e617a7f9dff42b1c1b5c34c865f5d7) | 版番号なしと v1〜39 を開き、v40 を拒否。v33 の空のマスター出力と v5 のワープを変換。 | 実際の保存処理で作った 21 形式の検証範囲は [P06](#編集保存復元) を参照。 |
 | [P03](https://github.com/geekjapan/NDMS/issues/4) | [49c91ba](https://github.com/geekjapan/NDMS/commit/49c91ba707b754185d4415af11fe930cd2297e57) | 拍、フレーム、拍子の変換を共通化。 | 基準の変換ケースを通過。 |
 | [P04](https://github.com/geekjapan/NDMS/issues/5) | [49c91ba](https://github.com/geekjapan/NDMS/commit/49c91ba707b754185d4415af11fe930cd2297e57) | 64、128、512 フレームで左右ピークと全 PCM が一致。 | 8,192 フレームの基準曲で検証。 |
-| [P05](https://github.com/geekjapan/NDMS/issues/6) | [e845db4](https://github.com/geekjapan/NDMS/commit/e845db4ae7acf9585500eb4d09056ed0d9e19b92)・[cf3e8d9](https://github.com/geekjapan/NDMS/commit/cf3e8d973926562da2cf5cf12ad58243b59f7f8f) | 1,000 ノートを 1 拍移動し、確定後と Undo 後に全音の時刻、長さ、ピッチ、ベロシティを照合。 | 絶対上限内。確定の中央値と入力準備を含む区間で固定版比 15% を超えた。 |
-| [P06](https://github.com/geekjapan/NDMS/issues/7) | [cf3e8d9](https://github.com/geekjapan/NDMS/commit/cf3e8d973926562da2cf5cf12ad58243b59f7f8f)・[51cfe14](https://github.com/geekjapan/NDMS/commit/51cfe144e9961831e01517763ea95109783bdccb) | 21 形式の別名保存と固定版での再読込。元版で再生した基準曲の PCM と未知キーが一致。機器の対応付けが曖昧なら保存を拒否。 | v1〜17 と v36 の実保存例、旧ネイティブ音源、Windows での既存コピーへの保存。 |
-| [P07](https://github.com/geekjapan/NDMS/issues/8) | [cf3e8d9](https://github.com/geekjapan/NDMS/commit/cf3e8d973926562da2cf5cf12ad58243b59f7f8f)・[51cfe14](https://github.com/geekjapan/NDMS/commit/51cfe144e9961831e01517763ea95109783bdccb) | 100 版から第 38 版を復元。実際の 30 秒周期で自動保存後に強制終了。保存中断時の本文とマニフェスト、正常終了後の復旧候補を検査。 | Linux の仮想画面は統合前のビルド。各 OS の実機での強制終了、復旧失敗時の通知。 |
+| [P05](https://github.com/geekjapan/NDMS/issues/6) | [7aa9e1d](https://github.com/geekjapan/NDMS/commit/7aa9e1d008d0602f25494bde513a0e212adc7529) | 1,000 ノートを 1 拍移動し、確定後と Undo 後に全音の時刻、長さ、ピッチ、ベロシティを照合。 | 確定と Undo は絶対上限内。入力準備だけで固定版比 46.3% 増。生の JSON 値を取得する経路は別計測。 |
+| [P06](https://github.com/geekjapan/NDMS/issues/7) | [7aa9e1d](https://github.com/geekjapan/NDMS/commit/7aa9e1d008d0602f25494bde513a0e212adc7529)・[cf3e8d9](https://github.com/geekjapan/NDMS/commit/cf3e8d973926562da2cf5cf12ad58243b59f7f8f)・[51cfe14](https://github.com/geekjapan/NDMS/commit/51cfe144e9961831e01517763ea95109783bdccb) | 21 形式の別名保存と固定版での再読込。元版で再生した基準曲の PCM と未知キーが一致。機器の対応付けが曖昧なら保存を拒否。 | v1〜17 と v36 の実保存例、旧ネイティブ音源、Windows での既存コピーへの保存。 |
+| [P07](https://github.com/geekjapan/NDMS/issues/8) | [7aa9e1d](https://github.com/geekjapan/NDMS/commit/7aa9e1d008d0602f25494bde513a0e212adc7529)・[cf3e8d9](https://github.com/geekjapan/NDMS/commit/cf3e8d973926562da2cf5cf12ad58243b59f7f8f)・[51cfe14](https://github.com/geekjapan/NDMS/commit/51cfe144e9961831e01517763ea95109783bdccb) | 100 版から第 38 版を復元。実際の 30 秒周期で自動保存後に強制終了。保存中断時の本文とマニフェスト、正常終了後の復旧候補を検査。 | Linux の仮想画面は統合前のビルド。各 OS の実機での強制終了、復旧失敗時の通知。 |
 | [P08](https://github.com/geekjapan/NDMS/issues/9) | [12e48c0](https://github.com/geekjapan/NDMS/commit/12e48c0511c269787377d89169bc87822f83a5e5) | Linux X11 で Mozc の変換と確定、Orca によるゲインの読取を確認。100 トラックの[クリックから描画まで](linux.md#100-トラックの入力と描画)は p95 38.23 ms。 | CPU を 2 個分に制限すると 98.37 ms で上限超過。実機の複数画面と他 OS の確認が残る。 |
 | [P09](https://github.com/geekjapan/NDMS/issues/10) | [5dab754](https://github.com/geekjapan/NDMS/commit/5dab7548841731170b7c529d39c2a2a1e2b0895b) | 定周期再生の 4 区間、計 90 万ブロックで PCM 一致。Mach の時間制約を付けた計測で期限超過 0。 | 通常のスケジューリングで発生した超過と実出力の切り分け。 |
 | [P10](https://github.com/geekjapan/NDMS/issues/11) | [2f157c7](https://github.com/geekjapan/NDMS/commit/2f157c74c6da13e7cd0cc2632dba4969d606cb6e) | CoreAudio の無音出力と専用の CoreMIDI 接続で検証。 | 外部機器の往復、抜き差し、音出し。 |
@@ -59,19 +59,21 @@
 
 ### 操作の所要時間
 
-[cf3e8d9](https://github.com/geekjapan/NDMS/commit/cf3e8d973926562da2cf5cf12ad58243b59f7f8f) で[同じ合成入力を 60 組交互に測定](../../tools/history-check/README.md)した。単位は ms。初回は別集計。各行の中央値は区間ごとに求めた。
+[7aa9e1d](https://github.com/geekjapan/NDMS/commit/7aa9e1d008d0602f25494bde513a0e212adc7529) で[同じ合成入力を 100 組交互に測定](../../tools/history-check/README.md)した。単位は ms。初回は別集計。各区間の中央値を固定版と比べ、15% を超えて遅い区間を示す。
 
 | 操作 | 固定版の中央値 | Rust の中央値 | Rust p95 | Rust 最大 | 性能判定 |
 |---|---:|---:|---:|---:|---|
-| 1,000 ノートを 1 拍移動して確定 | 0.019150 | 0.022937 | 0.035584 | 0.043959 | 15% 超 |
-| 確定と Undo 後の全ノート取得 | 0.027000 | 0.027959 | 0.040126 | 0.048834 | 範囲内 |
-| 入力準備・確定・移動後の取得・Undo 後の取得の合計 | 0.046250 | 0.063084 | 0.086583 | 0.092585 | 15% 超 |
-| 新規素材 10 MiB の保存 | 48.033800 | 32.035730 | 37.013708 | 51.410291 | PASS |
-| 保存開始から固定版での再読込まで | 55.113550 | 39.171883 | 43.597941 | 58.037991 | PASS |
-| 100 版を一覧化 | 0.650500 | 0.441666 | 0.476709 | 0.489375 | PASS |
-| 第 38 版を編集可能な複製に復元 | 54.562200 | 41.630938 | 49.802124 | 52.700291 | PASS |
+| 1,000 ノートの移動を準備 | 0.015350 | 0.022458 | 0.029333 | 0.059583 | 15% 超 |
+| 1 拍移動して確定 | 0.022550 | 0.019230 | 0.032583 | 0.040583 | 範囲内 |
+| 入力準備から確定まで | 0.037600 | 0.041938 | 0.061001 | 0.088583 | 範囲内 |
+| 確定と Undo 後の全ノート取得 | 0.030700 | 0.023833 | 0.037583 | 0.046083 | 範囲内 |
+| 入力準備・確定・移動後の取得・Undo 後の取得の合計 | 0.050650 | 0.047771 | 0.067249 | 0.094541 | 範囲内 |
+| 新規素材 10 MiB の保存 | 35.794250 | 35.248208 | 54.423917 | 75.750958 | 範囲内 |
+| 保存開始から固定版での再読込まで | 43.701313 | 42.923292 | 62.262666 | 84.934250 | 範囲内 |
+| 100 版を一覧化 | 0.669600 | 0.441666 | 0.513000 | 0.549833 | 範囲内 |
+| 第 38 版を編集可能な複製に復元 | 50.051000 | 43.351584 | 71.951668 | 109.034417 | 範囲内 |
 
-P05 の絶対上限は確定 20 ms、Undo 後の取得まで 100 ms。型付きの音符を取得した場合、確定だけの中央値は固定版比で約 19.8% 増えた。確定と Undo 後の取得では約 3.6% 増。入力準備の中央値は 0.013950 → 0.033563 ms だった。
+P05 の絶対上限は確定 20 ms、Undo 後の取得まで 100 ms。型付きの音符を取得した場合、確定だけの中央値は固定版比で約 14.7% 短くなった。入力準備だけでは約 46.3% 長く、準備から確定までは約 11.5% 長い。P07 の復元は中央値で約 13.4% 短縮したが、p95 は 62.934400 から 71.951668 ms に伸びた。
 
 [e845db4](https://github.com/geekjapan/NDMS/commit/e845db4ae7acf9585500eb4d09056ed0d9e19b92) では移動の取り消しに使う元の JSON 値を、生のマニフェストが必要になるまで取り出さない。60 組の確定は 0.019850 → 0.022812 ms。編集後に初めて JSON を読む場合、確定と Undo 後の取得は別の 40 組で 0.027000 → 0.081104 ms、編集前から JSON を読む 40 組は 0.044350 → 0.160750 ms だった。型付きの取得だけで全経路の性能を判定しない。
 
