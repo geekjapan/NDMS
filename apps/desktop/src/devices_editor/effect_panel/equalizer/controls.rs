@@ -1,0 +1,345 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use eframe::egui::{DragValue, RichText};
+
+use super::*;
+use crate::theme::MUTED;
+
+const MODES: [&str; 3] = ["Static", "Duck", "Lift"];
+const PHASES: [&str; 3] = ["Zero latency", "Natural phase", "Linear phase"];
+
+pub(super) fn header(ui: &mut Ui, panel: &mut Panel<'_>, layout: Layout, view: usize) {
+    ui.horizontal_wrapped(|ui| {
+        for (value, size) in [(VIEW_SMALL, "S"), (VIEW_LARGE, "L"), (VIEW_XL, "XL")] {
+            if ui.selectable_label(view == value, size).clicked() {
+                panel.set(layout.view, value as f64);
+            }
+        }
+        menu(
+            ui,
+            panel,
+            layout.graph_range,
+            "Gain axis",
+            &["±3 dB", "±6 dB", "±12 dB", "±18 dB", "±30 dB"],
+        );
+        ui.menu_button("Analyzer", |ui| {
+            let [mode, range, peak, tilt, speed, freeze, collision] = layout.analyzer;
+            menu(ui, panel, mode, "Analyze", &["Pre", "Post", "Off"]);
+            menu(ui, panel, range, "Floor", &["−60 dB", "−90 dB", "−120 dB"]);
+            menu(
+                ui,
+                panel,
+                tilt,
+                "Tilt",
+                &[
+                    "0 dB/oct",
+                    "1.5 dB/oct",
+                    "3 dB/oct",
+                    "4.5 dB/oct",
+                    "6 dB/oct",
+                ],
+            );
+            if !layout.is_dynamic() {
+                // Dynamic EQ currently publishes analyzer data at its fixed speed.
+                menu(ui, panel, speed, "Speed", &["Slow", "Medium", "Fast"]);
+            }
+            toggle(ui, panel, peak, "Peak");
+            toggle(ui, panel, freeze, "Freeze");
+            toggle(ui, panel, collision, "Sidechain collision");
+            toggle(ui, panel, layout.piano, "Piano ruler");
+            toggle(ui, panel, layout.labels, "Band labels");
+        });
+    });
+}
+
+pub(super) fn bands(
+    ui: &mut Ui,
+    panel: &mut Panel<'_>,
+    layout: Layout,
+    bands: &[Band; 8],
+    selected: &mut Selection,
+) {
+    ui.horizontal_wrapped(|ui| {
+        for (b, band) in bands.iter().enumerate() {
+            let text = RichText::new((b + 1).to_string())
+                .monospace()
+                .color(if band.on {
+                    graph::channel_color(band.channel)
+                } else {
+                    MUTED
+                });
+            let response = ui
+                .selectable_label(selected.contains(b), text)
+                .on_hover_text(format!(
+                    "Band {} · {} · {} · {}",
+                    b + 1,
+                    SHAPES[band.shape],
+                    hz_text(band.hz),
+                    if band.on { "On" } else { "Off" }
+                ));
+            if response.double_clicked() {
+                panel.set(b * layout.stride, f64::from(!band.on));
+                selected.select(b);
+            } else if response.clicked() {
+                selected.press(b, ui.input(|i| i.modifiers.shift));
+            }
+        }
+    });
+}
+
+pub(super) fn band(
+    ui: &mut Ui,
+    panel: &mut Panel<'_>,
+    layout: Layout,
+    view: usize,
+    selected: usize,
+    band: Band,
+) {
+    ui.push_id(("band", selected), |ui| {
+        let base = selected * layout.stride;
+        let dynamic = layout.is_dynamic();
+        let solo = choice(panel, layout.solo);
+        ui.horizontal_wrapped(|ui| {
+            toggle(ui, panel, base, "On");
+            number(
+                ui,
+                panel,
+                base + 2,
+                "Freq",
+                band.hz,
+                (0, " Hz"),
+                (band.hz * 0.007).max(0.1),
+            );
+            if band.has_gain() {
+                number(ui, panel, base + 3, "Gain", band.gain, (1, " dB"), 0.15);
+            }
+            if band.has_q() {
+                number(
+                    ui,
+                    panel,
+                    base + 4,
+                    "Q",
+                    band.q,
+                    (2, ""),
+                    (band.q * 0.02).max(0.005),
+                );
+            }
+            if view == VIEW_SMALL {
+                let out = panel.value(layout.output);
+                number(ui, panel, layout.output, "Output", out, (1, " dB"), 0.1);
+            }
+        });
+        if view == VIEW_SMALL {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            let mut shape = band.shape;
+            choice_box(ui, "Shape", &SHAPES, 0..SHAPES.len(), &mut shape);
+            if shape != band.shape {
+                panel.set(base + 1, shape as f64);
+                let edited = Band { shape, ..band };
+                if dynamic && !edited.has_gain() {
+                    panel.set(base + 5, 0.0);
+                }
+                let slopes = edited.slope_choices();
+                if !slopes.is_empty() && !slopes.contains(&band.slope) {
+                    panel.set(layout.slope + selected, 0.0);
+                }
+            }
+            let slopes = band.slope_choices();
+            if !slopes.is_empty() {
+                let mut slope = band.slope;
+                choice_box(ui, "Slope", &SLOPES, slopes.iter().copied(), &mut slope);
+                if slope != band.slope {
+                    panel.set(layout.slope + selected, slope as f64);
+                }
+            }
+            menu(ui, panel, layout.channel + selected, "Channel", &CHANNELS);
+            if ui
+                .selectable_label(solo == selected + 1, "Listen")
+                .clicked()
+            {
+                panel.set(
+                    layout.solo,
+                    if solo == selected + 1 {
+                        0.0
+                    } else {
+                        (selected + 1) as f64
+                    },
+                );
+            }
+        });
+        if dynamic && band.has_gain() {
+            ui.horizontal_wrapped(|ui| {
+                menu(ui, panel, base + 5, "Mode", &MODES);
+                let range = band.range;
+                number(ui, panel, base + 7, "Range", range, (1, " dB"), 0.15);
+                let thr = panel.value(base + 6);
+                number(ui, panel, base + 6, "Thresh", thr, (1, " dB"), 0.15);
+                toggle(ui, panel, 109 + selected, "Auto threshold");
+                menu(ui, panel, 84 + selected, "Band key", &["Self", "External"]);
+            });
+            if view == VIEW_XL {
+                timing(ui, panel, selected);
+            } else {
+                ui.collapsing("Band timing", |ui| timing(ui, panel, selected));
+            }
+            if panel.value(83) >= 0.5
+                && band.on
+                && band.mode > 0
+                && solo == 0
+                && panel.scope.len() >= layout.scope.header
+            {
+                let delta = panel.scope[selected];
+                let db = panel.scope[8 + selected];
+                if delta.is_finite() && db.is_finite() {
+                    ui.label(format!("Key {db:.1} dBFS · Gain {delta:+.1} dB"));
+                }
+            }
+        }
+    });
+}
+
+fn timing(ui: &mut Ui, panel: &mut Panel<'_>, selected: usize) {
+    ui.horizontal_wrapped(|ui| {
+        for (index, name, speed, unit) in [
+            (selected * 10 + 8, "Attack", 0.15, " ms"),
+            (selected * 10 + 9, "Release", 2.0, " ms"),
+            (117 + selected, "Knee", 0.15, " dB"),
+        ] {
+            number(ui, panel, index, name, panel.value(index), (1, unit), speed);
+        }
+    });
+}
+
+pub(super) fn engine(ui: &mut Ui, panel: &mut Panel<'_>, layout: Layout, view: usize) {
+    let engine = |ui: &mut Ui, panel: &mut Panel<'_>| {
+        let dynamic = layout.is_dynamic();
+        ui.push_id("engine", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                menu(
+                    ui,
+                    panel,
+                    layout.phase,
+                    "Phase",
+                    &PHASES[..if dynamic { 2 } else { 3 }],
+                );
+                if dynamic {
+                    toggle(ui, panel, 83, "Dynamics");
+                    toggle(ui, panel, 135, "3 ms lookahead");
+                    toggle(ui, panel, 81, "External key for all bands");
+                } else {
+                    if choice(panel, layout.phase) == 2 {
+                        menu(ui, panel, 65, "Quality", &["Low", "Medium", "High", "Max"]);
+                    }
+                    number(ui, panel, 56, "Scale", panel.value(56), (0, " %"), 1.0);
+                    toggle(ui, panel, 58, "Auto gain");
+                    toggle(ui, panel, 73, "Adaptive Q");
+                    toggle(ui, panel, 74, "Warm");
+                }
+                let out = panel.value(layout.output);
+                number(ui, panel, layout.output, "Output", out, (1, " dB"), 0.15);
+            });
+        });
+        if panel.scope.len() >= layout.scope.header {
+            let get = |index| panel.scope[index];
+            let m = layout.scope;
+            let (input, output, latency): (f32, f32, f32) =
+                (get(m.input_db), get(m.output_db), get(m.latency));
+            if input.is_finite() && output.is_finite() && latency.is_finite() {
+                let mut text = format!("In {input:.1} / Out {output:.1} dBFS");
+                if !layout.is_dynamic() && panel.value(58) >= 0.5 && panel.scope[2].is_finite() {
+                    use std::fmt::Write;
+                    let _ = write!(text, " · Auto {:+.1} dB", panel.scope[2]);
+                }
+                if latency > 0.0 {
+                    use std::fmt::Write;
+                    let _ = write!(text, " · {latency:.0} samples");
+                }
+                ui.label(text);
+            }
+        }
+    };
+    if view == VIEW_XL {
+        engine(ui, panel);
+    } else {
+        ui.collapsing("Engine", |ui| engine(ui, panel));
+    }
+}
+
+fn toggle(ui: &mut Ui, panel: &mut Panel<'_>, index: usize, label: &str) {
+    let value = panel.value(index) >= 0.5;
+    if ui.selectable_label(value, label).clicked() {
+        panel.set(index, f64::from(!value));
+    }
+}
+
+fn menu(ui: &mut Ui, panel: &mut Panel<'_>, index: usize, label: &str, names: &[&str]) {
+    let old = choice(panel, index).min(names.len() - 1);
+    let mut next = old;
+    choice_box(ui, label, names, 0..names.len(), &mut next);
+    if next != old {
+        panel.set(index, next as f64);
+    }
+}
+
+fn choice_box(
+    ui: &mut Ui,
+    purpose: &str,
+    names: &[&str],
+    indices: impl IntoIterator<Item = usize>,
+    choice: &mut usize,
+) {
+    ui.menu_button(format!("{} ▾", names[*choice]), |ui| {
+        for index in indices {
+            if ui.selectable_value(choice, index, names[index]).clicked() {
+                ui.close();
+            }
+        }
+    })
+    .response
+    .on_hover_text(purpose);
+}
+
+fn number(
+    ui: &mut Ui,
+    panel: &mut Panel<'_>,
+    index: usize,
+    name: &str,
+    value: f64,
+    format: (usize, &str),
+    speed: f64,
+) {
+    let id = ui.id().with(("eq-number-preview", index));
+    let info = &panel.info[index];
+    let stored = ui.data(|data| data.get_temp::<(Stamp, f64)>(id));
+    let stale = stored.is_some_and(|(stamp, _)| stamp != panel.stamp);
+    let mut preview = stored
+        .filter(|_| !stale)
+        .map_or(value, |(_, preview)| preview);
+    let drag = DragValue::new(&mut preview)
+        .range(f64::from(info.minimum)..=f64::from(info.maximum))
+        .speed(speed)
+        .fixed_decimals(format.0)
+        .prefix(format!("{name} "))
+        .suffix(format.1)
+        .update_while_editing(false);
+    let response = ui.add(drag);
+    if stale {
+        response.surrender_focus();
+        if !response.is_pointer_button_down_on() {
+            ui.data_mut(|data| data.remove::<(Stamp, f64)>(id));
+        }
+    } else if response.dragged()
+        || response.is_pointer_button_down_on()
+        || (response.has_focus() && !response.changed())
+    {
+        ui.data_mut(|data| data.insert_temp(id, (panel.stamp, preview)));
+    } else {
+        ui.data_mut(|data| data.remove::<(Stamp, f64)>(id));
+        if response.changed() || response.drag_stopped() {
+            panel.set(index, preview);
+        }
+    }
+}

@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use eframe::egui::{Context, Event, Modifiers, PointerButton, RawInput, Shape};
+use ndms_project::ProjectDocument;
+use ndms_session::{DeviceKind, ProjectSession};
+use serde_json::json;
+
+use super::*;
+use crate::devices_editor::{DeviceEditor, parameters, tests as editor};
+
+fn project() -> ProjectSession {
+    ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "tracks": [{"type": 1, "name": "Operator test", "instrument": {"kind": 9}}]
+            }))
+            .unwrap(),
+    )
+}
+
+fn values(session: &ProjectSession) -> Vec<f32> {
+    let doc = session.document();
+    ndms_instruments::read_parameter_values(doc, &doc.manifest()["tracks"][0]["instrument"])
+        .unwrap()
+}
+
+fn button(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[test]
+fn routing_drag_commits_once_to_saved_algorithm_and_undo_restores_it() {
+    let mut session = project();
+    let mut devices = DeviceEditor::default();
+    let ctx = editor::test_context();
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let (closed, _) = editor::frame(&ctx, &mut devices, &session, track, None);
+    let title = editor::text_position(&closed, "Operator");
+    editor::frame(&ctx, &mut devices, &session, track, Some(title));
+    let mut frame = |session: &ProjectSession, events| {
+        editor::frame_with_events(&ctx, &mut devices, session, track, events)
+    };
+    let (open, _) = frame(&session, vec![]);
+    let a = editor::text_position(&open, "A");
+    let c = editor::text_position(&open, "C");
+    let d = editor::text_position(&open, "D");
+    editor::text_position(&open, "11");
+    let original = values(&session);
+    let start = [Event::PointerMoved(a), button(a, true)];
+    let (_, edits) = frame(&session, start.to_vec());
+    assert!(edits.is_empty());
+    let (preview, edits) = frame(&session, vec![Event::PointerMoved(c)]);
+    assert!(edits.is_empty());
+    assert!(editor::text_position(&preview, "A").distance(c) < 1.0);
+    let (_, edits) = frame(&session, vec![button(c, false)]);
+    let algo = ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|r| r.kind == 9)
+        .unwrap()
+        .parameters
+        .iter()
+        .position(|p| p.id == "algo")
+        .unwrap();
+    assert!(
+        matches!(
+            edits.as_slice(),
+            [Command::SetDeviceParameter { device: id, index, value }]
+                if *id == device && *index == algo && (*value - 0.1).abs() < 1e-8
+        ),
+        "{edits:?}"
+    );
+    session.apply(session.stamp(), &edits).unwrap();
+    let mut updated = original.clone();
+    updated[algo] = 0.1;
+    assert_eq!(values(&session), updated);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("operator.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(values(&reopened), updated);
+    let (new_layout, _) = frame(&session, vec![]);
+    let a2 = editor::text_position(&new_layout, "A");
+    let c2 = editor::text_position(&new_layout, "C");
+    assert!(a2.x < c2.x);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(values(&session), original);
+
+    frame(&session, vec![]);
+    frame(&session, vec![Event::PointerMoved(d), button(d, true)]);
+    frame(&session, vec![Event::PointerMoved(a)]);
+    let (_, edits) = frame(&session, vec![button(a, false)]);
+    assert!(edits.is_empty(), "backward routes must be rejected");
+
+    frame(&session, start.to_vec());
+    frame(&session, vec![Event::PointerMoved(c)]);
+    frame(
+        &session,
+        vec![Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    let (_, edits) = frame(&session, vec![button(c, false)]);
+    assert!(edits.is_empty(), "Escape must cancel the captured drag");
+
+    frame(&session, start.to_vec());
+    frame(&session, vec![Event::PointerMoved(c)]);
+    session
+        .apply(
+            session.stamp(),
+            &[Command::RenameTrack {
+                track,
+                name: "New revision".into(),
+            }],
+        )
+        .unwrap();
+    let (_, edits) = frame(&session, vec![button(c, false)]);
+    assert!(edits.is_empty(), "stale routing drag must be cancelled");
+    assert_eq!(values(&session), original);
+
+    let (panel, _) = frame(&session, vec![]);
+    let tenth = editor::text_position(&panel, "10");
+    let (_, edits) = frame(
+        &session,
+        vec![
+            Event::PointerMoved(tenth),
+            button(tenth, true),
+            button(tenth, false),
+        ],
+    );
+    session.apply(session.stamp(), &edits).unwrap();
+    assert!((values(&session)[algo] - 0.9).abs() < 1e-6);
+    let (panel, _) = frame(&session, vec![]);
+    let a = editor::text_position(&panel, "A");
+    let out = editor::text_position(&panel, "out");
+    frame(&session, vec![Event::PointerMoved(a), button(a, true)]);
+    frame(&session, vec![Event::PointerMoved(out)]);
+    let (_, edits) = frame(&session, vec![button(out, false)]);
+    assert!(matches!(
+        edits.as_slice(),
+        [Command::SetDeviceParameter { value: 1.0, .. }]
+    ));
+    session.apply(session.stamp(), &edits).unwrap();
+    assert_eq!(values(&session)[algo], 1.0);
+}
+
+fn spectrum_frame(
+    ctx: &Context,
+    session: &ProjectSession,
+    audio: &[f32],
+    events: Vec<Event>,
+) -> egui::FullOutput {
+    let node = &session.document().manifest()["tracks"][0];
+    let track = session.track_id(0).unwrap();
+    let card = Card {
+        id: session.device_id(track, DeviceKind::Instrument, 0).unwrap(),
+        stage: DeviceKind::Instrument,
+        slot: 0,
+        value: &node["instrument"],
+    };
+    let chain = Chain {
+        session,
+        track,
+        tracks: std::slice::from_ref(node),
+        node,
+        len: 1,
+        language: Default::default(),
+    };
+    let values = Ok(values(session));
+    let params = parameters(card.stage, card.value, Some(&values)).unwrap();
+    ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(248.0, 500.0))),
+            events,
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut commands = Vec::new();
+                show(
+                    ui,
+                    card,
+                    chain,
+                    &params,
+                    &mut commands,
+                    Some((&[], 48_000.0, audio)),
+                );
+                assert!(commands.is_empty());
+                assert!(ui.min_rect().right() <= ui.max_rect().right() + 1.0);
+            });
+        },
+    )
+}
+
+#[test]
+fn filter_amp_draws_measured_harmonics_and_clears_when_silent() {
+    let ctx = editor::test_context();
+    let session = project();
+    let mut audio = [0.0; filter_graph::SPECTRUM_SAMPLES];
+    let initial = spectrum_frame(&ctx, &session, &audio, vec![]);
+    let filter = editor::text_position(&initial.shapes, "Filter · Amp");
+    spectrum_frame(
+        &ctx,
+        &session,
+        &audio,
+        vec![
+            Event::PointerMoved(filter),
+            button(filter, true),
+            button(filter, false),
+        ],
+    );
+    for (i, sample) in audio.iter_mut().enumerate() {
+        let phase = std::f32::consts::TAU * i as f32 * 32.0 / filter_graph::SPECTRUM_SAMPLES as f32;
+        *sample = 0.5 * phase.sin() + 0.25 * (phase * 2.0).sin();
+    }
+    let sounding = spectrum_frame(&ctx, &session, &audio, vec![]);
+    let spectrum = |output: &egui::FullOutput| {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            Shape::Path(path)
+                if path.stroke.color
+                    == egui::epaint::ColorMode::Solid(theme::SOLO.gamma_multiply(0.7)) =>
+            {
+                Some(path.points.clone())
+            }
+            _ => None,
+        })
+    };
+    let points = spectrum(&sounding).expect("missing measured spectrum");
+    let first_peak = points[52..63]
+        .iter()
+        .map(|p| p.y)
+        .min_by(f32::total_cmp)
+        .unwrap();
+    let second_peak = points[69..77]
+        .iter()
+        .map(|p| p.y)
+        .min_by(f32::total_cmp)
+        .unwrap();
+    assert!(first_peak < second_peak);
+    assert!(second_peak + 40.0 < points[65].y);
+    assert!(editor::find_text_position(&sounding.shapes, "Routing").is_none());
+
+    audio.fill(0.0);
+    let silent = spectrum_frame(&ctx, &session, &audio, vec![]);
+    assert!(spectrum(&silent).is_none());
+}

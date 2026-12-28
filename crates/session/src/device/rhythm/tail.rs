@@ -208,6 +208,12 @@ pub(super) struct Tail<'a> {
 }
 
 impl<'a> Tail<'a> {
+    pub(super) fn kit_id(&self) -> Option<&str> {
+        std::str::from_utf8(self.kit?.get(4..)?)
+            .ok()
+            .filter(|id| !id.is_empty())
+    }
+
     pub(super) fn read(mut bytes: &'a [u8]) -> Result<Self, SessionError> {
         let mut tail = Self {
             effects: Default::default(),

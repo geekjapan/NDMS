@@ -134,6 +134,7 @@ pub(crate) struct BrowserState {
     relink: Option<RelinkJob>,
     notice: Option<Result<String, String>>,
     presets: PresetState,
+    factory_kits: crate::devices_editor::factory_kits::Jobs,
     devices: devices::State,
     track_inspector: track::State,
     projects: projects::Projects,
@@ -417,6 +418,7 @@ impl BrowserState {
         self.reload_sample(false);
         self.notice = None;
         self.presets.reset();
+        self.factory_kits = Default::default();
         self.devices.clear_notice();
     }
 
@@ -1610,6 +1612,10 @@ impl BrowserState {
         Ok(changed)
     }
 
+    pub(crate) fn take_factory_kit_track(&mut self) -> Option<TrackId> {
+        self.factory_kits.take_revealed_track()
+    }
+
     pub(crate) fn pump(
         &mut self,
         ctx: &Context,
@@ -1629,6 +1635,10 @@ impl BrowserState {
         let (mut changed, preset_saved) =
             self.presets.pump(session, &mut self.preferences.presets)?;
         self.dirty |= preset_saved;
+        if self.factory_kits.pump(ctx, session)? {
+            self.dismiss_device_audition();
+            changed = true;
+        }
         if let Some((requested, patch)) = self.presets.audition.take()
             && requested == generation
         {

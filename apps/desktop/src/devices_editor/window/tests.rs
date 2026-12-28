@@ -23,17 +23,22 @@ struct DesktopTest {
     other_track: TrackId,
     rack: DeviceId,
     other_rack: DeviceId,
+    shapes: Vec<egui::epaint::ClippedShape>,
 }
 
 impl DesktopTest {
     fn new() -> Self {
+        Self::with_project(project())
+    }
+
+    fn with_project(project: ProjectDocument) -> Self {
         let ctx = Context::default();
         ctx.set_embed_viewports(true);
         ctx.enable_accesskit();
         let mut app = Desktop::initialize(&ctx, vec![], None, None, Default::default());
         ctx.style_mut(|style| style.animation_time = 0.0);
         app.settings.current.language = Language::Japanese;
-        app.replace(project(), &ctx);
+        app.replace(project, &ctx);
         app.inspector = Inspector::Devices;
         app.show_mixer = false;
         let session = &app.workspace.as_ref().unwrap().session;
@@ -51,6 +56,7 @@ impl DesktopTest {
             other_track,
             rack,
             other_rack,
+            shapes: Vec::new(),
         }
     }
 
@@ -73,6 +79,7 @@ impl DesktopTest {
                 .keys()
                 .all(|id| *id == egui::ViewportId::ROOT)
         );
+        self.shapes = output.shapes;
         (output.platform_output.accesskit_update.unwrap(), actions)
     }
 
@@ -96,6 +103,40 @@ impl DesktopTest {
             assert!(Instant::now() < deadline, "Missing control {label:?}");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    fn click_text(&mut self, text: &str) -> Vec<Action> {
+        let (_, actions) = self.frame(vec![]);
+        assert!(actions.is_empty());
+        let point = self
+            .shapes
+            .iter()
+            .rev()
+            .find_map(|shape| {
+                crate::devices_editor::tests::find_text_position(std::slice::from_ref(shape), text)
+            })
+            .unwrap_or_else(|| panic!("Missing pointer target {text:?}"));
+        for pressed in [true, false] {
+            let (_, actions) = self.frame(vec![
+                Event::PointerMoved(point),
+                Event::PointerButton {
+                    pos: point,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+            if !actions.is_empty() {
+                return actions;
+            }
+        }
+        Vec::new()
+    }
+
+    fn open_control(&mut self, label: &str) {
+        let (_, id) = self.until_visible(label);
+        let actions = self.press(id);
+        self.dispatch(actions);
     }
 
     fn dispatch(&mut self, actions: Vec<Action>) {
@@ -280,4 +321,442 @@ fn detach_close_discards_stale_edits_on_removal_replacement_and_quit() {
     let (tree, edits) = test.frame(vec![]);
     assert!(edits.is_empty());
     assert!(control(&tree, DOCK).is_none());
+}
+
+fn child_project() -> ProjectDocument {
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+
+    let mut audio = RackState::empty(RackKind::Audio);
+    audio.chains.push(Chain {
+        name: "Lead FX".into(),
+        effects: vec![
+            Child {
+                kind: 4,
+                ..Child::default()
+            },
+            Child {
+                kind: 1,
+                ..Child::default()
+            },
+        ],
+        ..Chain::default()
+    });
+    let mut instrument = RackState::empty(RackKind::Instrument);
+    let view = ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|entry| entry.kind == 0)
+        .unwrap()
+        .parameters
+        .iter()
+        .position(|parameter| parameter.id == "view")
+        .unwrap();
+    instrument.chains.push(Chain {
+        name: "Lead synth".into(),
+        instrument: Child {
+            kind: 0,
+            payload: Payload::Bytes(
+                ndms_instruments::with_parameter_value(0, None, view, 0.0).unwrap(),
+            ),
+            ..Child::default()
+        },
+        ..Chain::default()
+    });
+    let mut drum = RackState::empty(RackKind::Drum);
+    drum.chains.push(Chain {
+        name: "Test pad".into(),
+        trigger: 36,
+        effects: vec![Child {
+            kind: 4,
+            ..Child::default()
+        }],
+        ..Default::default()
+    });
+    instrument.chains.push(Chain {
+        name: "Percussion".into(),
+        instrument: Child {
+            kind: 4,
+            payload: Payload::Rack(Box::new(drum)),
+            ..Child::default()
+        },
+        ..Default::default()
+    });
+    let doc = project();
+    let (doc, audio_reference) = doc.with_plugin_state(&audio.encode().unwrap()).unwrap();
+    let (doc, instrument_reference) = doc
+        .with_plugin_state(&instrument.encode().unwrap())
+        .unwrap();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["devices"] = json!([{"builtinKind": 5, "state": audio_reference}]);
+    manifest["tracks"].as_array_mut().unwrap().extend([
+        json!({"type": 1, "name": "Keys", "instrument": {"kind": 3, "state": instrument_reference}}),
+        json!({"type": 1, "name": "Beats", "instrument": {"kind": 12}}),
+    ]);
+    doc.with_manifest(manifest).unwrap()
+}
+
+#[test]
+fn child_window_edits_rack_insert_presets_and_bypass_with_undo_and_stale_guard() {
+    let mut test = DesktopTest::with_project(child_project());
+    test.app.settings.current.language = Language::English;
+    test.open_control("Audio Effect Rack");
+    test.open_control("Lead FX");
+    test.open_control("Utility");
+    test.open_control("Utility: Open this device in a separate window");
+    let (tree, _) = test.until_visible("Dock device editor");
+    assert!(
+        control(
+            &tree,
+            "First · Audio Effect Rack · Chain 1 · Lead FX · Effect 1/2"
+        )
+        .is_some(),
+        "window location labels: {:?}",
+        tree.nodes
+            .iter()
+            .filter_map(|(_, node)| node.label().or(node.value()))
+            .filter(|text| text.contains("Chain")
+                || text.contains("First")
+                || text.contains("Effect 1"))
+            .collect::<Vec<_>>()
+    );
+    assert!(control(&tree, "UTILITY").is_some());
+    assert!(
+        tree.nodes
+            .iter()
+            .all(|(_, node)| node.label().is_none_or(|text| !text.ends_with(" voices")))
+    );
+
+    let commands = test.click_text("‹");
+    assert_eq!(commands.len(), 1);
+    test.dispatch(commands);
+    let (tree, _) = test.until_visible("Dock device editor");
+    assert!(
+        control(&tree, "True-Peak Safety").is_some(),
+        "Previous from Init wraps to the last factory preset"
+    );
+    assert!(test.session().rack_state(test.rack).unwrap().chains[0].effects[0].params[15] > 0.5);
+    let preset_state = test.session().rack_state(test.rack).unwrap();
+    let before_bypass = test.session().stamp().revision;
+    let commands = test.click_text("Bypass");
+    assert_eq!(commands.len(), 1);
+    test.dispatch(commands);
+    assert_eq!(test.session().stamp().revision, before_bypass + 1);
+    let state = test.session().rack_state(test.rack).unwrap();
+    assert!(state.chains[0].effects[0].bypassed);
+    assert!(!state.chains[0].effects[1].bypassed);
+    test.dispatch(vec![Action::Undo]);
+    test.until_visible("Dock device editor");
+    assert_eq!(test.session().rack_state(test.rack).unwrap(), preset_state);
+    test.dispatch(vec![Action::Redo]);
+    let (tree, _) = test.until_visible("Dock device editor");
+    assert!(control(&tree, "True-Peak Safety").is_some());
+    assert_eq!(test.session().rack_state(test.rack).unwrap(), state);
+    test.dispatch(vec![Action::Undo]);
+    test.until_visible("Dock device editor");
+
+    let late = test.click_text("Bypass");
+    assert_eq!(late.len(), 1);
+    test.dispatch(vec![Action::PanelCommands(
+        test.session().stamp(),
+        vec![Command::MoveRackChild {
+            rack: test.rack,
+            chain: 0,
+            kind: DeviceKind::Audio,
+            slot: 0,
+            index: 1,
+        }],
+    )]);
+    let moved = test.session().rack_state(test.rack).unwrap();
+    assert_eq!(moved.chains[0].effects[0].kind, 1);
+    let (tree, actions) = test.frame(vec![]);
+    assert!(actions.is_empty());
+    assert!(control(&tree, "Dock device editor").is_none());
+    test.dispatch(late);
+    assert_eq!(test.session().rack_state(test.rack).unwrap(), moved);
+    assert!(test.app.notice.take().unwrap().error);
+}
+
+#[test]
+fn child_window_closes_when_undo_reorders_identical_compressors_with_different_routes() {
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+
+    let mut audio = RackState::empty(RackKind::Audio);
+    audio.chains.push(Chain {
+        effects: vec![
+            Child {
+                kind: 1,
+                ..Child::default()
+            };
+            2
+        ],
+        ..Chain::default()
+    });
+    let (doc, state) = project()
+        .with_plugin_state(&audio.encode().unwrap())
+        .unwrap();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["devices"] = json!([{"builtinKind": 5, "state": state}]);
+    manifest["tracks"][0]["nestedSidechains"] =
+        json!([{"host": 0, "chain": 0, "slot": 0, "source": 1}]);
+    let mut test = DesktopTest::with_project(doc.with_manifest(manifest).unwrap());
+    test.app.settings.current.language = Language::English;
+
+    let slot = |test: &DesktopTest| {
+        test.session().document().manifest()["tracks"][0]["nestedSidechains"][0]["slot"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(slot(&test), 0);
+    test.dispatch(vec![Action::PanelCommands(
+        test.session().stamp(),
+        vec![Command::MoveRackChild {
+            rack: test.rack,
+            chain: 0,
+            kind: DeviceKind::Audio,
+            slot: 0,
+            index: 1,
+        }],
+    )]);
+    assert_eq!(slot(&test), 1);
+
+    let session = &test.app.workspace.as_ref().unwrap().session;
+    let tracks = super::array(&session.document().manifest()["tracks"]);
+    let node = &tracks[0];
+    let parent = super::find_card(session, test.track, node, test.rack).unwrap();
+    assert_eq!(parent.value["state"], state);
+    test.app.device_editor.open_child(
+        &test.ctx,
+        parent,
+        super::Chain {
+            session,
+            track: test.track,
+            tracks,
+            node,
+            len: 1,
+            language: Language::English,
+        },
+        super::ChildAddress::Rack {
+            outer_chain: None,
+            chain: 0,
+            stage: DeviceKind::Audio,
+            slot: 1,
+        },
+    );
+    let (tree, _) = test.until_visible("Dock device editor");
+    assert!(control(&tree, "First · Audio Effect Rack · Chain 1 · Effect 2/2").is_some());
+    let late_bypass = test.click_text("Bypass");
+    let late_preset = test.click_text("›");
+    assert_eq!(late_bypass.len(), 1);
+    assert_eq!(late_preset.len(), 1);
+
+    test.dispatch(vec![Action::Undo]);
+    assert_eq!(slot(&test), 0);
+    assert_eq!(
+        test.session().document().manifest()["tracks"][0]["devices"][0]["state"],
+        state
+    );
+    let (tree, edits) = test.frame(vec![]);
+    assert!(edits.is_empty());
+    assert!(
+        control(&tree, "Dock device editor").is_none(),
+        "Undo moved the routed compressor back to slot 0. Slot 1 must no longer be editable."
+    );
+    let stamp = test.session().stamp();
+    test.dispatch(late_bypass);
+    test.dispatch(late_preset);
+    assert_eq!(test.session().stamp(), stamp);
+    assert!(test.app.notice.take().unwrap().error);
+    assert_eq!(test.session().rack_state(test.rack).unwrap(), audio);
+}
+
+#[test]
+fn child_window_closes_after_an_unrecognized_edit_even_when_the_child_is_unchanged() {
+    let mut test = DesktopTest::with_project(child_project());
+    test.app.settings.current.language = Language::English;
+    test.open_control("Audio Effect Rack");
+    test.open_control("Lead FX");
+    test.open_control("Utility");
+    test.open_control("Utility: Open this device in a separate window");
+    test.until_visible("Dock device editor");
+
+    let before = test.session().rack_state(test.rack).unwrap();
+    test.dispatch(vec![Action::PanelCommands(
+        test.session().stamp(),
+        vec![Command::RenameTrack {
+            track: test.other_track,
+            name: "Renamed".into(),
+        }],
+    )]);
+    assert_eq!(
+        test.session().document().manifest()["tracks"][1]["name"],
+        "Renamed"
+    );
+    let (tree, edits) = test.frame(vec![]);
+    assert!(edits.is_empty());
+    assert!(control(&tree, "Dock device editor").is_none());
+    assert_eq!(test.session().rack_state(test.rack).unwrap(), before);
+}
+
+#[test]
+fn child_window_changes_instrument_size_and_applies_a_selected_preset() {
+    let mut test = DesktopTest::with_project(child_project());
+    test.app.settings.current.language = Language::English;
+    let track = test.session().track_id(2).unwrap();
+    let rack = test
+        .session()
+        .device_id(track, DeviceKind::Instrument, 0)
+        .unwrap();
+    test.dispatch(vec![Action::SelectTrack(track)]);
+    test.open_control("Instrument Rack");
+    test.open_control("Lead synth");
+    test.open_control("Synth");
+    test.open_control("Synth: Open this device in a separate window");
+    test.until_visible("Dock device editor");
+
+    let edits = test.click_text("S");
+    assert_eq!(edits.len(), 1);
+    test.dispatch(edits);
+    let (tree, _) = test.until_visible("Dock device editor");
+    assert!(control(&tree, "SUBTRACTIVE").is_some());
+    let registration = ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|entry| entry.kind == 0)
+        .unwrap();
+    let view = registration
+        .parameters
+        .iter()
+        .position(|parameter| parameter.id == "view")
+        .unwrap();
+    let attack = registration
+        .parameters
+        .iter()
+        .position(|parameter| parameter.id == "attack")
+        .unwrap();
+    let values = |test: &DesktopTest| {
+        let state = test.session().rack_state(rack).unwrap();
+        ndms_instruments::parameter_values(0, state.chains[0].instrument.payload.bytes()).unwrap()
+    };
+    assert_eq!(values(&test)[view], 1.0);
+    assert!(test.click_text("Init").is_empty());
+    let edits = test.click_text("Warm Pad");
+    assert_eq!(edits.len(), 1);
+    test.dispatch(edits);
+    test.until_visible("Dock device editor");
+    assert_eq!(values(&test)[view], 1.0);
+    assert_eq!(values(&test)[attack], 0.55);
+    test.dispatch(vec![Action::Undo]);
+    test.until_visible("Dock device editor");
+    assert_eq!(values(&test)[view], 1.0);
+    assert_eq!(
+        values(&test)[attack],
+        registration.parameters[attack].default
+    );
+}
+
+#[test]
+fn child_window_applies_preset_to_rhythm_voice_effect_only() {
+    let mut test = DesktopTest::with_project(child_project());
+    test.app.settings.current.language = Language::English;
+    let track = test.session().track_id(3).unwrap();
+    test.dispatch(vec![Action::SelectTrack(track)]);
+    test.dispatch(vec![Action::PanelCommands(
+        test.session().stamp(),
+        vec![
+            Command::EditRhythm {
+                track,
+                edit: ndms_session::RhythmEdit::AddVoiceFx { voice: 0, kind: 4 },
+            },
+            Command::EditRhythm {
+                track,
+                edit: ndms_session::RhythmEdit::AddVoiceFx { voice: 1, kind: 4 },
+            },
+        ],
+    )]);
+    test.open_control("Rhythm");
+    test.open_control("FX");
+    test.open_control("Utility");
+    test.open_control("Utility: Open this device in a separate window");
+    let (tree, _) = test.until_visible("Dock device editor");
+    assert!(control(&tree, "Beats · Nota Rhythm · Voice 1 · Effect 1/1").is_some());
+    let other = test.session().rhythm_voice_fx(track, 1).unwrap();
+    // The first factory member is Init; the second is Stereo Widener.
+    for _ in 0..2 {
+        let edits = test.click_text("›");
+        assert_eq!(edits.len(), 1);
+        test.dispatch(edits);
+    }
+    let inserts = test.session().rhythm_voice_fx(track, 0).unwrap();
+    let width = ndms_effects::builtin_parameters(4)
+        .unwrap()
+        .iter()
+        .position(|parameter| parameter.name == "Width")
+        .unwrap();
+    assert_eq!(inserts[0].parameters[width], 175.0);
+    assert_eq!(test.session().rhythm_voice_fx(track, 1).unwrap(), other);
+}
+
+#[test]
+fn detached_nested_drum_rack_can_open_a_pad_effect_and_edit_its_bypass() {
+    let mut test = DesktopTest::with_project(child_project());
+    test.app.settings.current.language = Language::English;
+    let track = test.session().track_id(2).unwrap();
+    let rack = test
+        .session()
+        .device_id(track, DeviceKind::Instrument, 0)
+        .unwrap();
+    test.dispatch(vec![Action::SelectTrack(track)]);
+    test.open_control("Instrument Rack");
+    test.open_control("Percussion");
+    test.open_control("Drum Rack");
+    test.open_control("Drum Rack: Open this device in a separate window");
+    test.until_visible("Dock device editor");
+    test.open_control("Chain");
+    test.open_control("Utility");
+    test.open_control("Utility: Open this device in a separate window");
+    test.until_visible("Dock device editor");
+    let edits = test.click_text("Bypass");
+    assert_eq!(edits.len(), 1);
+    test.dispatch(edits);
+    let root = test.session().rack_state(rack).unwrap();
+    let nested = root.chains[1].instrument.payload.rack().unwrap();
+    assert!(nested.chains[0].effects[0].bypassed);
+}
+
+#[test]
+fn compact_header_and_footer_fit_with_a_long_chain_name() {
+    let ctx = egui::Context::default();
+    let width = 260.0;
+    let location = "Track name · Instrument Rack · Chain 1 · A very long chain name";
+    let output = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 280.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let right = ui.max_rect().right();
+                let chosen = super::controls::picker(
+                    ui,
+                    Language::English,
+                    DeviceKind::Instrument,
+                    0,
+                    "synth/Warm Pad",
+                    "Warm Pad",
+                );
+                assert!(chosen.is_none());
+                super::controls::footer(ui, Language::English, location, Some(2), "Subtractive");
+                assert!(
+                    ui.min_rect().right() <= right,
+                    "Controls extend past the compact window: {:?}",
+                    ui.min_rect()
+                );
+            });
+        },
+    );
+    assert!(crate::devices_editor::tests::find_text_position(&output.shapes, "2 voices").is_some());
+    assert!(
+        crate::devices_editor::tests::find_text_position(&output.shapes, "SUBTRACTIVE").is_some()
+    );
 }

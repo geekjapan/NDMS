@@ -119,7 +119,7 @@ pub fn choose_destination(
     }
     let description = match extension {
         "nota" => "Nota project bundle",
-        "wav" => "Stereo WAV",
+        "wav" => "WAV",
         "flac" => "Stereo FLAC",
         "mp3" => "Stereo MP3",
         _ => "Export file",

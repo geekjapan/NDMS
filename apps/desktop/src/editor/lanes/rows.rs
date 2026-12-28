@@ -172,8 +172,8 @@ impl<'a> Owner<'a> {
             DeviceKind::Audio => (&self.node["devices"][slot], 2, slot as i64),
             DeviceKind::Midi => (&self.node["midiEffects"][slot], 4, slot as i64),
         };
-        crate::devices_editor::automation_parameters(kind, node).filter_map(
-            move |(param, name, current, levels)| {
+        crate::devices_editor::automation_parameters(self.session.document(), kind, node)
+            .filter_map(move |(param, name, current, levels)| {
                 let key = Address(target, index, param as i64);
                 let (low, high) = key.owner_range(self.node, self.track.is_none()).ok()?;
                 let target = if let Some(id) = self.id() {
@@ -194,8 +194,7 @@ impl<'a> Owner<'a> {
                         },
                     },
                 ))
-            },
-        )
+            })
     }
 
     fn choose(

@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use eframe::egui::{
+    CentralPanel, Context, Event, FullOutput, Modifiers, PointerButton, RawInput, Shape,
+};
+use ndms_project::ProjectDocument;
+use ndms_session::{DeviceKind, ProjectSession};
+
+use super::*;
+use crate::devices_editor::{parameters::parameters, tests as editor};
+
+pub(super) fn session(kind: u32) -> ProjectSession {
+    ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion":39, "tracks":[{"type":0,"devices":[{"builtinKind":kind}]}]
+            }))
+            .unwrap(),
+    )
+}
+
+pub(super) fn frame(
+    ctx: &Context,
+    session: &ProjectSession,
+    events: Vec<Event>,
+) -> (FullOutput, Vec<Command>) {
+    frame_with_live(ctx, session, events, 330.0, None)
+}
+
+pub(super) fn frame_with_live(
+    ctx: &Context,
+    session: &ProjectSession,
+    events: Vec<Event>,
+    width: f32,
+    live: Option<(f64, &EffectObserver)>,
+) -> (FullOutput, Vec<Command>) {
+    let (output, commands, _) = frame_with_request(ctx, session, events, width, live);
+    (output, commands)
+}
+
+pub(super) fn frame_with_request(
+    ctx: &Context,
+    session: &ProjectSession,
+    events: Vec<Event>,
+    width: f32,
+    live: Option<(f64, &EffectObserver)>,
+) -> (FullOutput, Vec<Command>, Option<Request>) {
+    let mut request = None;
+    let mut commands = Vec::new();
+    let track = session.track_id(0).unwrap();
+    let value = &session.document().manifest()["tracks"][0]["devices"][0];
+    let stage = DeviceKind::Audio;
+    let card = Card {
+        id: session.device_id(track, stage, 0).unwrap(),
+        stage,
+        slot: 0,
+        value,
+    };
+    let params = parameters(stage, value, None).unwrap();
+    let output = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 640.0))),
+            time: Some(ctx.input(|input| input.time) + 0.1),
+            events,
+            ..Default::default()
+        },
+        |ctx| {
+            commands.clear();
+            CentralPanel::default().show(ctx, |ui| {
+                request = show(ui, card, session, &params, &mut commands, live);
+                assert!(ui.min_rect().right() <= ui.max_rect().right() + 1.0);
+            });
+        },
+    );
+    (output, commands, request)
+}
+
+pub(super) fn plot(output: &FullOutput) -> Rect {
+    output
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Rect(r) if r.fill == WELL => Some(r.rect),
+            _ => None,
+        })
+        .expect("effect graph")
+}
+
+pub(super) fn button(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+pub(super) fn drag(
+    ctx: &Context,
+    session: &ProjectSession,
+    start: Pos2,
+    end: Pos2,
+) -> Vec<Command> {
+    for events in [
+        vec![Event::PointerMoved(start), button(start, true)],
+        vec![Event::PointerMoved(end)],
+    ] {
+        let (_, edits) = frame(ctx, session, events);
+        assert!(edits.is_empty(), "{edits:?}");
+    }
+    frame(ctx, session, vec![button(end, false)]).1
+}
+
+#[test]
+fn compressor_curve_and_key_drag_commit_once_and_reject_stale_graphs() {
+    let ctx = editor::test_context();
+    let mut song = session(1);
+    let original = song.document().manifest().clone();
+    let (first, _) = frame(&ctx, &song, vec![]);
+    let rect = plot(&first);
+    let start = rect.center();
+    let end = start + egui::vec2(-(rect.width() - 8.0) / 4.0, -40.0);
+    let edits = drag(&ctx, &song, start, end);
+    assert!(
+        matches!(&edits[..], [
+        Command::SetDeviceParameter { index: 0, value: t, .. },
+        Command::SetDeviceParameter { index: 1, value: r, .. }
+    ] if (*t + 33.0).abs() < 0.001 && (*r - 6.0).abs() < 0.001),
+        "{edits:?}"
+    );
+    song.apply(song.stamp(), &edits).unwrap();
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(*song.document().manifest(), original);
+
+    let side = editor::text_position(&first.shapes, "Sidechain");
+    frame(
+        &ctx,
+        &song,
+        vec![
+            Event::PointerMoved(side),
+            button(side, true),
+            button(side, false),
+        ],
+    );
+    let graph = plot(&frame(&ctx, &song, vec![]).0);
+    let start = graph.left_center() + egui::vec2(6.0, 0.0);
+    let end = egui::pos2(graph.left() + graph.width() / 3.0, graph.center().y - 50.0);
+    let changes = drag(&ctx, &song, start, end);
+    assert!(
+        matches!(&changes[..], [
+        Command::SetDeviceParameter { index: 13, value: hz, .. },
+        Command::SetDeviceParameter { index: 18, value: q, .. }
+    ] if (*hz - 200.0).abs() < 0.01 && (*q - std::f64::consts::SQRT_2).abs() < 0.001),
+        "{changes:?}"
+    );
+    frame(
+        &ctx,
+        &song,
+        vec![Event::PointerMoved(start), button(start, true)],
+    );
+    frame(&ctx, &song, vec![Event::PointerMoved(end)]);
+    song.apply(song.stamp(), &changes).unwrap();
+    assert!(frame(&ctx, &song, vec![button(end, false)]).1.is_empty());
+}
+
+pub(super) fn scope_frame(
+    ctx: &Context,
+    song: &ProjectSession,
+    scope: &[f32],
+    width: f32,
+    time: f64,
+    events: Vec<Event>,
+    draw: fn(&mut Ui, &mut Panel<'_>),
+) -> (FullOutput, Vec<Command>, Option<Request>) {
+    let track = song.track_id(0).unwrap();
+    let stage = DeviceKind::Audio;
+    let value = &song.document().manifest()["tracks"][0]["devices"][0];
+    let card = Card {
+        id: song.device_id(track, stage, 0).unwrap(),
+        stage,
+        slot: 0,
+        value,
+    };
+    let params = parameters(stage, value, None).unwrap();
+    let info =
+        ndms_effects::builtin_parameters(value["builtinKind"].as_u64().unwrap() as u32).unwrap();
+    let mut commands = Vec::new();
+    let mut request = None;
+    let frame = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 640.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                commands.clear();
+                let mut panel = Panel {
+                    card,
+                    stamp: song.stamp(),
+                    params: &params,
+                    info,
+                    commands: &mut commands,
+                    rate: 48_000.0,
+                    scope,
+                    lfo: None,
+                    session: song,
+                    observer: None,
+                    request: None,
+                };
+                draw(ui, &mut panel);
+                request = panel.request;
+                assert!(ui.min_rect().right() <= ui.max_rect().right() + 1.0);
+            });
+        },
+    );
+    (frame, commands, request)
+}
+
+pub(super) fn click_scope(
+    ctx: &Context,
+    song: &ProjectSession,
+    scope: &[f32],
+    draw: fn(&mut Ui, &mut Panel<'_>),
+    label: &str,
+) -> (Vec<Command>, Option<Request>) {
+    let frame = |events| {
+        scope_frame(
+            ctx,
+            song,
+            scope,
+            248.0,
+            ctx.input(|i| i.time) + 0.1,
+            events,
+            draw,
+        )
+    };
+    let (idle, commands, request) = frame(vec![]);
+    assert!(commands.is_empty() && request.is_none());
+    let at = editor::text_position(&idle.shapes, label);
+    let (_, commands, request) = frame(vec![
+        Event::PointerMoved(at),
+        button(at, true),
+        button(at, false),
+    ]);
+    (commands, request)
+}

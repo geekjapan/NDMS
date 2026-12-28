@@ -504,7 +504,12 @@ impl SessionAudio {
     ) -> SessionOutcome {
         match request.command {
             Command::DeviceAction(action) => {
-                if !device_action_allowed {
+                // A simultaneous transport stop wins over a queued Strata take.
+                let stopped_take = !playing
+                    && matches!(action,
+                        ndms_engine::BuiltinDeviceAction::Audio { kind: 15, action, .. } if action.id <= 1
+                    );
+                if !device_action_allowed || stopped_take {
                     SessionOutcome::Superseded
                 } else {
                     SessionOutcome::DeviceAction {

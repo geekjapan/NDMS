@@ -1,0 +1,369 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use eframe::egui::{
+    self, CentralPanel, Context, Event, Modifiers, PointerButton, Pos2, RawInput,
+    epaint::ClippedShape,
+};
+use ndms_project::ProjectDocument;
+use ndms_session::{Command, DeviceKind, ProjectSession, RhythmEdit};
+use serde_json::json;
+
+use super::super::{Chain, find_card, parameters, tests};
+use super::{KIND, QUIET, Row, STEP_HEIGHT, VELOCITY_HEIGHT, show};
+
+struct Panel {
+    ctx: Context,
+    session: ProjectSession,
+    width: f32,
+    scope: Option<[f32; 21]>,
+}
+
+impl Panel {
+    fn new(width: f32) -> Self {
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,
+                "tracks":[{"type":1,"name":"Synthetic drums","instrument":{"kind":KIND}}]
+            }))
+            .unwrap();
+        Self {
+            ctx: tests::test_context(),
+            session: ProjectSession::new(document),
+            width,
+            scope: None,
+        }
+    }
+
+    fn frame(&self, events: Vec<Event>) -> (Vec<ClippedShape>, Vec<Command>) {
+        let track = self.session.track_id(0).unwrap();
+        let tracks = self.session.document().manifest()["tracks"]
+            .as_array()
+            .unwrap();
+        let node = &tracks[0];
+        let id = self
+            .session
+            .device_id(track, DeviceKind::Instrument, 0)
+            .unwrap();
+        let card = find_card(&self.session, track, node, id).unwrap();
+        let native = Ok(self.session.rhythm_state(track).unwrap().parameters);
+        let params = parameters(card.stage, card.value, Some(&native)).unwrap();
+        let mut commands = Vec::new();
+        let output = self.ctx.run(
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(self.width, 950.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                commands.clear();
+                CentralPanel::default().show(ctx, |ui| {
+                    let right = ui.max_rect().right();
+                    show(
+                        ui,
+                        card,
+                        Chain {
+                            session: &self.session,
+                            track,
+                            tracks,
+                            node,
+                            len: 1,
+                            language: Default::default(),
+                        },
+                        &params,
+                        &mut commands,
+                        self.scope.as_ref().map(|s| (&s[..], 48_000.0, &[][..])),
+                        None,
+                    );
+                    assert!(ui.min_rect().right() <= right + 1.0);
+                });
+            },
+        );
+        (output.shapes, commands)
+    }
+
+    fn click(&self, label: &str, modifiers: Modifiers) -> Vec<Command> {
+        let (shapes, _) = self.frame(vec![]);
+        self.click_at(tests::text_position(&shapes, label), modifiers)
+    }
+
+    fn click_at(&self, at: Pos2, modifiers: Modifiers) -> Vec<Command> {
+        self.frame(vec![
+            Event::PointerMoved(at),
+            pointer(at, true, modifiers),
+            pointer(at, false, modifiers),
+        ])
+        .1
+    }
+
+    #[track_caller]
+    fn apply(&mut self, commands: Vec<Command>) {
+        assert_eq!(commands.len(), 1, "{commands:?}");
+        self.session
+            .apply_manual(self.session.stamp(), &commands)
+            .unwrap();
+    }
+
+    fn edit(&mut self, edit: RhythmEdit) {
+        self.apply(vec![Command::EditRhythm {
+            track: self.session.track_id(0).unwrap(),
+            edit,
+        }]);
+    }
+
+    fn row(&self, bank: usize, voice: usize) -> Row {
+        self.session
+            .rhythm_state(self.session.track_id(0).unwrap())
+            .unwrap()
+            .banks[bank][voice]
+    }
+}
+
+fn pointer(pos: Pos2, pressed: bool, modifiers: Modifiers) -> Event {
+    Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers,
+    }
+}
+
+#[test]
+fn paint_and_velocity_are_editable_in_one_undo_per_drag_and_save() {
+    let mut panel = Panel::new(245.0);
+    let before = panel.row(0, 0);
+    let (shapes, _) = panel.frame(vec![]);
+    let step = |label| tests::text_position(&shapes, label);
+    let start = step("2");
+    let end = step("4");
+    assert!(!before[1].on && !before[2].on && !before[3].on);
+    assert!(
+        panel
+            .frame(vec![
+                Event::PointerMoved(start),
+                pointer(start, true, Modifiers::NONE)
+            ])
+            .1
+            .is_empty()
+    );
+    assert!(panel.frame(vec![Event::PointerMoved(end)]).1.is_empty());
+    assert_eq!(panel.row(0, 0), before);
+    panel.apply(panel.frame(vec![pointer(end, false, Modifiers::NONE)]).1);
+    let painted = panel.row(0, 0);
+    assert!(painted[1..4].iter().all(|s| s.on && !s.accent));
+    panel.session.undo(panel.session.stamp()).unwrap();
+    assert_eq!(panel.row(0, 0), before);
+    panel.session.redo(panel.session.stamp()).unwrap();
+    assert_eq!(panel.row(0, 0), painted);
+
+    let velocity_top = STEP_HEIGHT / 2.0 + 3.0;
+    let low = end + egui::vec2(0.0, velocity_top + VELOCITY_HEIGHT * 0.8);
+    let high = end + egui::vec2(0.0, velocity_top + VELOCITY_HEIGHT * 0.15);
+    assert!(
+        panel
+            .frame(vec![
+                Event::PointerMoved(low),
+                pointer(low, true, Modifiers::NONE)
+            ])
+            .1
+            .is_empty()
+    );
+    assert!(panel.frame(vec![Event::PointerMoved(high)]).1.is_empty());
+    panel.apply(panel.frame(vec![pointer(high, false, Modifiers::NONE)]).1);
+    let edited = panel.row(0, 0);
+    assert!((edited[3].velocity - 0.85).abs() < 0.012, "{:?}", edited[3]);
+    assert_eq!(edited[1..3], painted[1..3]);
+    panel.session.undo(panel.session.stamp()).unwrap();
+    assert_eq!(panel.row(0, 0), painted);
+    panel.session.redo(panel.session.stamp()).unwrap();
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("synthetic-rhythm.nota");
+    ndms_storage::save_as(panel.session.document(), &path).unwrap();
+    panel.session = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(panel.row(0, 0), edited);
+}
+
+#[test]
+fn accent_quiet_keyboard_and_scope_stay_bank_local() {
+    let mut panel = Panel::new(700.0);
+    let mut scope = [0.0; 21];
+    scope[0] = 2.0;
+    scope[1] = 0.0;
+    panel.scope = Some(scope);
+    let (shapes, _) = panel.frame(vec![]);
+    let step = tests::text_position(&shapes, "3");
+    let head = |shapes: &[ClippedShape]| {
+        shapes.iter().any(|shape| matches!(
+        &shape.shape, egui::Shape::Rect(rect)
+            if rect.stroke.color == crate::theme::color(crate::theme::SOLO) && rect.rect.contains(step)
+    ))
+    };
+    assert!(head(&shapes));
+    panel.apply(panel.click("3", Modifiers::SHIFT));
+    assert!(panel.row(0, 0)[2].accent);
+    panel.apply(panel.click("3", Modifiers::ALT));
+    let quiet = panel.row(0, 0)[2];
+    assert!(quiet.on && !quiet.accent && (quiet.velocity - QUIET).abs() < 0.004);
+    let edit = panel
+        .frame(vec![Event::Key {
+            key: egui::Key::ArrowUp,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }])
+        .1;
+    panel.apply(edit);
+    assert!((panel.row(0, 0)[2].velocity - (QUIET + 0.05)).abs() < 0.007);
+    panel.apply(panel.click("B", Modifiers::NONE));
+    assert!(!head(&panel.frame(vec![]).0));
+    assert!(!panel.row(1, 0)[2].on);
+    panel.scope.as_mut().unwrap()[1] = 1.0;
+    panel.frame(vec![Event::PointerMoved(Pos2::ZERO)]);
+    assert!(head(&panel.frame(vec![]).0));
+}
+
+#[test]
+fn changed_bank_and_lost_pointer_discard_drag_without_edits() {
+    let mut panel = Panel::new(500.0);
+    let (shapes, _) = panel.frame(vec![]);
+    let start = tests::text_position(&shapes, "2");
+    let end = tests::text_position(&shapes, "4");
+    let a = panel.row(0, 0);
+    let b = panel.row(1, 0);
+    let press = || {
+        vec![
+            Event::PointerMoved(start),
+            pointer(start, true, Modifiers::NONE),
+        ]
+    };
+    assert!(panel.frame(press()).1.is_empty());
+    assert!(panel.frame(vec![Event::PointerMoved(end)]).1.is_empty());
+    panel.edit(RhythmEdit::SelectBank { bank: 1 });
+    assert!(
+        panel
+            .frame(vec![pointer(end, false, Modifiers::NONE)])
+            .1
+            .is_empty()
+    );
+    assert_eq!(panel.row(0, 0), a);
+    assert_eq!(panel.row(1, 0), b);
+
+    panel.frame(vec![]);
+    assert!(panel.frame(press()).1.is_empty());
+    assert!(
+        panel
+            .frame(vec![Event::PointerMoved(end), Event::PointerGone])
+            .1
+            .is_empty()
+    );
+    assert!(
+        panel
+            .frame(vec![pointer(end, false, Modifiers::NONE)])
+            .1
+            .is_empty()
+    );
+    assert_eq!(panel.row(1, 0), b);
+}
+
+#[test]
+fn fx_tab_adds_bypasses_and_removes_per_voice_with_history() {
+    let mut panel = Panel::new(580.0);
+    let track = panel.session.track_id(0).unwrap();
+    assert!(panel.click("FX", Modifiers::NONE).is_empty());
+    assert!(panel.click("Add voice effect", Modifiers::NONE).is_empty());
+    panel.apply(panel.click("Utility", Modifiers::NONE));
+    assert_eq!(panel.session.rhythm_voice_fx(track, 0).unwrap()[0].kind, 4);
+    assert!(panel.click("Utility", Modifiers::NONE).is_empty());
+    let (shapes, _) = panel.frame(vec![]);
+    let knob = tests::text_position(&shapes, "0.000");
+    let moved = knob + egui::vec2(20.0, 0.0);
+    assert!(
+        panel
+            .frame(vec![
+                Event::PointerMoved(knob),
+                pointer(knob, true, Modifiers::NONE)
+            ])
+            .1
+            .is_empty()
+    );
+    assert!(panel.frame(vec![Event::PointerMoved(moved)]).1.is_empty());
+    panel.apply(panel.frame(vec![pointer(moved, false, Modifiers::NONE)]).1);
+    let gain = panel.session.rhythm_voice_fx(track, 0).unwrap()[0].parameters[0];
+    assert!(gain > 0.0);
+    panel.apply(panel.click("Bypass", Modifiers::NONE));
+    assert!(panel.session.rhythm_voice_fx(track, 0).unwrap()[0].bypassed);
+    panel.apply(panel.click("Snare", Modifiers::NONE));
+    assert!(panel.session.rhythm_voice_fx(track, 1).unwrap().is_empty());
+    assert!(tests::find_text_position(&panel.frame(vec![]).0, "Utility").is_none());
+    panel.apply(panel.click("Kick", Modifiers::NONE));
+    panel.apply(panel.click("Remove effect", Modifiers::NONE));
+    assert!(panel.session.rhythm_voice_fx(track, 0).unwrap().is_empty());
+    panel.session.undo(panel.session.stamp()).unwrap();
+    let restored = &panel.session.rhythm_voice_fx(track, 0).unwrap()[0];
+    assert!(restored.bypassed);
+    assert_eq!(restored.parameters[0], gain);
+}
+
+#[test]
+fn factory_kits_update_rhythm_sound_and_keep_the_narrow_cards_pattern() {
+    use crate::devices_editor::factory_kits::{Jobs, pump_until_changed};
+
+    let mut panel = Panel::new(245.0);
+    panel.edit(RhythmEdit::SelectBank { bank: 2 });
+    panel.edit(RhythmEdit::SelectVoice { voice: 1 });
+    let track = panel.session.track_id(0).unwrap();
+    let before = panel.session.rhythm_state(track).unwrap();
+    let stamp = panel.session.stamp();
+    assert!(panel.click("Factory kit", Modifiers::NONE).is_empty());
+    assert!(panel.click("Kompakt", Modifiers::NONE).is_empty());
+    let mut jobs = Jobs::default();
+    pump_until_changed(&mut jobs, &panel.ctx, &mut panel.session);
+    assert_eq!(panel.session.stamp().revision, stamp.revision + 1);
+    let after = panel.session.rhythm_state(track).unwrap();
+    assert_eq!(after.banks, before.banks);
+    assert_eq!(after.current_bank, 2);
+    assert_eq!(after.selected_voice, 1);
+    assert_eq!(after.sample_sources, [true; 8]);
+    assert!(tests::find_text_position(&panel.frame(vec![]).0, "Kit: Kompakt").is_some());
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("Rhythm kit.nota");
+    ndms_storage::save_as(panel.session.document(), &file).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&file).unwrap());
+    assert_eq!(
+        reopened
+            .rhythm_state(reopened.track_id(0).unwrap())
+            .unwrap(),
+        after
+    );
+    panel.session.undo(panel.session.stamp()).unwrap();
+    assert_eq!(panel.session.rhythm_state(track).unwrap(), before);
+}
+
+#[test]
+fn factory_kits_discard_stale_queued_and_in_flight_requests() {
+    use crate::devices_editor::factory_kits::Jobs;
+
+    for started in [false, true] {
+        let mut panel = Panel::new(245.0);
+        let mut jobs = Jobs::default();
+        assert!(panel.click("Factory kit", Modifiers::NONE).is_empty());
+        assert!(panel.click("Kompakt", Modifiers::NONE).is_empty());
+        if started {
+            assert!(!jobs.pump(&panel.ctx, &mut panel.session).unwrap());
+        }
+        panel.edit(RhythmEdit::SelectBank { bank: 1 });
+        let changed = panel.session.stamp();
+        assert!(!jobs.pump(&panel.ctx, &mut panel.session).unwrap());
+        assert_eq!(panel.session.stamp(), changed);
+        let rhythm = panel
+            .session
+            .rhythm_state(panel.session.track_id(0).unwrap())
+            .unwrap();
+        assert_eq!(rhythm.current_bank, 1);
+        assert_eq!(rhythm.sample_sources, [false; 8]);
+    }
+}

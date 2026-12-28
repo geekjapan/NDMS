@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use base64::{Engine, engine::general_purpose::STANDARD};
+use ndms_instruments::aurora_authoring::{self, KIND as AURORA, PresetTables};
+
 use eframe::egui::{self, Ui};
 use ndms_session::preset::{self, PresetPatch, PresetTarget};
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use super::{library::normalize, results};
@@ -42,10 +45,39 @@ pub(super) struct Preset {
     family: Family,
     kind: i64,
     params: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    aurora: Option<PortableAuroraTables>,
+}
+
+#[derive(Clone)]
+struct PortableAuroraTables(PresetTables);
+
+impl Serialize for PortableAuroraTables {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(self.0.bytes()))
+    }
+}
+
+impl<'de> Deserialize<'de> for PortableAuroraTables {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let encoded = String::deserialize(deserializer)?;
+        if encoded.len() > aurora_authoring::MAX_PRESET_BYTES.div_ceil(3) * 4 {
+            return Err(serde::de::Error::custom(
+                "Aurora preset exceeds the table size limit",
+            ));
+        }
+        let bytes = STANDARD.decode(encoded).map_err(serde::de::Error::custom)?;
+        PresetTables::from_bytes(bytes)
+            .map(Self)
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 impl Preset {
     pub(super) fn mcp_publication(&self) -> Option<ndms_mcp::UserPreset> {
+        if self.family == Family::Instrument && self.kind == i64::from(AURORA) {
+            return None;
+        }
         ndms_mcp::UserPreset::new(
             self.name.clone(),
             self.family.kind(),
@@ -70,6 +102,7 @@ impl Preset {
             family,
             kind: i64::from(kind),
             params: values.into_iter().map(f64::from).collect(),
+            aurora: None,
         };
         preset.mcp_publication()?;
         Some(preset)
@@ -91,7 +124,11 @@ impl Preset {
         if kind == DeviceKind::Instrument && builtin == 1 {
             return None;
         }
-        PresetPatch::from_values(kind, builtin, &self.params)
+        let patch = PresetPatch::from_values(kind, builtin, &self.params)?;
+        match &self.aurora {
+            Some(tables) => patch.with_aurora_tables(tables.0.clone()),
+            None => Some(patch),
+        }
     }
 
     pub(super) fn parameter_commands(&self, device: DeviceId) -> Vec<Command> {
@@ -135,11 +172,25 @@ impl Device<'_> {
                 .collect::<Option<Vec<_>>>()
                 .ok_or("Invalid device parameters")?
         };
+        let aurora = if self.family == Family::Instrument && self.kind == AURORA {
+            let doc = session.document();
+            let track = session
+                .track_index(self.track)
+                .ok_or("The selected track is no longer available.")?;
+            let instrument = &doc.manifest()["tracks"][track]["instrument"];
+            Some(PortableAuroraTables(
+                aurora_authoring::capture_tables(doc, instrument)
+                    .map_err(|error| error.to_string())?,
+            ))
+        } else {
+            None
+        };
         Ok(Preset {
             name,
             family: self.family,
             kind: i64::from(self.kind),
             params,
+            aurora,
         })
     }
 
@@ -148,7 +199,7 @@ impl Device<'_> {
             return None;
         }
         if self.shared_count == Some(preset.params.len()) {
-            let patch = PresetPatch::from_values(self.family.kind(), self.kind, &preset.params)?;
+            let patch = preset.audition_patch()?;
             return Some(vec![Command::ApplyDevicePreset {
                 target: PresetTarget::InPlace {
                     track: self.track,
@@ -497,6 +548,112 @@ mod tests {
     use super::*;
     use ndms_project::ProjectDocument;
     use ndms_session::TrackKind;
+
+    #[test]
+    fn aurora_browser_preset_restores_both_waveforms_and_parameters_in_one_edit() {
+        use ndms_instruments::aurora_authoring::{ImportedTable, TableEdit, read_previews};
+        use std::sync::Arc;
+
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        session
+            .apply(
+                session.stamp(),
+                &[Command::CreateInstrumentTrack { kind: 5 }],
+            )
+            .unwrap();
+        let track = session.track_id(0).unwrap();
+        let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let table = |name: &str, sign: f32| {
+            let samples = (0..2048)
+                .map(|index| if index < 1024 { sign } else { -sign })
+                .collect();
+            TableEdit::Install(Arc::new(
+                ImportedTable::new(name.into(), samples, 1, false, false).unwrap(),
+            ))
+        };
+        session
+            .apply(
+                session.stamp(),
+                &[
+                    Command::EditAuroraWavetable {
+                        device,
+                        osc: 0,
+                        edit: table("First", 0.5),
+                    },
+                    Command::EditAuroraWavetable {
+                        device,
+                        osc: 1,
+                        edit: table("Second", -1.0),
+                    },
+                    Command::SetDeviceParameter {
+                        device,
+                        index: 1,
+                        value: 0.75,
+                    },
+                ],
+            )
+            .unwrap();
+
+        let saved = devices(&session, track)
+            .pop()
+            .unwrap()
+            .capture(&session, "Two Tables".into())
+            .unwrap();
+        let saved = serde_json::from_slice::<Preset>(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert!(saved.mcp_publication().is_none());
+        session
+            .apply(
+                session.stamp(),
+                &[
+                    Command::EditAuroraWavetable {
+                        device,
+                        osc: 0,
+                        edit: TableEdit::Clear,
+                    },
+                    Command::EditAuroraWavetable {
+                        device,
+                        osc: 1,
+                        edit: TableEdit::UseCustom(false),
+                    },
+                    Command::SetDeviceParameter {
+                        device,
+                        index: 1,
+                        value: 0.25,
+                    },
+                ],
+            )
+            .unwrap();
+        let commands = devices(&session, track)
+            .pop()
+            .unwrap()
+            .commands(&saved)
+            .unwrap();
+        session.apply(session.stamp(), &commands).unwrap();
+
+        let read = |session: &ProjectSession| {
+            let doc = session.document();
+            let instrument = &doc.manifest()["tracks"][0]["instrument"];
+            (
+                read_previews(doc, instrument).unwrap(),
+                ndms_instruments::read_parameter_values(doc, instrument).unwrap()[1],
+            )
+        };
+        let ([first, second], position) = read(&session);
+        assert_eq!(
+            (&*first.name, first.plots(0)[0][0], first.active),
+            ("First", 0.5, true)
+        );
+        assert_eq!(
+            (&*second.name, second.plots(0)[0][0], second.active),
+            ("Second", -1.0, true)
+        );
+        assert_eq!(position, 0.75);
+        session.undo(session.stamp()).unwrap();
+        let ([first, second], position) = read(&session);
+        assert_eq!(first.frames, 0);
+        assert!(!second.active);
+        assert_eq!(position, 0.25);
+    }
 
     #[test]
     fn mcp_preset_store_operator_capture_applies_in_the_browser() {

@@ -17,6 +17,7 @@ mod pedals;
 mod pendulum;
 mod pentad;
 mod physical;
+pub use physical::physical_partials;
 mod rhythm;
 pub use rhythm::render_rhythm_voice;
 mod sampler;
@@ -32,12 +33,15 @@ mod volt;
 pub use scope::InstrumentScope;
 use scope::{ScopeTiming, SynthScope};
 
-pub use aurora::aurora_table_hash;
+pub use aurora::{aurora_table_hash, authoring as aurora_authoring};
 pub use grain::GRAIN_SCOPE_VALUES;
 pub use mosaic::sfz as mosaic_sfz;
 pub use mosaic::{
     MOSAIC_SAMPLE_PREFIX, MosaicReadback, MosaicSourceKey, MosaicZoneAsset, mosaic_program_summary,
     mosaic_program_text, read_mosaic_program, with_mosaic_program,
+};
+pub use pendulum::{
+    PENDULUM_RESET_PHASE, PENDULUM_SCOPE_VALUES, PendulumBall, PendulumSnapshot, PendulumWall,
 };
 
 use std::fs::File;
@@ -107,6 +111,7 @@ impl Default for LfoPlayback {
 pub fn supports_live_parameter(kind: i32, index: usize) -> bool {
     match kind {
         1 => index < sampler::PARAMETERS.len(),
+        8 => pendulum::supports_live_parameter(index),
         12 => rhythm::supports_live_parameter(index),
         14 => pentad::supports_live_parameter(index),
         18 => twin::supports_live_parameter(index),
@@ -167,6 +172,9 @@ pub(crate) trait VoiceEngine: Send {
     }
     fn synth_scope(&self) -> Option<SynthScope> {
         None
+    }
+    fn pendulum_scope(&self) -> [f32; PENDULUM_SCOPE_VALUES] {
+        [0.0; PENDULUM_SCOPE_VALUES]
     }
     fn mosaic_scope(&self, _: &mut [f32; scope::MOSAIC_SCOPE_VALUES]) {}
     fn has_grain_scope(&self) -> bool {
@@ -738,6 +746,57 @@ impl Instrument {
             .as_ref()
             .map_or(0, |device| device.tail_frames())
     }
+}
+
+pub use sampler_program::{
+    LoopMode as SamplerLoopMode, Playback as SamplerPlayback, Policy as SamplerSlicePolicy,
+    Program as SamplerProgram,
+};
+
+/// Read only the sample-relative program. The supplied bytes have already been resolved.
+pub fn sampler_editor_program(
+    sampler: &Value,
+    state: Option<&[u8]>,
+) -> Result<SamplerProgram, InstrumentError> {
+    sampler::read_program(sampler, state, sampler["sample"].is_string()).map(|(program, _)| program)
+}
+
+/// Change program data while preserving all effective controls, including legacy inline defaults.
+pub fn sampler_program_state(
+    sampler: &Value,
+    state: Option<&[u8]>,
+    program: &SamplerProgram,
+) -> Result<Vec<u8>, InstrumentError> {
+    if program.cuts().len() > 63
+        || program.warp_markers().len() > 64
+        || program.warp_mode > 4
+        || program.voice_limit > dsp::VOICES
+        || program
+            .warp_markers()
+            .iter()
+            .any(|[frame, _]| !frame.is_finite() || frame.fract() != 0.0)
+    {
+        return Err(InstrumentError::Invalid("sampler editor program bounds"));
+    }
+    let bytes = program.encode();
+    sampler::parameter_state(sampler, state, Some(&bytes), None)
+}
+
+/// Read or edit effective Sampler controls without resolving the source PCM.
+pub fn sampler_controls(
+    sampler: &Value,
+    state: Option<&[u8]>,
+) -> Result<Vec<f32>, InstrumentError> {
+    sampler::read_parameter_values(sampler, state)
+}
+
+pub fn sampler_control_state(
+    sampler: &Value,
+    state: &[u8],
+    index: usize,
+    value: f32,
+) -> Result<Vec<u8>, InstrumentError> {
+    sampler::parameter_state(sampler, Some(state), None, Some((index, value)))
 }
 
 /// Reads the effective controls from a Sampler DTO that has no binary state.

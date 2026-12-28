@@ -266,76 +266,128 @@ fn rack_child_with_an_audio_part_key_cannot_switch_to_midi_trigger() {
     use ndms_racks::{Chain, Child, RackKind, RackState};
     use ndms_session::{DeviceKind, RackEdit};
 
-    let mut state = RackState::empty(RackKind::Audio);
-    let mut shutter = Child {
-        kind: 19,
-        params: ndms_effects::builtin_parameters(19)
-            .unwrap()
-            .iter()
-            .map(|param| param.default)
-            .collect(),
-        ..Child::default()
-    };
-    shutter.params[16] = 0.5;
-    shutter.params[24] = 0.0;
-    state.chains.push(Chain {
-        effects: vec![shutter],
-        ..Chain::default()
-    });
-    let (doc, reference, _) = ProjectDocument::new()
-        .with_retained_plugin_state(&state.encode().unwrap())
-        .unwrap();
-    let mut session = ProjectSession::new(
+    for nested in [false, true] {
+        let mut state = RackState::empty(if nested {
+            RackKind::Drum
+        } else {
+            RackKind::Audio
+        });
+        let mut shutter = Child {
+            kind: 19,
+            params: ndms_effects::builtin_parameters(19)
+                .unwrap()
+                .iter()
+                .map(|param| param.default)
+                .collect(),
+            ..Child::default()
+        };
+        shutter.params[16] = 0.5;
+        shutter.params[24] = 0.0;
+        state.chains.push(Chain {
+            trigger: 36,
+            effects: vec![shutter],
+            ..Chain::default()
+        });
+        if nested {
+            let mut parent = RackState::empty(RackKind::Instrument);
+            parent.chains.push(Chain {
+                instrument: Child {
+                    kind: 4,
+                    payload: ndms_racks::Payload::Rack(Box::new(state)),
+                    ..Child::default()
+                },
+                ..Chain::default()
+            });
+            state = parent;
+        }
+        let (doc, reference, _) = ProjectDocument::new()
+            .with_retained_plugin_state(&state.encode().unwrap())
+            .unwrap();
+        let mut session = ProjectSession::new(
         doc.with_manifest(json!({
             "formatVersion": 39,
             "tracks": [
-                {"type": 0, "devices": [{"builtinKind": 5, "state": reference}]},
+                if nested { json!({"type":1, "instrument":{"kind":3, "state":reference}}) }
+                else { json!({"type": 0, "devices": [{"builtinKind": 5, "state": reference}]}) },
                 {"type": 1, "instrument": {"kind": 12}},
             ],
         }))
         .unwrap(),
     );
-    let rack = session
-        .device_id_at_track_index(0, DeviceKind::Audio, 0)
-        .unwrap();
-    let source = session.track_id(1).unwrap();
-    let route = |source, part| Command::EditRack {
-        rack,
-        edit: RackEdit::SetSidechain {
-            chain: 0,
-            slot: 0,
-            source,
-            part,
-            tap_pre: None,
-        },
-    };
-    let midi = Command::EditRack {
-        rack,
-        edit: RackEdit::SetDeviceParameter {
+        let rack = session
+            .device_id_at_track_index(
+                0,
+                if nested {
+                    DeviceKind::Instrument
+                } else {
+                    DeviceKind::Audio
+                },
+                0,
+            )
+            .unwrap();
+        let source = session.track_id(1).unwrap();
+        let command = |edit| {
+            if nested {
+                Command::EditNestedDrumRack {
+                    rack,
+                    outer_chain: 0,
+                    edit,
+                }
+            } else {
+                Command::EditRack { rack, edit }
+            }
+        };
+        let route = |source, part| {
+            command(RackEdit::SetSidechain {
+                chain: 0,
+                slot: 0,
+                source,
+                part,
+                tap_pre: None,
+            })
+        };
+        let midi = command(RackEdit::SetDeviceParameter {
             chain: 0,
             kind: DeviceKind::Audio,
             slot: 0,
             index: 24,
             value: 1.0,
-        },
-    };
-    session
-        .apply(session.stamp(), &[route(Some(source), Some(0))])
-        .unwrap();
-    let saved = session.document().manifest().clone();
-    assert!(
+        });
+        let preset = command(RackEdit::SetDeviceParameters {
+            chain: 0,
+            kind: DeviceKind::Audio,
+            slot: 0,
+            values: vec![(16, 0.5), (24, 1.0)],
+        });
         session
-            .apply(session.stamp(), std::slice::from_ref(&midi))
-            .is_err()
-    );
-    assert_eq!(session.document().manifest(), &saved);
-    session
-        .apply(session.stamp(), &[route(None, None), midi])
-        .unwrap();
-    assert_eq!(
-        session.rack_state(rack).unwrap().chains[0].effects[0].params[24],
-        1.0
-    );
-    session.undo(session.stamp()).unwrap();
-    assert_eq!(session.document().manifest(), &saved);
+            .apply(session.stamp(), &[route(Some(source), Some(0))])
+            .unwrap();
+        let saved = session.document().manifest().clone();
+        assert!(
+            session
+                .apply(session.stamp(), std::slice::from_ref(&midi))
+                .is_err()
+        );
+        assert_eq!(session.document().manifest(), &saved);
+        assert!(
+            session
+                .apply(session.stamp(), std::slice::from_ref(&preset))
+                .is_err()
+        );
+        assert_eq!(session.document().manifest(), &saved);
+        for command in [midi, preset] {
+            session
+                .apply(session.stamp(), &[route(None, None), command])
+                .unwrap();
+            let state = session.rack_state(rack).unwrap();
+            let rack = if nested {
+                state.chains[0].instrument.payload.rack().unwrap()
+            } else {
+                &state
+            };
+            assert_eq!(rack.chains[0].effects[0].params[24], 1.0);
+            session.undo(session.stamp()).unwrap();
+            assert_eq!(session.document().manifest(), &saved);
+        }
+    }
 }

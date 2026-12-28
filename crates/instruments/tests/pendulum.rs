@@ -92,3 +92,35 @@ fn accepts_bounds_holds_pedal_and_resets_repeatably() {
         });
     }
 }
+
+#[test]
+fn pendulum_observer_follows_reverse_and_stopped_rate_without_allocating() {
+    use ndms_instruments::{PENDULUM_SCOPE_VALUES, PendulumSnapshot, PendulumWall};
+
+    let mut instrument = prepare(8, DEFAULT, 39, RATE).unwrap();
+    let readback = instrument.observe_synth_scope().unwrap();
+    instrument.set_transport(0.0, 12000.0, true);
+    instrument.set_automated_parameter(1, 0.25);
+
+    let mut frames = [[0.0; 2]; 4096];
+    let mut values = [0.0; PENDULUM_SCOPE_VALUES];
+    no_allocations(|| {
+        instrument.process(&mut frames, &[note(0, 60, 111), note(0, 67, 111)]);
+        let count = readback.read(&mut values);
+        let reverse = PendulumSnapshot::read(&values[..count]).unwrap();
+        assert_eq!(&reverse.held[..reverse.held_count], &[60, 67]);
+        let reverse_ball = reverse.balls[0];
+        assert_eq!(reverse_ball.signed_rate, -0.5);
+        assert!((0.82..0.84).contains(&reverse_ball.phase));
+        assert_eq!(reverse_ball.next_wall.unwrap().0, PendulumWall::High);
+        assert!(reverse.generated_at(0.25).is_some());
+
+        instrument.set_automated_parameter(1, 0.5);
+        instrument.process(&mut frames[..64], &[]);
+        let count = readback.read(&mut values);
+        let stopped = PendulumSnapshot::read(&values[..count]).unwrap();
+        assert_eq!(stopped.balls[0].phase, reverse_ball.phase);
+        assert_eq!(stopped.balls[0].next_wall, None);
+        assert_eq!(&stopped.held[..stopped.held_count], &[60, 67]);
+    });
+}

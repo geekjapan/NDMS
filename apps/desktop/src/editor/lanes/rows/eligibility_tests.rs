@@ -210,3 +210,70 @@ fn twin_picker_omits_numeric_instrument_lanes_the_renderer_rejects() {
 
     assert!(owner.controls(DeviceKind::Instrument, 0).next().is_none());
 }
+
+#[test]
+fn saved_eq_labels_keep_eligible_automation_lanes() {
+    for kind in [0, 13] {
+        let mut session = session(json!({"type":0,"devices":[{"builtinKind":kind}]}));
+        let view = song(&session);
+        let track = view.tracks.first().unwrap();
+        let device = session.device_id(track.id, DeviceKind::Audio, 0).unwrap();
+        let expected = Address(2, 0, 2);
+        let before = Owner::new(&session, Some(track))
+            .controls(DeviceKind::Audio, 0)
+            .map(|(key, control)| (key, control.name))
+            .collect::<Vec<_>>();
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SetEqBandLabel {
+                    device,
+                    band: 0,
+                    expected: String::new(),
+                    label: "Rumble".into(),
+                }],
+            )
+            .unwrap();
+        let owner = Owner::new(&session, Some(track));
+        let frequency = owner
+            .controls(DeviceKind::Audio, 0)
+            .find(|(key, _)| *key == expected)
+            .unwrap()
+            .1;
+        assert_eq!(
+            frequency.lane.target,
+            AutomationTarget::Device { device, param: 2 }
+        );
+        let after = owner
+            .controls(DeviceKind::Audio, 0)
+            .map(|(key, control)| (key, control.name))
+            .collect::<Vec<_>>();
+        assert_eq!(before, after);
+        add_point(&mut session, frequency.lane.target, 250.0);
+        Renderer::prepare(session.document(), 48_000).unwrap();
+    }
+}
+
+#[test]
+fn unrecognized_effect_state_keeps_automation_editing_unavailable() {
+    let mut bytes = b"NEQ1".to_vec();
+    bytes.extend([0; 32]);
+    for (kind, bytes) in [(13, b"Unknown state".as_slice()), (1, bytes.as_slice())] {
+        let (document, state) = ProjectDocument::new().with_plugin_state(bytes).unwrap();
+        let session = ProjectSession::new(
+            document
+                .with_manifest(json!({
+                    "formatVersion":39,
+                    "tracks":[{"type":0,"devices":[{"builtinKind":kind,"state":state}]}],
+                }))
+                .unwrap(),
+        );
+        let view = song(&session);
+        assert!(
+            Owner::new(&session, view.tracks.first())
+                .controls(DeviceKind::Audio, 0)
+                .next()
+                .is_none()
+        );
+    }
+}

@@ -8,9 +8,9 @@ use std::{
 };
 
 use ndms_analysis::{
-    AnalysisError, AssetStatus, Cancellation, Candidate, Job, Model, Note, OnnxRuntime, Pin,
-    Progress, SampleKind, Stage, Stems, Timbre, availability, rank_similar, runtime_pin, separate,
-    timbre, transcribe,
+    AnalysisError, AssetStatus, Cancellation, Candidate, Job, Model, Note, OnnxRuntime,
+    OnnxSession, Pin, Progress, SampleKind, Stage, Stems, Timbre, availability, lilt, rank_similar,
+    runtime_pin, separate, timbre, transcribe,
 };
 use ndms_import::Preview;
 use ndms_media::Audio;
@@ -53,6 +53,7 @@ pub(super) struct Assets {
     pub(super) runtime: Option<AssetStatus>,
     pub(super) pitch: AssetStatus,
     pub(super) demucs: AssetStatus,
+    pub(super) lilt: Option<[AssetStatus; 2]>,
 }
 
 impl Assets {
@@ -101,6 +102,14 @@ pub(super) fn checked_assets(folder: PathBuf, job: &mut Job<'_>) -> Result<Asset
             .transpose()?,
         pitch: verify(&folder, Model::BasicPitch.pin(), job)?,
         demucs: verify(&folder, Model::HtDemucs.pin(), job)?,
+        lilt: lilt::decoder_pins()
+            .map(|[vibrato, expression]| {
+                Ok([
+                    verify(&folder, vibrato, job)?,
+                    verify(&folder, expression, job)?,
+                ])
+            })
+            .transpose()?,
         folder,
     })
 }
@@ -126,6 +135,20 @@ fn pinned_file(folder: &Path, pin: Pin<'_>) -> Result<PathBuf, AnalysisError> {
         }
         Err(_) => Err(AnalysisError::Asset(AssetStatus::Unreadable)),
     }
+}
+
+pub(crate) fn open_lilt(
+    folder: &Path,
+    job: &mut Job<'_>,
+) -> Result<[OnnxSession; 2], AnalysisError> {
+    job.cancellation.check()?;
+    let runtime = runtime_pin().ok_or(AnalysisError::Runtime)?.library;
+    let [vibrato, expression] =
+        lilt::decoder_pins().ok_or(AnalysisError::Asset(AssetStatus::InvalidPin))?;
+    let runtime = pinned_file(folder, runtime)?;
+    let vibrato = pinned_file(folder, vibrato)?;
+    let expression = pinned_file(folder, expression)?;
+    lilt::open_decoders(&runtime, [&vibrato, &expression], job)
 }
 
 #[cfg(test)]

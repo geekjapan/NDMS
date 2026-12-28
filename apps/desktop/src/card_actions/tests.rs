@@ -1,0 +1,549 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+use crate::Workspace;
+use ndms_session::Command;
+use std::time::{Duration, Instant};
+
+fn desk(ctx: &Context, kind: u32) -> Desktop {
+    let mut desktop = Desktop::empty(None, vec![]);
+    let document = ndms_project::ProjectDocument::new()
+        .with_manifest(serde_json::json!({
+            "formatVersion":39,
+            "tracks":[{"type":0,"devices":[{"builtinKind":kind}]}]
+        }))
+        .unwrap();
+    desktop.workspace = Some(Workspace::new(document, ctx, false));
+    desktop
+}
+
+fn target(app: &Desktop, request: EffectRequest) -> EffectTarget {
+    let session = &app.workspace.as_ref().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    EffectTarget {
+        stamp: session.stamp(),
+        track,
+        device: session.device_id(track, DeviceKind::Audio, 0).unwrap(),
+        slot: 0,
+        request,
+    }
+}
+
+fn finish(app: &mut Desktop, ctx: &Context, error: bool) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while app.card_job.is_some() {
+        assert!(Instant::now() < deadline);
+        app.tick_card_job(ctx);
+        std::thread::yield_now();
+    }
+    let notice = app.notice.as_ref().unwrap();
+    assert_eq!(notice.error, error, "{}", notice.message);
+}
+
+fn audio() -> Audio {
+    let mut frames = vec![[0.0, 0.0]; 64];
+    frames[1] = [0.5, -0.25];
+    frames[59] = [-0.125, 0.625];
+    Audio {
+        sample_rate: 44_100,
+        frames,
+    }
+}
+
+#[test]
+fn captured_waves_preserve_channels_and_cannot_overwrite_or_publish_invalid_audio() {
+    let ctx = Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("capture.wav");
+    let choose = || files::TEST_DESTINATION.with_borrow_mut(|value| *value = Some(dest.clone()));
+    let mut app = desk(&ctx, 22);
+    let mono = vec![0.5, -0.25, 0.75];
+    let request = target(
+        &app,
+        EffectRequest::ExportMono("scope.wav", 32_000, mono.clone()),
+    );
+    choose();
+    app.card_request(&ctx, request).unwrap();
+    finish(&mut app, &ctx, false);
+    let (output, channels) = ndms_import::decode(&dest).unwrap();
+    assert_eq!(channels, 1);
+    assert_eq!(output.sample_rate, 32_000);
+    assert_eq!(
+        output.frames,
+        mono.into_iter().map(|v| [v; 2]).collect::<Vec<_>>()
+    );
+
+    let mut app = desk(&ctx, 15);
+    let before = std::fs::read(&dest).unwrap();
+    choose();
+    let request = target(&app, EffectRequest::ExportWave("layer.wav", audio()));
+    app.card_request(&ctx, request).unwrap();
+    finish(&mut app, &ctx, true);
+    assert_eq!(std::fs::read(&dest).unwrap(), before);
+    let out = dir.path().join("loop.wav");
+    let mut invalid = audio();
+    invalid.frames[0][1] = f32::NAN;
+    assert!(write_wave(&out, invalid, 2).is_err());
+    assert!(!out.exists());
+    let request = target(
+        &app,
+        EffectRequest::ExportWavePrepared("loop.wav", Box::new(|| Some(audio()))),
+    );
+    files::TEST_DESTINATION.with_borrow_mut(|value| *value = Some(out.clone()));
+    app.card_request(&ctx, request).unwrap();
+    finish(&mut app, &ctx, false);
+    let (actual, channels) = ndms_import::decode(&out).unwrap();
+    assert_eq!(channels, 2);
+    assert_eq!(actual.sample_rate, 44_100);
+    assert_eq!(actual.frames, audio().frames);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    assert!(!app.dirty());
+}
+
+#[test]
+fn chamber_import_is_one_edit_and_rejects_a_changed_project_and_wrong_device() {
+    let ctx = Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("röm 木.wav");
+    write_wave(&path, audio(), 2).unwrap();
+    let mut app = desk(&ctx, 20);
+    let choice = || EffectRequest::LoadIr(Some(path.clone()));
+    let first = target(&app, choice());
+    let stale = target(&app, choice());
+    app.card_request(&ctx, first).unwrap();
+    finish(&mut app, &ctx, false);
+    assert!(app.card_request(&ctx, stale).is_err());
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let device = &session.document().manifest()["tracks"][0]["devices"][0];
+    assert!(device["state"].is_string());
+    assert_eq!(device["params"][6], 1.0);
+    session.undo(session.stamp()).unwrap();
+    assert!(!session.can_undo());
+    assert!(session.document().manifest()["tracks"][0]["devices"][0]["state"].is_null());
+    let request = target(&app, choice());
+    let track = request.track;
+    app.card_request(&ctx, request).unwrap();
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let stamp = session
+        .apply(
+            session.stamp(),
+            &[Command::RenameTrack {
+                track,
+                name: "Renamed".into(),
+            }],
+        )
+        .unwrap();
+    finish(&mut app, &ctx, true);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.stamp(), stamp);
+    assert!(session.document().manifest()["tracks"][0]["devices"][0]["state"].is_null());
+    let mut wrong = desk(&ctx, 22);
+    let request = target(&wrong, choice());
+    assert!(wrong.card_request(&ctx, request).is_err());
+    assert!(wrong.card_job.is_none());
+}
+
+#[test]
+fn lens_controls_run_only_on_the_prepared_local_processor() {
+    use ndms_engine::{BuiltinDeviceAction, BuiltinDeviceOutcome, EffectId, NodeId, Renderer};
+    let ctx = Context::default();
+    let app = desk(&ctx, 22);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let mut renderer = Renderer::prepare(session.document(), 48_000).unwrap();
+    let readings = renderer.observe_effects();
+    let effect = EffectId {
+        node: NodeId::Track(0),
+        slot: Some(0),
+    };
+    assert!(
+        readings
+            .iter()
+            .any(|r| r.id == effect && r.observer.is_some())
+    );
+    for (kind, id, accepted) in [
+        (22, 0, true),
+        (22, 1, true),
+        (22, 2, true),
+        (22, 3, false),
+        (3, 1, false),
+    ] {
+        let action = ndms_effects::DeviceAction {
+            id,
+            index: 0,
+            value: 0.0,
+        };
+        if kind == 22 {
+            assert!(!ndms_effects::accepts_builtin_action(kind, action));
+        }
+        let cmd = BuiltinDeviceAction::Audio {
+            effect,
+            kind,
+            action,
+        };
+        assert_eq!(
+            renderer.run_builtin_device_action(cmd),
+            if accepted {
+                BuiltinDeviceOutcome::Applied
+            } else {
+                BuiltinDeviceOutcome::Unsupported
+            }
+        );
+    }
+}
+
+fn strata_request(app: &Desktop, id: u32, index: i32, value: f32) -> EffectTarget {
+    target(
+        app,
+        EffectRequest::DeviceAction(ndms_effects::DeviceAction { id, index, value }),
+    )
+}
+
+#[test]
+fn local_strata_actions_validate_layers_and_do_not_expand_the_mcp_commands() {
+    for (id, index, value, ok) in [
+        (0, 0, 0.0, true),
+        (5, 0, 0.0, true),
+        (2, 1, 0.0, false),
+        (6, -1, 0.0, false),
+        (6, 0, 0.5, false),
+        (6, 7, 1.0, true),
+        (7, 0, -24.0, true),
+        (7, 7, 12.0, true),
+        (7, 0, 12.01, false),
+        (7, 8, 1.0, false),
+        (7, 2, f32::NAN, false),
+        (8, 0, 0.0, false),
+    ] {
+        let action = ndms_effects::DeviceAction { id, index, value };
+        assert_eq!(ndms_effects::accepts_live_action(15, action), ok);
+        assert!(!ndms_effects::accepts_builtin_action(15, action));
+    }
+    let ctx = Context::default();
+    let mut app = desk(&ctx, 15);
+    let record = strata_request(&app, 0, 0, 0.0);
+    assert!(app.card_request(&ctx, record).is_err());
+    assert!(!app.strata_busy());
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+mod capture {
+    use super::*;
+    fn wait(app: &mut Desktop, ctx: &Context, condition: impl Fn(&Desktop) -> bool) {
+        let start = Instant::now();
+        loop {
+            let workspace = app.workspace.as_mut().unwrap();
+            app.playback.tick(
+                ctx,
+                &mut workspace.session,
+                &workspace.song.tempo,
+                256.0,
+                false,
+                |_| {},
+            );
+            assert_eq!(app.playback.error, None);
+            app.tick_strata(ctx);
+            app.tick_card_job(ctx);
+            if let Some(notice) = &app.notice {
+                assert!(!notice.error, "{}", notice.message);
+            }
+            if condition(app) {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(6),
+                "take did not complete"
+            );
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+    fn ready(app: &Desktop) -> bool {
+        !app.strata_busy()
+            && app
+                .playback
+                .studio_ready(&app.workspace.as_ref().unwrap().session)
+    }
+    fn running() -> (Desktop, Context) {
+        let ctx = Context::default();
+        let mut app = Desktop::empty(None, vec![]);
+        let document = ndms_project::ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion":39,"tracks":[{"type":1,"name":"Tone","instrument":{"kind":0},
+                "midiClips":[{"startBeat":0,"lengthBeats":64,"notes":[
+                    {"pitch":60,"start":0,"length":32,"velocity":0.8}
+                ]}],
+                "devices":[{"builtinKind":15,"params":[100,0,1,0,0,0,0,0]}]}]
+            }))
+            .unwrap();
+        app.workspace = Some(Workspace::new(document, &ctx, false));
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.playback
+            .prepare_test_output(&ctx, session, Some(0.0))
+            .unwrap();
+        wait(&mut app, &ctx, |a| ready(a) && a.playback.playing);
+        (app, ctx)
+    }
+    #[test]
+    fn strata_records_and_overdubs_on_the_software_clock_with_one_undo_per_take() {
+        let (mut app, ctx) = running();
+        let record = strata_request(&app, 0, 0, 0.0);
+        let device = record.device;
+        let track = record.track;
+        let status = |app: &Desktop| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            let meters = app.playback.device_meters(session).unwrap();
+            meters.effect(session, track, 0).unwrap().1.strata_status()
+        };
+        app.card_request(&ctx, record).unwrap();
+        wait(&mut app, &ctx, |a| status(a).is_some_and(|s| s.recording));
+        assert!(app.strata_busy());
+        assert!(!app.controller_launch_available());
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.strata_state(device).unwrap(), None);
+        let stale = strata_request(&app, 5, 0, 0.0);
+        app.dispatch(crate::Action::Undo, &ctx);
+        assert!(app.strata_busy());
+        std::thread::sleep(Duration::from_millis(60));
+        let close = strata_request(&app, 2, 0, 0.0);
+        app.card_request(&ctx, close).unwrap();
+        wait(&mut app, &ctx, ready);
+        assert!(app.card_request(&ctx, stale).is_err());
+        let bytes = |app: &Desktop| {
+            app.workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .strata_state(device)
+                .unwrap()
+                .unwrap()
+        };
+        let first = bytes(&app);
+        let info =
+            ndms_session::StrataStateInfo::read(&mut first.as_slice(), first.len() as u64).unwrap();
+        assert_eq!(info.layers.len(), 1);
+        assert!(!info.layers[0].recording);
+        assert!(
+            first[info.layer_pcm_offset(0).unwrap() as usize..]
+                .chunks_exact(4)
+                .map(|s| f32::from_le_bytes(s.try_into().unwrap()))
+                .any(|sample| sample.abs() > 0.001)
+        );
+        let overdub = strata_request(&app, 1, 0, 0.0);
+        app.card_request(&ctx, overdub).unwrap();
+        wait(&mut app, &ctx, ready);
+        let two = bytes(&app);
+        let layers =
+            ndms_session::StrataStateInfo::read(&mut two.as_slice(), two.len() as u64).unwrap();
+        assert_eq!(layers.layers.len(), 2);
+        assert_eq!(layers.frames, info.frames);
+        assert!(layers.layers.iter().all(|layer| !layer.recording));
+        for (id, value) in [(7, -6.0), (6, 1.0)] {
+            let action = strata_request(&app, id, 1, value);
+            app.card_request(&ctx, action).unwrap();
+            wait(&mut app, &ctx, ready);
+        }
+        let mixed = bytes(&app);
+        let info =
+            ndms_session::StrataStateInfo::read(&mut mixed.as_slice(), mixed.len() as u64).unwrap();
+        assert_eq!(info.layers[1].gain_db, -6.0);
+        assert!(info.layers[1].muted);
+        assert!(app.playback.playing);
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("loops.nota");
+        ndms_storage::save_as(app.workspace.as_ref().unwrap().session.document(), &path).unwrap();
+        let opened = ProjectSession::new(ndms_project::ProjectDocument::open(&path).unwrap());
+        let id = opened
+            .device_id(opened.track_id(0).unwrap(), DeviceKind::Audio, 0)
+            .unwrap();
+        assert_eq!(opened.strata_state(id).unwrap().unwrap(), mixed);
+        let clear = strata_request(&app, 5, 0, 0.0);
+        app.card_request(&ctx, clear).unwrap();
+        wait(&mut app, &ctx, ready);
+        assert_eq!(status(&app).unwrap().layers, 0);
+        app.playback.replace_project();
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        assert_eq!(session.strata_state(device).unwrap(), None);
+        for expected in [Some(mixed), None, Some(two), Some(first), None] {
+            session.undo(session.stamp()).unwrap();
+            if let Some(expected) = expected {
+                assert_eq!(session.strata_state(device).unwrap(), Some(expected));
+            }
+        }
+        assert!(!session.can_undo());
+        assert_eq!(session.strata_state(device).unwrap(), None);
+    }
+
+    #[test]
+    fn stopping_transport_stores_the_last_block_and_layer_edits_work_without_output() {
+        let (mut app, ctx) = running();
+        let record = strata_request(&app, 0, 0, 0.0);
+        let track = record.track;
+        let device = record.device;
+        app.card_request(&ctx, record).unwrap();
+        wait(&mut app, &ctx, |app| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            app.playback
+                .device_meters(session)
+                .unwrap()
+                .effect(session, track, 0)
+                .unwrap()
+                .1
+                .strata_status()
+                .is_some_and(|s| s.recording)
+        });
+        std::thread::sleep(Duration::from_millis(1050));
+        app.playback.stop();
+        app.tick_strata(&ctx);
+        wait(&mut app, &ctx, ready);
+        assert!(!app.playback.playing);
+        app.playback.replace_project();
+        let bytes = |app: &Desktop| {
+            app.workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .strata_state(device)
+                .unwrap()
+        };
+        let original = bytes(&app).unwrap();
+        let info =
+            ndms_session::StrataStateInfo::read(&mut original.as_slice(), original.len() as u64)
+                .unwrap();
+        assert!(info.frames > 0);
+        assert!(!info.layers[0].recording);
+        for (id, value) in [(7, -9.5), (6, 1.0)] {
+            let request = strata_request(&app, id, 0, value);
+            app.card_request(&ctx, request).unwrap();
+            assert!(app.strata_busy());
+            finish(&mut app, &ctx, false);
+        }
+        let changed = bytes(&app).unwrap();
+        let updated =
+            ndms_session::StrataStateInfo::read(&mut changed.as_slice(), changed.len() as u64)
+                .unwrap();
+        assert_eq!(updated.layers[0].gain_db, -9.5);
+        assert!(updated.layers[0].muted);
+        let start = info.layer_pcm_offset(0).unwrap() as usize;
+        assert_eq!(changed[start..], original[start..]);
+        let clear = strata_request(&app, 5, 0, 0.0);
+        app.card_request(&ctx, clear).unwrap();
+        finish(&mut app, &ctx, false);
+        assert!(bytes(&app).is_none());
+        for _ in 0..3 {
+            let session = &mut app.workspace.as_mut().unwrap().session;
+            session.undo(session.stamp()).unwrap();
+        }
+        assert_eq!(bytes(&app).unwrap(), original);
+    }
+
+    fn publish_session_edit(app: &mut Desktop, ctx: &Context) {
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let track = session.track_id(0).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[Command::RenameTrack {
+                    track,
+                    name: "Take".into(),
+                }],
+            )
+            .unwrap();
+        app.revision_changed_for_graph(ctx, crate::GraphChange::SessionGates);
+        wait(app, ctx, ready);
+    }
+
+    #[test]
+    fn session_handoff_keeps_the_actual_strata_processor_observable_and_protects_the_take() {
+        let (mut app, ctx) = running();
+        publish_session_edit(&mut app, &ctx);
+        let record = strata_request(&app, 0, 0, 0.0);
+        let track = record.track;
+        let device = record.device;
+        app.card_request(&ctx, record).unwrap();
+        let stamp = app.workspace.as_ref().unwrap().session.stamp();
+        wait(&mut app, &ctx, |app| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            app.playback
+                .device_meters(session)
+                .and_then(|m| m.effect(session, track, 0)?.1.strata_status())
+                .is_some_and(|status| status.recording)
+        });
+        app.dispatch(crate::Action::UndoPaletteItem(stamp), &ctx);
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+        assert!(!app.palette_available());
+        std::thread::sleep(Duration::from_millis(50));
+        app.dispatch(crate::Action::Stop, &ctx);
+        wait(&mut app, &ctx, ready);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert!(session.strata_state(device).unwrap().is_some());
+        assert!(app.palette_available());
+    }
+
+    #[test]
+    fn output_replaced_during_copy_reloads_the_committed_strata_loop() {
+        let (mut app, ctx) = running();
+        let record = strata_request(&app, 0, 0, 0.0);
+        let device = record.device;
+        let track = record.track;
+        app.card_request(&ctx, record).unwrap();
+        wait(&mut app, &ctx, |app| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            app.playback
+                .device_meters(session)
+                .and_then(|m| m.effect(session, track, 0)?.1.strata_status())
+                .is_some_and(|s| s.recording)
+        });
+        std::thread::sleep(Duration::from_millis(70));
+        app.playback.stop();
+        let start = Instant::now();
+        while app.card_job.is_none() {
+            app.tick_strata(&ctx);
+            assert!(app.strata_busy() && start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.playback.replace_project();
+        app.playback
+            .prepare_test_output(&ctx, session, Some(0.0))
+            .unwrap();
+        let pending = app.card_job.take().unwrap();
+        wait(&mut app, &ctx, |a| ready(a) && a.playback.playing);
+        app.card_job = Some(pending);
+        wait(&mut app, &ctx, ready);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert!(session.strata_state(device).unwrap().is_some());
+        let meter = app.playback.device_meters(session).unwrap();
+        assert_eq!(
+            meter
+                .effect(session, track, 0)
+                .unwrap()
+                .1
+                .strata_status()
+                .unwrap()
+                .layers,
+            1
+        );
+    }
+
+    #[test]
+    fn replacing_output_does_not_attach_an_old_capture_to_a_new_renderer() {
+        let (mut app, ctx) = running();
+        let record = strata_request(&app, 0, 0, 0.0);
+        let device = record.device;
+        app.card_request(&ctx, record).unwrap();
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.playback.replace_project();
+        app.playback
+            .prepare_test_output(&ctx, session, Some(0.0))
+            .unwrap();
+        app.tick_strata(&ctx);
+        assert!(!app.strata_busy());
+        assert!(app.notice.as_ref().is_some_and(|n| n.error));
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert!(session.strata_state(device).unwrap().is_none());
+        assert!(!session.can_undo());
+    }
+}

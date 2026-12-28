@@ -283,12 +283,16 @@ impl Waveform {
     }
 
     pub(super) fn from_audio(audio: Audio) -> Self {
-        let mut wave = Self::empty(audio.sample_rate, audio.frames.len());
-        wave.add_frames(0, &audio.frames);
+        Self::from_frames(audio.sample_rate, &audio.frames)
+    }
+
+    pub(super) fn from_frames(sample_rate: u32, frames: &[[f32; 2]]) -> Self {
+        let mut wave = Self::empty(sample_rate, frames.len());
+        wave.add_frames(0, frames);
         wave
     }
 
-    fn from_wav(path: &Path, cancelled: &AtomicBool) -> Result<Self, String> {
+    pub(super) fn from_wav(path: &Path, cancelled: &AtomicBool) -> Result<Self, String> {
         let mut reader = File::open(path)
             .map_err(ndms_media::MediaError::from)
             .and_then(WavReader::open)

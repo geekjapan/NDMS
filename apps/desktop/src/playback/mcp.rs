@@ -230,6 +230,61 @@ mod tests {
     use ndms_session::Command;
 
     #[test]
+    fn stopping_before_strata_record_reaches_the_callback_cancels_only_that_request() {
+        use super::super::{StudioRequest, poll_studio};
+        use ndms_engine::{BuiltinDeviceAction, DeviceAction, EffectId, NodeId};
+
+        let mut session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(serde_json::json!({
+                    "formatVersion": 39,
+                    "tracks":[{"type":1,"instrument":{"kind":0},"devices":[{"builtinKind":15}]}]
+                }))
+                .unwrap(),
+        );
+        let (mut control, mut audio) = ndms_realtime::connect(
+            Renderer::prepare(session.document(), 48000).unwrap(),
+            stamp(&session),
+        );
+        control.play();
+        audio.process(&mut [[0.; 2]; 128]);
+        let request = control
+            .submit_device_action(
+                stamp(&session),
+                BuiltinDeviceAction::Audio {
+                    effect: EffectId {
+                        node: NodeId::Track(0),
+                        slot: Some(0),
+                    },
+                    kind: 15,
+                    action: DeviceAction {
+                        id: 0,
+                        index: 0,
+                        value: 0.0,
+                    },
+                },
+            )
+            .unwrap();
+        control.stop();
+        audio.process(&mut [[0.; 2]; 128]);
+        let mut requests =
+            std::collections::HashMap::from([(request, Some(StudioRequest::Strata))]);
+        let mut error = None;
+        let (_, _, superseded) = poll_studio(
+            &mut control,
+            &mut session,
+            &mut requests,
+            &mut None,
+            &mut None,
+            &mut BTreeMap::new(),
+            &mut error,
+        );
+        assert_eq!(superseded, Some(request));
+        assert_eq!(error, None);
+        assert!(requests.is_empty());
+    }
+
+    #[test]
     fn listener_receives_only_confirmed_local_session_launches() {
         use super::super::{StudioPlayback, StudioRequest, poll_studio};
         let doc=ProjectDocument::new().with_manifest(serde_json::json!({

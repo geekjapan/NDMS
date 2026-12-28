@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::time::Duration;
 
 use eframe::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
@@ -289,7 +290,18 @@ impl Editor {
                         } else {
                             theme::LINE
                         };
-                        cable(painter, from, to, color);
+                        let mut width = 2.0;
+                        if let NodeId::Modulator(track, id) = wire.from.0
+                            && let Some(readback) = cv_readback.filter(|cv| cv.running)
+                            && let Some(observer) = readback.node(track, id)
+                        {
+                            let value = observer.value.get();
+                            if value.is_finite() {
+                                width += 1.5 * value.abs().min(1.0);
+                            }
+                            ui.ctx().request_repaint_after(Duration::from_millis(33));
+                        }
+                        cable(painter, from, to, Stroke::new(width, color));
                     }
                 }
 
@@ -423,8 +435,7 @@ impl Editor {
                                 && (self.cv.accepts(graph, port)
                                     || self.patch.is_some_and(|(_, from)| {
                                         if from.1 == Jack::Cv {
-                                            cv::source_patch(from)
-                                                .is_some_and(|patch| patch.accepts(graph, port))
+                                            cv::Editor::accepts_drag(graph, from, port)
                                         } else {
                                             graph
                                                 .command(session, strips, from, port, true)
@@ -449,7 +460,12 @@ impl Editor {
                                 theme::MUTED,
                             );
 
-                            if outputs && scope.is_none() && graph.can_patch(node, jack) {
+                            let cv_source = jack == Jack::Cv
+                                && (graph.can_patch(node, jack)
+                                    || graph.cv_devices.contains_key(&node.id));
+                            if outputs
+                                && (cv_source || scope.is_none() && graph.can_patch(node, jack))
+                            {
                                 let response = ui
                                     .interact(hit, ui.id().with(port), Sense::click_and_drag())
                                     .on_hover_cursor(egui::CursorIcon::Crosshair);
@@ -465,9 +481,9 @@ impl Editor {
                                     self.cv = cv::Editor::default();
                                     self.patch = Some((stamp, port));
                                 }
-                                if jack == Jack::Cv {
+                                if cv_source {
                                     if response.clicked() {
-                                        self.cv.patch = cv::source_patch(port);
+                                        self.cv.start(graph, node, port);
                                     }
                                     continue;
                                 }
@@ -495,32 +511,7 @@ impl Editor {
                                         ui.label("No connection");
                                     }
                                 });
-                            } else if outputs
-                                && scope.is_none()
-                                && jack == Jack::Cv
-                                && let Some(&device) = graph.cv_devices.get(&node.id)
-                            {
-                                let response = ui
-                                    .interact(
-                                        hit,
-                                        ui.id().with((port, "cv-source")),
-                                        Sense::click(),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::Crosshair);
-                                response.widget_info(|| {
-                                    egui::WidgetInfo::labeled(
-                                        egui::WidgetType::Button,
-                                        true,
-                                        format!("{} · CV out", node.title),
-                                    )
-                                });
-                                if response.clicked() {
-                                    self.cv.pick_source(node, device);
-                                }
-                            } else if !outputs
-                                && matches!(jack, Jack::Cv | Jack::CvA | Jack::CvB)
-                                && (scope.is_none() || jack == Jack::Cv)
-                            {
+                            } else if !outputs && matches!(jack, Jack::Cv | Jack::CvA | Jack::CvB) {
                                 let connected = graph.wires.iter().any(|wire| wire.to == port);
                                 let name = if jack == Jack::Cv && !connected {
                                     "CV parameter input".to_owned()
@@ -544,8 +535,7 @@ impl Editor {
                                         format!("{} · {name}", node.title),
                                     )
                                 });
-                                if scope.is_none()
-                                    && response.clicked()
+                                if response.clicked()
                                     && let Some(patch) =
                                         self.cv.patch.filter(|patch| patch.accepts(graph, port))
                                 {
@@ -677,7 +667,12 @@ impl Editor {
                         ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
                     if let Some(pointer) = position {
                         if let Some(start) = anchor(from, true) {
-                            cable(ui.painter(), start, pointer, from.1.color());
+                            cable(
+                                ui.painter(),
+                                start,
+                                pointer,
+                                Stroke::new(2.0, from.1.color()),
+                            );
                         }
                         if released && !cancelled && ui.clip_rect().contains(pointer) {
                             let target = nodes.iter().rev().find_map(|(node, _)| {
@@ -688,8 +683,8 @@ impl Editor {
                                 })
                             });
                             if let Some(to) = target {
-                                if let Some(patch) = cv::source_patch(from) {
-                                    self.cv.drop(graph, session, patch, to, input);
+                                if from.1 == Jack::Cv {
+                                    self.cv.drop_drag(graph, session, from, to, input);
                                 } else {
                                     input
                                         .commands
@@ -707,9 +702,7 @@ impl Editor {
             layout.scroll = viewport.state.offset;
             layout.changed = true;
         }
-        if scope.is_none() {
-            self.cv.show(ui, session, language, input);
-        }
+        self.cv.show(ui, graph, session, language, input);
     }
 }
 
@@ -722,12 +715,12 @@ fn port_anchor(node: &Node, rect: Rect, jack: Jack, output: bool) -> Option<Pos2
     ))
 }
 
-fn cable(painter: &egui::Painter, from: Pos2, to: Pos2, color: egui::Color32) {
+fn cable(painter: &egui::Painter, from: Pos2, to: Pos2, stroke: Stroke) {
     let bend = egui::vec2((to.x - from.x).abs().mul_add(0.45, 25.0), 0.0);
     painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
         [from, from + bend, to - bend, to],
         false,
         egui::Color32::TRANSPARENT,
-        Stroke::new(2.0, color),
+        stroke,
     ));
 }

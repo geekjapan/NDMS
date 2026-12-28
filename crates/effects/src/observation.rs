@@ -19,6 +19,8 @@ pub enum ScopeLayout {
     GainOnly,
     Deferred,
     Fixed(usize),
+    /// Readback for the Rust device editor. The public C scope remains empty.
+    Desktop(usize),
     Truncated(usize),
     TruncatedWithMinimum {
         size: usize,
@@ -39,7 +41,7 @@ impl ScopeLayout {
     fn size(self) -> usize {
         match self {
             Self::GainOnly | Self::Deferred => 0,
-            Self::Fixed(size) | Self::Truncated(size) => size,
+            Self::Fixed(size) | Self::Desktop(size) | Self::Truncated(size) => size,
             Self::TruncatedWithMinimum { size, .. } => size,
             Self::Sections(sizes) => sizes.last().copied().unwrap_or_default(),
             Self::History { header, .. } | Self::CompleteHistory { header, .. } => header,
@@ -109,6 +111,14 @@ enum Source {
     Shared(Arc<SharedScope>),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StrataStatus {
+    pub take: usize,
+    pub layers: usize,
+    pub recording: bool,
+    pub queued: bool,
+}
+
 #[derive(Clone)]
 pub struct EffectObserver(Source, Option<LayerWaves>);
 
@@ -132,6 +142,40 @@ impl EffectObserver {
     }
 
     pub fn read_layer_wave(&self, layer: i32, output: &mut [f32]) -> usize {
+        self.read_layer_window(layer, output, LayerWindow::Latest)
+    }
+
+    /// Copy one completed Strata layer in loop order, before mixer gain and mute.
+    /// Allocates the returned PCM. Call outside the audio callback.
+    pub fn read_strata_layer(&self, index: usize) -> Option<(u32, Vec<crate::Frame>)> {
+        let LayerSource::Strata(shared) = &self.1.as_ref()?.0 else {
+            return None;
+        };
+        shared.audio(index)
+    }
+
+    /// Read completed commands and recording activity together, including after transport stops.
+    pub fn strata_status(&self) -> Option<StrataStatus> {
+        let LayerSource::Strata(shared) = &self.1.as_ref()?.0 else {
+            return None;
+        };
+        shared.status()
+    }
+
+    /// Snapshot a closed Strata loop in the native v1 format, off the audio thread.
+    pub fn read_strata_loop(&self, max_bytes: usize) -> Option<Vec<u8>> {
+        let LayerSource::Strata(shared) = &self.1.as_ref()?.0 else {
+            return None;
+        };
+        shared.state(Some(max_bytes))
+    }
+
+    /// Read the latest layer samples, excluding unwritten ring slots.
+    pub fn read_recorded_layer_wave(&self, layer: i32, output: &mut [f32]) -> usize {
+        self.read_layer_window(layer, output, LayerWindow::Recorded)
+    }
+
+    fn read_layer_window(&self, layer: i32, output: &mut [f32], window: LayerWindow) -> usize {
         if let Source::Shared(scope) = &self.0
             && matches!(
                 scope.layout,
@@ -145,7 +189,9 @@ impl EffectObserver {
         {
             return 0;
         }
-        self.1.as_ref().map_or(0, |waves| waves.read(layer, output))
+        self.1
+            .as_ref()
+            .map_or(0, |waves| waves.read_window(layer, output, window))
     }
 
     pub fn lfo_readback(&self) -> Option<LfoReadback> {
@@ -176,6 +222,14 @@ impl EffectObserver {
     }
 
     pub fn read_scope(&self, output: &mut [f32]) -> usize {
+        self.read_scope_impl(output, false)
+    }
+
+    pub fn read_desktop_scope(&self, output: &mut [f32]) -> usize {
+        self.read_scope_impl(output, true)
+    }
+
+    fn read_scope_impl(&self, output: &mut [f32], desktop: bool) -> usize {
         let shared = match &self.0 {
             Source::Compressor(observer) => return observer.read(output),
             Source::Shared(shared) => shared,
@@ -193,7 +247,10 @@ impl EffectObserver {
             shared.write_cpu(&mut output[..count]);
             return count;
         }
-        let count = shared.layout.readable(output.len());
+        let count = match shared.layout {
+            ScopeLayout::Desktop(size) if desktop && size <= output.len() => size,
+            layout => layout.readable(output.len()),
+        };
         if count == 0 {
             return 0;
         }
@@ -227,8 +284,11 @@ impl EffectObserver {
                     if amount == 0 {
                         break;
                     }
-                    let received =
-                        waves.read_window(layer as i32, &mut output[written..][..amount], true);
+                    let received = waves.read_window(
+                        layer as i32,
+                        &mut output[written..][..amount],
+                        LayerWindow::Oldest,
+                    );
                     if received == 0 {
                         break;
                     }
@@ -351,9 +411,21 @@ type StaticLayerRead = dyn Fn(i32, &mut [f32]) -> usize + Send + Sync;
 enum LayerSource {
     Ring(Arc<WaveState>),
     Static(Arc<StaticLayerRead>),
+    Strata(Arc<crate::spectral::StrataReadback>),
+}
+
+#[derive(Clone, Copy)]
+enum LayerWindow {
+    Latest,
+    Oldest,
+    Recorded,
 }
 
 impl LayerWaves {
+    pub(crate) fn from_strata(state: Arc<crate::spectral::StrataReadback>) -> Self {
+        Self(LayerSource::Strata(state))
+    }
+
     pub(crate) fn from_static(
         read: impl Fn(i32, &mut [f32]) -> usize + Send + Sync + 'static,
     ) -> Self {
@@ -361,7 +433,7 @@ impl LayerWaves {
     }
 
     pub fn read(&self, layer: i32, output: &mut [f32]) -> usize {
-        self.read_window(layer, output, false)
+        self.read_window(layer, output, LayerWindow::Latest)
     }
 
     pub(crate) fn read_aligned(&self, output: &mut [Vec<f32>]) -> Option<usize> {
@@ -398,23 +470,32 @@ impl LayerWaves {
         None
     }
 
-    fn read_window(&self, layer: i32, output: &mut [f32], oldest: bool) -> usize {
+    fn read_window(&self, layer: i32, output: &mut [f32], window: LayerWindow) -> usize {
         let state = match &self.0 {
             LayerSource::Ring(state) => state,
             LayerSource::Static(read) => return read(layer, output),
+            LayerSource::Strata(state) => return state.wave(layer, output),
         };
         let Some(ring) = state.layers.get(layer as usize) else {
             return 0;
         };
         let size = ring.samples.len();
-        let count = size.min(output.len());
+        let requested = size.min(output.len());
         for _ in 0..5 {
             let revision = state.revision.load(Ordering::Acquire);
             if revision & 1 != 0 {
                 continue;
             }
             let end = ring.cursor.load(Ordering::Relaxed);
-            let start = (end % size + size - if oldest { size } else { count }) % size;
+            let (count, lookback) = match window {
+                LayerWindow::Latest => (requested, requested),
+                LayerWindow::Oldest => (requested, size),
+                LayerWindow::Recorded => {
+                    let count = requested.min(end);
+                    (count, count)
+                }
+            };
+            let start = (end % size + size - lookback) % size;
             for (index, sample) in output[..count].iter_mut().enumerate() {
                 *sample =
                     f32::from_bits(ring.samples[(start + index) % size].load(Ordering::Relaxed));
@@ -502,5 +583,51 @@ impl<const LAYERS: usize> WaveWriter<LAYERS> {
 
     pub(crate) fn reset(&mut self) {
         self.fill([0.0; LAYERS]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Effect, ProcessContext};
+
+    #[test]
+    fn recorded_layer_reads_exclude_padding_and_follow_ring_reset() {
+        let mut effect =
+            Effect::prepare(&serde_json::json!({"builtinKind":21}), 48_000, 2048).unwrap();
+        let observer = effect.enable_observation().unwrap();
+        let mut samples = [1.0; 6];
+        assert_eq!(observer.read_recorded_layer_wave(0, &mut samples), 0);
+        assert_eq!(samples, [1.0; 6]);
+        assert_eq!(observer.read_layer_wave(0, &mut samples), 6);
+        assert_eq!(samples, [0.0; 6]);
+
+        let context = ProcessContext {
+            start_frame: 0,
+            beat: 0.0,
+            bpm: 120.0,
+            playing: true,
+            beats_per_bar: 4.0,
+            sidechain: None,
+        };
+        effect.process(&mut [[0.2; 2], [0.5; 2], [0.0; 2]], context);
+        assert_eq!(observer.read_recorded_layer_wave(0, &mut samples), 3);
+        assert_eq!(samples, [0.2, 0.5, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(observer.read_layer_wave(0, &mut samples), 6);
+        assert_eq!(samples, [0.0, 0.0, 0.0, 0.2, 0.5, 0.0]);
+
+        effect.process(
+            &mut [[0.3; 2]; 2048],
+            ProcessContext {
+                start_frame: 3,
+                ..context
+            },
+        );
+        assert_eq!(observer.read_recorded_layer_wave(0, &mut samples), 6);
+        assert_eq!(samples, [0.3; 6]);
+        effect.reset();
+        assert_eq!(observer.read_recorded_layer_wave(0, &mut samples), 0);
+        assert_eq!(observer.read_recorded_layer_wave(-1, &mut samples), 0);
+        assert_eq!(observer.read_layer_wave(0, &mut samples), 6);
+        assert_eq!(samples, [0.0; 6]);
     }
 }

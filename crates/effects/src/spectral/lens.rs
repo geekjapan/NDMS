@@ -145,6 +145,7 @@ struct Readback {
     rate: f64,
     config: [AtomicU32; 43],
     reset: AtomicU32,
+    capture_epoch: AtomicU32,
     peak_reset: AtomicU32,
     meters: [AtomicU32; 3],
     instance: u32,
@@ -160,6 +161,7 @@ struct Trace {
     last_trigger: Option<usize>,
     single_done: bool,
     reset: u32,
+    capture_epoch: u32,
     spectrum: Spectrum,
     period: f32,
     range: f32,
@@ -201,18 +203,21 @@ impl Default for Spectrum {
 }
 
 impl Spectrum {
-    fn analyze(&mut self, source: &[Vec<f32>], capture: &Readback, head: usize) {
-        let parameter =
-            |index: usize| f32::from_bits(capture.config[index].load(Ordering::Relaxed));
-        let exp = |index, low: f64, high: f64| low * (high / low).powf(f64::from(parameter(index)));
-        let now = Instant::now();
-        let period = 1.0 / (10.0 + f64::from(parameter(36)) * 50.0);
+    fn reset_peak(&mut self, capture: &Readback) {
         let reset = capture.peak_reset.load(Ordering::Relaxed);
         if reset != self.reset {
             self.peak.fill(-200.0);
             self.peak_age.fill(0.0);
             self.reset = reset;
         }
+    }
+
+    fn analyze(&mut self, source: &[Vec<f32>], capture: &Readback, head: usize) {
+        let parameter =
+            |index: usize| f32::from_bits(capture.config[index].load(Ordering::Relaxed));
+        let exp = |index, low: f64, high: f64| low * (high / low).powf(f64::from(parameter(index)));
+        let now = Instant::now();
+        let period = 1.0 / (10.0 + f64::from(parameter(36)) * 50.0);
         if self.last.is_some_and(|(stamp, sample)| {
             now.duration_since(stamp).as_secs_f64() < period && sample == head
         }) {
@@ -412,7 +417,21 @@ fn select(source: &[Vec<f32>], pair: usize, index: usize, mid_side: bool, channe
 }
 
 impl Trace {
-    fn refresh(&mut self, readback: &Readback, spectrum: bool) {
+    fn refresh(&mut self, readback: &Readback, spectrum: bool, scope: bool) {
+        let epoch = readback.capture_epoch.load(Ordering::Acquire);
+        if epoch != self.capture_epoch {
+            self.raw.clear();
+            self.trace.fill(0.0);
+            self.key.fill(0.0);
+            self.period = 0.0;
+            self.range = 0.0;
+            self.rms = 0.0;
+            self.spectrum.last = None;
+            self.spectrum.average.fill(-200.0);
+            self.spectrum.curve.fill(-200.0);
+            self.spectrum.waterfall.fill(0.0);
+            self.capture_epoch = epoch;
+        }
         let reset = readback.reset.load(Ordering::Relaxed);
         if reset != self.reset {
             self.last_scope = None;
@@ -426,11 +445,16 @@ impl Trace {
         let Some(head) = readback.waves.read_aligned(&mut self.source) else {
             return;
         };
-        if spectrum {
-            self.spectrum.analyze(&self.source, readback, head);
+        if head == 0 || epoch != readback.capture_epoch.load(Ordering::Acquire) {
             return;
         }
-        if parameter(1) >= 0.5 || mode == 2 && self.single_done {
+        if spectrum {
+            self.spectrum.reset_peak(readback);
+            if parameter(1) < 0.5 {
+                self.spectrum.analyze(&self.source, readback, head);
+            }
+        }
+        if !scope || parameter(1) >= 0.5 || mode == 2 && self.single_done {
             return;
         }
         let now = Instant::now();
@@ -440,12 +464,16 @@ impl Trace {
         }) {
             return;
         }
-        self.last_scope = Some((now, head));
         let window = (0.00016 * 1000.0_f64.powf(f64::from(parameter(15))) * readback.rate)
             .round()
             .clamp(16.0, 16384.0) as usize;
+        if head < window {
+            return;
+        }
+        self.last_scope = Some((now, head));
         let pre = window / 4;
-        let newest = RING - (window - pre) - 1;
+        let earliest = RING - head.min(RING);
+        let newest = RING - (window - pre);
         let limit = newest
             .saturating_sub((RING - window - 8).min(4 * window + 2048))
             .max(8);
@@ -457,7 +485,8 @@ impl Trace {
         let rising = parameter(18) < 0.5;
         let holdoff = (f64::from(parameter(20)) * 0.2 * readback.rate).round() as usize;
         let absolute = |index| head.wrapping_sub(RING).wrapping_add(index);
-        let trigger = (limit + 1..=newest).rev().find(|&index| {
+        let first = (limit + 1).max(earliest + pre);
+        let trigger = (first..=newest).rev().find(|&index| {
             let at = absolute(index);
             if holdoff > 0
                 && self
@@ -528,8 +557,10 @@ impl Readback {
         let Ok(mut trace) = self.trace.lock() else {
             return 0;
         };
-        trace.refresh(self, true);
-        trace.refresh(self, false);
+        trace.refresh(self, true, true);
+        if trace.capture_epoch != self.capture_epoch.load(Ordering::Acquire) {
+            return 0;
+        }
         let parameter = |index: usize| f32::from_bits(self.config[index].load(Ordering::Relaxed));
         let cursor = |position: f32| {
             let at = f64::from(position) * (TRACE - 1) as f64;
@@ -540,11 +571,18 @@ impl Readback {
                 at - index as f64,
             ) as f32
         };
-        let fft = trace.spectrum.fft.len() as f64;
+        let fft = trace
+            .spectrum
+            .last
+            .map_or(0.0, |_| trace.spectrum.fft.len() as f64);
         let window = (0.00016 * 1000.0_f64.powf(f64::from(parameter(15))) * self.rate)
             .round()
             .clamp(16.0, 16384.0);
-        let [hz, db, rms, level] = trace.spectrum.metrics;
+        let [hz, db, rms, level] = if fft > 0.0 {
+            trace.spectrum.metrics
+        } else {
+            [0.0, -120.0, -120.0, -120.0]
+        };
         let [correlation, lufs, key] = self
             .meters
             .each_ref()
@@ -599,7 +637,11 @@ impl Readback {
         let Ok(mut trace) = self.trace.lock() else {
             return 0;
         };
-        trace.refresh(self, matches!(layer, 0 | 1 | 4));
+        let spectrum = matches!(layer, 0 | 1 | 4);
+        trace.refresh(self, spectrum, !spectrum);
+        if trace.capture_epoch != self.capture_epoch.load(Ordering::Acquire) {
+            return 0;
+        }
         let source: &[f32] = match layer {
             0 => &trace.spectrum.curve,
             1 => &trace.spectrum.peak,
@@ -792,6 +834,7 @@ impl Processor for Lens {
             capture.view.meters[2].store(0, Ordering::Relaxed);
             capture.view.peak_reset.fetch_add(1, Ordering::Relaxed);
             capture.view.reset.fetch_add(1, Ordering::Relaxed);
+            capture.view.capture_epoch.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -813,6 +856,7 @@ impl Processor for Lens {
                 rate: self.rate,
                 config: self.params.map(|sample| AtomicU32::new(sample.to_bits())),
                 reset: AtomicU32::new(0),
+                capture_epoch: AtomicU32::new(0),
                 peak_reset: AtomicU32::new(0),
                 meters: [0.0_f32, -120.0, 0.0].map(|value| AtomicU32::new(value.to_bits())),
                 instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed) & 0x00ff_ffff,
@@ -825,6 +869,7 @@ impl Processor for Lens {
                     last_trigger: None,
                     single_done: false,
                     reset: 0,
+                    capture_epoch: 0,
                     spectrum: Spectrum::default(),
                     period: 0.0,
                     range: 0.0,

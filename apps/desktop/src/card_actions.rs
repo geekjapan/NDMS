@@ -1,0 +1,320 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    mpsc::{self, Receiver, TryRecvError},
+};
+
+use eframe::egui::Context;
+use ndms_media::Audio;
+use ndms_project::PreparedAudio;
+use ndms_session::{
+    DeviceKind, EditPreview, PreparedSampleAssignment, PreparedSampleTarget, ProjectSession,
+    SampleInstrumentKind, Stamp,
+};
+
+use crate::{
+    Desktop,
+    devices_editor::{self, EffectRequest, EffectTarget},
+    files,
+};
+
+mod strata;
+pub(super) use strata::Capture;
+
+pub(super) struct Job {
+    storing_loop: bool,
+    result: Receiver<Result<Completed, String>>,
+}
+
+enum Completed {
+    Edit {
+        expected: Stamp,
+        applied_to: Option<crate::playback::DeviceMeters>,
+        label: &'static str,
+        edit: Box<EditPreview>,
+    },
+    Wave(PathBuf),
+}
+
+impl EffectTarget {
+    fn resolve(&self, session: &ProjectSession) -> Option<(usize, u32)> {
+        let stage = if matches!(self.request, EffectRequest::LoadGrain(_)) {
+            DeviceKind::Instrument
+        } else {
+            DeviceKind::Audio
+        };
+        if self.stamp != session.stamp()
+            || session.device_id(self.track, stage, self.slot)? != self.device
+        {
+            return None;
+        }
+        let index = session.track_index(self.track)?;
+        let track = &session.document().manifest()["tracks"][index];
+        let node = devices_editor::stage_values(track, stage).get(self.slot)?;
+        if node["pluginId"].as_str().is_some_and(|id| !id.is_empty()) {
+            return None;
+        }
+        let kind = devices_editor::builtin_kind(stage, node)?;
+        Some((index, u32::try_from(kind).ok()?))
+    }
+}
+
+fn load_sample(assignment: PreparedSampleAssignment, path: &Path) -> Result<EditPreview, String> {
+    let input = ndms_import::decode_preview(path, PreparedAudio::MAX_VERIFIED_FRAMES, || false)
+        .map_err(|error| error.to_string())?;
+    let asset = PreparedAudio::stage(Arc::new(input.audio), input.metadata.channels)
+        .map_err(|error| error.to_string())?;
+    assignment
+        .prepare(asset)
+        .map(|(edit, _)| edit)
+        .map_err(|error| error.to_string())
+}
+
+fn write_wave(path: &Path, audio: Audio, channels: u16) -> Result<(), String> {
+    if audio.frames.is_empty() {
+        return Err("The captured waveform is empty.".into());
+    }
+    let parent = path
+        .parent()
+        .ok_or("Choose a file in an existing folder.")?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    audio
+        .write_wav_to(staged.as_file_mut(), channels)
+        .map_err(|error| error.to_string())?;
+    staged
+        .as_file()
+        .sync_all()
+        .map_err(|error| error.to_string())?;
+    staged
+        .persist_noclobber(path)
+        .map_err(|error| match error.error.kind() {
+            std::io::ErrorKind::AlreadyExists => {
+                "That file already exists. Choose a new name.".to_owned()
+            }
+            _ => error.error.to_string(),
+        })?;
+    Ok(())
+}
+
+impl Desktop {
+    fn start_card_job(
+        &mut self,
+        ctx: &Context,
+        storing_loop: bool,
+        work: impl FnOnce() -> Result<Completed, String> + Send + 'static,
+    ) -> Result<(), String> {
+        let (sender, result) = mpsc::channel();
+        let repaint = ctx.clone();
+        std::thread::Builder::new()
+            .name("ndms-device-file".into())
+            .spawn(move || {
+                let _ = sender.send(work());
+                repaint.request_repaint();
+            })
+            .map_err(|error| error.to_string())?;
+        self.card_job = Some(Job {
+            result,
+            storing_loop,
+        });
+        Ok(())
+    }
+
+    fn export_card_wave(
+        &mut self,
+        ctx: &Context,
+        name: &str,
+        channels: u16,
+        prepare: impl FnOnce() -> Option<Audio> + Send + 'static,
+    ) -> Result<(), String> {
+        let Some(path) = files::choose_destination(
+            "Export to a new WAV file",
+            name.strip_suffix(".wav").unwrap_or(name),
+            "wav",
+            self.parent(),
+        ) else {
+            return Ok(());
+        };
+        self.start_card_job(ctx, false, move || {
+            let audio = prepare().ok_or("The captured loop is no longer available.")?;
+            write_wave(&path, audio, channels)?;
+            Ok(Completed::Wave(path))
+        })?;
+        self.status("Exporting the waveform…");
+        Ok(())
+    }
+
+    pub(super) fn card_request(
+        &mut self,
+        ctx: &Context,
+        target: EffectTarget,
+    ) -> Result<(), String> {
+        if self.modal.is_some()
+            || self.exit_approved
+            || self.pending_project_save.is_some()
+            || self.recording.busy()
+            || self.after_export.is_some()
+            || self.freeze.is_some()
+            || self.export.is_some()
+        {
+            return Err("Finish the current operation before editing a device.".into());
+        }
+        let session = &self
+            .workspace
+            .as_ref()
+            .ok_or("The project has closed.")?
+            .session;
+        let (track, kind) = target
+            .resolve(session)
+            .ok_or("The device changed. Select it again.")?;
+        if let EffectRequest::DeviceAction(action) = &target.request {
+            if kind == 15 {
+                return self.strata_action(ctx, &target, track, *action);
+            }
+            return self
+                .playback
+                .submit_card_action(session, track, target.slot, kind, *action)
+                .map(|_| ())
+                .map_err(str::to_owned);
+        }
+        if self.card_job.is_some() || self.strata_capture.is_some() {
+            return Err("Another device file is still being processed.".into());
+        }
+        match (kind, target.request) {
+            (10, EffectRequest::LoadGrain(path)) => {
+                let root = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(crate::analysis::detect_root)
+                    .unwrap_or(60);
+                // The approved display label keeps local filenames out of shareable projects.
+                let assignment = session
+                    .prepare_sample_assignment(
+                        target.stamp,
+                        PreparedSampleTarget::Instrument {
+                            track: target.track,
+                            kind: SampleInstrumentKind::Grain,
+                        },
+                        root,
+                        "Sample 1",
+                    )
+                    .map_err(|error| error.to_string())?;
+                self.start_card_job(ctx, false, move || {
+                    load_sample(assignment, &path).map(|edit| Completed::Edit {
+                        expected: target.stamp,
+                        applied_to: None,
+                        label: "Grain sample",
+                        edit: Box::new(edit),
+                    })
+                })?;
+                self.status("Preparing the Grain sample…");
+                Ok(())
+            }
+            (20, EffectRequest::LoadIr(path)) => {
+                let Some(path) = path.or_else(|| {
+                    rfd::FileDialog::new()
+                        .set_title("Load a Chamber impulse response")
+                        .add_filter("Audio", &["wav", "aif", "aiff", "flac", "mp3"])
+                        .pick_file()
+                }) else {
+                    return Ok(());
+                };
+                // Keep the local filename out of the shareable project state.
+                let name = format!("Sample {}", target.slot + 1);
+                let stamp = target.stamp;
+                let assignment = session
+                    .prepare_sample_assignment(
+                        stamp,
+                        PreparedSampleTarget::Chamber {
+                            device: target.device,
+                        },
+                        60,
+                        &name,
+                    )
+                    .map_err(|error| error.to_string())?;
+                self.start_card_job(ctx, false, move || {
+                    load_sample(assignment, &path).map(|edit| Completed::Edit {
+                        expected: stamp,
+                        applied_to: None,
+                        label: "Chamber impulse response",
+                        edit: Box::new(edit),
+                    })
+                })?;
+                self.status("Preparing the Chamber impulse response…");
+                Ok(())
+            }
+            (15, EffectRequest::ExportWave(name, audio)) => {
+                self.export_card_wave(ctx, name, 2, move || Some(audio))
+            }
+            (15, EffectRequest::ExportWavePrepared(name, prepare)) => {
+                self.export_card_wave(ctx, name, 2, prepare)
+            }
+            (22, EffectRequest::ExportMono(name, sample_rate, samples)) => {
+                self.export_card_wave(ctx, name, 1, move || {
+                    Some(Audio {
+                        sample_rate,
+                        frames: samples.into_iter().map(|sample| [sample; 2]).collect(),
+                    })
+                })
+            }
+            _ => Err("The action is unavailable for this device.".into()),
+        }
+    }
+
+    pub(super) fn tick_card_job(&mut self, ctx: &Context) {
+        let Some(job) = &self.card_job else { return };
+        let result = match job.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("Device file processing stopped.".into()),
+        };
+        self.card_job = None;
+        match result {
+            Ok(Completed::Wave(path)) => self.status(format!("Exported {}", path.display())),
+            Ok(Completed::Edit {
+                expected,
+                edit,
+                applied_to,
+                label,
+            }) => {
+                let Some(workspace) = &mut self.workspace else {
+                    return;
+                };
+                if workspace.session.stamp() != expected
+                    || self.recording.busy()
+                    || self.pending_project_save.is_some()
+                    || self.modal.is_some()
+                {
+                    self.error(
+                        "Could not apply the device edit",
+                        "The project changed while the audio was being prepared.",
+                    );
+                    return;
+                }
+                let change = if applied_to.is_some_and(|previous| {
+                    self.playback
+                        .device_meters(&workspace.session)
+                        .is_some_and(|active| active.same_processors(&previous))
+                }) {
+                    crate::GraphChange::PreserveRender
+                } else {
+                    crate::GraphChange::Replace
+                };
+                match workspace.session.commit_preview(*edit) {
+                    Ok(after) => {
+                        if after != expected {
+                            self.revision_changed_for_graph(ctx, change);
+                        }
+                        self.status(format!("Updated the {label}."));
+                    }
+                    Err(error) => self.error("Could not apply the device edit", error),
+                }
+            }
+            Err(error) => self.error("Could not process the device file", error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

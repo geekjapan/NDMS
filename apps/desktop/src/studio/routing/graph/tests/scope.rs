@@ -148,3 +148,85 @@ fn scope_window_in_beats_follows_the_audible_tempo() {
     assert_eq!(beats.seconds(120.0), 1.0);
     assert_eq!(beats.seconds(60.0), 2.0);
 }
+
+#[test]
+fn track_port_drag_drives_a_live_scope_and_undo_detaches_its_trace() {
+    let mut session = ProjectSession::new(project(json!([
+        {"type":0, "name":"Voltage", "modulators":[
+            {"id":1,"kind":0,"rateHz":4.0},
+            {"id":2,"kind":6,"scopeWindowMs":100.0}
+        ]}
+    ])));
+    let mut surface = Surface::new(&session);
+    surface.click(&session, "Track diagram");
+    surface.frame(&session, vec![]);
+    let edit = surface.patch(&session, "LFO 1 · CV out", "Scope 2 · CV A in");
+    assert_eq!(edit.len(), 1);
+    session.apply(session.stamp(), &edit).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["modulators"][1]["inputA"],
+        1
+    );
+
+    let renderer = Renderer::prepare(session.document(), 48_000).unwrap();
+    let monitors = CvMonitors::observe(&renderer, &session).unwrap();
+    let stamp = session.stamp();
+    let (mut control, mut audio) = ndms_realtime::connect(
+        renderer,
+        GraphStamp {
+            generation: stamp.generation,
+            revision: stamp.revision,
+        },
+    );
+    surface.frame_with_cv(
+        &session,
+        monitors.active(&session, control.snapshot(), 120.0),
+        vec![],
+    );
+    assert!(trace(&surface).is_none());
+    let cable_width = |surface: &Surface| {
+        surface.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::CubicBezier(cable)
+                if cable.stroke.color
+                    == egui::epaint::ColorMode::Solid(super::super::Jack::Cv.color()) =>
+            {
+                Some(cable.stroke.width)
+            }
+            _ => None,
+        })
+    };
+    let idle_width = cable_width(&surface).unwrap();
+
+    control.play();
+    let frame = |surface: &mut Surface, session: &ProjectSession| {
+        surface.frame_with_cv(
+            session,
+            monitors.active(session, control.snapshot(), 120.0),
+            vec![],
+        );
+    };
+    for _ in 0..80 {
+        audio.process(&mut [[0.0; 2]; 128]);
+    }
+    frame(&mut surface, &session);
+    let first = trace(&surface).unwrap().to_vec();
+    assert!(cable_width(&surface).unwrap() > idle_width);
+    assert!(first.iter().any(|point| (point.y - first[0].y).abs() > 4.0));
+    for _ in 0..23 {
+        audio.process(&mut [[0.0; 2]; 128]);
+    }
+    frame(&mut surface, &session);
+    assert_ne!(trace(&surface).unwrap(), first);
+
+    session.undo(session.stamp()).unwrap();
+    frame(&mut surface, &session);
+    assert!(trace(&surface).is_none());
+    assert!(cable_width(&surface).is_none());
+    assert!(
+        surface
+            .tree
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label().or(node.value()) == Some("Patch CV A to read a trace"))
+    );
+}

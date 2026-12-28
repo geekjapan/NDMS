@@ -171,14 +171,17 @@ impl Desktop {
         self.top(ctx, actions);
         self.footer(ctx, actions);
         let mut mixer_visible = false;
-        self.device_editor.instrument_meters = self
+        self.device_editor.device_meters = self
             .workspace
             .as_ref()
             .filter(|_| !self.show_welcome)
-            .and_then(|workspace| self.playback.instrument_meters(&workspace.session));
+            .and_then(|workspace| self.playback.device_meters(&workspace.session));
         if let Some(workspace) = &mut self.workspace
             && !self.show_welcome
         {
+            workspace
+                .editor
+                .set_lilt_model_folder(self.analysis.lilt_model_folder());
             workspace.editor.single_click_adds_note =
                 self.settings.current.piano_roll_single_click_adds_note;
             workspace.editor.label_all_notes = self.settings.current.piano_roll_label_all_notes;
@@ -860,6 +863,8 @@ impl Desktop {
         let session_can_start =
             self.view == View::Session && !self.playback.playing && self.play_ready();
         let freeze_availability = self.freeze_availability();
+        let kit_drops_allowed =
+            !self.device_editing_blocked() && self.pending_project_save.is_none();
         let Some(workspace) = &mut self.workspace else {
             return;
         };
@@ -930,6 +935,9 @@ impl Desktop {
                                 .cv_readback(&workspace.session, &workspace.song.tempo),
                         )
                     };
+                    if kit_drops_allowed && let Some(drop) = input.kit_drop {
+                        drop.enqueue(ctx, &workspace.session);
+                    }
                     if let Some(orientation) = input.session_grid {
                         self.settings.current.session_grid = orientation;
                         ctx.request_repaint();
@@ -1078,6 +1086,9 @@ impl Desktop {
                     &mixer::CueOutput::read(&self.playback),
                 );
                 self.settings.current.arrangement_grid = workspace.arrangement.grid_settings;
+                if kit_drops_allowed && let Some(drop) = input.kit_drop {
+                    drop.enqueue(ctx, &workspace.session);
+                }
                 if let Some(add) = input.add_track {
                     actions.push(Action::AddTrack(stamp, add));
                 }

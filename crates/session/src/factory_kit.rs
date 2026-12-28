@@ -7,15 +7,16 @@ use std::sync::{Arc, Mutex};
 use ndms_instruments::factory_kits::{Kit, factory_kits};
 use ndms_project::PreparedAudio;
 use ndms_racks::{
-    Chain, Child, EmbeddedSample, MacroMapping, RackKind,
+    Chain, Child, EmbeddedSample, MacroMapping, Payload, RackKind, RackState,
+    grouping::DRUM_BASE,
     links::{self, LinkOwner},
 };
 use serde::{Deserialize, Serialize};
 
 use crate::edit::Candidate;
 use crate::{
-    ClipKind, Command, DeviceKind, EditPreview, ProjectSession, SessionError, Stamp, TrackId,
-    TrackKind, TrackReservation, device, rack_edit,
+    ClipKind, Command, DeviceId, DeviceKind, EditPreview, ProjectSession, SessionError, Stamp,
+    TrackId, TrackKind, TrackReservation, device, rack_edit,
 };
 
 mod sound;
@@ -32,6 +33,8 @@ pub struct FactoryKitWork {
     snapshot: crate::Snapshot,
     stamp: Stamp,
     destination: FactoryKitDestination,
+    nested: Option<(DeviceId, usize)>,
+    starter_clip: bool,
 }
 
 pub struct FactoryKitPreview {
@@ -53,6 +56,33 @@ pub struct FactoryKitRecipe(&'static Kit);
 impl FactoryKitRecipe {
     pub fn find(id: &str) -> Option<Self> {
         factory_kits().iter().find(|kit| kit.id == id).map(Self)
+    }
+
+    /// Identify a rack by the unique kit that matches at least three quarters of its pads.
+    pub fn identify_rack(state: &RackState) -> Option<&'static str> {
+        let mut best = None;
+        let mut best_score = 0;
+        let mut second_score = 0;
+        for kit in factory_kits() {
+            let score =
+                kit.pads
+                    .iter()
+                    .filter(|pad| {
+                        state.chains.iter().any(|chain| {
+                            chain.trigger == i32::from(pad.note) && chain.name == pad.name
+                        })
+                    })
+                    .count();
+            if score > best_score {
+                best = Some(kit);
+                second_score = best_score;
+                best_score = score;
+            } else {
+                second_score = second_score.max(score);
+            }
+        }
+        best.filter(|kit| best_score * 4 >= kit.pads.len() * 3 && best_score > second_score)
+            .map(|kit| kit.id.as_str())
     }
 
     pub fn name(self) -> &'static str {
@@ -130,7 +160,12 @@ impl PreparedFactoryKit {
         let kit = self.recipe.0;
         match instrument["kind"].as_i64() {
             Some(4) => {
-                install_rack(candidate, index, kit, &self.samples)?;
+                let rack = candidate.ids.0[index]
+                    .devices(DeviceKind::Instrument)
+                    .first()
+                    .copied()
+                    .ok_or(SessionError::InvalidEdit("Drum Rack device is unavailable"))?;
+                install_rack(candidate, rack, None, kit, &self.samples)?;
                 Ok(kit.pads.len())
             }
             Some(12) => {
@@ -285,11 +320,39 @@ impl ProjectSession {
             snapshot: self.current.clone(),
             stamp,
             destination,
+            nested: None,
+            starter_clip: false,
+        })
+    }
+
+    pub fn prepare_nested_factory_kit(
+        &self,
+        stamp: Stamp,
+        track: TrackId,
+        rack: DeviceId,
+        outer_chain: usize,
+    ) -> Result<FactoryKitWork, SessionError> {
+        self.check_stamp(stamp)?;
+        if self.device_id(track, DeviceKind::Instrument, 0) != Some(rack) {
+            return Err(SessionError::InvalidEdit("unknown nested drum rack owner"));
+        }
+        Ok(FactoryKitWork {
+            snapshot: self.current.clone(),
+            stamp,
+            destination: FactoryKitDestination::Existing(track),
+            nested: Some((rack, outer_chain)),
+            starter_clip: false,
         })
     }
 }
 
 impl FactoryKitWork {
+    /// Give a kit track created from the browser a four-beat empty MIDI clip.
+    pub fn with_starter_clip(mut self) -> Self {
+        self.starter_clip = true;
+        self
+    }
+
     /// Render only bundled recipes. No path is accepted from the caller.
     pub fn prepare(
         self,
@@ -320,10 +383,27 @@ impl FactoryKitWork {
                             track,
                             self.destination == FactoryKitDestination::NewRhythm,
                         )?;
+                        if self.starter_clip {
+                            let index = candidate.track_index(track)?;
+                            candidate.insert_clip(index, ClipKind::Midi, serde_json::json!({
+                                "startBeat": 0.0, "lengthBeats": 4.0, "active": true, "notes": []
+                            }))?;
+                        }
                         track
                     }
                 };
-                count = prepared.install(candidate, track)?;
+                count = if let Some((rack, outer_chain)) = self.nested {
+                    install_rack(
+                        candidate,
+                        rack,
+                        Some(outer_chain),
+                        recipe.0,
+                        &prepared.samples,
+                    )?;
+                    recipe.pad_count()
+                } else {
+                    prepared.install(candidate, track)?
+                };
                 affected = Some(track);
                 Ok(())
             },
@@ -339,28 +419,41 @@ impl FactoryKitWork {
 
 fn install_rack(
     candidate: &mut Candidate<'_>,
-    track: usize,
+    rack: DeviceId,
+    outer_chain: Option<usize>,
     kit: &Kit,
     samples: &[PreparedAudio],
 ) -> Result<(), SessionError> {
-    let rack = candidate.ids.0[track]
-        .devices(DeviceKind::Instrument)
-        .first()
-        .copied()
-        .ok_or(SessionError::InvalidEdit("Drum Rack device is unavailable"))?;
     let position = device::position(candidate, rack)?;
     let old = device::get(candidate, position);
-    let mut state = rack_edit::read_at(&candidate.document, old, position)?;
+    let mut root = rack_edit::read_at(&candidate.document, old, position)?;
+    let (state, host) = if let Some(chain) = outer_chain {
+        let Some(child) = root
+            .chains
+            .get_mut(chain)
+            .filter(|_| root.kind == RackKind::Instrument)
+            .map(|chain| &mut chain.instrument)
+            .filter(|child| child.kind == 4 && child.plugin_id.is_empty())
+        else {
+            return Err(SessionError::InvalidEdit("unknown nested drum rack"));
+        };
+        let Payload::Rack(state) = &mut child.payload else {
+            return Err(SessionError::InvalidEdit("unknown nested drum rack"));
+        };
+        (state.as_mut(), DRUM_BASE - chain as i32)
+    } else {
+        (&mut root, -1)
+    };
     if state.kind != RackKind::Drum {
         return Err(SessionError::InvalidEdit("expected a native Drum Rack"));
     }
     links::remap_chains(
         &mut candidate.manifest,
-        LinkOwner::Track(track),
-        -1,
+        LinkOwner::Track(position.track),
+        host,
         &vec![None; state.chains.len()],
     )?;
-    configure_rack(&mut state, kit)?;
+    configure_rack(state, kit)?;
     for ((chain, pad), asset) in state.chains.iter_mut().zip(&kit.pads).zip(samples) {
         let audio = asset.audio();
         let channels = asset.channels();
@@ -378,7 +471,7 @@ fn install_rack(
                 .collect(),
         });
     }
-    let reference = candidate.stage_tracked_state(&state.encode()?)?;
+    let reference = candidate.stage_tracked_state(&root.encode()?)?;
     crate::edit::object(device::get_mut(candidate, position)?, "rack")?
         .insert("state".into(), serde_json::json!(reference));
     Ok(())

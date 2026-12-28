@@ -5,7 +5,10 @@
 mod action;
 pub use action::{ActionQueue, ActionSender, DeviceAction};
 mod builtin_actions;
-pub use builtin_actions::{LevelMeasurement, accepts_builtin_action, builtin_actions};
+pub use builtin_actions::{
+    LevelMeasurement, STRATA_LAYER_GAIN_DB, accepts_builtin_action, accepts_live_action,
+    builtin_actions,
+};
 mod auto_pan;
 pub use auto_pan::orbit_lfo_preview;
 mod color;
@@ -16,6 +19,7 @@ pub use delay::encode_chamber_ir;
 mod device_text;
 mod dynamics;
 mod eq;
+pub use eq::{EqAnnotations, EqBandResponse};
 mod eq3;
 pub use eq3::eq3_summary;
 mod metadata;
@@ -24,6 +28,7 @@ pub use modulation::{auto_filter_lfo_value, auto_filter_sample_hold};
 mod observation;
 mod rhythmic;
 mod spectral;
+pub use spectral::{ShifterReadback, shifter_lfo_preview};
 mod utility;
 
 use serde_json::Value;
@@ -38,7 +43,7 @@ pub use metadata::{
 };
 pub use observation::{
     CpuReadback, CpuTimer, DeviceTelemetryMode, DeviceTelemetryPolicy, EFFECT_SCOPE_CAPACITY,
-    EffectObserver, LayerWaves, LfoReadback, ScopeLayout,
+    EffectObserver, LayerWaves, LfoReadback, ScopeLayout, StrataStatus,
 };
 
 // MinGW can round the product separately, changing feedback and quantization.
@@ -194,6 +199,9 @@ pub trait Processor: Send {
     /// Process prepared audio without allocating, dropping heap storage, locking or doing I/O.
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>);
     fn reset(&mut self);
+    fn capture_active(&self) -> bool {
+        false
+    }
     fn parameter_count(&self) -> u32;
     fn set_parameter(&mut self, index: u32, value: f32);
 
@@ -660,6 +668,17 @@ impl Effect {
 
     pub fn save_state(&self) -> Option<Vec<u8>> {
         self.processor.as_deref()?.save_state()
+    }
+
+    /// Close only active takes. Already playing loops and other insert tails keep running.
+    pub fn finish_capture(&mut self) {
+        if self
+            .processor
+            .as_deref()
+            .is_some_and(Processor::capture_active)
+        {
+            self.reset();
+        }
     }
 
     pub fn reset(&mut self) {

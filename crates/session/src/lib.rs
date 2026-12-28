@@ -14,6 +14,7 @@ pub use curves::builtin::{
     builtin_instrument_parameter_index,
 };
 mod device;
+pub use device::eq::read_eq_annotation_state;
 pub mod device_patch;
 mod edit;
 pub use edit::track_move_order;
@@ -65,6 +66,8 @@ pub use section_edit::SessionMedia;
 pub mod session_scenes;
 mod session_slots;
 pub use session_slots::{SessionAudioDuration, warped_audio_length};
+mod strata;
+pub use strata::{STRATA_LAYER_GAIN_DB, StrataLayerEdit, StrataLayerInfo, StrataStateInfo};
 mod studio;
 mod track_authoring;
 pub use track_authoring::TrackSnapshot;
@@ -104,7 +107,7 @@ pub use studio::{
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use identity::{Identities, next_id};
 use ndms_project::{NoteStarts, PreparedAudio, ProjectDocument, ProjectError};
@@ -370,6 +373,11 @@ impl ProjectSession {
         &self.current.document
     }
 
+    /// Identifies the current document snapshot without keeping the document alive.
+    pub fn document_identity(&self) -> Weak<ProjectDocument> {
+        Arc::downgrade(&self.current.document)
+    }
+
     pub fn validate_tempo_mapping_audio(&self) -> Result<(), SessionError> {
         curves::mapping::validate_audio(self.document().manifest())
     }
@@ -561,6 +569,16 @@ impl ProjectSession {
         budget: &mut RackReadBudget,
     ) -> Result<RackState, SessionError> {
         rack_edit::read(self.document(), &self.current.ids, rack, budget)
+    }
+
+    /// Read the eight labels of a native EQ-8 or Dynamic EQ-8.
+    pub fn eq_band_labels(&self, device: DeviceId) -> Result<[String; 8], SessionError> {
+        let position = self
+            .current
+            .ids
+            .device_position(device)
+            .ok_or(SessionError::UnknownDevice(device))?;
+        device::eq::labels(self.document(), position)
     }
 
     pub fn plugin_id(

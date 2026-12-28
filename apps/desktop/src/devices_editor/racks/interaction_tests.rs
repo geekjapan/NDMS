@@ -29,6 +29,7 @@ fn load(editor: &mut DeviceEditor, session: &ProjectSession, track: TrackId) {
     }
 }
 
+#[track_caller]
 fn apply(session: &mut ProjectSession, commands: &[Command]) {
     assert!(!commands.is_empty());
     let candidate = session.preview(session.stamp(), commands).unwrap();
@@ -116,6 +117,9 @@ fn creates_all_rack_kinds_and_edits_chains_in_egui() {
             "Chain 1"
         };
         assert!(click(&ctx, &mut editor, &session, track, chain).is_empty());
+        if kind == RackKind::Drum {
+            assert!(click(&ctx, &mut editor, &session, track, "Chain").is_empty());
+        }
         let (insert, child) = match kind {
             RackKind::Instrument | RackKind::Drum => ("Add chain instrument", "Volt"),
             RackKind::Audio => ("Add chain audio effect", "Utility"),
@@ -141,7 +145,12 @@ fn creates_all_rack_kinds_and_edits_chains_in_egui() {
             RackKind::Audio => assert_eq!(authored.effects[0].kind, 4),
             RackKind::Midi => assert_eq!(authored.midi[0].kind, 4),
         }
-        assert!(click(&ctx, &mut editor, &session, track, "Chain settings").is_empty());
+        let mix_view = if kind == RackKind::Drum {
+            "Mixer"
+        } else {
+            "Chain settings"
+        };
+        assert!(click(&ctx, &mut editor, &session, track, mix_view).is_empty());
         let changes = click(&ctx, &mut editor, &session, track, "Mute chain");
         apply(&mut session, &changes);
         assert!(session.rack_state(rack).unwrap().chains[added].mute);
@@ -374,6 +383,7 @@ fn creates_and_edits_nested_drum_pads_in_egui() {
     assert_eq!(drum.chains[0].trigger, 36);
 
     assert!(click(&mut editor, &session, "Pad 36").is_empty());
+    assert!(click(&mut editor, &session, "Chain").is_empty());
     let duplicate = click(&mut editor, &session, "Duplicate pad");
     session.apply_manual(session.stamp(), &duplicate).unwrap();
     Renderer::prepare(session.document(), 48_000).unwrap();
@@ -388,4 +398,749 @@ fn creates_and_edits_nested_drum_pads_in_egui() {
     );
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.rack_state(rack).unwrap(), with_pad);
+}
+
+fn graph_axis(shapes: &[egui::epaint::ClippedShape], label: &str) -> egui::Rect {
+    let label = text_position(shapes, label);
+    shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(shape)
+                if shape.fill == theme::color(theme::WELL)
+                    && (shape.rect.height() - 16.0).abs() < 0.01
+                    && shape.rect.left() <= label.x
+                    && shape.rect.right() >= label.x
+                    && (0.0..30.0).contains(&(shape.rect.top() - label.y)) =>
+            {
+                Some(shape.rect)
+            }
+            _ => None,
+        })
+        .next()
+        .unwrap_or_else(|| panic!("missing graph below {label:?}"))
+        .shrink2(egui::vec2(4.0, 0.0))
+}
+
+fn axis_position(axis: egui::Rect, value: f32) -> egui::Pos2 {
+    egui::pos2(axis.left() + axis.width() * value, axis.center().y)
+}
+
+fn pointer_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+fn drag_graph(
+    ctx: &egui::Context,
+    editor: &mut DeviceEditor,
+    session: &ProjectSession,
+    track: TrackId,
+    label: &str,
+    from: f32,
+    to: f32,
+) -> Vec<Command> {
+    use crate::devices_editor::tests::frame_with_events_at_height;
+
+    let (shapes, _) = frame_at_height(ctx, editor, session, track, None, 900.0);
+    let axis = graph_axis(&shapes, label);
+    let start = axis_position(axis, from);
+    let end = axis_position(axis, to);
+    for events in [
+        vec![
+            egui::Event::PointerMoved(start),
+            pointer_button(start, true),
+        ],
+        vec![egui::Event::PointerMoved(start.lerp(end, 0.5))],
+        vec![egui::Event::PointerMoved(end)],
+    ] {
+        assert!(
+            frame_with_events_at_height(ctx, editor, session, track, events, 900.0)
+                .1
+                .is_empty()
+        );
+    }
+    frame_with_events_at_height(
+        ctx,
+        editor,
+        session,
+        track,
+        vec![pointer_button(end, false)],
+        900.0,
+    )
+    .1
+}
+
+fn graph_rack(stage: DeviceKind, builtin_kind: i32) -> (ProjectSession, TrackId, DeviceId) {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    apply(
+        &mut session,
+        &[Command::CreateTrack {
+            kind: if stage == DeviceKind::Audio {
+                TrackKind::Audio
+            } else {
+                TrackKind::Instrument
+            },
+            name: "Graph rack".into(),
+        }],
+    );
+    let track = session.track_id(0).unwrap();
+    apply(
+        &mut session,
+        &[Command::InsertDevice {
+            track,
+            kind: stage,
+            builtin_kind,
+            index: 0,
+        }],
+    );
+    let rack = session.device_id(track, stage, 0).unwrap();
+    if session.rack_state(rack).unwrap().chains.is_empty() {
+        apply(
+            &mut session,
+            &[Command::EditRack {
+                rack,
+                edit: RackEdit::AddChain {
+                    instrument_kind: None,
+                },
+            }],
+        );
+    }
+    (session, track, rack)
+}
+
+#[test]
+fn rack_graph_zone_edges_probe_and_undo() {
+    use crate::devices_editor::tests::frame_with_events;
+
+    for (stage, builtin_kind, labels, panel) in [
+        (DeviceKind::Instrument, 3, &["Key", "Velocity"][..], "Zones"),
+        (
+            DeviceKind::Midi,
+            6,
+            &["Key", "Velocity", "Select"][..],
+            "Zones",
+        ),
+        (DeviceKind::Audio, 5, &["Select"][..], "Select ranges"),
+    ] {
+        let ctx = test_context();
+        let (mut session, track, rack) = graph_rack(stage, builtin_kind);
+        let mut editor = DeviceEditor {
+            selected: Some(rack),
+            ..DeviceEditor::default()
+        };
+        load(&mut editor, &session, track);
+        assert!(click(&ctx, &mut editor, &session, track, panel).is_empty());
+
+        for label in labels {
+            let before = session.rack_state(rack).unwrap();
+            let bounds = |state: &RackState| {
+                let c = &state.chains[0];
+                match *label {
+                    "Key" => c.key,
+                    "Velocity" => c.velocity,
+                    "Select" if stage == DeviceKind::Audio => c.velocity,
+                    "Select" => c.select,
+                    _ => unreachable!(),
+                }
+            };
+            let [old_low, old_high] = bounds(&before);
+            assert!(old_high > 110);
+            let commands = drag_graph(
+                &ctx,
+                &mut editor,
+                &session,
+                track,
+                label,
+                old_low as f32 / 127.0,
+                41.0 / 127.0,
+            );
+            assert_eq!(commands.len(), 1);
+            apply(&mut session, &commands);
+            assert_eq!(bounds(&session.rack_state(rack).unwrap()), [41, old_high]);
+            session.undo(session.stamp()).unwrap();
+            assert_eq!(session.rack_state(rack).unwrap(), before);
+            session.redo(session.stamp()).unwrap();
+            load(&mut editor, &session, track);
+            let commands = drag_graph(
+                &ctx,
+                &mut editor,
+                &session,
+                track,
+                label,
+                old_high as f32 / 127.0,
+                15.0 / 127.0,
+            );
+            assert_eq!(commands.len(), 1);
+            apply(&mut session, &commands);
+            assert_eq!(bounds(&session.rack_state(rack).unwrap()), [41, 41]);
+            session.undo(session.stamp()).unwrap();
+            load(&mut editor, &session, track);
+        }
+
+        if stage != DeviceKind::Audio {
+            let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+            let key = graph_axis(&shapes, "Key");
+            let y = shapes
+                .iter()
+                .find_map(|shape| match shape.shape {
+                    egui::Shape::LineSegment { points, .. }
+                        if (points[1].y - points[0].y - 17.0).abs() < 0.01
+                            && (points[0].x - key.left()).abs() < 0.01
+                            && (0.0..120.0).contains(&(key.top() - points[0].y)) =>
+                    {
+                        Some((points[0].y + points[1].y) * 0.5)
+                    }
+                    _ => None,
+                })
+                .expect("keyboard ruler");
+            for (note, expected) in [
+                (60.0, "C4 · velocity 100 · Chain 1"),
+                (24.0, "C1 · velocity 100 · No chains"),
+            ] {
+                let input =
+                    egui::Event::PointerMoved(egui::pos2(axis_position(key, note / 127.0).x, y));
+                let (shapes, commands) =
+                    frame_with_events(&ctx, &mut editor, &session, track, vec![input]);
+                assert!(commands.is_empty());
+                assert!(
+                    find_text_position(&shapes, expected).is_some(),
+                    "{stage:?}: {expected}"
+                );
+            }
+        }
+
+        assert_saved_rack(&session, track, stage, rack);
+    }
+}
+
+fn assert_saved_rack(session: &ProjectSession, track: TrackId, stage: DeviceKind, rack: DeviceId) {
+    let expected = session.rack_state(rack).unwrap();
+    let output = tempfile::tempdir().unwrap();
+    let bundle = output.path().join("graph-rack.nota");
+    ndms_storage::save_as(session.document(), &bundle).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+    let reopened_track = reopened
+        .track_id(session.track_index(track).unwrap())
+        .unwrap();
+    let reopened_rack = reopened.device_id(reopened_track, stage, 0).unwrap();
+    assert_eq!(reopened.rack_state(reopened_rack).unwrap(), expected);
+}
+
+#[test]
+fn rack_graph_selector_and_reversed_macro_range_drive_saved_values() {
+    let ctx = test_context();
+    let (mut session, track, rack) = graph_rack(DeviceKind::Audio, 5);
+    apply(
+        &mut session,
+        &[Command::EditRack {
+            rack,
+            edit: RackEdit::SetRackMode { mode: 2 },
+        }],
+    );
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, &session, track);
+    assert!(click(&ctx, &mut editor, &session, track, "Select ranges").is_empty());
+    let edits = drag_graph(
+        &ctx,
+        &mut editor,
+        &session,
+        track,
+        "Selector",
+        0.0,
+        64.0 / 127.0,
+    );
+    assert_eq!(edits.len(), 1);
+    apply(&mut session, &edits);
+    assert!((session.rack_state(rack).unwrap().selector - 64.0 / 127.0).abs() < 0.0001);
+    load(&mut editor, &session, track);
+    let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+    let pos = axis_position(graph_axis(&shapes, "Selector"), 64.0 / 127.0);
+    let mut events = vec![egui::Event::PointerMoved(pos)];
+    events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Secondary,
+        modifiers: egui::Modifiers::NONE,
+    }));
+    let (_, commands) =
+        crate::devices_editor::tests::frame_with_events(&ctx, &mut editor, &session, track, events);
+    assert!(commands.is_empty());
+    let edits = click(&ctx, &mut editor, &session, track, "Macro 1");
+    apply(&mut session, &edits);
+    load(&mut editor, &session, track);
+
+    assert!(click(&ctx, &mut editor, &session, track, "Select ranges").is_empty());
+    assert!(click(&ctx, &mut editor, &session, track, "Macros").is_empty());
+    assert!(click(&ctx, &mut editor, &session, track, "Macro 1").is_empty());
+    assert!(click(&ctx, &mut editor, &session, track, "Rack selector").is_empty());
+
+    // Moving the minimum past the maximum should invert the receiver range.
+    let edits = drag_graph(
+        &ctx,
+        &mut editor,
+        &session,
+        track,
+        "Mapping range",
+        1.0,
+        0.2,
+    );
+    apply(&mut session, &edits);
+    load(&mut editor, &session, track);
+    let edits = drag_graph(
+        &ctx,
+        &mut editor,
+        &session,
+        track,
+        "Mapping range",
+        0.0,
+        0.8,
+    );
+    apply(&mut session, &edits);
+    load(&mut editor, &session, track);
+    let state = session.rack_state(rack).unwrap();
+    assert!((state.mappings[0].min - 0.8).abs() < 0.0001);
+    assert!((state.mappings[0].max - 0.2).abs() < 0.0001);
+
+    let edits = drag_graph(&ctx, &mut editor, &session, track, "Macro level", 0.0, 0.75);
+    assert_eq!(edits.len(), 1);
+    apply(&mut session, &edits);
+    let updated = session.rack_state(rack).unwrap();
+    assert!((updated.macro_values[0] - 0.75).abs() < 0.0001);
+    assert!((updated.selector - 0.35).abs() < 0.0001);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), state);
+    session.redo(session.stamp()).unwrap();
+    assert_saved_rack(&session, track, DeviceKind::Audio, rack);
+}
+
+#[test]
+fn rack_graph_discards_drag_when_the_session_changes_or_escape_is_pressed() {
+    use crate::devices_editor::tests::frame_with_events;
+
+    let ctx = test_context();
+    let (mut session, track, rack) = graph_rack(DeviceKind::Audio, 5);
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, &session, track);
+    assert!(click(&ctx, &mut editor, &session, track, "Select ranges").is_empty());
+    for make_stale in [false, true] {
+        let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+        let axis = graph_axis(&shapes, "Select");
+        let start = axis_position(axis, 0.0);
+        let end = axis_position(axis, 0.4);
+        for events in [
+            vec![
+                egui::Event::PointerMoved(start),
+                pointer_button(start, true),
+            ],
+            vec![egui::Event::PointerMoved(end)],
+        ] {
+            let (_, edits) = frame_with_events(&ctx, &mut editor, &session, track, events);
+            assert!(edits.is_empty());
+        }
+        if make_stale {
+            apply(
+                &mut session,
+                &[Command::EditRack {
+                    rack,
+                    edit: RackEdit::SetChainZone {
+                        chain: 0,
+                        key: [None; 2],
+                        velocity: [None; 2],
+                        select: [Some(20), None],
+                    },
+                }],
+            );
+            load(&mut editor, &session, track);
+        } else {
+            let escape = egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            assert!(
+                frame_with_events(&ctx, &mut editor, &session, track, vec![escape])
+                    .1
+                    .is_empty()
+            );
+        }
+        assert!(
+            frame_with_events(
+                &ctx,
+                &mut editor,
+                &session,
+                track,
+                vec![pointer_button(end, false)]
+            )
+            .1
+            .is_empty()
+        );
+        assert_eq!(
+            session.rack_state(rack).unwrap().chains[0].velocity[0],
+            if make_stale { 20 } else { 0 }
+        );
+    }
+}
+
+fn drum_project() -> (ProjectSession, TrackId, DeviceId) {
+    let mut rack = RackState::empty(RackKind::Drum);
+    for (note, name) in [
+        (36, "Low pad"),
+        (84, "High pad"),
+        (99, "Top pad"),
+        (110, "Legacy pad"),
+    ] {
+        rack.chains.push(ndms_racks::Chain {
+            trigger: note,
+            name: name.into(),
+            instrument: Child {
+                kind: 1,
+                ..Child::default()
+            },
+            sampler: Some(ndms_racks::EmbeddedSample {
+                root: note,
+                loop_enabled: false,
+                channels: 1,
+                frames: 512,
+                sample_rate: 48_000.0,
+                samples: [0.0, 0.2, 0.6, 0.15, -0.5, -0.3, 0.1, 0.0]
+                    .into_iter()
+                    .cycle()
+                    .take(512)
+                    .collect(),
+            }),
+            ..ndms_racks::Chain::default()
+        });
+    }
+    let (doc, reference) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([
+        {"type": 0, "name": "Other track"},
+        {"type": 1, "name": "Pad track", "instrument": {"kind": 4, "state": reference}},
+    ]);
+    let session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let track = session.track_id(1).unwrap();
+    let id = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    (session, track, id)
+}
+
+#[test]
+fn drum_banks_mixer_chain_and_macro_preserve_pad_samples_and_undo() {
+    let (mut session, track, rack) = drum_project();
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    let ctx = test_context();
+    load(&mut editor, &session, track);
+    let before = session.rack_state(rack).unwrap();
+
+    assert!(click(&ctx, &mut editor, &session, track, "C4").is_empty());
+    let (shapes, commands) = frame(&ctx, &mut editor, &session, track, None);
+    assert!(commands.is_empty());
+    let high = text_position(&shapes, "High pad");
+    let top = text_position(&shapes, "Top pad");
+    assert!(top.y < high.y && top.x > high.x);
+    assert!(find_text_position(&shapes, "Low pad").is_none());
+
+    assert!(click(&ctx, &mut editor, &session, track, "Mixer").is_empty());
+    let commands = click(&ctx, &mut editor, &session, track, "Mute chain");
+    apply(&mut session, &commands);
+    let state = session.rack_state(rack).unwrap();
+    assert!(state.chains[1].mute);
+    assert!(!state.chains[0].mute && !state.chains[2].mute);
+    assert_eq!(state.chains[1].sampler, before.chains[1].sampler);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+    load(&mut editor, &session, track);
+
+    assert!(click(&ctx, &mut editor, &session, track, "Other notes").is_empty());
+    let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+    assert!(find_text_position(&shapes, "Legacy pad · D8").is_some());
+    assert!(click(&ctx, &mut editor, &session, track, "Chain").is_empty());
+    let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+    assert!(find_text_position(&shapes, "Replace chain instrument").is_some());
+    assert!(find_text_position(&shapes, "Add chain audio effect").is_some());
+
+    assert!(click(&ctx, &mut editor, &session, track, "Macro").is_empty());
+    assert!(click(&ctx, &mut editor, &session, track, "Macro 8").is_empty());
+    let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+    assert!(find_text_position(&shapes, "Map macro").is_some());
+}
+
+#[test]
+fn drum_pointer_audition_releases_when_hidden_or_focus_is_lost() {
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+
+    let (mut session, track, rack) = drum_project();
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    let ctx = test_context();
+    load(&mut editor, &session, track);
+    let mut paint = |session: &ProjectSession, events, visible| {
+        let mut audition = None;
+        let mut commands = Vec::new();
+        let output = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(320.0, 840.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                if visible {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        editor.show(ui, session, Some(track), &mut commands)
+                    });
+                }
+                audition = take_drum_audition(ctx, session).or(audition);
+            },
+        );
+        assert!(commands.is_empty());
+        (output.shapes, audition)
+    };
+    let (shapes, _) = paint(&session, vec![], true);
+    let at = text_position(&shapes, "Low pad");
+    let pointer = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+
+    assert_eq!(
+        paint(&session, vec![Event::PointerMoved(at), pointer(true)], true).1,
+        Some((1, 36))
+    );
+    assert_eq!(paint(&session, vec![], true).1, Some((1, 36)));
+    assert_eq!(paint(&session, vec![], false).1, None);
+    assert_eq!(paint(&session, vec![], true).1, None);
+    assert_eq!(paint(&session, vec![pointer(false)], true).1, None);
+    assert_eq!(paint(&session, vec![pointer(true)], true).1, Some((1, 36)));
+    assert_eq!(
+        paint(&session, vec![Event::WindowFocused(false)], true).1,
+        None
+    );
+    assert_eq!(paint(&session, vec![pointer(false)], true).1, None);
+    assert_eq!(paint(&session, vec![pointer(true)], true).1, Some((1, 36)));
+
+    assert_eq!(paint(&session, vec![pointer(false)], true).1, None);
+    let enter = |pressed| Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    assert_eq!(paint(&session, vec![enter(true)], true).1, Some((1, 36)));
+    assert_eq!(paint(&session, vec![enter(false)], true).1, None);
+    assert_eq!(paint(&session, vec![pointer(true)], true).1, Some((1, 36)));
+
+    apply(
+        &mut session,
+        &[Command::EditRack {
+            rack,
+            edit: RackEdit::SetRackGain { volume: 0.5 },
+        }],
+    );
+    assert_eq!(paint(&session, vec![], true).1, None);
+    assert_eq!(paint(&session, vec![pointer(false)], true).1, None);
+}
+
+#[test]
+fn drum_waveform_playhead_uses_only_the_current_rack_observer() {
+    use egui::{Pos2, RawInput, Rect, Shape};
+    use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent};
+
+    fn cursor(shapes: &[egui::epaint::ClippedShape]) -> bool {
+        fn matches_cursor(shape: &Shape) -> bool {
+            match shape {
+                Shape::LineSegment {
+                    points: [start, end],
+                    stroke,
+                } => {
+                    stroke.color == theme::AMBER
+                        && start.x == end.x
+                        && (end.y - start.y - 42.0).abs() < 0.01
+                }
+                Shape::Vec(group) => group.iter().any(matches_cursor),
+                _ => false,
+            }
+        }
+        shapes.iter().any(|shape| matches_cursor(&shape.shape))
+    }
+
+    let (mut session, track, rack) = drum_project();
+    let mut renderer = Renderer::prepare(session.document(), 48_000).unwrap();
+    let Stamp {
+        generation,
+        revision,
+    } = session.stamp();
+    let meters = crate::playback::DeviceMeters::observe(
+        &mut renderer,
+        ndms_realtime::GraphStamp {
+            generation,
+            revision,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        device_meters: Some(meters),
+        ..DeviceEditor::default()
+    };
+    let ctx = test_context();
+    let mut frame = |session: &ProjectSession| {
+        load(&mut editor, session, track);
+        let shapes = ctx
+            .run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(320.0, 840.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        editor.show(ui, session, Some(track), &mut Vec::new())
+                    });
+                },
+            )
+            .shapes;
+        cursor(&shapes)
+    };
+    assert!(!frame(&session));
+
+    renderer
+        .queue_live_midi(&[LiveMidiEvent::new(MidiWireEvent {
+            frame_offset: 0,
+            track: 1,
+            role: 0,
+            channel: 0,
+            kind: LiveMidiKind::NoteOn {
+                note_id: 1,
+                pitch: 36,
+                velocity: ndms_midi::normalized_velocity(127),
+            },
+        })])
+        .unwrap();
+    let mut frames = [[0.0_f32; 2]; 64];
+    renderer.process_live_preview(&mut frames, None);
+    assert!(frames.iter().flatten().any(|frame| frame.abs() > 0.01));
+    assert!(frame(&session));
+
+    apply(
+        &mut session,
+        &[Command::EditRack {
+            rack,
+            edit: RackEdit::SetRackGain { volume: 0.5 },
+        }],
+    );
+    assert!(!frame(&session));
+}
+
+#[test]
+fn factory_kits_replace_top_level_and_nested_drum_racks_in_one_undo() {
+    use crate::devices_editor::factory_kits::{Jobs, pump_until_changed};
+
+    for nested in [false, true] {
+        let mut session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion": 39,
+                    "tracks": [{"type": 1, "name": "Synthetic", "instrument": {
+                        "kind": if nested { 3 } else { 4 }
+                    }}]
+                }))
+                .unwrap(),
+        );
+        let track = session.track_id(0).unwrap();
+        let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        if nested {
+            apply(
+                &mut session,
+                &[
+                    Command::EditRack {
+                        rack,
+                        edit: RackEdit::AddChain {
+                            instrument_kind: Some(0),
+                        },
+                    },
+                    Command::EditRack {
+                        rack,
+                        edit: RackEdit::AddChain {
+                            instrument_kind: Some(4),
+                        },
+                    },
+                ],
+            );
+        }
+        let before = session.rack_state(rack).unwrap();
+        let baseline = session.stamp();
+        let mut editor = DeviceEditor {
+            selected: Some(rack),
+            ..Default::default()
+        };
+        let ctx = test_context();
+        load(&mut editor, &session, track);
+        let click = |editor: &mut DeviceEditor, session: &ProjectSession, label| {
+            let (shapes, edits) = frame_at_height(&ctx, editor, session, track, None, 900.0);
+            assert!(edits.is_empty());
+            let position = text_position(&shapes, label);
+            assert!(
+                frame_at_height(&ctx, editor, session, track, Some(position), 900.0)
+                    .1
+                    .is_empty()
+            );
+        };
+        if nested {
+            click(&mut editor, &session, "Chain 2");
+            click(&mut editor, &session, "Drum Rack");
+        }
+        click(&mut editor, &session, "Factory kit");
+        click(&mut editor, &session, "Kompakt");
+        assert_eq!(session.stamp(), baseline);
+        pump_until_changed(&mut Jobs::default(), &ctx, &mut session);
+        assert_eq!(session.stamp().revision, baseline.revision + 1);
+        assert_eq!(
+            session.device_id(track, DeviceKind::Instrument, 0),
+            Some(rack)
+        );
+        let after = session.rack_state(rack).unwrap();
+        let drum = if nested {
+            assert_eq!(after.chains[0], before.chains[0]);
+            after.chains[1].instrument.payload.rack().unwrap()
+        } else {
+            &after
+        };
+        assert_eq!(
+            drum.chains
+                .iter()
+                .map(|pad| pad.trigger)
+                .collect::<Vec<_>>(),
+            (36..52).collect::<Vec<_>>()
+        );
+        assert!(drum.chains.iter().all(|pad| pad.sampler.is_some()));
+        load(&mut editor, &session, track);
+        let (shapes, _) = frame_at_height(&ctx, &mut editor, &session, track, None, 900.0);
+        assert!(find_text_position(&shapes, "Kit: Kompakt").is_some());
+        Renderer::prepare(session.document(), 48_000).unwrap();
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.rack_state(rack).unwrap(), before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.rack_state(rack).unwrap(), after);
+    }
 }

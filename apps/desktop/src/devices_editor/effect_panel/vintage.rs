@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Vintage views follow Nota VintageViews at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use eframe::egui::{self, Align2, FontId, Shape, Stroke, Ui};
+
+use super::{
+    Panel, tabs,
+    valve::{drag_delta, grid, harmonics, interpolate, preview_scope, scope_thd, signal_level},
+};
+use crate::theme::{AMBER, MUTED, SOLO};
+
+const DRIVE: usize = 1;
+const WOW: usize = 3;
+const FLUTTER: usize = 4;
+const MIX: usize = 8;
+const OUTPUT: usize = 9;
+const WOW_RATE: usize = 16;
+const FLUTTER_RATE: usize = 17;
+const WOW_SYNC: usize = 18;
+const HEADER: usize = 32;
+const CURVE_POINTS: usize = 48;
+const CURVE_END: usize = HEADER + CURVE_POINTS;
+const HISTORY: usize = 1024;
+const HEIGHT: f32 = 124.0;
+
+pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
+    match tabs(ui, &["Curve", "Wear", "Output"]) {
+        1 => wear(ui, panel),
+        2 => output(ui, panel),
+        _ => curve(ui, panel),
+    }
+}
+
+fn heard(input: f32, saturated: f32, mix: f32, gain: f32) -> f32 {
+    input * (1.0 - mix) + saturated * gain * mix
+}
+
+fn curve(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let Some(plot) = panel.plot(
+        ui,
+        HEIGHT,
+        "Drag ↕ drive on transfer · double-click to reset",
+    ) else {
+        return;
+    };
+    let mut drive = panel.value(DRIVE);
+    if let Some(gesture) = plot.gesture {
+        drive = panel.edit(gesture, DRIVE, drive + drag_delta(plot.rect, gesture).1);
+    }
+    let preview = (panel.scope.is_empty() || plot.gesture.is_some())
+        .then(|| preview_scope(ui, panel, 8, CURVE_END, &[(DRIVE, drive)]))
+        .flatten();
+    let scope = preview.as_deref().unwrap_or(panel.scope);
+    let rect = plot.rect;
+    let area = rect
+        .shrink2(egui::vec2(5.0, 4.0))
+        .with_max_y(rect.bottom() - 17.0);
+    let painter = ui.painter().with_clip_rect(rect);
+    grid(&painter, area, 4);
+
+    if let Some(points) = scope
+        .get(HEADER..CURVE_END)
+        .filter(|points| points.iter().all(|v| v.is_finite()))
+    {
+        let mix = panel.value(MIX) as f32;
+        let comp_db = scope[22];
+        let gain = 10.0_f32.powf(((panel.value(OUTPUT) as f32 - 0.5) * 24.0 + comp_db) / 20.0);
+        let peak = points
+            .iter()
+            .map(|point| point.abs() * gain.max(1.0))
+            .fold(1.0, f32::max);
+        let at = |input, output: f32| {
+            egui::pos2(
+                egui::lerp(area.x_range(), input),
+                egui::lerp(area.y_range(), 1.0 - (output / peak).clamp(0.0, 1.0)),
+            )
+        };
+        painter.extend(Shape::dashed_line(
+            &[at(0.0, 0.0), at(1.0, 1.0)],
+            Stroke::new(1.0, MUTED),
+            3.0,
+            5.0,
+        ));
+        let heard_points: Vec<_> = points
+            .iter()
+            .enumerate()
+            .map(|(i, &output)| {
+                let input = i as f32 / (CURVE_POINTS - 1) as f32;
+                heard(input, output, mix, gain)
+            })
+            .collect();
+        let differs = points
+            .iter()
+            .zip(&heard_points)
+            .any(|(&wet, &heard)| (wet - heard).abs() > 0.01);
+        let line = |points: &[f32], stroke| {
+            Shape::line(
+                points
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &output)| at(i as f32 / (CURVE_POINTS - 1) as f32, output))
+                    .collect(),
+                stroke,
+            )
+        };
+        if differs {
+            painter.add(line(&heard_points, Stroke::new(1.2, MUTED)));
+        }
+        painter.add(line(points, Stroke::new(1.8, SOLO)));
+        if let Some(&peak) = panel
+            .scope
+            .first()
+            .filter(|&&peak| peak.is_finite() && peak > 0.002)
+        {
+            let peak = peak.clamp(0.0, 1.0);
+            painter.circle_filled(at(peak, interpolate(points, peak)), 3.5, AMBER);
+        }
+        if rect.width() >= 127.0 {
+            for (x, text, align) in [
+                (area.left(), "−∞", Align2::LEFT_TOP),
+                (area.center().x, "−6 dB", Align2::CENTER_TOP),
+                (area.right(), "0 dBFS", Align2::RIGHT_TOP),
+            ] {
+                painter.text(
+                    egui::pos2(x, area.bottom() + 2.0),
+                    align,
+                    text,
+                    FontId::monospace(10.0),
+                    MUTED,
+                );
+            }
+        }
+        if differs {
+            ui.label("Transfer curve · heard at Mix and Output");
+        } else {
+            ui.label("Transfer curve");
+        }
+    } else {
+        ui.label("Transfer curve unavailable");
+    }
+    ui.label(format!("Drive {:.0}%", drive * 100.0));
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum WearView {
+    Wow,
+    Flutter,
+    #[default]
+    Both,
+}
+
+impl WearView {
+    fn parameters(self) -> (usize, usize, &'static str) {
+        match self {
+            Self::Flutter => (FLUTTER, FLUTTER_RATE, "Flutter"),
+            _ => (WOW, WOW_RATE, "Wow"),
+        }
+    }
+}
+
+fn selected_wear(ui: &mut Ui) -> WearView {
+    let id = ui.id().with("wear-source");
+    let mut selected = ui
+        .data(|data| data.get_temp::<WearView>(id))
+        .unwrap_or_default();
+    ui.horizontal_wrapped(|ui| {
+        for (view, label) in [
+            (WearView::Wow, "Wow"),
+            (WearView::Flutter, "Flutter"),
+            (WearView::Both, "Both"),
+        ] {
+            ui.selectable_value(&mut selected, view, label);
+        }
+    });
+    ui.data_mut(|data| data.insert_temp(id, selected));
+    selected
+}
+
+fn wear(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let view = selected_wear(ui);
+    let (depth, rate, name) = view.parameters();
+    let graph_label = match view {
+        WearView::Wow => "Drag ↔ wow rate · ↕ wow depth · double-click to reset",
+        WearView::Flutter => "Drag ↔ flutter rate · ↕ flutter depth · double-click to reset",
+        WearView::Both => "Drag ↔ wow rate · ↕ both depths · double-click to reset",
+    };
+    let Some(plot) = panel.plot(ui, HEIGHT, graph_label) else {
+        return;
+    };
+    let (mut amount, mut speed, mut flutter) =
+        (panel.value(depth), panel.value(rate), panel.value(FLUTTER));
+    if let Some(gesture) = plot.gesture {
+        let (dx, dy) = drag_delta(plot.rect, gesture);
+        let next = panel.edit(gesture, depth, amount + dy);
+        speed = panel.edit(gesture, rate, speed + dx);
+        if view == WearView::Both {
+            flutter = panel.edit(gesture, FLUTTER, flutter + next - amount);
+        }
+        amount = next;
+    }
+
+    let rect = plot.rect;
+    let area = rect.shrink(5.0);
+    let painter = ui.painter().with_clip_rect(rect);
+    grid(&painter, area, 6);
+    painter.extend(Shape::dashed_line(
+        &[area.left_center(), area.right_center()],
+        Stroke::new(1.0, MUTED),
+        2.0,
+        4.0,
+    ));
+    if let Some((wow, flut, seconds)) = history(panel.scope) {
+        let [show_wow, show_flutter] = [view != WearView::Flutter, view != WearView::Wow];
+        let flutter_trace = |i: usize| flut[i] + if show_wow { wow[i] } else { 0.0 };
+        let peak = (0..wow.len())
+            .map(|i| {
+                let first = if show_wow { wow[i].abs() } else { 0.0 };
+                let second = if show_flutter {
+                    flutter_trace(i).abs()
+                } else {
+                    0.0
+                };
+                first.max(second)
+            })
+            .fold(0.0, f32::max);
+        let range = peak.max(5.0) * 1.15;
+        let width = (area.width() as usize).clamp(2, wow.len());
+        let paint_trace = |sample: &dyn Fn(usize) -> f32, stroke| {
+            let points = (0..width)
+                .map(|i| {
+                    let unit = i as f32 / (width - 1) as f32;
+                    let slot = i * (wow.len() - 1) / (width - 1);
+                    egui::pos2(
+                        egui::lerp(area.x_range(), unit),
+                        area.center().y - area.height() * 0.5 * sample(slot) / range,
+                    )
+                })
+                .collect();
+            painter.add(Shape::line(points, stroke));
+        };
+        if show_flutter {
+            paint_trace(&flutter_trace, Stroke::new(1.2, MUTED));
+        }
+        if show_wow {
+            paint_trace(&|i| wow[i], Stroke::new(1.6, SOLO));
+        }
+        let names = match view {
+            WearView::Wow => "Wow",
+            WearView::Flutter => "Flutter",
+            WearView::Both => "Wow · Wow + Flutter",
+        };
+        ui.label(format!("Pitch drift · {seconds:.1} s · ±{range:.0} ¢"));
+        ui.label(names);
+    } else {
+        ui.label("No live pitch history");
+    }
+    let frequency = wear_rate(
+        panel.scope,
+        panel.value(WOW_SYNC) >= 0.5,
+        view,
+        speed,
+        plot.gesture.is_some(),
+    );
+    ui.label(format!("{name} {:.0}% · {frequency}", amount * 100.0));
+    if view == WearView::Both {
+        ui.label(format!("Flutter {:.0}%", flutter * 100.0));
+    }
+}
+
+fn history(scope: &[f32]) -> Option<(&[f32], &[f32], f32)> {
+    let count = (*scope.get(25)? as usize).min(HISTORY);
+    let ms = *scope.get(26)?;
+    if count < 2 || !ms.is_finite() || ms <= 0.0 {
+        return None;
+    }
+    let wow = scope.get(CURVE_END..CURVE_END + count)?;
+    let flutter = scope.get(CURVE_END + HISTORY..CURVE_END + HISTORY + count)?;
+    wow.iter().chain(flutter).all(|v| v.is_finite()).then_some((
+        wow,
+        flutter,
+        count as f32 * ms / 1000.0,
+    ))
+}
+
+fn wear_rate(scope: &[f32], sync: bool, view: WearView, normalized: f64, preview: bool) -> String {
+    let flutter = view == WearView::Flutter;
+    if !preview
+        && let Some(&hz) = scope
+            .get(if flutter { 7 } else { 6 })
+            .filter(|hz| hz.is_finite() && **hz > 0.0)
+        && (flutter || !sync || scope.get(4).is_some_and(|&bpm| bpm > 0.0))
+    {
+        format!("{hz:.2} Hz")
+    } else if !flutter && sync {
+        ["4 bars", "2 bars", "1 bar", "1/2", "1/4", "1/8"][(normalized * 5.0).round() as usize]
+            .to_string()
+    } else {
+        let (lo, ratio) = if flutter {
+            (2.0, 10.0_f64)
+        } else {
+            (0.1, 40.0_f64)
+        };
+        format!("{:.2} Hz", lo * ratio.powf(normalized))
+    }
+}
+
+fn output(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let Some(plot) = panel.plot(
+        ui,
+        HEIGHT,
+        "Drag ↕ drive on harmonics · double-click to reset",
+    ) else {
+        return;
+    };
+    let mut drive = panel.value(DRIVE);
+    if let Some(gesture) = plot.gesture {
+        drive = panel.edit(gesture, DRIVE, drive + drag_delta(plot.rect, gesture).1);
+    }
+    let preview = (panel.scope.is_empty() || plot.gesture.is_some())
+        .then(|| preview_scope(ui, panel, 8, HEADER, &[(DRIVE, drive)]))
+        .flatten();
+    let scope = preview.as_deref().unwrap_or(panel.scope);
+    let telemetry = scope_thd(scope, 12, 11, 20);
+    let hiss = telemetry.and_then(|(_, &db, &test)| {
+        (db.is_finite() && db > -119.0).then_some((db, db - 20.0 * test.log10()))
+    });
+    harmonics(
+        ui,
+        plot.rect,
+        scope.get(13..20),
+        hiss.map(|(_, relative)| relative),
+    );
+    if let Some((&thd, _, &level)) = telemetry {
+        ui.label(format!("THD {:.1}%", thd * 100.0));
+        if let Some((db, relative)) = hiss {
+            ui.label(format!("Hiss floor {db:.0} dBFS · {relative:.0} dBc"));
+        }
+        signal_level(ui, preview.is_some(), level);
+    } else {
+        ui.label("Harmonics unavailable");
+    }
+    ui.label(format!("Drive {:.0}%", drive * 100.0));
+}
+
+#[cfg(test)]
+mod tests;

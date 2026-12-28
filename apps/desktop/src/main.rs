@@ -3,6 +3,7 @@
 mod analysis;
 mod arrangement;
 mod browser;
+mod card_actions;
 mod connections;
 mod custom_devices;
 mod devices_editor;
@@ -394,6 +395,8 @@ struct Desktop {
     workspace: Option<Workspace>,
     show_welcome: bool,
     consolidation: Option<PendingConsolidation>,
+    card_job: Option<card_actions::Job>,
+    strata_capture: Option<card_actions::Capture>,
     midi_drop: Option<midi_drop::Pending>,
     playback: Playback,
     tap_tempo: ndms_transport::TapTempo,
@@ -553,6 +556,8 @@ impl Desktop {
     fn empty(state_root: Option<&std::path::Path>, recent: Vec<PathBuf>) -> Self {
         Self {
             consolidation: None,
+            card_job: None,
+            strata_capture: None,
             midi_drop: None,
             settings: settings::Settings::with_state_root(state_root),
             workspace: None,
@@ -763,6 +768,14 @@ impl Desktop {
     }
 
     fn request_transition(&mut self, transition: Transition, ctx: &Context) {
+        if self.strata_capture.is_some() {
+            self.status("Finish the Strata recording before leaving this project.");
+            return;
+        }
+        if self.card_job.is_some() {
+            self.status("Waiting for the device file to finish…");
+            return;
+        }
         if self.pending_project_save.is_some() {
             self.status("Waiting for plug-in settings before saving…");
             return;
@@ -1245,6 +1258,9 @@ impl Desktop {
             &mut ProjectSession,
         ) -> Result<ndms_session::Stamp, ndms_session::SessionError>,
     ) {
+        if self.strata_busy() {
+            return;
+        }
         let Some(workspace) = &mut self.workspace else {
             return;
         };
@@ -1479,11 +1495,12 @@ impl Desktop {
             self.mcp.error = Some(error.to_string());
             return;
         }
+        let capturing = self.recording.capturing() || self.strata_busy();
         if let Some(workspace) = &mut self.workspace
             && self.analysis.tick_mcp_analysis(
                 ctx,
                 &mut workspace.session,
-                self.recording.busy() || self.export.is_some(),
+                capturing || self.recording.busy() || self.export.is_some(),
             )
         {
             self.revision_changed(ctx);
@@ -1508,7 +1525,7 @@ impl Desktop {
         {
             self.mcp.error = Some(error);
         }
-        if self.modal.is_none() && !self.recording.capturing() && self.after_export.is_none() {
+        if self.modal.is_none() && !capturing && self.after_export.is_none() {
             let end_beat = workspace.end_beat();
             let tempo = &workspace.song.tempo;
             let playback = &mut self.playback;
@@ -1577,7 +1594,7 @@ impl Desktop {
         )
     ))]
     fn tick_binary_selection(&mut self, ctx: &Context) {
-        if self.exit_approved || self.pending_project_save.is_some() {
+        if self.exit_approved || self.pending_project_save.is_some() || self.strata_busy() {
             return;
         }
         let session = self.workspace.as_ref().map(|workspace| &workspace.session);
@@ -1872,6 +1889,31 @@ impl Desktop {
             && matches!(action, Action::Stop | Action::PlayStop);
         if rolling_stop {
             self.recording_action(record::RecordingAction::Stop, ctx);
+        }
+        // The running processor owns the take until its complete loop has been copied.
+        if self.strata_busy()
+            && !matches!(
+                action,
+                Action::Stop
+                    | Action::PlayStop
+                    | Action::StopMcp
+                    | Action::Transition(_)
+                    | Action::SelectTrack(_)
+                    | Action::SelectMixerMaster(_)
+                    | Action::OpenMixerDevices(..)
+                    | Action::ShowSelectionDetail(_)
+                    | Action::ShowPlayhead
+                    | Action::ToggleFollowPlayhead
+                    | Action::ToggleFullscreen
+                    | Action::DeviceWindow
+                    | Action::ResetDropouts
+            )
+        {
+            if let Action::PanelCommands(_, commands) = &action {
+                self.reject_duplicate(commands);
+            }
+            self.status("Finish the Strata recording before changing the project.");
+            return;
         }
         if !rolling_stop
             && self.recording.capturing()
@@ -2403,6 +2445,11 @@ impl Desktop {
                             workspace.session.stamp(),
                             &commands,
                         );
+                        self.device_editor.finish_child_window_edit(
+                            &workspace.session,
+                            stamp,
+                            &commands,
+                        );
                     }
                     if !accepted {
                         self.reject_duplicate(&commands);
@@ -2589,7 +2636,11 @@ impl Desktop {
         {
             self.scripts.suspend_interaction();
         }
-        if self.modal.is_some() || self.exit_approved || self.recording.capturing() {
+        if self.modal.is_some()
+            || self.exit_approved
+            || self.recording.capturing()
+            || self.strata_busy()
+        {
             return;
         }
         let Some(workspace) = &mut self.workspace else {
@@ -2617,6 +2668,13 @@ impl Desktop {
         );
         if workspace.session.stamp() != previous {
             self.revision_changed(ctx);
+        }
+        if let Some(track) = self.browser.take_factory_kit_track()
+            && let Some(workspace) = &mut self.workspace
+            && workspace.session.track_index(track).is_some()
+        {
+            workspace.arrangement.select_added_track(track);
+            self.show_devices_detail();
         }
         if let Err(error) = import {
             self.error("Could not import audio or apply a library action", error);
@@ -2647,7 +2705,7 @@ impl Desktop {
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(33));
-        let recording = !draining && self.recording.capturing();
+        let recording = !draining && (self.recording.capturing() || self.strata_busy());
         if !draining
             && (self.modal.is_some()
                 || self.pending_project_save.is_some()
@@ -2855,11 +2913,15 @@ impl Desktop {
         );
         self.tick_export(ctx);
         self.tick_freeze(ctx);
-        self.tick_clip_analysis(ctx);
+        if !self.strata_busy() {
+            self.tick_clip_analysis(ctx);
+            self.tick_consolidation(ctx);
+            self.tick_midi_drop(ctx);
+        }
         self.tick_mcp(ctx);
         self.tick_remote(ctx, false);
-        self.tick_consolidation(ctx);
-        self.tick_midi_drop(ctx);
+        self.tick_strata(ctx);
+        self.tick_card_job(ctx);
         if let Some(workspace) = &self.workspace
             && workspace.session.is_dirty()
             && self.recovery_offer.is_none()
@@ -3301,7 +3363,7 @@ impl eframe::App for Desktop {
         let menu_requested = false;
         self.defer_quit(ctx, close_requested, menu_requested, &mut deferred);
         let recording_after_typing = self.tick(ctx);
-        if !self.recording.capturing() && !self.exit_approved {
+        if !self.recording.capturing() && !self.strata_busy() && !self.exit_approved {
             let session = self.workspace.as_ref().map(|workspace| &workspace.session);
             if let Some(action) = self.device_editor.poll_custom_action() {
                 let result = session
@@ -3366,6 +3428,11 @@ impl eframe::App for Desktop {
         for action in actions {
             self.dispatch(action, ctx);
         }
+        if let Some(request) = self.device_editor.effect_request.take()
+            && let Err(error) = self.card_request(ctx, request)
+        {
+            self.error("Could not perform the device action", error);
+        }
         self.follow_arm_selection(ctx);
         if let Some(storage) = frame.storage_mut()
             && self.playback.save_custom_approvals(storage)
@@ -3401,7 +3468,7 @@ impl eframe::App for Desktop {
             for launch in launches {
                 self.controller_launch(ctx, launch);
             }
-            if !controls.is_empty() && !self.recording.busy() {
+            if !controls.is_empty() && !self.recording.busy() && !self.strata_busy() {
                 self.dispatch(Action::Commands(controls), ctx);
             }
             self.sync_mapped_session_sources();

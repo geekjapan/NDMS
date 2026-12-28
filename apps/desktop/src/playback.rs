@@ -239,22 +239,149 @@ impl OutputMode {
 }
 
 #[derive(Clone)]
-pub(crate) struct InstrumentMeters {
+pub(crate) struct DeviceMeters {
     graph: GraphStamp,
     rate: f64,
-    reader: Arc<ndms_engine::InstrumentReadback>,
+    reader: Option<Arc<ndms_engine::InstrumentReadback>>,
+    effects: Arc<HashMap<ndms_engine::EffectId, ndms_engine::EffectObserver>>,
+    racks: Arc<Vec<ndms_engine::RackObserver>>,
+    midi_effects: Arc<HashMap<(usize, usize), ndms_engine::MidiEffectObserver>>,
 }
 
-impl InstrumentMeters {
-    fn observe(
+impl DeviceMeters {
+    pub(crate) fn same_processors(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.effects, &other.effects)
+    }
+
+    pub(super) fn observe(
         renderer: &mut Renderer,
         graph: GraphStamp,
     ) -> Result<Option<Self>, ndms_engine::RenderError> {
-        Ok(renderer.observe_instruments()?.map(|reader| Self {
+        let reader = renderer.observe_instruments()?;
+        let effects: HashMap<_, _> = renderer
+            .observe_effects()
+            .into_iter()
+            .filter_map(|effect| Some((effect.id, effect.observer?)))
+            .collect();
+        let racks = renderer.observe_instrument_racks();
+        let midi_effects: HashMap<_, _> = renderer
+            .observe_midi_effects()
+            .into_iter()
+            .map(|effect| ((effect.track, effect.slot), effect.observer))
+            .collect();
+        Ok((reader.is_some()
+            || !effects.is_empty()
+            || !racks.is_empty()
+            || !midi_effects.is_empty())
+        .then(|| Self {
             graph,
             rate: renderer.sample_rate(),
             reader,
+            effects: Arc::new(effects),
+            racks: Arc::new(racks),
+            midi_effects: Arc::new(midi_effects),
         }))
+    }
+
+    pub(crate) fn effect(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+        slot: usize,
+    ) -> Option<(f64, &ndms_engine::EffectObserver)> {
+        if self.graph != stamp(session) {
+            return None;
+        }
+        let id = ndms_engine::EffectId {
+            node: ndms_engine::NodeId::Track(session.track_index(track)?),
+            slot: Some(slot),
+        };
+        Some((self.rate, self.effects.get(&id)?))
+    }
+
+    pub(crate) fn midi_effect(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+        slot: usize,
+    ) -> Option<&ndms_engine::MidiEffectObserver> {
+        if self.graph != stamp(session) {
+            return None;
+        }
+        self.midi_effects.get(&(session.track_index(track)?, slot))
+    }
+
+    pub(crate) fn grain<'a>(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+        scope: &'a mut [f32; ndms_instruments::GRAIN_SCOPE_VALUES],
+    ) -> Option<(&'a [f32], [f32; ndms_instruments::SAMPLE_PLAYHEADS], f64)> {
+        let (index, reader) = self.instrument_reader(session, track)?;
+        let count = reader.scope(index, scope);
+        (count >= 2).then_some((&scope[..count], reader.sample_playheads(index)?, self.rate))
+    }
+
+    pub(crate) fn pendulum(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+    ) -> (
+        Option<ndms_instruments::PendulumSnapshot>,
+        Option<&ndms_effects::ActionSender>,
+    ) {
+        let Some((index, reader)) = self.instrument_reader(session, track) else {
+            return (None, None);
+        };
+        let mut values = [0.0; ndms_instruments::PENDULUM_SCOPE_VALUES];
+        let count = reader.scope(index, &mut values);
+        let snapshot = ndms_instruments::PendulumSnapshot::read(&values[..count]);
+        let actions = snapshot
+            .as_ref()
+            .and_then(|_| reader.instrument_actions(index));
+        (snapshot, actions)
+    }
+
+    fn instrument_reader(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+    ) -> Option<(usize, &ndms_engine::InstrumentReadback)> {
+        if self.graph != stamp(session) {
+            return None;
+        }
+        Some((session.track_index(track)?, self.reader.as_deref()?))
+    }
+
+    pub(crate) fn active_voices(&self, session: &ProjectSession, track: TrackId) -> Option<u32> {
+        let (index, reader) = self.instrument_reader(session, track)?;
+        u32::try_from(reader.active_voices(index)?).ok()
+    }
+
+    pub(crate) fn rack_voices(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+        address: ndms_engine::RackAddress,
+        chain: usize,
+    ) -> Option<u32> {
+        u32::try_from(self.rack(session, track, address)?.voice_count(chain)?).ok()
+    }
+
+    pub(crate) fn rack(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+        address: ndms_engine::RackAddress,
+    ) -> Option<&ndms_racks::RackReadback> {
+        if self.graph != stamp(session) {
+            return None;
+        }
+        let node = ndms_engine::NodeId::Track(session.track_index(track)?);
+        self.racks
+            .iter()
+            .find(|rack| rack.node == node && rack.address == address)
+            .map(|rack| &rack.readback)
     }
 
     pub(crate) fn read<'a>(
@@ -264,14 +391,193 @@ impl InstrumentMeters {
         scope: &'a mut [f32],
         audio: &'a mut [f32],
     ) -> Option<(&'a [f32], f64, &'a [f32])> {
-        if self.graph != stamp(session) {
-            return None;
-        }
-        let index = session.track_index(track)?;
-        let values = self.reader.scope(index, scope);
-        let frames = self.reader.output(index, audio);
+        let (index, reader) = self.instrument_reader(session, track)?;
+        let values = reader.scope(index, scope);
+        let frames = reader.output(index, audio);
         Some((&scope[..values], self.rate, &audio[..frames]))
     }
+}
+
+#[test]
+fn detached_rack_voice_count_tracks_the_rendered_chain_only() {
+    let mut rack = ndms_racks::RackState::empty(ndms_racks::RackKind::Instrument);
+    rack.chains.extend([
+        ndms_racks::Chain {
+            instrument: ndms_racks::Child {
+                kind: 6,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        ndms_racks::Chain {
+            instrument: ndms_racks::Child {
+                kind: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    ]);
+    let (doc, reference) = ndms_project::ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let doc = doc
+        .with_manifest(serde_json::json!({
+            "formatVersion": 39,
+            "tracks": [{
+                "type": 1, "instrument": {"kind": 3, "state": reference},
+                "midiClips": [{"startBeat": 0, "lengthBeats": 4, "active": true,
+                    "notes": [{"pitch": 60, "start": 0, "length": 2, "velocity": 0.8}]}]
+            }]
+        }))
+        .unwrap();
+    let mut session = ProjectSession::new(doc);
+    let track = session.track_id(0).unwrap();
+    let mut renderer = Renderer::prepare(session.document(), 48000).unwrap();
+    let meters = DeviceMeters::observe(&mut renderer, stamp(&session))
+        .unwrap()
+        .unwrap();
+    let address = ndms_engine::RackAddress::Instrument;
+    assert_eq!(meters.rack_voices(&session, track, address, 0), Some(0));
+    assert_eq!(meters.rack_voices(&session, track, address, 1), None);
+    let (mut control, mut audio) = ndms_realtime::connect(renderer, stamp(&session));
+    control.play();
+    for _ in 0..24 {
+        audio.process(&mut [[0.0; 2]; 128]);
+    }
+    assert_eq!(meters.rack_voices(&session, track, address, 0), Some(1));
+    assert_eq!(meters.rack_voices(&session, track, address, 1), None);
+    session
+        .apply(
+            session.stamp(),
+            &[ndms_session::Command::RenameTrack {
+                track,
+                name: "New graph".into(),
+            }],
+        )
+        .unwrap();
+    assert_eq!(meters.rack_voices(&session, track, address, 0), None);
+}
+
+#[test]
+fn effect_card_reads_the_active_document_slot_only_until_the_graph_changes() {
+    let doc = ndms_project::ProjectDocument::new()
+        .with_manifest(serde_json::json!({
+            "formatVersion":39,"tracks":[
+                {"type":0},
+                {"type":1,"instrument":{"kind":18},"devices":[
+                    {"builtinKind":1,"bypassed":true},
+                    {"builtinKind":1,"params":[-60.0,8.0,0.1]}
+                ],"midiClips":[{"startBeat":0,"lengthBeats":4,"active":true,
+                    "notes":[{"pitch":60,"start":0,"length":2,"velocity":0.8}]}]}
+            ]
+        }))
+        .unwrap();
+    let mut session = ProjectSession::new(doc);
+    let track = session.track_id(1).unwrap();
+    let mut renderer = Renderer::prepare(session.document(), 44100).unwrap();
+    let meters = DeviceMeters::observe(&mut renderer, stamp(&session))
+        .unwrap()
+        .unwrap();
+    let (mut control, mut audio) = ndms_realtime::connect(renderer, stamp(&session));
+    control.play();
+    for _ in 0..24 {
+        audio.process(&mut [[0.0; 2]; 128]);
+    }
+    assert!(
+        meters
+            .effect(&session, session.track_id(0).unwrap(), 1)
+            .is_none()
+    );
+    assert!(meters.effect(&session, track, 0).is_none());
+    let (rate, observer) = meters.effect(&session, track, 1).unwrap();
+    assert_eq!(rate, 44100.0);
+    let mut scope = [0.0; ndms_effects::EFFECT_SCOPE_CAPACITY];
+    let n = observer.read_scope(&mut scope);
+    assert_eq!(n, 14 + 3 * 2048);
+    assert!(scope[4] > 0.0 && scope[5] > 0.0);
+    assert!(scope[14 + 2 * 2048..n].iter().any(|v| v.abs() > 1e-4));
+    session
+        .apply(
+            session.stamp(),
+            &[ndms_session::Command::RenameTrack {
+                track,
+                name: "B".into(),
+            }],
+        )
+        .unwrap();
+    assert!(meters.effect(&session, track, 1).is_none());
+}
+
+#[test]
+fn pendulum_card_readback_tracks_generated_notes_and_resets_phase() {
+    use ndms_instruments::{PENDULUM_RESET_PHASE, PendulumWall};
+
+    let doc = ndms_project::ProjectDocument::new()
+        .with_manifest(serde_json::json!({
+            "formatVersion":39,"tracks":[
+                {"type":1,"instrument":{"kind":8},"midiClips":[
+                    {"startBeat":0,"lengthBeats":4,"active":true,"notes":[
+                        {"pitch":60,"start":0,"length":3,"velocity":0.8},
+                        {"pitch":67,"start":0,"length":3,"velocity":0.8}
+                    ]}
+                ]},
+                {"type":1,"instrument":{"kind":16}}
+            ]
+        }))
+        .unwrap();
+    let mut session = ProjectSession::new(doc);
+    let track = session.track_id(0).unwrap();
+    let mut renderer = Renderer::prepare(session.document(), 48000).unwrap();
+    let meters = DeviceMeters::observe(&mut renderer, stamp(&session))
+        .unwrap()
+        .unwrap();
+    let (mut control, mut audio) = ndms_realtime::connect(renderer, stamp(&session));
+    let initial = meters.pendulum(&session, track).0.unwrap();
+    assert_eq!(initial.ball_count, 4);
+    assert_eq!(initial.balls[0].phase, 0.0);
+    assert_eq!(initial.generated_at(0.0), None);
+    let other = meters.pendulum(&session, session.track_id(1).unwrap());
+    assert!(other.0.is_none() && other.1.is_none());
+
+    control.play();
+    for _ in 0..64 {
+        audio.process(&mut [[0.0; 2]; 128]);
+    }
+    let (state, action) = meters.pendulum(&session, track);
+    let state = state.unwrap();
+    assert_eq!(&state.held[..state.held_count], &[60, 67]);
+    assert_eq!(state.balls[0].pitch, Some(60));
+    assert_eq!(state.balls[3].pitch, Some(67));
+    assert!(state.balls[0].phase > 0.1);
+    let (wall, seconds) = state.balls[0].next_wall.unwrap();
+    assert_eq!(wall, PendulumWall::High);
+    assert!((0.3..0.6).contains(&seconds));
+    assert_eq!(state.generated_at(0.25), Some(67));
+    assert!(state.levels.iter().any(|&level| level > 0.0));
+
+    assert!(action.unwrap().enqueue(PENDULUM_RESET_PHASE, 0, 1.0));
+    audio.process(&mut [[0.0; 2]; 128]);
+    let reset = meters.pendulum(&session, track).0.unwrap();
+    assert!(reset.balls[0].phase < 0.01);
+    assert_eq!(&reset.held[..reset.held_count], &[60, 67]);
+    assert_eq!(reset.generated_at(0.25), Some(67));
+
+    control.seek_beat(2.0);
+    audio.process(&mut [[0.0; 2]; 128]);
+    let sought = meters.pendulum(&session, track).0.unwrap();
+    assert_eq!(sought.generated_at(0.25), None);
+
+    session
+        .apply(
+            session.stamp(),
+            &[ndms_session::Command::RenameTrack {
+                track,
+                name: "B".into(),
+            }],
+        )
+        .unwrap();
+    let stale = meters.pendulum(&session, track);
+    assert!(stale.0.is_none() && stale.1.is_none());
 }
 
 #[test]
@@ -291,7 +597,7 @@ fn instrument_card_reads_only_the_current_track_and_graph() {
     let mut session = ProjectSession::new(doc);
     let track = session.track_id(1).unwrap();
     let mut renderer = Renderer::prepare(session.document(), 44100).unwrap();
-    let meters = InstrumentMeters::observe(&mut renderer, stamp(&session))
+    let meters = DeviceMeters::observe(&mut renderer, stamp(&session))
         .unwrap()
         .unwrap();
     let (mut control, mut audio) = ndms_realtime::connect(renderer, stamp(&session));
@@ -353,7 +659,7 @@ pub struct Playback {
     hybrid_observer: Option<(GraphStamp, HybridObserver)>,
     track_peaks: Option<(GraphStamp, Arc<ndms_engine::MixerPeaks>)>,
     remote_levels: Vec<[f32; 2]>,
-    instrument_meters: Option<InstrumentMeters>,
+    device_meters: Option<DeviceMeters>,
     cv_monitors: Option<cv_monitors::CvMonitors>,
     mixer_reader: Option<(GraphStamp, MixerMeterReader)>,
     mixer_visible: bool,
@@ -388,6 +694,7 @@ pub struct Playback {
     graph_target: Option<GraphStamp>,
     render_extent: Option<(GraphStamp, u64)>,
     studio_requests: HashMap<SessionRequestId, Option<StudioRequest>>,
+    pub(crate) superseded_strata: Option<SessionRequestId>,
     scene_snapshot: Option<scene_capture::Pending>,
     device_action: Option<device_actions::Pending>,
     slots: BTreeMap<usize, SlotState>,
@@ -395,6 +702,7 @@ pub struct Playback {
 }
 
 enum StudioRequest {
+    Strata,
     Local(StudioPlayback),
     Mcp(Box<ndms_mcp::HostRequest>),
 }
@@ -1049,7 +1357,7 @@ impl Playback {
         let prepared = negotiation.and_then(|negotiation| {
             let mut renderer =
                 Renderer::prepare(document.as_ref(), negotiation.config().sample_rate)?;
-            let instruments = InstrumentMeters::observe(&mut renderer, target)?;
+            let device_meters = DeviceMeters::observe(&mut renderer, target)?;
             let peaks = renderer.observe_track_peaks();
             let meters = renderer.observe_mixer_levels()?;
             let stereo = renderer
@@ -1061,12 +1369,12 @@ impl Playback {
                 peaks,
                 meters,
                 stereo,
-                instruments,
+                device_meters,
                 cv,
             ))
         });
         let connected = prepared.and_then(
-            |(negotiation, renderer, peaks, meters, stereo, instruments, cv)| {
+            |(negotiation, renderer, peaks, meters, stereo, device_meters, cv)| {
                 if let Some(output) = &mut self.output {
                     output.reconnect_prepared_with_stereo(
                         negotiation,
@@ -1081,10 +1389,10 @@ impl Playback {
                         master.clone(),
                     )?);
                 }
-                Ok((peaks, meters, stereo, instruments, cv))
+                Ok((peaks, meters, stereo, device_meters, cv))
             },
         );
-        let (peaks, meters, stereo, instruments, cv) = match connected {
+        let (peaks, meters, stereo, device_meters, cv) = match connected {
             Ok(readback) => readback,
             Err(error) => {
                 if self
@@ -1103,7 +1411,7 @@ impl Playback {
         self.install_stream_state(target, route, Vec::new());
         self.track_peaks = Some((target, peaks));
         self.mixer_reader = Some((target, meters));
-        self.instrument_meters = instruments;
+        self.device_meters = device_meters;
         self.cv_monitors = cv;
         self.stereo_master = Some(master);
         self.stereo = Some((target, stereo));
@@ -1456,7 +1764,7 @@ impl Playback {
         self.track_peaks = None;
         self.remote_levels.clear();
         self.mixer_reader = None;
-        self.instrument_meters = None;
+        self.device_meters = None;
         self.cv_monitors = None;
         self.stereo = None;
         self.stereo_master = None;
@@ -1501,7 +1809,7 @@ impl Playback {
         for stamp in [
             self.snapshot.as_mut().map(|v| &mut v.stamp),
             self.cv_monitors.as_mut().map(|v| &mut v.graph),
-            self.instrument_meters.as_mut().map(|v| &mut v.graph),
+            self.device_meters.as_mut().map(|v| &mut v.graph),
             self.hybrid_observer.as_mut().map(|v| &mut v.0),
             self.track_peaks.as_mut().map(|v| &mut v.0),
             self.mixer_reader.as_mut().map(|v| &mut v.0),
@@ -1686,7 +1994,7 @@ impl Playback {
         }
         let hybrid_observer = observer.map(|observer| (target, observer));
         let track_peaks = Some((target, renderer.observe_track_peaks()));
-        let instrument_meters = match InstrumentMeters::observe(&mut renderer, target) {
+        let mut device_meters = match DeviceMeters::observe(&mut renderer, target) {
             Ok(meters) => meters,
             Err(error) => {
                 self.setup_failed(error.to_string());
@@ -1723,6 +2031,16 @@ impl Playback {
                 if let Some(output) = &mut self.output {
                     let control = output.control();
                     control.reclaim();
+                    // continue_gate_audio moves the live inserts, including their observers.
+                    if matches!(
+                        change,
+                        GraphChange::SessionGates | GraphChange::SessionSlotLength(_)
+                    ) && let (Some(next), Some(old)) = (&mut device_meters, &self.device_meters)
+                        && next.graph.generation == old.graph.generation
+                        && next.rate == old.rate
+                    {
+                        next.effects = Arc::clone(&old.effects);
+                    }
                     let result = match change {
                         GraphChange::Routing | GraphChange::PreserveRender => {
                             control.publish_routing_edit(target, renderer)
@@ -1750,7 +2068,7 @@ impl Playback {
                             self.hybrid_observer = hybrid_observer;
                             self.track_peaks = track_peaks;
                             self.mixer_reader = mixer_reader;
-                            self.instrument_meters = instrument_meters;
+                            self.device_meters = device_meters;
                             self.cv_monitors = cv_monitors;
                             self.stereo = stereo;
                             self.unpublished_non_routing_edit = false;
@@ -1794,7 +2112,7 @@ impl Playback {
                         self.hybrid_observer = hybrid_observer;
                         self.track_peaks = track_peaks;
                         self.mixer_reader = mixer_reader;
-                        self.instrument_meters = instrument_meters;
+                        self.device_meters = device_meters;
                         self.cv_monitors = cv_monitors;
                         self.stereo = stereo;
                         self.stereo_master = Some(master);
@@ -1934,7 +2252,7 @@ impl Playback {
         if let Some(action) = &self.device_action {
             action.cancel_if_stale(output.control(), session);
         }
-        let (start, launches) = poll_studio(
+        let (start, launches, superseded_strata) = poll_studio(
             output.control(),
             session,
             &mut self.studio_requests,
@@ -1943,6 +2261,7 @@ impl Playback {
             &mut self.slots,
             &mut self.error,
         );
+        self.superseded_strata = superseded_strata;
         for launch in launches {
             on_launch(launch);
         }
@@ -2189,9 +2508,9 @@ impl Playback {
             .active(session, self.snapshot?, tempo.bpm_at(self.beat))
     }
 
-    pub(crate) fn instrument_meters(&self, session: &ProjectSession) -> Option<InstrumentMeters> {
+    pub(crate) fn device_meters(&self, session: &ProjectSession) -> Option<DeviceMeters> {
         if self.studio_ready(session) && !self.output.as_ref()?.status().needs_reconnect {
-            self.instrument_meters.clone()
+            self.device_meters.clone()
         } else {
             None
         }
@@ -2648,7 +2967,8 @@ fn poll_studio(
     scene_snapshot: &mut Option<scene_capture::Pending>,
     slots: &mut BTreeMap<usize, SlotState>,
     error: &mut Option<String>,
-) -> (bool, Vec<StudioPlayback>) {
+) -> (bool, Vec<StudioPlayback>, Option<SessionRequestId>) {
+    let mut superseded_strata = None;
     let mut launches = Vec::new();
     while let Some(receipt) = control.poll_session_receipt() {
         if device_actions::Pending::finish_if_matched(device_action, session, receipt) {
@@ -2662,6 +2982,12 @@ fn poll_studio(
         let origin = requests.remove(&receipt.id);
         let requested = origin.is_some();
         match origin.flatten() {
+            Some(StudioRequest::Strata)
+                if matches!(receipt.outcome, SessionOutcome::Superseded) =>
+            {
+                superseded_strata = Some(receipt.id);
+                continue;
+            }
             Some(StudioRequest::Mcp(request)) => {
                 mcp::acknowledge(*request, session, receipt.outcome)
             }
@@ -2724,6 +3050,12 @@ fn poll_studio(
                 slots.remove(&track);
             }
             SessionOutcome::ReturnedToArrangement => slots.clear(),
+            SessionOutcome::DeviceAction {
+                result: ndms_engine::BuiltinDeviceOutcome::Unsupported,
+                ..
+            } if requested => {
+                *error = Some("The prepared device could not perform this action.".into());
+            }
             SessionOutcome::Rejected(reason) if requested => *error = Some(reason.to_string()),
             SessionOutcome::Stale | SessionOutcome::Superseded | SessionOutcome::Closed
                 if requested =>
@@ -2734,7 +3066,11 @@ fn poll_studio(
             _ => {}
         }
     }
-    (control.play_after_group_launch(stamp(session)), launches)
+    (
+        control.play_after_group_launch(stamp(session)),
+        launches,
+        superseded_strata,
+    )
 }
 
 fn request_slot_state(

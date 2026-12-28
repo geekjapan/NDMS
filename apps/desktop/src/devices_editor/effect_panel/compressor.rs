@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Compressor views follow Nota CompViews at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use eframe::egui::{self, Shape, Stroke, Ui};
+
+use super::{Panel, fraction, frequency, tabs};
+use crate::devices_editor::filter_graph::spectrum_bands;
+use crate::theme::{AMBER, GRID, INK, LINE, SOLO};
+
+const HEADER: usize = 14;
+const HISTORY: usize = 2048;
+const KEY: usize = HEADER + 2 * HISTORY;
+
+pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
+    match tabs(ui, &["Curve", "Motion", "Sidechain"]) {
+        1 => motion(ui, panel),
+        2 => key(ui, panel),
+        _ => curve(ui, panel),
+    }
+    if let Some(db) = panel.scope.get(4) {
+        ui.label(format!("Reduction {db:.1} dB"));
+    }
+}
+
+fn reduction(input: f64, threshold: f64, ratio: f64, knee: f64, range: f64) -> f64 {
+    let over = input - threshold;
+    let slope = 1.0 - ratio.max(1.0).recip();
+    let level = if knee > 0.01 && over.abs() < knee * 0.5 {
+        (over + knee * 0.5).powi(2) / (2.0 * knee)
+    } else {
+        over.max(0.0)
+    };
+    (level * slope).min(range)
+}
+
+fn curve(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let Some(plot) = panel.plot(
+        ui,
+        116.0,
+        "Drag ↔ threshold · ↕ ratio · double-click to reset",
+    ) else {
+        return;
+    };
+    let rect = plot.rect.shrink(4.0);
+    let mut threshold = panel.value(0);
+    let mut ratio = panel.value(1);
+    if let Some(g) = plot.gesture {
+        let delta = g.at - g.start;
+        threshold = panel.edit(g, 0, threshold + 60.0 * f64::from(delta.x / rect.width()));
+        ratio = panel.edit(g, 1, ratio * (-f64::from(delta.y) / 40.0).exp2());
+    }
+    let (knee, range) = (panel.value(5), panel.value(11));
+    let point = |db: f64| {
+        let out = db - reduction(db, threshold, ratio, knee, range);
+        egui::pos2(
+            rect.right() + (db / 60.0) as f32 * rect.width(),
+            rect.top() - (out / 60.0) as f32 * rect.height(),
+        )
+    };
+    let p = ui.painter().with_clip_rect(plot.rect);
+    for i in 1..4 {
+        let t = i as f32 * 0.25;
+        p.vline(
+            egui::lerp(rect.x_range(), t),
+            rect.y_range(),
+            Stroke::new(1.0, GRID),
+        );
+        p.hline(
+            rect.x_range(),
+            egui::lerp(rect.y_range(), t),
+            Stroke::new(1.0, GRID),
+        );
+    }
+    p.line_segment(
+        [rect.left_bottom(), rect.right_top()],
+        Stroke::new(1.0, LINE),
+    );
+    p.vline(point(threshold).x, rect.y_range(), Stroke::new(1.0, AMBER));
+    p.add(Shape::line(
+        (0..=80).map(|i| point(i as f64 * 0.75 - 60.0)).collect(),
+        Stroke::new(1.8, SOLO),
+    ));
+    p.circle_filled(point(threshold), 4.0, AMBER);
+    if let Some(&peak) = panel.scope.get(5).filter(|&&peak| peak > 0.001) {
+        p.circle_filled(point(20.0 * f64::from(peak.min(1.0)).log10()), 2.5, INK);
+    }
+    ui.label(format!(
+        "{threshold:.1} dB · {ratio:.1}∶1 · knee {knee:.1} dB"
+    ));
+}
+
+fn motion(ui: &mut Ui, panel: &Panel<'_>) {
+    let Some(history) = panel.scope.get(HEADER..KEY) else {
+        ui.label("No live envelope");
+        return;
+    };
+    let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 108.0));
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let p = ui.painter().with_clip_rect(rect);
+    let (input, reduction) = history.split_at(HISTORY);
+    let scale = reduction.iter().copied().fold(6.0, f32::max);
+    let points = |data: &[f32], factor: f32| {
+        data.iter()
+            .enumerate()
+            .map(|(i, &sample)| {
+                let x = i as f32 / (HISTORY - 1) as f32;
+                egui::pos2(
+                    egui::lerp(rect.x_range(), x),
+                    egui::lerp(rect.y_range(), (sample / factor).clamp(0.0, 1.0)),
+                )
+            })
+            .collect()
+    };
+    p.add(Shape::line(points(input, -60.0), Stroke::new(1.3, SOLO)));
+    p.hline(
+        rect.x_range(),
+        egui::lerp(rect.y_range(), panel.value(0) as f32 / -60.0),
+        Stroke::new(1.0, LINE),
+    );
+    p.add(Shape::line(
+        points(reduction, scale),
+        Stroke::new(1.5, AMBER),
+    ));
+    ui.label(format!(
+        "{:.3} s · Attack {:.1} ms · Release {:.0} ms",
+        HISTORY as f64 * (panel.rate * 0.001).floor().max(1.0) / panel.rate,
+        panel.scope[6],
+        panel.scope[7]
+    ));
+}
+
+fn key(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let Some(plot) = panel.plot(
+        ui,
+        116.0,
+        "Drag the closest cutoff · ↕ Q · double-click to reset cutoff",
+    ) else {
+        return;
+    };
+    let rect = plot.rect;
+    let x = |hz| egui::lerp(rect.x_range(), fraction(hz) as f32);
+    let y = |db: f64| egui::lerp(rect.y_range(), (-db / 90.0).clamp(0.0, 1.0) as f32);
+    let mut cutoffs = [panel.value(13), panel.value(14)];
+    let mut q = panel.value(18);
+    if let Some(g) = plot.gesture {
+        let near =
+            usize::from((g.start.x - x(cutoffs[1])).abs() < (g.start.x - x(cutoffs[0])).abs());
+        let hz = frequency(f64::from((g.at.x - rect.left()) / rect.width()));
+        cutoffs[near] = panel.edit(g, 13 + near, hz);
+        let dy = g.start.y - g.at.y;
+        if !g.reset && dy.abs() > 3.0 {
+            q = panel.edit(g, 18, q * (f64::from(dy) / 50.0).exp2());
+        }
+    }
+    let p = ui.painter().with_clip_rect(rect);
+    if let Some(bands) = panel
+        .scope
+        .get(KEY..)
+        .and_then(|key| spectrum_bands(panel.rate, key, frequency))
+    {
+        p.add(Shape::line(
+            bands
+                .iter()
+                .enumerate()
+                .map(|(i, &db)| {
+                    egui::pos2(
+                        egui::lerp(rect.x_range(), (i as f32 + 0.5) / bands.len() as f32),
+                        y(db.into()),
+                    )
+                })
+                .collect(),
+            Stroke::new(1.3, SOLO),
+        ));
+    }
+    let [hp, lp] = cutoffs;
+    let response = (0..=96)
+        .map(|i| {
+            let t = i as f64 / 96.0;
+            let hz = frequency(t);
+            let gain = |r: f64| (1.0 - r * r).hypot(r / q).recip();
+            let high = if hp > 20.5 { gain(hp / hz) } else { 1.0 };
+            let low = if lp < 19999.0 { gain(hz / lp) } else { 1.0 };
+            egui::pos2(
+                egui::lerp(rect.x_range(), t as f32),
+                y(20.0 * (high * low).max(1e-6).log10() - 6.0),
+            )
+        })
+        .collect();
+    p.add(Shape::line(response, Stroke::new(1.5, AMBER)));
+    for cutoff in cutoffs {
+        p.vline(x(cutoff), rect.y_range(), Stroke::new(1.0, AMBER));
+        p.circle_filled(egui::pos2(x(cutoff), y(-9.0)), 4.0, AMBER);
+    }
+    ui.label(format!("HP {hp:.0} · LP {lp:.0} Hz · Q {q:.2}"));
+}
+
+#[test]
+fn transfer_preserves_unity_soft_knee_and_limited_reduction() {
+    assert_eq!(reduction(-36.0, -18.0, 4.0, 6.0, 48.0), 0.0);
+    assert_eq!(reduction(-18.0, -18.0, 4.0, 6.0, 48.0), 0.5625);
+    assert_eq!(reduction(-6.0, -18.0, 4.0, 0.0, 48.0), 9.0);
+    assert_eq!(reduction(-6.0, -18.0, 4.0, 6.0, 5.0), 5.0);
+    assert_eq!(reduction(-6.0, -18.0, 1.0, 6.0, 48.0), 0.0);
+}

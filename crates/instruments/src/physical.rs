@@ -319,6 +319,31 @@ impl Body {
     }
 }
 
+/// The tuned frequency ratio, struck amplitude, and ring time (seconds) of each partial.
+/// Bank settings are normalized and ordered as type, decay, material, brightness,
+/// inharmonicity, ratio, hit position, and tune.
+pub fn physical_partials(values: [f32; 8]) -> [[f32; 3]; MODES] {
+    let body = Body::new(values);
+    std::array::from_fn(|i| {
+        [
+            (body.ratios[i] * body.tuning) as f32,
+            body.amplitude[i] as f32,
+            body.ring[i] as f32,
+        ]
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn physical_partials_follow_the_tuned_modal_body() {
+    let [fundamental, second, ..] = physical_partials([0.2, 0.5, 1.0, 1.0, 0.5, 0.5, 0.5, 0.75]);
+    assert!((fundamental[0] - 2.0).abs() < 1e-6);
+    assert!((second[0] - 8.12736).abs() < 1e-5);
+    assert!((fundamental[1] - 1.0).abs() < 1e-6);
+    assert!((second[1] - 0.3).abs() < 1e-6);
+    assert!((second[2] - 0.38183767).abs() < 1e-6);
+}
+
 impl Bank {
     fn retune(&mut self, pitch: f64, damping: f64) {
         let limit = std::f64::consts::PI * 0.98;

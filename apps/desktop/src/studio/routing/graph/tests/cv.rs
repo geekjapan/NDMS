@@ -146,3 +146,114 @@ fn labelled_math_and_scope_cv_ports_reject_foreign_sources_and_cycles() {
             .is_empty()
     );
 }
+
+#[test]
+fn parameter_output_drag_picks_both_live_endpoints_before_creating_a_route() {
+    let mut session = ProjectSession::new(project(json!([
+        {"type":0,"name":"Source","devices":[
+            {"name":"Sending Gain","builtinKind":4,"params":[-3.0,0.0]}
+        ],"modulators":[{"id":1,"kind":5}]},
+        {"type":0,"name":"Target","devices":[
+            {"name":"Receiving Gain","builtinKind":4,"params":[-12.0,0.0]}
+        ]}
+    ])));
+    let original = session.document().manifest().clone();
+    let mut graph = Surface::new(&session);
+    let source = "Sending Gain · CV out";
+    let target = "Receiving Gain · CV parameter input";
+
+    assert!(graph.patch(&session, source, "Math 1 · CV A in").is_empty());
+    assert!(
+        !graph
+            .tree
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Filter parameters"))
+    );
+
+    assert!(graph.patch(&session, source, target).is_empty());
+    graph.frame(&session, vec![]);
+    assert!(graph.click(&session, "Gain").commands.is_empty());
+    graph.frame(&session, vec![]);
+    graph.node("CV target parameter");
+    let escape = egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    assert!(graph.frame(&session, vec![escape]).commands.is_empty());
+    graph.frame(&session, vec![]);
+    assert!(
+        !graph
+            .tree
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Filter parameters"))
+    );
+    assert_eq!(session.document().manifest(), &original);
+
+    assert!(graph.patch(&session, source, target).is_empty());
+    graph.frame(&session, vec![]);
+    assert!(graph.click(&session, "Gain").commands.is_empty());
+    graph.frame(&session, vec![]);
+    let stale_choice = graph.node("Gain").0;
+    let track = session.track_id(1).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[ndms_session::Command::RenameTrack {
+                track,
+                name: "Updated".into(),
+            }],
+        )
+        .unwrap();
+    assert!(
+        graph
+            .frame(
+                &session,
+                vec![egui::Event::AccessKitActionRequest(
+                    egui::accesskit::ActionRequest {
+                        action: egui::accesskit::Action::Click,
+                        target: stale_choice,
+                        data: None,
+                    }
+                )]
+            )
+            .commands
+            .is_empty()
+    );
+    graph.frame(&session, vec![]);
+    let before_route = session.document().manifest().clone();
+
+    assert!(graph.patch(&session, source, target).is_empty());
+    graph.frame(&session, vec![]);
+    assert!(graph.click(&session, "Gain").commands.is_empty());
+    graph.frame(&session, vec![]);
+    let edit = graph.click(&session, "Gain");
+    assert_eq!(edit.commands.len(), 1);
+    session.apply(session.stamp(), &edit.commands).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["cvLinks"],
+        json!([
+            {"sourceKind":1,"sourceDevice":0,"sourceParam":0,"targetTrack":1,"device":0,"param":0,"base":-12.0}
+        ])
+    );
+    let mut renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+    renderer.process(&mut [[0.0; 2]; 128]);
+    assert_eq!(
+        renderer.cv_audio_parameter(
+            ndms_engine::EffectId {
+                node: ndms_engine::NodeId::Track(1),
+                slot: Some(0),
+            },
+            None,
+            0,
+        ),
+        Some(9.0)
+    );
+
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before_route);
+}

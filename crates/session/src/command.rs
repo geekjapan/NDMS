@@ -364,6 +364,12 @@ pub enum Command {
         sample: InstrumentSample,
     },
     #[serde(skip)]
+    EditAuroraWavetable {
+        device: DeviceId,
+        osc: usize,
+        edit: ndms_instruments::aurora_authoring::TableEdit,
+    },
+    #[serde(skip)]
     EditPatternRows {
         track: TrackId,
         edit: crate::PatternRowEdit,
@@ -961,6 +967,14 @@ pub enum Command {
         index: usize,
         value: f64,
     },
+    /// Replace a single native EQ label while preserving the authoritative NEQ1 state.
+    #[serde(skip)]
+    SetEqBandLabel {
+        device: DeviceId,
+        band: usize,
+        expected: String,
+        label: String,
+    },
     SetCustomDeviceSource {
         device: DeviceId,
         source: String,
@@ -1021,6 +1035,11 @@ pub enum Command {
     SetSamplerSample {
         device: DeviceId,
         sample: String,
+    },
+    #[serde(skip)]
+    SetSamplerProgram {
+        device: DeviceId,
+        program: ndms_instruments::SamplerProgram,
     },
     SetAutomationPoint {
         target: AutomationTarget,

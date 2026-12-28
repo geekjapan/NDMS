@@ -242,29 +242,39 @@ pub(super) fn apply_operation(
             links::duplicate_child(manifest, owner, host, *chain, midi, *slot, *index, count)?;
         }
         RackEdit::SetDeviceParameter {
-            chain,
-            kind,
-            slot,
-            index,
-            value,
+            chain, kind, slot, ..
+        }
+        | RackEdit::SetDeviceParameters {
+            chain, kind, slot, ..
         } => {
-            let branch = state
-                .chains
-                .get_mut(*chain)
-                .ok_or(SessionError::InvalidEdit("unknown rack chain"))?;
-            let child = match kind {
-                DeviceKind::Audio => branch.effects.get_mut(*slot),
-                DeviceKind::Midi => branch.midi.get_mut(*slot),
-                DeviceKind::Instrument if *slot == 0 => Some(&mut branch.instrument),
-                DeviceKind::Instrument => None,
-            }
-            .ok_or(SessionError::InvalidEdit("unknown rack child"))?;
-            if !set_parameter(child, *kind, *index, *value)? {
-                return Ok(false);
-            }
-            if *kind == DeviceKind::Audio
+            let child = child_at(state, *chain, *kind, *slot)?;
+            let (changed, trigger) = match operation {
+                RackEdit::SetDeviceParameter { index, value, .. } => (
+                    set_parameter(child, *kind, *index, *value)?,
+                    matches!(*index, 16 | 24),
+                ),
+                RackEdit::SetDeviceParameters { values, .. } => {
+                    let mut seen = [false; 4096];
+                    let mut changed = false;
+                    for &(index, value) in values {
+                        if seen
+                            .get_mut(index)
+                            .is_none_or(|seen| std::mem::replace(seen, true))
+                        {
+                            return Err(SessionError::InvalidEdit(
+                                "invalid rack child parameter batch",
+                            ));
+                        }
+                        changed |= set_parameter(child, *kind, index, f64::from(value))?;
+                    }
+                    (changed, seen[16] || seen[24])
+                }
+                _ => unreachable!(),
+            };
+            if changed
+                && trigger
+                && *kind == DeviceKind::Audio
                 && child.kind == 19
-                && matches!(*index, 16 | 24)
                 && !DeviceKind::builtin_sidechain_part(child.kind, |index| {
                     child.params.get(index).copied()
                 })
@@ -282,6 +292,7 @@ pub(super) fn apply_operation(
                     "MIDI sidechain keys require a whole track",
                 ));
             }
+            return Ok(changed);
         }
         _ => unreachable!(),
     }
@@ -320,6 +331,25 @@ fn is_midi_insert(kind: DeviceKind) -> Result<bool, SessionError> {
             "rack instrument has a single fixed slot",
         )),
     }
+}
+
+fn child_at(
+    state: &mut RackState,
+    chain: usize,
+    kind: DeviceKind,
+    slot: usize,
+) -> Result<&mut Child, SessionError> {
+    let chain = state
+        .chains
+        .get_mut(chain)
+        .ok_or(SessionError::InvalidEdit("unknown rack chain"))?;
+    match kind {
+        DeviceKind::Audio => chain.effects.get_mut(slot),
+        DeviceKind::Midi => chain.midi.get_mut(slot),
+        DeviceKind::Instrument if slot == 0 => Some(&mut chain.instrument),
+        DeviceKind::Instrument => None,
+    }
+    .ok_or(SessionError::InvalidEdit("unknown rack child"))
 }
 
 fn set_parameter(

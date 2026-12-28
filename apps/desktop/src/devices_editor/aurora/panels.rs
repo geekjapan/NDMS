@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use eframe::egui::{self, ComboBox, Grid, ScrollArea, Sense, Stroke, Ui, Vec2, pos2};
+
+use super::{Chain, Controls, theme};
+use crate::mixer;
+
+const SHAPES: &[&str] = &["Sine", "Triangle", "Square", "Sample & hold"];
+const SYNC: &[&str] = &["Free", "1 bar", "1/2", "1/4", "1/8", "1/16", "1/32", "1/64"];
+const SOURCES: &[&str] = &[
+    "Env 1",
+    "Env 2",
+    "LFO 1",
+    "LFO 2",
+    "Velocity",
+    "Key",
+    "Mod wheel",
+    "Random",
+];
+const MOTION: &[&str] = &[
+    "Pitch",
+    "Osc 2 pitch",
+    "Position",
+    "Cutoff",
+    "Resonance",
+    "Level",
+    "Pan",
+];
+const MACRO_TARGETS: &[&str] = &[
+    "Pitch",
+    "Warp",
+    "Osc 2 pitch",
+    "Osc 2 level",
+    "Position",
+    "Sub level",
+    "Cutoff",
+    "Resonance",
+    "Unison",
+    "Level",
+    "Drive",
+    "Pan",
+];
+
+fn row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    // Nested labelled controls need their own line in the narrow dock.
+    if ui.available_width() < 440.0 {
+        add(ui);
+    } else {
+        ui.horizontal_wrapped(add);
+    }
+}
+
+pub(super) fn sub_and_unison(ui: &mut Ui, controls: &mut Controls<'_>) {
+    ui.separator();
+    row(ui, |ui| {
+        controls.choice(
+            ui,
+            "subwave",
+            "Sub waveform",
+            &["Sine", "Square", "Triangle"],
+        );
+        controls.number(ui, "sublevel", "Sub level");
+        controls.scaled(ui, "suboct", "Sub octave", -3.0, 1.0, "");
+    });
+    row(ui, |ui| {
+        controls.scaled(ui, "unison", "Unison voices", 1.0, 7.0, "");
+        controls.scaled(ui, "unidetune", "Unison detune", 0.0, 50.0, "¢");
+        controls.number(ui, "unispread", "Unison spread");
+    });
+}
+
+pub(super) fn filters(ui: &mut Ui, controls: &mut Controls<'_>) {
+    for (index, [freq, reso]) in [["cutoff", "resonance"], ["fil2freq", "fil2reso"]]
+        .into_iter()
+        .enumerate()
+    {
+        let prefix = if index == 0 { "fil1" } else { "fil2" };
+        ui.collapsing(format!("Filter {} controls", index + 1), |ui| {
+            controls.choice(
+                ui,
+                &format!("{prefix}type"),
+                "Type",
+                &["LP", "HP", "BP", "Notch", "Morph"],
+            );
+            controls.choice(ui, &format!("{prefix}slope"), "Slope", &["12 dB", "24 dB"]);
+            controls.number(ui, freq, "Cutoff");
+            controls.number(ui, reso, "Resonance");
+            for (id, title) in [("env", "Envelope"), ("lfo", "LFO"), ("key", "Key tracking")] {
+                controls.scaled(ui, &format!("{prefix}{id}"), title, -100.0, 100.0, "%");
+            }
+        });
+    }
+    row(ui, |ui| {
+        for (id, title) in [
+            ("routeosc1", "Oscillator 1"),
+            ("routeosc2", "Oscillator 2"),
+            ("routesub", "Sub"),
+        ] {
+            controls.choice(ui, id, title, &["Filter 1", "Filter 2", "Both", "Dry"]);
+        }
+        controls.choice(ui, "filseries", "Filter routing", &["Parallel", "Series"]);
+    });
+}
+
+pub(super) fn envelopes(ui: &mut Ui, controls: &mut Controls<'_>) {
+    for (index, prefix) in ["", "env2"].into_iter().enumerate() {
+        ui.collapsing(format!("Envelope {} controls", index + 1), |ui| {
+            for (id, title) in [
+                ("attack", "Attack"),
+                ("decay", "Decay"),
+                ("sustain", "Sustain"),
+                ("release", "Release"),
+                ("dcurve", "Decay curve"),
+                ("rcurve", "Release curve"),
+            ] {
+                controls.number(ui, &format!("{prefix}{id}"), title);
+            }
+            let exp = if index == 0 { "envexp" } else { "env2exp" };
+            controls.toggle(ui, exp, "Exponential");
+        });
+    }
+}
+
+pub(super) fn lfos(ui: &mut Ui, chain: Chain<'_>, controls: &mut Controls<'_>) {
+    let selection = ui.id().with("lfo");
+    let mut selected = ui.data(|data| data.get_temp::<usize>(selection).unwrap_or_default());
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut selected, 0, "LFO 1");
+        ui.selectable_value(&mut selected, 1, "LFO 2");
+    });
+    ui.data_mut(|data| data.insert_temp(selection, selected));
+    let mut samples = [0.0; 128];
+    let document = chain.session.document();
+    let params: Vec<_> = controls
+        .params
+        .iter()
+        .flat_map(|parameter| (parameter.value() as f32).to_le_bytes())
+        .collect();
+    let count = ndms_instruments::instrument_lfo_preview(
+        document,
+        controls.card.value,
+        Some(&params),
+        [0, 0, selected],
+        None,
+        &mut samples,
+    )
+    .map_or(0, |(count, _)| count);
+    if count > 1 {
+        let (rect, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 62.0), Sense::hover());
+        ui.painter()
+            .rect_filled(rect, 3.0, theme::color(theme::WELL));
+        let points = samples[..count]
+            .iter()
+            .enumerate()
+            .map(|(index, sample)| {
+                pos2(
+                    rect.left() + rect.width() * index as f32 / (count - 1) as f32,
+                    rect.center().y - rect.height() * 0.4 * sample,
+                )
+            })
+            .collect();
+        ui.painter().add(egui::Shape::line(
+            points,
+            Stroke::new(1.5, theme::color(theme::SELECTED)),
+        ));
+    }
+    row(ui, |ui| {
+        let prefix = if selected == 0 { "lfo1" } else { "lfo2" };
+        controls.choice(ui, &format!("{prefix}shape"), "Shape", SHAPES);
+        controls.choice(ui, &format!("{prefix}sync"), "Sync", SYNC);
+        controls.number(ui, &format!("{prefix}rate"), "Rate");
+        controls.number(ui, &format!("{prefix}depth"), "Depth");
+    });
+    let destinations = MOTION
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| {
+            (controls.value(&format!("mtx{}_{index}", selected + 2)) - 0.5).abs() > 1e-7
+        })
+        .map(|(_, name)| *name)
+        .collect::<Vec<_>>();
+    if !destinations.is_empty() {
+        ui.label(theme::secondary(destinations.join(" · ")));
+    }
+}
+
+pub(super) fn matrix(ui: &mut Ui, controls: &mut Controls<'_>) {
+    if ui.button("Clear all routes").clicked() {
+        for source in 0..SOURCES.len() {
+            for destination in 0..MOTION.len() {
+                controls.set(&format!("mtx{source}_{destination}"), 0.5);
+            }
+        }
+    }
+    ScrollArea::horizontal()
+        .id_salt("aurora-matrix")
+        .show(ui, |ui| {
+            Grid::new("routes").striped(true).show(ui, |ui| {
+                ui.label("Source");
+                for name in MOTION {
+                    ui.label(*name);
+                }
+                ui.end_row();
+                for (source, name) in SOURCES.iter().enumerate() {
+                    ui.label(*name);
+                    for (destination, target) in MOTION.iter().enumerate() {
+                        let id = format!("mtx{source}_{destination}");
+                        let value = controls.value(&id) * 200.0 - 100.0;
+                        ui.push_id((source, destination), |ui| {
+                            if let Some(next) = mixer::number(
+                                ui,
+                                value,
+                                -100.0..=100.0,
+                                1.0,
+                                0,
+                                &format!("{name} to {target}"),
+                            ) {
+                                controls.set(&id, (next + 100.0) / 200.0);
+                            }
+                        });
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+}
+
+pub(super) fn effects(ui: &mut Ui, controls: &mut Controls<'_>) {
+    row(ui, |ui| {
+        controls.toggle(ui, "fxdriveon", "Drive");
+        controls.choice(ui, "fxdrivemode", "Drive mode", &["Tube", "Tape", "Fold"]);
+        controls.number(ui, "fxdrive", "Drive amount");
+        controls.number(ui, "fxtone", "Tone");
+    });
+    row(ui, |ui| {
+        controls.toggle(ui, "fxchoruson", "Chorus");
+        controls.choice(ui, "fxchorusvoices", "Chorus voices", &["1×", "2×", "4×"]);
+        controls.number(ui, "fxchorus", "Chorus amount");
+        controls.number(ui, "fxchorusrate", "Rate");
+    });
+    row(ui, |ui| {
+        controls.toggle(ui, "fxreverbon", "Reverb");
+        controls.choice(
+            ui,
+            "fxreverbmode",
+            "Reverb mode",
+            &["Room", "Hall", "Plate"],
+        );
+        controls.number(ui, "fxreverb", "Reverb amount");
+        controls.number(ui, "fxreverbsize", "Size");
+    });
+}
+
+pub(super) fn global(ui: &mut Ui, show_macros: bool, controls: &mut Controls<'_>) {
+    ui.separator();
+    row(ui, |ui| {
+        controls.scaled(ui, "bend", "Pitch wheel", -100.0, 100.0, "%");
+        controls.number(ui, "modwheel", "Mod wheel");
+    });
+    ui.collapsing("Global", |ui| {
+        controls.choice(ui, "mono", "Voices", &["Poly", "Mono"]);
+        let stops = [(1.0 / 11.0, "±2"), (4.0 / 11.0, "±5"), (1.0, "±12")];
+        row(ui, |ui| {
+            ui.label("Pitch-bend range");
+            let value = controls.value("bendrange");
+            let label = format!("±{}", (1.0 + 11.0 * value).round() as u8);
+            ComboBox::from_id_salt("bend-range")
+                .selected_text(label)
+                .show_ui(ui, |ui| {
+                    for (stop, label) in stops {
+                        if ui
+                            .selectable_label((value - stop).abs() < 1e-7, label)
+                            .clicked()
+                        {
+                            controls.set("bendrange", stop);
+                            ui.close();
+                        }
+                    }
+                });
+        });
+        controls.number(ui, "gain", "Volume");
+        controls.scaled(ui, "outpan", "Pan", -100.0, 100.0, "%");
+    });
+    egui::CollapsingHeader::new("Macros")
+        .id_salt(show_macros)
+        .default_open(show_macros)
+        .show(ui, |ui| {
+            let page_id = ui.id().with("macro-page");
+            let mut page = ui.data(|data| data.get_temp::<usize>(page_id).unwrap_or_default());
+            row(ui, |ui| {
+                for (index, label) in ["1–3", "4–6", "7–8"].into_iter().enumerate() {
+                    ui.selectable_value(&mut page, index, label);
+                }
+            });
+            ui.data_mut(|data| data.insert_temp(page_id, page));
+            for index in page * 3..((page + 1) * 3).min(8) {
+                let prefix = format!("mac{index}");
+                row(ui, |ui| {
+                    controls.number(ui, &format!("{prefix}val"), &format!("Macro {}", index + 1));
+                    controls.choice(ui, &format!("{prefix}dest"), "Target", MACRO_TARGETS);
+                    controls.scaled(ui, &format!("{prefix}amt"), "Amount", -100.0, 100.0, "%");
+                });
+            }
+        });
+}

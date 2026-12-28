@@ -404,9 +404,17 @@ fn notes_lilt_without_models_reports_gate_and_can_retake_bypassed_drift() {
         .platform_output
         .accesskit_update
         .unwrap();
-    assert!(output.nodes.iter().any(|(_, node)| {
-        [node.label(), node.value()].contains(&Some(ndms_analysis::lilt::MISSING_MODEL_IDENTITY))
-    }));
+    let reason = if ndms_analysis::lilt::decoder_pins().is_none() {
+        ndms_analysis::lilt::MISSING_MODEL_IDENTITY
+    } else {
+        "Choose a folder with the verified LILT models and ONNX Runtime in Audio analysis."
+    };
+    assert!(
+        output
+            .nodes
+            .iter()
+            .any(|(_, node)| { [node.label(), node.value()].contains(&Some(reason)) })
+    );
     assert!(roll.control("Generate LILT").1.is_empty());
     let commands = roll.control("Retake drift").1;
     let commands = await_lilt(&mut roll, commands);

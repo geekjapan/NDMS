@@ -183,12 +183,16 @@ impl Tuning {
         }
     }
 
-    fn target(&mut self, reference: f64, params: &[f32; 37], hop: f64) -> Option<f64> {
-        let (pitch, mask) = if self.held_pitch.is_some() || params[31] < 0.5 {
+    fn source(&self, latch: bool) -> (Option<u8>, u16) {
+        if self.held_pitch.is_some() || !latch {
             (self.held_pitch, self.held_mask)
         } else {
             (self.latched_pitch, self.latched_mask)
-        };
+        }
+    }
+
+    fn target(&mut self, reference: f64, params: &[f32; 37], hop: f64) -> Option<f64> {
+        let (pitch, mask) = self.source(params[31] >= 0.5);
         let target = if params[30] >= 0.5 {
             snap(reference, mask)
         } else {
@@ -475,6 +479,11 @@ impl Detector {
             meter.current[7] = (20.0 * rms.max(1e-6).log10()) as f32;
             meter.history[0][meter.cursor] = detected[0];
             meter.history[1][meter.cursor] = detected[2];
+            meter.history[2][meter.cursor] = if params[8] >= 0.75 {
+                self.tuning.target.unwrap_or(0.0) as f32
+            } else {
+                0.0
+            };
             meter.cursor = (meter.cursor + 1) % 384;
         }
         self.decisions[self.decisions_written % DECISIONS] = decision;
@@ -912,7 +921,10 @@ impl Processor for AutoShift {
             input_db,
         ] = meter.current;
         let key = &self.detector.key;
-        let mask = scale_mask(&self.params);
+        let tuning = &self.detector.tuning;
+        let midi = self.params[8] >= 0.75;
+        let (midi_note, midi_mask) = tuning.source(self.params[31] >= 0.5);
+        let scale = scale_mask(&self.params);
         let mut best = (-1.0_f32, 0.0_f32, -2.0_f32);
         let mut second = best;
         if key.total >= 0.4 {
@@ -938,7 +950,7 @@ impl Processor for AutoShift {
             .histogram
             .iter()
             .enumerate()
-            .filter(|(index, _)| mask & (1 << index) != 0)
+            .filter(|(index, _)| scale & (1 << index) != 0)
             .map(|(_, weight)| weight)
             .sum();
         output[..32].copy_from_slice(&[
@@ -953,7 +965,7 @@ impl Processor for AutoShift {
             self.rate as f32,
             0.0,
             self.latency as f32,
-            -1.0,
+            midi_note.filter(|_| midi).map_or(-1.0, f32::from),
             0.0,
             0.0,
             0.0,
@@ -972,12 +984,16 @@ impl Processor for AutoShift {
             key.total as f32,
             (384.0 * self.detector.hop as f64 / self.rate) as f32,
             384.0,
-            f32::from(mask),
+            f32::from(if midi { midi_mask } else { scale }),
             steps(self.params[0], 11) as f32,
             (self.synthesis.semitones / 12.0).exp2() as f32,
             input_db,
             16.0,
-            0.0,
+            f32::from(if tuning.held_pitch.is_some() {
+                tuning.held_mask
+            } else {
+                tuning.latched_mask
+            }),
         ]);
         for (out, value) in output[32..44].iter_mut().zip(key.histogram) {
             *out = if max > 0.0 { (value / max) as f32 } else { 0.0 };
@@ -1115,6 +1131,55 @@ mod tests {
         let actual = audio[1507][0];
         let expected = 0.011_465_328;
         assert!((actual - expected).abs() <= 1e-6, "{actual} vs {expected}");
+    }
+
+    #[test]
+    fn midi_scope_keeps_latched_target_history_until_latch_is_released() {
+        let mut params = DEFAULTS;
+        params[8] = 1.0;
+        params[32] = 1.0;
+        let mut effect = crate::Effect::prepare(
+            &serde_json::json!({"builtinKind": 10, "params": &params[..]}),
+            48_000,
+            1024,
+        )
+        .unwrap();
+        let observer = effect.enable_observation().unwrap();
+        let mut scope = [0.0; 1196];
+        for (pass, pitch) in [Some(71), None, None].into_iter().enumerate() {
+            if pass == 2 {
+                effect.set_parameter(31, 0.0);
+            }
+            effect.set_midi_key(MidiKey::Tuning {
+                pitch,
+                mask: pitch.map_or(0, |note| 1 << (note % 12)),
+            });
+            for block in 0..4 {
+                let start = (pass * 4 + block) * 1024;
+                let mut input: [Frame; 1024] = std::array::from_fn(|i| {
+                    let phase = std::f64::consts::TAU * 440.0 * (start + i) as f64 / 48_000.0;
+                    [(0.5 * phase.sin()) as f32; 2]
+                });
+                effect.process(
+                    &mut input,
+                    ProcessContext {
+                        start_frame: start as u64,
+                        beat: start as f64 / 24_000.0,
+                        bpm: 120.0,
+                        playing: true,
+                        beats_per_bar: 4.0,
+                        sidechain: None,
+                    },
+                );
+            }
+            assert_eq!(observer.read_scope(&mut scope), 1196);
+            assert!((scope[0] - 69.0).abs() < 0.1);
+            let expected = if pass < 2 { 71.0 } else { 0.0 };
+            assert_eq!(scope[1], expected);
+            assert_eq!(scope[11], if pass < 2 { 71.0 } else { -1.0 });
+            assert_eq!(scope[1195], expected);
+            assert_eq!(scope[26], if pass < 2 { 2048.0 } else { 0.0 });
+        }
     }
 
     #[test]

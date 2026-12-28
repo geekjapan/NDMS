@@ -385,7 +385,7 @@ impl Effects {
         kind: u32,
         action: ndms_effects::DeviceAction,
     ) -> bool {
-        if !ndms_effects::accepts_builtin_action(kind, action) || (kind == 18 && action.id == 1) {
+        if !ndms_effects::accepts_live_action(kind, action) {
             return false;
         }
         let Some(Insert::Leaf(effect)) = id
@@ -716,6 +716,20 @@ impl Effects {
                     std::mem::swap(next, old);
                     std::mem::swap(tail, old_tail);
                 }
+            }
+        }
+    }
+
+    pub(crate) fn finish_captures(&mut self) {
+        for insert in self
+            .tracks
+            .iter_mut()
+            .flatten()
+            .chain(&mut self.master)
+            .flatten()
+        {
+            if let Insert::Leaf(effect) = insert {
+                effect.finish_capture();
             }
         }
     }

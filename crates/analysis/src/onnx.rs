@@ -90,7 +90,7 @@ impl OnnxRuntime {
         self.open_bytes(&bytes, threads, job.cancellation)
     }
 
-    fn open_bytes(
+    pub(crate) fn open_bytes(
         &self,
         bytes: &[u8],
         threads: usize,

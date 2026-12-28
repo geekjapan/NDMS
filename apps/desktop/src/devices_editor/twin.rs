@@ -1,0 +1,650 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors.
+// Expression pad and matrix interactions follow Nota at ea4778c2.
+
+use eframe::egui::{self, Button, ComboBox, Id, Key, PointerButton, Sense, Stroke, Ui};
+use ndms_session::{
+    Command, Stamp,
+    twin::{TWIN_ROUTE_DESTINATIONS, TWIN_ROUTE_SOURCES, TwinEdit, TwinPart, TwinRoute, TwinSide},
+};
+
+use super::{Card, Chain, parameters::Parameter};
+use crate::{mixer, theme};
+
+#[cfg(test)]
+mod tests;
+
+const KIND: i32 = 18;
+const SLOTS: usize = 64;
+const AXES: [&str; 3] = ["padx", "pady", "padz"];
+const DEFAULT_SOURCES: &[u8] = &[1, 2, 6, 7, 13, 10, 15];
+const DEFAULT_DESTINATIONS: &[u8] = &[1, 28, 23, 2, 6, 5];
+
+pub(super) fn show(
+    ui: &mut Ui,
+    card: Card<'_>,
+    chain: Chain<'_>,
+    params: &[Parameter],
+    commands: &mut Vec<Command>,
+    _live: Option<(&[f32], f64, &[f32])>,
+) {
+    let Some(registration) = ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|reg| reg.kind == KIND)
+    else {
+        return;
+    };
+    let parameter = |id: &str| {
+        let index = registration.parameters.iter().position(|p| p.id == id)?;
+        let value = params.get(index)?.value();
+        value.is_finite().then_some((index, value.clamp(0.0, 1.0)))
+    };
+    let [Some(x), Some(y), Some(z)] = AXES.map(parameter) else {
+        return;
+    };
+    let Some((view, size)) = parameter("view") else {
+        return;
+    };
+    let Some((_, mode)) = parameter("mode") else {
+        return;
+    };
+    let compact = size >= 0.5;
+    let stamp = chain.session.stamp();
+    let edit_parameter = |index, value| Command::SetDeviceParameter {
+        device: card.id,
+        index,
+        value,
+    };
+
+    ui.push_id(("twin", card.id, stamp.generation), |ui| {
+        let key = ui.id();
+        let mut matrix = ui
+            .data(|data| data.get_temp(key.with("matrix")))
+            .unwrap_or(false);
+        let mut side = ui
+            .data(|data| data.get_temp(key.with("side")))
+            .unwrap_or(TwinSide::A);
+        let mut part = ui
+            .data(|data| data.get_temp(key.with("part")))
+            .unwrap_or(TwinPart::Lower);
+        if mode < 0.25 {
+            part = TwinPart::Lower;
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            for (label, small) in [("S", true), ("L", false)] {
+                if ui
+                    .selectable_label(compact == small, label)
+                    .on_hover_text(if small {
+                        "Small Twin editor"
+                    } else {
+                        "Large Twin editor"
+                    })
+                    .clicked()
+                    && compact != small
+                {
+                    commands.push(edit_parameter(view, if small { 1.0 } else { 0.0 }));
+                }
+            }
+            if !compact {
+                ui.selectable_value(&mut matrix, false, "Pad");
+                ui.selectable_value(&mut matrix, true, "Matrix");
+            }
+            if mode >= 0.25 {
+                ui.selectable_value(&mut part, TwinPart::Lower, "Lower");
+                ui.selectable_value(&mut part, TwinPart::Upper, "Upper");
+            }
+            ui.selectable_value(&mut side, TwinSide::A, "A")
+                .on_hover_text("Edit side A");
+            ui.selectable_value(&mut side, TwinSide::B, "B")
+                .on_hover_text("Edit side B");
+        });
+        ui.data_mut(|data| {
+            data.insert_temp(key.with("matrix"), matrix);
+            data.insert_temp(key.with("side"), side);
+            data.insert_temp(key.with("part"), part);
+        });
+
+        let prefix = if part == TwinPart::Lower { "lo" } else { "up" };
+        let mut number = |ui: &mut Ui, id: &str, label: &str| {
+            if let Some((index, original)) = parameter(id) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(label);
+                    if let Some(value) = mixer::number(ui, original, 0.0..=1.0, 0.004, 3, label) {
+                        commands.push(edit_parameter(index, value));
+                    }
+                });
+            }
+        };
+        number(ui, &format!("{prefix}.morph"), "Morph");
+        if compact {
+            let bank = if side == TwinSide::A { "a" } else { "b" };
+            ui.horizontal_wrapped(|ui| {
+                for (id, title) in [
+                    ("ldcut", "Cutoff"),
+                    ("ldres", "Resonance"),
+                    ("aenva", "Attack"),
+                    ("aenvr", "Release"),
+                ] {
+                    number(ui, &format!("{prefix}.{bank}.{id}"), title);
+                }
+            });
+        }
+        if matrix && !compact {
+            match chain.session.twin_routes(chain.track, part) {
+                Ok(routes) => show_matrix(ui, stamp, side, part, &routes, |edit| {
+                    commands.push(Command::EditTwin {
+                        track: chain.track,
+                        edit,
+                    });
+                }),
+                Err(error) => {
+                    ui.label(
+                        egui::RichText::new(error.to_string()).color(theme::color(theme::WARNING)),
+                    );
+                }
+            }
+        } else if let Some(values) = pad(ui, stamp, [x.1, y.1, z.1]) {
+            let values: Vec<_> = [x, y, z]
+                .into_iter()
+                .zip(values)
+                .filter_map(|((index, before), after)| (before != after).then_some((index, after)))
+                .collect();
+            if !values.is_empty() {
+                commands.push(Command::SetBuiltinDeviceParameters {
+                    track: chain.track,
+                    chain: card.stage,
+                    device_index: card.slot,
+                    values,
+                });
+            }
+        }
+    });
+}
+
+#[derive(Clone, Copy)]
+struct Gesture<T> {
+    stamp: Stamp,
+    frame: u64,
+    value: T,
+}
+
+impl<T: Clone + Send + Sync + 'static> Gesture<T> {
+    fn take(ui: &Ui, id: Id, stamp: Stamp) -> Option<T> {
+        let previous = ui.data_mut(|data| {
+            let previous = data.get_temp::<Self>(id);
+            data.remove::<Self>(id);
+            previous
+        })?;
+        let frame = ui.ctx().cumulative_frame_nr();
+        (previous.stamp == stamp
+            && frame.saturating_sub(previous.frame) <= 1
+            && ui.input(|i| i.focused && !i.key_pressed(Key::Escape)))
+        .then_some(previous.value)
+    }
+
+    fn store(ui: &Ui, id: Id, stamp: Stamp, value: T) {
+        let frame = ui.ctx().cumulative_frame_nr();
+        ui.data_mut(|data| {
+            data.insert_temp(
+                id,
+                Self {
+                    stamp,
+                    frame,
+                    value,
+                },
+            )
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PadDrag {
+    axes: [f64; 3],
+    time: f64,
+    held: bool,
+}
+
+fn pad(ui: &mut Ui, stamp: Stamp, original: [f64; 3]) -> Option<[f64; 3]> {
+    let width = ui.available_width().clamp(1.0, 260.0);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, 124.0), Sense::click_and_drag());
+    let response = response.on_hover_text("Drag X/Y, hold for Z. Double-click or Home to center.");
+    let id = ui.id().with("pad-drag");
+    let mut drag = Gesture::<PadDrag>::take(ui, id, stamp);
+    let (now, pressed, released, pointer, fine) = ui.input(|input| {
+        (
+            input.time,
+            input.pointer.button_pressed(PointerButton::Primary),
+            input.pointer.button_released(PointerButton::Primary),
+            input.pointer.latest_pos(),
+            input.modifiers.shift,
+        )
+    });
+    let down = response.is_pointer_button_down_on()
+        && ui.input(|input| input.pointer.primary_down() && input.focused);
+    if down && pressed {
+        response.request_focus();
+        let axes = drag.map_or(original, |drag| drag.axes);
+        drag = Some(PadDrag {
+            axes,
+            time: now,
+            held: true,
+        });
+    }
+
+    let xy = |pos: egui::Pos2, z| {
+        [
+            f64::from(((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0)),
+            f64::from(1.0 - ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0)),
+            z,
+        ]
+    };
+    let click = response.clicked_by(PointerButton::Primary);
+    let mut displayed = original;
+    let mut commit = None;
+    if response.double_clicked_by(PointerButton::Primary) && (drag.is_some() || pressed) {
+        commit = Some([0.5, 0.5, original[2]]);
+    } else if click
+        && pressed
+        && drag.is_none()
+        && let Some(pos) = pointer
+    {
+        response.request_focus();
+        commit = Some(xy(pos, original[2]));
+    } else if let Some(mut drag) = drag
+        && (!drag.held || down || released)
+    {
+        let dt = (now - drag.time).max(0.0);
+        if (down || released)
+            && drag.held
+            && let Some(pos) = pointer
+        {
+            drag.axes = xy(pos, drag.axes[2]);
+        }
+        drag.axes[2] =
+            (drag.axes[2] + if drag.held { dt / 0.5 } else { -dt / 0.25 }).clamp(0.0, 1.0);
+        drag.held = down;
+        drag.time = now;
+        displayed = drag.axes;
+        if !down && drag.axes[2] == 0.0 {
+            commit = Some(drag.axes);
+        } else {
+            Gesture::store(ui, id, stamp, drag);
+            ui.ctx().request_repaint();
+        }
+    } else if response.has_focus() {
+        let step = if fine { 0.01 } else { 0.05 };
+        let mut next = original;
+        ui.input_mut(|input| {
+            for (key, axis, delta) in [
+                (Key::ArrowLeft, 0, -step),
+                (Key::ArrowRight, 0, step),
+                (Key::ArrowDown, 1, -step),
+                (Key::ArrowUp, 1, step),
+            ] {
+                if input.consume_key(input.modifiers, key) {
+                    next[axis] = (next[axis] + delta).clamp(0.0, 1.0);
+                }
+            }
+            if input.consume_key(egui::Modifiers::NONE, Key::Home) {
+                next[0..2].fill(0.5);
+            }
+        });
+        if next != original {
+            commit = Some(next);
+        }
+    }
+    let [x, y, z] = commit.unwrap_or(displayed);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Other,
+            true,
+            format!("Expression pad. X {x:.2}, Y {y:.2}, Z {z:.2}"),
+        )
+    });
+
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    painter.rect_filled(rect, 4.0, theme::color(theme::WELL));
+    let grid = Stroke::new(1.0, theme::color(theme::LINE));
+    painter.hline(rect.x_range(), rect.center().y, grid);
+    painter.vline(rect.center().x, rect.y_range(), grid);
+    let point = rect.left_bottom() + egui::vec2(rect.width() * x as f32, -rect.height() * y as f32);
+    let accent = ui.visuals().selection.bg_fill;
+    if z > 0.0 {
+        painter.circle_stroke(point, 7.0 + 12.0 * z as f32, Stroke::new(1.5, accent));
+    }
+    painter.circle_filled(
+        point,
+        5.0,
+        if down || z > 0.0 {
+            accent
+        } else {
+            theme::color(theme::INK)
+        },
+    );
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect,
+            4.0,
+            Stroke::new(1.0, accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    ui.horizontal_wrapped(|ui| {
+        for (name, value) in [("X", 2.0 * x - 1.0), ("Y", 2.0 * y - 1.0), ("Z", z)] {
+            ui.label(theme::secondary(format!("{name} {:+.0}%", value * 100.0)));
+        }
+    });
+    commit
+}
+
+fn show_matrix(
+    ui: &mut Ui,
+    stamp: Stamp,
+    side: TwinSide,
+    part: TwinPart,
+    routes: &[TwinRoute],
+    mut edit: impl FnMut(TwinEdit),
+) {
+    let label = if side == TwinSide::A { "A" } else { "B" };
+    ui.label(format!("Side {label} · {} / {SLOTS} routes", routes.len()));
+    let used_sources = || routes.iter().map(|route| route.source);
+    let used_destinations = || routes.iter().map(|route| route.destination);
+    let key = ui.id().with(("matrix-axes", part as u8));
+    let spacing = ui.spacing().item_spacing.x;
+    let count = ((ui.available_width() - 98.0) / (82.0 + spacing))
+        .floor()
+        .clamp(1.0, 6.0) as usize;
+    let width =
+        ((ui.available_width() - count as f32 * spacing) / (count + 1) as f32).clamp(1.0, 100.0);
+    let (mut sources, mut destinations): (Vec<u8>, Vec<u8>) =
+        ui.data(|data| data.get_temp(key)).unwrap_or_default();
+    let rows = unique_count(used_sources(), TWIN_ROUTE_SOURCES.len()).clamp(6, 8);
+    fit_axis(
+        &mut sources,
+        used_sources(),
+        DEFAULT_SOURCES,
+        rows,
+        TWIN_ROUTE_SOURCES.len(),
+    );
+    fit_axis(
+        &mut destinations,
+        used_destinations(),
+        DEFAULT_DESTINATIONS,
+        count,
+        TWIN_ROUTE_DESTINATIONS.len(),
+    );
+
+    let hidden: Vec<_> = routes
+        .iter()
+        .copied()
+        .filter(|route| {
+            valid_axis(route.source, TWIN_ROUTE_SOURCES.len())
+                && valid_axis(route.destination, TWIN_ROUTE_DESTINATIONS.len())
+                && (!sources.contains(&route.source) || !destinations.contains(&route.destination))
+        })
+        .collect();
+    if !hidden.is_empty() {
+        ComboBox::from_id_salt("hidden-routes")
+            .width(ui.available_width().min(155.0))
+            .truncate()
+            .selected_text("Routes off the grid")
+            .show_ui(ui, |ui| {
+                for route in hidden {
+                    if !ui
+                        .button(route_label(route.source, route.destination))
+                        .clicked()
+                    {
+                        continue;
+                    }
+                    if !sources.contains(&route.source) {
+                        sources[rows - 1] = route.source;
+                    }
+                    if !destinations.contains(&route.destination) {
+                        destinations[count - 1] = route.destination;
+                    }
+                    ui.close();
+                }
+            });
+    }
+
+    egui::Grid::new("twin-matrix")
+        .min_col_width(width)
+        .show(ui, |ui| {
+            ui.label("Source");
+            for column in 0..destinations.len() {
+                axis_picker(
+                    ui,
+                    ("destination", column),
+                    &mut destinations,
+                    column,
+                    TWIN_ROUTE_DESTINATIONS,
+                    width,
+                );
+            }
+            ui.end_row();
+            for row in 0..sources.len() {
+                axis_picker(
+                    ui,
+                    ("source", row),
+                    &mut sources,
+                    row,
+                    TWIN_ROUTE_SOURCES,
+                    width,
+                );
+                let source = sources[row];
+                for &destination in &destinations {
+                    let current = routes
+                        .iter()
+                        .find(|r| r.source == source && r.destination == destination);
+                    ui.push_id((source, destination, side as u8, part as u8), |ui| {
+                        if let Some(change) = route_cell(
+                            ui,
+                            stamp,
+                            width,
+                            side,
+                            (source, destination),
+                            current,
+                            routes.len() < SLOTS,
+                        ) {
+                            edit(match change {
+                                CellEdit::Remove(slot) => TwinEdit::RemoveRoute { part, slot },
+                                CellEdit::Depth(depth) => TwinEdit::SetRoute {
+                                    part,
+                                    slot: current.map(|route| route.slot),
+                                    source,
+                                    destination,
+                                    depth_a: current
+                                        .filter(|_| side == TwinSide::B)
+                                        .map_or(depth, |r| r.depth_a),
+                                    depth_b: current
+                                        .filter(|_| side == TwinSide::A)
+                                        .map_or(depth, |r| r.depth_b),
+                                },
+                            });
+                        }
+                    });
+                }
+                ui.end_row();
+            }
+        });
+    ui.data_mut(|data| data.insert_temp(key, (sources, destinations)));
+}
+
+fn valid_axis(id: u8, table_len: usize) -> bool {
+    id != 0 && usize::from(id) < table_len
+}
+
+fn unique_count(ids: impl Iterator<Item = u8>, len: usize) -> usize {
+    let mut seen = [false; 256];
+    ids.filter(|id| valid_axis(*id, len) && !std::mem::replace(&mut seen[usize::from(*id)], true))
+        .count()
+}
+
+fn fit_axis(
+    entries: &mut Vec<u8>,
+    used: impl Iterator<Item = u8>,
+    defaults: &[u8],
+    capacity: usize,
+    table_len: usize,
+) {
+    entries.truncate(capacity);
+    for id in used
+        .filter(|id| valid_axis(*id, table_len))
+        .chain(defaults.iter().copied())
+    {
+        if entries.len() == capacity {
+            break;
+        }
+        if !entries.contains(&id) {
+            entries.push(id);
+        }
+    }
+}
+
+fn axis_picker(
+    ui: &mut Ui,
+    salt: impl std::hash::Hash,
+    visible: &mut [u8],
+    at: usize,
+    names: &[&str],
+    width: f32,
+) {
+    let selected = visible[at];
+    if let Some(choice) = ComboBox::from_id_salt(salt)
+        .width(width)
+        .truncate()
+        .selected_text(names[usize::from(selected)])
+        .show_ui(ui, |ui| {
+            names.iter().enumerate().skip(1).find_map(|(id, name)| {
+                if ui.selectable_label(id as u8 == selected, *name).clicked() {
+                    ui.close();
+                    Some(id as u8)
+                } else {
+                    None
+                }
+            })
+        })
+        .inner
+        .flatten()
+    {
+        if let Some(previous) = visible.iter().position(|&id| id == choice) {
+            visible.swap(at, previous);
+        } else {
+            visible[at] = choice;
+        }
+    }
+}
+
+fn route_label(source: u8, destination: u8) -> String {
+    format!(
+        "{} → {}",
+        TWIN_ROUTE_SOURCES[usize::from(source)],
+        TWIN_ROUTE_DESTINATIONS[usize::from(destination)],
+    )
+}
+
+enum CellEdit {
+    Remove(u8),
+    Depth(f32),
+}
+
+fn route_cell(
+    ui: &mut Ui,
+    stamp: Stamp,
+    width: f32,
+    side: TwinSide,
+    (source, destination): (u8, u8),
+    route: Option<&TwinRoute>,
+    has_free_slot: bool,
+) -> Option<CellEdit> {
+    let id = ui.id().with("route-drag");
+    let original = route.map(|route| {
+        if side == TwinSide::A {
+            route.depth_a
+        } else {
+            route.depth_b
+        }
+    });
+    let mut drag = Gesture::<f32>::take(ui, id, stamp);
+    let enabled = route.is_some() || has_free_slot;
+    let preview = drag.or(original);
+    let text = preview.map_or_else(|| "·".into(), |value| format!("{:+.0}%", value * 100.0));
+    let title = route_label(source, destination);
+    let tooltip = if enabled {
+        format!("{title}. Drag to set depth. Double-click or Delete to remove.")
+    } else {
+        format!("{title}. Matrix is full.")
+    };
+    let response = ui
+        .add_enabled(
+            enabled,
+            Button::new(&text)
+                .min_size(egui::vec2(width, 19.0))
+                .truncate()
+                .sense(Sense::click_and_drag()),
+        )
+        .on_hover_text(tooltip);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            enabled,
+            format!("{title}, {text}"),
+        )
+    });
+
+    let (pressed, fine, up, down, delete) = ui.input(|input| {
+        (
+            input.pointer.button_pressed(PointerButton::Primary),
+            input.modifiers.shift || input.modifiers.ctrl || input.modifiers.mac_cmd,
+            input.key_pressed(Key::ArrowUp),
+            input.key_pressed(Key::ArrowDown),
+            input.key_pressed(Key::Delete) || input.key_pressed(Key::Backspace),
+        )
+    });
+    if response.double_clicked_by(PointerButton::Primary) && (drag.is_some() || pressed)
+        || response.has_focus() && delete
+    {
+        return route.map(|route| CellEdit::Remove(route.slot));
+    }
+    if response.has_focus() && (up || down) {
+        let step = if fine { 0.01 } else { 0.05 };
+        let delta = if up { step } else { -step };
+        return Some(CellEdit::Depth(
+            (original.unwrap_or(0.5) + delta).clamp(-1.0, 1.0),
+        ));
+    }
+    let pointer_down =
+        response.is_pointer_button_down_on() && ui.input(|input| input.pointer.primary_down());
+    if pointer_down && pressed {
+        response.request_focus();
+        drag = Some(original.unwrap_or(0.5));
+    }
+    if let Some(mut value) = drag {
+        let delta = response.drag_delta().y / if fine { 1000.0 } else { 100.0 };
+        value = (value - delta).clamp(-1.0, 1.0);
+        if pointer_down {
+            Gesture::store(ui, id, stamp, value);
+            if delta != 0.0 {
+                ui.ctx().request_repaint();
+            }
+        } else if response.drag_stopped_by(PointerButton::Primary)
+            || response.clicked_by(PointerButton::Primary)
+        {
+            return depth_edit(original, value);
+        }
+    } else if response.clicked()
+        && route.is_none()
+        && (!response.clicked_by(PointerButton::Primary) || pressed)
+    {
+        return Some(CellEdit::Depth(0.5));
+    }
+    None
+}
+
+fn depth_edit(original: Option<f32>, value: f32) -> Option<CellEdit> {
+    let value = (value * 100.0).round() / 100.0;
+    (original.is_none_or(|before| (before - value).abs() > 0.0001))
+        .then_some(CellEdit::Depth(value))
+}

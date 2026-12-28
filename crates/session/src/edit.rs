@@ -733,6 +733,8 @@ impl<'a> Candidate<'a> {
             | ApplyDevicePreset { .. }
             | SetBuiltinDeviceParameters { .. }
             | SetDeviceParameter { .. }
+            | EditAuroraWavetable { .. }
+            | SetEqBandLabel { .. }
             | SetDeviceBypass { .. }
             | SetDeviceFolded { .. }
             | SetTrackSidechain { .. }
@@ -740,7 +742,8 @@ impl<'a> Candidate<'a> {
             | SetInstrumentSidechain { .. }
             | EditRhythm { .. }
             | SetSampleRoot { .. }
-            | SetSamplerSample { .. } => crate::device::apply(self, command)?,
+            | SetSamplerSample { .. }
+            | SetSamplerProgram { .. } => crate::device::apply(self, command)?,
             SetCustomDeviceSource { .. }
             | SetCustomDeviceParameter { .. }
             | SetCustomDeviceSample { .. }

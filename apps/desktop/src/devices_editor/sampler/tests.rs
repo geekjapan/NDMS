@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use eframe::egui::{Event, Modifiers, PointerButton, Pos2, Rect, Shape, epaint::ClippedShape};
+use ndms_media::Audio;
+use ndms_project::{PreparedAudio, ProjectDocument};
+use ndms_session::{DeviceKind, PreparedSampleTarget, ProjectSession, TrackId};
+use serde_json::json;
+
+use super::*;
+use crate::devices_editor::{DeviceEditor, tests as card_test};
+
+struct Harness {
+    ctx: egui::Context,
+    editor: DeviceEditor,
+    session: ProjectSession,
+    track: TrackId,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,
+                "tracks":[{"type":1,"name":"Sampler Track","instrument":{"kind":1},
+                    "midiClips":[{"startBeat":0,"lengthBeats":2,
+                        "notes":[{"pitch":60,"start":0,"length":1.5,"velocity":0.9}]}]}]
+            }))
+            .unwrap();
+        let sample = PreparedAudio::stage(
+            Arc::new(Audio {
+                sample_rate: 48_000,
+                frames: (0..4800)
+                    .map(|i| {
+                        if !(640..3840).contains(&i) {
+                            [0.0; 2]
+                        } else {
+                            let amp = if i < 2400 { 0.22 } else { 0.67 };
+                            [if i / 40 % 2 == 0 { amp } else { -amp }; 2]
+                        }
+                    })
+                    .collect(),
+            }),
+            2,
+        )
+        .unwrap();
+        let mut session = ProjectSession::new(doc);
+        let track = session.track_id(0).unwrap();
+        session
+            .assign_prepared_sample(
+                session.stamp(),
+                PreparedSampleTarget::Instrument {
+                    track,
+                    kind: SampleInstrumentKind::Sampler,
+                },
+                sample,
+                60,
+                "Sample 1",
+            )
+            .unwrap();
+        let mut this = Self {
+            ctx: card_test::test_context(),
+            editor: DeviceEditor::default(),
+            session,
+            track,
+        };
+        let (closed, _) = this.frame(vec![]);
+        this.click(card_test::text_position(&closed, "Sampler"));
+        this
+    }
+
+    fn frame(&mut self, events: Vec<Event>) -> (Vec<ClippedShape>, Vec<Command>) {
+        let (output, commands) = card_test::frame_with_events_at_height(
+            &self.ctx,
+            &mut self.editor,
+            &self.session,
+            self.track,
+            events,
+            1020.0,
+        );
+        (output.shapes, commands)
+    }
+
+    fn waveform(&mut self) -> (Rect, Vec<ClippedShape>) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let (shapes, _) = self.frame(vec![]);
+            if let Some(rect) = shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Rect(rect)
+                    if rect.fill == crate::theme::WELL && rect.rect.height() == 116.0 =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            }) {
+                return (rect, shapes);
+            }
+            assert!(Instant::now() < deadline, "Sampler waveform did not load");
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+
+    fn click(&mut self, at: Pos2) -> Vec<Command> {
+        self.frame(vec![
+            Event::PointerMoved(at),
+            button(at, true),
+            button(at, false),
+        ])
+        .1
+    }
+
+    fn apply(&mut self, edits: &[Command]) {
+        self.session.apply(self.session.stamp(), edits).unwrap();
+    }
+
+    fn controls(&self) -> Vec<f32> {
+        self.session.sampler_editor_program(self.track).unwrap().1
+    }
+
+    fn render(&self) -> Vec<[f32; 2]> {
+        ndms_engine::Renderer::prepare(self.session.document(), 48_000)
+            .unwrap()
+            .render(6000, 128)
+            .unwrap()
+            .frames
+    }
+}
+
+fn button(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[test]
+fn sampler_waveform_drag_changes_playback_once_and_survives_save_and_undo() {
+    let mut harness = Harness::new();
+    let (wave, shapes) = harness.waveform();
+    let zoom = card_test::text_position(&shapes, "Zoom in");
+    assert!(harness.click(zoom).is_empty());
+    let (_, zoomed) = harness.waveform();
+    card_test::text_position(&zoomed, "0.025–0.075 s");
+    let fit = card_test::text_position(&zoomed, "Fit");
+    assert!(harness.click(fit).is_empty());
+
+    let original = harness.render();
+    assert!(original.iter().flatten().any(|value| value.abs() > 0.01));
+    let start = wave.left_top() + egui::vec2(1.0, 7.0);
+    let end = Pos2::new(wave.center().x, start.y);
+    assert!(
+        harness
+            .frame(vec![Event::PointerMoved(start), button(start, true)])
+            .1
+            .is_empty()
+    );
+    assert!(harness.frame(vec![Event::PointerMoved(end)]).1.is_empty());
+    assert_eq!(harness.controls()[4], 0.0);
+    let commands = harness.frame(vec![button(end, false)]).1;
+    assert_eq!(commands.len(), 2);
+    harness.apply(&commands);
+    assert_eq!(harness.controls()[4], 0.5);
+    assert_eq!(harness.controls()[8], 0.5);
+
+    let edited = harness.render();
+    assert!(
+        original[..240]
+            .iter()
+            .flatten()
+            .all(|value| value.abs() < 1e-6)
+    );
+    assert!(
+        edited[..240]
+            .iter()
+            .flatten()
+            .any(|value| value.abs() > 0.1)
+    );
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("Sampler.nota");
+    ndms_storage::save_as(harness.session.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let track = reopened.track_id(0).unwrap();
+    assert_eq!(reopened.sampler_editor_program(track).unwrap().1[4], 0.5);
+
+    harness.session.undo(harness.session.stamp()).unwrap();
+    assert_eq!(harness.controls()[4], 0.0);
+    assert_eq!(harness.render(), original);
+    harness.session.redo(harness.session.stamp()).unwrap();
+    assert_eq!(harness.render(), edited);
+
+    let device = harness
+        .session
+        .device_id(harness.track, DeviceKind::Instrument, 0)
+        .unwrap();
+    harness.apply(&[Command::SetDeviceParameter {
+        device,
+        index: 7,
+        value: 0.5,
+    }]);
+    let (wave, _) = harness.waveform();
+    let from = Pos2::new(wave.center().x, wave.bottom() - 6.0);
+    let to = Pos2::new(wave.left() + wave.width() * 0.65, from.y);
+    assert!(
+        harness
+            .frame(vec![Event::PointerMoved(from), button(from, true)])
+            .1
+            .is_empty()
+    );
+    assert!(harness.frame(vec![Event::PointerMoved(to)]).1.is_empty());
+    harness.apply(&[Command::RenameTrack {
+        track: harness.track,
+        name: "Renamed Sampler".into(),
+    }]);
+    assert!(harness.frame(vec![button(to, false)]).1.is_empty());
+    assert_eq!(harness.controls()[8], 0.5);
+
+    assert!(
+        harness
+            .frame(vec![Event::PointerMoved(from), button(from, true)])
+            .1
+            .is_empty()
+    );
+    assert!(harness.frame(vec![Event::PointerMoved(to)]).1.is_empty());
+    let loop_edit = harness.frame(vec![button(to, false)]).1;
+    assert_eq!(loop_edit.len(), 1);
+    harness.apply(&loop_edit);
+    assert_eq!(harness.controls()[8], 0.65);
+    harness.session.undo(harness.session.stamp()).unwrap();
+    assert_eq!(harness.controls()[8], 0.5);
+}
+
+#[test]
+fn sampler_trim_root_and_slice_program_persist_and_undo() {
+    let mut harness = Harness::new();
+    let (_, shapes) = harness.waveform();
+    let trim = harness.click(card_test::text_position(&shapes, "Trim silence"));
+    harness.apply(&trim);
+    let values = harness.controls();
+    assert_eq!(
+        (values[4], values[5], values[8], values[9]),
+        (640.0 / 4800.0, 0.8, 640.0 / 4800.0, 0.8)
+    );
+
+    let (shapes, _) = harness.frame(vec![]);
+    harness.click(card_test::text_position(&shapes, "Pitch"));
+    let (keys, _) = harness.frame(vec![]);
+    let root = harness.click(card_test::text_position(&keys, "E4"));
+    harness.apply(&root);
+    let instrument = || &harness.session.document().manifest()["tracks"][0]["instrument"];
+    assert_eq!(instrument()["sampler"]["rootNote"], 64);
+
+    let device = harness
+        .session
+        .device_id(harness.track, DeviceKind::Instrument, 0)
+        .unwrap();
+    let mut program = harness
+        .session
+        .sampler_editor_program(harness.track)
+        .unwrap()
+        .0;
+    program.sliced = true;
+    program.policy = SamplerSlicePolicy::Gate;
+    program.fade_in = 0.02_f32.into();
+    program.fade_out = 0.03_f32.into();
+    program.set_cuts(vec![-1600, 3100]);
+    harness.apply(&[Command::SetSamplerProgram {
+        device,
+        program: program.clone(),
+    }]);
+    assert_eq!(
+        harness
+            .session
+            .sampler_editor_program(harness.track)
+            .unwrap(),
+        (program.clone(), values.clone())
+    );
+    harness.apply(&[Command::SetDeviceParameter {
+        device,
+        index: 21,
+        value: 0.75,
+    }]);
+    let (saved, edited) = harness
+        .session
+        .sampler_editor_program(harness.track)
+        .unwrap();
+    assert_eq!(saved, program);
+    assert_eq!(edited[21], 0.75);
+
+    let (shapes, _) = harness.frame(vec![]);
+    harness.click(card_test::text_position(&shapes, "Sample"));
+    let (_, shapes) = harness.waveform();
+    let export = harness.click(card_test::text_position(&shapes, "Create MIDI clip"));
+    assert_eq!(export.len(), 2);
+    harness.apply(&export);
+    let clip = &harness.session.document().manifest()["tracks"][0]["midiClips"][1];
+    assert_eq!(clip["startBeat"], 2.0);
+    let notes = clip["notes"].as_array().unwrap();
+    assert_eq!(
+        notes
+            .iter()
+            .map(|note| note["pitch"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [36, 37, 38]
+    );
+    assert!((notes[1]["start"].as_f64().unwrap() - 0.04).abs() < 1e-9);
+    harness.session.undo(harness.session.stamp()).unwrap();
+    assert_eq!(
+        harness.session.document().manifest()["tracks"][0]["midiClips"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("Slices.nota");
+    ndms_storage::save_as(harness.session.document(), &path).unwrap();
+    let session = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(
+        session
+            .sampler_editor_program(session.track_id(0).unwrap())
+            .unwrap(),
+        (program, edited)
+    );
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["instrument"]["sampler"]["rootNote"],
+        64
+    );
+    harness.session.undo(harness.session.stamp()).unwrap();
+    assert_eq!(harness.controls(), values);
+    harness.session.undo(harness.session.stamp()).unwrap();
+    assert!(
+        !harness
+            .session
+            .sampler_editor_program(harness.track)
+            .unwrap()
+            .0
+            .sliced
+    );
+}
+
+#[test]
+fn sampler_root_detection_and_pcm_snap_respect_boundaries() {
+    assert_eq!(detect_root("samples/Layers_F♯3 Eb4.wav"), Some(63));
+    assert_eq!(detect_root("samples/C-1.wav"), Some(0));
+    assert_eq!(detect_root("samples/Chords_C42.wav"), None);
+    let sample = Sample::new(Arc::new(Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.0; 2], [-0.8; 2], [-0.2; 2], [0.4; 2], [0.2; 2], [0.0; 2]],
+    }))
+    .unwrap();
+    assert_eq!(sample.trim, Some([1, 5]));
+    assert_eq!(sample.snap(2, 2..=4), 3);
+    assert_eq!(sample.snap(2, 2..=2), 2);
+    assert_eq!(sample.peaks(1, 4), [-0.8, 0.4]);
+}
+
+#[test]
+fn sampler_transient_cuts_detect_stereo_attacks_and_follow_playable_range() {
+    let sample = Sample::new(Arc::new(Audio {
+        sample_rate: 48_000,
+        frames: (0..12_000)
+            .map(|i| {
+                if (2800..3200).contains(&i) || (8300..8700).contains(&i) {
+                    [0.6, -0.6]
+                } else {
+                    [0.0; 2]
+                }
+            })
+            .collect(),
+    }))
+    .unwrap();
+    assert_eq!(sample.transient_cuts(0, 12_000), vec![2800, 8300]);
+    assert_eq!(sample.transient_cuts(3000, 12_000), vec![8300]);
+}

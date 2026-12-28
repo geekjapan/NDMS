@@ -1,0 +1,400 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Adapted from Nota BeatRepeatViews and BeatRepeatDeviceBody at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use eframe::egui::{self, Rect, Sense, Shape, Stroke, StrokeKind, Ui};
+
+use super::{Panel, tabs};
+use crate::theme::{GRID, INK, LINE, MUTED, SOLO, WELL};
+
+const OFFSET: usize = 1;
+const GATE: usize = 5;
+const FILTER_ON: usize = 10;
+const FILTER_FREQ: usize = 11;
+const FILTER_WIDTH: usize = 12;
+const CELLS: usize = 64;
+const LEVELS: usize = 32;
+const WAVE: usize = LEVELS + 3 * CELLS;
+const SCOPE_LEN: usize = WAVE + 128;
+const FILTER_LOW: f64 = 50.0;
+const FILTER_HIGH: f64 = 18_000.0;
+
+pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let bar = observed(panel.scope, 26)
+        .filter(|b| *b > 0.0)
+        .unwrap_or(4.0);
+    let interval = [0.5, 1.0, 2.0, bar, 2.0 * bar, 4.0 * bar][choice(panel.value(0), 5)];
+    let index = choice(panel.value(2), 5);
+    let grid = [1.0, 0.5, 0.25, 0.125, 0.5, 0.25][index]
+        * if index >= 4 || panel.value(17) >= 0.5 {
+            2.0 / 3.0
+        } else {
+            1.0
+        };
+    match tabs(ui, &["Timeline", "Slices", "Filter"]) {
+        1 => slices(ui, panel, interval, grid),
+        2 => filter(ui, panel, interval, grid),
+        _ => timeline(ui, panel, bar, interval, grid),
+    }
+}
+
+fn observed(scope: &[f32], index: usize) -> Option<f32> {
+    scope.get(index).copied().filter(|v| v.is_finite())
+}
+
+fn choice(value: f64, subdivisions: usize) -> usize {
+    (value.clamp(0.0, 1.0) * subdivisions as f64).round() as usize
+}
+
+fn offset(value: f64) -> f32 {
+    (choice(value, 16) % 16) as f32 / 16.0
+}
+
+fn timeline(ui: &mut Ui, panel: &Panel<'_>, bar: f32, interval: f32, grid: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 106.0), Sense::hover());
+    if !ui.is_rect_visible(rect) || rect.width() < 16.0 {
+        return;
+    }
+    let p = ui.painter().with_clip_rect(rect);
+    p.rect(rect, 3, WELL, Stroke::new(1.0, LINE), StrokeKind::Inside);
+    let area = rect.shrink(4.0);
+    let x = |f| egui::lerp(area.x_range(), f);
+    let window = 2.0 * interval;
+    let steps = (window / grid).round().clamp(1.0, CELLS as f32) as usize;
+    if let Some(scope) = panel.scope.get(..SCOPE_LEN) {
+        for col in 0..steps {
+            let a = col * CELLS / steps;
+            let b = (col + 1) * CELLS / steps;
+            let level = scope[LEVELS + a..LEVELS + b]
+                .iter()
+                .copied()
+                .fold(-120.0, f32::max);
+            let kind = scope[LEVELS + CELLS + a..LEVELS + CELLS + b]
+                .iter()
+                .copied()
+                .fold(0.0, f32::max);
+            let gain = scope[LEVELS + 2 * CELLS + a..LEVELS + 2 * CELLS + b]
+                .iter()
+                .copied()
+                .fold(0.0, f32::max);
+            let ink = match kind.round() as u8 {
+                1 => INK,
+                2 => INK.gamma_multiply(0.25 + 0.6 * gain.clamp(0.0, 1.0)),
+                _ => MUTED.gamma_multiply(0.35),
+            };
+            let height = (((level + 48.0) / 48.0).clamp(0.0, 1.0) * area.height()).max(2.0);
+            let left = x(col as f32 / steps as f32);
+            let right = x((col + 1) as f32 / steps as f32);
+            let inset = ((right - left) * 0.2).min(1.5);
+            p.rect_filled(
+                Rect::from_min_max(
+                    egui::pos2(left + inset, area.bottom() - height),
+                    egui::pos2(right - inset, area.bottom()),
+                ),
+                1,
+                ink,
+            );
+        }
+    }
+    for n in 1..=(window / bar).floor().clamp(0.0, 64.0) as usize {
+        let f = n as f32 * bar / window;
+        if f < 1.0 {
+            p.vline(x(f), area.y_range(), Stroke::new(1.0, GRID));
+        }
+    }
+    p.extend(Shape::dashed_line(
+        &[area.center_top(), area.center_bottom()],
+        Stroke::new(1.0, LINE),
+        2.0,
+        3.0,
+    ));
+    for base in [0.0, 0.5] {
+        p.vline(
+            x(base + offset(panel.value(OFFSET)) * 0.5),
+            area.top()..=area.top() + 5.0,
+            Stroke::new(1.5, INK),
+        );
+    }
+    if observed(panel.scope, 24).is_some_and(|playing| playing > 0.5)
+        && let Some(phase) = observed(panel.scope, 7)
+    {
+        p.vline(
+            x(phase.clamp(0.0, 1.0)),
+            area.y_range(),
+            Stroke::new(2.0, SOLO),
+        );
+    }
+    ui.label(format!("{window:.2} beats · capture / repeat / dry"));
+}
+
+fn slices(ui: &mut Ui, panel: &mut Panel<'_>, interval: f32, grid: f32) {
+    let Some(plot) = panel.plot(
+        ui,
+        106.0,
+        "Drag offset or gate horizontally · double-click to reset",
+    ) else {
+        return;
+    };
+    let rect = plot.rect.shrink(4.0);
+    let x = |f| egui::lerp(rect.x_range(), f);
+    let mut off = offset(panel.value(OFFSET));
+    let mut gate = choice(panel.value(GATE), 16) as f32 / 16.0;
+    let live_slice = observed(panel.scope, 3)
+        .filter(|state| *state > 0.0)
+        .and_then(|_| observed(panel.scope, 10))
+        .filter(|beats| *beats > 0.0);
+    let slice = live_slice.unwrap_or(grid) / interval;
+    let gate_end = |off: f32, gate: f32| (off + gate.max(slice)).min(1.0);
+    if let Some(g) = plot.gesture {
+        let d_off = (g.start.x - x(off)).abs();
+        let d_gate = (g.start.x - x(gate_end(off, gate))).abs();
+        let f = (g.at.x - rect.left()) / rect.width();
+        if d_gate <= 8.0 && d_gate < d_off {
+            let next = choice(f64::from(f - off), 16);
+            gate = panel.edit(g, GATE, next as f64 / 16.0) as f32;
+        } else {
+            let next = choice(f64::from(f), 16);
+            off = offset(panel.edit(g, OFFSET, next as f64 / 16.0));
+        }
+    }
+    let p = ui.painter().with_clip_rect(plot.rect);
+    let end = gate_end(off, gate);
+    p.rect_filled(
+        Rect::from_x_y_ranges(x(off)..=x(end), rect.y_range()),
+        0,
+        SOLO.gamma_multiply(0.14),
+    );
+    let steps = (interval / grid).round().clamp(1.0, 128.0) as usize;
+    for step in 1..steps {
+        p.vline(
+            x(step as f32 / steps as f32),
+            rect.y_range(),
+            Stroke::new(1.0, GRID),
+        );
+    }
+    let middle = rect.center().y;
+    p.hline(rect.x_range(), middle, Stroke::new(1.0, GRID));
+    if let Some(wave) = panel.scope.get(WAVE..SCOPE_LEN) {
+        for (i, &peak) in wave.iter().enumerate() {
+            let f = (i as f32 + 0.5) / wave.len() as f32;
+            let h = (peak.clamp(0.0, 1.2) / 1.2).sqrt() * rect.height() * 0.5;
+            if h > 0.0 {
+                let ink = if (off..off + slice).contains(&f) {
+                    INK
+                } else {
+                    MUTED
+                };
+                p.vline(x(f), middle - h..=middle + h, Stroke::new(1.0, ink));
+            }
+        }
+    }
+    p.vline(x(off), rect.y_range(), Stroke::new(1.5, SOLO));
+    p.extend(Shape::dashed_line(
+        &[
+            egui::pos2(x(end), rect.top()),
+            egui::pos2(x(end), rect.bottom()),
+        ],
+        Stroke::new(1.5, INK),
+        3.0,
+        3.0,
+    ));
+    ui.label(format!(
+        "Offset {:.0}/16 · Gate {:.0}/16",
+        off * 16.0,
+        gate * 16.0
+    ));
+}
+
+fn hz(f: f64) -> f64 {
+    FILTER_LOW * (FILTER_HIGH / FILTER_LOW).powf(f)
+}
+
+fn response(f: f64, cutoff: f64, width: f64, mode: usize) -> f64 {
+    let band = width.exp2();
+    let mut q = band.sqrt() / (band - 1.0);
+    if mode != 1 {
+        q = q.max(0.5);
+    }
+    let x = f / cutoff;
+    let denominator = (1.0 - x * x).hypot(x / q);
+    let numerator = [1.0, x / q, x * x][mode];
+    20.0 * (numerator / denominator).max(1e-6).log10()
+}
+
+fn filter(ui: &mut Ui, panel: &mut Panel<'_>, interval: f32, grid: f32) {
+    let Some(plot) = panel.plot(
+        ui,
+        106.0,
+        "Drag ↔ frequency · ↕ width · double-click to reset",
+    ) else {
+        return;
+    };
+    let rect = plot.rect.shrink(5.0);
+    let enabled = panel.value(FILTER_ON) >= 0.5;
+    let mut f = panel.value(FILTER_FREQ);
+    let mut w = panel.value(FILTER_WIDTH);
+    if enabled && let Some(g) = plot.gesture {
+        let delta = g.at - g.start;
+        f = panel.edit(g, FILTER_FREQ, f + f64::from(delta.x / rect.width()));
+        w = panel.edit(
+            g,
+            FILTER_WIDTH,
+            w + f64::from(delta.y / (0.8 * rect.height())),
+        );
+    }
+    let cutoff = hz(f);
+    let width = 0.5 + w * 3.0;
+    let mode = choice(panel.value(18), 2);
+    let point = |f: f64, cutoff, width| {
+        let db = response(hz(f), cutoff, width, mode);
+        egui::pos2(
+            egui::lerp(rect.x_range(), f as f32),
+            egui::lerp(rect.y_range(), ((12.0 - db) / 48.0).clamp(0.0, 1.0) as f32),
+        )
+    };
+    let p = ui.painter().with_clip_rect(plot.rect);
+    for f in [200.0_f64, 1000.0, 5000.0] {
+        let t = (f / FILTER_LOW).ln() / (FILTER_HIGH / FILTER_LOW).ln();
+        p.vline(
+            egui::lerp(rect.x_range(), t as f32),
+            rect.y_range(),
+            Stroke::new(1.0, GRID),
+        );
+    }
+    for t in [0.25, 0.5, 0.75] {
+        p.hline(
+            rect.x_range(),
+            egui::lerp(rect.y_range(), t),
+            Stroke::new(1.0, GRID),
+        );
+    }
+    let curve = |cutoff, width| {
+        (0..=80)
+            .map(|i| point(f64::from(i) / 80.0, cutoff, width))
+            .collect::<Vec<_>>()
+    };
+    let later = ((panel.value(GATE) * f64::from(interval / grid)).round() as i32 - 1).clamp(1, 4);
+    if enabled && later > 1 && panel.value(19) >= 0.5 {
+        let decay = f64::from(later - 1);
+        let later_cutoff = (cutoff * (-panel.value(7) * 0.5 * decay).exp2()).clamp(20.0, 20_000.0);
+        let later_width = (width * 0.75_f64.powf(decay)).max(0.2);
+        p.extend(Shape::dashed_line(
+            &curve(later_cutoff, later_width),
+            Stroke::new(1.0, MUTED),
+            4.0,
+            3.0,
+        ));
+    }
+    let ink = if enabled { SOLO } else { MUTED };
+    p.add(Shape::line(curve(cutoff, width), Stroke::new(1.7, ink)));
+    if enabled {
+        p.circle_stroke(point(f, cutoff, width), 4.0, Stroke::new(1.5, ink));
+    }
+    ui.label(format!(
+        "{} · {:.0} Hz · {:.2} oct",
+        if enabled {
+            ["LP", "BP", "HP"][mode]
+        } else {
+            "Filter off"
+        },
+        cutoff,
+        width
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui::{Context, Event, Pos2};
+    use ndms_session::{Command, DeviceKind, ProjectSession};
+
+    use super::*;
+    use crate::devices_editor::effect_panel::tests::{button, drag, frame, plot, session};
+    use crate::devices_editor::tests::{test_context, text_position};
+
+    fn click(ctx: &Context, song: &ProjectSession, at: Pos2) {
+        let (_, edits) = frame(
+            ctx,
+            song,
+            vec![Event::PointerMoved(at), button(at, true), button(at, false)],
+        );
+        assert!(edits.is_empty(), "{edits:?}");
+    }
+
+    #[test]
+    fn slice_handles_snap_and_filter_drag_undoes_both_parameters() {
+        let ctx = test_context();
+        let mut song = session(11);
+        let first = frame(&ctx, &song, vec![]).0;
+        text_position(&first.shapes, "8.00 beats · capture / repeat / dry");
+        click(&ctx, &song, text_position(&first.shapes, "Slices"));
+        let slices = frame(&ctx, &song, vec![]).0;
+        let rect = plot(&slices).shrink(4.0);
+        let point = |f: f32| egui::pos2(egui::lerp(rect.x_range(), f), rect.center().y);
+        let edits = drag(&ctx, &song, point(0.0), point(0.26));
+        assert!(matches!(
+            &edits[..],
+            [Command::SetDeviceParameter { index: OFFSET, value, .. }] if *value == 0.25
+        ));
+        song.apply_manual(song.stamp(), &edits).unwrap();
+        let edits = drag(&ctx, &song, point(0.75), point(0.63));
+        assert!(matches!(
+            &edits[..],
+            [Command::SetDeviceParameter { index: GATE, value, .. }] if *value == 0.375
+        ));
+        song.apply_manual(song.stamp(), &edits).unwrap();
+        text_position(
+            &frame(&ctx, &song, vec![]).0.shapes,
+            "Offset 4/16 · Gate 6/16",
+        );
+
+        click(&ctx, &song, text_position(&slices.shapes, "Filter"));
+        let filtered = frame(&ctx, &song, vec![]).0;
+        let rect = plot(&filtered).shrink(5.0);
+        let start = rect.center();
+        let end = start + egui::vec2(rect.width() * 0.2, -rect.height() * 0.2);
+        let off = drag(&ctx, &song, start, end);
+        assert!(off.is_empty());
+        let audio = DeviceKind::Audio;
+        let device = song.device_id(song.track_id(0).unwrap(), audio, 0).unwrap();
+        song.apply_manual(
+            song.stamp(),
+            &[Command::SetDeviceParameter {
+                device,
+                index: FILTER_ON,
+                value: 1.0,
+            }],
+        )
+        .unwrap();
+        let original = song.document().manifest().clone();
+        let edits = drag(&ctx, &song, start, end);
+        assert!(
+            matches!(&edits[..], [
+                Command::SetDeviceParameter { index: FILTER_FREQ, value: f, .. },
+                Command::SetDeviceParameter { index: FILTER_WIDTH, value: w, .. },
+            ] if (*f - 0.7).abs() < 1e-5 && (*w - 0.25).abs() < 1e-5),
+            "{edits:?}"
+        );
+        song.apply_manual(song.stamp(), &edits).unwrap();
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(*song.document().manifest(), original);
+
+        frame(
+            &ctx,
+            &song,
+            vec![Event::PointerMoved(start), button(start, true)],
+        );
+        frame(&ctx, &song, vec![Event::PointerMoved(end)]);
+        song.apply_manual(song.stamp(), &edits).unwrap();
+        assert!(frame(&ctx, &song, vec![button(end, false)]).1.is_empty());
+    }
+
+    #[test]
+    fn repeat_filter_has_expected_pass_and_stop_bands() {
+        let cutoff = 1000.0;
+        assert!(response(cutoff / 10.0, cutoff, 2.0, 0) > -0.1);
+        assert!(response(cutoff * 10.0, cutoff, 2.0, 0) < -39.0);
+        assert!(response(cutoff / 10.0, cutoff, 2.0, 2) < -39.0);
+        assert!(response(cutoff * 10.0, cutoff, 2.0, 2) > -0.1);
+        assert!(response(cutoff, cutoff, 2.0, 1).abs() < 1e-10);
+    }
+}

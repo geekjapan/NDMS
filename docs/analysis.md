@@ -32,6 +32,21 @@ NDMS はローカルで音声を解析する。解析画面とコマンドから
 
 クリップの素材範囲は最長 30 秒。解析には前後最大 1 秒ずつを含める。ワープが有効な場合は素材全体を分離してワープ位置を引き継ぐ。モデルに渡す音声は 0.1 秒以上、32 秒以内に限る。
 
+## MIDI ノートのピッチ表現を作る
+
+ピアノロールの Notes で対象を選び、「Pitch expression」から「LILT」を開く。「Generate LILT」は選択音のピッチ変化を作る。「Retake」はビブラート、立ち上がり、リリース、ドリフトのうち選んだ部分を作り直す。既存のテイクを一時的に無効にするには「Bypass LILT」、再び使うには「Restore LILT」を選ぶ。生成中に曲や選択が変わった場合は結果を破棄する。
+
+通常ビルドでは新規生成とモデルを使う再生成は無効。既存のテイクのドリフトだけはモデルなしで作り直せる。[固定版の配布条件](https://github.com/geekjapan/nota/blob/ea4778c2d0b1048340542d955fdaec28642636e7/LICENSES/third-party.md#locally-supplied-lilt-models)には重みの再配布許諾が記載されていない。NDMS に重みは含まれない。
+
+利用できるモデルを自分で用意した場合は、全テンソルをファイル内に含む単体の ONNX グラフ 2 点を使う。信頼できる配布元で確認したバイト数と SHA-256（16 進数 64 桁）を次の環境変数に設定してから、`cargo build --locked -p ndms-desktop` を実行する。
+
+| ファイル | バイト数 | SHA-256 |
+|---|---|---|
+| `LILT_Vibrato_v1.onnx` | `NDMS_LILT_VIBRATO_BYTES` | `NDMS_LILT_VIBRATO_SHA256` |
+| `LILT_Expression_v2.onnx` | `NDMS_LILT_EXPRESSION_BYTES` | `NDMS_LILT_EXPRESSION_SHA256` |
+
+ビルド後に変数を設定しても有効にならない。両ファイルと上表の該当 OS 用 ONNX Runtime を同じフォルダーに置き、「Audio analysis…」でそのフォルダーを指定する。モデルはフォルダーを確認するときと、生成を始めるときに照合する。
+
 ## コマンドで操作する
 
 `MODELS_DIR` にフォルダーを設定し、`input.wav` に解析したい音を用意する。最初のコマンドでビルドした後、`status` の `verified` を確認する。`status` はファイルを読み取って検査するだけで、ランタイムをロードしない。

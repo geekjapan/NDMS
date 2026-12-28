@@ -141,6 +141,15 @@ impl Random {
         self.observation.get_or_insert_with(Box::default);
     }
 
+    pub(crate) fn continue_observation(&mut self, prepared: &mut Self) {
+        if self.observation.is_none() {
+            self.observation = prepared.observation.take();
+        }
+        if let Some(history) = &mut self.observation {
+            history.dirty = true;
+        }
+    }
+
     pub(crate) fn observe(&mut self, observer: &crate::MidiEffectObserver) {
         let queued = self.queue.len() as f32;
         if let Some(history) = &mut self.observation

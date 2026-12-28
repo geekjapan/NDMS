@@ -253,6 +253,10 @@ impl Editor {
         }
     }
 
+    pub(crate) fn set_lilt_model_folder(&mut self, folder: Option<&std::path::Path>) {
+        self.pitch_expression.lilt.set_model_folder(folder);
+    }
+
     pub(crate) fn cancel_gestures(&mut self) {
         self.pattern.cancel();
         self.pitch_expression.lilt.cancel();

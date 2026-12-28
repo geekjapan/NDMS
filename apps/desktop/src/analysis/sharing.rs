@@ -57,7 +57,7 @@ impl AsRef<[[f32; 2]]> for SampleCandidate {
     }
 }
 
-pub(super) fn detect_root(file_name: &str) -> Option<u8> {
+pub(crate) fn detect_root(file_name: &str) -> Option<u8> {
     let name = std::path::Path::new(file_name).file_stem()?.to_str()?;
     let mut result = None;
     let mut previous = None;

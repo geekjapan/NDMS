@@ -9,18 +9,30 @@ use crate::settings::Language;
 use crate::theme::{self, LINE, PANEL, SELECTED, WARNING};
 use crate::workspace_ui::documentation;
 
+mod aurora;
 #[cfg(test)]
 mod card_tests;
 mod compare;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod controller_focus;
 mod custom;
+mod effect_panel;
+pub(crate) use effect_panel::Request as EffectRequest;
 mod envelope;
+pub(crate) mod factory_kits;
 mod filter_graph;
+mod flux;
+mod grain;
 mod parameters;
 pub(crate) use parameters::automation_parameters;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) use parameters::learnable_effect_parameters;
+mod consort;
+mod keys;
+mod midi_panel;
+mod operator;
+mod pendulum;
+mod physical;
 #[cfg(any(
     target_os = "macos",
     all(
@@ -30,13 +42,17 @@ pub(crate) use parameters::learnable_effect_parameters;
 ))]
 mod plugins;
 mod racks;
+pub(crate) use racks::take_drum_audition;
 #[cfg(test)]
 #[path = "devices_editor/replacement_tests.rs"]
 mod replacement_tests;
+mod rhythm;
+mod sampler;
 mod selection;
 pub(crate) mod sidechain;
 mod synth;
 mod transfer;
+mod twin;
 mod window;
 use compare::Compare;
 pub(crate) use compare::CompareEdit;
@@ -73,18 +89,31 @@ pub(crate) struct BinarySelection {
     pub(crate) expected: Option<ndms_plugins::PluginId>,
 }
 
+pub(crate) struct EffectTarget {
+    pub(crate) stamp: Stamp,
+    pub(crate) track: TrackId,
+    pub(crate) device: DeviceId,
+    pub(crate) slot: usize,
+    pub(crate) request: EffectRequest,
+}
+
 #[derive(Default)]
 pub(crate) struct DeviceEditor {
     selected: Option<DeviceId>,
+    pub(crate) effect_request: Option<EffectTarget>,
     reveal: Option<DeviceId>,
     selection: selection::ChainSelection,
     last_header_click: Option<DeviceId>,
     location: window::EditorLocation,
+    child_window: Option<window::ChildWindow>,
     compare: Compare,
     instrument_menu: Option<(Stamp, TrackId, Option<InstrumentMenu>)>,
     instrument_transfer: Option<transfer::InstrumentTransfer>,
     instrument_values: Option<InstrumentValues>,
-    pub(crate) instrument_meters: Option<crate::playback::InstrumentMeters>,
+    aurora: aurora::Editor,
+    sampler: sampler::Editor,
+    pub(crate) device_meters: Option<crate::playback::DeviceMeters>,
+    grain: grain::Editor,
     automation_support: Option<AutomationSupport>,
     automation: AutomationEditor,
     racks: RackInspector,
@@ -246,6 +275,7 @@ impl DeviceEditor {
         self.select_one(None);
         self.reveal = None;
         self.instrument_menu = None;
+        self.grain = grain::Editor::default();
         self.close_window();
     }
 
@@ -428,12 +458,20 @@ impl DeviceEditor {
                 .map(|track| &track["instrument"])
                 .filter(|instrument| {
                     builtin_kind(DeviceKind::Instrument, instrument).is_some_and(|kind| {
-                        kind != 1 && registered_slug(DeviceKind::Instrument, kind).is_some()
+                        (kind != 1 || !instrument["state"].is_null())
+                            && registered_slug(DeviceKind::Instrument, kind).is_some()
                     })
                 })
                 .map(|instrument| {
-                    ndms_instruments::read_parameter_values(session.document(), instrument)
-                        .map_err(|error| error.to_string())
+                    if instrument["kind"].as_i64() == Some(1) {
+                        session
+                            .sampler_editor_program(track.expect("selected instrument has a track"))
+                            .map(|(_, values)| values)
+                            .map_err(|error| error.to_string())
+                    } else {
+                        ndms_instruments::read_parameter_values(session.document(), instrument)
+                            .map_err(|error| error.to_string())
+                    }
                 });
             self.instrument_values = Some(InstrumentValues {
                 stamp,
@@ -457,7 +495,7 @@ impl DeviceEditor {
             self.automation_support = Some(AutomationSupport {
                 stamp,
                 device: card.id,
-                parameters: parameters::automation_support(card),
+                parameters: parameters::automation_support(session.document(), card),
             });
         }
     }
@@ -538,6 +576,8 @@ impl DeviceEditor {
         commands: &mut Vec<Command>,
         dock: Option<window::DockControls>,
     ) {
+        self.aurora
+            .retain(session.stamp(), selected_track, self.selected);
         let Some((track, index)) =
             selected_track.and_then(|track| session.track_index(track).map(|index| (track, index)))
         else {
@@ -640,6 +680,8 @@ impl DeviceEditor {
                     self.select_one(None);
                 }
             });
+        self.aurora
+            .retain(session.stamp(), selected_track, self.selected);
         if ui.is_enabled() {
             self.racks
                 .show_confirmation(ui.ctx(), session, track, commands);
@@ -671,6 +713,7 @@ impl DeviceEditor {
         commands: &mut Vec<Command>,
         dock: Option<window::DockControls>,
     ) {
+        let dock = dock.map(|dock| dock.for_card(card, chain));
         let name = card_name(card);
         let in_window = self.location.is_detached() && dock.is_none();
         let open = self.selected == Some(card.id) || in_window;
@@ -802,7 +845,9 @@ impl DeviceEditor {
                         self.pop_out_control(ui, card, chain, dock);
                     }
                 });
-                self.bypass_checkbox(ui, card, chain, &name, commands);
+                if !in_window {
+                    self.bypass_checkbox(ui, card, chain, &name, commands);
+                }
                 if !open {
                     return;
                 }
@@ -866,8 +911,19 @@ impl DeviceEditor {
                     return;
                 }
                 if rack_kind(card).is_some() {
-                    self.racks
-                        .show(ui, chain.session, chain.track, card, commands);
+                    if let Some(address) = self.racks.show(
+                        ui,
+                        chain,
+                        card,
+                        commands,
+                        racks::RackSurface {
+                            dock,
+                            meters: self.device_meters.as_ref(),
+                            drum_audition: !in_window,
+                        },
+                    ) {
+                        self.open_child(ui.ctx(), card, chain, address);
+                    }
                     return;
                 }
                 if external_midi(card) {
@@ -877,9 +933,6 @@ impl DeviceEditor {
                 if let Some(reason) = unsupported(card) {
                     ui.label(RichText::new(reason).color(WARNING).size(12.0));
                     return;
-                }
-                if card.stage == DeviceKind::Instrument && kind(card) == Some(1) {
-                    sample_selector(ui, card, chain.tracks, commands);
                 }
                 if card.stage == DeviceKind::Audio
                     && kind(card).is_some_and(DeviceKind::builtin_sidechain)
@@ -924,33 +977,118 @@ impl DeviceEditor {
                 match parameters(card.stage, card.value, instrument) {
                     Ok(params) if !params.is_empty() => {
                         ui.separator();
-                        if card.stage == DeviceKind::Instrument {
+                        if card.stage == DeviceKind::Audio {
+                            let live = self.device_meters.as_ref().and_then(|meters| {
+                                meters.effect(chain.session, chain.track, card.slot)
+                            });
+                            if let Some(request) =
+                                effect_panel::show(ui, card, chain.session, &params, commands, live)
+                            {
+                                self.effect_request = Some(EffectTarget {
+                                    stamp: chain.session.stamp(),
+                                    track: chain.track,
+                                    device: card.id,
+                                    slot: card.slot,
+                                    request,
+                                });
+                            }
+                        }
+                        let instrument_kind = (card.stage == DeviceKind::Instrument)
+                            .then(|| kind(card))
+                            .flatten();
+                        if instrument_kind == Some(grain::KIND) {
+                            if let Some(path) = self.grain.show(
+                                ui,
+                                card,
+                                chain,
+                                &params,
+                                self.device_meters.as_ref(),
+                                commands,
+                            ) {
+                                self.effect_request = Some(EffectTarget {
+                                    stamp: chain.session.stamp(),
+                                    track: chain.track,
+                                    device: card.id,
+                                    slot: card.slot,
+                                    request: EffectRequest::LoadGrain(path),
+                                });
+                            }
+                        } else if instrument_kind == Some(pendulum::KIND) {
+                            let (live, actions) =
+                                self.device_meters.as_ref().map_or((None, None), |meters| {
+                                    meters.pendulum(chain.session, chain.track)
+                                });
+                            pendulum::show(ui, card, chain, &params, commands, live, actions);
+                        } else if card.stage == DeviceKind::Instrument {
                             let mut scope = [0.0; ndms_instruments::GRAIN_SCOPE_VALUES];
                             let mut audio = [0.0; filter_graph::SPECTRUM_SAMPLES];
-                            let live = self.instrument_meters.as_ref().and_then(|meters| {
+                            let live = self.device_meters.as_ref().and_then(|meters| {
                                 meters.read(chain.session, chain.track, &mut scope, &mut audio)
                             });
-                            if kind(card) == Some(0) {
-                                synth::show(ui, card, chain, &params, commands, live);
-                                return;
+                            match instrument_kind {
+                                Some(0) => synth::show(ui, card, chain, &params, commands, live),
+                                Some(1) => {
+                                    self.sampler.show(ui, card, chain, &params, commands, live)
+                                }
+                                Some(aurora::KIND) => {
+                                    self.aurora.show(ui, card, chain, &params, commands, live);
+                                }
+                                Some(2) => physical::show(ui, card, chain, &params, commands, live),
+                                Some(9) => operator::show(ui, card, chain, &params, commands, live),
+                                Some(rhythm::KIND) => {
+                                    if let Some(address) =
+                                        rhythm::show(ui, card, chain, &params, commands, live, dock)
+                                    {
+                                        self.open_child(ui.ctx(), card, chain, address);
+                                    }
+                                }
+                                Some(consort::KIND) => {
+                                    consort::show(ui, card, chain, &params, commands, live)
+                                }
+                                Some(flux::KIND) => flux::show(
+                                    ui,
+                                    card,
+                                    chain,
+                                    &params,
+                                    commands,
+                                    live.map(|(values, _, _)| values),
+                                ),
+                                Some(keys::KIND) => {
+                                    keys::show(ui, card, chain, &params, commands, live)
+                                }
+                                Some(18) => twin::show(ui, card, chain, &params, commands, live),
+                                _ => {}
                             }
-                            let stamp = chain.session.stamp();
-                            envelope::show(
-                                ui,
-                                card,
-                                stamp,
-                                &params,
-                                commands,
-                                live.map_or(&[][..], |(values, _, _)| values),
-                            );
-                            filter_graph::show(
-                                ui,
-                                card,
-                                stamp,
-                                &params,
-                                commands,
-                                live.map(|(_, rate, audio)| (rate, audio)),
-                            );
+                            if !matches!(instrument_kind, Some(0 | 1 | aurora::KIND | flux::KIND)) {
+                                let stamp = chain.session.stamp();
+                                envelope::show(
+                                    ui,
+                                    card,
+                                    stamp,
+                                    &params,
+                                    commands,
+                                    live.map_or(&[][..], |(values, _, _)| values),
+                                );
+                                if kind(card) != Some(9) {
+                                    filter_graph::show(
+                                        ui,
+                                        card,
+                                        stamp,
+                                        &params,
+                                        commands,
+                                        live.map(|(_, rate, audio)| (rate, audio)),
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(midi) = (card.stage == DeviceKind::Midi)
+                            .then(|| kind(card).and_then(midi_kind))
+                            .flatten()
+                        {
+                            let live = self.device_meters.as_ref().and_then(|meters| {
+                                meters.midi_effect(chain.session, chain.track, card.slot)
+                            });
+                            midi_panel::show(ui, card, chain, midi, live, in_window, commands);
                         }
                         if let Some(support) = self.automation_support.as_ref().filter(|cached| {
                             cached.stamp == chain.session.stamp() && cached.device == card.id
@@ -971,13 +1109,26 @@ impl DeviceEditor {
                                 }
                             }
                         }
-                        parameter_groups(ui, &params, |index, value| {
-                            commands.push(Command::SetDeviceParameter {
-                                device: card.id,
-                                index,
-                                value,
+                        if card.stage != DeviceKind::Midi
+                            && !matches!(
+                                instrument_kind,
+                                Some(
+                                    0 | 1
+                                        | grain::KIND
+                                        | pendulum::KIND
+                                        | aurora::KIND
+                                        | flux::KIND
+                                )
+                            )
+                        {
+                            parameter_groups(ui, &params, |index, value| {
+                                commands.push(Command::SetDeviceParameter {
+                                    device: card.id,
+                                    index,
+                                    value,
+                                });
                             });
-                        });
+                        }
                     }
                     Ok(_) => {}
                     Err(reason) => {
@@ -1434,7 +1585,10 @@ fn sample_selector(ui: &mut Ui, card: Card<'_>, tracks: &[Value], commands: &mut
     let current = card.value["sampler"]["sample"].as_str().unwrap_or("");
     let mut choices = BTreeMap::new();
     for track in tracks {
-        for clip in array(&track["audioClips"]) {
+        let slots = array(&track["sessionSlots"])
+            .iter()
+            .map(|slot| &slot["audio"]);
+        for clip in array(&track["audioClips"]).iter().chain(slots) {
             if let Some(sample) = clip["sample"].as_str().filter(|sample| !sample.is_empty()) {
                 let name = clip["name"]
                     .as_str()
@@ -1460,11 +1614,10 @@ fn sample_selector(ui: &mut Ui, card: Card<'_>, tracks: &[Value], commands: &mut
         } else {
             current
         });
-    if !card.value["state"].is_null() {
-        return;
-    }
     if choices.is_empty() {
-        ui.label(theme::secondary("Import an audio clip to use its sample."));
+        if current.is_empty() {
+            ui.label(theme::secondary("Import an audio clip to use its sample."));
+        }
         return;
     }
     ComboBox::from_id_salt("sampler-source")
@@ -1584,7 +1737,12 @@ mod tests {
                     .show(ctx, |ui| {
                         let right = ui.max_rect().right();
                         editor.show(ui, session, Some(track), &mut commands);
-                        assert!(ui.min_rect().right() <= right + 1.0);
+                        assert!(
+                            ui.min_rect().right() <= right + 1.0,
+                            "card {:?} expanded the device strip to {} past {right}",
+                            session.document().manifest()["tracks"][0]["instrument"]["kind"],
+                            ui.min_rect().right()
+                        );
                     });
             },
         );

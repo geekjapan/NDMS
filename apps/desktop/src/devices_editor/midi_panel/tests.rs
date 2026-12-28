@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2, Rect};
+use ndms_project::ProjectDocument;
+use ndms_session::{DeviceKind, ProjectSession};
+use serde_json::json;
+
+use super::*;
+use crate::devices_editor::tests::{test_context, text_position};
+
+fn project(kind: MidiEffectKind) -> ProjectSession {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "tracks": [{
+                "type": 1,
+                "instrument": {"kind": 0},
+                "midiEffects": [{"kind": kind as i32}],
+                "midiClips": [{"startBeat": 0, "lengthBeats": 4, "active": true,
+                    "notes": [{"pitch": 61, "start": 0, "length": 2, "velocity": 0.8}]}]
+            }]
+        }))
+        .unwrap();
+    ProjectSession::new(document)
+}
+
+fn frame(
+    ctx: &egui::Context,
+    session: &ProjectSession,
+    effect: MidiEffectKind,
+    live: Option<&MidiEffectObserver>,
+    events: Vec<Event>,
+) -> (Vec<egui::epaint::ClippedShape>, Vec<Command>) {
+    let tracks = session.document().manifest()["tracks"].as_array().unwrap();
+    let track = session.track_id(0).unwrap();
+    let node = &tracks[0];
+    let card = Card {
+        stage: DeviceKind::Midi,
+        id: session.device_id(track, DeviceKind::Midi, 0).unwrap(),
+        slot: 0,
+        value: &node["midiEffects"][0],
+    };
+    let chain = Chain {
+        session,
+        track,
+        tracks,
+        node,
+        len: 1,
+        language: crate::settings::Language::English,
+    };
+    let mut commands = Vec::new();
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(206.0, 1100.0))),
+            events,
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let right = ui.max_rect().right();
+                show(ui, card, chain, effect, live, false, &mut commands);
+                assert!(
+                    ui.min_rect().right() <= right + 1.0,
+                    "{effect:?} overflowed a 206px dock: {} > {right}",
+                    ui.min_rect().right()
+                );
+            });
+        },
+    );
+    (output.shapes, commands)
+}
+
+fn pointer(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+fn click(pos: Pos2) -> Vec<Event> {
+    vec![
+        Event::PointerMoved(pos),
+        pointer(pos, true),
+        pointer(pos, false),
+    ]
+}
+
+#[test]
+fn six_midi_panels_switch_size_and_show_graphs_in_a_narrow_dock() {
+    use MidiEffectKind::*;
+    for (effect, label) in [
+        (Arpeggiator, "Pattern · preview chord"),
+        (Scale, "Note map"),
+        (NoteLength, "Gate · input / output"),
+        (Velocity, "Transfer · input → output velocity"),
+        (Random, "Random output preview · waiting for MIDI"),
+        (Chord, "Result preview · C3  C3 E3 G3 B3"),
+    ] {
+        let ctx = test_context();
+        let mut session = project(effect);
+        let (shapes, _) = frame(&ctx, &session, effect, None, vec![]);
+        text_position(&shapes, label);
+        let small = text_position(&shapes, "S");
+        let (_, commands) = frame(&ctx, &session, effect, None, click(small));
+        assert!(
+            matches!(commands.as_slice(), [Command::SetDeviceParameter { index, value, .. }]
+            if *index == view_index(effect) && *value == 1.0),
+            "{effect:?}"
+        );
+        session.apply(session.stamp(), &commands).unwrap();
+        let (shapes, _) = frame(&ctx, &session, effect, None, vec![]);
+        text_position(&shapes, label);
+        session.undo(session.stamp()).unwrap();
+        let value = &session.document().manifest()["tracks"][0]["midiEffects"][0];
+        assert_eq!(parameter_values(value).unwrap()[view_index(effect)], 0.0);
+    }
+}
+
+#[test]
+fn scale_note_map_preserves_the_preset_mask_and_undo_removes_one_edit() {
+    let ctx = test_context();
+    let mut session = project(MidiEffectKind::Scale);
+    let (shapes, _) = frame(&ctx, &session, MidiEffectKind::Scale, None, vec![]);
+    let cell = text_position(&shapes, "C♯→D");
+    let (_, commands) = frame(&ctx, &session, MidiEffectKind::Scale, None, click(cell));
+    assert!(!commands.is_empty());
+    session.apply(session.stamp(), &commands).unwrap();
+    let values = |session: &ProjectSession| {
+        parameter_values(&session.document().manifest()["tracks"][0]["midiEffects"][0]).unwrap()
+    };
+    let edited = values(&session);
+    assert_eq!(edited[1], 10.0);
+    assert_eq!(edited[4], 1.0); // C♯ added to the default minor scale.
+    assert_eq!(edited[6], 1.0); // E♭ retained from the minor scale.
+    assert_eq!(edited[7], 0.0); // E♮ retained outside the minor scale.
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(values(&session)[1], 1.0);
+    assert_eq!(values(&session)[4], 0.0);
+}
+
+#[test]
+fn arp_pointer_stroke_writes_one_undoable_lane_edit() {
+    let ctx = test_context();
+    let mut session = project(MidiEffectKind::Arpeggiator);
+    let effect = MidiEffectKind::Arpeggiator;
+    let (shapes, _) = frame(&ctx, &session, effect, None, vec![]);
+    let groove = text_position(&shapes, "Groove");
+    frame(&ctx, &session, effect, None, click(groove));
+    let (shapes, _) = frame(&ctx, &session, effect, None, vec![]);
+    let step = text_position(&shapes, "Step");
+    let start = egui::pos2(18.0, step.y - 28.0);
+    let end = egui::pos2(168.0, step.y - 101.0);
+    assert!(
+        frame(
+            &ctx,
+            &session,
+            effect,
+            None,
+            vec![Event::PointerMoved(start), pointer(start, true)]
+        )
+        .1
+        .is_empty()
+    );
+    assert!(
+        frame(&ctx, &session, effect, None, vec![Event::PointerMoved(end)])
+            .1
+            .is_empty()
+    );
+    let (_, commands) = frame(&ctx, &session, effect, None, vec![pointer(end, false)]);
+    assert!(
+        commands.len() >= 8,
+        "expected lane edits over the dragged range, got {commands:?}"
+    );
+    session.apply(session.stamp(), &commands).unwrap();
+    let values = |session: &ProjectSession| {
+        parameter_values(&session.document().manifest()["tracks"][0]["midiEffects"][0]).unwrap()
+    };
+    let edited = values(&session);
+    assert!(
+        edited[13] < 0.4 && edited[24] > 0.6,
+        "stroke produced {:?}",
+        &edited[13..29]
+    );
+    session.undo(session.stamp()).unwrap();
+    assert!(values(&session)[13..29].iter().all(|&value| value == 0.8));
+}
+
+#[test]
+fn random_readback_survives_midi_processor_handoff_and_stale_meter_is_hidden() {
+    use crate::playback::DeviceMeters;
+    use ndms_engine::Renderer;
+    use ndms_realtime::GraphStamp;
+
+    let mut session = project(MidiEffectKind::Random);
+    let track = session.track_id(0).unwrap();
+    let graph = |session: &ProjectSession| GraphStamp {
+        generation: session.stamp().generation,
+        revision: session.stamp().revision,
+    };
+    let mut original = Renderer::prepare(session.document(), 48_000).unwrap();
+    let old_meter = DeviceMeters::observe(&mut original, graph(&session))
+        .unwrap()
+        .unwrap();
+    original.process(&mut [[0.0; 2]; 256]);
+    let old = old_meter.midi_effect(&session, track, 0).unwrap();
+    let mut scope = [0.0; MIDI_SCOPE_CAPACITY];
+    assert_eq!(old.scope(&mut scope), 21);
+    assert_eq!(scope[10], 1.0);
+    assert_eq!(scope[15], 61.0);
+    let count = scope[11];
+    let drops = scope[12];
+
+    session
+        .apply(
+            session.stamp(),
+            &[Command::RenameTrack {
+                track,
+                name: "Renamed".into(),
+            }],
+        )
+        .unwrap();
+    assert!(old_meter.midi_effect(&session, track, 0).is_none());
+    let mut next = Renderer::prepare(session.document(), 48_000).unwrap();
+    let meters = DeviceMeters::observe(&mut next, graph(&session))
+        .unwrap()
+        .unwrap();
+    assert!(next.continue_routing_from(&mut original));
+    next.continue_session_wires(&mut original, true);
+    let observer = meters.midi_effect(&session, track, 0).unwrap();
+    let ctx = test_context();
+    let (shapes, _) = frame(
+        &ctx,
+        &session,
+        MidiEffectKind::Random,
+        Some(observer),
+        vec![],
+    );
+    text_position(
+        &shapes,
+        &format!("Bar 1 · 1 notes · {count:.0} changed · {drops:.0} dropped"),
+    );
+}

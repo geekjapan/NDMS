@@ -1,0 +1,511 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Adapted from Nota CrushViews at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use std::f64::consts::TAU;
+
+use eframe::egui::{self, Painter, Rect, RichText, Shape, Stroke, StrokeKind, Ui};
+
+use super::{Panel, fraction, frequency, tabs};
+use crate::theme::{AMBER, GRID, INK, LINE, MUTED, SOLO};
+
+const BITS: usize = 0;
+const RATE: usize = 1;
+const MODE: usize = 2;
+const FILTER: usize = 6;
+const DRIVE: usize = 10;
+const HEADER: usize = 32;
+const BANDS: usize = 40;
+
+pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let mut mode = (panel.value(MODE) * 2.0).round().clamp(0.0, 2.0) as usize;
+    ui.horizontal_wrapped(|ui| {
+        for (i, label) in ["Digital", "Analog", "Fold"].into_iter().enumerate() {
+            if ui.selectable_value(&mut mode, i, label).changed() {
+                panel.set(MODE, i as f64 / 2.0);
+            }
+        }
+    });
+    let settings = Settings {
+        bits: 1.0 + 23.0 * normalized(panel, BITS),
+        rate: reduced_rate(panel.rate, normalized(panel, RATE)),
+        drive: normalized(panel, DRIVE),
+        mode,
+    };
+    match tabs(ui, &["Quantiser", "Spectrum", "Transfer"]) {
+        1 => spectrum(ui, panel, settings),
+        2 => transfer(ui, panel, settings),
+        _ => quantiser(ui, panel, settings),
+    }
+}
+
+struct Settings {
+    bits: f64,
+    rate: f64,
+    drive: f64,
+    mode: usize,
+}
+
+impl Settings {
+    fn drive_db(&self) -> f32 {
+        (self.drive as f32).mul_add(36.0, -12.0)
+    }
+
+    fn gain(&self) -> f32 {
+        10.0_f32.powf(self.drive_db() / 20.0)
+    }
+
+    fn quantise(&self, x: f32, levels: f32) -> f32 {
+        let shaped = match self.mode {
+            1 => {
+                let x = x * 1.5;
+                let x2 = x * x;
+                let soft = if x.abs() >= 4.2 {
+                    x.signum()
+                } else {
+                    x * (x2 * (x2 * (378.0 + x2) + 17_325.0) + 135_135.0)
+                        / (x2 * (x2 * (28.0 * x2 + 3150.0) + 62_370.0) + 135_135.0)
+                };
+                soft / 0.905
+            }
+            2 => {
+                let folded = (x * 2.5 + 0.7).rem_euclid(2.8);
+                1.0 - (folded - 1.4).abs() / 0.7
+            }
+            _ => x,
+        };
+        let span = (levels - 1.0).max(1.0);
+        (shaped * span).round() * span.recip()
+    }
+}
+
+fn normalized(panel: &Panel<'_>, index: usize) -> f64 {
+    panel.value(index).clamp(0.0, 1.0)
+}
+
+fn reduced_rate(sample_rate: f64, control: f64) -> f64 {
+    500.0 * (sample_rate * 0.48 / 500.0).powf(control)
+}
+
+fn post_filter(control: f64) -> f64 {
+    200.0 * 100.0_f64.powf(control)
+}
+
+fn quantiser(ui: &mut Ui, panel: &mut Panel<'_>, mut settings: Settings) {
+    let Some(plot) = panel.plot(ui, 116.0, "Drag ↔ rate · ↕ bits · double-click to reset")
+    else {
+        return;
+    };
+    if let Some(g) = plot.gesture {
+        let delta = g.at - g.start;
+        let bits = normalized(panel, BITS) - f64::from(delta.y / (plot.rect.height() * 1.6));
+        let rate =
+            normalized(panel, RATE) + f64::from(delta.x / (plot.rect.width() * 1.2).max(120.0));
+        settings.bits = 1.0 + 23.0 * panel.edit(g, BITS, bits);
+        settings.rate = reduced_rate(panel.rate, panel.edit(g, RATE, rate));
+    }
+    let enlarged = settings.bits > 4.0;
+    let levels = if enlarged {
+        16.0 + (settings.bits - 4.0) * 1.2
+    } else {
+        settings.bits.exp2()
+    } as f32;
+    wave(ui, plot.rect.shrink(4.0), &settings, 100.0, 0.8, levels);
+    ui.label(format!(
+        "{:.1} bit · {:.0} Hz · {:.1} samples/hold",
+        settings.bits,
+        settings.rate,
+        (panel.rate / settings.rate).max(1.0)
+    ));
+    ui.label(if enlarged {
+        "100 Hz test sine · quantisation steps enlarged"
+    } else {
+        "100 Hz test sine"
+    });
+}
+
+fn wave(ui: &Ui, rect: Rect, settings: &Settings, hz: f64, amplitude: f32, levels: f32) {
+    let p = ui.painter().with_clip_rect(rect);
+    let y = |v| amplitude_y(rect, v, 1.2);
+    let gain = settings.gain() * amplitude;
+    let input = |t: f64| (t * (TAU * hz / 100.0)).sin() as f32 * gain;
+    for level in [-1.0, -0.5, 0.0, 0.5, 1.0] {
+        p.hline(rect.x_range(), y(level), Stroke::new(1.0, GRID));
+    }
+    p.add(Shape::line(
+        (0..=128)
+            .map(|i| {
+                let t = i as f64 / 128.0;
+                egui::pos2(egui::lerp(rect.x_range(), t as f32), y(input(t)))
+            })
+            .collect(),
+        Stroke::new(1.0, MUTED),
+    ));
+    // Collapse sub-pixel periods into one display sample at high project rates.
+    let period = (100.0 / settings.rate).max(1.0 / f64::from((2.0 * rect.width()).min(512.0)));
+    let mut steps = Vec::new();
+    let mut t = 0.0;
+    while t < 1.0 {
+        let sample = (t * settings.rate / 100.0 + 1e-9).floor() * 100.0 / settings.rate;
+        let level = y(settings.quantise(input(sample), levels));
+        let next = (t + period).min(1.0);
+        steps.push(egui::pos2(egui::lerp(rect.x_range(), t as f32), level));
+        steps.push(egui::pos2(egui::lerp(rect.x_range(), next as f32), level));
+        t = next;
+    }
+    p.add(Shape::line(steps, Stroke::new(1.7, SOLO)));
+}
+
+fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, settings: Settings) {
+    let Some(plot) = panel.plot(
+        ui,
+        116.0,
+        "Drag the Nyquist or post filter line · double-click to reset",
+    ) else {
+        return;
+    };
+    let rect = plot.rect.shrink(5.0);
+    let x = |hz| egui::lerp(rect.x_range(), fraction(hz) as f32);
+    let mut nyquist = settings.rate * 0.5;
+    let mut filter = post_filter(normalized(panel, FILTER));
+    if let Some(g) = plot.gesture {
+        let near = (g.start.x - x(nyquist)).abs();
+        let other = (g.start.x - x(filter)).abs();
+        if (g.reset || g.start != g.at) && near.min(other) <= 6.0 {
+            let hz = frequency(f64::from((g.at.x - rect.left()) / rect.width()));
+            let filter_hit = if (near - other).abs() < 0.5 {
+                g.start.y > rect.center().y
+            } else {
+                other < near
+            };
+            if filter_hit {
+                filter = post_filter(panel.edit(g, FILTER, (hz / 200.0).log10() / 2.0));
+            } else {
+                let scale = (panel.rate * 0.48 / 500.0).ln();
+                if scale != 0.0 {
+                    nyquist = 0.5
+                        * reduced_rate(panel.rate, panel.edit(g, RATE, (hz / 250.0).ln() / scale));
+                }
+            }
+        }
+    }
+    let p = ui.painter().with_clip_rect(plot.rect);
+    for hz in [100.0, 1000.0, 10_000.0] {
+        p.vline(x(hz), rect.y_range(), Stroke::new(1.0, GRID));
+    }
+    for t in [1.0 / 3.0, 2.0 / 3.0] {
+        p.hline(
+            rect.x_range(),
+            egui::lerp(rect.y_range(), t),
+            Stroke::new(1.0, GRID),
+        );
+    }
+    // Bands belong to the published Nyquist, even during a pending parameter gesture.
+    if let Some((header, bands)) = spectrum_scope(panel.scope) {
+        draw_bands(&p, rect, bands, f64::from(header[20]));
+        ui.label(format!(
+            "Added (THD+N) {:.1}% · Images {:+.1} dB",
+            header[11] * 100.0,
+            header[12],
+        )).on_hover_text("Bright bars show added content above the reduced Nyquist. Outlines show energy removed by the effect.");
+    } else {
+        ui.add(egui::Label::new("No live spectrum").truncate());
+    }
+    for (hz, y, color) in [
+        (nyquist, rect.top() + 5.0, AMBER),
+        (filter, rect.bottom() - 5.0, SOLO),
+    ] {
+        p.vline(x(hz), rect.y_range(), Stroke::new(1.0, color));
+        p.circle_filled(egui::pos2(x(hz), y), 3.0, color);
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(format!("Nyquist {nyquist:.0} Hz")).color(AMBER));
+        ui.label(RichText::new(format!("Post filter {filter:.0} Hz")).color(SOLO));
+    });
+}
+
+fn spectrum_scope(scope: &[f32]) -> Option<(&[f32], &[f32])> {
+    let header = scope.get(..HEADER)?;
+    let bands = scope.get(HEADER..HEADER + 2 * BANDS)?;
+    (header[22] > 0.5 && header[19] == BANDS as f32).then_some((header, bands))
+}
+
+fn draw_bands(p: &Painter, rect: Rect, bands: &[f32], nyquist: f64) {
+    let y = |db: f32| egui::lerp(rect.y_range(), (-db / 84.0).clamp(0.0, 1.0));
+    let width = rect.width() / BANDS as f32;
+    let (input, output) = bands.split_at(BANDS);
+    for (i, (&input, &output)) in input.iter().zip(output).enumerate() {
+        let shared = y(input.min(output));
+        let left = rect.left() + i as f32 * width;
+        let right = left + width * 0.86;
+        let band =
+            |top, bottom| Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom));
+        if shared < rect.bottom() {
+            p.rect_filled(band(shared, rect.bottom()), 0, INK.gamma_multiply(0.7));
+        }
+        if output > input + 1.0 && y(output) < shared {
+            let hz = frequency((i as f64 + 0.5) / BANDS as f64);
+            let color = if hz > nyquist {
+                AMBER
+            } else {
+                AMBER.gamma_multiply(0.46)
+            };
+            p.rect_filled(band(y(output), shared), 0, color);
+        }
+        if input > output + 3.0 && y(input) < shared {
+            p.rect_stroke(
+                band(y(input), shared),
+                0,
+                Stroke::new(1.0, MUTED),
+                StrokeKind::Inside,
+            );
+        }
+    }
+}
+
+fn transfer(ui: &mut Ui, panel: &mut Panel<'_>, mut settings: Settings) {
+    let Some(plot) = panel.plot(ui, 116.0, "Drag ↕ drive · double-click to reset") else {
+        return;
+    };
+    if let Some(g) = plot.gesture {
+        let drive = settings.drive + f64::from((g.start.y - g.at.y) / (plot.rect.height() * 1.4));
+        settings.drive = panel.edit(g, DRIVE, drive);
+    }
+    let rect = plot.rect.shrink(5.0);
+    let p = ui.painter().with_clip_rect(plot.rect);
+    let point = |input: f32, output: f32| {
+        egui::pos2(
+            egui::lerp(rect.x_range(), (input + 1.0) * 0.5),
+            amplitude_y(rect, output, 1.1),
+        )
+    };
+    p.vline(rect.center().x, rect.y_range(), Stroke::new(1.0, GRID));
+    p.hline(rect.x_range(), rect.center().y, Stroke::new(1.0, GRID));
+    p.line_segment([point(-1.0, -1.0), point(1.0, 1.0)], Stroke::new(1.0, LINE));
+    let levels = (settings.bits as f32).exp2();
+    let gain = settings.gain();
+    let response = |input| point(input, settings.quantise(input * gain, levels));
+    p.add(Shape::line(
+        (0..=240)
+            .map(|i| response(i as f32 / 120.0 - 1.0))
+            .collect(),
+        Stroke::new(1.8, SOLO),
+    ));
+    if let Some(&peak) = panel
+        .scope
+        .get(16)
+        .filter(|&&peak| peak.is_finite() && peak > 1e-4)
+    {
+        p.circle_filled(response((peak / gain).clamp(0.0, 1.0)), 3.0, AMBER);
+    }
+    ui.label(format!(
+        "Drive {:+.1} dB · {:.0} levels",
+        settings.drive_db(),
+        levels
+    ));
+    let (_, wave_rect) = ui.allocate_space(egui::vec2(ui.available_width(), 58.0));
+    if ui.is_rect_visible(wave_rect) && wave_rect.width() >= 16.0 {
+        wave(ui, wave_rect.shrink(4.0), &settings, 200.0, 1.0, levels);
+        ui.label("200 Hz test sine");
+    }
+}
+
+fn amplitude_y(rect: Rect, sample: f32, limit: f32) -> f32 {
+    rect.center().y - sample.clamp(-limit, limit) * rect.height() / (2.0 * limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui::{CentralPanel, Context, Event, FullOutput, Pos2, RawInput};
+    use ndms_effects::{Effect, Frame, ProcessContext};
+    use ndms_session::{Command, DeviceKind, ProjectSession};
+
+    use super::*;
+    use crate::devices_editor::effect_panel::tests::{button, drag, frame, plot, session};
+    use crate::devices_editor::{parameters::parameters, tests as editor};
+
+    fn click(ctx: &Context, song: &ProjectSession, at: Pos2) -> Vec<Command> {
+        frame(
+            ctx,
+            song,
+            vec![Event::PointerMoved(at), button(at, true), button(at, false)],
+        )
+        .1
+    }
+
+    #[test]
+    fn quantiser_spectrum_and_transfer_edit_expected_controls() {
+        let ctx = editor::test_context();
+        let mut song = session(12);
+        let initial = song.document().manifest().clone();
+        let (first, _) = frame(&ctx, &song, vec![]);
+        let graph = plot(&first);
+        let start = graph.center();
+        let end = start + egui::vec2(graph.width() * 0.12, -graph.height() * 0.16);
+        let edits = drag(&ctx, &song, start, end);
+        assert!(
+            matches!(&edits[..], [
+            Command::SetDeviceParameter { index: BITS, value: bits, .. },
+            Command::SetDeviceParameter { index: RATE, value: rate, .. }
+        ] if (*bits - 0.65).abs() < 1e-5 && (*rate - 0.45).abs() < 1e-5),
+            "{edits:?}"
+        );
+        song.apply(song.stamp(), &edits).unwrap();
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(*song.document().manifest(), initial);
+
+        assert!(
+            click(
+                &ctx,
+                &song,
+                editor::text_position(&first.shapes, "Spectrum")
+            )
+            .is_empty()
+        );
+        let graph = plot(&frame(&ctx, &song, vec![]).0).shrink(5.0);
+        let at = |hz| {
+            egui::pos2(
+                egui::lerp(graph.x_range(), fraction(hz) as f32),
+                graph.center().y,
+            )
+        };
+        let nyquist = 0.5 * 500.0 * 46.08_f64.powf(0.35);
+        let edits = drag(&ctx, &song, at(nyquist), at(2_000.0));
+        assert!(
+            matches!(&edits[..], [
+            Command::SetDeviceParameter { index: RATE, value, .. }
+        ] if (*value - 8.0_f64.ln() / 46.08_f64.ln()).abs() < 1e-5),
+            "{edits:?}"
+        );
+        let filter = 200.0 * 100.0_f64.powf(0.85);
+        let edits = drag(&ctx, &song, at(filter), at(2_000.0));
+        assert!(
+            matches!(&edits[..], [
+            Command::SetDeviceParameter { index: FILTER, value, .. }
+        ] if (*value - 0.5).abs() < 1e-5),
+            "{edits:?}"
+        );
+
+        let start = at(filter);
+        let end = at(4_000.0);
+        frame(
+            &ctx,
+            &song,
+            vec![Event::PointerMoved(start), button(start, true)],
+        );
+        frame(&ctx, &song, vec![Event::PointerMoved(end)]);
+        song.apply(song.stamp(), &edits).unwrap();
+        assert!(frame(&ctx, &song, vec![button(end, false)]).1.is_empty());
+
+        let (output, _) = frame(&ctx, &song, vec![]);
+        click(
+            &ctx,
+            &song,
+            editor::text_position(&output.shapes, "Transfer"),
+        );
+        let graph = plot(&frame(&ctx, &song, vec![]).0);
+        let edits = drag(
+            &ctx,
+            &song,
+            graph.center(),
+            graph.center() - egui::vec2(0.0, 16.24),
+        );
+        assert!(
+            matches!(&edits[..], [
+            Command::SetDeviceParameter { index: DRIVE, value, .. }
+        ] if (*value - 0.433).abs() < 1e-4),
+            "{edits:?}"
+        );
+
+        let (output, _) = frame(&ctx, &song, vec![]);
+        let edits = click(&ctx, &song, editor::text_position(&output.shapes, "Fold"));
+        assert!(matches!(
+            &edits[..],
+            [Command::SetDeviceParameter {
+                index: MODE,
+                value: 1.0,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn spectrum_draws_published_images_and_handles_short_scope() {
+        let mut effect =
+            Effect::prepare(&serde_json::json!({"builtinKind":12}), 48_000, 256).unwrap();
+        let observer = effect.enable_observation().unwrap();
+        for block in 0..16 {
+            let mut frames: [Frame; 256] = std::array::from_fn(|i| {
+                let sample = (TAU * 750.0 * (block * 256 + i) as f64 / 48_000.0).sin() * 0.6;
+                [sample as f32; 2]
+            });
+            effect.process(
+                &mut frames,
+                ProcessContext {
+                    start_frame: block as u64 * 256,
+                    beat: 0.0,
+                    bpm: 120.0,
+                    playing: true,
+                    beats_per_bar: 4.0,
+                    sidechain: None,
+                },
+            );
+        }
+        let mut scope = [0.0; HEADER + 2 * BANDS];
+        assert_eq!(observer.read_scope(&mut scope), scope.len());
+        assert!(scope[12] > -30.0, "images {} dB", scope[12]);
+
+        let ctx = editor::test_context();
+        let song = session(12);
+        let draw = |scope: &[f32]| -> FullOutput {
+            let value = &song.document().manifest()["tracks"][0]["devices"][0];
+            let stage = DeviceKind::Audio;
+            let track = song.track_id(0).unwrap();
+            let params = parameters(stage, value, None).unwrap();
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(145.0, 440.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        ui.data_mut(|data| data.insert_temp(ui.id().with("graph-tabs"), 1_usize));
+                        let mut edits = vec![];
+                        let mut panel = Panel {
+                            card: super::super::super::Card {
+                                id: song.device_id(track, stage, 0).unwrap(),
+                                stage,
+                                slot: 0,
+                                value,
+                            },
+                            stamp: song.stamp(),
+                            params: &params,
+                            info: ndms_effects::builtin_parameters(12).unwrap(),
+                            commands: &mut edits,
+                            rate: 48_000.0,
+                            scope,
+                            session: &song,
+                            lfo: None,
+                            observer: None,
+                            request: None,
+                        };
+                        show(ui, &mut panel);
+                        assert!(ui.min_rect().right() <= ui.max_rect().right() + 1.0);
+                        assert!(edits.is_empty());
+                    });
+                },
+            )
+        };
+        let empty = draw(&scope[..HEADER + 2 * BANDS - 1]);
+        editor::text_position(&empty.shapes, "No live spectrum");
+        let observed = draw(&scope);
+        assert!(observed.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, Shape::Rect(rect) if rect.fill == AMBER && rect.rect.height() > 2.0)
+        }));
+        assert!(
+            !empty.shapes.iter().any(|clipped| {
+                matches!(&clipped.shape, Shape::Rect(rect) if rect.fill == AMBER)
+            })
+        );
+    }
+}

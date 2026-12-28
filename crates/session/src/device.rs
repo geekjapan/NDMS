@@ -10,6 +10,7 @@ use crate::{
     BuiltinDeviceEdit, Command, DeviceId, DeviceKind, SampleInstrumentKind, SessionError, TrackId,
 };
 
+pub(crate) mod eq;
 mod instrument;
 pub use instrument::replace_instrument_row;
 pub mod preset;
@@ -148,6 +149,37 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             let position = position(edit, *device)?;
             set_parameter(edit, position, *index, *value)?;
         }
+        EditAuroraWavetable {
+            device,
+            osc,
+            edit: change,
+        } => {
+            use ndms_instruments::aurora_authoring::{KIND, edit_wavetable};
+
+            let pos = position(edit, *device)?;
+            if pos.kind != DeviceKind::Instrument || code(get(edit, pos), pos.kind)? != KIND {
+                return Err(SessionError::InvalidEdit("device is not Aurora"));
+            }
+            let original = read_native_state(edit, pos)?.unwrap_or_default();
+            let instrument = get_mut(edit, pos)?;
+            if let Some(bytes) = edit_wavetable(&original, instrument, *osc, change)?
+                && bytes != original
+            {
+                ndms_instruments::parameter_values(KIND, Some(&bytes))?;
+                let (document, reference) = edit.document.with_plugin_state(&bytes)?;
+                edit.document = std::borrow::Cow::Owned(document);
+                get_mut(edit, pos)?["state"] = json!(reference);
+            }
+        }
+        SetEqBandLabel {
+            device,
+            band,
+            expected,
+            label,
+        } => {
+            let position = position(edit, *device)?;
+            eq::set_label(edit, position, *band, expected, label)?;
+        }
         SetDeviceBypass { device, bypassed } => {
             let position = position(edit, *device)?;
             if position.kind == DeviceKind::Instrument && *bypassed {
@@ -221,32 +253,64 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             )?;
         }
         SetSamplerSample { device, sample } => {
-            let position = position(edit, *device)?;
-            if position.kind != DeviceKind::Instrument
-                || get(edit, position)["kind"].as_u64() != Some(1)
-            {
-                return Err(SessionError::InvalidEdit(
-                    "sample assignment needs a Sampler instrument",
-                ));
-            }
-            if !get(edit, position)["state"].is_null() {
-                return Err(SessionError::InvalidEdit(
-                    "sampler has opaque state that may override its sample",
-                ));
-            }
-            edit.document.resolve_sample(sample)?;
-            let instrument = get_mut(edit, position)?;
-            let sampler = object(instrument, "instrument")?
-                .entry("sampler")
-                .or_insert_with(|| json!({}));
-            let sampler = object(sampler, "sampler")?;
-            if sampler.get("sample").and_then(Value::as_str) != Some(sample) {
+            let pos = position(edit, *device)?;
+            let instrument = native_sampler(edit, pos)?;
+            if instrument["sampler"]["sample"].as_str() != Some(sample) {
+                edit.document.resolve_sample(sample)?;
+                let mut state = read_native_state_with_limit(&edit.document, instrument, 4096)?;
+                if let Some(bytes) = state.as_mut().filter(|bytes| !bytes.is_empty())
+                    && crate::prepared_sample::edit_sampler_program(&edit.document, bytes, false)?.0
+                {
+                    store_sampler_state(edit, pos, bytes)?;
+                }
+                let sampler = object(get_mut(edit, pos)?, "instrument")?
+                    .entry("sampler")
+                    .or_insert_with(|| json!({}));
+                if sampler.is_null() {
+                    *sampler = json!({});
+                }
+                let sampler = object(sampler, "sampler")?;
                 sampler.remove("ndmsPreparedSample");
                 sampler.insert("sample".into(), json!(sample));
             }
         }
+        SetSamplerProgram { device, program } => {
+            let pos = position(edit, *device)?;
+            let instrument = native_sampler(edit, pos)?;
+            let state = read_native_state_with_limit(&edit.document, instrument, 4096)?;
+            let sampler = &instrument["sampler"];
+            if ndms_instruments::sampler_editor_program(sampler, state.as_deref())? != *program {
+                let bytes =
+                    ndms_instruments::sampler_program_state(sampler, state.as_deref(), program)?;
+                store_sampler_state(edit, pos, &bytes)?;
+            }
+        }
         _ => unreachable!(),
     }
+    Ok(())
+}
+
+fn native_sampler<'a>(
+    edit: &'a Candidate<'_>,
+    pos: DevicePosition,
+) -> Result<&'a Value, SessionError> {
+    let instrument = get(edit, pos);
+    if pos.kind != DeviceKind::Instrument || code(instrument, pos.kind)? != 1 {
+        return Err(SessionError::InvalidEdit("edit requires a native Sampler"));
+    }
+    Ok(instrument)
+}
+
+fn store_sampler_state(
+    edit: &mut Candidate<'_>,
+    pos: DevicePosition,
+    bytes: &[u8],
+) -> Result<(), SessionError> {
+    if let Some(previous) = get(edit, pos)["state"].as_str() {
+        edit.state_prune_candidates.insert(previous.to_owned());
+    }
+    let reference = edit.stage_tracked_state(bytes)?;
+    object(get_mut(edit, pos)?, "instrument")?.insert("state".into(), json!(reference));
     Ok(())
 }
 
@@ -791,10 +855,17 @@ fn set_parameter(
         return Ok(());
     }
     if pos.kind == DeviceKind::Instrument {
-        if !node["state"].is_null() {
-            return Err(SessionError::InvalidEdit(
-                "sampler state may override its inline parameters",
-            ));
+        if let Some(state) = read_native_state_with_limit(&edit.document, node, 4096)?
+            && !state.is_empty()
+        {
+            let sampler = &node["sampler"];
+            let controls = ndms_instruments::sampler_controls(sampler, Some(&state))?;
+            if controls[index] != value as f32 {
+                let bytes =
+                    ndms_instruments::sampler_control_state(sampler, &state, index, value as f32)?;
+                store_sampler_state(edit, pos, &bytes)?;
+            }
+            return Ok(());
         }
         return set_sampler_parameter(edit, pos, index, value);
     }

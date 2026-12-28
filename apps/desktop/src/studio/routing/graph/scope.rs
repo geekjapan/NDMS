@@ -202,6 +202,13 @@ impl Editor {
                 rect.max - egui::vec2(4.0, 20.0),
             );
             let mid = plot.center().y;
+            for quarter in [0.25, 0.5, 0.75] {
+                let x = plot.left() + plot.width() * quarter;
+                painter.line_segment(
+                    [egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
+                    Stroke::new(1.0, theme::LINE),
+                );
+            }
             painter.line_segment(
                 [egui::pos2(plot.left(), mid), egui::pos2(plot.right(), mid)],
                 Stroke::new(1.0, theme::LINE),
@@ -216,6 +223,15 @@ impl Editor {
                 &mut self.x,
                 &mut self.y,
             );
+            if trace.triggered {
+                painter.line_segment(
+                    [
+                        egui::pos2(plot.left(), mid - 4.0),
+                        egui::pos2(plot.left(), mid + 4.0),
+                    ],
+                    Stroke::new(2.0, Jack::Cv.color()),
+                );
+            }
             let scale = ZOOMS[config.zoom] as f32 / 1.15;
             let points = self.x[..trace.count]
                 .iter()

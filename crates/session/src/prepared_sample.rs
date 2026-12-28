@@ -273,10 +273,11 @@ pub(crate) fn info(
         name: receipt.name,
         root,
         loop_enabled: kind == SampleInstrumentKind::Sampler
-            && match receipt.program_loop {
-                Some(enabled) => enabled,
-                None => ndms_instruments::sampler_parameter_values(sampler)?[7] >= 0.25,
-            },
+            && ndms_instruments::sampler_controls(
+                sampler,
+                device::read_native_state_with_limit(document, instrument, 4096)?.as_deref(),
+            )?[7]
+                >= 0.25,
         channels: actual.channels,
         frames: actual.frames,
         sample_rate: actual.sample_rate,
@@ -534,6 +535,27 @@ fn assign_top(
     Ok(())
 }
 
+impl crate::ProjectSession {
+    /// The dedicated Sampler editor reads the small native state once per device revision.
+    pub fn sampler_editor_program(
+        &self,
+        track: TrackId,
+    ) -> Result<(ndms_instruments::SamplerProgram, Vec<f32>), SessionError> {
+        let index = self
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        let document = self.document();
+        let instrument = &document.manifest()["tracks"][index]["instrument"];
+        matching(instrument, SampleInstrumentKind::Sampler)?;
+        let state = device::read_native_state_with_limit(document, instrument, 4096)?;
+        let sampler = &instrument["sampler"];
+        Ok((
+            ndms_instruments::sampler_editor_program(sampler, state.as_deref())?,
+            ndms_instruments::sampler_controls(sampler, state.as_deref())?,
+        ))
+    }
+}
+
 impl crate::CommandSnapshot {
     /// Loop state inherited by a replacement, and whether it follows parameter edits.
     pub fn sampler_replacement_loop(&self, track: TrackId) -> Result<(bool, bool), SessionError> {
@@ -565,7 +587,7 @@ impl crate::CommandSnapshot {
     }
 }
 
-fn edit_sampler_program(
+pub(crate) fn edit_sampler_program(
     document: &ProjectDocument,
     bytes: &mut Vec<u8>,
     reset_loop: bool,

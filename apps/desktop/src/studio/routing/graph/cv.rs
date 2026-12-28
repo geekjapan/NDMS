@@ -34,7 +34,7 @@ impl Patch {
     }
 }
 
-pub(super) fn source_patch(from: Port) -> Option<Patch> {
+fn source_patch(from: Port) -> Option<Patch> {
     let (NodeId::Modulator(track, id), Jack::Cv) = from else {
         return None;
     };
@@ -62,7 +62,7 @@ fn input_port((node, jack): Port) -> Option<(CvOwner, i32, CvInput)> {
 
 #[derive(Clone, Copy)]
 enum Pick {
-    Source,
+    Source(Option<NodeId>),
     Target(Patch),
 }
 
@@ -98,8 +98,53 @@ impl Editor {
         });
     }
 
-    pub(super) fn pick_source(&mut self, node: &Node, device: CvDevice) {
-        self.pick(&node.title, device, Pick::Source);
+    pub(super) fn start(&mut self, graph: &Graph, node: &Node, from: Port) {
+        if let Some(patch) = source_patch(from) {
+            self.patch = Some(patch);
+        } else if let Some(&device) = graph.cv_devices.get(&node.id) {
+            self.pick(&node.title, device, Pick::Source(None));
+        }
+    }
+
+    pub(super) fn accepts_drag(graph: &Graph, from: Port, to: Port) -> bool {
+        source_patch(from).map_or_else(
+            || {
+                graph.cv_devices.contains_key(&from.0)
+                    && to.1 == Jack::Cv
+                    && graph.cv_devices.contains_key(&to.0)
+            },
+            |patch| patch.accepts(graph, to),
+        )
+    }
+
+    pub(super) fn drop_drag(
+        &mut self,
+        graph: &Graph,
+        session: &ProjectSession,
+        from: Port,
+        to: Port,
+        input: &mut StudioInput,
+    ) {
+        if !Self::accepts_drag(graph, from, to) {
+            return;
+        }
+        if let Some(patch) = source_patch(from) {
+            self.drop(graph, session, patch, to, input);
+        } else if let Some(node) = graph.nodes.iter().find(|node| node.id == from.0) {
+            self.pick(
+                &node.title,
+                graph.cv_devices[&from.0],
+                Pick::Source(Some(to.0)),
+            );
+        }
+    }
+
+    fn pick_target(&mut self, graph: &Graph, target: NodeId, patch: Patch) {
+        if let Some(&device) = graph.cv_devices.get(&target)
+            && let Some(node) = graph.nodes.iter().find(|node| node.id == target)
+        {
+            self.pick(&node.title, device, Pick::Target(patch));
+        }
     }
 
     pub(super) fn drop(
@@ -128,10 +173,8 @@ impl Editor {
                     source: Some(id),
                 },
             );
-        } else if let Some(&device) = graph.cv_devices.get(&to.0)
-            && let Some(node) = graph.nodes.iter().find(|node| node.id == to.0)
-        {
-            self.pick(&node.title, device, Pick::Target(patch));
+        } else {
+            self.pick_target(graph, to.0, patch);
         }
     }
 
@@ -212,6 +255,7 @@ impl Editor {
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
+        graph: &Graph,
         session: &ProjectSession,
         language: Language,
         input: &mut StudioInput,
@@ -237,13 +281,15 @@ impl Editor {
             ],
         };
         let title = match picker.pick {
-            Pick::Source => source,
+            Pick::Source(_) => source,
             Pick::Target(_) => target,
         };
         let mut open = true;
         let mut chosen = None;
         egui::Window::new(title)
-            .id(ui.id().with("cv-parameter-picker"))
+            .id(ui
+                .id()
+                .with(("cv-parameter-picker", title, session.stamp().revision)))
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
@@ -302,14 +348,24 @@ impl Editor {
                         }
                     });
             });
-        if let Some(parameter) = chosen {
+        if !open || chosen.is_some() {
+            let picker = self.picker.take().expect("open CV picker");
+            let Some(parameter) = chosen.filter(|_| open) else {
+                return;
+            };
             let endpoint = CvParameter {
                 device: picker.device,
                 parameter,
             };
             match picker.pick {
-                Pick::Source => {
-                    self.patch = Some(Patch::From(CvRouteSource::Parameter { endpoint }))
+                Pick::Source(target) => {
+                    let patch = Patch::From(CvRouteSource::Parameter { endpoint });
+                    if let Some(target) = target {
+                        self.pick_target(graph, target, patch);
+                        ui.ctx().request_repaint();
+                    } else {
+                        self.patch = Some(patch);
+                    }
                 }
                 Pick::Target(Patch::From(source)) => push(
                     input,
@@ -326,9 +382,6 @@ impl Editor {
                     },
                 ),
             }
-        }
-        if !open || chosen.is_some() {
-            self.picker = None;
         }
     }
 }

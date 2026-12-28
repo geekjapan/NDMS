@@ -466,6 +466,7 @@ fn f0938_clip_context_requires_verified_demucs_instead_of_another_model() {
         runtime: Some(AssetStatus::Verified),
         pitch: AssetStatus::Verified,
         demucs: AssetStatus::Missing,
+        lilt: None,
     });
     let stamp = app.workspace.as_ref().unwrap().session.stamp();
     let view = frame(&mut app, &ctx, vec![]);
@@ -559,6 +560,7 @@ fn f0938_folders_are_reverified_before_any_analysis_edit() {
         runtime: Some(AssetStatus::Verified),
         pitch: AssetStatus::Missing,
         demucs: AssetStatus::Verified,
+        lilt: None,
     });
     let source = &app.workspace.as_ref().unwrap().session;
     app.dispatch(

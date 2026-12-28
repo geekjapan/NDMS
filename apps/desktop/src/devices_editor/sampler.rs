@@ -1,0 +1,953 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+// Sampler card behavior follows Nota at ea4778c2.
+
+use std::path::Path;
+
+use eframe::egui::{self, ComboBox, DragValue, Ui};
+use ndms_instruments::{SamplerLoopMode, SamplerPlayback, SamplerProgram, SamplerSlicePolicy};
+use ndms_session::{Command, DeviceId, SampleInstrumentKind, SessionNote, Stamp};
+
+use super::{Card, Chain, envelope, filter_graph, parameters::Parameter, sample_selector};
+
+mod source;
+#[cfg(test)]
+mod tests;
+mod wave;
+
+use source::{Sample, Source};
+use wave::{Bounds, Change, MARKERS, Wave};
+
+#[derive(Default)]
+pub(super) struct Editor {
+    source: Source,
+    program: Option<(Stamp, DeviceId, Result<SamplerProgram, String>)>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Tab {
+    #[default]
+    Sample,
+    Pitch,
+    Envelope,
+    Filter,
+    Mod,
+}
+
+impl Editor {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        card: Card<'_>,
+        chain: Chain<'_>,
+        params: &[Parameter],
+        commands: &mut Vec<Command>,
+        live: Option<(&[f32], f64, &[f32])>,
+    ) {
+        let stamp = chain.session.stamp();
+        if !self
+            .program
+            .as_ref()
+            .is_some_and(|(at, id, _)| *at == stamp && *id == card.id)
+        {
+            let program = chain
+                .session
+                .sampler_editor_program(chain.track)
+                .map(|(program, _)| program)
+                .map_err(|error| error.to_string());
+            self.program = Some((stamp, card.id, program));
+        }
+        let original = match &self.program.as_ref().expect("current Sampler program").2 {
+            Ok(program) => program,
+            Err(error) => {
+                ui.label(error);
+                return;
+            }
+        };
+        let mut program = original.clone();
+        let controls = Controls {
+            device: card.id,
+            params,
+        };
+        ui.push_id(("nota-sampler", stamp.generation, card.id), |ui| {
+            let tab_id = ui.id().with("tab");
+            let mut tab = ui.data(|data| data.get_temp::<Tab>(tab_id).unwrap_or_default());
+            ui.horizontal_wrapped(|ui| {
+                for (page, label) in [
+                    (Tab::Sample, "Sample"),
+                    (Tab::Pitch, "Pitch"),
+                    (Tab::Envelope, "Env"),
+                    (Tab::Filter, "Filter"),
+                    (Tab::Mod, "Mod"),
+                ] {
+                    ui.selectable_value(&mut tab, page, label);
+                }
+            });
+            ui.data_mut(|data| data.insert_temp(tab_id, tab));
+
+            match tab {
+                Tab::Sample => {
+                    sample_selector(ui, card, chain.tracks, commands);
+                    let reference = card.value["sampler"]["sample"].as_str().unwrap_or_default();
+                    if !reference.is_empty() {
+                        match self.source.get(
+                            ui.ctx(),
+                            chain.session.document(),
+                            stamp.generation,
+                            reference,
+                        ) {
+                            Some(Ok(sample)) => {
+                                ui.push_id(reference, |ui| {
+                                    sample_page(
+                                        ui,
+                                        chain,
+                                        sample,
+                                        &mut program,
+                                        controls,
+                                        commands,
+                                        live.and_then(|(scope, ..)| scope.get(1).copied()),
+                                    )
+                                });
+                            }
+                            Some(Err(error)) => {
+                                ui.label(format!("Waveform unavailable · {error}"));
+                            }
+                            None => {
+                                ui.label("Loading waveform…");
+                            }
+                        }
+                    }
+                    controls.sliders(
+                        ui,
+                        commands,
+                        &[("Gain", 21), ("Vel → Start", 60), ("Random Start", 61)],
+                    );
+                }
+                Tab::Pitch => {
+                    root_keyboard(ui, card, chain, commands);
+                    controls.sliders(
+                        ui,
+                        commands,
+                        &[
+                            ("Transpose", 2),
+                            ("Detune", 3),
+                            ("Keytrack", 23),
+                            ("Bend range", 45),
+                            ("Pitch attack", 38),
+                            ("Pitch decay", 39),
+                            ("Pitch envelope", 40),
+                        ],
+                    );
+                }
+                Tab::Envelope => {
+                    envelope::show(
+                        ui,
+                        card,
+                        stamp,
+                        params,
+                        commands,
+                        live.map_or(&[][..], |(scope, ..)| scope),
+                    );
+                    controls.sliders(
+                        ui,
+                        commands,
+                        &[
+                            ("Attack", 10),
+                            ("Decay", 11),
+                            ("Sustain", 12),
+                            ("Release", 13),
+                            ("Decay curve", 27),
+                            ("Release curve", 28),
+                        ],
+                    );
+                    controls.flag(ui, commands, "Exponential envelope", 29);
+                }
+                Tab::Filter => {
+                    filter_graph::show(
+                        ui,
+                        card,
+                        stamp,
+                        params,
+                        commands,
+                        live.map(|(_, rate, audio)| (rate, audio)),
+                    );
+                    controls.choice(ui, commands, "Filter type", 14, &["Off", "LP", "HP", "BP"]);
+                    ui.horizontal_wrapped(|ui| {
+                        controls.flag(ui, commands, "Notch", 58);
+                        controls.flag(ui, commands, "24 dB/oct", 57);
+                        controls.flag(ui, commands, "Env → Cutoff", 24);
+                    });
+                    controls.sliders(
+                        ui,
+                        commands,
+                        &[
+                            ("Cutoff", 15),
+                            ("Resonance", 16),
+                            ("Drive", 41),
+                            ("Keytrack", 19),
+                            ("Vel → Cutoff", 59),
+                            ("Env depth", 25),
+                            ("Filter attack", 53),
+                            ("Filter decay", 54),
+                            ("Filter sustain", 55),
+                            ("Filter release", 56),
+                            ("Pressure → Cutoff", 50),
+                            ("Slide → Cutoff", 52),
+                        ],
+                    );
+                }
+                Tab::Mod => {
+                    controls.choice(
+                        ui,
+                        commands,
+                        "LFO shape",
+                        32,
+                        &["Sine", "Tri", "Saw", "Sqr", "S&H"],
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        controls.flag(ui, commands, "Tempo sync", 31);
+                        controls.flag(ui, commands, "Retrigger", 33);
+                    });
+                    controls.sliders(
+                        ui,
+                        commands,
+                        &[
+                            ("LFO rate", 30),
+                            ("LFO → Pitch", 34),
+                            ("LFO → Cutoff", 35),
+                            ("LFO → Volume", 36),
+                            ("LFO → Pan", 37),
+                            ("Pressure → Level", 51),
+                            ("Spread", 42),
+                            ("Pan random", 43),
+                        ],
+                    );
+                }
+            }
+
+            ui.collapsing("Voices and output", |ui| {
+                controls.choice(ui, commands, "Voice mode", 17, &["Poly", "Mono", "Choke"]);
+                if controls.value(17) < 0.25 {
+                    let max = if program.playback == SamplerPlayback::Repitch {
+                        16
+                    } else {
+                        4
+                    };
+                    let mut voice_limit = program.voice_limit.min(max);
+                    if integer(ui, "Polyphony", &mut voice_limit, 1..=max) {
+                        program.voice_limit = voice_limit;
+                    }
+                }
+                controls.flag(ui, commands, "Sustain pedal", 49);
+                controls.sliders(
+                    ui,
+                    commands,
+                    &[
+                        ("Level", 0),
+                        ("Pan", 1),
+                        ("Glide", 22),
+                        ("Output", 26),
+                        ("Vel → Volume", 20),
+                    ],
+                );
+            });
+            ui.collapsing("Wheels", |ui| {
+                controls.sliders(
+                    ui,
+                    commands,
+                    &[
+                        ("Pitch bend", 44),
+                        ("Mod wheel", 46),
+                        ("Wheel → LFO", 47),
+                        ("Wheel → Cutoff", 48),
+                    ],
+                );
+            });
+        });
+        if program != *original {
+            commands.push(Command::SetSamplerProgram {
+                device: card.id,
+                program,
+            });
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Controls<'a> {
+    device: DeviceId,
+    params: &'a [Parameter],
+}
+
+impl Controls<'_> {
+    fn value(self, index: usize) -> f64 {
+        self.params[index].value()
+    }
+
+    fn set(self, commands: &mut Vec<Command>, index: usize, value: f64) {
+        if self.value(index) != value {
+            commands.push(Command::SetDeviceParameter {
+                device: self.device,
+                index,
+                value,
+            });
+        }
+    }
+
+    fn sliders(self, ui: &mut Ui, commands: &mut Vec<Command>, entries: &[(&str, usize)]) {
+        for &(label, index) in entries {
+            let mut value = self.value(index);
+            let response = ui
+                .scope(|ui| {
+                    ui.spacing_mut().slider_width =
+                        (ui.available_width() * 0.48).clamp(35.0, 100.0);
+                    let label = ui.label(label);
+                    ui.add(egui::Slider::new(&mut value, 0.0..=1.0))
+                        .labelled_by(label.id)
+                })
+                .inner;
+            if response.changed() {
+                self.set(commands, index, value);
+            }
+        }
+    }
+
+    fn flag(self, ui: &mut Ui, commands: &mut Vec<Command>, label: &str, index: usize) {
+        let mut on = self.value(index) >= 0.5;
+        if ui.checkbox(&mut on, label).changed() {
+            self.set(commands, index, f64::from(on));
+        }
+    }
+
+    fn choice(
+        self,
+        ui: &mut Ui,
+        commands: &mut Vec<Command>,
+        label: &str,
+        index: usize,
+        choices: &[&str],
+    ) {
+        let steps = (choices.len() - 1) as f64;
+        let mut current = (self.value(index) * steps).round() as usize;
+        if choose(ui, label, &mut current, choices) {
+            self.set(commands, index, current as f64 / steps);
+        }
+    }
+
+    fn set_bounds(
+        self,
+        commands: &mut Vec<Command>,
+        previous: Bounds,
+        next: Bounds,
+        frames: usize,
+    ) {
+        for (i, &(_, index)) in MARKERS.iter().enumerate() {
+            if previous.0[i] != next.0[i] {
+                self.set(commands, index, next.0[i] as f64 / frames as f64);
+            }
+        }
+    }
+}
+
+fn choose(ui: &mut Ui, label: &str, selected: &mut usize, choices: &[&str]) -> bool {
+    let label = ui.label(label);
+    ComboBox::from_id_salt(label.id)
+        .width(ui.available_width().min(116.0))
+        .truncate()
+        .show_index(ui, selected, choices.len(), |index| choices[index])
+        .labelled_by(label.id)
+        .changed()
+}
+
+fn integer(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut usize,
+    range: std::ops::RangeInclusive<usize>,
+) -> bool {
+    ui.horizontal_wrapped(|ui| {
+        let label = ui.label(label);
+        ui.add(
+            DragValue::new(value)
+                .range(range)
+                .clamp_existing_to_range(false),
+        )
+        .labelled_by(label.id)
+        .changed()
+    })
+    .inner
+}
+
+fn number(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    suffix: &str,
+) -> bool {
+    ui.horizontal_wrapped(|ui| {
+        let label = ui.label(label);
+        ui.add(
+            DragValue::new(value)
+                .range(range)
+                .clamp_existing_to_range(false)
+                .speed(0.01)
+                .suffix(suffix),
+        )
+        .labelled_by(label.id)
+        .changed()
+    })
+    .inner
+}
+
+fn sample_page(
+    ui: &mut Ui,
+    chain: Chain<'_>,
+    sample: &Sample,
+    program: &mut SamplerProgram,
+    controls: Controls<'_>,
+    commands: &mut Vec<Command>,
+    playhead: Option<f32>,
+) {
+    let tempo = chain.session.document().manifest()["transport"]["bpm"]
+        .as_f64()
+        .unwrap_or(120.0);
+    let n = sample.frames();
+    let bounds = Bounds::new(MARKERS.map(|(_, index)| controls.value(index)), n);
+    let mut next = bounds;
+    let warped = !program.sliced && program.playback != SamplerPlayback::Repitch;
+    let looping = !program.sliced && !warped && controls.value(7) >= 0.25;
+    if let Some(change) = wave::show(
+        ui,
+        chain.session.stamp(),
+        Wave {
+            sample,
+            bounds,
+            looping,
+            crossfade: if controls.value(7) < 0.75 {
+                controls.value(18) * 0.2
+            } else {
+                0.0
+            },
+            sliced: program.sliced,
+            cuts: if program.sliced { program.cuts() } else { &[] },
+            warps: if warped { program.warp_markers() } else { &[] },
+            playhead,
+        },
+    ) {
+        match change {
+            Change::Bounds(value) => next = value,
+            Change::InsertCut(frame) => add_cut(program, bounds, frame),
+            Change::Cut { index, frame } => edit_cut(program, bounds, index, frame),
+            Change::Warp { index, frame } => move_warp(program, n, index, frame),
+        }
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Snap to zero").clicked() {
+            for marker in 0..4 {
+                let frame = sample.snap(next.0[marker], next.limits(marker, n));
+                next = next.at(marker, frame, n);
+            }
+        }
+        if ui
+            .add_enabled(sample.trim.is_some(), egui::Button::new("Trim silence"))
+            .clicked()
+            && let Some([a, b]) = sample.trim
+        {
+            next = next.with_range(a, b);
+        }
+    });
+    ui.collapsing("Range (frames)", |ui| {
+        for (marker, &(label, _)) in MARKERS.iter().enumerate() {
+            let mut frame = next.0[marker];
+            if integer(ui, label, &mut frame, next.limits(marker, n)) {
+                next = next.at(marker, frame, n);
+            }
+        }
+    });
+    controls.set_bounds(commands, bounds, next, n);
+
+    let mode = if program.sliced {
+        3
+    } else {
+        program.playback as usize
+    };
+    let mut mode_edit = mode;
+    if choose(
+        ui,
+        "Playback",
+        &mut mode_edit,
+        &["Repitch", "Stretch", "Sync", "Slice"],
+    ) {
+        program.sliced = mode_edit == 3;
+        if let Some(playback) = [
+            SamplerPlayback::Repitch,
+            SamplerPlayback::Stretch,
+            SamplerPlayback::Sync,
+        ]
+        .get(mode_edit)
+        {
+            program.playback = *playback;
+        } else {
+            program.playback = SamplerPlayback::Repitch;
+        }
+        if program.playback == SamplerPlayback::Sync && program.source_bpm == 0.0 {
+            program.source_bpm = tempo.clamp(20.0, 400.0);
+        }
+    }
+    match mode {
+        0 => {
+            let reverse = controls.value(6) >= 0.5;
+            let loop_mode = (controls.value(7) * 2.0).round() as usize;
+            let mut choice = if loop_mode == 1 && reverse {
+                3
+            } else {
+                loop_mode
+            };
+            if choose(ui, "Loop", &mut choice, &["Off", "Fwd", "Ping", "Rev"]) {
+                let normalized = [0.0, 0.5, 1.0, 0.5][choice];
+                controls.set(commands, 7, normalized);
+                if choice != 0 {
+                    controls.set(commands, 6, f64::from(choice == 3));
+                }
+                if choice != 0 {
+                    for (i, &(_, index)) in MARKERS.iter().enumerate() {
+                        controls.set(commands, index, next.0[i] as f64 / n as f64);
+                    }
+                }
+            }
+            controls.flag(ui, commands, "Reverse", 6);
+            controls.sliders(ui, commands, &[("Crossfade", 18)]);
+        }
+        3 => {
+            slice_editor(ui, sample, program, next, tempo);
+            slice_midi(ui, chain, commands, sample, program, next);
+        }
+        _ => warp_editor(ui, program, n, sample.rate(), tempo),
+    }
+}
+
+fn slice_editor(
+    ui: &mut Ui,
+    sample: &Sample,
+    program: &mut SamplerProgram,
+    bounds: Bounds,
+    tempo: f64,
+) {
+    let [a, b, _, _] = bounds.0;
+    let mut policy = program.policy as usize;
+    if choose(
+        ui,
+        "Slice policy",
+        &mut policy,
+        &["Trigger", "Gate", "Thru"],
+    ) {
+        program.policy = [
+            SamplerSlicePolicy::Trigger,
+            SamplerSlicePolicy::Gate,
+            SamplerSlicePolicy::Thru,
+        ][policy];
+    }
+    let mut loop_mode = program.loop_mode as usize;
+    if choose(ui, "Slice loop", &mut loop_mode, &["Off", "Fwd", "Ping"]) {
+        program.loop_mode = [
+            SamplerLoopMode::Off,
+            SamplerLoopMode::Forward,
+            SamplerLoopMode::PingPong,
+        ][loop_mode];
+    }
+    number(ui, "Fade in", &mut program.fade_in, 0.0..=0.5, " s");
+    number(ui, "Fade out", &mut program.fade_out, 0.0..=0.5, " s");
+    let active = program
+        .cuts()
+        .iter()
+        .filter(|cut| a < cut.unsigned_abs() as usize && (cut.unsigned_abs() as usize) < b)
+        .count();
+    let max_note = 127 - active;
+    let mut note = usize::from(program.first_note).min(max_note);
+    if integer(ui, "First MIDI note", &mut note, 0..=max_note) {
+        program.first_note = note as u8;
+    }
+    let id = ui.id().with("sampler-slice-count");
+    let mut regions = ui.data(|data| data.get_temp::<usize>(id).unwrap_or(8));
+    let mut bpm = if program.source_bpm > 0.0 {
+        program.source_bpm
+    } else {
+        tempo.clamp(20.0, 400.0)
+    };
+    if number(ui, "Source BPM", &mut bpm, 20.0..=400.0, " BPM") {
+        program.source_bpm = bpm;
+    }
+    integer(ui, "Regions", &mut regions, 2..=64);
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Transient cuts").clicked() {
+            generate_cuts(program, sample.transient_cuts(a, b));
+        }
+        if ui.button("Equal regions").clicked() {
+            let count = regions.min(b - a);
+            generate_cuts(
+                program,
+                (1..count).map(|i| (a + (b - a) * i / count) as i64),
+            );
+        }
+        if ui.button("Beat cuts").clicked() {
+            let step = (sample.rate() * 60.0 / bpm).max(1.0);
+            generate_cuts(
+                program,
+                (1..64)
+                    .map(|beat| a + (beat as f64 * step).round() as usize)
+                    .take_while(|&frame| frame < b)
+                    .map(|frame| frame as i64),
+            );
+        }
+        if ui.button("Clear cuts").clicked() {
+            program.set_cuts(Vec::new());
+        }
+    });
+    ui.data_mut(|data| data.insert_temp(id, regions));
+    ui.small(
+        "Double-click the waveform to cut. Drag a cut to move it. Right-click a cut to remove it.",
+    );
+    ui.collapsing("Slice frames", |ui| {
+        let id = ui.id().with("new-slice-frame");
+        let mut frame = ui
+            .data(|data| data.get_temp::<usize>(id))
+            .unwrap_or(a.midpoint(b))
+            .clamp(a, b);
+        integer(ui, "New cut", &mut frame, a..=b);
+        if ui.button("Add cut").clicked() {
+            add_cut(program, bounds, frame);
+        }
+        ui.data_mut(|data| data.insert_temp(id, frame));
+        egui::ScrollArea::vertical()
+            .max_height(145.0)
+            .show(ui, |ui| {
+                for (index, cut) in program.cuts().to_vec().into_iter().enumerate() {
+                    ui.push_id(index, |ui| {
+                        let mut frame = cut.unsigned_abs() as usize;
+                        if integer(ui, &format!("Cut {}", index + 1), &mut frame, a..=b) {
+                            edit_cut(program, bounds, index, Some(frame));
+                        }
+                        if ui
+                            .button("Remove")
+                            .on_hover_text(format!("Remove cut {}", index + 1))
+                            .clicked()
+                        {
+                            edit_cut(program, bounds, index, None);
+                        }
+                    });
+                }
+            });
+    });
+}
+
+fn slice_midi(
+    ui: &mut Ui,
+    chain: Chain<'_>,
+    commands: &mut Vec<Command>,
+    sample: &Sample,
+    program: &SamplerProgram,
+    bounds: Bounds,
+) {
+    let clips = super::array(&chain.node["midiClips"]);
+    let default_beat = clips
+        .iter()
+        .filter_map(|clip| Some(clip["startBeat"].as_f64()? + clip["lengthBeats"].as_f64()?))
+        .fold(0.0, f64::max);
+    let id = ui.id().with("sampler-export-beat");
+    let mut beat = ui
+        .data(|data| data.get_temp::<f64>(id))
+        .unwrap_or(default_beat);
+    number(ui, "Export at beat", &mut beat, 0.0..=100_000.0, "");
+    if ui.button("Create MIDI clip").clicked()
+        && let Ok(tempo) =
+            ndms_transport::TempoMap::from_manifest(chain.session.document().manifest())
+    {
+        let [a, b, _, _] = bounds.0;
+        let mut edges = vec![a];
+        edges.extend(
+            program
+                .cuts()
+                .iter()
+                .map(|cut| cut.unsigned_abs() as usize)
+                .filter(|&cut| a < cut && cut < b),
+        );
+        edges.push(b);
+        let source_bpm = program.source_bpm;
+        let seconds = tempo.seconds_at(beat);
+        let offset = |frame| {
+            let elapsed = (frame - a) as f64 / sample.rate();
+            if source_bpm > 0.0 {
+                elapsed * source_bpm / 60.0
+            } else {
+                tempo.beat_at_seconds(seconds + elapsed) - beat
+            }
+        };
+        let first = usize::from(program.first_note).min(129 - edges.len());
+        let notes = edges
+            .windows(2)
+            .enumerate()
+            .map(|(i, frames)| {
+                let start = offset(frames[0]);
+                SessionNote {
+                    pitch: (first + i) as u8,
+                    start,
+                    length: offset(frames[1]) - start,
+                    velocity: 1.0,
+                    articulation: 0,
+                }
+            })
+            .collect();
+        commands.push(Command::CreateMidiClip {
+            track: chain.track,
+            start_beat: beat,
+            length_beats: offset(b),
+        });
+        commands.push(Command::AppendMidiNotes {
+            track: chain.track,
+            index: clips.len(),
+            notes,
+        });
+    }
+    ui.data_mut(|data| data.insert_temp(id, beat));
+}
+
+fn generate_cuts(program: &mut SamplerProgram, generated: impl IntoIterator<Item = i64>) {
+    let mut cuts: Vec<_> = program
+        .cuts()
+        .iter()
+        .copied()
+        .filter(|cut| *cut < 0)
+        .collect();
+    for frame in generated {
+        if cuts.len() == 63 {
+            break;
+        }
+        if !cuts.iter().any(|cut| cut.abs() == frame) {
+            cuts.push(frame);
+        }
+    }
+    cuts.sort_unstable_by_key(|cut| cut.abs());
+    program.set_cuts(cuts);
+}
+
+fn add_cut(program: &mut SamplerProgram, bounds: Bounds, frame: usize) {
+    let [a, b, _, _] = bounds.0;
+    if frame <= a || frame >= b || program.cuts().len() >= 63 {
+        return;
+    }
+    let mut cuts = program.cuts().to_vec();
+    let frame = frame as i64;
+    if let Err(index) = cuts.binary_search_by_key(&frame, |cut| cut.abs()) {
+        cuts.insert(index, -frame);
+        program.set_cuts(cuts);
+    }
+}
+
+fn edit_cut(program: &mut SamplerProgram, bounds: Bounds, index: usize, frame: Option<usize>) {
+    let [a, b, _, _] = bounds.0;
+    let mut cuts = program.cuts().to_vec();
+    if let Some(frame) = frame {
+        let low = cuts
+            .get(index.wrapping_sub(1))
+            .map_or(a, |cut| a.max(cut.unsigned_abs() as usize))
+            + 1;
+        let high = cuts
+            .get(index + 1)
+            .map_or(b, |cut| b.min(cut.unsigned_abs() as usize))
+            .saturating_sub(1);
+        if low <= high {
+            cuts[index] = -(frame.clamp(low, high) as i64);
+        }
+    } else {
+        cuts.remove(index);
+    }
+    program.set_cuts(cuts);
+}
+
+fn warp_editor(ui: &mut Ui, program: &mut SamplerProgram, frames: usize, rate: f64, tempo: f64) {
+    choose(
+        ui,
+        "Warp algorithm",
+        &mut program.warp_mode,
+        &["Complex", "Complex Pro", "Beats", "Tones", "Texture"],
+    );
+    if program.warp_mode == 1 {
+        let mut formant = f64::from(program.formant);
+        if number(ui, "Formant", &mut formant, -12.0..=12.0, " st") {
+            program.formant = formant as f32;
+        }
+    }
+    let mut bpm = if program.source_bpm > 0.0 {
+        program.source_bpm
+    } else {
+        tempo.clamp(20.0, 400.0)
+    };
+    if number(ui, "Source BPM", &mut bpm, 20.0..=400.0, " BPM") {
+        program.source_bpm = bpm;
+    }
+    ui.collapsing("Warp markers", |ui| {
+        let markers = program.warp_markers().to_vec();
+        let id = ui.id().with("new-warp-marker");
+        let (mut position, mut beat) = ui
+            .data(|data| data.get_temp::<(usize, f64)>(id))
+            .unwrap_or((frames / 2, (frames / 2) as f64 / rate * bpm / 60.0));
+        integer(ui, "New marker frame", &mut position, 0..=frames);
+        number(ui, "New marker beat", &mut beat, 0.0..=100_000.0, " beats");
+        if ui
+            .add_enabled(markers.len() < 64, egui::Button::new("Add warp marker"))
+            .clicked()
+        {
+            let at = markers.partition_point(|marker| marker[0] < position as f64);
+            let next = markers.get(at);
+            let previous = at.checked_sub(1).and_then(|i| markers.get(i));
+            if next.is_none_or(|marker| marker[0] > position as f64 && marker[1] > beat)
+                && previous.is_none_or(|marker| marker[1] < beat)
+            {
+                let mut updated = markers.clone();
+                updated.insert(at, [position as f64, beat]);
+                program.set_warp_markers(updated);
+            }
+        }
+        ui.data_mut(|data| data.insert_temp(id, (position, beat)));
+        egui::ScrollArea::vertical()
+            .max_height(145.0)
+            .show(ui, |ui| {
+                for (index, [frame, beat]) in markers.into_iter().enumerate() {
+                    ui.push_id(index, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let mut next_frame = frame as usize;
+                            if integer(
+                                ui,
+                                &format!("Marker {}", index + 1),
+                                &mut next_frame,
+                                0..=frames,
+                            ) {
+                                move_warp(program, frames, index, next_frame);
+                            }
+                            let mut next_beat = beat;
+                            if number(ui, "Beat", &mut next_beat, 0.0..=100_000.0, " beats") {
+                                let mut updated = program.warp_markers().to_vec();
+                                if updated
+                                    .get(index + 1)
+                                    .is_none_or(|marker| next_beat < marker[1])
+                                    && index
+                                        .checked_sub(1)
+                                        .is_none_or(|prior| updated[prior][1] < next_beat)
+                                {
+                                    updated[index][1] = next_beat;
+                                    program.set_warp_markers(updated);
+                                }
+                            }
+                            if ui
+                                .button("Remove")
+                                .on_hover_text(format!("Remove warp marker {}", index + 1))
+                                .clicked()
+                            {
+                                let mut updated = program.warp_markers().to_vec();
+                                updated.remove(index);
+                                program.set_warp_markers(updated);
+                            }
+                        })
+                    });
+                }
+            });
+    });
+}
+
+fn move_warp(program: &mut SamplerProgram, frames: usize, index: usize, frame: usize) {
+    let mut markers = program.warp_markers().to_vec();
+    let low = index
+        .checked_sub(1)
+        .map_or(0, |previous| markers[previous][0] as usize + 1);
+    let high = markers
+        .get(index + 1)
+        .map_or(frames, |next| (next[0] as usize).saturating_sub(1))
+        .min(frames);
+    if low <= high {
+        markers[index][0] = frame.clamp(low, high) as f64;
+        program.set_warp_markers(markers);
+    }
+}
+
+fn root_keyboard(ui: &mut Ui, card: Card<'_>, chain: Chain<'_>, commands: &mut Vec<Command>) {
+    let sampler = &card.value["sampler"];
+    let mut root = sampler["rootNote"].as_u64().unwrap_or(60).min(127) as usize;
+    let committed = root;
+    let keys = (root / 12).saturating_sub(1) * 12..=((root / 12 + 2) * 12 - 1).min(127);
+    ui.horizontal_wrapped(|ui| {
+        for note in keys {
+            if ui
+                .selectable_label(root == note, note_name(note))
+                .on_hover_text(format!("Set root to {}", note_name(note)))
+                .clicked()
+            {
+                root = note;
+            }
+        }
+    });
+    integer(ui, "Root MIDI note", &mut root, 0..=127);
+    let inferred = sampler["sample"].as_str().and_then(detect_root);
+    if ui
+        .add_enabled(
+            inferred.is_some(),
+            egui::Button::new("Detect from file name"),
+        )
+        .clicked()
+        && let Some(note) = inferred
+    {
+        root = note;
+    }
+    if root != committed {
+        commands.push(Command::SetSampleRoot {
+            track: chain.track,
+            kind: SampleInstrumentKind::Sampler,
+            root: root as u8,
+        });
+    }
+}
+
+fn note_name(note: usize) -> String {
+    const NAMES: [&str; 12] = [
+        "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
+    ];
+    format!("{}{}", NAMES[note % 12], note as i32 / 12 - 1)
+}
+
+fn detect_root(reference: &str) -> Option<usize> {
+    let name = Path::new(reference.rsplit(['/', '\\']).next()?)
+        .file_stem()?
+        .to_str()?;
+    let mut result = None;
+    for (index, letter) in name.char_indices() {
+        if name[..index].ends_with(|c: char| c.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let pitch = match letter.to_ascii_lowercase() {
+            'c' => 0,
+            'd' => 2,
+            'e' => 4,
+            'f' => 5,
+            'g' => 7,
+            'a' => 9,
+            'b' => 11,
+            _ => continue,
+        };
+        let rest = &name[index + letter.len_utf8()..];
+        let (pitch, rest) = match rest.chars().next() {
+            Some('#' | '♯') => (pitch + 1, &rest[rest.chars().next()?.len_utf8()..]),
+            Some('b' | '♭') => (pitch - 1, &rest[rest.chars().next()?.len_utf8()..]),
+            _ => (pitch, rest),
+        };
+        let (sign, rest) = rest.strip_prefix('-').map_or((1, rest), |rest| (-1, rest));
+        if let [digit @ b'0'..=b'9', trailing @ ..] = rest.as_bytes()
+            && !trailing.first().is_some_and(u8::is_ascii_digit)
+        {
+            let note = (sign * i32::from(digit - b'0') + 1) * 12 + pitch;
+            if (0..=127).contains(&note) {
+                result = Some(note as usize);
+            }
+        }
+    }
+    result
+}

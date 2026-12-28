@@ -53,7 +53,7 @@ impl RoutingEdit {
                 same_except(old, next, &["instrument", "devices", "midiEffects"])
                     && fold(&old["instrument"], &next["instrument"])
                     && same_rows(&old["devices"], &next["devices"], fold)
-                    && same_rows(&old["midiEffects"], &next["midiEffects"], fold)
+                    && same_rows(&old["midiEffects"], &next["midiEffects"], midi_presentation)
             })
     }
 
@@ -151,6 +151,36 @@ impl RoutingEdit {
     }
 }
 
+fn midi_presentation(old: &Value, next: &Value) -> bool {
+    if same_except(old, next, &["folded"]) {
+        return true;
+    }
+    if !same_except(old, next, &["folded", "params"]) {
+        return false;
+    }
+    let Some(kind) = crate::devices_editor::builtin_kind(DeviceKind::Midi, old)
+        .and_then(|kind| usize::try_from(kind).ok())
+        .and_then(|kind| ndms_midi_effects::MidiEffectKind::ALL.get(kind))
+    else {
+        return false;
+    };
+    if !old["pluginId"].is_null() {
+        return false;
+    }
+    let (Ok(old_params), Ok(next_params)) = (
+        ndms_midi_effects::parameter_values(old),
+        ndms_midi_effects::parameter_values(next),
+    ) else {
+        return false;
+    };
+    let view = (0..kind.param_count()).rfind(|&i| kind.param(i).is_some_and(|p| p.name == "View"));
+    old_params
+        .iter()
+        .zip(next_params)
+        .enumerate()
+        .all(|(i, (a, b))| *a == b || Some(i) == view)
+}
+
 fn compatible_params(old: &Value, next: &Value, stage: DeviceKind) -> bool {
     old["params"] == next["params"]
         || old["pluginId"].is_null()
@@ -199,6 +229,33 @@ fn rows(value: &Value) -> &[Value] {
 mod tests {
     use super::*;
     use ndms_session::{Command, DeviceKind};
+
+    #[test]
+    fn midi_card_size_keeps_rendering_until_a_musical_parameter_changes() {
+        let document = ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion": 39,
+                "tracks": [{"type":1, "midiEffects":[{"kind":5}]}]
+            }))
+            .unwrap();
+        let mut session = ProjectSession::new(document);
+        let track = session.track_id(0).unwrap();
+        let device = session.device_id(track, DeviceKind::Midi, 0).unwrap();
+        let before = RoutingEdit::before(&session);
+        for index in [11, 12] {
+            session
+                .apply(
+                    session.stamp(),
+                    &[Command::SetDeviceParameter {
+                        device,
+                        index,
+                        value: 1.0,
+                    }],
+                )
+                .unwrap();
+            assert_eq!(before.presentation_only(&session), index == 11);
+        }
+    }
 
     #[test]
     fn equally_typed_processors_cannot_exchange_playing_state() {

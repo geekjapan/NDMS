@@ -328,6 +328,78 @@ impl Lfo {
     }
 }
 
+/// Shifter playback state for the Rust device editor. Shift values are in
+/// semitones in Pitch mode and hertz in Frequency and Ring modes.
+pub struct ShifterReadback {
+    pub mode: u8,
+    pub midi: bool,
+    pub note: Option<u8>,
+    pub coarse: f32,
+    pub detune: [f32; 2],
+    cycles: [f64; 2],
+}
+
+impl ShifterReadback {
+    pub fn from_scope(scope: &[f32]) -> Option<Self> {
+        let &[
+            mode,
+            midi,
+            note,
+            coarse,
+            left,
+            right,
+            cycles_hi,
+            cycles_lo,
+            spin_hi,
+            spin_lo,
+        ] = scope.first_chunk::<10>()?;
+        if !(0.0..=2.0).contains(&mode) {
+            return None;
+        }
+        Some(Self {
+            mode: mode as u8,
+            midi: midi >= 0.5,
+            note: (0.0..=127.0).contains(&note).then_some(note as u8),
+            coarse,
+            detune: [left, right],
+            cycles: [
+                scope_cycle(cycles_hi, cycles_lo),
+                scope_cycle(spin_hi, spin_lo),
+            ],
+        })
+    }
+}
+
+fn scope_cycle(high: f32, low: f32) -> f64 {
+    f64::from_bits((u64::from(high.to_bits()) << 32) | u64::from(low.to_bits()))
+}
+
+/// Sample the same two-cycle stereo waveform as the Shifter DSP. A missing
+/// readback still draws the authored waveform, without a live playhead.
+pub fn shifter_lfo_preview(
+    params: [f32; 37],
+    readback: Option<&ShifterReadback>,
+    output: &mut [[f32; 2]],
+) -> Option<f32> {
+    if output.len() < 2 {
+        return None;
+    }
+    let lfo = Lfo::new(params);
+    let [current, right] = readback.map_or([0.0; 2], |readback| readback.cycles);
+    let start = 2.0 * (current * 0.5).floor();
+    let span = (output.len() - 1) as f64;
+    for (i, sample) in output.iter_mut().enumerate() {
+        let t = start + 2.0 * i as f64 / span;
+        let r = if lfo.spin > 0.0 {
+            right + (t - current) * (1.0 + lfo.spin)
+        } else {
+            t
+        };
+        *sample = [lfo.sample(t, false), lfo.sample(r, true)];
+    }
+    readback.map(|_| (current - start) as f32)
+}
+
 struct Echo {
     frames: Vec<Frame>,
     write: usize,
@@ -836,6 +908,33 @@ impl Processor for Shifter {
         self.tone_hz = -1.0;
     }
 
+    fn scope_layout(&self) -> Option<crate::ScopeLayout> {
+        Some(crate::ScopeLayout::Desktop(10))
+    }
+
+    fn observed_scope(&self, output: &mut [f32]) {
+        let mode = match self.mode {
+            None => -1.0,
+            Some(Mode::Pitch) => 0.0,
+            Some(Mode::Frequency) => 1.0,
+            Some(Mode::Ring) => 2.0,
+        };
+        let cycles = self.cycles.to_bits();
+        let spin = self.spin_cycles.to_bits();
+        output.copy_from_slice(&[
+            mode,
+            self.p[MIDI],
+            self.note.map_or(-1.0, f32::from),
+            self.coarse,
+            self.channels[0].detune,
+            self.channels[1].detune,
+            f32::from_bits((cycles >> 32) as u32),
+            f32::from_bits(cycles as u32),
+            f32::from_bits((spin >> 32) as u32),
+            f32::from_bits(spin as u32),
+        ]);
+    }
+
     fn parameter_count(&self) -> u32 {
         NAMES.len() as u32
     }
@@ -859,5 +958,91 @@ impl Processor for Shifter {
     fn tail_frames(&self) -> u64 {
         let tail = if self.p[7] >= 0.5 { 14.0 } else { 0.24 };
         (tail * self.rate).ceil() as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Effect;
+
+    #[test]
+    fn shifter_desktop_scope_reads_live_tuning_without_exposing_c_scope() {
+        let mut p = DEFAULTS;
+        p[0] = 0.5;
+        p[3] = 0.75;
+        p[15] = 1.0;
+        p[21] = 0.25;
+        let mut effect = Effect::prepare(
+            &serde_json::json!({"builtinKind": 30, "params": &p[..]}),
+            48_000,
+            600,
+        )
+        .unwrap();
+        let observer = effect.enable_observation().unwrap();
+        let mut scope = [0.0; 10];
+        let read = |scope: &mut [f32; 10]| {
+            assert_eq!(observer.read_scope(scope), 0);
+            assert_eq!(observer.read_layer_wave(-1, scope), 0);
+            assert_eq!(observer.gain_reduction_db(), 0.0);
+            assert!(observer.lfo_readback().is_none());
+            assert_eq!(observer.read_desktop_scope(&mut scope[..9]), 0);
+            assert_eq!(observer.read_desktop_scope(scope), 10);
+            ShifterReadback::from_scope(scope)
+        };
+        assert!(read(&mut scope).is_none());
+
+        let mut samples = [[0.0; 2]; 600];
+        let context = ProcessContext {
+            start_frame: 0,
+            beat: 0.0,
+            bpm: 120.0,
+            playing: true,
+            beats_per_bar: 4.0,
+            sidechain: None,
+        };
+        effect.process(&mut samples, context);
+        let internal = read(&mut scope).unwrap();
+        assert_eq!(
+            (internal.mode, internal.midi, internal.note),
+            (1, false, None)
+        );
+        assert_eq!(internal.coarse, 2500.0);
+
+        let mut wave = [[0.0; 2]; 9];
+        assert_eq!(
+            shifter_lfo_preview(p, Some(&internal), &mut wave),
+            Some(0.5)
+        );
+        assert!((wave[0][0] + 1.0).abs() < 1e-6 && wave[0][1].abs() < 1e-6);
+        assert_eq!(shifter_lfo_preview(p, None, &mut wave), None);
+
+        effect.set_parameter(MIDI as u32, 1.0);
+        effect.set_midi_key(MidiKey::Note(MidiNoteKey {
+            pitch: Some(69),
+            ..MidiNoteKey::default()
+        }));
+        effect.process(
+            &mut samples,
+            ProcessContext {
+                start_frame: 600,
+                ..context
+            },
+        );
+        let midi = read(&mut scope).unwrap();
+        assert_eq!((midi.midi, midi.note, midi.coarse), (true, Some(69), 440.0));
+
+        effect.process(
+            &mut samples,
+            ProcessContext {
+                start_frame: 1200,
+                ..context
+            },
+        );
+        let released = read(&mut scope).unwrap();
+        assert_eq!(
+            (released.midi, released.note, released.coarse),
+            (true, None, 0.0)
+        );
     }
 }

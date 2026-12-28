@@ -11,7 +11,9 @@ use crate::{mixer, theme};
 use super::super::{Card, array, available_devices, device_name, sidechain};
 use super::ChainDetails;
 
+pub(super) mod drum;
 mod macros;
+mod zones;
 use macros::Macros;
 
 pub(super) const CHILD_LIMIT: usize = 1024;
@@ -80,6 +82,8 @@ pub(super) struct RackEditor<'a> {
     session: &'a ProjectSession,
     host: i32,
     outer_chain: Option<usize>,
+    drum_audition: bool,
+    meters: Option<&'a crate::playback::DeviceMeters>,
     stamp: Stamp,
     track: TrackId,
     commands: &'a mut Vec<Command>,
@@ -93,6 +97,7 @@ impl<'a> RackEditor<'a> {
         track: TrackId,
         commands: &'a mut Vec<Command>,
         confirmation: &'a mut Option<ConfirmRackEdit>,
+        surface: &super::RackSurface<'a>,
     ) -> Self {
         Self {
             rack: card.id,
@@ -103,6 +108,8 @@ impl<'a> RackEditor<'a> {
                 DeviceKind::Midi => -1000 - card.slot as i32,
             },
             outer_chain: None,
+            drum_audition: surface.drum_audition,
+            meters: surface.meters,
             stamp: session.stamp(),
             track,
             commands,
@@ -116,6 +123,8 @@ impl<'a> RackEditor<'a> {
             session: self.session,
             host: ndms_racks::grouping::DRUM_BASE - outer_chain as i32,
             outer_chain: Some(outer_chain),
+            drum_audition: false,
+            meters: self.meters,
             stamp: self.stamp,
             track: self.track,
             commands: self.commands,
@@ -267,26 +276,42 @@ impl RackControls {
     }
 
     pub(super) fn show(&self, ui: &mut Ui, chains: &[ChainDetails], edit: &mut RackEditor<'_>) {
-        let drum = self.kind == RackKind::Drum;
-        let label = if drum { "Add pad" } else { "Add chain" };
-        if ui
-            .add_enabled(
-                chains.len() < chain_limit(self.kind),
-                egui::Button::new(label),
-            )
-            .on_disabled_hover_text("Rack chain capacity reached.")
-            .clicked()
-        {
+        let key = ui.make_persistent_id(("rack-zones", edit.rack));
+        let mut zones_open = ui.data(|data| data.get_temp::<bool>(key)).unwrap_or(false);
+        let add = ui
+            .horizontal_wrapped(|ui| {
+                let add = ui
+                    .add_enabled(
+                        chains.len() < chain_limit(self.kind),
+                        egui::Button::new("Add chain"),
+                    )
+                    .on_disabled_hover_text("Rack chain capacity reached.")
+                    .clicked();
+                let title = if self.kind == RackKind::Audio {
+                    "Select ranges"
+                } else {
+                    "Zones"
+                };
+                if ui.selectable_label(zones_open, title).clicked() {
+                    zones_open = !zones_open;
+                    ui.data_mut(|data| data.insert_temp(key, zones_open));
+                }
+                add
+            })
+            .inner;
+        if add {
             edit.apply(RackEdit::AddChain {
                 instrument_kind: None,
             });
-            if drum && let Some(note) = next_pad_note(chains) {
-                edit.apply(RackEdit::SetChainTrigger {
-                    chain: chains.len(),
-                    note,
-                });
-            }
         }
+        self.settings(ui, edit);
+        if zones_open {
+            self.show_zones(ui, chains, edit);
+        }
+        ui.collapsing("Macros", |ui| self.macros.show_slots(ui, edit, true));
+    }
+
+    fn settings(&self, ui: &mut Ui, edit: &mut RackEditor<'_>) {
         ui.collapsing("Rack settings", |ui| {
             if matches!(self.kind, RackKind::Audio | RackKind::Midi) {
                 let modes = [(0, "Parallel"), (1, "Series"), (2, "Select")];
@@ -345,23 +370,9 @@ impl RackControls {
                         });
                     });
                 }
-                RackKind::Drum => {
-                    scalar(ui, "Swing", self.swing, 0.0..=1.0, |swing| {
-                        edit.apply(RackEdit::SetKitTiming {
-                            swing: Some(swing),
-                            humanize: None,
-                        });
-                    });
-                    scalar(ui, "Humanize", self.humanize, 0.0..=1.0, |humanize| {
-                        edit.apply(RackEdit::SetKitTiming {
-                            swing: None,
-                            humanize: Some(humanize),
-                        });
-                    });
-                }
+                RackKind::Drum => {}
             }
         });
-        self.macros.show(ui, edit);
     }
 }
 
@@ -394,19 +405,11 @@ fn mode_picker(
     });
 }
 
-fn next_pad_note(chains: &[ChainDetails]) -> Option<u8> {
-    (36..=127).chain(0..36).find(|note| {
-        !chains
-            .iter()
-            .any(|chain| chain.controls.trigger == i32::from(*note))
-    })
-}
-
 fn chain_limit(kind: RackKind) -> usize {
-    if kind == RackKind::Midi {
-        MIDI_CHAIN_LIMIT
-    } else {
-        CHAIN_LIMIT
+    match kind {
+        RackKind::Midi => MIDI_CHAIN_LIMIT,
+        RackKind::Drum => drum::PAD_LIMIT,
+        RackKind::Instrument | RackKind::Audio => CHAIN_LIMIT,
     }
 }
 
@@ -552,13 +555,21 @@ impl ChainControls {
                     edit.apply(RackEdit::MoveChain { chain, index });
                 }
             }
+            let target = if kind == RackKind::Drum {
+                drum::first_free(chains, drum::FIRST_NOTE..=drum::LAST_NOTE)
+            } else {
+                Some(0)
+            };
             let label = if kind == RackKind::Drum {
                 "Duplicate pad"
             } else {
                 "Duplicate chain"
             };
             if ui
-                .add_enabled(count < chain_limit(kind), egui::Button::new(label))
+                .add_enabled(
+                    count < chain_limit(kind) && target.is_some(),
+                    egui::Button::new(label),
+                )
                 .clicked()
             {
                 edit.apply(RackEdit::DuplicateChain {
@@ -566,7 +577,7 @@ impl ChainControls {
                     index: count,
                 });
                 if kind == RackKind::Drum
-                    && let Some(note) = next_pad_note(chains)
+                    && let Some(note) = target
                 {
                     edit.apply(RackEdit::SetChainTrigger { chain: count, note });
                 }
@@ -625,6 +636,33 @@ impl ChainControls {
         }
     }
 
+    fn pad_controls(&self, ui: &mut Ui, chain: usize, edit: &mut RackEditor<'_>) {
+        integer(ui, "Choke group", self.choke, 0..=8, |choke| {
+            edit.apply(RackEdit::SetChainPad {
+                chain,
+                choke: Some(choke as u8),
+                tune: None,
+                decay: None,
+            });
+        });
+        integer(ui, "Pad tune", self.tune, -48..=48, |tune| {
+            edit.apply(RackEdit::SetChainPad {
+                chain,
+                choke: None,
+                tune: Some(tune as i16),
+                decay: None,
+            });
+        });
+        scalar(ui, "Pad decay", self.decay, 0.0..=1.0, |decay| {
+            edit.apply(RackEdit::SetChainPad {
+                chain,
+                choke: None,
+                tune: None,
+                decay: Some(decay),
+            });
+        });
+    }
+
     fn zones(&self, ui: &mut Ui, kind: RackKind, chain: usize, edit: &mut RackEditor<'_>) {
         if kind == RackKind::Drum {
             integer(ui, "Pad note", self.trigger, 0..=127, |note| {
@@ -633,30 +671,7 @@ impl ChainControls {
                     note: note as u8,
                 });
             });
-            integer(ui, "Choke group", self.choke, 0..=8, |choke| {
-                edit.apply(RackEdit::SetChainPad {
-                    chain,
-                    choke: Some(choke as u8),
-                    tune: None,
-                    decay: None,
-                });
-            });
-            integer(ui, "Pad tune", self.tune, -48..=48, |tune| {
-                edit.apply(RackEdit::SetChainPad {
-                    chain,
-                    choke: None,
-                    tune: Some(tune as i16),
-                    decay: None,
-                });
-            });
-            scalar(ui, "Pad decay", self.decay, 0.0..=1.0, |decay| {
-                edit.apply(RackEdit::SetChainPad {
-                    chain,
-                    choke: None,
-                    tune: None,
-                    decay: Some(decay),
-                });
-            });
+            self.pad_controls(ui, chain, edit);
             return;
         }
         let key = if kind == RackKind::Audio {

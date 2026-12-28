@@ -38,6 +38,7 @@ pub(crate) struct StudioInput {
     pub(crate) midi_drop: Option<(crate::midi_drop::MidiDrop, TrackId, usize)>,
     pub(crate) select_track: Option<TrackId>,
     pub(crate) add_track: Option<AddTrack>,
+    pub(crate) kit_drop: Option<crate::devices_editor::factory_kits::KitDrop>,
     pub(crate) playback: Option<StudioPlayback>,
     pub(crate) clip_location: Option<crate::file_reveal::ClipLocation>,
     pub(crate) record_slot: Option<(TrackId, usize)>,

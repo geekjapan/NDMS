@@ -10,13 +10,15 @@ use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stam
 use serde_json::json;
 
 use super::{
-    Card, device_name, kind,
+    Card, Chain, device_name, kind,
     parameters::{Parameter, parameter_groups, parameters},
     registered_slug,
+    window::{ChildAddress as WindowChild, DockControls},
 };
 use crate::theme;
 
 mod authoring;
+pub(crate) use authoring::drum::take_audition as take_drum_audition;
 use authoring::{ChainControls, ConfirmRackEdit, RackControls, RackEditor};
 
 type LoadResult = Result<RackDetails, String>;
@@ -26,6 +28,12 @@ pub(super) struct RackInspector {
     pending: Option<(CacheKey, Receiver<LoadResult>)>,
     loaded: Option<(CacheKey, LoadResult)>,
     confirmation: Option<ConfirmRackEdit>,
+}
+
+pub(super) struct RackSurface<'a> {
+    pub(super) dock: Option<DockControls>,
+    pub(super) meters: Option<&'a crate::playback::DeviceMeters>,
+    pub(super) drum_audition: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -86,20 +94,27 @@ impl RackInspector {
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
-        session: &ProjectSession,
-        track: TrackId,
+        chain: Chain<'_>,
         card: Card<'_>,
         commands: &mut Vec<Command>,
-    ) {
+        surface: RackSurface<'_>,
+    ) -> Option<WindowChild> {
+        let mut open = None;
         let key = CacheKey {
-            stamp: session.stamp(),
+            stamp: chain.session.stamp(),
             device: card.id,
         };
         match self.loaded.as_ref().filter(|(cached, _)| *cached == key) {
             Some((_, Ok(details))) => {
-                let mut edit =
-                    RackEditor::new(card, session, track, commands, &mut self.confirmation);
-                details.show(ui, &mut edit);
+                let mut edit = RackEditor::new(
+                    card,
+                    chain.session,
+                    chain.track,
+                    commands,
+                    &mut self.confirmation,
+                    &surface,
+                );
+                details.show(ui, &mut edit, None, surface.dock, &mut open);
             }
             Some((_, Err(error))) => {
                 ui.label(egui::RichText::new(error).color(theme::WARNING));
@@ -108,6 +123,58 @@ impl RackInspector {
                 ui.spinner();
                 ui.label(theme::secondary("Reading saved rack…"));
                 ui.ctx().request_repaint_after(Duration::from_millis(30));
+            }
+        }
+        open
+    }
+
+    pub(super) fn show_detached_drum(
+        &mut self,
+        ui: &mut Ui,
+        chain: Chain<'_>,
+        card: Card<'_>,
+        outer_chain: usize,
+        commands: &mut Vec<Command>,
+        surface: RackSurface<'_>,
+    ) -> Option<WindowChild> {
+        let key = CacheKey {
+            stamp: chain.session.stamp(),
+            device: card.id,
+        };
+        match self.loaded.as_ref().filter(|(cached, _)| *cached == key) {
+            Some((_, Ok(details))) => {
+                let nested = details
+                    .chains
+                    .get(outer_chain)?
+                    .devices
+                    .iter()
+                    .find_map(|child| child.rack.as_ref())?;
+                let mut root = RackEditor::new(
+                    card,
+                    chain.session,
+                    chain.track,
+                    commands,
+                    &mut self.confirmation,
+                    &surface,
+                );
+                let mut open = None;
+                nested.show(
+                    ui,
+                    &mut root.nested(outer_chain),
+                    Some(outer_chain),
+                    surface.dock,
+                    &mut open,
+                );
+                open
+            }
+            Some((_, Err(error))) => {
+                ui.label(egui::RichText::new(error).color(theme::WARNING));
+                None
+            }
+            None => {
+                ui.spinner();
+                ui.ctx().request_repaint_after(Duration::from_millis(30));
+                None
             }
         }
     }
@@ -156,12 +223,14 @@ pub(super) fn rack_kind(card: Card<'_>) -> Option<RackKind> {
 struct RackDetails {
     chains: Vec<ChainDetails>,
     controls: RackControls,
+    factory_kit_id: Option<&'static str>,
 }
 
 struct ChainDetails {
     name: String,
     devices: Vec<ChildDetails>,
     controls: ChainControls,
+    drum_wave: Option<Vec<[f32; 2]>>,
 }
 
 struct ChildDetails {
@@ -172,6 +241,7 @@ struct ChildDetails {
     bypassed: bool,
     may_activate: bool,
     sidechain_kind: Option<i32>,
+    can_detach: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -211,16 +281,35 @@ impl RackDetails {
                     name,
                     devices,
                     controls: ChainControls::from_state(chain),
+                    drum_wave: chain
+                        .sampler
+                        .as_ref()
+                        .filter(|_| rack.kind == RackKind::Drum)
+                        .and_then(authoring::drum::wave_peaks),
                 }
             })
             .collect();
         Self {
             chains,
             controls: RackControls::from_state(rack),
+            factory_kit_id: (rack.kind == RackKind::Drum)
+                .then(|| ndms_session::FactoryKitRecipe::identify_rack(rack))
+                .flatten(),
         }
     }
 
-    fn show(&self, ui: &mut Ui, edit: &mut RackEditor<'_>) {
+    fn show(
+        &self,
+        ui: &mut Ui,
+        edit: &mut RackEditor<'_>,
+        outer_chain: Option<usize>,
+        dock: Option<DockControls>,
+        open: &mut Option<WindowChild>,
+    ) {
+        if self.controls.kind == RackKind::Drum {
+            authoring::drum::show(ui, self, edit, outer_chain, dock, open);
+            return;
+        }
         self.controls.show(ui, &self.chains, edit);
         if self.chains.is_empty() {
             ui.label(theme::secondary("No chains."));
@@ -237,45 +326,68 @@ impl RackDetails {
                         &self.chains,
                         edit,
                     );
-                    for (slot, child) in chain.devices.iter().enumerate() {
-                        ui.push_id(slot, |ui| {
-                            let Some(address) = child.address else {
-                                ui.add(egui::Label::new(theme::secondary(&child.name)).wrap());
-                                return;
-                            };
-                            ui.collapsing(collapse_title(ui, &child.name), |ui| {
-                                if address.kind != DeviceKind::Instrument {
-                                    child_actions(ui, index, address, child, edit);
-                                }
-                                if let Some(kind) = child.sidechain_kind {
-                                    edit.sidechain(ui, index, address.slot, kind);
-                                }
-                                match &child.parameters {
-                                    Ok(params) => {
-                                        parameter_groups(ui, params, |parameter, value| {
-                                            edit.apply(RackEdit::SetDeviceParameter {
-                                                chain: index,
-                                                kind: address.kind,
-                                                slot: address.slot,
-                                                index: parameter,
-                                                value,
-                                            });
-                                        });
-                                    }
-                                    Err(error) => {
-                                        ui.label(egui::RichText::new(error).color(theme::WARNING));
-                                    }
-                                }
-                                if let Some(nested) = &child.rack {
-                                    nested.show(ui, &mut edit.nested(index));
-                                }
-                            });
-                        });
+                    self.show_children(ui, index, edit, outer_chain, dock, open);
+                });
+        }
+    }
+    fn show_children(
+        &self,
+        ui: &mut Ui,
+        index: usize,
+        edit: &mut RackEditor<'_>,
+        outer_chain: Option<usize>,
+        dock: Option<DockControls>,
+        open: &mut Option<WindowChild>,
+    ) {
+        let chain = &self.chains[index];
+        for (slot, child) in chain.devices.iter().enumerate() {
+            ui.push_id(slot, |ui| {
+                let Some(address) = child.address else {
+                    ui.add(egui::Label::new(theme::secondary(&child.name)).wrap());
+                    return;
+                };
+                ui.collapsing(collapse_title(ui, &child.name), |ui| {
+                    let target = WindowChild::Rack {
+                        outer_chain,
+                        chain: index,
+                        stage: address.kind,
+                        slot: address.slot,
+                    };
+                    if child.can_detach
+                        && super::window::child_pop_out(ui, &child.name, target, dock)
+                    {
+                        *open = Some(target);
                     }
-                    if chain.devices.is_empty() {
-                        ui.label(theme::secondary("No devices."));
+                    if address.kind != DeviceKind::Instrument {
+                        child_actions(ui, index, address, child, edit);
+                    }
+                    if let Some(kind) = child.sidechain_kind {
+                        edit.sidechain(ui, index, address.slot, kind);
+                    }
+                    match &child.parameters {
+                        Ok(params) => {
+                            parameter_groups(ui, params, |parameter, value| {
+                                edit.apply(RackEdit::SetDeviceParameter {
+                                    chain: index,
+                                    kind: address.kind,
+                                    slot: address.slot,
+                                    index: parameter,
+                                    value,
+                                });
+                            });
+                        }
+                        Err(error) => {
+                            ui.label(egui::RichText::new(error).color(theme::WARNING));
+                        }
+                    }
+                    if let Some(nested) = &child.rack {
+                        nested.show(ui, &mut edit.nested(index), Some(index), dock, open);
                     }
                 });
+            });
+        }
+        if chain.devices.is_empty() {
+            ui.label(theme::secondary("No devices."));
         }
     }
 }
@@ -397,7 +509,18 @@ fn child_device(child: &Child, address: ChildAddress) -> ChildDetails {
     } else {
         Ok(Vec::new())
     };
-    let address = (stage != DeviceKind::Instrument
+    let can_detach = child.plugin_id.is_empty()
+        && match stage {
+            DeviceKind::Instrument => {
+                rack.is_some()
+                    || ndms_instruments::REGISTRATIONS
+                        .iter()
+                        .any(|entry| entry.kind == child.kind)
+            }
+            _ => parameters.as_ref().is_ok_and(|values| !values.is_empty()),
+        };
+    let address = (can_detach
+        || stage != DeviceKind::Instrument
         || rack.is_some()
         || parameters
             .as_ref()
@@ -418,13 +541,14 @@ fn child_device(child: &Child, address: ChildAddress) -> ChildDetails {
             }))
         .then_some(child.kind),
         may_activate,
+        can_detach,
         rack: rack.map(RackDetails::from_state),
         address,
         parameters,
     }
 }
 
-fn child_parameters(child: &Child, stage: DeviceKind) -> Result<Vec<Parameter>, String> {
+pub(super) fn child_parameters(child: &Child, stage: DeviceKind) -> Result<Vec<Parameter>, String> {
     let values = match stage {
         DeviceKind::Midi => {
             let Some(kind) = super::midi_kind(child.kind) else {

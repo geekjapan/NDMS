@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Adapted from Nota Strata. Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+mod readback;
+pub(crate) use readback::StrataReadback;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
 
 use super::parameter_index;
 use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, ProcessContext, Processor};
@@ -49,8 +54,8 @@ enum Command {
     Clear,
 }
 
+#[derive(Clone, Copy, Default)]
 struct Layer {
-    buffer: Vec<Frame>,
     gain: f32,
     muted: bool,
     status: i32,
@@ -59,15 +64,6 @@ struct Layer {
 }
 
 impl Layer {
-    fn sample(&self, index: usize, len: usize) -> Frame {
-        let relative = (index + len - self.start) % len;
-        if relative < self.written {
-            self.buffer[index]
-        } else {
-            [0.0; 2]
-        }
-    }
-
     fn begin(&mut self, start: usize) {
         self.start = start;
         self.written = 0;
@@ -78,6 +74,7 @@ impl Layer {
 }
 
 struct Strata {
+    shared: Arc<StrataReadback>,
     params: [f32; 8],
     layers: [Layer; LAYERS],
     rate: f64,
@@ -145,19 +142,9 @@ pub(super) fn prepare(
         metadata = &bytes[20..metadata_end];
         samples = &bytes[metadata_end..];
     }
-    let mut layers = std::array::from_fn(|_| Layer {
-        buffer: Vec::new(),
-        gain: 0.0,
-        muted: false,
-        status: 0,
-        start: 0,
-        written: 0,
-    });
+    let shared = Arc::new(StrataReadback::new(rate.round() as u32, max_len)?);
+    let mut layers = [Layer::default(); LAYERS];
     for (index, layer) in layers.iter_mut().enumerate() {
-        layer.buffer.try_reserve_exact(max_len).map_err(|_| {
-            EffectError::Invalid("Strata sample rate exceeds loop buffer capacity".into())
-        })?;
-        layer.buffer.resize(max_len, [0.0; 2]);
         if index >= count {
             continue;
         }
@@ -172,23 +159,24 @@ pub(super) fn prepare(
         layer.muted = muted != 0;
         layer.status = if status == 2 { 0 } else { status };
         layer.written = len;
-        for (frame, bytes) in layer
-            .buffer
-            .iter_mut()
-            .zip(samples[index * len * 8..][..len * 8].chunks_exact(8))
+        for (position, bytes) in samples[index * len * 8..][..len * 8]
+            .chunks_exact(8)
+            .enumerate()
         {
-            *frame = [
+            let frame = [
                 f32::from_le_bytes(bytes[..4].try_into().unwrap()),
                 f32::from_le_bytes(bytes[4..].try_into().unwrap()),
             ];
             if frame.iter().any(|value| !value.is_finite()) {
                 return Err(invalid());
             }
+            shared.slots[index].write(position, frame);
         }
     }
     let mut result = Strata {
         params: DEFAULTS,
         layers,
+        shared,
         rate,
         mode: if count > 0 {
             Mode::Stopped
@@ -209,6 +197,7 @@ pub(super) fn prepare(
     for (index, value) in params.into_iter().enumerate() {
         result.set_parameter(index as u32, value);
     }
+    result.shared.publish(&result, false);
     Ok(Box::new(result))
 }
 
@@ -362,10 +351,14 @@ impl Processor for Strata {
             0.0
         };
         let mut gains = self.gains();
+        let recording_at_start = self.recording();
+        let mut editing = false;
         for frame in frames {
             if let Some(command) = self.command
                 && self.should_apply(command, quantize, step, bar, beats)
             {
+                self.shared.begin_edit();
+                editing = true;
                 self.apply(command, bar);
                 self.command = None;
                 gains = self.gains();
@@ -375,7 +368,7 @@ impl Processor for Strata {
             let position = self.position as usize;
             if recording {
                 let layer = &mut self.layers[self.layer_count - 1];
-                layer.buffer[position] = input;
+                self.shared.slots[self.layer_count - 1].write(position, input);
                 layer.written += 1;
             }
             let mut wet = [0.0; 2];
@@ -383,12 +376,16 @@ impl Processor for Strata {
                 let fraction = self.position.fract();
                 let next = (position + 1) % self.length;
                 let count = self.layer_count - usize::from(self.recording());
-                for (layer, gain) in self.layers[..count].iter().zip(gains) {
+                for ((layer, slot), gain) in self.layers[..count]
+                    .iter()
+                    .zip(&self.shared.slots)
+                    .zip(gains)
+                {
                     if layer.muted {
                         continue;
                     }
-                    let a = layer.sample(position, self.length);
-                    let b = layer.sample(next, self.length);
+                    let a = slot.sample(layer, position, self.length);
+                    let b = slot.sample(layer, next, self.length);
                     for channel in 0..2 {
                         wet[channel] += (f64::from(a[channel])
                             + fraction * f64::from(b[channel] - a[channel]))
@@ -404,7 +401,7 @@ impl Processor for Strata {
                 } else {
                     self.recorded += 1;
                     self.position = self.recorded as f64;
-                    if self.recorded >= self.layers[0].buffer.len() - 1 {
+                    if self.recorded >= self.shared.slots[0].samples.len() - 1 {
                         self.finish_first(bar);
                         self.mode = Mode::Playing;
                     }
@@ -419,12 +416,25 @@ impl Processor for Strata {
                 }
             }
         }
+        if editing || recording_at_start {
+            self.shared.publish(self, editing);
+        }
+    }
+
+    fn capture_active(&self) -> bool {
+        self.recording() || matches!(self.command, Some(Command::Record | Command::Overdub))
     }
 
     fn reset(&mut self) {
+        self.shared.begin_edit();
         if self.first_pass() {
             if self.recorded > 0 {
-                self.finish_first(self.rate * 2.0);
+                let bar = if self.last_bpm > 1.0 {
+                    60.0 / self.last_bpm * self.rate * self.last_beats
+                } else {
+                    self.rate * 2.0
+                };
+                self.finish_first(bar);
             } else {
                 self.layer_count = 0;
             }
@@ -437,6 +447,7 @@ impl Processor for Strata {
         } else {
             Mode::Empty
         };
+        self.shared.publish(self, true);
     }
 
     fn tail_frames(&self) -> u64 {
@@ -527,66 +538,15 @@ impl Processor for Strata {
     }
 
     fn read_layer_wave(&self, layer: i32, output: &mut [f32]) -> usize {
-        let Some(layer) = self.layers[..self.layer_count].get(layer as usize) else {
-            return 0;
-        };
-        let length = if self.first_pass() {
-            self.recorded
-        } else {
-            self.length
-        };
-        if length == 0 {
-            return 0;
-        }
-        let count = output.len() as u64;
-        for (i, peak) in output.iter_mut().enumerate() {
-            let a = (length as u64 * i as u64 / count) as usize;
-            let z = (length as u64 * (i + 1) as u64 / count) as usize;
-            *peak = (a..z.max(a + 1))
-                .map(|sample| {
-                    let [left, right] = layer.sample(sample, length);
-                    0.5 * (left.abs() + right.abs())
-                })
-                .fold(0.0, f32::max);
-        }
-        output.len()
+        self.shared.wave(layer, output)
+    }
+
+    fn observed_layers(&self) -> Option<crate::LayerWaves> {
+        Some(crate::LayerWaves::from_strata(self.shared.clone()))
     }
 
     fn save_state(&self) -> Option<Vec<u8>> {
-        if self.layer_count == 0 {
-            return None;
-        }
-        let length = if self.first_pass() {
-            self.recorded
-        } else {
-            self.length
-        };
-        let mut bytes = Vec::with_capacity(20 + self.layer_count * (12 + length * 8));
-        for word in [
-            1_i32,
-            self.rate.round() as i32,
-            length as i32,
-            self.loop_bars as i32,
-            self.layer_count as i32,
-        ] {
-            bytes.extend_from_slice(&word.to_le_bytes());
-        }
-        let layers = &self.layers[..self.layer_count];
-        for (index, layer) in layers.iter().enumerate() {
-            let recording = self.recording() && index + 1 == self.layer_count;
-            let status = if recording { 2_i32 } else { layer.status };
-            bytes.extend_from_slice(&layer.gain.to_le_bytes());
-            bytes.extend_from_slice(&i32::from(layer.muted).to_le_bytes());
-            bytes.extend_from_slice(&status.to_le_bytes());
-        }
-        for layer in layers {
-            for index in 0..length {
-                for sample in layer.sample(index, length) {
-                    bytes.extend_from_slice(&sample.to_le_bytes());
-                }
-            }
-        }
-        Some(bytes)
+        self.shared.state(None)
     }
 
     fn device_action(&mut self, id: u32, index: i32, value: f32) -> bool {
@@ -607,15 +567,18 @@ impl Processor for Strata {
                 if !value.is_finite() {
                     return false;
                 }
+                self.shared.begin_edit();
                 if id == 6 {
                     layer.muted = value > 0.5;
                 } else {
                     layer.gain = value;
                 }
+                self.shared.publish(self, true);
                 return true;
             }
             _ => return false,
         };
+        self.shared.publish(self, false);
         true
     }
 

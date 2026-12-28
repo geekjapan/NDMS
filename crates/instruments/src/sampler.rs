@@ -146,7 +146,7 @@ pub(super) fn legacy_parameter_values(
     Ok(values)
 }
 
-fn read_program(
+pub(super) fn read_program(
     sampler: &Value,
     state: Option<&[u8]>,
     has_sample: bool,

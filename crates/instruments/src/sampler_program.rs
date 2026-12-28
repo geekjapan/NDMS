@@ -41,6 +41,7 @@ impl LoopMode {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct Program {
     pub sliced: bool,
     pub playback: Playback,
@@ -54,8 +55,8 @@ pub struct Program {
     pub voice_limit: usize,
     pub fade_in: f64,
     pub fade_out: f64,
-    first_note: u8,
-    cuts: Vec<f64>,
+    pub first_note: u8,
+    cuts: Vec<i64>,
 }
 
 impl Default for Program {
@@ -164,7 +165,7 @@ impl Program {
                 .filter(|&frame| frame > last)
                 .ok_or(InstrumentError::Invalid("unordered sampler cuts"))?;
             last = frame;
-            program.cuts.push(frame as f64);
+            program.cuts.push(u64_at(offset) as i64);
         }
         let (mut last_frame, mut last_beat) = (-1, -1.0);
         for offset in (warp_start..params_start).step_by(16) {
@@ -180,6 +181,55 @@ impl Program {
             program,
             decode_params(&bytes[params_start..], parameters, false)?,
         ))
+    }
+
+    /// Signed source-frame cuts. Negative values retain Nota's manual-cut flag.
+    pub fn cuts(&self) -> &[i64] {
+        &self.cuts
+    }
+
+    pub fn set_cuts(&mut self, cuts: Vec<i64>) {
+        self.cuts = cuts;
+    }
+
+    pub fn warp_markers(&self) -> &[[f64; 2]] {
+        &self.warp
+    }
+
+    pub fn set_warp_markers(&mut self, markers: Vec<[f64; 2]>) {
+        self.warp = markers;
+    }
+
+    pub(super) fn encode(&self) -> Vec<u8> {
+        let mut bytes = b"SLC2".to_vec();
+        let flags = u32::from(self.sliced)
+            | ((self.policy as u32) << 1)
+            | ((self.playback as u32) << 3)
+            | ((self.loop_mode as u32) << 5)
+            | ((self.warp_mode as u32) << 7)
+            | (u32::from(self.one_shot_pad) << 10);
+        for word in [flags, self.first_note.into(), self.cuts.len() as u32] {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.extend(self.source_bpm.to_le_bytes());
+        for word in [
+            self.voice_limit as u32,
+            self.warp.len() as u32,
+            (self.fade_in as f32).to_bits(),
+            (self.fade_out as f32).to_bits(),
+            self.formant.to_bits(),
+            0,
+        ] {
+            bytes.extend(word.to_le_bytes());
+        }
+        for cut in &self.cuts {
+            bytes.extend(cut.to_le_bytes());
+        }
+        for &[frame, beat] in &self.warp {
+            bytes.extend((frame as i64).to_le_bytes());
+            bytes.extend(beat.to_le_bytes());
+        }
+        bytes
     }
 
     // Bidirectional piecewise linear source warp. Extrapolate at source BPM
@@ -242,7 +292,7 @@ impl Program {
         let cuts = self
             .cuts
             .iter()
-            .copied()
+            .map(|cut| cut.abs() as f64)
             .filter(|&cut| range.contains(&cut) && cut > range.start);
         let count = cuts.clone().count() + 1;
         let base = (self.first_note as usize).min(128 - count);

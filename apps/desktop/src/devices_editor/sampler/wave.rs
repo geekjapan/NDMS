@@ -1,0 +1,399 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+
+use eframe::egui::{self, Align2, FontId, PointerButton, Rect, Sense, Stroke, Ui};
+use ndms_session::Stamp;
+
+use super::source::Sample;
+use crate::theme::{AMBER, GRID, INK, MUTED, SOLO, WELL};
+
+pub(super) const MARKERS: [(&str, usize); 4] =
+    [("Start", 4), ("End", 5), ("Loop start", 8), ("Loop end", 9)];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Bounds(pub(super) [usize; 4]);
+
+impl Bounds {
+    pub(super) fn new(fractions: [f64; 4], frames: usize) -> Self {
+        let [a, b, c, d] = fractions.map(|v| (v * frames as f64).round() as usize);
+        let a = a.min(frames - 1);
+        let b = b.clamp(a + 1, frames);
+        let c = c.clamp(a, b - 1);
+        let d = d.clamp(c + 1, b);
+        Self([a, b, c, d])
+    }
+
+    pub(super) fn limits(self, marker: usize, frames: usize) -> std::ops::RangeInclusive<usize> {
+        let [a, b, c, d] = self.0;
+        match marker {
+            0 => 0..=b - 1,
+            1 => a + 1..=frames,
+            2 => a..=d - 1,
+            _ => c + 1..=b,
+        }
+    }
+
+    pub(super) fn at(self, marker: usize, frame: usize, frames: usize) -> Self {
+        let mut values = self.0;
+        let limits = self.limits(marker, frames);
+        values[marker] = frame.clamp(*limits.start(), *limits.end());
+        self.with_range(values[0], values[1])
+            .with_loop(values[2], values[3])
+    }
+
+    pub(super) fn with_range(self, a: usize, b: usize) -> Self {
+        let c = self.0[2].clamp(a, b - 1);
+        let d = self.0[3].clamp(c + 1, b);
+        Self([a, b, c, d])
+    }
+
+    fn with_loop(self, c: usize, d: usize) -> Self {
+        let [a, b, _, _] = self.0;
+        let c = c.clamp(a, b - 1);
+        Self([a, b, c, d.clamp(c + 1, b)])
+    }
+}
+
+#[derive(Clone, Copy)]
+struct View {
+    start: f64,
+    span: f64,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            start: 0.0,
+            span: 1.0,
+        }
+    }
+}
+
+impl View {
+    fn zoom(&mut self, factor: f64, pivot: f64, frames: usize) {
+        let span = (self.span * factor).clamp(1.0 / frames as f64, 1.0);
+        self.start = (self.start + (self.span - span) * pivot).clamp(0.0, 1.0 - span);
+        self.span = span;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Marker {
+    Edge(usize),
+    Cut(usize),
+    Warp(usize),
+}
+
+#[derive(Clone, Copy)]
+struct Drag {
+    stamp: Stamp,
+    marker: Marker,
+    frame: usize,
+}
+
+pub(super) struct Wave<'a> {
+    pub(super) sample: &'a Sample,
+    pub(super) bounds: Bounds,
+    pub(super) looping: bool,
+    pub(super) crossfade: f64,
+    pub(super) cuts: &'a [i64],
+    pub(super) warps: &'a [[f64; 2]],
+    pub(super) sliced: bool,
+    pub(super) playhead: Option<f32>,
+}
+
+pub(super) enum Change {
+    Bounds(Bounds),
+    Cut { index: usize, frame: Option<usize> },
+    InsertCut(usize),
+    Warp { index: usize, frame: usize },
+}
+
+pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> {
+    let n = wave.sample.frames();
+    let id = ui.id().with("sampler-wave");
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().max(1.0), 116.0),
+        Sense::click_and_drag(),
+    );
+    let response = response.on_hover_text("Drag range and loop markers. Scroll to zoom, Shift-scroll to pan. In Slice mode, double-click to add a cut and right-click it to remove.");
+    let mut view = ui.data(|data| data.get_temp::<View>(id).unwrap_or_default());
+    if response.hovered() {
+        let (scroll, shift, zoom) = ui.input(|input| {
+            (
+                input.smooth_scroll_delta,
+                input.modifiers.shift,
+                input.zoom_delta(),
+            )
+        });
+        let pivot = response.hover_pos().map_or(0.5, |pos| {
+            ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64
+        });
+        let vertical = if shift { 0.0 } else { scroll.y };
+        view.zoom(
+            (-f64::from(vertical) * 0.009).exp() / f64::from(zoom),
+            pivot,
+            n,
+        );
+        let pan = scroll.x + if shift { scroll.y } else { 0.0 };
+        view.start =
+            (view.start - f64::from(pan / rect.width()) * view.span).clamp(0.0, 1.0 - view.span);
+        if scroll != egui::Vec2::ZERO {
+            ui.input_mut(|input| input.smooth_scroll_delta = egui::Vec2::ZERO);
+        }
+    }
+    let x = |frame: f64| {
+        rect.left() + ((frame / n as f64 - view.start) / view.span) as f32 * rect.width()
+    };
+    let frame_at = |px: f32| {
+        ((view.start + ((px - rect.left()) / rect.width()) as f64 * view.span) * n as f64).round()
+            as usize
+    };
+    let closest_cut = |px: f32| {
+        wave.cuts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, cut)| {
+                let distance = (x(cut.abs() as f64) - px).abs();
+                (distance <= 8.0).then_some((i, distance))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    };
+    let marker_at = |pos: egui::Pos2| {
+        if pos.y >= rect.top() + 21.0 && pos.y < rect.bottom() - 21.0 {
+            if let Some(cut) = closest_cut(pos.x) {
+                return Some(Marker::Cut(cut));
+            }
+            if let Some(warp) = wave
+                .warps
+                .iter()
+                .position(|marker| (x(marker[0]) - pos.x).abs() <= 8.0)
+            {
+                return Some(Marker::Warp(warp));
+            }
+        }
+        let markers = if wave.looping && pos.y >= rect.center().y {
+            2..4
+        } else {
+            0..2
+        };
+        markers
+            .filter_map(|i| {
+                let distance = (x(wave.bounds.0[i] as f64) - pos.x).abs();
+                (distance <= 10.0).then_some((i, distance))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| Marker::Edge(i))
+    };
+    let drag_id = id.with("drag");
+    let mut drag = ui
+        .data(|data| data.get_temp::<Drag>(drag_id))
+        .filter(|drag| drag.stamp == stamp);
+    if response.drag_started_by(PointerButton::Primary)
+        && let Some(origin) = ui.input(|input| input.pointer.press_origin())
+        && let Some(marker) = marker_at(origin)
+    {
+        drag = Some(Drag {
+            stamp,
+            marker,
+            frame: frame_at(origin.x).min(n),
+        });
+    }
+    let mut edit = None;
+    let mut display = wave.bounds;
+    if let Some(mut gesture) = drag
+        && !ui.input(|input| {
+            input
+                .events
+                .iter()
+                .any(|event| matches!(event, egui::Event::PointerGone))
+        })
+        && (response.dragged_by(PointerButton::Primary)
+            || response.drag_stopped_by(PointerButton::Primary))
+    {
+        if let Some(pos) = ui.input(|input| input.pointer.latest_pos()) {
+            gesture.frame = frame_at(pos.x).min(n);
+        }
+        if let Marker::Edge(marker) = gesture.marker {
+            display = wave.bounds.at(marker, gesture.frame, n);
+        }
+        if response.drag_stopped_by(PointerButton::Primary) {
+            edit = match gesture.marker {
+                Marker::Edge(_) => (display != wave.bounds).then_some(Change::Bounds(display)),
+                Marker::Cut(index) => Some(Change::Cut {
+                    index,
+                    frame: Some(gesture.frame),
+                }),
+                Marker::Warp(index) => Some(Change::Warp {
+                    index,
+                    frame: gesture.frame,
+                }),
+            };
+            drag = None;
+        } else {
+            drag = Some(gesture);
+        }
+    } else {
+        drag = None;
+    }
+    if wave.sliced
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        if response.double_clicked_by(PointerButton::Primary) {
+            edit = Some(Change::InsertCut(frame_at(pos.x)));
+        } else if response.secondary_clicked()
+            && let Some(index) = closest_cut(pos.x)
+        {
+            edit = Some(Change::Cut { index, frame: None });
+        }
+    }
+    ui.data_mut(|data| {
+        if let Some(drag) = drag {
+            data.insert_temp(drag_id, drag);
+        } else {
+            data.remove::<Drag>(drag_id);
+        }
+    });
+
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let y = rect.center().y;
+    painter.rect_filled(rect, 3.0, WELL);
+    let range = |start: f64, end: f64| {
+        Rect::from_x_y_ranges(x(start)..=x(end), rect.y_range()).intersect(rect)
+    };
+    painter.rect_filled(range(display.0[0] as f64, display.0[1] as f64), 0.0, GRID);
+    if wave.looping {
+        painter.rect_filled(
+            range(display.0[2] as f64, display.0[3] as f64),
+            0.0,
+            AMBER.gamma_multiply(0.17),
+        );
+        let fade =
+            (wave.crossfade * wave.sample.rate()).min((display.0[3] - display.0[2]) as f64 * 0.5);
+        if fade > 0.0 {
+            painter.rect_filled(
+                range(display.0[3] as f64 - fade, display.0[3] as f64),
+                0.0,
+                AMBER.gamma_multiply(0.25),
+            );
+        }
+    }
+    painter.hline(
+        rect.x_range(),
+        y,
+        Stroke::new(1.0, MUTED.gamma_multiply(0.5)),
+    );
+    let columns = rect.width().ceil().clamp(1.0, 2048.0) as usize;
+    for column in 0..columns {
+        let left = rect.left() + rect.width() * column as f32 / columns as f32;
+        let right = rect.left() + rect.width() * (column + 1) as f32 / columns as f32;
+        let [low, high] = wave.sample.peaks(frame_at(left), frame_at(right));
+        let height = rect.height() * 0.39;
+        painter.vline(
+            left,
+            y - high.clamp(-1.0, 1.0) * height..=y - low.clamp(-1.0, 1.0) * height,
+            Stroke::new(1.0, INK.gamma_multiply(0.65)),
+        );
+    }
+    for (i, &frame) in display
+        .0
+        .iter()
+        .enumerate()
+        .take(if wave.looping { 4 } else { 2 })
+    {
+        let px = x(frame as f64);
+        if px < rect.left() || px > rect.right() {
+            continue;
+        }
+        let color = if i < 2 { INK } else { AMBER };
+        painter.vline(px, rect.y_range(), Stroke::new(1.2, color));
+        let (py, align) = if i < 2 {
+            (
+                rect.top() + 3.0,
+                if i == 0 {
+                    Align2::LEFT_TOP
+                } else {
+                    Align2::RIGHT_TOP
+                },
+            )
+        } else {
+            (
+                rect.bottom() - 3.0,
+                if i == 2 {
+                    Align2::LEFT_BOTTOM
+                } else {
+                    Align2::RIGHT_BOTTOM
+                },
+            )
+        };
+        painter.text(
+            egui::pos2(px + if i % 2 == 0 { 4.0 } else { -4.0 }, py),
+            align,
+            MARKERS[i].0,
+            FontId::proportional(10.0),
+            color,
+        );
+    }
+    for (index, cut) in wave.cuts.iter().enumerate() {
+        let frame = drag
+            .filter(|drag| matches!(drag.marker, Marker::Cut(i) if i == index))
+            .map_or(cut.abs() as f64, |drag| drag.frame as f64);
+        let px = x(frame);
+        painter.vline(
+            px,
+            rect.top() + 20.0..=rect.bottom(),
+            Stroke::new(1.0, AMBER),
+        );
+    }
+    for (index, &[frame, _]) in wave.warps.iter().enumerate() {
+        let frame = drag
+            .filter(|drag| matches!(drag.marker, Marker::Warp(i) if i == index))
+            .map_or(frame, |drag| drag.frame as f64);
+        let px = x(frame);
+        painter.vline(
+            px,
+            rect.top() + 19.0..=rect.bottom(),
+            Stroke::new(1.0, SOLO),
+        );
+        painter.circle_filled(egui::pos2(px, rect.center().y), 3.0, SOLO);
+    }
+    if let Some(position) = wave
+        .playhead
+        .filter(|position| (0.0..=1.0).contains(position))
+    {
+        painter.vline(
+            x(f64::from(position) * n as f64),
+            rect.y_range(),
+            Stroke::new(1.5, SOLO),
+        );
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Zoom in").clicked() {
+            view.zoom(0.5, 0.5, n);
+        }
+        if ui.button("Zoom out").clicked() {
+            view.zoom(2.0, 0.5, n);
+        }
+        if ui.button("Fit").clicked() {
+            view = View::default();
+        }
+    });
+    ui.scope(|ui| {
+        ui.spacing_mut().slider_width = (ui.available_width() * 0.5).clamp(35.0, 100.0);
+        ui.add_enabled(
+            view.span < 1.0,
+            egui::Slider::new(&mut view.start, 0.0..=1.0 - view.span)
+                .text("Pan")
+                .show_value(false),
+        );
+    });
+    ui.small(format!(
+        "{:.3}–{:.3} s",
+        view.start * n as f64 / wave.sample.rate(),
+        (view.start + view.span) * n as f64 / wave.sample.rate()
+    ));
+    ui.data_mut(|data| data.insert_temp(id, view));
+    edit
+}

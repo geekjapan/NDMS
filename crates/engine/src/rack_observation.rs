@@ -26,6 +26,19 @@ impl Renderer {
         observers
     }
 
+    /// Enables readback for instrument racks and their nested Drum Racks.
+    pub fn observe_instrument_racks(&mut self) -> Vec<RackObserver> {
+        let mut observers = Vec::new();
+        for (track, source) in self.tracks.iter_mut().enumerate() {
+            if let TrackSource::Instrument(source) = source {
+                observe_instrument_rack(track, &mut source.instrument, &mut |observer| {
+                    observers.push(observer);
+                });
+            }
+        }
+        observers
+    }
+
     /// Enables readback when the renderer stays on the control thread.
     pub fn enable_rack_observation(&mut self) {
         self.visit_racks(|_| {});
@@ -62,20 +75,7 @@ impl Renderer {
                 continue;
             };
             let node = NodeId::Track(track);
-            if let TrackInstrument::Rack(rack, _) = &mut source.instrument {
-                register(RackObserver {
-                    node,
-                    address: RackAddress::Instrument,
-                    readback: rack.observe(),
-                });
-                rack.observe_nested_drums(|chain, readback| {
-                    register(RackObserver {
-                        node,
-                        address: RackAddress::Drum(chain),
-                        readback,
-                    });
-                });
-            }
+            observe_instrument_rack(track, &mut source.instrument, &mut register);
             source.chain.observe_racks(|index, readback| {
                 register(RackObserver {
                     node,
@@ -85,6 +85,29 @@ impl Renderer {
             });
         }
     }
+}
+
+fn observe_instrument_rack(
+    track: usize,
+    instrument: &mut TrackInstrument,
+    register: &mut impl FnMut(RackObserver),
+) {
+    let TrackInstrument::Rack(rack, _) = instrument else {
+        return;
+    };
+    let node = NodeId::Track(track);
+    register(RackObserver {
+        node,
+        address: RackAddress::Instrument,
+        readback: rack.observe(),
+    });
+    rack.observe_nested_drums(|chain, readback| {
+        register(RackObserver {
+            node,
+            address: RackAddress::Drum(chain),
+            readback,
+        });
+    });
 }
 
 #[cfg(test)]

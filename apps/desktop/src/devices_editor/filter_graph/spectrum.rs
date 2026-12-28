@@ -10,6 +10,14 @@ pub(in crate::devices_editor) const SPECTRUM_SAMPLES: usize = 2048;
 const BANDS: usize = 128;
 
 pub(super) fn bands(rate: f64, samples: &[f32], filter: &Filter) -> Option<[f32; BANDS]> {
+    spectrum_bands(rate, samples, |x| filter.hz(x))
+}
+
+pub(in crate::devices_editor) fn spectrum_bands(
+    rate: f64,
+    samples: &[f32],
+    hz: impl Fn(f64) -> f64,
+) -> Option<[f32; BANDS]> {
     if !rate.is_finite() || rate <= 0.0 {
         return None;
     }
@@ -43,8 +51,7 @@ pub(super) fn bands(rate: f64, samples: &[f32], filter: &Filter) -> Option<[f32;
     }
 
     Some(std::array::from_fn(|band| {
-        let index_at =
-            |edge| filter.hz(edge as f64 / BANDS as f64) * SPECTRUM_SAMPLES as f64 / rate;
+        let index_at = |edge| hz(edge as f64 / BANDS as f64) * SPECTRUM_SAMPLES as f64 / rate;
         let from = (index_at(band).floor() as usize).max(1);
         let to = (index_at(band + 1).ceil() as usize).min(SPECTRUM_SAMPLES / 2 - 1);
         let peak = if from <= to {

@@ -1417,6 +1417,7 @@ impl Renderer {
 
     pub fn stop_with_phase(&mut self, frame: u64, phase: f64, emit: impl FnMut(SessionTransition)) {
         let tail_frame = self.preview_frame.unwrap_or(self.position);
+        self.effects.finish_captures();
         self.seek_inner((frame, phase), false, true, true, emit);
         self.preview_frame = Some(tail_frame);
     }

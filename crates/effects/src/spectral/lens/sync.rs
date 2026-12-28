@@ -287,7 +287,7 @@ impl View {
             let raw_available =
                 (if newest.playing() { 2.0 } else { 1.0 }) * span_samples + 64.0 < RING as f64;
             let raw_head = if raw_available {
-                waves.read_aligned(raw).map(|head| head as u32)
+                waves.read_aligned(raw)
             } else {
                 None
             };
@@ -415,10 +415,10 @@ impl View {
     }
 }
 
-fn read_raw(raw: &[Vec<f32>], head: u32, from: u32, to: u32, selection: u32) -> Option<[f32; 4]> {
-    let start = head.wrapping_sub(from) as usize;
-    let end = head.wrapping_sub(to) as usize;
-    if end >= start || start > RING - 16 {
+fn read_raw(raw: &[Vec<f32>], head: usize, from: u32, to: u32, selection: u32) -> Option<[f32; 4]> {
+    let start = (head as u32).wrapping_sub(from) as usize;
+    let end = (head as u32).wrapping_sub(to) as usize;
+    if end >= start || start > head.min(RING - 16) {
         return None;
     }
     let mut range = [1.0e9_f32, -1.0e9, 1.0e9, -1.0e9];

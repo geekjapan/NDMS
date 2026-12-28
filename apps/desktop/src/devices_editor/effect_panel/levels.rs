@@ -1,0 +1,594 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Graphs adapted from Nota CeilingViews and LevelViews at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use std::collections::VecDeque;
+
+use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, Ui};
+use ndms_session::Stamp;
+
+use super::{Panel, tabs};
+use crate::theme::{AMBER, DANGER, GRID, INK, MUTED, SUBTLE};
+
+const HEIGHT: f32 = 132.0;
+const CEILING_HEADER: usize = 40;
+const LEVEL_CELLS: usize = 64;
+const LOUDNESS_CELLS: usize = 120;
+const LEVEL_END: usize = CEILING_HEADER + 7 * LEVEL_CELLS;
+const LOUDNESS_END: usize = LEVEL_END + 3 * LOUDNESS_CELLS;
+const LEVEL_SECONDS: f64 = 8.0;
+const LEVEL_TICK: f64 = 1.0 / 60.0;
+
+pub(super) fn ceiling(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let scope = panel
+        .scope
+        .get(..CEILING_HEADER)
+        .filter(|scope| scope[20] > 0.0)
+        .map(|_| panel.scope)
+        .unwrap_or_default();
+    match tabs(ui, &["Level", "Reduction", "Loudness"]) {
+        1 => ceiling_reduction(ui, panel, scope),
+        2 => ceiling_loudness(ui, panel, scope),
+        _ => ceiling_level(ui, panel, scope),
+    }
+}
+
+fn graph(rect: Rect) -> Rect {
+    Rect::from_min_max(
+        rect.min + egui::vec2(5.0, 5.0),
+        rect.max - egui::vec2(5.0, 18.0),
+    )
+}
+
+fn y(rect: Rect, db: f32, lo: f32, hi: f32) -> f32 {
+    egui::lerp(rect.y_range(), ((hi - db) / (hi - lo)).clamp(0.0, 1.0))
+}
+
+fn axis(p: &Painter, rect: Rect, seconds: &str) {
+    for (x, align, label) in [
+        (rect.left() + 5.0, Align2::LEFT_BOTTOM, seconds),
+        (rect.right() - 5.0, Align2::RIGHT_BOTTOM, "now"),
+    ] {
+        p.text(
+            egui::pos2(x, rect.bottom() - 3.0),
+            align,
+            label,
+            FontId::monospace(10.0),
+            MUTED,
+        );
+    }
+}
+
+fn time_grid(p: &Painter, rect: Rect) {
+    for x in [0.25, 0.5, 0.75] {
+        p.vline(
+            egui::lerp(rect.x_range(), x),
+            rect.y_range(),
+            Stroke::new(1.0, GRID),
+        );
+    }
+}
+
+fn line(p: &Painter, rect: Rect, y: f32, color: Color32) {
+    p.hline(rect.x_range(), y, Stroke::new(1.0, color));
+}
+
+fn dashed(p: &Painter, points: Vec<Pos2>, color: Color32) {
+    if points.len() >= 2 {
+        p.extend(Shape::dashed_line(
+            &points,
+            Stroke::new(1.0, color),
+            4.0,
+            3.0,
+        ));
+    }
+}
+
+fn dashed_line(p: &Painter, rect: Rect, y: f32, color: Color32) {
+    dashed(
+        p,
+        vec![egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+        color,
+    );
+}
+
+fn band(p: &Painter, rect: Rect, upper: f32, lower: f32) {
+    p.rect_filled(
+        Rect::from_x_y_ranges(rect.x_range(), upper..=lower),
+        0.0,
+        MUTED.gamma_multiply(0.16),
+    );
+}
+
+fn column(p: &Painter, x: f32, width: f32, top: f32, bottom: f32, color: Color32) {
+    if bottom > top {
+        p.rect_filled(
+            Rect::from_min_max(egui::pos2(x, top), egui::pos2(x + width, bottom)),
+            0.0,
+            color,
+        );
+    }
+}
+
+fn columns(rect: Rect) -> impl Iterator<Item = (f32, f32)> {
+    let step = rect.width() / LEVEL_CELLS as f32;
+    (0..LEVEL_CELLS).map(move |i| (rect.left() + i as f32 * step, step * 0.82))
+}
+
+fn legend(ui: &mut Ui, entries: &[(&str, Color32)]) {
+    ui.horizontal_wrapped(|ui| {
+        for &(label, color) in entries {
+            ui.colored_label(color, label);
+        }
+    });
+}
+
+fn readout(scope: &[f32], index: usize, unit: &str) -> String {
+    scope
+        .get(index)
+        .filter(|value| value.is_finite() && **value > -119.0)
+        .map_or("—".into(), |value| format!("{value:.1} {unit}"))
+}
+
+fn ceiling_level(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32]) {
+    let Some(plot) = panel.plot(ui, HEIGHT, "Drag the ceiling line · double-click to reset")
+    else {
+        return;
+    };
+    let mut rect = graph(plot.rect);
+    let strip = rect.bottom();
+    rect.max.y -= 16.0;
+    let history = scope.get(CEILING_HEADER..LEVEL_END);
+    let peak = history
+        .map(|values| values[..LEVEL_CELLS].iter().copied().fold(0.0, f32::max))
+        .unwrap_or(0.0);
+    let hi = ((peak / 6.0).ceil() * 6.0 + 6.0).clamp(6.0, 30.0);
+    let hold = ui.id().with("ceiling-vertical-scale");
+    let hi = if plot.gesture.is_some() || ui.input(|input| input.pointer.primary_down()) {
+        ui.data(|d| d.get_temp::<(Stamp, f32)>(hold))
+            .filter(|(stamp, _)| *stamp == panel.stamp)
+            .map_or(hi, |(_, scale)| scale)
+    } else {
+        ui.data_mut(|d| d.insert_temp(hold, (panel.stamp, hi)));
+        hi
+    };
+    let level_y = |db| y(rect, db, -36.0, hi);
+    let mut ceiling = panel.value(0) as f32;
+    let gesture = plot
+        .gesture
+        .filter(|g| (g.start.y - level_y(ceiling)).abs() <= 5.0);
+    if let Some(g) = gesture {
+        let db = hi - (g.at.y - rect.top()) / rect.height() * (hi + 36.0);
+        ceiling = panel.edit(g, 0, f64::from(db)) as f32;
+    }
+    let p = ui.painter().with_clip_rect(plot.rect);
+    let cy = level_y(ceiling);
+    time_grid(&p, rect);
+    line(&p, rect, level_y(0.0), GRID);
+    if let Some(history) = history {
+        for (i, (x, width)) in columns(rect).enumerate() {
+            let input = level_y(history[i]);
+            let output = level_y(history[LEVEL_CELLS + i]);
+            let gr = (history[2 * LEVEL_CELLS + i] / 12.0).clamp(0.0, 1.0);
+            column(
+                &p,
+                x,
+                width,
+                input,
+                rect.bottom(),
+                SUBTLE.gamma_multiply(0.55),
+            );
+            column(&p, x, width, input, cy, DANGER);
+            column(&p, x, width, output, rect.bottom(), INK);
+            column(
+                &p,
+                x,
+                width,
+                rect.bottom() + 3.0,
+                rect.bottom() + 3.0 + gr * (strip - rect.bottom() - 4.0),
+                MUTED,
+            );
+        }
+    }
+    line(&p, rect, rect.bottom(), GRID);
+    line(&p, rect, cy, AMBER);
+    axis(&p, plot.rect, "−4 s");
+    let unit = if panel.value(7) > 0.5 { "dBTP" } else { "dBFS" };
+    ui.label(format!("Ceiling {ceiling:.1} {unit}"));
+    legend(
+        ui,
+        &[
+            ("In", SUBTLE),
+            ("Out", INK),
+            ("Over", DANGER),
+            ("Reduction", MUTED),
+        ],
+    );
+    ui.label(format!(
+        "In {} · Out {} · TP {}",
+        readout(scope, 0, "dBFS"),
+        readout(scope, 1, "dBFS"),
+        readout(scope, 6, "dBTP")
+    ));
+}
+
+fn ceiling_reduction(ui: &mut Ui, panel: &Panel<'_>, scope: &[f32]) {
+    let Some(plot) = panel.plot(ui, HEIGHT, "Gain reduction · last 4 seconds") else {
+        return;
+    };
+    let rect = graph(plot.rect);
+    let p = ui.painter().with_clip_rect(plot.rect);
+    let start = CEILING_HEADER + 2 * LEVEL_CELLS;
+    let history = scope.get(start..start + 2 * LEVEL_CELLS);
+    let maximum = history
+        .map(|history| history[..LEVEL_CELLS].iter().copied().fold(0.0, f32::max))
+        .unwrap_or(0.0);
+    let scale = match maximum {
+        ..=2.7 => 3.0,
+        ..=5.5 => 6.0,
+        ..=11.0 => 12.0,
+        _ => 24.0,
+    };
+    let gr_y = |gr: f32| y(rect, -gr, -scale, 0.0);
+    for fraction in [0.25, 0.5, 0.75] {
+        line(&p, rect, gr_y(scale * fraction), GRID);
+    }
+    if let Some(history) = history {
+        for (i, (x, width)) in columns(rect).enumerate() {
+            let color = if history[LEVEL_CELLS + i] > 0.5 {
+                SUBTLE
+            } else {
+                INK
+            };
+            column(&p, x, width, rect.top(), gr_y(history[i]), color);
+        }
+    }
+    if let Some(&mean) = scope
+        .get(14)
+        .filter(|&&mean| mean.is_finite() && mean > 0.05)
+    {
+        dashed_line(&p, rect, gr_y(mean), AMBER);
+    }
+    axis(&p, plot.rect, "−4 s");
+    legend(ui, &[("GR", INK), ("To the clip", SUBTLE), ("Mean", AMBER)]);
+    ui.label(format!(
+        "0 to −{scale:.0} dB · Mean {}",
+        readout(scope, 14, "dB")
+    ));
+    ui.label(format!(
+        "Release {} · Latency {}",
+        readout(scope, 16, "ms"),
+        readout(scope, 22, "samples")
+    ));
+}
+
+fn trace(p: &Painter, points: impl Iterator<Item = Option<Pos2>>, color: Color32, is_dashed: bool) {
+    let mut line = Vec::new();
+    for point in points.chain(std::iter::once(None)) {
+        if let Some(pos) = point {
+            line.push(pos);
+        } else if line.len() >= 2 {
+            if is_dashed {
+                dashed(p, std::mem::take(&mut line), color);
+            } else {
+                p.add(Shape::line(
+                    std::mem::take(&mut line),
+                    Stroke::new(1.35, color),
+                ));
+            }
+        } else {
+            line.clear();
+        }
+    }
+}
+
+fn ceiling_loudness(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32]) {
+    let Some(plot) = panel.plot(
+        ui,
+        HEIGHT,
+        "Drag the loudness target line · double-click to reset",
+    ) else {
+        return;
+    };
+    let rect = graph(plot.rect);
+    let center = panel.value(10) as f32;
+    let mut target = center;
+    let loudness_y = |lufs| y(rect, lufs, center - 10.0, center + 10.0);
+    if let Some(g) = plot
+        .gesture
+        .filter(|g| (g.start.y - rect.center().y).abs() <= 5.0)
+    {
+        let next = target + (rect.center().y - g.at.y) * 20.0 / rect.height();
+        target = panel.edit(g, 10, f64::from(next.round_ties_even())) as f32;
+    }
+    let p = ui.painter().with_clip_rect(plot.rect);
+    time_grid(&p, rect);
+    for delta in [-4.0, 4.0] {
+        line(&p, rect, loudness_y(center + delta), GRID);
+    }
+    band(&p, rect, loudness_y(target + 1.0), loudness_y(target - 1.0));
+    dashed_line(&p, rect, loudness_y(target), AMBER);
+    if let Some(history) = scope.get(LEVEL_END..LOUDNESS_END) {
+        for (channel, color) in history
+            .chunks_exact(LOUDNESS_CELLS)
+            .zip([SUBTLE, INK, MUTED])
+        {
+            trace(
+                &p,
+                channel.iter().enumerate().map(|(i, &sample)| {
+                    (sample.is_finite() && sample > -69.0).then(|| {
+                        let x = i as f32 / (LOUDNESS_CELLS - 1) as f32;
+                        egui::pos2(egui::lerp(rect.x_range(), x), loudness_y(sample))
+                    })
+                }),
+                color,
+                false,
+            );
+        }
+        let current = history[2 * LOUDNESS_CELLS - 1];
+        if current.is_finite() && current > -69.0 {
+            p.circle_filled(egui::pos2(rect.right(), loudness_y(current)), 2.5, INK);
+        }
+    }
+    axis(&p, plot.rect, "−60 s");
+    ui.label(format!("Target {target:.0} LUFS"));
+    legend(ui, &[("M", SUBTLE), ("S", INK), ("I", MUTED)]);
+    ui.label(format!(
+        "M {} · S {} · I {}",
+        readout(scope, 3, "LUFS"),
+        readout(scope, 4, "LUFS"),
+        readout(scope, 5, "LUFS")
+    ));
+}
+
+#[derive(Clone, Copy)]
+struct LevelTick {
+    time: f64,
+    values: [f32; 3],
+}
+
+#[derive(Clone)]
+struct LevelHistory {
+    stamp: Stamp,
+    ticks: VecDeque<LevelTick>,
+}
+
+impl LevelHistory {
+    fn push(&mut self, time: f64, values: [f32; 3]) {
+        if self
+            .ticks
+            .back()
+            .is_some_and(|tick| time - tick.time < LEVEL_TICK - 1e-9)
+        {
+            return;
+        }
+        while self
+            .ticks
+            .front()
+            .is_some_and(|tick| time - tick.time > LEVEL_SECONDS)
+        {
+            self.ticks.pop_front();
+        }
+        self.ticks.push_back(LevelTick { time, values });
+    }
+}
+
+pub(super) fn level(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let scope = panel
+        .scope
+        .get(..21)
+        .filter(|scope| scope[17] > 0.0 && scope.iter().all(|sample| sample.is_finite()))
+        .unwrap_or_default();
+    let reference = panel.card.value["sidechainSource"].as_u64().is_some();
+    let bypassed = panel.card.value["bypassed"] == true;
+    let manual_target = -36.0 + 36.0 * panel.value(0) as f32;
+    let target = scope
+        .get(7)
+        .filter(|&&reference_lufs| reference && reference_lufs > -119.0)
+        .map_or(manual_target, |_| scope[3]);
+    let tab = tabs(ui, &["Loudness", "Meters"]);
+    let now = ui.input(|input| input.time);
+    let id = ui.id().with(("level-history", panel.card.id));
+    let read = !bypassed && !scope.is_empty();
+    if panel.value(2) >= 0.5 {
+        if ui
+            .add_enabled(read, egui::Button::new("Reset"))
+            .on_hover_text("Restart the loudness measurement")
+            .clicked()
+        {
+            panel.device_action(0, 0, 0.0);
+        }
+    } else if ui
+        .add_enabled(read && scope[18] > 0.5, egui::Button::new("Match"))
+        .on_hover_text("Set the manual gain to match the measured input")
+        .clicked()
+    {
+        let max = panel.value(6) * 24.0;
+        let trim = (panel.value(3) - 0.5) * 24.0;
+        let gain = (f64::from(scope[3]) - f64::from(scope[9]) - trim).clamp(-max, max);
+        panel.set(9, 0.5 + (gain * 10.0).round_ties_even() / 480.0);
+    }
+    let history = ui.data_mut(|data| {
+        if !read {
+            data.remove::<LevelHistory>(id);
+            return None;
+        }
+        let history = data.get_temp_mut_or_insert_with(id, || LevelHistory {
+            stamp: panel.stamp,
+            ticks: VecDeque::new(),
+        });
+        if history.stamp != panel.stamp {
+            history.stamp = panel.stamp;
+            history.ticks.clear();
+        }
+        history.push(now, [scope[2], scope[11], target]);
+        (tab == 0).then(|| history.clone())
+    });
+    if tab == 0 {
+        level_loudness(ui, panel, history.as_ref(), now, target, reference);
+        if bypassed {
+            ui.label("Bypass");
+        } else if !read || scope[18] < 0.5 {
+            ui.label("Waiting for signal");
+        } else {
+            let status = if scope[15] > 0.5 {
+                "Holding"
+            } else if scope[19].abs() < 1.0 {
+                "Locked ±1 LU"
+            } else {
+                "Tracking"
+            };
+            ui.label(format!(
+                "{status} · In {} · Out {}",
+                readout(scope, 9, "LUFS"),
+                readout(scope, 10, "LUFS")
+            ));
+            ui.label(format!(
+                "Correction {:+.1} dB · Δ {:+.1} LU",
+                scope[12] - scope[13],
+                scope[19]
+            ));
+        }
+    } else {
+        level_meters(ui, panel, if read { scope } else { &[] }, target);
+    }
+}
+
+fn level_loudness(
+    ui: &mut Ui,
+    panel: &mut Panel<'_>,
+    history: Option<&LevelHistory>,
+    now: f64,
+    target: f32,
+    reference: bool,
+) {
+    let label = if reference {
+        "Reference track controls the target"
+    } else {
+        "Drag ↕ target · double-click to reset"
+    };
+    let Some(plot) = panel.plot(ui, HEIGHT, label) else {
+        return;
+    };
+    let rect = graph(plot.rect);
+    let p = ui.painter().with_clip_rect(plot.rect);
+    let loudness_y = |lufs| y(rect, lufs, -40.0, 0.0);
+    let mut target = target;
+    let drag = plot.gesture.filter(|_| !reference);
+    if let Some(g) = drag {
+        let fine = ui.input(|input| {
+            input.modifiers.shift || input.modifiers.ctrl || input.modifiers.command
+        });
+        let delta = f64::from((g.start.y - g.at.y) / (plot.rect.height() - 20.0).max(40.0));
+        let next = panel.value(0) + delta * (40.0 / 36.0) * if fine { 0.2 } else { 1.0 };
+        target = -36.0 + 36.0 * panel.edit(g, 0, next) as f32;
+    }
+    time_grid(&p, rect);
+    for lufs in [-10.0, -20.0, -30.0] {
+        let at = loudness_y(lufs);
+        line(&p, rect, at, GRID);
+        if (at - loudness_y(target)).abs() > 9.0 {
+            p.text(
+                egui::pos2(rect.left() + 2.0, at),
+                Align2::LEFT_TOP,
+                format!("{lufs:.0}"),
+                FontId::monospace(9.0),
+                MUTED,
+            );
+        }
+    }
+    band(&p, rect, loudness_y(target + 1.0), loudness_y(target - 1.0));
+    let x = |time: f64| {
+        egui::lerp(
+            rect.x_range(),
+            (1.0 - (now - time) / LEVEL_SECONDS).clamp(0.0, 1.0) as f32,
+        )
+    };
+    if let Some(history) = history {
+        for (index, color) in [(0, SUBTLE), (2, AMBER), (1, INK)] {
+            if index == 2 && (drag.is_some() || !reference) {
+                continue;
+            }
+            let mut previous = None;
+            let points = history.ticks.iter().flat_map(|tick| {
+                let split = previous.is_some_and(|time| tick.time - time > 0.12);
+                previous = Some(tick.time);
+                let point = (tick.values[index] > -119.0)
+                    .then(|| egui::pos2(x(tick.time), loudness_y(tick.values[index])));
+                split
+                    .then_some(None)
+                    .into_iter()
+                    .chain(std::iter::once(point))
+            });
+            trace(&p, points, color, index == 2);
+        }
+        if let Some(tick) = history.ticks.back().filter(|tick| tick.values[1] > -119.0) {
+            p.circle_filled(
+                egui::pos2(x(tick.time), loudness_y(tick.values[1])),
+                2.5,
+                INK,
+            );
+        }
+    }
+    if !reference || history.is_none() {
+        dashed_line(&p, rect, loudness_y(target), AMBER);
+    }
+    axis(&p, plot.rect, "−8 s");
+    ui.label(if reference {
+        format!("Ref {target:.1} LUFS")
+    } else {
+        format!("Target {target:.1} LUFS")
+    });
+    legend(ui, &[("In", SUBTLE), ("Out", INK), ("Target", AMBER)]);
+}
+
+fn level_meters(ui: &mut Ui, panel: &Panel<'_>, scope: &[f32], target: f32) {
+    let max = (panel.value(6) as f32 * 24.0).max(0.01);
+    let ceiling = -6.0 + panel.value(8) as f32 * 6.0;
+    let safe = panel.value(7) >= 0.5;
+    let live = |index: usize| scope.get(index).copied().filter(|value| *value > -119.0);
+    let correction = live(12).zip(live(13)).map(|(gain, gr)| gain - gr);
+    let rows = [
+        ("In", live(9), "LUFS", -40.0, 0.0, Some(target)),
+        ("Out", live(10), "LUFS", -40.0, 0.0, Some(target)),
+        (
+            "True peak",
+            live(5),
+            "dBTP",
+            -40.0,
+            0.0,
+            safe.then_some(ceiling),
+        ),
+        ("Correction", correction, "dB", -max, max, Some(0.0)),
+    ];
+    for (name, value, unit, lo, hi, marker) in rows {
+        let text = value.map_or("—".into(), |value| format!("{value:.1} {unit}"));
+        ui.label(format!("{name} {text}"));
+        let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 5.0));
+        if !ui.is_rect_visible(rect) {
+            continue;
+        }
+        let p = ui.painter().with_clip_rect(rect);
+        let x = |db: f32| egui::lerp(rect.x_range(), ((db - lo) / (hi - lo)).clamp(0.0, 1.0));
+        p.rect_filled(rect, 2.0, GRID);
+        if let Some(value) = value {
+            let start = if hi > 0.0 { x(0.0) } else { rect.left() };
+            let color = if name == "True peak" && safe && value > ceiling + 0.05 {
+                DANGER
+            } else {
+                INK
+            };
+            p.rect_filled(
+                Rect::from_x_y_ranges(start.min(x(value))..=start.max(x(value)), rect.y_range()),
+                2.0,
+                color,
+            );
+        }
+        if let Some(marker) = marker {
+            p.vline(x(marker), rect.y_range(), Stroke::new(1.0, AMBER));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

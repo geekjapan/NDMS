@@ -13,7 +13,7 @@ use std::sync::{
 
 use ndms_effects::{CpuReadback, CpuTimer, DeviceTelemetryPolicy, Frame};
 
-use crate::VoiceEngine;
+use crate::{PENDULUM_SCOPE_VALUES, VoiceEngine};
 
 const SCALAR_SCOPE_VALUES: usize = 9;
 const TWIN_SCOPE_VALUES: usize = 38;
@@ -25,6 +25,7 @@ pub(crate) const IDLE_ENVELOPE_PAIR: [f32; 4] = [4.0, 0.0, 4.0, 0.0];
 
 pub(crate) enum SynthScope {
     Mosaic,
+    Pendulum,
     Sampler([f32; 10]),
     EnvelopePair([f32; 4]),
     Twin([f32; TWIN_SCOPE_VALUES]),
@@ -72,10 +73,16 @@ impl SynthScope {
                 return;
             }
             Self::Mosaic => {
-                if let Some(snapshot) = &state.mosaic {
+                if let Some(snapshot) = &state.snapshot {
                     let mut values = [0.0; MOSAIC_SCOPE_VALUES];
                     device.mosaic_scope(&mut values);
                     snapshot.publish(&values, left.max(right));
+                }
+                return;
+            }
+            Self::Pendulum => {
+                if let Some(snapshot) = &state.snapshot {
+                    snapshot.publish(&device.pendulum_scope(), 0.0);
                 }
                 return;
             }
@@ -135,27 +142,31 @@ impl SynthScope {
     }
 }
 
-struct MosaicScope {
+struct SnapshotScope {
     revision: AtomicU32,
     peak: AtomicU32,
-    values: [AtomicU32; MOSAIC_SCOPE_VALUES],
+    values: Box<[AtomicU32]>,
+    peak_index: Option<usize>,
 }
 
-impl MosaicScope {
-    fn new() -> Self {
+impl SnapshotScope {
+    fn new(length: usize, peak_index: Option<usize>) -> Self {
         Self {
             revision: AtomicU32::new(0),
             peak: AtomicU32::new(0),
-            values: std::array::from_fn(|_| AtomicU32::new(0)),
+            values: (0..length).map(|_| AtomicU32::new(0)).collect(),
+            peak_index,
         }
     }
 
-    fn publish(&self, values: &[f32; MOSAIC_SCOPE_VALUES], peak: f32) {
+    fn publish(&self, values: &[f32], peak: f32) {
         self.revision.fetch_add(1, SeqCst);
         for (slot, value) in self.values.iter().zip(values) {
             slot.store(value.to_bits(), Relaxed);
         }
-        self.peak.fetch_max(peak.to_bits(), Relaxed);
+        if self.peak_index.is_some() {
+            self.peak.fetch_max(peak.to_bits(), Relaxed);
+        }
         self.revision.fetch_add(1, SeqCst);
     }
 
@@ -171,7 +182,7 @@ impl MosaicScope {
             }
             fence(SeqCst);
             if self.revision.load(Relaxed) == before {
-                if let Some(peak) = output.get_mut(MOSAIC_PEAK) {
+                if let Some(peak) = self.peak_index.and_then(|index| output.get_mut(index)) {
                     *peak = f32::from_bits(self.peak.swap(0, Relaxed));
                 }
                 return count;
@@ -185,7 +196,7 @@ struct ScopeState {
     cpu: Option<(usize, CpuReadback)>,
     length: usize,
     values: [AtomicU32; TWIN_SCOPE_VALUES],
-    mosaic: Option<Box<MosaicScope>>,
+    snapshot: Option<SnapshotScope>,
     sampler: bool,
 }
 
@@ -201,8 +212,8 @@ impl InstrumentScope {
     }
 
     pub fn read(&self, output: &mut [f32]) -> usize {
-        if let Some(mosaic) = &self.0.mosaic {
-            return mosaic.read(output);
+        if let Some(snapshot) = &self.0.snapshot {
+            return snapshot.read(output);
         }
         let count = output.len().min(self.0.length);
         for (out, value) in output[..count].iter_mut().zip(&self.0.values) {
@@ -235,6 +246,7 @@ impl ScopeTiming {
             SynthScope::Rhythm(_) => (RHYTHM_SCOPE_VALUES, None),
             SynthScope::Aurora(_) => (AURORA_SCOPE_VALUES, None),
             SynthScope::Mosaic => (MOSAIC_SCOPE_VALUES, None),
+            SynthScope::Pendulum => (PENDULUM_SCOPE_VALUES, None),
             SynthScope::Sampler(values) => (values.len(), None),
             SynthScope::EnvelopePair(values) => (values.len(), None),
             SynthScope::Twin(_) => (TWIN_SCOPE_VALUES, None),
@@ -243,7 +255,11 @@ impl ScopeTiming {
             cpu: cpu.map(|(index, _)| (index, CpuReadback::default())),
             length,
             values: std::array::from_fn(|_| AtomicU32::new(0)),
-            mosaic: matches!(scope, SynthScope::Mosaic).then(|| Box::new(MosaicScope::new())),
+            snapshot: match scope {
+                SynthScope::Mosaic => Some(SnapshotScope::new(length, Some(MOSAIC_PEAK))),
+                SynthScope::Pendulum => Some(SnapshotScope::new(length, None)),
+                _ => None,
+            },
             sampler: matches!(scope, SynthScope::Sampler(_)),
         }));
         scope.publish(&readback.0, device, 0.0, [0.0; 2]);
@@ -293,8 +309,8 @@ impl ScopeTiming {
             timer.reset(cpu);
         }
         if let Some(scope) = device.synth_scope() {
-            if let Some(mosaic) = &self.readback.0.mosaic {
-                mosaic.peak.store(0, Relaxed);
+            if let Some(snapshot) = &self.readback.0.snapshot {
+                snapshot.peak.store(0, Relaxed);
             }
             if self.readback.0.sampler {
                 self.readback.0.values[6].store(0, Relaxed);

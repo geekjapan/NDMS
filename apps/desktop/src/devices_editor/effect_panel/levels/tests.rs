@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use eframe::egui::{Context, Event, FullOutput};
+use ndms_effects::{Effect, ProcessContext};
+use ndms_session::{Command, ProjectSession};
+
+use super::*;
+use crate::devices_editor::{
+    effect_panel::{Request, tests as panel_tests},
+    tests as editor,
+};
+
+fn click(ctx: &Context, song: &ProjectSession, label: &str) {
+    let first = panel_tests::frame(ctx, song, vec![]).0;
+    let at = editor::text_position(&first.shapes, label);
+    let (_, commands) = panel_tests::frame(
+        ctx,
+        song,
+        vec![
+            Event::PointerMoved(at),
+            panel_tests::button(at, true),
+            panel_tests::button(at, false),
+        ],
+    );
+    assert!(commands.is_empty());
+}
+
+#[test]
+fn ceiling_lines_drag_independently_and_each_undo_in_one_step() {
+    let ctx = editor::test_context();
+    let mut song = panel_tests::session(14);
+    let original = song.document().manifest().clone();
+    let first = panel_tests::frame(&ctx, &song, vec![]).0;
+    let mut rect = graph(panel_tests::plot(&first));
+    rect.max.y -= 16.0;
+    let start = egui::pos2(rect.center().x, y(rect, -1.0, -36.0, 6.0));
+    let end = egui::pos2(start.x, y(rect, -8.0, -36.0, 6.0));
+    let edits = panel_tests::drag(&ctx, &song, start, end);
+    assert!(
+        matches!(&edits[..], [Command::SetDeviceParameter { index: 0, value, .. }]
+            if (*value + 8.0).abs() < 0.001),
+        "{edits:?}"
+    );
+    song.apply(song.stamp(), &edits).unwrap();
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(*song.document().manifest(), original);
+
+    click(&ctx, &song, "Loudness");
+    let current = panel_tests::frame(&ctx, &song, vec![]).0;
+    assert!(editor::find_text_position(&current.shapes, "−60 s").is_some());
+    let rect = graph(panel_tests::plot(&current));
+    let start = rect.center();
+    let end = start + egui::vec2(0.0, -rect.height() * 0.2);
+    let edits = panel_tests::drag(&ctx, &song, start, end);
+    assert!(
+        matches!(&edits[..], [Command::SetDeviceParameter { index: 10, value, .. }] if *value == -10.0),
+        "{edits:?}"
+    );
+    song.apply(song.stamp(), &edits).unwrap();
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(*song.document().manifest(), original);
+}
+
+#[test]
+fn level_target_drag_undo_and_stale_release() {
+    let ctx = editor::test_context();
+    let mut song = panel_tests::session(18);
+    let original = song.document().manifest().clone();
+    let initial = panel_tests::frame(&ctx, &song, vec![]).0;
+    assert!(editor::find_text_position(&initial.shapes, "−8 s").is_some());
+    let rect = panel_tests::plot(&initial);
+    let start = rect.center();
+    let end = start - egui::vec2(0.0, (HEIGHT - 20.0) / 4.0);
+    let edits = panel_tests::drag(&ctx, &song, start, end);
+    assert!(
+        matches!(&edits[..], [Command::SetDeviceParameter { index: 0, value, .. }]
+            if (*value - (0.611 + 10.0 / 36.0)).abs() < 0.001),
+        "{edits:?}"
+    );
+    song.apply(song.stamp(), &edits).unwrap();
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(*song.document().manifest(), original);
+    panel_tests::frame(
+        &ctx,
+        &song,
+        vec![Event::PointerMoved(start), panel_tests::button(start, true)],
+    );
+    let preview = panel_tests::frame(&ctx, &song, vec![Event::PointerMoved(end)]);
+    assert!(preview.1.is_empty());
+    assert!(editor::find_text_position(&preview.0.shapes, "Target -4.0 LUFS").is_some());
+    song.apply(song.stamp(), &edits).unwrap();
+    let released = panel_tests::frame(&ctx, &song, vec![panel_tests::button(end, false)]);
+    assert!(released.1.is_empty());
+}
+
+fn render_observation(kind: u32) -> Vec<f32> {
+    let mut effect =
+        Effect::prepare(&serde_json::json!({"builtinKind":kind}), 48_000, 240).unwrap();
+    let observer = effect.enable_observation().unwrap();
+    let mut frame_index = 0;
+    for _ in 0..250 {
+        let start_frame = frame_index;
+        let mut pcm = std::array::from_fn::<_, 240, _>(|_| {
+            let phase = (frame_index % 48) as f32 * std::f32::consts::TAU / 48.0;
+            frame_index += 1;
+            [phase.sin() * if kind == 14 { 1.25 } else { 0.1 }; 2]
+        });
+        effect.process(
+            &mut pcm,
+            ProcessContext {
+                start_frame,
+                beat: 0.0,
+                bpm: 120.0,
+                playing: true,
+                beats_per_bar: 4.0,
+                sidechain: None,
+            },
+        );
+    }
+    let mut scope = vec![0.0; LOUDNESS_END];
+    let count = observer.read_scope(&mut scope);
+    scope.truncate(count);
+    scope
+}
+
+fn narrow_frame(
+    ctx: &Context,
+    song: &ProjectSession,
+    scope: &[f32],
+    time: f64,
+    draw: fn(&mut Ui, &mut Panel<'_>),
+) -> FullOutput {
+    let (frame, commands, request) =
+        panel_tests::scope_frame(ctx, song, scope, 164.0, time, vec![], draw);
+    assert!(commands.is_empty() && request.is_none());
+    frame
+}
+
+#[test]
+fn ceiling_observation_draws_real_peak_columns_and_handles_a_short_scope() {
+    let ctx = editor::test_context();
+    let song = panel_tests::session(14);
+    let scope = render_observation(14);
+    assert_eq!(scope.len(), LOUDNESS_END);
+    let full = narrow_frame(&ctx, &song, &scope, 1.0, ceiling);
+    let short = narrow_frame(&ctx, &song, &scope[..20], 1.1, ceiling);
+    let has_over = |frame: &FullOutput| {
+        let rect = panel_tests::plot(frame);
+        frame.shapes.iter().any(|shape| {
+            matches!(&shape.shape, Shape::Rect(bar)
+            if bar.fill == DANGER && rect.contains_rect(bar.rect))
+        })
+    };
+    assert!(has_over(&full));
+    assert!(!has_over(&short));
+    assert!(editor::find_text_position(&full.shapes, "−4 s").is_some());
+    assert!(editor::find_text_position(&short.shapes, "In — · Out — · TP —").is_some());
+}
+
+#[test]
+fn level_live_trace_respects_elapsed_time_and_clears_unavailable_readings() {
+    let ctx = editor::test_context();
+    let song = panel_tests::session(18);
+    let scope = render_observation(18);
+    assert_eq!(scope.len(), 21);
+    narrow_frame(&ctx, &song, &scope, 1.0, level);
+    let second = narrow_frame(&ctx, &song, &scope, 1.1, level);
+    let rect = graph(panel_tests::plot(&second));
+    let trace = |frame: &FullOutput| {
+        frame.shapes.iter().any(|shape| {
+            matches!(&shape.shape, Shape::Path(path)
+            if path.points.len() == 2
+                && (path.points[1].x - rect.right()).abs() < 0.01
+                && ((path.points[1].x - path.points[0].x) - rect.width() / 80.0).abs() < 0.01)
+        })
+    };
+    assert!(
+        trace(&second),
+        "two actual readings occupy 100 ms of the 8 s axis"
+    );
+
+    let gap = narrow_frame(&ctx, &song, &scope, 9.2, level);
+    assert!(!trace(&gap));
+    let short = narrow_frame(&ctx, &song, &scope[..11], 9.3, level);
+    assert!(!trace(&short));
+    assert!(editor::find_text_position(&short.shapes, "Waiting for signal").is_some());
+}
+
+#[test]
+fn reference_track_locks_the_level_target() {
+    let ctx = editor::test_context();
+    let song = ProjectSession::new(
+        ndms_project::ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion":39, "tracks":[
+                    {"type":0,"devices":[{"builtinKind":18,"sidechainSource":1}]},
+                    {"type":0}
+                ]
+            }))
+            .unwrap(),
+    );
+    let initial = panel_tests::frame(&ctx, &song, vec![]).0;
+    let rect = panel_tests::plot(&initial);
+    let start = rect.center();
+    let end = start - egui::vec2(0.0, 40.0);
+    assert!(panel_tests::drag(&ctx, &song, start, end).is_empty());
+    assert!(editor::find_text_position(&initial.shapes, "Ref -14.0 LUFS").is_some());
+}
+
+#[test]
+fn level_reset_targets_the_processor_and_match_obeys_readiness_trim_and_maximum() {
+    let ctx = editor::test_context();
+    let mut song = panel_tests::session(18);
+    let mut scope = [0.0; 21];
+    scope[17] = 1.0;
+    let click = |song: &ProjectSession, data: &[f32], name| {
+        panel_tests::click_scope(&ctx, song, data, level, name)
+    };
+    let (commands, request) = click(&song, &scope, "Reset");
+    assert!(commands.is_empty());
+    assert!(matches!(
+        request,
+        Some(Request::DeviceAction(ndms_effects::DeviceAction {
+            id: 0,
+            index: 0,
+            ..
+        }))
+    ));
+    let device = song
+        .device_id(
+            song.track_id(0).unwrap(),
+            ndms_session::DeviceKind::Audio,
+            0,
+        )
+        .unwrap();
+    let set = |index, value| Command::SetDeviceParameter {
+        device,
+        index,
+        value,
+    };
+    song.apply(song.stamp(), &[set(2, 0.0), set(3, 0.75), set(6, 0.25)])
+        .unwrap();
+    scope[3] = -14.0;
+    scope[9] = -22.34;
+    let (commands, request) = click(&song, &scope, "Match");
+    assert!(commands.is_empty() && request.is_none());
+    scope[18] = 1.0;
+    for (input, expected) in [(-22.34, 2.3), (-36.0, 6.0), (-9.0, -6.0)] {
+        scope[9] = input;
+        let (commands, request) = click(&song, &scope, "Match");
+        assert!(request.is_none());
+        assert!(
+            matches!(&commands[..],[Command::SetDeviceParameter{index:9,value,..}] if ((*value-0.5)*48.0-expected).abs()<1e-5),
+            "{commands:?}"
+        );
+    }
+}

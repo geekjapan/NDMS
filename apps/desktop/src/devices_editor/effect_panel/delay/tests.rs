@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use eframe::egui::{self, CentralPanel, Context, Event, FullOutput, Pos2, RawInput, Rect, Shape};
+use ndms_effects::{Effect, EffectObserver, ProcessContext};
+use ndms_session::{Command, DeviceKind, ProjectSession};
+
+use super::super::tests::{button, drag, frame, plot, session};
+use super::super::{Card, Panel, show};
+use super::{FLOOR_DB, Repeats, response};
+use crate::devices_editor::parameters::parameters;
+use crate::devices_editor::tests::{find_text_position, test_context, text_position};
+
+fn select(ctx: &Context, song: &ProjectSession, output: &FullOutput, tab: &str) {
+    let at = text_position(&output.shapes, tab);
+    frame(
+        ctx,
+        song,
+        vec![Event::PointerMoved(at), button(at, true), button(at, false)],
+    );
+}
+
+#[test]
+fn delay_time_and_feedback_share_an_undo_step_and_reject_a_stale_release() {
+    let ctx = test_context();
+    let mut song = session(3);
+    let original = song.document().manifest().clone();
+    let (first, _) = frame(&ctx, &song, vec![]);
+    text_position(&first.shapes, "L 1/8 · 250 ms");
+    let r = plot(&first).shrink2(egui::vec2(7.0, 16.0));
+    let start = egui::pos2(r.left() + r.width() / 16.0, r.center().y - 11.0);
+    let end = egui::pos2(r.left() + r.width() / 8.0, start.y - 40.0);
+    let edits = drag(&ctx, &song, start, end);
+    assert!(
+        matches!(&edits[..], [
+        Command::SetDeviceParameter { index: 3, value: division, .. },
+        Command::SetDeviceParameter { index: 6, value: feedback, .. },
+    ] if (*division - 5.0 / 7.0).abs() < 1e-6 && (*feedback - 0.63).abs() < 1e-6),
+        "{edits:?}"
+    );
+    song.apply(song.stamp(), &edits).unwrap();
+    let (changed, _) = frame(&ctx, &song, vec![]);
+    text_position(&changed.shapes, "L 1/4 · 500 ms");
+    text_position(&changed.shapes, "Feedback 63%");
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(*song.document().manifest(), original);
+
+    frame(
+        &ctx,
+        &song,
+        vec![Event::PointerMoved(start), button(start, true)],
+    );
+    frame(&ctx, &song, vec![Event::PointerMoved(end)]);
+    song.apply(song.stamp(), &edits).unwrap();
+    assert!(frame(&ctx, &song, vec![button(end, false)]).1.is_empty());
+}
+
+#[test]
+fn reverb_space_and_both_frequency_views_edit_the_named_handles() {
+    let ctx = test_context();
+    let mut song = session(2);
+    let (first, _) = frame(&ctx, &song, vec![]);
+    let p = plot(&first);
+    let start = egui::pos2(p.left() + 31.0, p.top() + 16.0);
+    let end = egui::pos2(p.left() + 29.0 + (p.width() - 36.0) * 0.04, start.y);
+    let edits = drag(&ctx, &song, start, end);
+    assert!(
+        matches!(&edits[..], [
+        Command::SetDeviceParameter { index: 2, value: predelay, .. },
+    ] if (*predelay - 0.6).abs() < 1e-5),
+        "{edits:?}"
+    );
+    song.apply(song.stamp(), &edits).unwrap();
+    let (changed, _) = frame(&ctx, &song, vec![]);
+    assert!(changed.shapes.iter().any(|shape| {
+        matches!(&shape.shape, Shape::Text(text) if text.galley.text().starts_with("Pre 120 ms · RT60"))
+    }));
+    song.undo(song.stamp()).unwrap();
+    let r = p.shrink2(egui::vec2(7.0, 16.0));
+    let start = egui::pos2(
+        p.left() + 29.0 + (p.width() - 36.0) * 0.64,
+        r.bottom() - r.height() / 6.0,
+    );
+    let end = egui::pos2(p.left() + 29.0 + (p.width() - 36.0) * 0.34, start.y);
+    let edits = drag(&ctx, &song, start, end);
+    let expected = 5.0_f64.ln() / 60.0_f64.ln();
+    assert!(
+        matches!(&edits[..], [
+        Command::SetDeviceParameter { index: 0, value: decay, .. },
+    ] if (*decay - expected).abs() < 1e-5),
+        "{edits:?}"
+    );
+
+    for (kind, tab, cutoff, fraction, high_mid) in [
+        (
+            2,
+            "Tone · Mod",
+            5,
+            (50.0_f64.sqrt()).log10() / 3.0,
+            (20_000_000.0_f64).sqrt(),
+        ),
+        (3, "Filter", 16, 1.0 / 3.0, 2_000.0),
+    ] {
+        let ctx = test_context();
+        let mut song = session(kind);
+        let (first, _) = frame(&ctx, &song, vec![]);
+        select(&ctx, &song, &first, tab);
+        let (graph, _) = frame(&ctx, &song, vec![]);
+        let r = plot(&graph).shrink2(egui::vec2(7.0, 16.0));
+        let start = r.left_center();
+        let end = egui::pos2(r.left() + r.width() * fraction as f32, start.y);
+        let edits = drag(&ctx, &song, start, end);
+        assert!(
+            matches!(&edits[..], [
+            Command::SetDeviceParameter { index, value, .. },
+        ] if *index == cutoff && (*value - 0.5).abs() < 1e-5),
+            "{edits:?}"
+        );
+        song.apply(song.stamp(), &edits).unwrap();
+
+        for _ in 0..4 {
+            frame(&ctx, &song, vec![]);
+        }
+        frame(
+            &ctx,
+            &song,
+            vec![Event::PointerMoved(end), button(end, true)],
+        );
+        let (_, first_click) = frame(&ctx, &song, vec![button(end, false)]);
+        assert!(first_click.is_empty());
+        frame(&ctx, &song, vec![button(end, true)]);
+        let (_, reset) = frame(&ctx, &song, vec![button(end, false)]);
+        assert!(
+            matches!(&reset[..], [
+            Command::SetDeviceParameter { index, value: 0.0, .. },
+        ] if *index == cutoff),
+            "{reset:?}"
+        );
+        song.apply(song.stamp(), &reset).unwrap();
+        let start = r.right_center();
+        let end = egui::pos2(super::graph::x_at(r, high_mid), start.y);
+        let high = drag(&ctx, &song, start, end);
+        assert!(
+            matches!(&high[..], [
+                Command::SetDeviceParameter { index, value, .. },
+            ] if *index == cutoff + 1 && (*value - 0.5).abs() < 1e-5),
+            "{high:?}"
+        );
+    }
+}
+
+fn render_graph(
+    ctx: &Context,
+    session: &ProjectSession,
+    live: Option<&EffectObserver>,
+    partial: Option<&[f32]>,
+    width: f32,
+    events: Vec<Event>,
+) -> FullOutput {
+    let value = &session.document().manifest()["tracks"][0]["devices"][0];
+    let kind = value["builtinKind"].as_u64().unwrap() as u32;
+    let stage = DeviceKind::Audio;
+    let track = session.track_id(0).unwrap();
+    let card = Card {
+        id: session.device_id(track, stage, 0).unwrap(),
+        stage,
+        slot: 0,
+        value,
+    };
+    let params = parameters(stage, value, None).unwrap();
+    ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 480.0))),
+            time: Some(ctx.input(|i| i.time) + 0.1),
+            events,
+            ..Default::default()
+        },
+        |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let right = ui.max_rect().right();
+                let mut commands = Vec::new();
+                if let Some(scope) = partial {
+                    let mut panel = Panel {
+                        card,
+                        stamp: session.stamp(),
+                        params: &params,
+                        info: ndms_effects::builtin_parameters(kind).unwrap(),
+                        commands: &mut commands,
+                        rate: 16_000.0,
+                        scope,
+                        lfo: None,
+                        session,
+                        observer: None,
+                        request: None,
+                    };
+                    match kind {
+                        2 => super::super::reverb::show(ui, &mut panel),
+                        _ => super::show(ui, &mut panel),
+                    }
+                } else {
+                    show(
+                        ui,
+                        card,
+                        session,
+                        &params,
+                        &mut commands,
+                        live.map(|o| (16_000.0, o)),
+                    );
+                }
+                assert!(
+                    ui.min_rect().right() <= right + 1.0,
+                    "kind {kind} overflow at {width}"
+                );
+                assert!(commands.is_empty());
+            });
+        },
+    )
+}
+
+#[test]
+fn synthetic_audio_reaches_both_graphs_and_partial_scopes_leave_them_editable() {
+    for (kind, tab, history, spectrum) in [
+        (2, "Tone · Mod", "8 kHz · Your tail", "Tail spectrum"),
+        (3, "Filter", "Your echoes", "Echo spectrum"),
+    ] {
+        let ctx = test_context();
+        let mut effect =
+            Effect::prepare(&serde_json::json!({"builtinKind":kind}), 16_000, 128).unwrap();
+        let observer = effect.enable_observation().unwrap();
+        let mut frames = vec![[0.0; 2]; 2496];
+        for (i, frame) in frames[..480].iter_mut().enumerate() {
+            let sample = 0.8 * (i as f32 * std::f32::consts::TAU / 20.0).cos();
+            *frame = [sample; 2];
+        }
+        for (i, block) in frames.chunks_mut(128).enumerate() {
+            effect.process(
+                block,
+                ProcessContext {
+                    start_frame: (128 * i) as u64,
+                    bpm: 240.0,
+                    beat: 0.0,
+                    playing: true,
+                    beats_per_bar: 4.0,
+                    sidechain: None,
+                },
+            );
+        }
+        let song = session(kind);
+        let time_view = render_graph(&ctx, &song, Some(&observer), None, 280.0, vec![]);
+        text_position(&time_view.shapes, history);
+        assert!(
+            time_view
+                .shapes
+                .iter()
+                .any(|shape| matches!(&shape.shape, Shape::Mesh(_)))
+        );
+        if kind == 3 {
+            text_position(&time_view.shapes, "L 1/8 · 125 ms");
+        }
+        let at = text_position(&time_view.shapes, tab);
+        let frequency = render_graph(
+            &ctx,
+            &song,
+            Some(&observer),
+            None,
+            280.0,
+            vec![Event::PointerMoved(at), button(at, true), button(at, false)],
+        );
+        text_position(&frequency.shapes, spectrum);
+        assert!(frequency.shapes.iter().any(|shape| matches!(&shape.shape,
+            Shape::Path(path) if path.points.len() == 128)));
+
+        let narrow = render_graph(&test_context(), &song, None, Some(&[0.0]), 96.0, vec![]);
+        text_position(&narrow.shapes, "Wet −∞ dB");
+        plot(&narrow);
+        assert!(find_text_position(&narrow.shapes, history).is_none());
+        assert!(find_text_position(&narrow.shapes, spectrum).is_none());
+    }
+}
+
+#[test]
+fn repeat_train_alternates_and_the_cut_band_matches_first_order_corner_gain() {
+    let train = Repeats {
+        time: [0.25, 0.5],
+        spread: 0.025,
+        window: 2.0,
+        ping: true,
+        frozen: false,
+        feedback: 0.5,
+    };
+    let left: Vec<_> = train.echoes(0).collect();
+    let right: Vec<_> = train.echoes(1).collect();
+    assert_eq!(
+        left.iter().map(|&(t, _)| t).collect::<Vec<_>>(),
+        [0.25, 1.0, 1.75]
+    );
+    assert_eq!(
+        right.iter().map(|&(t, _)| t).collect::<Vec<_>>(),
+        [0.75, 1.5]
+    );
+    assert!((left[1].1 + 12.0412).abs() < 0.001);
+    assert!((right[0].1 + 6.0206).abs() < 0.001);
+    let held = Repeats {
+        frozen: true,
+        ..train
+    };
+    assert!(held.echoes(1).all(|(_, db)| db == 0.0));
+    assert!(response(200.0, (1.0, 2_000.0), (1.0, 20_000.0)) > FLOOR_DB);
+    assert!((response(200.0, (0.5, 200.0), (1.0, 20_000.0)) + 3.0103).abs() < 1e-4);
+    assert!((response(2_000.0, (0.0, 20.0), (0.5, 2_000.0)) + 3.0103).abs() < 1e-4);
+    assert_eq!(response(400.0, (0.0, 20.0), (1.0, 20_000.0)), 0.0);
+}

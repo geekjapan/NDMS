@@ -1,0 +1,476 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Auto Filter views follow Nota AutoFilterCurve, AutoFilterViews and AutoFilterPreview at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use eframe::egui::{self, Align2, Pos2, Rect, Shape, Stroke, Ui};
+use ndms_effects::{LfoReadback, auto_filter_lfo_value, auto_filter_sample_hold};
+
+use super::{Panel, tabs};
+use crate::devices_editor::filter_graph::{SPECTRUM_SAMPLES, spectrum_bands};
+use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, numeric};
+
+const HEADER: usize = 16;
+const HISTORY: usize = 2048;
+const INPUT: usize = HEADER + 2 * HISTORY;
+const ENV_AMOUNT: usize = 5;
+const LFO_AMOUNT: usize = 9;
+const LFO_OFFSET: usize = 24;
+const TARGET: usize = 21;
+const TARGETS: [&str; 3] = ["Cutoff", "Resonance", "Both"];
+
+pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
+    match tabs(ui, &["Filter", "Envelope", "LFO"]) {
+        1 => envelope(ui, panel),
+        2 => lfo(ui, panel),
+        _ => response(ui, panel),
+    }
+}
+
+fn select(ui: &mut Ui, panel: &mut Panel<'_>, index: usize, names: &[&str]) {
+    let max = (names.len() - 1) as f64;
+    let selected = (panel.value(index) * max).round() as usize;
+    for (i, &name) in names.iter().enumerate() {
+        if ui.selectable_label(i == selected, name).clicked() {
+            panel.set(index, i as f64 / max);
+        }
+    }
+}
+
+fn target(ui: &mut Ui, panel: &mut Panel<'_>, label: &str) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(label);
+        select(ui, panel, TARGET, &TARGETS);
+    });
+}
+
+fn hz(value: f64) -> f64 {
+    30.0 * 600.0_f64.powf(value.clamp(0.0, 1.0))
+}
+
+fn norm(hz: f64) -> f64 {
+    (hz / 30.0).log(600.0).clamp(0.0, 1.0)
+}
+
+#[derive(Clone, Copy)]
+struct Response {
+    kind: usize,
+    steep: bool,
+    morph: f64,
+    cutoff: f64,
+    resonance: f64,
+}
+
+impl Response {
+    fn db(self, frequency: f64) -> f64 {
+        let w = frequency / hz(self.cutoff);
+        let w2 = w * w;
+        let damping = w / (0.5 + self.resonance * 14.5);
+        let den = (1.0 - w2).hypot(damping).max(1e-9);
+        let gain = |kind| {
+            let numerator = match kind {
+                0 => 1.0,
+                1 => damping,
+                2 => w2,
+                _ => (1.0 - w2).abs(),
+            };
+            let mag = numerator / den;
+            if self.steep { mag * mag } else { mag }
+        };
+        let mag = gain(self.kind) * (1.0 - self.morph) + gain((self.kind + 1) & 3) * self.morph;
+        20.0 * mag.max(1e-5).log10()
+    }
+}
+
+fn response(ui: &mut Ui, panel: &mut Panel<'_>) {
+    if let Some(plot) = panel.plot(
+        ui,
+        120.0,
+        "Drag ↔ cutoff · ↕ resonance · double-click to reset",
+    ) {
+        let mut base = Response {
+            kind: (panel.value(2) * 3.0).round() as usize,
+            steep: panel.value(3) >= 0.5,
+            morph: panel.value(4),
+            cutoff: panel.value(0),
+            resonance: panel.value(1),
+        };
+        let rect = plot.rect.shrink(4.0);
+        if let Some(g) = plot.gesture {
+            let delta = g.at - g.start;
+            base.cutoff = panel.edit(g, 0, base.cutoff + f64::from(delta.x / rect.width()));
+            base.resonance = panel.edit(
+                g,
+                1,
+                base.resonance - f64::from(delta.y / (rect.height() * 0.8)),
+            );
+        }
+        let p = ui.painter().with_clip_rect(plot.rect);
+        let x = |t: f64| egui::lerp(rect.x_range(), t.clamp(0.0, 1.0) as f32);
+        let y = |db: f64| egui::lerp(rect.y_range(), ((18.0 - db) / 54.0).clamp(0.0, 1.0) as f32);
+        let point = |t: f64, db| egui::pos2(x(t), y(db));
+        for tick in [100.0, 300.0, 1000.0, 3000.0, 10_000.0] {
+            p.vline(x(norm(tick)), rect.y_range(), Stroke::new(1.0, GRID));
+        }
+        p.hline(rect.x_range(), y(0.0), Stroke::new(1.0, GRID));
+
+        if (panel.value(TARGET) * 2.0).round() != 1.0 {
+            let env = if panel.value(15) >= 0.5 {
+                (panel.value(ENV_AMOUNT) - 0.5) * 12.0
+            } else {
+                0.0
+            };
+            let lfo = if panel.value(16) >= 0.5 {
+                panel.value(LFO_AMOUNT) * 4.0
+            } else {
+                0.0
+            };
+            let fc = hz(base.cutoff);
+            let lo = x(norm(fc * (env.min(0.0) - lfo).exp2()));
+            let hi = x(norm(fc * (env.max(0.0) + lfo).exp2()));
+            if hi - lo > 1.0 {
+                let range = Rect::from_x_y_ranges(lo..=hi, rect.y_range());
+                p.rect_filled(range, 0, AMBER.gamma_multiply(0.10));
+                for edge in [lo, hi] {
+                    p.vline(
+                        edge,
+                        rect.y_range(),
+                        Stroke::new(1.0, AMBER.gamma_multiply(0.4)),
+                    );
+                }
+            }
+        }
+        if let Some(spectrum) = panel
+            .scope
+            .get(INPUT..INPUT + SPECTRUM_SAMPLES)
+            .and_then(|samples| spectrum_bands(panel.rate, samples, hz))
+        {
+            p.add(Shape::line(
+                spectrum
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &db)| point((i as f64 + 0.5) / spectrum.len() as f64, f64::from(db)))
+                    .collect(),
+                Stroke::new(1.0, MUTED.gamma_multiply(0.7)),
+            ));
+        }
+        let trace = |filter: Response| -> Vec<Pos2> {
+            (0..=192)
+                .map(|i| {
+                    let t = f64::from(i) / 192.0;
+                    point(t, filter.db(hz(t)))
+                })
+                .collect()
+        };
+        if let Some(scope) = panel.scope.get(..HEADER).filter(|_| panel.lfo.is_some()) {
+            let resonance = f64::from(scope[2]);
+            for (channel, color) in [(1, AMBER), (0, MUTED)] {
+                if channel == 1 && (scope[0] - scope[1]).abs() <= 0.004 {
+                    continue;
+                }
+                let cutoff = f64::from(scope[channel]);
+                if (cutoff - base.cutoff).abs() > 0.004 || (resonance - base.resonance).abs() > 0.01
+                {
+                    let values = trace(Response {
+                        cutoff,
+                        resonance,
+                        ..base
+                    });
+                    p.extend(Shape::dashed_line(
+                        &values,
+                        Stroke::new(1.0, color),
+                        4.0,
+                        3.0,
+                    ));
+                }
+            }
+            ui.label(format!(
+                "Live {:.0} Hz · {:.0}% resonance",
+                hz(scope[0].into()),
+                resonance * 100.0
+            ));
+        }
+        p.add(Shape::line(trace(base), Stroke::new(1.7, SOLO)));
+        let dx = 1.5 / f64::from(rect.width());
+        let handle_db = base
+            .db(hz(base.cutoff - dx))
+            .max(base.db(hz(base.cutoff + dx)));
+        let handle = point(base.cutoff, handle_db);
+        p.vline(handle.x, rect.y_range(), Stroke::new(1.0, LINE));
+        p.circle_filled(handle, 4.0, AMBER);
+
+        if let Some(hover) = ui
+            .input(|i| i.pointer.hover_pos())
+            .filter(|pos| rect.contains(*pos))
+        {
+            let freq = hz(f64::from((hover.x - rect.left()) / rect.width()));
+            p.vline(
+                hover.x,
+                rect.y_range(),
+                Stroke::new(1.0, MUTED.gamma_multiply(0.5)),
+            );
+            if rect.width() >= 120.0 {
+                p.text(
+                    rect.right_top(),
+                    Align2::RIGHT_TOP,
+                    format!("{freq:.0} Hz"),
+                    numeric(9.0),
+                    MUTED,
+                );
+            }
+        }
+        ui.label(format!(
+            "Cutoff {:.0} Hz · Resonance {:.0}%",
+            hz(base.cutoff),
+            base.resonance * 100.0
+        ));
+    }
+    ui.horizontal_wrapped(|ui| select(ui, panel, 2, &["LP", "BP", "HP", "Notch"]));
+    ui.horizontal_wrapped(|ui| {
+        select(ui, panel, 3, &["12 dB/oct", "24 dB/oct"]);
+        ui.separator();
+        select(ui, panel, 18, &["Clean", "Analog"]);
+    });
+    target(ui, panel, "Modulation");
+}
+
+fn graph_grid(painter: &egui::Painter, rect: Rect, columns: usize) {
+    for i in 1..columns {
+        let x = egui::lerp(rect.x_range(), i as f32 / columns as f32);
+        painter.vline(x, rect.y_range(), Stroke::new(1.0, GRID));
+    }
+}
+
+fn envelope(ui: &mut Ui, panel: &mut Panel<'_>) {
+    target(ui, panel, "Envelope →");
+    let Some(plot) = panel.plot(ui, 116.0, "Drag ↕ envelope amount · double-click to reset")
+    else {
+        return;
+    };
+    let mut amount = panel.value(ENV_AMOUNT);
+    if let Some(g) = plot.gesture {
+        amount = panel.edit(
+            g,
+            ENV_AMOUNT,
+            amount + 0.5 * f64::from((g.start.y - g.at.y) / plot.rect.height()),
+        );
+    }
+    let rect = plot.rect.shrink(4.0);
+    let p = ui.painter().with_clip_rect(plot.rect);
+    graph_grid(&p, rect, 6);
+    let y = |value: f32| egui::lerp(rect.y_range(), 1.0 - value.clamp(0.0, 1.0));
+    p.hline(
+        rect.x_range(),
+        y(panel.value(0) as f32),
+        Stroke::new(1.0, LINE),
+    );
+    let hold = panel.value(22);
+    let timing = 0.1 * 5000.0_f64.powf(panel.value(6))
+        + 2000.0_f64.powf(panel.value(7))
+        + if panel.value(8) >= 0.5 && hold < 0.995 {
+            400.0 * hold * hold
+        } else {
+            0.0
+        };
+    let window = [600, 800, 1000, 1500, 2000]
+        .into_iter()
+        .find(|&ms| f64::from(ms) >= 2.5 * timing)
+        .unwrap_or(2000) as usize;
+    let sample_ms = (panel.rate * 0.001).round().max(1.0) * 1000.0 / panel.rate;
+    let visible = (window as f64 / sample_ms)
+        .round()
+        .clamp(2.0, HISTORY as f64) as usize;
+    if let Some(history) = panel
+        .scope
+        .get(HEADER..INPUT)
+        .filter(|_| panel.lfo.is_some())
+    {
+        let (env, cutoff) = history.split_at(HISTORY);
+        let trace = |samples: &[f32], map: fn(f32) -> f32, color| {
+            let columns = (rect.width() as usize).clamp(2, 420).min(samples.len());
+            let points = (0..columns)
+                .map(|i| {
+                    let peak = samples
+                        [i * samples.len() / columns..(i + 1) * samples.len() / columns]
+                        .iter()
+                        .copied()
+                        .fold(0.0, f32::max);
+                    egui::pos2(
+                        egui::lerp(rect.x_range(), i as f32 / (columns - 1) as f32),
+                        y(map(peak)),
+                    )
+                })
+                .collect();
+            p.add(Shape::line(points, Stroke::new(1.4, color)));
+        };
+        trace(
+            &env[HISTORY - visible..],
+            |v| (20.0 * v.max(1e-6).log10() + 48.0) / 48.0,
+            MUTED,
+        );
+        trace(&cutoff[HISTORY - visible..], |v| v, SOLO);
+    } else {
+        ui.label("No live envelope");
+    }
+    ui.label(format!(
+        "{window} ms · Envelope {:+.0}%",
+        (amount - 0.5) * 200.0
+    ));
+    if let Some(scope) = panel.scope.get(..HEADER).filter(|_| panel.lfo.is_some()) {
+        let db = 20.0 * scope[3].max(1e-6).log10();
+        let held = if scope[12] > 0.5 { " · Held" } else { "" };
+        ui.label(format!(
+            "Input envelope {db:.1} dB · {:.0} onsets{held}",
+            scope[11]
+        ));
+    }
+}
+
+struct LfoPreview {
+    wave: usize,
+    morph: f64,
+    offset: f64,
+    stereo: f64,
+    cycles: f64,
+    seconds: f64,
+    smooth_ms: f64,
+    readback: Option<LfoReadback>,
+}
+
+impl LfoPreview {
+    fn draw(&self, p: &egui::Painter, rect: Rect, amount: f64) {
+        const STEPS: i32 = 256;
+        let smooth = if self.smooth_ms < 0.05 {
+            0.0
+        } else {
+            (-self.seconds / (f64::from(STEPS) * 0.001 * self.smooth_ms)).exp()
+        };
+        let (cycle, epoch) = self
+            .readback
+            .map_or((0, 0), |live| (live.cycle, live.epoch));
+        let mut previous = [0.0; 2];
+        let mut points: [Vec<Pos2>; 3] =
+            std::array::from_fn(|_| Vec::with_capacity(STEPS as usize + 1));
+        let y = |value: f64| {
+            rect.center().y - rect.height() * 0.5 * amount.max(0.04) as f32 * value as f32
+        };
+        for i in (if smooth > 0.0 { -STEPS } else { 0 })..=STEPS {
+            let t = f64::from(i) / f64::from(STEPS);
+            let at = t * self.cycles;
+            let held = if self.wave == 4 {
+                auto_filter_sample_hold(cycle.wrapping_add(at.floor() as i64), epoch)
+            } else {
+                0.0
+            };
+            let shift = at + self.offset;
+            let raw = [shift, shift + self.stereo].map(|phase| {
+                auto_filter_lfo_value(self.wave, self.morph, phase.rem_euclid(1.0), held)
+            });
+            for (value, input) in previous.iter_mut().zip(raw) {
+                *value = input + smooth * (*value - input);
+            }
+            if i >= 0 {
+                let x = egui::lerp(rect.x_range(), t as f32);
+                for (trace, value) in points.iter_mut().zip([raw[0], previous[1], previous[0]]) {
+                    trace.push(egui::pos2(x, y(value)));
+                }
+            }
+        }
+        let [raw, right, left] = points;
+        if smooth > 0.0 {
+            p.extend(Shape::dashed_line(&raw, Stroke::new(1.0, MUTED), 4.0, 4.0));
+        }
+        if self.stereo > 1e-4 {
+            p.add(Shape::line(right, Stroke::new(1.3, AMBER)));
+        }
+        p.add(Shape::line(left, Stroke::new(1.5, SOLO)));
+        if let Some(live) = self.readback {
+            let at = (f64::from(live.phase) - self.offset).rem_euclid(1.0) / self.cycles;
+            let x = egui::lerp(rect.x_range(), at as f32);
+            p.vline(x, rect.y_range(), Stroke::new(1.0, MUTED));
+            p.circle_filled(egui::pos2(x, y(f64::from(live.value))), 3.0, SOLO);
+        }
+    }
+}
+
+fn lfo(ui: &mut Ui, panel: &mut Panel<'_>) {
+    target(ui, panel, "LFO →");
+    let Some(plot) = panel.plot(
+        ui,
+        116.0,
+        "Drag ↔ start phase · ↕ LFO amount · double-click to reset",
+    ) else {
+        return;
+    };
+    let mut amount = panel.value(LFO_AMOUNT);
+    let mut offset = panel.value(LFO_OFFSET);
+    if let Some(g) = plot.gesture {
+        let delta = g.at - g.start;
+        amount = panel.edit(
+            g,
+            LFO_AMOUNT,
+            amount - 0.5 * f64::from(delta.y / plot.rect.height()),
+        );
+        if delta.x != 0.0 || g.reset {
+            offset = panel.edit(
+                g,
+                LFO_OFFSET,
+                (offset + f64::from(delta.x / plot.rect.width().max(40.0))).rem_euclid(1.0),
+            );
+        }
+    }
+    let synced = panel.value(19) >= 0.5;
+    let bpm = panel
+        .scope
+        .get(10)
+        .copied()
+        .filter(|bpm| bpm.is_finite() && *bpm > 0.0)
+        .map_or_else(|| panel.preview_bpm(), f64::from);
+    let rate = panel.value(10);
+    let division = [8.0, 4.0, 2.0, 1.0, 0.5, 0.25, 0.125, 0.0625][(rate * 7.0).round() as usize];
+    let hz = if synced {
+        bpm / (60.0 * division)
+    } else {
+        0.01 * 4000.0_f64.powf(rate)
+    };
+    let cycles = if synced {
+        8.0 / division
+    } else {
+        (hz * 2.0).clamp(1.0, 16.0)
+    };
+    let rect = plot.rect.shrink(4.0);
+    let p = ui.painter().with_clip_rect(plot.rect);
+    let columns = if cycles.fract() < 1e-6 {
+        (cycles as usize).clamp(2, 16)
+    } else {
+        8
+    };
+    graph_grid(&p, rect, columns);
+    p.hline(rect.x_range(), rect.center().y, Stroke::new(1.0, LINE));
+    if panel.value(16) >= 0.5 {
+        LfoPreview {
+            wave: (panel.value(11) * 4.0).round() as usize,
+            morph: panel.value(12),
+            offset,
+            stereo: panel.value(20) * 0.5,
+            cycles,
+            seconds: cycles / hz,
+            smooth_ms: 120.0 * panel.value(23).powi(2),
+            readback: panel
+                .lfo
+                .filter(|_| panel.scope.get(9).is_some_and(|rate| *rate > 0.0)),
+        }
+        .draw(&p, rect, amount);
+    } else {
+        ui.label("LFO off");
+    }
+    ui.label(format!(
+        "{:.2} Hz · {:.2} s · ±{:.0}% · Phase {:.0}°",
+        hz,
+        cycles / hz,
+        amount * 100.0,
+        offset * 360.0
+    ));
+}
+
+#[cfg(test)]
+mod tests;

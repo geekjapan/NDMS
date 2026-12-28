@@ -10,6 +10,7 @@ use ndms_session::{ClipId, ClipKind, ClipSnapshot, Command, ProjectSession, Stam
 use ndms_transport::{MeterMap, TempoMap};
 
 use crate::browser::BrowserAudio;
+use crate::devices_editor::factory_kits::KitDrop;
 use crate::edit_grid::{EditGrid, GridLines, GridSettings, GridTarget, PhraseBars};
 use crate::editor::{audio_view, warp};
 use crate::mixer::{CueOutput, cue_key, group_link::GroupLinks, midi_source_picker};
@@ -208,6 +209,7 @@ pub struct ArrangementInput {
     pub(crate) track_edit: Option<(TrackEdit, Vec<TrackId>)>,
     pub(crate) track_freeze: Option<(crate::freeze::Edit, Vec<TrackId>)>,
     pub(crate) add_track: Option<AddTrack>,
+    pub(crate) kit_drop: Option<KitDrop>,
     pub midi_drop: Option<(crate::midi_drop::MidiDrop, Option<TrackId>, f64)>,
     pub audio_drop: Option<(std::path::PathBuf, TrackId, f64)>,
 }
@@ -1191,6 +1193,11 @@ impl Arrangement {
                         &mut result,
                     );
                     self.row_resize_handle(ui, header, track, song, &outline, top);
+                    if track.kind == "MIDI"
+                        && let Some(drop) = KitDrop::take(ui, row, session.stamp(), Some(track.id))
+                    {
+                        result.kit_drop = Some(drop);
+                    }
                     let painter = ui.painter().with_clip_rect(lane);
                     painter.hline(
                         lane.x_range(),
@@ -1421,6 +1428,9 @@ impl Arrangement {
             scroll.inner_rect.max,
         );
         if below_tracks.is_positive() {
+            if let Some(drop) = KitDrop::take(ui, below_tracks, session.stamp(), None) {
+                result.kit_drop = Some(drop);
+            }
             if let Some((drop, pointer)) = crate::midi_drop::take(ui, below_tracks) {
                 result.midi_drop = Some((
                     drop,

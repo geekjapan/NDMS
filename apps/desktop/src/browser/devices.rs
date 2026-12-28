@@ -438,6 +438,7 @@ fn visible_rows(
                 .group_by_vendor
                 .then(|| normalize(row.vendor_label().unwrap_or_default())),
             options.favorites_first && !options.favorites.contains(&row.key),
+            !terms.is_empty() && !row.matches_query(options, terms),
             normalize(&row.name),
             row.detail,
             row.key.clone(),
@@ -855,6 +856,18 @@ impl State {
                                         }
                                     },
                                 );
+                                if let Source::Builtin(kind @ (4 | 12)) = row.source
+                                    && stage == DeviceKind::Instrument
+                                {
+                                    preset_rows += presets.show_kits(
+                                        ui,
+                                        device_terms,
+                                        !target.blocked,
+                                        target.session,
+                                        target.selected_track.filter(|_| !target.master_selected),
+                                        kind == 12,
+                                    );
+                                }
                             }
                         } else {
                             show_device(ui);

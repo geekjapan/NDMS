@@ -102,10 +102,30 @@ fn check_card(stage: DeviceKind, kind: i32, title: &str) {
 
     let (open, edits) = frame(&session, vec![]);
     assert!(edits.is_empty(), "{title}");
+    let scaled = match (stage, kind) {
+        (DeviceKind::Instrument, 2) => Some(("Decay (s)", "r1decay", 0.04, 18.0)),
+        (DeviceKind::Instrument, 5) => Some(("Sub level · %", "sublevel", 0.0, 100.0)),
+        (DeviceKind::Instrument, 8) => Some(("Rate (%)", "rate", -100.0, 100.0)),
+        (DeviceKind::Instrument, 10) => Some(("Size", "grainsize", 4.0, 400.0)),
+        (DeviceKind::Instrument, 11) => Some(("Vector X", "vecx", 0.0, 1.0)),
+        _ => None,
+    };
+    let midi_scaled = match (stage, kind) {
+        (DeviceKind::Midi, 0) => Some(("Gate", 3, 0.0, 200.0, 100.0)),
+        (DeviceKind::Midi, 3) => Some(("Gate", 1, 0.0, 200.0, 100.0)),
+        (DeviceKind::Midi, 4) => Some(("Out high", 5, 1.0, 127.0, 127.0)),
+        (DeviceKind::Midi, 5) => Some(("Roll", 0, 0.0, 100.0, 100.0)),
+        _ => None,
+    };
     let (control, original, min, max) = open
         .nodes
         .iter()
         .find_map(|(id, node)| {
+            if scaled.is_some_and(|(label, ..)| node.label() != Some(label))
+                || midi_scaled.is_some_and(|(label, ..)| node.label() != Some(label))
+            {
+                return None;
+            }
             let min = node.min_numeric_value()?;
             let max = node.max_numeric_value()?;
             let value = node.numeric_value()?;
@@ -126,9 +146,34 @@ fn check_card(stage: DeviceKind, kind: i32, title: &str) {
             data: Some(accesskit::ActionData::NumericValue(wanted)),
         })],
     );
+    let expected = if let Some((_, parameter, low, high)) = scaled {
+        assert_eq!((min, max), (low, high), "{title}");
+        let index = ndms_instruments::REGISTRATIONS
+            .iter()
+            .find(|r| r.kind == kind)
+            .unwrap()
+            .parameters
+            .iter()
+            .position(|p| p.id == parameter)
+            .unwrap();
+        assert!(
+            matches!(&edits[..], [Command::SetDeviceParameter { index: edited, .. }] if *edited == index),
+            "{title}: {edits:?}"
+        );
+        // Both linear and logarithmic displays map the endpoints to normalized 0 and 1.
+        if wanted == max { 1.0 } else { 0.0 }
+    } else if let Some((_, index, low, high, factor)) = midi_scaled {
+        assert_eq!((min, max), (low, high), "{title}");
+        assert!(
+            matches!(&edits[..], [Command::SetDeviceParameter { index: edited, .. }] if *edited == index),
+            "{title}: {edits:?}"
+        );
+        f64::from(wanted as f32 / factor)
+    } else {
+        wanted
+    };
     assert!(
-        matches!(&edits[..], [Command::SetDeviceParameter { device: id, value, .. }]
-            if *id == device && *value == wanted),
+        matches!(&edits[..], [Command::SetDeviceParameter { device: id, value, .. }] if *id == device && *value == expected),
         "{title}: {edits:?}"
     );
     let before = session.document().manifest().clone();
@@ -137,6 +182,17 @@ fn check_card(stage: DeviceKind, kind: i32, title: &str) {
         .unwrap_or_else(|error| panic!("{title}: {error}"));
     assert_ne!(*session.document().manifest(), before, "{title}");
     let read = |tree: accesskit::TreeUpdate| {
+        // Revision-bound controls get a fresh ID to discard gestures from the prior edit.
+        if let Some((label, ..)) = scaled {
+            let mut numeric = tree
+                .nodes
+                .iter()
+                .filter(|(_, node)| node.label() == Some(label))
+                .filter_map(|(_, node)| node.numeric_value());
+            let value = numeric.next().expect(label);
+            assert!(numeric.next().is_none(), "{title}: {label}");
+            return value;
+        }
         tree.nodes
             .iter()
             .find(|(id, _)| *id == control)

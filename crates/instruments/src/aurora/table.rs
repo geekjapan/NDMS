@@ -11,11 +11,11 @@ use serde_json::Value;
 
 use crate::{InstrumentError, optional};
 
-const SIZE: usize = 2048;
+pub(super) const SIZE: usize = 2048;
 const LEVELS: usize = 10;
-const BUILTIN_FRAMES: usize = 16;
-const MAX_FRAMES: usize = 256;
-const TAG: &[u8; 4] = b"AWT1";
+pub(super) const BUILTIN_FRAMES: usize = 16;
+pub(super) const MAX_FRAMES: usize = 256;
+pub(super) const TAG: &[u8; 4] = b"AWT1";
 
 pub(super) struct Table {
     frames: usize,
@@ -281,11 +281,10 @@ impl<'a> Reader<'a> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
 
-    fn name(&mut self) -> Result<(), InstrumentError> {
+    fn name(&mut self) -> Result<&'a str, InstrumentError> {
         let len = u16::from_le_bytes(self.take(2)?.try_into().unwrap());
         std::str::from_utf8(self.take(usize::from(len))?)
-            .map_err(|_| InstrumentError::Invalid("Aurora table name"))?;
-        Ok(())
+            .map_err(|_| InstrumentError::Invalid("Aurora table name"))
     }
 }
 
@@ -307,8 +306,32 @@ pub(crate) fn split_parameter_state(bytes: &[u8]) -> Result<(&[u8], &[u8]), Inst
     Ok(bytes.split_at(start))
 }
 
-fn parse_state(bytes: &[u8]) -> Result<(&[u8], [Slot; 2]), InstrumentError> {
-    let mut slots = [Slot::inactive(), Slot::inactive()];
+#[derive(Clone, Copy)]
+pub(super) struct StoredTable<'a> {
+    pub name: &'a str,
+    pub origin: u8,
+    pub truncated_length: bool,
+    pub truncated_frames: bool,
+    pub bytes: &'a [u8],
+}
+
+impl StoredTable<'_> {
+    pub fn samples(&self) -> impl Iterator<Item = f32> + '_ {
+        self.bytes
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct StoredSlot<'a> {
+    pub active: bool,
+    pub missing: &'a str,
+    pub table: Option<StoredTable<'a>>,
+}
+
+pub(super) fn decode_state(bytes: &[u8]) -> Result<(&[u8], [StoredSlot<'_>; 2]), InstrumentError> {
+    let mut slots = [StoredSlot::default(); 2];
     let (params, trailer) = split_parameter_state(bytes)?;
     if trailer.is_empty() {
         return Ok((params, slots));
@@ -326,30 +349,31 @@ fn parse_state(bytes: &[u8]) -> Result<(&[u8], [Slot; 2]), InstrumentError> {
     }
     for i in 0..slots.len() {
         let present = reader.flag()?;
-        reader.name()?;
+        slots[i].missing = reader.name()?;
         if present {
             slots[i].table = if i == 1 && reader.flag()? {
                 Some(
                     slots[0]
                         .table
-                        .clone()
                         .ok_or(InstrumentError::Invalid("missing shared Aurora table"))?,
                 )
             } else {
-                reader.name()?;
-                reader.take(1)?; // Origin, used by the editor only.
-                reader.flag()?;
-                reader.flag()?;
+                let name = reader.name()?;
+                let origin = reader.take(1)?[0];
+                let truncated_length = reader.flag()?;
+                let truncated_frames = reader.flag()?;
                 let frames = reader.u32()? as usize;
                 if !(1..=MAX_FRAMES).contains(&frames) {
                     return Err(InstrumentError::Invalid("Aurora table frame count"));
                 }
-                let data = reader.take(frames * SIZE * 4)?;
-                let base = data
-                    .chunks_exact(4)
-                    .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
-                    .collect();
-                Some(Arc::new(Table::new(base, frames)?))
+                let bytes = reader.take(frames * SIZE * 4)?;
+                Some(StoredTable {
+                    name,
+                    origin,
+                    truncated_length,
+                    truncated_frames,
+                    bytes,
+                })
             };
         }
     }
@@ -364,7 +388,25 @@ pub(super) fn load<'a>(
     instrument: &Value,
     state: &'a [u8],
 ) -> Result<(&'a [u8], [Slot; 2]), InstrumentError> {
-    let (params, mut slots) = parse_state(state)?;
+    let (params, stored) = decode_state(state)?;
+    let mut slots = [Slot::inactive(), Slot::inactive()];
+    for (index, raw) in stored.iter().enumerate() {
+        slots[index].active = raw.active;
+        if let Some(table) = raw.table {
+            slots[index].table = if index == 1
+                && stored[0]
+                    .table
+                    .is_some_and(|first| std::ptr::eq(first.bytes, table.bytes))
+            {
+                slots[0].table.clone()
+            } else {
+                Some(Arc::new(Table::new(
+                    table.samples().collect(),
+                    table.bytes.len() / (SIZE * 4),
+                )?))
+            };
+        }
+    }
     if let Some(entries) = optional(instrument, "wavetables", Value::as_array)? {
         let mut seen = [false; 2];
         for entry in entries {

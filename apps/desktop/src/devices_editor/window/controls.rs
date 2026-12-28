@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Device window chrome follows Nota ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors.
+
+use eframe::egui::{self, Ui};
+use ndms_session::{
+    DeviceKind,
+    preset::{FactoryPreset, factory_catalog},
+};
+
+use crate::{settings::Language, theme};
+
+pub(in crate::devices_editor) fn picker(
+    ui: &mut Ui,
+    language: Language,
+    stage: DeviceKind,
+    builtin: i32,
+    current: &str,
+    caption: &str,
+) -> Option<&'static FactoryPreset> {
+    let presets: Vec<_> = factory_catalog()
+        .iter()
+        .filter(|preset| preset.kind == stage && preset.builtin_kind == builtin)
+        .collect();
+    let first = *presets.first()?;
+    let last = *presets.last()?;
+    let selected = presets.iter().position(|preset| preset.id == current);
+    ui.scope(|ui| {
+        let previous = localized(language, "Previous preset", "前のプリセット");
+        let next = localized(language, "Next preset", "次のプリセット");
+        let mut choice = None;
+        ui.horizontal(|ui| {
+            if named_button(ui, "‹", previous).clicked() {
+                choice = Some(selected.map_or(last, |index| {
+                    presets[(index + presets.len() - 1) % presets.len()]
+                }));
+            }
+            let button_room = ui.spacing().interact_size.x
+                + ui.spacing().item_spacing.x
+                + ui.spacing().button_padding.x * 2.0;
+            egui::ComboBox::from_id_salt("window-preset")
+                .selected_text(caption)
+                .width((ui.available_width() - button_room).clamp(12.0, 156.0))
+                .truncate()
+                .show_ui(ui, |ui| {
+                    for preset in &presets {
+                        if ui
+                            .selectable_label(preset.id == current, preset.name())
+                            .clicked()
+                        {
+                            choice = Some(*preset);
+                            ui.close();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text(localized(
+                    language,
+                    "Factory presets",
+                    "ファクトリープリセット",
+                ));
+            if named_button(ui, "›", next).clicked() {
+                choice = Some(selected.map_or(first, |index| presets[(index + 1) % presets.len()]));
+            }
+        });
+        choice
+    })
+    .inner
+}
+
+pub(in crate::devices_editor) fn size(ui: &mut Ui, language: Language, mini: bool) -> Option<bool> {
+    let mut selected = mini;
+    ui.horizontal(|ui| {
+        for (text, value, help) in [
+            (
+                "S",
+                true,
+                localized(language, "Small device view", "小さいデバイス表示"),
+            ),
+            (
+                "L",
+                false,
+                localized(language, "Large device view", "大きいデバイス表示"),
+            ),
+        ] {
+            let response = ui
+                .selectable_value(&mut selected, value, text)
+                .on_hover_text(help);
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::SelectableLabel,
+                    response.enabled(),
+                    selected == value,
+                    help,
+                )
+            });
+        }
+    });
+    (selected != mini).then_some(selected)
+}
+
+pub(super) fn child_bypass(
+    ui: &mut Ui,
+    language: Language,
+    name: &str,
+    (mut bypassed, may_activate): (bool, bool),
+) -> Option<bool> {
+    let label = localized(language, "Bypass", "バイパス");
+    let response = ui.add_enabled(
+        !bypassed || may_activate,
+        egui::Checkbox::new(&mut bypassed, label),
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Checkbox,
+            response.enabled(),
+            bypassed,
+            format!("{label} {name}"),
+        )
+    });
+    response.changed().then_some(bypassed)
+}
+
+pub(super) fn instrument_view(builtin: i32, values: Option<&[f32]>) -> Option<(usize, bool)> {
+    let index = ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|entry| entry.kind == builtin)?
+        .parameters
+        .iter()
+        .rposition(|parameter| parameter.id == "view")?;
+    let value = *values?.get(index)?;
+    Some((index, value >= 0.5))
+}
+
+pub(super) fn footer(
+    ui: &mut Ui,
+    language: Language,
+    location: &str,
+    voices: Option<u32>,
+    badge: &str,
+) {
+    ui.separator();
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.label(theme::secondary(badge.to_uppercase()))
+            .on_hover_text(badge);
+        if let Some(count) = voices {
+            let label = match language {
+                Language::English if count == 1 => "voice",
+                Language::English => "voices",
+                Language::Japanese => "ボイス",
+            };
+            ui.label(theme::secondary(format!("{count} {label}")));
+        }
+        let response = ui
+            .add(egui::Label::new(theme::secondary(location)).truncate())
+            .on_hover_text(location);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, location));
+    });
+    if voices.is_some() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(33));
+    }
+}
+
+pub(super) fn stage_name(stage: DeviceKind) -> &'static str {
+    match stage {
+        DeviceKind::Midi => "MIDI Effect",
+        DeviceKind::Instrument => "Instrument",
+        DeviceKind::Audio => "Effect",
+    }
+}
+
+pub(super) fn badge(stage: DeviceKind, builtin: i32) -> &'static str {
+    match stage {
+        DeviceKind::Midi => "MIDI Effect",
+        DeviceKind::Instrument => [
+            "Subtractive",
+            "Built-in",
+            "Modal",
+            "Instrument Rack",
+            "Drums",
+            "Wavetable",
+            "Subtractive",
+            "Bass synth",
+            "Gen keys",
+            "FM",
+            "Granular",
+            "Vector",
+            "Drum machine",
+            "Mono · Model-D",
+            "Analog poly",
+            "Paraphonic",
+            "Electric piano",
+            "Multisample",
+            "Morphing poly",
+            "External MIDI",
+        ]
+        .get(builtin as usize)
+        .copied()
+        .unwrap_or("Instrument"),
+        DeviceKind::Audio => [
+            "Equalizer",
+            "Dynamics",
+            "Reverb",
+            "Delay",
+            "Utility",
+            "Audio Effect Rack",
+            "Amp sim",
+            "Filter",
+            "Character",
+            "Panner",
+            "Pitch",
+            "Repeat",
+            "Distortion",
+            "Dynamic EQ",
+            "Limiter",
+            "Looper",
+            "EQ",
+            "Saturation",
+            "Dynamics",
+            "Gate",
+            "Hybrid",
+            "Multiband",
+            "Analyzer",
+            "Modulation",
+            "Modulation",
+            "Modulation",
+            "Vocoder",
+        ]
+        .get(builtin as usize)
+        .copied()
+        .unwrap_or("Audio Effect"),
+    }
+}
+
+fn named_button(ui: &mut Ui, text: &str, label: &str) -> egui::Response {
+    let response = ui.small_button(text).on_hover_text(label);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label)
+    });
+    response
+}
+
+pub(super) fn localized(language: Language, en: &'static str, ja: &'static str) -> &'static str {
+    match language {
+        Language::English => en,
+        Language::Japanese => ja,
+    }
+}

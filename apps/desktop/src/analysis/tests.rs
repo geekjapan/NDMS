@@ -132,6 +132,95 @@ fn incomplete_assets_and_cancelled_audio_do_not_enable_inference() {
 }
 
 #[test]
+fn lilt_analysis_folder_rechecks_named_local_assets_before_loading() {
+    let scratch = tempfile::tempdir().unwrap();
+    let folder = scratch.path();
+    let vibrato = folder.join("LILT_Vibrato_v1.onnx");
+    let expression = folder.join("LILT_Expression_v2.onnx");
+    fs::write(&vibrato, []).unwrap();
+    let cancellation = Cancellation::default();
+    let mut job = Job {
+        cancellation: &cancellation,
+        progress: &mut |_| {},
+    };
+    let mut panel = super::AnalysisPanel::default();
+    let assets = jobs::checked_assets(folder.to_owned(), &mut job).unwrap();
+    let pins = ndms_analysis::lilt::decoder_pins();
+    assert_eq!(
+        assets.lilt,
+        pins.map(|[vibrato, _]| [
+            AssetStatus::LengthMismatch {
+                expected: vibrato.bytes,
+                actual: 0
+            },
+            AssetStatus::Missing,
+        ])
+    );
+    panel.assets = Some(assets);
+    assert!(panel.lilt_model_folder().is_none());
+
+    let Some(runtime) = runtime_pin() else {
+        assert!(matches!(
+            jobs::open_lilt(folder, &mut job),
+            Err(AnalysisError::Runtime)
+        ));
+        return;
+    };
+    fs::write(folder.join(runtime.library.name), []).unwrap();
+    let Some([vibrato_pin, _]) = pins else {
+        assert!(matches!(
+            jobs::open_lilt(folder, &mut job),
+            Err(AnalysisError::Asset(AssetStatus::InvalidPin))
+        ));
+        return;
+    };
+    assert!(matches!(
+        jobs::open_lilt(folder, &mut job),
+        Err(AnalysisError::Asset(AssetStatus::Missing))
+    ));
+    fs::create_dir(&expression).unwrap();
+    assert!(matches!(
+        jobs::open_lilt(folder, &mut job),
+        Err(AnalysisError::Asset(AssetStatus::NotAFile))
+    ));
+    fs::remove_dir(&expression).unwrap();
+    fs::write(&expression, []).unwrap();
+    assert!(matches!(
+        jobs::open_lilt(folder, &mut job),
+        Err(AnalysisError::Asset(AssetStatus::LengthMismatch { expected, actual: 0 }))
+            if expected == vibrato_pin.bytes
+    ));
+    // The offline configured build pins the two synthetic byte sequences below.
+    if let Some([vibrato, expression]) = pins
+        && vibrato.bytes == 3
+        && vibrato.sha256.eq_ignore_ascii_case(
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        )
+        && expression.bytes == 5
+        && expression.sha256.eq_ignore_ascii_case(
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        )
+    {
+        fs::write(folder.join(vibrato.name), b"abc").unwrap();
+        fs::write(folder.join(expression.name), b"hello").unwrap();
+        let assets = jobs::checked_assets(folder.to_owned(), &mut job).unwrap();
+        assert_eq!(assets.lilt, Some([AssetStatus::Verified; 2]));
+        panel.assets = Some(assets);
+        assert!(panel.lilt_model_folder().is_none());
+        assert!(matches!(
+            jobs::open_lilt(folder, &mut job),
+            Err(AnalysisError::Asset(AssetStatus::LengthMismatch { expected, actual: 0 }))
+                if expected == runtime.library.bytes
+        ));
+    }
+    cancellation.cancel();
+    assert!(matches!(
+        jobs::open_lilt(folder, &mut job),
+        Err(AnalysisError::Cancelled)
+    ));
+}
+
+#[test]
 #[ignore = "requires approved local ONNX model and runtime files"]
 fn real_pinned_models_create_editable_projects_and_leave_originals_intact() {
     let approved = std::env::var_os("NDMS_TEST_ANALYSIS_ASSETS")

@@ -128,6 +128,7 @@ impl Desktop {
     pub(crate) fn palette_available(&self) -> bool {
         self.workspace.is_some()
             && !self.show_welcome
+            && !self.strata_busy()
             && self.modal.is_none()
             && !self.operation_modal_active()
             && self.pending_project_save.is_none()

@@ -6,6 +6,11 @@ use std::f64::consts::{PI, TAU};
 
 use crate::{AnalysisError, Cancellation, Input, TensorRunner, element_count};
 
+#[cfg(feature = "onnx")]
+mod models;
+#[cfg(feature = "onnx")]
+pub use models::{decoder_pins, open_decoders};
+
 pub const RATE: f64 = 200.0;
 
 #[derive(Clone, Copy, Debug)]

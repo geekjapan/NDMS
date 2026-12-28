@@ -3,6 +3,8 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 pub(crate) mod analyzer;
+mod annotations;
+pub use annotations::EqAnnotations;
 pub(crate) mod filter;
 mod linear;
 pub(crate) mod natural;
@@ -125,36 +127,7 @@ fn clamp_parameter(index: usize, value: f32) -> f32 {
 }
 
 pub(crate) fn validate_annotations(state: &DeviceState<'_>) -> Result<(), EffectError> {
-    let Some(bytes) = state.bytes.filter(|bytes| !bytes.is_empty()) else {
-        return Ok(());
-    };
-    let mut bytes = bytes
-        .strip_prefix(b"NEQ1")
-        .ok_or_else(|| EffectError::Unsupported("EQ binary state signature".into()))?;
-    for limit in [24, 2000].into_iter().cycle().take(BANDS * 2) {
-        let Some((length, content)) = bytes.split_first_chunk::<2>() else {
-            return Err(EffectError::Invalid(
-                "truncated EQ annotation length".into(),
-            ));
-        };
-        let Some((value, remaining)) =
-            content.split_at_checked(u16::from_le_bytes(*length) as usize)
-        else {
-            return Err(EffectError::Invalid("truncated EQ annotation".into()));
-        };
-        let text = std::str::from_utf8(value)
-            .map_err(|_| EffectError::Invalid("EQ annotation UTF-8".into()))?;
-        if text.chars().count() > limit {
-            return Err(EffectError::Invalid(
-                "EQ annotation exceeds character limit".into(),
-            ));
-        }
-        bytes = remaining;
-    }
-    if !bytes.is_empty() {
-        return Err(EffectError::Invalid("trailing EQ annotation data".into()));
-    }
-    Ok(())
+    EqAnnotations::parse(state.bytes).map(|_| ())
 }
 
 enum Phase {
@@ -257,6 +230,72 @@ impl Cascade {
     fn magnitude_squared(&self, omega: f64) -> f64 {
         filter::magnitude_squared(&self.coefficients[..self.len], omega)
     }
+}
+
+/// The filter-bank magnitude of one EQ-8 or Dynamic EQ-8 band.
+pub struct EqBandResponse {
+    cascade: Cascade,
+    rate: f64,
+    brickwall: Option<(bool, f64)>,
+}
+
+impl EqBandResponse {
+    /// Prepare a band from its built-in shape and slope indices. Supply the effective
+    /// sample rate, scaled gain and adaptive Q, if applicable.
+    pub fn new(shape: u8, slope: usize, rate: f64, hz: f64, gain_db: f64, q: f64) -> Option<Self> {
+        if shape > 9
+            || slope >= filter::ORDERS.len()
+            || !(100.0..=2.0 * f64::from(u32::MAX)).contains(&rate)
+            || !hz.is_finite()
+            || !gain_db.is_finite()
+            || !q.is_finite()
+        {
+            return None;
+        }
+        let shape = Shape::from_parameter(f32::from(shape));
+        let hz = hz.clamp(20.0, 20_000.0).min(rate * 0.49);
+        let mut coefficients = [Coefficients::default(); STAGES];
+        let len = filter::build(
+            &mut coefficients,
+            shape,
+            slope,
+            rate,
+            hz,
+            gain_db.clamp(-60.0, 60.0),
+            q,
+        );
+        let brickwall = (slope == 8 && matches!(shape, Shape::LowCut | Shape::HighCut))
+            .then_some((shape == Shape::LowCut, hz));
+        Some(Self {
+            cascade: Cascade { coefficients, len },
+            rate,
+            brickwall,
+        })
+    }
+
+    /// Read the gain in dB. Linear phase uses the configured FFT transition on
+    /// brickwall cuts; other shapes use the biquad magnitude in every phase mode.
+    pub fn db_at(&self, hz: f64, linear_quality: Option<usize>) -> f64 {
+        if !hz.is_finite() {
+            return 0.0;
+        }
+        let hz = hz.clamp(0.0, self.rate * 0.5);
+        let magnitude_squared = match (linear_quality, self.brickwall) {
+            (Some(quality), Some((high_pass, center))) => {
+                let size = 2048 << quality.min(3);
+                brickwall_gain(hz, center, self.rate / f64::from(size), high_pass).powi(2)
+            }
+            _ => self.cascade.magnitude_squared(TAU * hz / self.rate),
+        };
+        10.0 * magnitude_squared.max(1e-24).log10()
+    }
+}
+
+fn brickwall_gain(hz: f64, center: f64, step: f64, high_pass: bool) -> f64 {
+    let transition = (step * 1.5).max(center * 0.015);
+    let x = ((hz - center + transition) / (2.0 * transition)).clamp(0.0, 1.0);
+    let h = 0.5 - 0.5 * (PI * x).cos();
+    if high_pass { h } else { 1.0 - h }
 }
 
 fn build_bands(bands: [Band; BANDS], rate: f64, adaptive: bool) -> [Cascade; BANDS] {
@@ -478,27 +517,15 @@ impl Processor for Eq {
             " | output {:+.1} dB{auto_gain} | analyzer {analyzer}",
             p[OUTPUT]
         );
-        if let Some(mut bytes) = self
-            .annotations
-            .as_deref()
-            .and_then(|bytes| bytes.strip_prefix(b"NEQ1"))
-        {
-            for band in 1..=BANDS {
-                let mut complete = [""; 2];
-                for slot in &mut complete {
-                    let (length, rest) = bytes.split_first_chunk::<2>()?;
-                    let (value, rest) =
-                        rest.split_at_checked(u16::from_le_bytes(*length) as usize)?;
-                    *slot = std::str::from_utf8(value).ok()?;
-                    bytes = rest;
+        let annotations = EqAnnotations::parse(self.annotations.as_deref()).ok()?;
+        for (band, (label, note)) in annotations.iter().enumerate() {
+            if !label.is_empty() || !note.is_empty() {
+                let _ = write!(text, " | B{}", band + 1);
+                if !label.is_empty() {
+                    let _ = write!(text, " label \"{label}\"");
                 }
-                if complete != [""; 2] {
-                    let _ = write!(text, " | B{band}");
-                    for (name, value) in ["label", "note"].into_iter().zip(complete) {
-                        if !value.is_empty() {
-                            let _ = write!(text, " {name} \"{value}\"");
-                        }
-                    }
+                if !note.is_empty() {
+                    let _ = write!(text, " note \"{note}\"");
                 }
             }
         }
@@ -785,15 +812,12 @@ fn linear_response(
             continue;
         }
         let h = if band.slope == 8 && matches!(band.shape, Shape::LowCut | Shape::HighCut) {
-            let center = band.controls[0].exp2();
-            let transition = (step * 1.5).max(center * 0.015);
-            let x = ((frequency - center + transition) / (2.0 * transition)).clamp(0.0, 1.0);
-            let high_pass = 0.5 - 0.5 * (PI * x).cos();
-            if band.shape == Shape::LowCut {
-                high_pass
-            } else {
-                1.0 - high_pass
-            }
+            brickwall_gain(
+                frequency,
+                band.controls[0].exp2(),
+                step,
+                band.shape == Shape::LowCut,
+            )
         } else {
             cascade.magnitude_squared(omega).max(0.0).sqrt()
         };
@@ -819,4 +843,38 @@ fn linear_response(
         };
     }
     matrix.map(|value| value as f32)
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+
+    #[test]
+    fn band_response_covers_bells_cuts_and_all_pass_at_native_reference_points() {
+        let bell = EqBandResponse::new(2, 0, 48_000.0, 1_000.0, 12.0, 1.0).unwrap();
+        assert!((bell.db_at(1_000.0, None) - 12.0).abs() < 0.0001);
+        assert!(bell.db_at(20.0, None).abs() < 0.03);
+        let all_pass = EqBandResponse::new(9, 0, 96_000.0, 8_000.0, 0.0, 1.0).unwrap();
+        for hz in [20.0, 1_000.0, 8_000.0, 20_000.0] {
+            assert!(all_pass.db_at(hz, None).abs() < 0.0001);
+        }
+        let cut = EqBandResponse::new(0, 8, 48_000.0, 200.0, 0.0, 0.71).unwrap();
+        assert_eq!(cut.db_at(140.0, Some(0)), -240.0);
+        assert!((cut.db_at(200.0, Some(3)) + 6.0206).abs() < 0.0001);
+        assert_eq!(cut.db_at(219.0, Some(3)), 0.0);
+        assert!(cut.db_at(219.0, Some(0)) < -1.0);
+    }
+
+    #[test]
+    fn band_response_rejects_invalid_rates_and_bands() {
+        for rate in [0.0, 99.0, f64::NAN, f64::INFINITY, f64::MAX] {
+            assert!(EqBandResponse::new(2, 0, rate, 1_000.0, 12.0, 1.0).is_none());
+        }
+        for (shape, slope) in [(10, 0), (2, 9)] {
+            assert!(EqBandResponse::new(shape, slope, 48_000.0, 1_000.0, 0.0, 1.0).is_none());
+        }
+        assert!(EqBandResponse::new(2, 0, 48_000.0, f64::NAN, 0.0, 1.0).is_none());
+        let bell = EqBandResponse::new(2, 0, 48_000.0, 1_000.0, 12.0, 1.0).unwrap();
+        assert_eq!(bell.db_at(f64::NAN, None), 0.0);
+    }
 }

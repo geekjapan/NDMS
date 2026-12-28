@@ -16,7 +16,7 @@ mod spectrum;
 mod tests;
 
 use response::Filter;
-pub(super) use spectrum::SPECTRUM_SAMPLES;
+pub(super) use spectrum::{SPECTRUM_SAMPLES, spectrum_bands};
 
 const HEIGHT: f32 = 104.0;
 const AXIS: f32 = 19.0;

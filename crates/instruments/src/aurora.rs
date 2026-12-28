@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // DSP adapted from instruments/wavetable/WavetableSynth.{cpp,h} at Nota ea4778c2.
 
+pub mod authoring;
 mod fx;
 mod parallel;
 mod params;

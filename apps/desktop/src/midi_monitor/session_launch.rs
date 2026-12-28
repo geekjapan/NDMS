@@ -225,6 +225,7 @@ impl super::Monitor {
 impl crate::Desktop {
     pub(crate) fn controller_launch_available(&self) -> bool {
         self.workspace.is_some()
+            && !self.strata_busy()
             && !self.exit_approved
             && !self.show_welcome
             && self.modal.is_none()

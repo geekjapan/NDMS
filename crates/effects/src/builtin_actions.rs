@@ -33,6 +33,24 @@ pub fn accepts_builtin_action(kind: u32, action: DeviceAction) -> bool {
         && (kind != 10 || action.id != 1 || matches!(action.index, 1 | 2))
 }
 
+/// Actions that can be dispatched directly to the running audio graph.
+/// Tool exposure stays restricted to the command list above.
+pub fn accepts_live_action(kind: u32, action: DeviceAction) -> bool {
+    match kind {
+        15 => match action.id {
+            0..=5 => action.index == 0 && action.value == 0.0,
+            6 => (0..8).contains(&action.index) && matches!(action.value, 0.0 | 1.0),
+            7 => (0..8).contains(&action.index) && STRATA_LAYER_GAIN_DB.contains(&action.value),
+            _ => false,
+        },
+        18 if action.id == 1 => false, // Matching requires a measurement and a session edit.
+        22 => action.id <= 2 && action.index == 0 && action.value == 0.0,
+        _ => accepts_builtin_action(kind, action),
+    }
+}
+
+pub const STRATA_LAYER_GAIN_DB: std::ops::RangeInclusive<f32> = -24.0..=12.0;
+
 /// Exact, copyable processor values in a realtime receipt. Bit patterns preserve floating-point values.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LevelMeasurement {

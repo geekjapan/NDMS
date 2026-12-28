@@ -6,7 +6,9 @@ mod fusion;
 mod lens;
 mod prism;
 mod shifter;
+pub use shifter::{ShifterReadback, shifter_lfo_preview};
 mod strata;
+pub(crate) use strata::StrataReadback;
 mod vocoder;
 
 use crate::{DeviceState, DspPrepareSpec, EffectError, Processor};

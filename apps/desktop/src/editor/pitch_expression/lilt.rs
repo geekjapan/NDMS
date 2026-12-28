@@ -5,14 +5,15 @@
 use std::{
     collections::BTreeSet,
     f64::consts::TAU,
+    path::{Path, PathBuf},
     sync::{Arc, mpsc},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use eframe::egui::{Button, Context, Slider, Ui};
 use ndms_analysis::{
-    Cancellation, TensorRunner,
-    lilt::{Layer, Note, RATE, Take, generate},
+    Cancellation, Job, TensorRunner,
+    lilt::{Layer, MISSING_MODEL_IDENTITY, Note, RATE, Take, decoder_pins, generate},
 };
 use ndms_session::{ClipId, Command, NoteId, NoteLiltEdit, Stamp};
 
@@ -23,8 +24,11 @@ pub(in crate::editor) struct Decoders {
     pub expression: Box<dyn TensorRunner>,
 }
 
+#[cfg(test)]
 type DecoderFactory = fn() -> Decoders;
 
+const SELECT_MODEL_FOLDER: &str =
+    "Choose a folder with the verified LILT models and ONNX Runtime in Audio analysis.";
 const STALE: &str = "The project or selected notes changed during LILT generation.";
 
 #[derive(Clone, Copy)]
@@ -44,6 +48,7 @@ struct Pending {
     clip: ClipId,
     selection: BTreeSet<NoteId>,
     cancel: Arc<Cancellation>,
+    needs_models: bool,
     result: mpsc::Receiver<Result<Command, String>>,
 }
 
@@ -52,6 +57,7 @@ pub(in crate::editor) struct Lilt {
     controls: Take,
     pending: Option<Pending>,
     message: Option<String>,
+    model_folder: Option<PathBuf>,
     #[cfg(test)]
     pub(in crate::editor) decoder: Option<DecoderFactory>,
 }
@@ -63,6 +69,20 @@ impl Drop for Lilt {
 }
 
 impl Lilt {
+    pub(in crate::editor) fn set_model_folder(&mut self, folder: Option<&Path>) {
+        if self.model_folder.as_deref() != folder {
+            self.model_folder = folder.map(Path::to_owned);
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.needs_models)
+            {
+                self.cancel();
+            }
+            self.message = None;
+        }
+    }
+
     pub(in crate::editor) fn cancel(&mut self) {
         if let Some(pending) = self.pending.take() {
             pending.cancel.cancel();
@@ -112,12 +132,13 @@ impl Lilt {
         selected: &BTreeSet<NoteId>,
         existing: bool,
     ) -> bool {
-        let models_ready = self.decoder_factory().is_some();
+        let unavailable = self.model_unavailable();
+        let models_ready = unavailable.is_none();
         let working = self.pending.is_some();
         let mut action = None;
         ui.menu_button("LILT", |ui| {
-            if !models_ready {
-                ui.label(ndms_analysis::lilt::MISSING_MODEL_IDENTITY);
+            if let Some(reason) = unavailable {
+                ui.label(reason);
             }
             if let Some(message) = &self.message {
                 ui.label(message);
@@ -184,12 +205,15 @@ impl Lilt {
         false
     }
 
-    fn decoder_factory(&self) -> Option<DecoderFactory> {
+    fn model_unavailable(&self) -> Option<&'static str> {
         #[cfg(test)]
-        if let Some(decoder) = self.decoder {
-            return Some(decoder);
+        if self.decoder.is_some() {
+            return None;
         }
-        None
+        if decoder_pins().is_none() {
+            return Some(MISSING_MODEL_IDENTITY);
+        }
+        self.model_folder.is_none().then_some(SELECT_MODEL_FOLDER)
     }
 
     fn start(
@@ -199,10 +223,14 @@ impl Lilt {
         selection: &BTreeSet<NoteId>,
         action: Action,
     ) -> Result<(), String> {
-        let factory = self.decoder_factory();
-        if action.needs_models() && factory.is_none() {
-            return Err(ndms_analysis::lilt::MISSING_MODEL_IDENTITY.into());
+        if action.needs_models()
+            && let Some(reason) = self.model_unavailable()
+        {
+            return Err(reason.into());
         }
+        let folder = self.model_folder.clone();
+        #[cfg(test)]
+        let fixture = self.decoder;
         let inputs = selected_takes(target, selection, action, self.controls)?;
         let snapshot = target.session.command_snapshot();
         let stamp = target.session.stamp();
@@ -214,14 +242,32 @@ impl Lilt {
         std::thread::Builder::new()
             .name("ndms-lilt".into())
             .spawn(move || {
-                let output = build_command(clip, inputs, action, factory, &worker_cancel).and_then(
-                    |command| {
+                let open = || {
+                    #[cfg(test)]
+                    if let Some(fixture) = fixture {
+                        return Ok(fixture());
+                    }
+                    let mut job = Job {
+                        cancellation: &worker_cancel,
+                        progress: &mut |_| {},
+                    };
+                    let [vibrato, expression] = crate::analysis::open_lilt(
+                        folder.as_deref().ok_or(SELECT_MODEL_FOLDER)?,
+                        &mut job,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    Ok(Decoders {
+                        vibrato: Box::new(vibrato),
+                        expression: Box::new(expression),
+                    })
+                };
+                let output =
+                    build_command(clip, inputs, action, open, &worker_cancel).and_then(|command| {
                         snapshot
                             .preview(std::slice::from_ref(&command))
                             .map_err(|e| e.to_string())?;
                         Ok(command)
-                    },
-                );
+                    });
                 let _ = send.send(output);
                 ctx.request_repaint();
             })
@@ -231,6 +277,7 @@ impl Lilt {
             clip,
             selection: selection.clone(),
             cancel,
+            needs_models: action.needs_models(),
             result,
         });
         Ok(())
@@ -365,10 +412,10 @@ fn build_command(
     clip: ClipId,
     inputs: Vec<InputTake>,
     action: Action,
-    factory: Option<DecoderFactory>,
+    open: impl FnOnce() -> Result<Decoders, String>,
     cancel: &Cancellation,
 ) -> Result<Command, String> {
-    let mut decoder = factory.filter(|_| action.needs_models()).map(|open| open());
+    let mut decoder = action.needs_models().then(open).transpose()?;
     let mut takes = Vec::with_capacity(inputs.len());
     for input in inputs {
         let mut layers = [None, None, None, None];

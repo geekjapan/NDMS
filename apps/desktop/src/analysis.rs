@@ -8,12 +8,16 @@ mod jobs;
 mod mcp;
 mod sharing;
 pub(crate) use {
-    clip::ClipAnalysis, clip_drums::DrumMidiMode, clip_midi::MidiMode, sharing::SampleCandidate,
+    clip::ClipAnalysis,
+    clip_drums::DrumMidiMode,
+    clip_midi::MidiMode,
+    jobs::open_lilt,
+    sharing::{SampleCandidate, detect_root},
 };
 
 use std::{
     future::Future,
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, Mutex, mpsc},
     task::{Context as TaskContext, Poll, Wake, Waker},
@@ -110,6 +114,13 @@ impl Wake for Repaint {
 }
 
 impl AnalysisPanel {
+    pub(crate) fn lilt_model_folder(&self) -> Option<&Path> {
+        let assets = self.assets.as_ref()?;
+        (assets.runtime == Some(AssetStatus::Verified)
+            && assets.lilt == Some([AssetStatus::Verified; 2]))
+        .then_some(assets.folder.as_path())
+    }
+
     pub(crate) fn show(
         &mut self,
         ctx: &Context,
@@ -352,7 +363,20 @@ impl AnalysisPanel {
                         Model::HtDemucs.pin().name,
                         assets.map(|assets| assets.demucs),
                     ),
-                ] {
+                ]
+                .into_iter()
+                .chain(
+                    ndms_analysis::lilt::decoder_pins()
+                        .into_iter()
+                        .flatten()
+                        .enumerate()
+                        .map(|(index, pin)| {
+                            (
+                                pin.name,
+                                assets.and_then(|assets| assets.lilt.map(|status| status[index])),
+                            )
+                        }),
+                ) {
                     ui.label(file);
                     match status {
                         Some(AssetStatus::Verified) => {

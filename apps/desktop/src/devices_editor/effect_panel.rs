@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Device graph interactions follow Nota at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use eframe::egui::{self, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
+use ndms_effects::{EffectObserver, ParameterInfo};
+use ndms_session::{Command, Stamp};
+
+use super::{Card, kind, parameters::Parameter};
+use crate::theme::{LINE, WELL};
+
+mod auto_filter;
+mod auto_shift;
+mod beat_repeat;
+mod chamber;
+mod color;
+mod compressor;
+mod crush;
+mod delay;
+mod eq3;
+mod equalizer;
+mod forge;
+mod fusion;
+mod lens;
+mod levels;
+mod modulation;
+mod orbit;
+mod prism;
+mod reverb;
+mod shifter;
+mod shutter;
+mod strata;
+#[cfg(test)]
+mod tests;
+mod utility;
+mod valve;
+mod vintage;
+mod vocoder;
+
+pub(crate) type PrepareWave = Box<dyn FnOnce() -> Option<ndms_media::Audio> + Send>;
+
+pub(crate) enum Request {
+    ExportWave(&'static str, ndms_media::Audio),
+    ExportWavePrepared(&'static str, PrepareWave),
+    ExportMono(&'static str, u32, Vec<f32>),
+    DeviceAction(ndms_effects::DeviceAction),
+    LoadIr(Option<std::path::PathBuf>),
+    LoadGrain(std::path::PathBuf),
+}
+
+pub(super) fn show(
+    ui: &mut Ui,
+    card: Card<'_>,
+    session: &ndms_session::ProjectSession,
+    params: &[Parameter],
+    commands: &mut Vec<Command>,
+    live: Option<(f64, &EffectObserver)>,
+) -> Option<Request> {
+    let kind = kind(card).and_then(|code| u32::try_from(code).ok())?;
+    let draw: fn(&mut Ui, &mut Panel<'_>) = match kind {
+        0 | 13 => equalizer::show,
+        1 => compressor::show,
+        2 => reverb::show,
+        3 => delay::show,
+        4 => utility::show,
+        6 => valve::show,
+        7 => auto_filter::show,
+        8 => vintage::show,
+        9 => orbit::show,
+        10 => auto_shift::show,
+        11 => beat_repeat::show,
+        12 => crush::show,
+        14 => levels::ceiling,
+        15 => strata::show,
+        16 => eq3::show,
+        17 => forge::show,
+        18 => levels::level,
+        19 => shutter::show,
+        20 => chamber::show,
+        21 => prism::show,
+        22 => lens::show,
+        23..=25 => modulation::show,
+        26 => vocoder::show,
+        27 => color::show,
+        29 => fusion::show,
+        30 => shifter::show,
+        _ => return None,
+    };
+    let info = ndms_effects::builtin_parameters(kind)?;
+    let mut samples = [0.0; ndms_effects::EFFECT_SCOPE_CAPACITY];
+    let (rate, count) = live.map_or((48_000.0, 0), |(rate, observer)| {
+        (rate, observer.read_desktop_scope(&mut samples))
+    });
+    let stamp = session.stamp();
+    let mut panel = Panel {
+        card,
+        session,
+        stamp,
+        params,
+        info,
+        commands,
+        request: None,
+        rate,
+        scope: &samples[..count],
+        observer: live.map(|(_, observer)| observer),
+        lfo: live.and_then(|(_, observer)| observer.lfo_readback()),
+    };
+    ui.push_id(("effect-panel", kind, stamp.generation, card.id), |ui| {
+        let response = ui
+            .scope(|ui| {
+                draw(ui, &mut panel);
+                live_actions(ui, kind, &mut panel);
+            })
+            .response;
+        if live.is_some() && ui.is_rect_visible(response.rect) {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(33));
+        }
+    });
+    panel.request
+}
+
+fn live_actions(ui: &mut Ui, kind: u32, panel: &mut Panel<'_>) {
+    let descriptions = ndms_effects::builtin_actions(kind);
+    if panel.observer.is_none()
+        || panel.card.value["bypassed"] == true
+        || kind == 18
+        || descriptions.is_empty()
+    {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        for (id, description) in descriptions.iter().enumerate() {
+            if description.is_empty() {
+                continue;
+            }
+            if (kind, id) == (10, 1) {
+                auto_shift::learn(ui, panel);
+                continue;
+            }
+            let label = match (kind, id) {
+                (2, 0) => "Kill tail",
+                (3, 0) => "Clear loop",
+                (7, 1) => "Reset env",
+                (7 | 9 | 23..=25, 0) => "Restart",
+                (11, 1) => "Trigger",
+                (14, 0) => "Peaks",
+                (14, 1) => "Loudness",
+                (23..=25, 1) => "Clear",
+                _ => "Reset",
+            };
+            if ui.button(label).on_hover_text(*description).clicked() {
+                panel.device_action(id as u32, 0, 0.0);
+            }
+        }
+    });
+}
+
+struct Panel<'a> {
+    card: Card<'a>,
+    stamp: Stamp,
+    session: &'a ndms_session::ProjectSession,
+    params: &'a [Parameter],
+    info: &'static [ParameterInfo],
+    commands: &'a mut Vec<Command>,
+    request: Option<Request>,
+    rate: f64,
+    scope: &'a [f32],
+    observer: Option<&'a EffectObserver>,
+    lfo: Option<ndms_effects::LfoReadback>,
+}
+
+struct Plot {
+    rect: Rect,
+    gesture: Option<Gesture>,
+}
+
+#[derive(Clone, Copy)]
+struct Gesture {
+    start: Pos2,
+    at: Pos2,
+    commit: bool,
+    reset: bool,
+}
+
+impl Panel<'_> {
+    fn export_wave(&mut self, name: &'static str, audio: ndms_media::Audio) {
+        self.request = Some(Request::ExportWave(name, audio));
+    }
+
+    fn export_wave_prepared(&mut self, name: &'static str, prepare: PrepareWave) {
+        self.request = Some(Request::ExportWavePrepared(name, prepare));
+    }
+
+    fn export_mono_wave(&mut self, name: &'static str, rate: u32, samples: Vec<f32>) {
+        self.request = Some(Request::ExportMono(name, rate, samples));
+    }
+
+    fn device_action(&mut self, id: u32, index: i32, value: f32) {
+        self.request = Some(Request::DeviceAction(ndms_effects::DeviceAction {
+            id,
+            index,
+            value,
+        }));
+    }
+
+    fn load_ir(&mut self, path: Option<std::path::PathBuf>) {
+        self.request = Some(Request::LoadIr(path));
+    }
+
+    fn parameter(&self, index: usize) -> Option<&Parameter> {
+        self.params
+            .binary_search_by_key(&index, |p| p.index)
+            .ok()
+            .map(|i| &self.params[i])
+    }
+
+    fn value(&self, index: usize) -> f64 {
+        let Some(info) = self.info.get(index) else {
+            return 0.0;
+        };
+        self.parameter(index)
+            .map(Parameter::value)
+            .or_else(|| self.card.value["params"][index].as_f64())
+            .filter(|x| x.is_finite())
+            .unwrap_or_else(|| f64::from(info.default))
+            .clamp(info.minimum.into(), info.maximum.into())
+    }
+
+    fn preview_bpm(&self) -> f64 {
+        self.session
+            .playback_tempo()
+            .map_or(120.0, |tempo| tempo.bpm_at(0.0))
+    }
+
+    fn set(&mut self, index: usize, value: f64) {
+        let Some(info) = self.info.get(index) else {
+            return;
+        };
+        let current = self.value(index);
+        if !current.is_finite() || !value.is_finite() || info.minimum >= info.maximum {
+            return;
+        }
+        let value = value.clamp(info.minimum.into(), info.maximum.into());
+        if value as f32 != current as f32 {
+            self.commands.push(Command::SetDeviceParameter {
+                device: self.card.id,
+                index,
+                value,
+            });
+        }
+    }
+
+    // Keep the preview local during a drag. All released values share one undo step.
+    fn edit(&mut self, gesture: Gesture, index: usize, next: f64) -> f64 {
+        let Some(info) = self.info.get(index) else {
+            return self.value(index);
+        };
+        let value = if gesture.reset {
+            f64::from(info.default)
+        } else if next.is_finite() {
+            next.clamp(info.minimum.into(), info.maximum.into())
+        } else {
+            return self.value(index);
+        };
+        if gesture.commit {
+            self.set(index, value);
+        }
+        value
+    }
+
+    fn plot(&self, ui: &mut Ui, height: f32, label: &str) -> Option<Plot> {
+        let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), height));
+        let response = ui.interact(rect, ui.id().with(label), Sense::click_and_drag());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Other, ui.is_enabled(), label)
+        });
+        let capture = response.id.with("capture");
+        let primary = egui::PointerButton::Primary;
+        if (response.is_pointer_button_down_on() || response.clicked_by(primary))
+            && let Some(at) = ui.input(|i| {
+                i.events.iter().find_map(|event| match event {
+                    egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed: true,
+                        ..
+                    } if *button == primary && rect.contains(*pos) => Some(*pos),
+                    _ => None,
+                })
+            })
+        {
+            ui.data_mut(|d| d.insert_temp(capture, (self.stamp, at)));
+        }
+        let commit = response.drag_stopped_by(primary) || response.clicked_by(primary);
+        let gesture = ui
+            .data(|d| d.get_temp::<(Stamp, Pos2)>(capture))
+            .filter(|(stamp, _)| *stamp == self.stamp && (response.dragged_by(primary) || commit))
+            .and_then(|(_, start)| {
+                Some(Gesture {
+                    start,
+                    at: response.interact_pointer_pos()?,
+                    commit,
+                    reset: response.double_clicked_by(primary)
+                        || (response.clicked_by(primary) && ui.input(|i| i.modifiers.alt)),
+                })
+            });
+        if response.drag_stopped() || response.clicked() {
+            ui.data_mut(|d| d.remove::<(Stamp, Pos2)>(capture));
+        }
+        if !ui.is_rect_visible(rect) || rect.width() < 16.0 {
+            return None;
+        }
+        response
+            .on_hover_cursor(egui::CursorIcon::Crosshair)
+            .on_hover_text(label);
+        ui.painter()
+            .rect(rect, 3, WELL, Stroke::new(1.0, LINE), StrokeKind::Inside);
+        Some(Plot { rect, gesture })
+    }
+}
+
+fn frequency(fraction: f64) -> f64 {
+    20.0 * 1000.0_f64.powf(fraction.clamp(0.0, 1.0))
+}
+
+fn fraction(hz: f64) -> f64 {
+    (hz.clamp(20.0, 20_000.0) / 20.0).log10() / 3.0
+}
+
+fn tabs(ui: &mut Ui, labels: &[&str]) -> usize {
+    let id = ui.id().with("graph-tabs");
+    let mut active = ui
+        .data(|data| data.get_temp::<usize>(id))
+        .unwrap_or_default();
+    ui.horizontal_wrapped(|ui| {
+        for (i, label) in labels.iter().enumerate() {
+            ui.selectable_value(&mut active, i, *label);
+        }
+    });
+    ui.data_mut(|data| data.insert_temp(id, active));
+    active
+}

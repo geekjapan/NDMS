@@ -545,6 +545,16 @@ impl MidiChain {
         }
         self.clock = previous.clock;
         std::mem::swap(&mut next.effect, &mut old.effect);
+        if let (Effect::Random(next), Effect::Random(prepared)) =
+            (&mut next.effect, &mut old.effect)
+        {
+            next.continue_observation(prepared);
+        }
+        next.restart_pending |= std::mem::take(&mut old.restart_pending);
+        if let Some(observer) = &old.observer {
+            next.restart_pending |= observer.take_restart();
+        }
+        next.publish();
         if let (Some(next), Some(old)) = (&mut self.held, &previous.held) {
             // Adjacent moves may share an input/output boundary. Copy within fixed capacity.
             for (target, source) in [(slot + 1, old_slot + 1), (0, old_slot)]

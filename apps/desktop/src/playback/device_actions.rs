@@ -79,6 +79,43 @@ impl Playback {
         let target = action
             .target(session)
             .map_err(|_| HostRequestError::Unavailable)?;
+        self.queue_action_target(session, target)
+    }
+
+    pub(crate) fn submit_card_action(
+        &mut self,
+        session: &ProjectSession,
+        track: usize,
+        slot: usize,
+        kind: u32,
+        action: ndms_effects::DeviceAction,
+    ) -> Result<SessionRequestId, &'static str> {
+        if !ndms_effects::accepts_live_action(kind, action) {
+            return Err("This device does not support the selected action.");
+        }
+        let target = DeviceActionTarget::Audio {
+            track: Some(track),
+            slot,
+            kind,
+            action,
+        };
+        let id = self
+            .queue_action_target(session, target)
+            .map_err(|_| "The audio graph is not ready. Try again when it is running.")?;
+        self.studio_requests
+            .insert(id, (kind == 15).then_some(super::StudioRequest::Strata));
+        Ok(id)
+    }
+
+    pub(crate) fn card_action_pending(&self, id: SessionRequestId) -> bool {
+        self.studio_requests.contains_key(&id)
+    }
+
+    fn queue_action_target(
+        &mut self,
+        session: &ProjectSession,
+        target: DeviceActionTarget,
+    ) -> Result<SessionRequestId, HostRequestError> {
         let target_graph = stamp(session);
         let control = self
             .output

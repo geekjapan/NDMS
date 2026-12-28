@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ndms_effects::{Effect, ProcessContext};
+use ndms_project::ProjectDocument;
+use ndms_session::{
+    Command, DeviceId, DeviceKind, ProjectSession, SessionError, StrataLayerEdit, StrataStateInfo,
+};
+use serde_json::json;
+
+fn session() -> (ProjectSession, DeviceId, DeviceId) {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "tracks": [{
+                "type": 0, "name": "Loops",
+                "devices": [
+                    {"builtinKind": 15, "params": [90, 0, 1, 0, 0, 0, 0, 0], "bypassed": false},
+                    {"builtinKind": 0, "bypassed": true}
+                ]
+            }]
+        }))
+        .unwrap();
+    let session = ProjectSession::new(document);
+    let track = session.track_id(0).unwrap();
+    let strata = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let other = session.device_id(track, DeviceKind::Audio, 1).unwrap();
+    (session, strata, other)
+}
+
+fn captured() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for word in [1, 48_000, 2, 1, 2_i32] {
+        bytes.extend(word.to_le_bytes());
+    }
+    for gain in [-30_f32, 0.0] {
+        bytes.extend(gain.to_le_bytes());
+        bytes.extend([0; 8]);
+    }
+    for value in [0.25_f32, 0.0, -0.25, 0.75, 0.0, 0.125, 0.5, -0.5] {
+        bytes.extend(value.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn captured_state_and_layer_edits_survive_save_reopen_undo_and_redo() {
+    let (mut session, device, _) = session();
+    let original = captured();
+    let empty = session.stamp();
+    let recorded = session
+        .set_strata_state(empty, device, Some(&original))
+        .unwrap();
+    assert_ne!(recorded, empty);
+    assert!(session.document().sample_files().next().is_none());
+    assert_eq!(
+        session
+            .set_strata_state(recorded, device, Some(&original))
+            .unwrap(),
+        recorded
+    );
+    assert_eq!(
+        session.strata_state(device).unwrap().as_deref(),
+        Some(original.as_slice())
+    );
+
+    // The chain position changes while the first effect's identity stays the same.
+    let moved = session
+        .apply(recorded, &[Command::MoveDevice { device, index: 1 }])
+        .unwrap();
+    let muted = session
+        .set_strata_layer(moved, device, 0, StrataLayerEdit::Muted(true))
+        .unwrap();
+    assert_eq!(
+        session
+            .set_strata_layer(muted, device, 0, StrataLayerEdit::Muted(true))
+            .unwrap(),
+        muted
+    );
+    session
+        .set_strata_layer(muted, device, 1, StrataLayerEdit::GainDb(12.0))
+        .unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["devices"][1]["params"],
+        json!([90, 0, 1, 0, 0, 0, 0, 0])
+    );
+
+    let mut expected = original.clone();
+    expected[24..28].copy_from_slice(&1_i32.to_le_bytes());
+    expected[32..36].copy_from_slice(&12.0_f32.to_le_bytes());
+    assert_eq!(session.strata_state(device).unwrap().unwrap(), expected);
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("loop.nota");
+    let saved = ndms_storage::save_as(session.document(), &path).unwrap();
+    session.mark_saved_as(saved).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let track = reopened.track_id(0).unwrap();
+    let reopened_device = reopened.device_id(track, DeviceKind::Audio, 1).unwrap();
+    let bytes = reopened.strata_state(reopened_device).unwrap().unwrap();
+    assert_eq!(bytes, expected);
+    let info = StrataStateInfo::read(&mut bytes.as_slice(), bytes.len() as u64).unwrap();
+    assert_eq!((info.sample_rate, info.frames, info.bars), (48_000, 2, 1));
+    assert_eq!(info.layer_pcm_offset(0), Some(44));
+    assert_eq!(info.layer_pcm_offset(1), Some(60));
+    assert_eq!(info.layer_pcm_offset(2), None);
+    assert_eq!(info.layers[0].gain_db, -30.0);
+    assert!(info.layers[0].muted);
+    assert_eq!(info.layers[1].gain_db, 12.0);
+    assert!(!info.layers[1].muted);
+
+    let node = &reopened.document().manifest()["tracks"][0]["devices"][1];
+    let mut effect = Effect::prepare_with_state(node, Some(&bytes), 32, 2).unwrap();
+    assert!(effect.device_action(2, 0, 0.0));
+    let mut audio = [[0.0; 2]; 2];
+    effect.process(
+        &mut audio,
+        ProcessContext {
+            start_frame: 0,
+            beat: 0.0,
+            bpm: 120.0,
+            playing: true,
+            beats_per_bar: 4.0,
+            sidechain: None,
+        },
+    );
+    let expected_mix = [[0.0, 0.497_634], [1.990_536, -1.990_536]];
+    for (actual, expected) in audio
+        .into_iter()
+        .flatten()
+        .zip(expected_mix.into_iter().flatten())
+    {
+        assert!((actual - expected).abs() < 0.000_001);
+    }
+
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(
+        &session.strata_state(device).unwrap().unwrap()[32..36],
+        &original[32..36]
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.strata_state(device).unwrap().unwrap(), original);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.strata_state(device).unwrap().unwrap(), original);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.strata_state(device).unwrap(), None);
+    for _ in 0..4 {
+        session.redo(session.stamp()).unwrap();
+    }
+    assert_eq!(session.strata_state(device).unwrap().unwrap(), expected);
+
+    let cleared = session
+        .set_strata_state(session.stamp(), device, None)
+        .unwrap();
+    assert_eq!(session.strata_state(device).unwrap(), None);
+    assert_eq!(
+        session.set_strata_state(cleared, device, None).unwrap(),
+        cleared
+    );
+    session.undo(cleared).unwrap();
+    assert_eq!(session.strata_state(device).unwrap().unwrap(), expected);
+}
+
+#[test]
+fn invalid_or_stale_edits_leave_state_and_undo_untouched() {
+    let (mut session, device, other) = session();
+    let original = captured();
+    let empty = session.stamp();
+    let current = session
+        .set_strata_state(empty, device, Some(&original))
+        .unwrap();
+    let invalid_words = [
+        (0, 2_i32),
+        (4, 384_001),
+        (8, -1),
+        (12, 0),
+        (16, 9),
+        (20, f32::NAN.to_bits() as i32),
+        (24, 2),
+        (28, 3),
+        (44, f32::INFINITY.to_bits() as i32),
+    ];
+    for (index, word) in invalid_words {
+        let mut bytes = original.clone();
+        bytes[index..index + 4].copy_from_slice(&word.to_le_bytes());
+        assert!(
+            session
+                .set_strata_state(current, device, Some(&bytes))
+                .is_err()
+        );
+    }
+    let mut too_long = Vec::new();
+    for word in [1, 1, 25, 1, 1_i32] {
+        too_long.extend(word.to_le_bytes());
+    }
+    too_long.resize(20 + 12 + 25 * 8, 0);
+    assert!(
+        session
+            .set_strata_state(current, device, Some(&too_long))
+            .is_err()
+    );
+    assert!(
+        session
+            .set_strata_state(current, device, Some(&original[..75]))
+            .is_err()
+    );
+    assert!(
+        session
+            .set_strata_state(current, other, Some(&original))
+            .is_err()
+    );
+    assert!(session.strata_state(other).is_err());
+    for edit in [
+        StrataLayerEdit::GainDb(f32::NAN),
+        StrataLayerEdit::GainDb(13.0),
+    ] {
+        assert!(session.set_strata_layer(current, device, 0, edit).is_err());
+    }
+    assert!(
+        session
+            .set_strata_layer(current, device, 2, StrataLayerEdit::Muted(true))
+            .is_err()
+    );
+    assert!(matches!(
+        session.set_strata_state(empty, device, None),
+        Err(SessionError::Stale { .. })
+    ));
+    assert!(matches!(
+        session.set_strata_layer(empty, device, 0, StrataLayerEdit::GainDb(0.0)),
+        Err(SessionError::Stale { .. })
+    ));
+    assert_eq!(session.stamp(), current);
+    assert_eq!(session.strata_state(device).unwrap().unwrap(), original);
+    session.undo(current).unwrap();
+    assert_eq!(session.strata_state(device).unwrap(), None);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn fractional_source_rate_and_a_saved_partial_take_remain_readable() {
+    let (mut session, device, _) = session();
+    let mut bytes = Vec::new();
+    for word in [1, 1, 24, 1, 1, 0, 0, 2_i32] {
+        bytes.extend(word.to_le_bytes());
+    }
+    bytes.resize(20 + 12 + 24 * 8, 0);
+    let stored = session
+        .set_strata_state(session.stamp(), device, Some(&bytes))
+        .unwrap();
+    let info = StrataStateInfo::read(&mut bytes.as_slice(), bytes.len() as u64).unwrap();
+    assert!(info.layers[0].recording);
+    assert!(
+        session
+            .set_strata_layer(stored, device, 0, StrataLayerEdit::Muted(true))
+            .is_err()
+    );
+    assert_eq!(session.stamp(), stored);
+    assert_eq!(session.strata_state(device).unwrap().unwrap(), bytes);
+}

@@ -4,12 +4,20 @@
 
 use std::f64::consts::TAU;
 
+use ndms_effects::DeviceAction;
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
 use serde_json::Value;
 
 use crate::dsp::{Key, Stage, Sustain, exp_map, pitch_ratio, rate, sin_phase_fast, steps};
 use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
+
+mod observation;
+
+use observation::{Generated, HISTORY};
+pub use observation::{
+    PENDULUM_RESET_PHASE, PENDULUM_SCOPE_VALUES, PendulumBall, PendulumSnapshot, PendulumWall,
+};
 
 const BALLS: usize = 6;
 const HELD: usize = 16;
@@ -175,18 +183,18 @@ struct Voice {
 struct Ball {
     phase: f64,
     last_degree: Option<usize>,
+    pitch: Option<i32>,
 }
 
-pub(crate) struct Pendulum {
-    rate: f64,
-    spb: f64,
+#[derive(Default)]
+struct Controls {
     ball_count: usize,
     rate_multiplier: f64,
-    sync_beats: Option<f64>,
+    sync: bool,
+    sync_beats: f64,
     free_seconds: f64,
     motion: usize,
     grid_beats: f64,
-    grid_elapsed: f64,
     descending: bool,
     spread: f64,
     gate_frames: u64,
@@ -205,7 +213,18 @@ pub(crate) struct Pendulum {
     restart: bool,
     scale: u16,
     root: i32,
+}
+
+pub(crate) struct Pendulum {
+    rate: f64,
+    spb: f64,
+    controls: Controls,
     reset_pending: bool,
+    reset_high: bool,
+    grid_elapsed: f64,
+    beat: f64,
+    history: [Option<Generated>; HISTORY],
+    last_pitch: Option<i32>,
     balls: [Ball; BALLS],
     voices: [Voice; VOICES],
     held: [u8; HELD],
@@ -226,65 +245,16 @@ impl Pendulum {
         if let Some(bytes) = state {
             decode_params(bytes, &mut params, true)?;
         }
-        let [
-            balls,
-            speed,
-            sync,
-            division,
-            free_rate,
-            motion,
-            quantize,
-            sort,
-            spread,
-            note_len,
-            tone,
-            attack,
-            release,
-            detune,
-            volume,
-            wave,
-            bright,
-            fm,
-            decay,
-            pan,
-            humanize,
-            hold,
-            first_note,
-            root,
-            scale,
-            reset,
-        ] = params;
-        let cents = f64::from(detune) * 14.0;
-        let scale_masks = [0x0FFF, 2741, 1453, 1709, 1717, 1193];
-        Ok(Self {
+        let mut pendulum = Self {
             rate: sample_rate,
             spb: 22050.0,
-            ball_count: 2 + steps(balls, 4.0),
-            rate_multiplier: (f64::from(speed) - 0.5) * 4.0,
-            sync_beats: (sync >= 0.5).then_some(DIVISION[steps(division, 4.0)]),
-            free_seconds: exp_map(free_rate, 0.1, 4.0),
-            motion: steps(motion, 3.0),
-            grid_beats: [0.0, 0.25, 0.5][steps(quantize, 2.0)],
+            controls: Controls::default(),
+            reset_pending: false,
+            reset_high: false,
             grid_elapsed: 0.0,
-            descending: sort >= 0.5,
-            spread: f64::from(spread),
-            gate_frames: ((exp_map(note_len, 0.05, 1.5) * sample_rate) as u64).max(1),
-            filter: 1.0 - (-TAU * exp_map(tone, 300.0, 12000.0) / sample_rate).exp(),
-            attack: rate(attack, 0.001, 1.0, sample_rate),
-            decay: ((1.0 - SUSTAIN) / (exp_map(decay, 0.01, 2.0) * sample_rate)) as f32,
-            release: rate(release, 0.02, 3.0, sample_rate),
-            detune: [(cents / 1200.0).exp2(), (-cents / 1200.0).exp2()],
-            volume: volume * 0.22,
-            wave: steps(wave, 4.0),
-            brightness: 0.3 + f64::from(bright),
-            fm: f64::from(fm) * 2.5,
-            pan: f64::from(pan),
-            humanize: f64::from(humanize),
-            latch: hold >= 0.5,
-            restart: first_note >= 0.5,
-            scale: scale_masks[steps(scale, 5.0)],
-            root: steps(root, 11.0) as i32,
-            reset_pending: reset >= 0.5,
+            beat: 0.0,
+            history: [None; HISTORY],
+            last_pitch: None,
             balls: initial_balls(),
             voices: [Voice::default(); VOICES],
             held: [0; HELD],
@@ -292,18 +262,78 @@ impl Pendulum {
             physical_count: 0,
             sustain: Sustain::default(),
             rng: SEED,
-        })
+        };
+        for (index, value) in params.into_iter().enumerate() {
+            pendulum.set_parameter(index, value);
+        }
+        Ok(pendulum)
+    }
+
+    fn set_parameter(&mut self, index: usize, value: f32) {
+        let controls = &mut self.controls;
+        let normalized = f64::from(value);
+        let on = value >= 0.5;
+        match index {
+            0 => controls.ball_count = 2 + steps(value, 4.0),
+            1 => controls.rate_multiplier = (normalized - 0.5) * 4.0,
+            2 => controls.sync = on,
+            3 => controls.sync_beats = DIVISION[steps(value, 4.0)],
+            4 => controls.free_seconds = exp_map(value, 0.1, 4.0),
+            5 => controls.motion = steps(value, 3.0),
+            6 => controls.grid_beats = [0.0, 0.25, 0.5][steps(value, 2.0)],
+            7 => controls.descending = on,
+            8 => controls.spread = normalized,
+            9 => controls.gate_frames = ((exp_map(value, 0.05, 1.5) * self.rate) as u64).max(1),
+            10 => controls.filter = 1.0 - (-TAU * exp_map(value, 300.0, 12000.0) / self.rate).exp(),
+            11 => controls.attack = rate(value, 0.001, 1.0, self.rate),
+            12 => controls.release = rate(value, 0.02, 3.0, self.rate),
+            13 => {
+                let cents = normalized * 14.0;
+                controls.detune = [(cents / 1200.0).exp2(), (-cents / 1200.0).exp2()];
+            }
+            14 => controls.volume = value * 0.22,
+            15 => controls.wave = steps(value, 4.0),
+            16 => controls.brightness = 0.3 + normalized,
+            17 => controls.fm = normalized * 2.5,
+            18 => {
+                controls.decay = ((1.0 - SUSTAIN) / (exp_map(value, 0.01, 2.0) * self.rate)) as f32
+            }
+            19 => controls.pan = normalized,
+            20 => controls.humanize = normalized,
+            21 => controls.latch = on,
+            22 => controls.restart = on,
+            23 => controls.root = steps(value, 11.0) as i32,
+            24 => controls.scale = [0x0FFF, 2741, 1453, 1709, 1717, 1193][steps(value, 5.0)],
+            25 => {
+                self.reset_pending |= on && !self.reset_high;
+                self.reset_high = on;
+            }
+            _ => {}
+        }
+    }
+
+    fn cycle_frames(&self) -> f64 {
+        if self.controls.sync {
+            self.controls.sync_beats * self.spb
+        } else {
+            self.controls.free_seconds * self.rate
+        }
+        .max(64.0)
+    }
+
+    fn ball_spread(&self, index: usize) -> f64 {
+        1.0 + self.controls.spread * index as f64 * 0.37
     }
 
     fn note_on(&mut self, pitch: u8) {
-        if self.latch && self.physical_count == 0 {
+        if self.controls.latch && self.physical_count == 0 {
             self.held_count = 0;
         }
         self.physical_count = self.physical_count.saturating_add(1);
         if self.held[..self.held_count].contains(&pitch) {
             return;
         }
-        if self.held_count == 0 && self.restart {
+        if self.held_count == 0 && self.controls.restart {
             self.balls = initial_balls();
         }
         if self.held_count < HELD {
@@ -315,7 +345,7 @@ impl Pendulum {
 
     fn note_off(&mut self, pitch: u8) {
         self.physical_count = self.physical_count.saturating_sub(1);
-        if self.latch {
+        if self.controls.latch {
             return;
         }
         if let Ok(index) = self.held[..self.held_count].binary_search(&pitch) {
@@ -325,13 +355,14 @@ impl Pendulum {
         if self.held_count == 0 {
             for ball in &mut self.balls {
                 ball.last_degree = None;
+                ball.pitch = None;
             }
         }
     }
 
     fn trigger(&mut self, pitch: i32, pan: f32) {
-        let jitter = 1.0 + (self.humanize * 0.4 * random_bipolar(&mut self.rng)) as f32;
-        let pitch_jitter = 1.0 + self.humanize * 0.012 * random_bipolar(&mut self.rng);
+        let jitter = 1.0 + (self.controls.humanize * 0.4 * random_bipolar(&mut self.rng)) as f32;
+        let pitch_jitter = 1.0 + self.controls.humanize * 0.012 * random_bipolar(&mut self.rng);
         let index = self
             .voices
             .iter()
@@ -349,10 +380,11 @@ impl Pendulum {
         self.voices[index] = Voice {
             phase: [0.0, 0.5],
             increment: self
+                .controls
                 .detune
                 .map(|detune| frequency * detune * pitch_jitter / self.rate),
             mod_increment: frequency * 2.0 / self.rate,
-            gate: self.gate_frames,
+            gate: self.controls.gate_frames,
             stage: Stage::Attack,
             pan: [sin_phase_fast(pan + 0.25), sin_phase_fast(pan)],
             level: jitter.clamp(0.2, 1.6),
@@ -367,11 +399,44 @@ impl Pendulum {
         self.sustain = Sustain::default();
         for ball in &mut self.balls {
             ball.last_degree = None;
+            ball.pitch = None;
         }
     }
 }
 
+pub(super) fn supports_live_parameter(index: usize) -> bool {
+    index < PARAMETERS.len()
+}
+
 impl VoiceEngine for Pendulum {
+    fn set_live_parameter(&mut self, index: usize, value: f32) {
+        self.set_parameter(index, value);
+    }
+
+    fn set_automated_parameter(&mut self, index: usize, value: f32) {
+        self.set_parameter(index, value);
+    }
+
+    fn action_filter(&self) -> Option<fn(u32, i32) -> bool> {
+        Some(|id, index| id == PENDULUM_RESET_PHASE as u32 && index == 0)
+    }
+
+    fn apply_action(&mut self, _action: DeviceAction) {
+        self.reset_pending = true;
+    }
+
+    fn needs_stopped_idle_render(&self) -> bool {
+        true
+    }
+
+    fn synth_scope(&self) -> Option<crate::SynthScope> {
+        Some(crate::SynthScope::Pendulum)
+    }
+
+    fn pendulum_scope(&self) -> [f32; PENDULUM_SCOPE_VALUES] {
+        self.scope_values()
+    }
+
     fn active_voices(&self) -> Option<usize> {
         Some(
             self.voices
@@ -396,7 +461,7 @@ impl VoiceEngine for Pendulum {
             }
             | MidiEventKind::NoteOff { note_id, pitch, .. } => {
                 let key = key(note_id, pitch);
-                if self.latch || !self.sustain.defer(key) {
+                if self.controls.latch || !self.sustain.defer(key) {
                     self.note_off(pitch);
                 }
             }
@@ -428,15 +493,12 @@ impl VoiceEngine for Pendulum {
         if std::mem::take(&mut self.reset_pending) {
             self.balls = initial_balls();
         }
-        let cycle = self
-            .sync_beats
-            .map_or(self.free_seconds * self.rate, |beats| beats * self.spb)
-            .max(64.0);
-        let base_rate = self.rate_multiplier / cycle;
-        let increments: [f64; BALLS] =
-            std::array::from_fn(|i| base_rate * (1.0 + self.spread * i as f64 * 0.37));
-        let grid_frames = self.grid_beats * self.spb;
-        for frame in output {
+        let base_rate = self.controls.rate_multiplier / self.cycle_frames();
+        let increments: [f64; BALLS] = std::array::from_fn(|i| base_rate * self.ball_spread(i));
+        let grid_frames = self.controls.grid_beats * self.spb;
+        let beats_per_sample = self.spb.recip();
+        let end_beat = self.beat + output.len() as f64 * beats_per_sample;
+        for (offset, frame) in output.iter_mut().enumerate() {
             let evaluate = if grid_frames > 0.0 {
                 self.grid_elapsed += 1.0;
                 if self.grid_elapsed >= grid_frames {
@@ -448,22 +510,30 @@ impl VoiceEngine for Pendulum {
             } else {
                 true
             };
-            for (i, increment) in increments[..self.ball_count].iter().enumerate() {
+            for (i, increment) in increments[..self.controls.ball_count].iter().enumerate() {
                 let ball = &mut self.balls[i];
                 ball.phase += increment;
                 ball.phase -= ball.phase.floor();
                 if evaluate && self.held_count != 0 {
-                    let pos = position(ball.phase, self.motion);
+                    let pos = position(ball.phase, self.controls.motion);
                     let degree = ((pos * self.held_count as f64) as usize).min(self.held_count - 1);
                     if ball.last_degree != Some(degree) {
                         ball.last_degree = Some(degree);
-                        let index = if self.descending {
+                        let index = if self.controls.descending {
                             self.held_count - 1 - degree
                         } else {
                             degree
                         };
-                        let pitch = scale_pitch(i32::from(self.held[index]), self.root, self.scale);
-                        let pan = ((pos - 0.5) * 2.0 * self.pan).clamp(-1.0, 1.0);
+                        let pitch = scale_pitch(
+                            i32::from(self.held[index]),
+                            self.controls.root,
+                            self.controls.scale,
+                        );
+                        let pan = ((pos - 0.5) * 2.0 * self.controls.pan).clamp(-1.0, 1.0);
+                        ball.pitch = Some(pitch);
+                        self.last_pitch = Some(pitch);
+                        let beat = self.beat + (offset + 1) as f64 * beats_per_sample;
+                        Generated::record(&mut self.history, beat, pitch);
                         self.trigger(pitch, pan as f32);
                     }
                 }
@@ -478,14 +548,14 @@ impl VoiceEngine for Pendulum {
                     voice.gate -= 1;
                     match voice.stage {
                         Stage::Attack => {
-                            voice.envelope += self.attack;
+                            voice.envelope += self.controls.attack;
                             if voice.envelope >= 1.0 {
                                 voice.envelope = 1.0;
                                 voice.stage = Stage::Decay;
                             }
                         }
                         Stage::Decay => {
-                            voice.envelope -= self.decay;
+                            voice.envelope -= self.controls.decay;
                             if f64::from(voice.envelope) <= SUSTAIN {
                                 voice.envelope = SUSTAIN as f32;
                                 voice.stage = Stage::Sustain;
@@ -497,14 +567,14 @@ impl VoiceEngine for Pendulum {
                         voice.stage = Stage::Release;
                     }
                 } else {
-                    voice.envelope -= self.release;
+                    voice.envelope -= self.controls.release;
                     if voice.envelope <= 0.0 {
                         voice.stage = Stage::Off;
                         continue;
                     }
                 }
-                let fm = if self.fm > 0.0 {
-                    self.fm * (TAU * voice.mod_phase).sin()
+                let fm = if self.controls.fm > 0.0 {
+                    self.controls.fm * (TAU * voice.mod_phase).sin()
                 } else {
                     0.0
                 };
@@ -512,33 +582,54 @@ impl VoiceEngine for Pendulum {
                 voice.mod_phase = phase - phase.floor();
                 let gain = voice.envelope * voice.envelope * voice.level;
                 for (channel, sum) in sum.iter_mut().enumerate() {
-                    let sample = oscillator(self.wave, voice.phase[channel] + fm, self.brightness);
+                    let sample = oscillator(
+                        self.controls.wave,
+                        voice.phase[channel] + fm,
+                        self.controls.brightness,
+                    );
                     let phase = voice.phase[channel] + voice.increment[channel];
                     voice.phase[channel] = phase - phase.floor();
-                    voice.filter[channel] += self.filter * (sample - voice.filter[channel]);
+                    voice.filter[channel] +=
+                        self.controls.filter * (sample - voice.filter[channel]);
                     *sum += voice.filter[channel] as f32 * gain * voice.pan[channel];
                 }
             }
-            frame[0] += sum[0] * self.volume;
-            frame[1] += sum[1] * self.volume;
+            frame[0] += sum[0] * self.controls.volume;
+            frame[1] += sum[1] * self.controls.volume;
         }
+        self.beat = end_beat;
     }
 
     fn release_for_playback_seek(&mut self) {
         self.stop();
+        self.history.fill(None);
+        self.last_pitch = None;
     }
 
     fn reset(&mut self) {
-        self.stop();
+        self.release_for_playback_seek();
+        self.beat = 0.0;
         self.balls = initial_balls();
         self.grid_elapsed = 0.0;
         self.rng = SEED;
     }
 
     fn tail_frames(&self) -> u64 {
-        let minimum_step = f64::from(self.release) - f64::from(f32::EPSILON) * 0.25;
-        self.gate_frames
+        let minimum_step = f64::from(self.controls.release) - f64::from(f32::EPSILON) * 0.25;
+        self.controls
+            .gate_frames
             .saturating_add(((1.0 / minimum_step.max(0.0)).ceil() as u64).saturating_add(1))
+    }
+
+    fn set_transport(&mut self, beat: f64, samples_per_beat: f64, playing: bool) {
+        self.set_samples_per_beat(samples_per_beat);
+        if playing && beat.is_finite() {
+            if beat < self.beat - 2.0 / self.spb {
+                self.history.fill(None);
+                self.last_pitch = None;
+            }
+            self.beat = beat;
+        }
     }
 
     fn set_samples_per_beat(&mut self, samples_per_beat: f64) {
@@ -552,6 +643,7 @@ fn initial_balls() -> [Ball; BALLS] {
     std::array::from_fn(|i| Ball {
         phase: i as f64 / BALLS as f64,
         last_degree: None,
+        pitch: None,
     })
 }
 

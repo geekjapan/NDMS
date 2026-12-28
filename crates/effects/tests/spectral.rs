@@ -137,6 +137,16 @@ fn strata_plays_native_layers_and_records_overdub_without_heap_ops() {
         |state| Effect::prepare_with_state(&json!({"builtinKind":15}), Some(state), 48_000, 64);
     assert!(effect(&state[..state.len() - 1]).is_err());
     let mut effect = effect(&state).unwrap();
+    let observer = effect.enable_observation().unwrap();
+    assert_eq!(
+        observer.read_strata_layer(0),
+        Some((48_000, saved.to_vec()))
+    );
+    assert!(observer.read_strata_loop(state.len() - 1).is_none());
+    assert_eq!(
+        observer.read_strata_loop(state.len()).as_ref(),
+        Some(&state)
+    );
     let mut audio = [[0.0; 2]; 4];
     render(&mut effect, &mut audio, 2, 48_000);
     assert_eq!(audio, [[0.0; 2]; 4]);
@@ -155,6 +165,11 @@ fn strata_plays_native_layers_and_records_overdub_without_heap_ops() {
     render(&mut effect, &mut looped, 2, 48_000);
     assert_eq!(looped, overdub);
     let blob = effect.save_state().unwrap();
+    assert_eq!(observer.read_strata_loop(usize::MAX).as_ref(), Some(&blob));
+    assert_eq!(
+        observer.read_strata_layer(1),
+        Some((48_000, vec![[0.0625; 2]; 4]))
+    );
     let mut restored =
         Effect::prepare_with_state(&json!({"builtinKind":15}), Some(&blob), 48_000, 64).unwrap();
     assert_eq!(restored.save_state().unwrap(), blob);
@@ -643,4 +658,62 @@ fn fusion_spectral_modes_preserve_latency_and_hop_state() {
         assert!(impulse[..latency].iter().all(|sample| *sample == [0.0; 2]));
         assert_eq!(impulse[latency], [0.25, -0.5]);
     }
+}
+
+#[test]
+fn strata_observer_rejects_active_takes_and_aligns_wrapped_partial_overdubs() {
+    let mut effect = processor(15, 1000);
+    effect.set_parameter(3, 0.0);
+    let observer = effect.enable_observation().unwrap();
+    assert!(observer.read_strata_loop(usize::MAX).is_none());
+    assert!(effect.device_action(0, 0, 0.0));
+    let source = [[0.125, -0.25], [0.0, 0.125], [0.0; 2], [0.5; 2]];
+    render(&mut effect, &mut source.clone(), 2, 1000);
+    assert!(observer.read_strata_loop(usize::MAX).is_none());
+    assert!(observer.read_strata_layer(0).is_none());
+    let mut wave = [0.0; 2];
+    assert_eq!(observer.read_layer_wave(0, &mut wave), 2);
+    assert_eq!(wave, [0.1875, 0.5]);
+    assert!(effect.device_action(2, 0, 0.0));
+    render(&mut effect, &mut [[0.0; 2]; 3], 2, 1000);
+    assert_eq!(observer.read_strata_layer(0), Some((1000, source.to_vec())));
+    assert!(effect.device_action(1, 0, 0.0));
+    render(&mut effect, &mut [[0.25, -0.5], [-0.75, 0.0]], 2, 1000);
+    assert!(observer.read_strata_layer(1).is_none());
+    let open = observer.read_strata_loop(usize::MAX).unwrap();
+    assert_eq!(&open[40..44], &2_i32.to_le_bytes());
+    assert!(effect.device_action(3, 0, 0.0));
+    render(&mut effect, &mut [[0.0; 2]], 1, 1000);
+    assert!(effect.device_action(6, 1, 1.0));
+    assert!(effect.device_action(7, 1, -6.0));
+    let expected = vec![[-0.75, 0.0], [0.0; 2], [0.0; 2], [0.25, -0.5]];
+    assert_eq!(
+        observer.read_strata_layer(1),
+        Some((1000, expected.clone()))
+    );
+    let state = observer.read_strata_loop(usize::MAX).unwrap();
+    assert_eq!(&state[32..36], &(-6.0_f32).to_le_bytes());
+    assert_eq!(&state[36..40], &1_i32.to_le_bytes());
+    assert_eq!(
+        &state[76..],
+        expected
+            .into_iter()
+            .flatten()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>()
+    );
+    assert!(effect.device_action(4, 0, 0.0));
+    render(&mut effect, &mut [[0.0; 2]], 1, 1000);
+    assert!(observer.read_strata_layer(1).is_none());
+    assert!(effect.device_action(5, 0, 0.0));
+    render(&mut effect, &mut [[0.0; 2]], 1, 1000);
+    assert_eq!(observer.read_layer_wave(0, &mut wave), 0);
+    assert!(observer.read_strata_loop(usize::MAX).is_none());
+    assert!(effect.device_action(0, 0, 0.0));
+    render(&mut effect, &mut [[0.125; 2]], 1, 1000);
+    effect.reset();
+    assert_eq!(
+        observer.read_strata_layer(0),
+        Some((1000, vec![[0.125; 2]]))
+    );
 }

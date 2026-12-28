@@ -6,16 +6,18 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use eframe::egui::{self, Ui, collapsing_header::CollapsingState};
-use ndms_session::DeviceKind;
+use ndms_instruments::factory_kits::{Kit, factory_kits};
 use ndms_session::preset::{FactoryPreset, factory_catalog};
+use ndms_session::{DeviceKind, ProjectSession, TrackId};
 
 use super::{audition::DevicePreview, library::normalize};
-use crate::{theme, workspace_ui::project_focus};
+use crate::{devices_editor::factory_kits::BrowserKit, theme, workspace_ui::project_focus};
 
 #[derive(Default)]
 pub(super) struct DevicePresets {
     loose: Vec<&'static FactoryPreset>,
     folders: Vec<Folder>,
+    kits: &'static [Kit],
 }
 
 struct Folder {
@@ -61,6 +63,12 @@ pub(super) fn for_device(stage: DeviceKind, kind: i32) -> Option<&'static Device
                 });
             }
         }
+        for kind in [4, 12] {
+            index[stage_index(DeviceKind::Instrument)]
+                .entry(kind)
+                .or_default()
+                .kits = factory_kits();
+        }
         index
     });
     index[stage_index(stage)].get(&kind)
@@ -72,6 +80,7 @@ impl DevicePresets {
             .iter()
             .any(|preset| matches(preset.name(), terms))
             || self.folders.iter().any(|folder| folder.matches(terms))
+            || self.kits.iter().any(|kit| matches(&kit.name, terms))
     }
 
     pub(super) fn device_row(
@@ -105,6 +114,47 @@ impl DevicePresets {
             device_row(ui);
         });
         searching || state.is_open()
+    }
+
+    pub(super) fn show_kits(
+        &self,
+        ui: &mut Ui,
+        terms: &[&str],
+        enabled: bool,
+        session: &ProjectSession,
+        track: Option<TrackId>,
+        rhythm: bool,
+    ) -> usize {
+        if self.kits.is_empty() {
+            return 0;
+        }
+        ui.indent("factory kits", |ui| {
+            let mut rows = 0;
+            for kit in self.kits.iter().filter(|kit| matches(&kit.name, terms)) {
+                let response = ui
+                    .add_enabled_ui(enabled, |ui| {
+                        ui.add_sized(
+                            [ui.available_width().max(0.0), 28.0],
+                            theme::quiet_button(&kit.name)
+                                .sense(egui::Sense::click_and_drag())
+                                .truncate(),
+                        )
+                    })
+                    .inner
+                    .on_hover_text(&kit.blurb);
+                let payload = BrowserKit::new(session.stamp(), kit, rhythm);
+                if enabled && response.drag_started_by(egui::PointerButton::Primary) {
+                    response.dnd_set_drag_payload(payload);
+                }
+                if project_focus(ui, response).clicked() {
+                    let track = track.filter(|_| !ui.input(|input| input.modifiers.alt));
+                    payload.enqueue(ui.ctx(), session, track);
+                }
+                rows += 1;
+            }
+            rows
+        })
+        .inner
     }
 
     pub(super) fn show(

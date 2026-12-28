@@ -4,6 +4,7 @@ use std::borrow::Cow;
 
 use eframe::egui::{self, ComboBox, DragValue, ScrollArea, Ui};
 use ndms_effects::ParameterInfo;
+use ndms_project::ProjectDocument;
 use ndms_session::{AutomationPoint, AutomationTarget, Command, DeviceId, DeviceKind};
 use serde_json::Value;
 
@@ -11,7 +12,7 @@ use super::{Card, array, builtin_kind, midi_kind};
 use crate::{mixer, theme};
 
 pub(super) struct Parameter {
-    index: usize,
+    pub(super) index: usize,
     name: Cow<'static, str>,
     value: f64,
     low: f64,
@@ -219,13 +220,12 @@ pub(super) fn parameters(
             };
 
             let values = match (kind, native) {
+                (1, Some(Ok(values))) => Cow::Borrowed(values.as_slice()),
+                (1, Some(Err(error))) => return Err(error.clone()),
                 (1, _) if value["state"].is_null() => Cow::Owned(
                     ndms_instruments::sampler_parameter_values(&value["sampler"])
                         .map_err(|error| error.to_string())?,
                 ),
-                (1, _) => {
-                    return Err("Editing this instrument's saved parameters is unavailable.".into());
-                }
                 (_, Some(Ok(values))) => Cow::Borrowed(values.as_slice()),
                 (_, Some(Err(error))) => return Err(error.clone()),
                 (_, None) => return Err("Instrument settings are loading.".into()),
@@ -291,11 +291,12 @@ pub(crate) fn learnable_effect_parameters(
 
 /// The lane picker uses the same values and names as the device card.
 pub(crate) fn automation_parameters(
+    document: &ProjectDocument,
     stage: DeviceKind,
     node: &Value,
 ) -> impl Iterator<Item = (usize, String, f64, u16)> {
     let support = match stage {
-        DeviceKind::Audio => audio_automation_support(node).unwrap_or_default(),
+        DeviceKind::Audio => audio_automation_support(document, node).unwrap_or_default(),
         DeviceKind::Midi => builtin_kind(stage, node)
             .and_then(midi_kind)
             .map(|kind| {
@@ -326,11 +327,17 @@ pub(crate) fn automation_parameters(
     })
 }
 
-pub(super) fn automation_support(card: Card<'_>) -> Result<Vec<usize>, String> {
-    audio_automation_support(card.value)
+pub(super) fn automation_support(
+    document: &ProjectDocument,
+    card: Card<'_>,
+) -> Result<Vec<usize>, String> {
+    audio_automation_support(document, card.value)
 }
 
-fn audio_automation_support(node: &Value) -> Result<Vec<usize>, String> {
+fn audio_automation_support(
+    document: &ProjectDocument,
+    node: &Value,
+) -> Result<Vec<usize>, String> {
     let Some(kind) =
         builtin_kind(DeviceKind::Audio, node).and_then(|kind| u32::try_from(kind).ok())
     else {
@@ -339,13 +346,17 @@ fn audio_automation_support(node: &Value) -> Result<Vec<usize>, String> {
     if !ndms_effects::builtin_is_supported(kind) {
         return Ok(Vec::new());
     }
-    if !node["state"].is_null() {
+    let bytes = if node["state"].is_null() {
+        None
+    } else if matches!(kind, 0 | 13) {
+        ndms_session::read_eq_annotation_state(document, node).map_err(|error| error.to_string())?
+    } else {
         return Err("Automation editing is unavailable for this saved effect state.".into());
-    }
+    };
     let mut device = node.clone();
     device["bypassed"] = false.into();
-    let prepared =
-        ndms_effects::Effect::prepare(&device, 48_000, 128).map_err(|error| error.to_string())?;
+    let prepared = ndms_effects::Effect::prepare_with_state(&device, bytes.as_deref(), 48_000, 128)
+        .map_err(|error| error.to_string())?;
     let hidden = ParameterInfo::EDITOR_VIEW | ParameterInfo::DISPLAY_STATE | ParameterInfo::CONFIG;
     Ok(ndms_effects::builtin_parameters(kind)
         .unwrap_or_default()

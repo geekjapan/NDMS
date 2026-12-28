@@ -137,6 +137,12 @@ pub enum RackEdit {
         index: usize,
         value: f64,
     },
+    SetDeviceParameters {
+        chain: usize,
+        kind: DeviceKind,
+        slot: usize,
+        values: Vec<(usize, f32)>,
+    },
     SetMacroCurve {
         index: usize,
         curve: RackMappingCurve,
@@ -323,7 +329,8 @@ pub(crate) fn apply(
         | RackEdit::DuplicateChain { .. }
         | RackEdit::MoveChild { .. }
         | RackEdit::DuplicateChild { .. }
-        | RackEdit::SetDeviceParameter { .. } => {
+        | RackEdit::SetDeviceParameter { .. }
+        | RackEdit::SetDeviceParameters { .. } => {
             rack_edit::apply_operation(rack, &mut batch.manifest, owner, host, edit)?
         }
         RackEdit::SetMacroCurve { .. }

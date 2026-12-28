@@ -276,7 +276,21 @@ fn instrument_rail_search_hides_legacy_devices_and_inserts_volt() {
     );
 
     let output = frame(vec![select_all, Event::Text("volt".into())]);
-    assert!(text_position(&output, "12").is_some());
+    // Volt and its 11 presets, plus Volta beneath each of the two drum instruments.
+    assert!(text_position(&output, "16").is_some());
+    assert_eq!(
+        output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.label() == Some("Volta")
+                && node.supports_action(accesskit::Action::Click))
+            .count(),
+        2
+    );
     let volt = text_position(&output, "Volt").unwrap();
     for _ in 0..2 {
         frame(pointer(volt, egui::PointerButton::Primary, true));

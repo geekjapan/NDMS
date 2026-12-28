@@ -625,11 +625,11 @@ impl SessionGrid {
 
     fn show_down(&self, ui: &mut Ui, tracks: &[&TrackColumn], controls: &mut GridControls<'_>) {
         let track_width = TRACK_WIDTH + controls.cue_room();
-        egui::ScrollArea::horizontal()
+        let scroll = egui::ScrollArea::horizontal()
             .id_salt("session-tracks")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                let header = ui.horizontal(|ui| {
                     ui.add_sized(
                         [SCENE_WIDTH, 28.0],
                         Label::new(theme::strong(
@@ -669,7 +669,11 @@ impl SessionGrid {
                             });
                         }
                     });
+                header.response.rect.right()
             });
+        let mut blank = scroll.inner_rect;
+        blank.min.x = scroll.inner.max(blank.min.x);
+        controls.take_kit_drop(ui, blank, None);
     }
 
     fn show_across(
@@ -682,7 +686,7 @@ impl SessionGrid {
         let language = controls.track_menu.language;
         let track_width = (ui.available_width() * 0.26).clamp(74.0, TRACK_WIDTH);
         let end_width = 98.0 + controls.cue_room();
-        egui::ScrollArea::vertical()
+        let scroll = egui::ScrollArea::vertical()
             .id_salt("session-lanes")
             .animated(false)
             .auto_shrink([false, false])
@@ -801,6 +805,9 @@ impl SessionGrid {
                     });
                 });
             });
+        let mut blank = scroll.inner_rect;
+        blank.min.y += (scroll.content_size.y - scroll.state.offset.y).max(0.0);
+        controls.take_kit_drop(ui, blank, None);
     }
 
     fn show_across_headers(
@@ -1036,6 +1043,15 @@ struct GridControls<'a> {
 }
 
 impl GridControls<'_> {
+    fn take_kit_drop(&mut self, ui: &Ui, rect: egui::Rect, track: Option<TrackId>) {
+        if !self.runtime.session_recording
+            && let Some(drop) =
+                crate::devices_editor::factory_kits::KitDrop::take(ui, rect, self.stamp, track)
+        {
+            self.input.kit_drop = Some(drop);
+        }
+    }
+
     fn scene(&mut self, grid: &SessionGrid, ui: &mut Ui, scene: usize) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = EDIT_GAP;
@@ -1155,6 +1171,12 @@ impl GridControls<'_> {
             if edit.as_ref().is_some_and(Response::clicked) {
                 *self.edit = Some(target);
             }
+            if track.kind == TrackKind::Midi {
+                let rect = edit
+                    .as_ref()
+                    .map_or(launch.rect, |edit| launch.rect.union(edit.rect));
+                self.take_kit_drop(ui, rect, Some(track.id));
+            }
             self.cell_focus(ui, target, &launch, edit.as_ref());
         });
     }
@@ -1216,7 +1238,7 @@ impl GridControls<'_> {
         with_stop: bool,
     ) {
         let revision = (track.kind == TrackKind::Group).then_some(self.stamp.revision);
-        ui.push_id(revision, |ui| {
+        let header = ui.push_id(revision, |ui| {
             ui.scope(|ui| {
                 ui.spacing_mut().item_spacing.x = EDIT_GAP;
                 let width = if with_stop {
@@ -1239,6 +1261,9 @@ impl GridControls<'_> {
                 }
             });
         });
+        if track.kind == TrackKind::Midi {
+            self.take_kit_drop(ui, header.response.rect, Some(track.id));
+        }
     }
 
     fn cue_room(&self) -> f32 {

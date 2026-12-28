@@ -1,0 +1,389 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use eframe::egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape};
+use ndms_engine::Renderer;
+use ndms_media::Audio;
+use ndms_project::ProjectDocument;
+use ndms_realtime::GraphStamp;
+use ndms_session::{DeviceKind, ProjectSession, TrackId};
+use serde_json::json;
+
+use super::*;
+use crate::{
+    Desktop, Workspace,
+    browser::BrowserAudio,
+    devices_editor::{DeviceEditor, EffectRequest, EffectTarget, tests as device_tests},
+};
+
+fn document() -> ProjectDocument {
+    ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "tracks": [{"type": 1, "name": "Cloud", "instrument": {"kind": 10},
+                "midiClips": [{"startBeat": 0, "lengthBeats": 2, "active": true,
+                    "notes": [{"pitch": 54, "start": 0, "length": 1, "velocity": 0.8}]}]
+            }]
+        }))
+        .unwrap()
+}
+
+fn screen(
+    ctx: &Context,
+    editor: &mut DeviceEditor,
+    session: &ProjectSession,
+    width: f32,
+    events: Vec<Event>,
+) -> (egui::FullOutput, Vec<Command>) {
+    let track = session.track_id(0);
+    editor.refresh(session, track);
+    let mut commands = Vec::new();
+    let output = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 1100.0))),
+            events,
+            ..Default::default()
+        },
+        |ctx| {
+            commands.clear();
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let right = ui.max_rect().right();
+                editor.show(ui, session, track, &mut commands);
+                assert!(
+                    ui.min_rect().right() <= right + 1.0,
+                    "{} exceeds {right} at width {width}",
+                    ui.min_rect().right()
+                );
+            });
+        },
+    );
+    (output, commands)
+}
+
+fn pointer(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+fn select(ctx: &Context, editor: &mut DeviceEditor, session: &ProjectSession, width: f32) -> Rect {
+    let (closed, _) = screen(ctx, editor, session, width, vec![]);
+    let at = device_tests::text_position(&closed.shapes, "Grain");
+    screen(
+        ctx,
+        editor,
+        session,
+        width,
+        vec![
+            Event::PointerMoved(at),
+            pointer(at, true),
+            pointer(at, false),
+        ],
+    );
+    plot(&screen(ctx, editor, session, width, vec![]).0)
+}
+
+fn plot(output: &egui::FullOutput) -> Rect {
+    output
+        .shapes
+        .iter()
+        .find_map(|item| match &item.shape {
+            Shape::Rect(rect)
+                if rect.fill == theme::WELL && (rect.rect.height() - 104.0).abs() < 0.1 =>
+            {
+                Some(rect.rect.shrink2(egui::vec2(5.0, 6.0)))
+            }
+            _ => None,
+        })
+        .expect("Grain waveform plot")
+}
+
+fn point(plot: Rect, position: f32) -> Pos2 {
+    Pos2::new(plot.left() + plot.width() * position, plot.center().y)
+}
+
+fn position(session: &ProjectSession) -> f32 {
+    let document = session.document();
+    ndms_instruments::read_parameter_values(
+        document,
+        &document.manifest()["tracks"][0]["instrument"],
+    )
+    .unwrap()[0]
+}
+
+fn rename(session: &mut ProjectSession, track: TrackId) {
+    session
+        .apply_manual(
+            session.stamp(),
+            &[Command::RenameTrack {
+                track,
+                name: "Renamed".into(),
+            }],
+        )
+        .unwrap();
+}
+
+#[test]
+fn grain_position_drag_survives_save_and_undo_and_rejects_stale_release() {
+    let ctx = device_tests::test_context();
+    let mut editor = DeviceEditor::default();
+    let mut session = ProjectSession::new(document());
+    let width = 248.0;
+    let plot = select(&ctx, &mut editor, &session, width);
+    let from = point(plot, 0.14);
+    let to = point(plot, 0.72);
+    let baseline = position(&session);
+    assert!(
+        screen(
+            &ctx,
+            &mut editor,
+            &session,
+            width,
+            vec![Event::PointerMoved(from), pointer(from, true)]
+        )
+        .1
+        .is_empty()
+    );
+    let (preview, commands) = screen(
+        &ctx,
+        &mut editor,
+        &session,
+        width,
+        vec![Event::PointerMoved(to)],
+    );
+    assert!(commands.is_empty());
+    assert!(preview.shapes.iter().any(
+        |item| matches!(&item.shape, Shape::LineSegment { points, stroke }
+        if stroke.color == theme::AMBER && (points[0].x - to.x).abs() < 0.2)
+    ));
+    let (_, edits) = screen(&ctx, &mut editor, &session, width, vec![pointer(to, false)]);
+    assert!(
+        matches!(&edits[..], [Command::SetDeviceParameter { index: 0, value, .. }] if (*value - 0.72).abs() < 1e-5),
+        "{edits:?}"
+    );
+    session.apply_manual(session.stamp(), &edits).unwrap();
+    assert!((position(&session) - 0.72).abs() < 1e-5);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(position(&session), baseline);
+    assert!(!session.can_undo());
+    session.redo(session.stamp()).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Grain.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(position(&reopened), position(&session));
+
+    screen(
+        &ctx,
+        &mut editor,
+        &session,
+        width,
+        vec![Event::PointerMoved(from), pointer(from, true)],
+    );
+    let track = session.track_id(0).unwrap();
+    rename(&mut session, track);
+    screen(
+        &ctx,
+        &mut editor,
+        &session,
+        width,
+        vec![Event::PointerMoved(to)],
+    );
+    let (_, rejected) = screen(&ctx, &mut editor, &session, width, vec![pointer(to, false)]);
+    assert!(rejected.is_empty());
+}
+
+fn drop_sample(ctx: &Context, app: &mut Desktop, plot: Rect, path: &Path) -> EffectTarget {
+    let width = 800.0;
+    let from = Pos2::new(6.0, plot.top());
+    let to = plot.center();
+    let session = &app.workspace.as_ref().unwrap().session;
+    screen(
+        ctx,
+        &mut app.device_editor,
+        session,
+        width,
+        vec![Event::PointerMoved(from), pointer(from, true)],
+    );
+    egui::DragAndDrop::set_payload(ctx, BrowserAudio(path.to_owned()));
+    screen(
+        ctx,
+        &mut app.device_editor,
+        session,
+        width,
+        vec![Event::PointerMoved(to)],
+    );
+    let (_, edits) = screen(
+        ctx,
+        &mut app.device_editor,
+        session,
+        width,
+        vec![pointer(to, false)],
+    );
+    assert!(edits.is_empty());
+    let request = app
+        .device_editor
+        .effect_request
+        .take()
+        .expect("sample drop request");
+    assert!(matches!(&request.request, EffectRequest::LoadGrain(actual) if actual == path));
+    request
+}
+
+fn finish_job(app: &mut Desktop, ctx: &Context, error: bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.card_job.is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "Grain sample preparation timed out"
+        );
+        app.tick_card_job(ctx);
+        std::thread::yield_now();
+    }
+    assert_eq!(app.notice.as_ref().unwrap().error, error);
+}
+
+#[test]
+fn grain_browser_drop_commits_real_pcm_and_paints_the_live_cloud_on_it() {
+    let ctx = device_tests::test_context();
+    let mut app = Desktop::empty(None, vec![]);
+    app.workspace = Some(Workspace::new(document(), &ctx, false));
+    let width = 800.0;
+    let session = &app.workspace.as_ref().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    let instrument = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let plot = select(&ctx, &mut app.device_editor, session, width);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Pulse_F#3.wav");
+    let mut frames = vec![[0.04, -0.03]; 24000];
+    for frame in &mut frames[12000..18000] {
+        *frame = [0.55, -0.7];
+    }
+    let sample = Audio {
+        sample_rate: 48000,
+        frames,
+    };
+    sample.write_wav(&path).unwrap();
+
+    let request = drop_sample(&ctx, &mut app, plot, &path);
+    assert_eq!(request.device, instrument);
+    app.card_request(&ctx, request).unwrap();
+    finish_job(&mut app, &ctx, false);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let sampler = &session.document().manifest()["tracks"][0]["instrument"]["sampler"];
+    assert_eq!(sampler["rootNote"], 54);
+    let reference = sampler["sample"].as_str().unwrap().to_owned();
+    assert!(!reference.contains("Pulse_F"));
+    assert_eq!(
+        session
+            .document()
+            .resident_sample(Path::new(&reference))
+            .unwrap()
+            .0
+            .frames,
+        sample.frames
+    );
+
+    let saved = dir.path().join("Drop.nota");
+    ndms_storage::save_as(session.document(), &saved).unwrap();
+    let reopened = ProjectDocument::open(&saved).unwrap();
+    let saved_sampler = &reopened.manifest()["tracks"][0]["instrument"]["sampler"];
+    assert_eq!(saved_sampler["rootNote"], 54);
+    let saved_reference = saved_sampler["sample"].as_str().unwrap();
+    assert!(!Path::new(saved_reference).is_absolute());
+    assert_eq!(
+        Audio::read(&reopened.resolve_sample(saved_reference).unwrap())
+            .unwrap()
+            .frames,
+        sample.frames
+    );
+
+    let mut renderer = Renderer::prepare(session.document(), 48000).unwrap();
+    let stamp = session.stamp();
+    let graph_stamp = GraphStamp {
+        generation: stamp.generation,
+        revision: stamp.revision,
+    };
+    let meters = DeviceMeters::observe(&mut renderer, graph_stamp)
+        .unwrap()
+        .unwrap();
+    let (mut control, mut audio) = ndms_realtime::connect(renderer, graph_stamp);
+    control.play();
+    let mut heard_grains = false;
+    for _ in 0..10 {
+        let mut block = [[0.0; 2]; 128];
+        audio.process(&mut block);
+        heard_grains |= block.iter().flatten().any(|sample| sample.abs() > 0.001);
+    }
+    assert!(heard_grains);
+    let mut scope = [0.0; GRAIN_SCOPE_VALUES];
+    let (live, heads, _) = meters.grain(session, track, &mut scope).unwrap();
+    assert_eq!(live[0], 1.0);
+    assert!(live[1] > 0.0);
+    assert!(heads.iter().any(|&head| (0.29..0.31).contains(&head)));
+    app.device_editor.device_meters = Some(meters);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let display = loop {
+        let (display, _) = screen(&ctx, &mut app.device_editor, session, width, vec![]);
+        if device_tests::find_text_position(&display.shapes, "0.50 s · 48.0 kHz").is_some() {
+            break display;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Grain card did not load dropped waveform"
+        );
+        std::thread::yield_now();
+    };
+    assert!(display.shapes.iter().any(
+        |item| matches!(&item.shape, Shape::LineSegment { points, stroke }
+        if stroke.color == theme::MUTED && (points[1].y - points[0].y).abs() > 15.0
+            && points[0].x > point(plot, 0.5).x && points[0].x < point(plot, 0.75).x)
+    ));
+    assert!(!display.shapes.iter().any(
+        |item| matches!(&item.shape, Shape::LineSegment { points, stroke }
+        if stroke.color == theme::MUTED && (points[1].y - points[0].y).abs() > 15.0
+            && points[0].x < point(plot, 0.45).x)
+    ));
+    let position = point(plot, live[2]);
+    assert!(
+        display
+            .shapes
+            .iter()
+            .any(|item| matches!(&item.shape, Shape::Circle(circle)
+        if (circle.center.x - position.x).abs() < 0.2 && plot.contains(circle.center)))
+    );
+
+    let stale_request = drop_sample(&ctx, &mut app, plot, &path);
+    app.card_request(&ctx, stale_request).unwrap();
+    rename(&mut app.workspace.as_mut().unwrap().session, track);
+    finish_job(&mut app, &ctx, true);
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["instrument"]["sampler"]["sample"],
+        reference
+    );
+    session.undo(session.stamp()).unwrap();
+    assert!(
+        session.document().manifest()["tracks"][0]["instrument"]["sampler"]["sample"].is_null()
+    );
+    assert!(!session.can_undo());
+    let mut scope = [0.0; GRAIN_SCOPE_VALUES];
+    assert!(
+        app.device_editor
+            .device_meters
+            .as_ref()
+            .unwrap()
+            .grain(session, track, &mut scope)
+            .is_none()
+    );
+}

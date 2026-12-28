@@ -312,10 +312,11 @@ impl Desktop {
         let previous = self.playback.keyboard_pitches();
         let keys = self.settings.current.piano_keys();
         let detached = TypingInput::take_detached(ctx);
-        let audition = self
-            .workspace
-            .as_mut()
-            .and_then(|w| w.editor.take_pattern_audition());
+        let audition = self.workspace.as_mut().and_then(|w| {
+            let pattern = w.editor.take_pattern_audition();
+            let drum = crate::devices_editor::take_drum_audition(ctx, &w.session);
+            drum.or(pattern)
+        });
         let available = self.workspace.is_some()
             && !self.exit_approved
             && !self.show_welcome
@@ -424,7 +425,7 @@ impl Desktop {
             output.control.as_deref_mut(),
             ready.filter(|_| keyboard_available).and(audition),
         ) {
-            self.playback.error = Some(format!("Pattern audition was dropped. {error}"));
+            self.playback.error = Some(format!("Note audition was dropped. {error}"));
         }
         let claims = keys.map(|key| key.map(typing_key_token));
         let editor = self.device_editor.editor_input(

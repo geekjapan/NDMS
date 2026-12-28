@@ -133,6 +133,8 @@ pub struct RhythmState {
     pub parameters: Vec<f32>,
     pub banks: [[[RhythmStep; STEPS]; VOICES]; BANKS],
     pub sample_sources: [bool; VOICES],
+    #[serde(skip)]
+    pub factory_kit_id: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -347,7 +349,9 @@ pub(crate) fn read(
     let layout = Layout::parse(&bytes)?;
     let parameters = params(&bytes, layout);
     let samples = voice_samples(instrument)?;
+    let tail = Tail::read(&bytes[layout.sources + layout.source_len..])?;
     Ok(RhythmState {
+        factory_kit_id: tail.kit_id().map(str::to_owned),
         current_bank: bank(parameters[BANK_PARAM]) as u8,
         selected_voice: bytes[layout.selection + 1].min(7),
         parameters,

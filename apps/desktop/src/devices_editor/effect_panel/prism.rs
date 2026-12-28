@@ -1,0 +1,432 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// The spectrum, transfer and detector controls follow Nota PrismViews at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use eframe::egui::{self, Color32, Pos2, Rect, Shape, Stroke, Ui, epaint::Mesh};
+
+use super::{Panel, fraction, frequency, tabs};
+use crate::devices_editor::filter_graph::{SPECTRUM_SAMPLES, spectrum_bands};
+use crate::theme::{AMBER, GRID, INK, LINE, MUTED, SOLO, SUBTLE};
+
+const NAMES: [&str; 3] = ["Low", "Mid", "High"];
+const COLORS: [Color32; 3] = [MUTED, SOLO, SUBTLE];
+const GAP: f64 = 0.0335;
+const VIEW_DB: f64 = 72.0;
+const SPECTRUM_FLOOR: f32 = -120.0;
+
+#[derive(Clone, Default)]
+struct SpectrumHistory {
+    last_tick: Option<f64>,
+    layers: [Option<[f32; 128]>; 2],
+}
+
+pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let band_id = ui.id().with("prism-band");
+    let mut band = ui.data(|d| d.get_temp::<usize>(band_id)).unwrap_or(1);
+    let count = 3 - (panel.value(2) as f32 * 2.0).round() as usize;
+    let active = if count == 1 { 1..2 } else { 0..count };
+    if !active.contains(&band) {
+        band = 1;
+    }
+    match tabs(ui, &["Bands", "Band detail", "Time"]) {
+        1 => {
+            select_band(ui, &mut band, active);
+            transfer(ui, panel, band);
+        }
+        2 => {
+            select_band(ui, &mut band, active);
+            time(ui, panel, band);
+        }
+        _ => {
+            spectrum(ui, panel, count, &mut band);
+            select_band(ui, &mut band, active);
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(band_id, band));
+    if let Some((&reduction, &boost)) = panel.scope.get(band).zip(panel.scope.get(3 + band)) {
+        ui.label(format!(
+            "{} · −{reduction:.1} / +{boost:.1} dB",
+            NAMES[band]
+        ));
+    }
+}
+
+fn select_band(ui: &mut Ui, band: &mut usize, active: std::ops::Range<usize>) {
+    ui.horizontal_wrapped(|ui| {
+        for i in active {
+            ui.selectable_value(band, i, NAMES[i]);
+        }
+    });
+}
+
+fn plot_line(rect: Rect, samples: &[f32], y: impl Fn(f32) -> f32, stroke: Stroke) -> Shape {
+    Shape::line(
+        samples
+            .iter()
+            .enumerate()
+            .map(|(i, &sample)| {
+                egui::pos2(
+                    egui::lerp(rect.x_range(), i as f32 / (samples.len() - 1) as f32),
+                    y(sample),
+                )
+            })
+            .collect(),
+        stroke,
+    )
+}
+
+fn spectrum_layers(ui: &Ui, panel: &Panel<'_>) -> [Option<[f32; 128]>; 2] {
+    let id = ui.id().with("prism-spectrum");
+    let Some(observer) = panel.observer else {
+        ui.data_mut(|d| d.remove::<SpectrumHistory>(id));
+        return [None; 2];
+    };
+    let now = ui.input(|i| i.time);
+    let mut history = ui
+        .data(|d| d.get_temp::<SpectrumHistory>(id))
+        .unwrap_or_default();
+    if history.last_tick.is_some_and(|last| now - last < 0.032) {
+        return history.layers;
+    }
+    history.last_tick = Some(now);
+    let mut samples = [0.0; SPECTRUM_SAMPLES];
+    for (layer, previous) in history.layers.iter_mut().enumerate() {
+        let size = observer.read_recorded_layer_wave(layer as i32, &mut samples);
+        let measured = spectrum_bands(panel.rate, &samples[..size], frequency);
+        let mut current = measured.unwrap_or([SPECTRUM_FLOOR; 128]);
+        if let Some(previous) = previous {
+            for (db, held) in current.iter_mut().zip(previous) {
+                *db = db.max(*held - 2.5);
+            }
+        }
+        *previous = current
+            .iter()
+            .any(|&db| db > SPECTRUM_FLOOR)
+            .then_some(current);
+    }
+    let layers = history.layers;
+    ui.data_mut(|d| d.insert_temp(id, history));
+    layers
+}
+
+fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, count: usize, band: &mut usize) {
+    let Some(plot) = panel.plot(
+        ui,
+        116.0,
+        "Drag a crossover · double-click to reset · click to select band",
+    ) else {
+        return;
+    };
+    let rect = plot.rect;
+    let x = |value: f64| egui::lerp(rect.x_range(), value as f32);
+    let mut cross = [panel.value(3), panel.value(4)];
+    let hit = |at: f32, cross: [f64; 2]| (0..count - 1).find(|&i| (at - x(cross[i])).abs() <= 6.0);
+    let mut hot = ui
+        .input(|input| input.pointer.hover_pos())
+        .and_then(|pos| rect.contains(pos).then(|| hit(pos.x, cross)).flatten());
+    if let Some(g) = plot.gesture {
+        if let Some(index) = hit(g.start.x, cross) {
+            hot = Some(index);
+            if g.reset || g.at != g.start {
+                let next = f64::from((g.at.x - rect.left()) / rect.width());
+                let next = match (index, count) {
+                    (0, 3) => next.min(cross[1] - GAP),
+                    (0, _) => next.min(0.97),
+                    _ => next.max(cross[0] + GAP),
+                };
+                cross[index] = panel.edit(g, 3 + index, next);
+            }
+        } else if g.commit && !g.reset && g.start.distance(g.at) <= 3.0 {
+            *band = if count == 1 {
+                1
+            } else {
+                usize::from(g.start.x >= x(cross[0]))
+                    + usize::from(count == 3 && g.start.x >= x(cross[1].max(cross[0])))
+            };
+        }
+    }
+    if hot.is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let (edges, first): (&[f64], usize) = match count {
+        1 => (&[0.0, 1.0], 1),
+        2 => (&[0.0, cross[0], 1.0], 0),
+        _ => (&[0.0, cross[0], cross[1].max(cross[0]), 1.0], 0),
+    };
+    for (i, span) in edges.windows(2).enumerate() {
+        let id = first + i;
+        let color = COLORS[id].gamma_multiply(if id == *band { 0.16 } else { 0.08 });
+        p.rect_filled(
+            Rect::from_x_y_ranges(x(span[0])..=x(span[1]), rect.y_range()),
+            0.0,
+            color,
+        );
+    }
+    for hz in [100.0, 1_000.0, 10_000.0] {
+        p.vline(x(fraction(hz)), rect.y_range(), Stroke::new(1.0, GRID));
+    }
+    let mut any = false;
+    let y = |db: f32| egui::lerp(rect.y_range(), ((-6.0 - db) / 90.0).clamp(0.0, 1.0));
+    for (layer, bands) in spectrum_layers(ui, panel).iter().enumerate() {
+        let Some(bands) = bands else {
+            continue;
+        };
+        any = true;
+        if layer == 0 {
+            let mut mesh = Mesh::default();
+            let color = MUTED.gamma_multiply(0.18);
+            for (index, &db) in bands.iter().enumerate() {
+                let at = x(index as f64 / (bands.len() - 1) as f64);
+                mesh.colored_vertex(egui::pos2(at, rect.bottom()), color);
+                mesh.colored_vertex(egui::pos2(at, y(db)), color);
+                if index > 0 {
+                    let i = index as u32 * 2;
+                    mesh.add_triangle(i - 2, i - 1, i);
+                    mesh.add_triangle(i, i - 1, i + 1);
+                }
+            }
+            p.add(Shape::mesh(mesh));
+        }
+        p.add(plot_line(
+            rect,
+            bands,
+            y,
+            Stroke::new(
+                if layer == 0 { 1.0 } else { 1.4 },
+                if layer == 0 { MUTED } else { INK },
+            ),
+        ));
+    }
+    for (i, &value) in cross[..count - 1].iter().enumerate() {
+        let active = hot == Some(i);
+        let tint = if active { AMBER } else { COLORS[i + 1] };
+        p.vline(
+            x(value),
+            rect.y_range(),
+            Stroke::new(if active { 2.0 } else { 1.0 }, tint),
+        );
+        p.circle_filled(egui::pos2(x(value), rect.top() + 6.0), 3.0, tint);
+    }
+    ui.horizontal_wrapped(|ui| {
+        for (i, &value) in cross[..count - 1].iter().enumerate() {
+            ui.label(format!(
+                "{}/{} {:.0} Hz",
+                NAMES[i],
+                NAMES[i + 1],
+                frequency(value)
+            ));
+        }
+    });
+    if any {
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(MUTED, "Input");
+            ui.colored_label(INK, "Output");
+        });
+    } else {
+        ui.label("No live spectrum");
+    }
+}
+
+struct Curve {
+    threshold: [f64; 2],
+    ratio: [f64; 2],
+    below: bool,
+    amount: f64,
+    floor: f64,
+    knee: f64,
+}
+
+impl Curve {
+    fn read(panel: &Panel<'_>, base: usize) -> Self {
+        Self {
+            threshold: [
+                60.0 * (panel.value(base) - 1.0),
+                80.0 * (panel.value(base + 6) - 1.0),
+            ],
+            ratio: [panel.value(base + 1), panel.value(base + 7)],
+            below: panel.value(base + 5) >= 0.5,
+            amount: panel.value(0),
+            floor: panel.value(base + 10) * 48.0,
+            knee: panel.value(base + 11) * 24.0,
+        }
+    }
+
+    fn output(&self, input: f64) -> f64 {
+        let soft = |offset: f64| {
+            if self.knee > 0.01 && offset.abs() <= self.knee * 0.5 {
+                (offset + 0.5 * self.knee).powi(2) / (2.0 * self.knee)
+            } else {
+                offset.max(0.0)
+            }
+        };
+        let above = self.ratio[0] * self.amount * soft(input - self.threshold[0]);
+        let below = if self.below {
+            let slope = (4.0_f64.powf(2.0 * (self.ratio[1] - 0.5)) - 1.0) * self.amount;
+            (-slope * soft(self.threshold[1] - input)).clamp(-self.floor, self.floor)
+        } else {
+            0.0
+        };
+        input - above + below
+    }
+
+    fn point(&self, rect: Rect, input: f64) -> Pos2 {
+        egui::pos2(
+            egui::lerp(rect.x_range(), (1.0 + input / VIEW_DB) as f32),
+            egui::lerp(
+                rect.y_range(),
+                (-self.output(input) / VIEW_DB).clamp(-0.2, 1.2) as f32,
+            ),
+        )
+    }
+
+    fn handle(&self, rect: Rect, index: usize) -> Pos2 {
+        self.point(rect, self.threshold[index])
+            .clamp(rect.min, rect.max)
+    }
+}
+
+fn transfer(ui: &mut Ui, panel: &mut Panel<'_>, band: usize) {
+    let Some(plot) = panel.plot(
+        ui,
+        116.0,
+        "Drag a dot ↔ threshold · ↕ ratio · double-click to reset",
+    ) else {
+        return;
+    };
+    let rect = plot.rect.shrink(4.0);
+    let base = 13 + band * 13;
+    let mut curve = Curve::read(panel, base);
+    let hit = |pos, curve: &Curve| {
+        let distances = [0, 1].map(|i| curve.handle(rect, i).distance(pos));
+        let index = usize::from(distances[1] < distances[0]);
+        (distances[index] <= 8.0).then_some(index)
+    };
+    let mut hot = ui
+        .input(|input| input.pointer.hover_pos())
+        .and_then(|pos| plot.rect.contains(pos).then(|| hit(pos, &curve)).flatten());
+    if let Some(g) = plot.gesture
+        && let Some(index) = hit(g.start, &curve)
+    {
+        hot = Some(index);
+        let (offset, span, travel) = if index == 0 {
+            (0, 60.0, 160.0)
+        } else {
+            (6, 80.0, 240.0)
+        };
+        let delta = g.at - g.start;
+        if g.reset || delta != egui::Vec2::ZERO {
+            let next =
+                panel.value(base + offset) + f64::from(delta.x / rect.width()) * VIEW_DB / span;
+            curve.threshold[index] = span * (panel.edit(g, base + offset, next) - 1.0);
+            let next = curve.ratio[index] + f64::from(delta.y) / travel;
+            curve.ratio[index] = panel.edit(g, base + offset + 1, next);
+        }
+        if index == 1 && !g.reset && !curve.below {
+            curve.below = panel.edit(g, base + 5, 1.0) >= 0.5;
+        }
+    }
+    if hot.is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
+    }
+    let p = ui
+        .painter()
+        .with_clip_rect(plot.rect.intersect(ui.clip_rect()));
+    p.hline(rect.x_range(), rect.center().y, Stroke::new(1.0, GRID));
+    p.vline(rect.center().x, rect.y_range(), Stroke::new(1.0, GRID));
+    p.line_segment(
+        [rect.left_bottom(), rect.right_top()],
+        Stroke::new(1.0, LINE),
+    );
+    p.add(Shape::line(
+        (0..=144)
+            .map(|i| curve.point(rect, -VIEW_DB + f64::from(i) * 0.5))
+            .collect(),
+        Stroke::new(2.0, COLORS[band]),
+    ));
+    if let Some(&level) = panel
+        .scope
+        .get(6 + band)
+        .filter(|&&db| db.is_finite() && db > -72.0)
+    {
+        p.circle_filled(curve.point(rect, f64::from(level.min(0.0))), 2.2, INK);
+    }
+    for index in 0..2 {
+        let pos = curve.handle(rect, index);
+        let tint = if hot == Some(index) {
+            AMBER
+        } else if index == 0 {
+            INK
+        } else {
+            MUTED
+        };
+        if index == 0 || curve.below || hot == Some(index) {
+            p.circle_filled(pos, 3.6, tint);
+        } else {
+            p.circle_stroke(pos, 3.6, Stroke::new(1.0, SUBTLE));
+        }
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(format!("Above {:.1} dB", curve.threshold[0]));
+        if curve.below {
+            ui.label(format!("Below {:.1} dB", curve.threshold[1]));
+        } else {
+            ui.label("Below off");
+        }
+    });
+}
+
+fn time(ui: &mut Ui, panel: &Panel<'_>, band: usize) {
+    let Some(plot) = panel.plot(ui, 116.0, "Selected band's detector envelope") else {
+        return;
+    };
+    let rect = plot.rect.shrink(4.0);
+    let p = ui
+        .painter()
+        .with_clip_rect(plot.rect.intersect(ui.clip_rect()));
+    let y = |db: f32| egui::lerp(rect.y_range(), (-db / 60.0).clamp(0.0, 1.0));
+    for db in [-12.0, -24.0, -36.0, -48.0] {
+        p.hline(rect.x_range(), y(db), Stroke::new(1.0, GRID));
+    }
+    let curve = Curve::read(panel, 13 + band * 13);
+    p.hline(
+        rect.x_range(),
+        y(curve.threshold[0] as f32),
+        Stroke::new(1.0, AMBER),
+    );
+    if curve.below && curve.threshold[1] >= -60.0 {
+        p.hline(
+            rect.x_range(),
+            y(curve.threshold[1] as f32),
+            Stroke::new(1.0, SUBTLE),
+        );
+    }
+    let mut any = false;
+    if let Some(observer) = panel.observer {
+        let mut samples = [0.0; 256];
+        for (offset, color) in [SUBTLE, COLORS[band]].into_iter().enumerate() {
+            let count =
+                observer.read_recorded_layer_wave((2 + band * 2 + offset) as i32, &mut samples);
+            if count >= 2 {
+                any = true;
+                p.add(plot_line(
+                    rect,
+                    &samples[..count],
+                    |sample| y(20.0 * sample.max(1e-6).log10()),
+                    Stroke::new(1.4, color),
+                ));
+            }
+        }
+    }
+    if any {
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(SUBTLE, "Band input");
+            ui.colored_label(COLORS[band], "Detector");
+        });
+    } else {
+        ui.label("No live detector envelope");
+    }
+}
+
+#[cfg(test)]
+mod tests;

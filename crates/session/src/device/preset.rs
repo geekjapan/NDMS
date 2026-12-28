@@ -5,6 +5,7 @@
 use std::{collections::BTreeMap, sync::OnceLock};
 
 use ndms_effects::ParameterInfo;
+use ndms_instruments::aurora_authoring::{KIND as AURORA, PresetTables};
 use ndms_midi_effects::MidiEffectKind;
 use ndms_project::ProjectDocument;
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,8 @@ pub struct PresetPatch {
     pub kind: DeviceKind,
     pub builtin_kind: i32,
     pub values: Vec<Option<f32>>,
+    #[serde(skip)]
+    aurora_tables: Option<PresetTables>,
 }
 
 #[derive(Deserialize)]
@@ -195,6 +198,14 @@ fn controls(kind: DeviceKind, builtin: i32) -> Option<Vec<Control>> {
 }
 
 impl PresetPatch {
+    pub fn with_aurora_tables(mut self, tables: PresetTables) -> Option<Self> {
+        if self.kind != DeviceKind::Instrument || self.builtin_kind != AURORA {
+            return None;
+        }
+        self.aurora_tables = Some(tables);
+        Some(self)
+    }
+
     pub fn from_values(kind: DeviceKind, builtin_kind: i32, values: &[f64]) -> Option<Self> {
         let controls = controls(kind, builtin_kind)?;
         if values.len() != controls.len() || !controls.iter().any(|control| control.editable) {
@@ -216,6 +227,7 @@ impl PresetPatch {
             kind,
             builtin_kind,
             values,
+            aurora_tables: None,
         })
     }
 
@@ -277,6 +289,7 @@ impl PresetPatch {
             kind,
             builtin_kind,
             values,
+            aurora_tables: None,
         })
     }
 }
@@ -330,8 +343,8 @@ fn read_node(
 
 fn capture_controls(device: &Value, kind: DeviceKind) -> Result<(i32, usize), SessionError> {
     let builtin = code(device, kind)?;
-    // These device kinds can carry authored state that a controls-only preset cannot recall.
-    if (kind == DeviceKind::Instrument && !matches!(builtin, 0 | 2 | 6..=9 | 11 | 13..=16))
+    // Aurora's browser preset captures the table trailer alongside these controls.
+    if (kind == DeviceKind::Instrument && !matches!(builtin, 0 | 2 | 5..=9 | 11 | 13..=16))
         || (kind == DeviceKind::Audio && (builtin == 15 || !device["state"].is_null()))
     {
         return Err(UNSUPPORTED);
@@ -483,7 +496,25 @@ pub(super) fn apply(
             "preset needs a matching built-in device",
         ));
     }
-    if kind == DeviceKind::Instrument && builtin != 1 {
+    if let Some(tables) = &patch.aurora_tables {
+        if kind != DeviceKind::Instrument || builtin != AURORA {
+            return Err(UNSUPPORTED);
+        }
+        let original = read_native_state(edit, pos)?;
+        let current = ndms_instruments::parameter_values(AURORA, original.as_deref())?;
+        let mut edited: Vec<_> = current
+            .into_iter()
+            .zip(&patch.values)
+            .flat_map(|(before, value)| value.unwrap_or(before).to_le_bytes())
+            .collect();
+        edited.extend(tables.bytes());
+        let (document, reference) = edit.document.with_plugin_state(&edited)?;
+        edit.document = std::borrow::Cow::Owned(document);
+        let instrument = object(get_mut(edit, pos)?, "instrument")?;
+        instrument.remove("wavetables");
+        instrument.remove("auroraTableSerials");
+        instrument.insert("state".into(), json!(reference));
+    } else if kind == DeviceKind::Instrument && builtin != 1 {
         let original = read_native_state(edit, pos)?;
         let current = ndms_instruments::parameter_values(builtin, original.as_deref())?;
         let mut edited = None;

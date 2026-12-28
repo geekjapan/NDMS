@@ -1,0 +1,369 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use eframe::egui::{Context, Event, Modifiers, PointerButton, RawInput, Rect, Vec2};
+use ndms_project::ProjectDocument;
+use ndms_session::{DeviceKind, ProjectSession};
+use serde_json::json;
+
+use super::*;
+use crate::devices_editor::{DeviceEditor, tests as editor};
+
+struct Harness {
+    session: ProjectSession,
+    editor: DeviceEditor,
+    ctx: Context,
+    width: f32,
+}
+
+impl Harness {
+    fn new(width: f32) -> Self {
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "tracks": [{"type": 1, "name": "Patch", "instrument": {"kind": 15}}]
+            }))
+            .unwrap();
+        let mut harness = Self {
+            session: ProjectSession::new(document),
+            editor: DeviceEditor::default(),
+            ctx: editor::test_context(),
+            width,
+        };
+        let (output, commands) = harness.frame(vec![]);
+        assert!(commands.is_empty());
+        assert!(harness.click(&output, "Consort").1.is_empty());
+        harness
+    }
+
+    fn frame(&mut self, events: Vec<Event>) -> (egui::FullOutput, Vec<Command>) {
+        let modifiers = events
+            .iter()
+            .find_map(|event| match event {
+                Event::PointerButton { modifiers, .. } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let track = self.session.track_id(0);
+        self.editor.refresh(&self.session, track);
+        let mut commands = Vec::new();
+        let output = self.ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(self.width, 1140.0),
+                )),
+                modifiers,
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                commands.clear();
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let right = ui.max_rect().right();
+                    self.editor.show(ui, &self.session, track, &mut commands);
+                    assert!(
+                        ui.min_rect().right() <= right + 1.0,
+                        "{} exceeds {right}",
+                        ui.min_rect().right()
+                    );
+                });
+            },
+        );
+        (output, commands)
+    }
+
+    fn click(
+        &mut self,
+        output: &egui::FullOutput,
+        label: &str,
+    ) -> (egui::FullOutput, Vec<Command>) {
+        let at = position(output, label);
+        self.frame(vec![
+            Event::PointerMoved(at),
+            pointer(at, true),
+            pointer(at, false),
+        ])
+    }
+
+    fn drag(&mut self, from: Pos2, to: Pos2) -> Vec<Command> {
+        assert!(
+            self.frame(vec![Event::PointerMoved(from), pointer(from, true)])
+                .1
+                .is_empty()
+        );
+        assert!(self.frame(vec![Event::PointerMoved(to)]).1.is_empty());
+        self.frame(vec![pointer(to, false)]).1
+    }
+
+    fn apply(&mut self, edits: &[Command]) {
+        assert!(!edits.is_empty());
+        self.session
+            .apply_manual(self.session.stamp(), edits)
+            .unwrap();
+    }
+
+    fn seed(&mut self, assignments: &[(&str, f64)]) {
+        let track = self.session.track_id(0).unwrap();
+        let device = self
+            .session
+            .device_id(track, DeviceKind::Instrument, 0)
+            .unwrap();
+        let commands: Vec<_> = assignments
+            .iter()
+            .map(|&(id, value)| Command::SetDeviceParameter {
+                device,
+                index: parameter_index(id),
+                value,
+            })
+            .collect();
+        self.apply(&commands);
+    }
+}
+
+fn parameter_index(id: &str) -> usize {
+    ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|reg| reg.kind == 15)
+        .unwrap()
+        .parameters
+        .iter()
+        .position(|param| param.id == id)
+        .unwrap()
+}
+
+fn instrument_values(session: &ProjectSession) -> Vec<f32> {
+    let doc = session.document();
+    ndms_instruments::read_parameter_values(doc, &doc.manifest()["tracks"][0]["instrument"])
+        .unwrap()
+}
+
+fn slot(values: &[f32], n: usize) -> [f32; 3] {
+    ["src", "dst", "amt"].map(|field| values[parameter_index(&format!("c{n}{field}"))])
+}
+
+fn position(output: &egui::FullOutput, expected: &str) -> Pos2 {
+    editor::text_position(&output.shapes, expected)
+}
+
+fn pointer(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+fn alt_click(at: Pos2) -> Vec<Event> {
+    let mut events = vec![Event::PointerMoved(at)];
+    events.extend([true, false].map(|pressed| Event::PointerButton {
+        pos: at,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::ALT,
+    }));
+    events
+}
+
+#[test]
+fn consort_feedback_cables_commit_once_and_survive_save_then_pull_from_jack() {
+    let mut harness = Harness::new(780.0);
+    let (summary, _) = harness.frame(vec![]);
+    position(&summary, "0 / 12 cables · 42 points");
+    harness.click(&summary, "Cables");
+    let (strip, _) = harness.frame(vec![]);
+    let from = position(&strip, "○ F");
+    let ext = position(&strip, "○ Ext");
+    let wrong_side = position(&strip, "○ O1");
+    assert!(harness.drag(from, wrong_side).is_empty());
+    let initial = instrument_values(&harness.session);
+    let edits = harness.drag(ext, from);
+    harness.apply(&edits);
+    let connected = instrument_values(&harness.session);
+    assert_eq!(slot(&connected, 1), [9.0 / 63.0, 19.0 / 63.0, 0.75]);
+    harness.session.undo(harness.session.stamp()).unwrap();
+    assert_eq!(instrument_values(&harness.session), initial);
+    harness.session.redo(harness.session.stamp()).unwrap();
+    assert_eq!(instrument_values(&harness.session), connected);
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("consort.nota");
+    ndms_storage::save_as(harness.session.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(instrument_values(&reopened), connected);
+    let (strip, _) = harness.frame(vec![]);
+    position(&strip, "Filt out → Ext in");
+    let from = position(&strip, "● F");
+    let vca = position(&strip, "○ VI");
+    let edits = harness.drag(from, vca);
+    harness.apply(&edits);
+    let (strip, _) = harness.frame(vec![]);
+    let from = position(&strip, "● F");
+    let (_, edits) = harness.frame(alt_click(from));
+    harness.apply(&edits);
+    assert_eq!(instrument_values(&harness.session), initial);
+    let (strip, _) = harness.frame(vec![]);
+    position(&strip, "0 / 12 cables · 42 points");
+}
+
+#[test]
+fn consort_rejects_stale_drag_after_preset_or_project_revision() {
+    let mut harness = Harness::new(780.0);
+    let (summary, _) = harness.frame(vec![]);
+    harness.click(&summary, "Cables");
+    let (strip, _) = harness.frame(vec![]);
+    let lfo = position(&strip, "○ LFO");
+    let rate = position(&strip, "○ Rate");
+    assert!(
+        harness
+            .frame(vec![Event::PointerMoved(lfo), pointer(lfo, true)])
+            .1
+            .is_empty()
+    );
+    assert!(harness.frame(vec![Event::PointerMoved(rate)]).1.is_empty());
+    harness.seed(&[
+        ("c1src", 2.0 / 63.0),
+        ("c1dst", 15.0 / 63.0),
+        ("c1amt", 0.3),
+    ]);
+    let current = instrument_values(&harness.session);
+    assert!(harness.frame(vec![pointer(rate, false)]).1.is_empty());
+    assert_eq!(instrument_values(&harness.session), current);
+}
+
+#[test]
+fn consort_matrix_drag_edits_signed_depth_at_narrow_width() {
+    let mut harness = Harness::new(248.0);
+    let (summary, _) = harness.frame(vec![]);
+    harness.click(&summary, "Matrix");
+    let (matrix, _) = harness.frame(vec![]);
+    let from = position(&matrix, "·");
+    let edits = harness.drag(from, from + Vec2::new(0.0, 80.0));
+    harness.apply(&edits);
+    assert_eq!(
+        slot(&instrument_values(&harness.session), 1),
+        [1.0 / 63.0, 4.0 / 63.0, 0.35]
+    );
+    let (matrix, _) = harness.frame(vec![]);
+    position(&matrix, "-30%");
+}
+
+#[test]
+fn consort_overlay_displays_all_points_reports_capacity_and_clears_in_one_undo() {
+    let mut harness = Harness::new(940.0);
+    let mut assignments = Vec::new();
+    for slot in 1..=12 {
+        assignments.push((format!("c{slot}src"), slot as f64 / 63.0));
+        assignments.push((format!("c{slot}dst"), 1.0 / 63.0));
+    }
+    harness.seed(
+        &assignments
+            .iter()
+            .map(|(id, value)| (id.as_str(), *value))
+            .collect::<Vec<_>>(),
+    );
+    let full = instrument_values(&harness.session);
+    let (summary, _) = harness.frame(vec![]);
+    position(&summary, "12 / 12 cables · 42 points");
+    harness.click(&summary, "Expand");
+    harness.frame(vec![]);
+    let (overlay, _) = harness.frame(vec![]);
+    for &(label, _) in &OUTPUTS {
+        let patched = format!("● {label}");
+        let unpatched = format!("○ {label}");
+        assert!(
+            editor::find_text_position(&overlay.shapes, &patched)
+                .or_else(|| editor::find_text_position(&overlay.shapes, &unpatched))
+                .is_some(),
+            "{label}"
+        );
+    }
+    for &(label, _) in &INPUTS {
+        let patched = format!("● {label}");
+        let unpatched = format!("○ {label}");
+        assert!(
+            editor::find_text_position(&overlay.shapes, &patched)
+                .or_else(|| editor::find_text_position(&overlay.shapes, &unpatched))
+                .is_some(),
+            "{label}"
+        );
+    }
+    let from = position(&overlay, "○ Velocity");
+    let to = position(&overlay, "○ VCA in");
+    assert!(harness.drag(from, to).is_empty());
+    let (overlay, _) = harness.frame(vec![]);
+    position(&overlay, "All 12 cable slots are in use");
+    let (_, edits) = harness.click(&overlay, "Clear all");
+    harness.apply(&edits);
+    let empty = instrument_values(&harness.session);
+    for n in 1..=12 {
+        assert_eq!(slot(&empty, n), [0.0, 0.0, 0.75]);
+    }
+    harness.session.undo(harness.session.stamp()).unwrap();
+    assert_eq!(instrument_values(&harness.session), full);
+}
+
+#[test]
+fn consort_keyboard_and_accesskit_can_wire_jacks_and_keep_automation_addressable() {
+    use egui::accesskit::{Action, ActionRequest};
+    use ndms_session::{AutomationLaneKey, BuiltinAutomationEdit};
+
+    fn accessible(output: &egui::FullOutput, label: &str, action: Action) -> Event {
+        let target = output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label) && node.supports_action(action))
+            .unwrap_or_else(|| panic!("missing accessible {label}"))
+            .0;
+        Event::AccessKitActionRequest(ActionRequest {
+            action,
+            target,
+            data: None,
+        })
+    }
+
+    let mut harness = Harness::new(248.0);
+    harness.ctx.enable_accesskit();
+    let (summary, _) = harness.frame(vec![]);
+    harness.click(&summary, "Cables");
+    let (strip, _) = harness.frame(vec![]);
+    assert!(
+        harness
+            .frame(vec![accessible(&strip, "LFO out · output", Action::Focus)])
+            .1
+            .is_empty()
+    );
+    let (selected, commands) = harness.frame(vec![Event::Key {
+        key: egui::Key::Enter,
+        physical_key: Some(egui::Key::Enter),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    assert!(commands.is_empty());
+    let (_, commands) = harness.frame(vec![accessible(
+        &selected,
+        "LFO rate · input",
+        Action::Click,
+    )]);
+    harness.apply(&commands);
+    assert_eq!(
+        slot(&instrument_values(&harness.session), 1),
+        [1.0 / 63.0, 1.0 / 63.0, 0.75]
+    );
+
+    let expected = AutomationLaneKey(2, -1, parameter_index("c1amt") as i64);
+    harness.apply(&[Command::EditBuiltinAutomation {
+        track: harness.session.track_id(0),
+        expected,
+        action: BuiltinAutomationEdit::AddInstrumentParameter { id: "c1amt".into() },
+    }]);
+    let lanes = harness.session.document().manifest()["tracks"][0]["automation"]
+        .as_array()
+        .unwrap();
+    assert_eq!(AutomationLaneKey::from_lane(&lanes[0]), Some(expected));
+}
