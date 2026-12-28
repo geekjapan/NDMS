@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+use egui::accesskit::{ActionRequest, Node, NodeId, TreeUpdate};
+use egui::{ImeEvent, PointerButton};
+
+const SCREEN: Rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(420.0, 680.0));
+const ENTRY: &str = "menu-test-text";
+
+struct Harness {
+    app: Desktop,
+    ctx: Context,
+    text: String,
+    time: f64,
+    actions: Vec<Action>,
+    viewport_commands: Vec<egui::ViewportCommand>,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        install_offscreen(&ctx, false);
+        ctx.data_mut(|data| data.insert_temp(Id::new("app-menu-test-platform"), true));
+        let mut app = Desktop::empty(None, vec![]);
+        app.settings.current.language = Language::English;
+        let document = ndms_project::ProjectDocument::new();
+        app.workspace = Some(Workspace::new(document, &ctx, false));
+        Self {
+            app,
+            ctx,
+            text: String::new(),
+            time: 0.0,
+            actions: vec![],
+            viewport_commands: vec![],
+        }
+    }
+
+    fn run(&mut self, mut input: RawInput) -> TreeUpdate {
+        self.time += 0.1;
+        input.time = Some(self.time);
+        input.screen_rect = Some(SCREEN);
+        eframe::App::raw_input_hook(&mut self.app, &self.ctx, &mut input);
+        self.actions.clear();
+        let mut output = self.ctx.run(input, |ctx| {
+            self.app.shortcuts(ctx, &mut self.actions);
+            self.app.top(ctx, &mut self.actions);
+            self.app.transport(ctx, &mut self.actions);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.text).id(Id::new(ENTRY)));
+            });
+            self.app.settings_window(ctx, true, &mut self.actions);
+            for action in std::mem::take(&mut self.actions) {
+                assert!(matches!(action, Action::ToggleFullscreen));
+                self.app.dispatch(action, ctx);
+            }
+        });
+        self.viewport_commands = std::mem::take(
+            &mut output
+                .viewport_output
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .commands,
+        );
+        output.platform_output.accesskit_update.unwrap()
+    }
+
+    fn frame(&mut self, modifiers: Modifiers, events: Vec<Event>) -> TreeUpdate {
+        self.run(RawInput {
+            modifiers,
+            events,
+            ..Default::default()
+        })
+    }
+
+    fn idle(&mut self) -> TreeUpdate {
+        self.frame(Modifiers::NONE, vec![])
+    }
+
+    fn press(&mut self, key: Key) -> TreeUpdate {
+        self.frame(
+            Modifiers::NONE,
+            vec![
+                key_event(key, true, Modifiers::NONE),
+                key_event(key, false, Modifiers::NONE),
+            ],
+        )
+    }
+
+    fn click(&mut self, tree: &TreeUpdate, label: &str) {
+        self.frame(
+            Modifiers::NONE,
+            vec![accesskit(tree, label, egui::accesskit::Action::Click)],
+        );
+    }
+
+    fn click_pointer(&mut self, tree: &TreeUpdate, label: &str) {
+        let pos = node_rect(tree, label).center();
+        self.frame(
+            Modifiers::NONE,
+            vec![Event::PointerMoved(pos), pointer(pos, true)],
+        );
+        self.frame(Modifiers::NONE, vec![pointer(pos, false)]);
+        self.frame(Modifiers::NONE, vec![Event::PointerGone]);
+    }
+}
+
+fn key_event(key: Key, pressed: bool, modifiers: Modifiers) -> Event {
+    Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed,
+        repeat: false,
+        modifiers,
+    }
+}
+
+fn pointer(pos: egui::Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+fn labeled<'a>(tree: &'a TreeUpdate, label: &str) -> Option<&'a (NodeId, Node)> {
+    tree.nodes.iter().find(|(_, node)| {
+        node.label()
+            .or(node.value())
+            .map(|text| text.trim_end_matches([' ', '⏵']))
+            == Some(label)
+    })
+}
+
+fn node_rect(tree: &TreeUpdate, label: &str) -> Rect {
+    let rect = labeled(tree, label)
+        .unwrap_or_else(|| panic!("missing {label}"))
+        .1
+        .bounds()
+        .unwrap();
+    Rect::from_min_max(
+        pos2(rect.x0 as f32, rect.y0 as f32),
+        pos2(rect.x1 as f32, rect.y1 as f32),
+    )
+}
+
+fn accesskit(tree: &TreeUpdate, label: &str, action: egui::accesskit::Action) -> Event {
+    Event::AccessKitActionRequest(ActionRequest {
+        action,
+        target: labeled(tree, label)
+            .unwrap_or_else(|| panic!("missing {label}"))
+            .0,
+        data: None,
+    })
+}
+
+#[test]
+fn f1946_hamburger_at_transport_start_runs_action_and_view_toggle_roundtrips() {
+    let mut ui = Harness::new();
+    let bar = ui.idle();
+    assert!(labeled(&bar, "File").is_none());
+    let button = node_rect(&bar, "Menu");
+    let rewind = node_rect(&bar, "Return to start");
+    assert!(SCREEN.contains_rect(button));
+    assert!(button.max.x < rewind.min.x && button.y_range().intersects(rewind.y_range()));
+
+    ui.click_pointer(&bar, "Menu");
+    let popup = ui.idle();
+    for label in ["File", "Edit", "View", "Transport", "Help"] {
+        assert!(labeled(&popup, label).is_some(), "missing {label}");
+    }
+    ui.click(&popup, "View");
+    let view = ui.idle();
+    ui.click(&view, "Toggle full screen F11");
+    assert!(
+        ui.viewport_commands
+            .contains(&egui::ViewportCommand::Fullscreen(true))
+    );
+    assert!(labeled(&ui.idle(), "File").is_none());
+
+    ui.press(Key::F10);
+    let popup = ui.idle();
+    ui.click(&popup, "View");
+    let view = ui.idle();
+    ui.click(&view, "Show menu bar");
+    let shown = ui.idle();
+    assert!(labeled(&shown, "File").is_some());
+    assert!(labeled(&shown, "Menu").is_none());
+
+    #[derive(Default)]
+    struct Store(std::collections::HashMap<String, String>);
+    impl eframe::Storage for Store {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.into(), value);
+        }
+        fn flush(&mut self) {}
+    }
+
+    let mut storage = Store::default();
+    eframe::Storage::set_string(&mut storage, "preferences", "(classic:true)".into());
+    assert!(!Preferences::load(Some(&storage)).show_menu_bar);
+    eframe::App::save(&mut ui.app, &mut storage);
+    assert!(Preferences::load(Some(&storage)).show_menu_bar);
+
+    ui.app.settings.open();
+    let settings = ui.idle();
+    ui.click(&settings, "Appearance");
+    let appearance = ui.idle();
+    ui.click(&appearance, "Hidden");
+    let appearance = ui.idle();
+    ui.click(&appearance, "Apply");
+    let hidden = ui.idle();
+    assert!(labeled(&hidden, "Menu").is_some());
+    assert!(labeled(&hidden, "File").is_none());
+    eframe::App::save(&mut ui.app, &mut storage);
+    assert!(!Preferences::load(Some(&storage)).show_menu_bar);
+}
+
+#[test]
+fn f1946_keyboard_focus_alt_chords_and_ime_keep_text_editing() {
+    let mut ui = Harness::new();
+    ui.idle();
+    ui.ctx
+        .memory_mut(|memory| memory.request_focus(Id::new(ENTRY)));
+    ui.frame(Modifiers::NONE, vec![Event::Text("a".into())]);
+    assert_eq!(ui.text, "a");
+
+    ui.frame(Modifiers::ALT, vec![]);
+    assert!(
+        labeled(
+            &ui.frame(
+                Modifiers::ALT,
+                vec![
+                    key_event(Key::B, true, Modifiers::ALT),
+                    Event::Text("b".into()),
+                ]
+            ),
+            "File"
+        )
+        .is_none()
+    );
+    assert!(labeled(&ui.idle(), "File").is_none());
+    assert_eq!(ui.text, "ab");
+
+    ui.frame(Modifiers::ALT, vec![]);
+    ui.frame(
+        Modifiers::ALT,
+        vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(1.0, 0.0),
+            modifiers: Modifiers::ALT,
+        }],
+    );
+    assert!(labeled(&ui.idle(), "File").is_none());
+
+    ui.frame(Modifiers::ALT, vec![]);
+    ui.run(RawInput {
+        focused: false,
+        events: vec![Event::WindowFocused(false)],
+        ..Default::default()
+    });
+    assert!(labeled(&ui.idle(), "File").is_none());
+
+    ui.ctx
+        .memory_mut(|memory| memory.request_focus(Id::new(ENTRY)));
+    ui.frame(
+        Modifiers::NONE,
+        vec![
+            Event::Ime(ImeEvent::Enabled),
+            Event::Ime(ImeEvent::Preedit("候補".into())),
+        ],
+    );
+    ui.press(Key::F10);
+    assert!(labeled(&ui.idle(), "File").is_none());
+    ui.frame(Modifiers::NONE, vec![Event::Ime(ImeEvent::Disabled)]);
+
+    let before = ui.frame(Modifiers::ALT, vec![]);
+    assert!(labeled(&before, "File").is_none());
+    ui.idle();
+    let opened = ui.idle();
+    assert_eq!(opened.focus, labeled(&opened, "File").unwrap().0);
+    ui.press(Key::Escape);
+    ui.frame(Modifiers::NONE, vec![Event::Text("c".into())]);
+    assert_eq!(ui.text, "abc");
+
+    ui.press(Key::F10);
+    let opened = ui.idle();
+    assert_eq!(opened.focus, labeled(&opened, "File").unwrap().0);
+    ui.press(Key::ArrowDown);
+    let moved = ui.idle();
+    assert_eq!(moved.focus, labeled(&moved, "View").unwrap().0);
+    ui.press(Key::ArrowUp);
+    ui.idle();
+    ui.press(Key::Enter);
+    let file = ui.idle();
+    let shortcut = ui.app.settings.current.label(&ui.ctx, Shortcut::New);
+    assert!(labeled(&file, &format!("New project {shortcut}")).is_some());
+    ui.press(Key::Escape);
+    ui.frame(Modifiers::NONE, vec![Event::Text("d".into())]);
+    assert_eq!(ui.text, "abcd");
+
+    ui.app.settings.open();
+    ui.press(Key::F10);
+    assert!(labeled(&ui.idle(), "File").is_none());
+}

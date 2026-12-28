@@ -19,10 +19,17 @@ impl DesktopView {
         crate::theme::install_offscreen(&ctx, false);
         let mut app = Desktop::empty(None, Vec::new());
         app.settings.current.language = language;
+        ctx.data_mut(|data| data.insert_temp(egui::Id::new("app-menu-test-platform"), true));
         Self { app, ctx, size }
     }
 
     fn frame(&mut self, events: Vec<Event>) -> FullOutput {
+        let output = self.frame_with_platform_output(events);
+        assert!(output.platform_output.commands.is_empty());
+        output
+    }
+
+    fn frame_with_platform_output(&mut self, events: Vec<Event>) -> FullOutput {
         let mut actions = Vec::new();
         let output = self.ctx.run(
             RawInput {
@@ -35,15 +42,26 @@ impl DesktopView {
         for action in actions {
             self.app.dispatch(action, &self.ctx);
         }
-        assert!(output.platform_output.commands.is_empty());
         output
     }
 
-    fn open_help_item(&mut self, help: &str, item: &str) -> (NodeId, FullOutput) {
-        let output = self.frame(vec![]);
-        let help = control(&output, help);
+    fn open_help_menu(&mut self, label: &str) -> (NodeId, FullOutput) {
+        let mut output = self.frame(vec![]);
+        let menu = if self.app.collapsed_app_menu(&self.ctx) {
+            let button = control(&output, self.app.settings.current.language.text("Menu"));
+            self.frame(vec![access(button, AccessAction::Click)]);
+            output = self.frame(vec![]);
+            Some(button)
+        } else {
+            None
+        };
+        let help = control(&output, label);
         self.frame(vec![access(help, AccessAction::Click)]);
-        let output = self.frame(vec![]);
+        (menu.unwrap_or(help), self.frame(vec![]))
+    }
+
+    fn open_help_item(&mut self, help: &str, item: &str) -> (NodeId, FullOutput) {
+        let (help, output) = self.open_help_menu(help);
         self.frame(vec![access(control(&output, item), AccessAction::Click)]);
         self.frame(vec![]);
         (help, self.frame(vec![]))
@@ -58,7 +76,10 @@ fn control(output: &FullOutput, label: &str) -> NodeId {
     tree(output)
         .nodes
         .iter()
-        .find(|(_, node)| node.label() == Some(label) && node.supports_action(AccessAction::Click))
+        .find(|(_, node)| {
+            node.label().map(|s| s.trim_end_matches([' ', '⏵'])) == Some(label)
+                && node.supports_action(AccessAction::Click)
+        })
         .unwrap_or_else(|| panic!("Missing control {label}"))
         .0
 }
@@ -84,6 +105,49 @@ fn press(key: Key) -> Event {
         pressed: true,
         repeat: false,
         modifiers: Modifiers::NONE,
+    }
+}
+
+#[test]
+fn f2021_help_and_start_request_the_manual_home_and_first_track() {
+    for collapsed in [false, true] {
+        let mut view = DesktopView::new(Language::Japanese, vec2(480.0, 300.0));
+        view.ctx
+            .data_mut(|data| data.insert_temp(egui::Id::new("app-menu-test-platform"), collapsed));
+        let start = view.frame(vec![]);
+        let link = control(&start, "ドキュメント");
+        view.frame(vec![access(link, AccessAction::Focus)]);
+        let clicked = view.frame_with_platform_output(vec![press(Key::Enter)]);
+        assert_eq!(
+            clicked.platform_output.commands,
+            [egui::OutputCommand::OpenUrl(egui::OpenUrl::same_tab(
+                "https://nota-daw.github.io/nota-docs/start-here/first-track/",
+            ))]
+        );
+
+        let (help, output) = view.open_help_menu("ヘルプ");
+        let menu_link = tree(&output)
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.label() == Some("ドキュメント")
+                    && node.supports_action(AccessAction::Click)
+                    && node.role() == egui::accesskit::Role::Button
+            })
+            .expect("Help menu Documentation button")
+            .0;
+        let clicked = view.frame_with_platform_output(vec![access(menu_link, AccessAction::Click)]);
+        assert_eq!(
+            clicked.platform_output.commands,
+            [egui::OutputCommand::OpenUrl(egui::OpenUrl::same_tab(
+                "https://nota-daw.github.io/nota-docs/",
+            ))]
+        );
+        // Closing the hamburger menu returns focus to the control that opened it.
+        assert_eq!(
+            tree(&view.frame(vec![])).focus,
+            if collapsed { link } else { help }
+        );
     }
 }
 

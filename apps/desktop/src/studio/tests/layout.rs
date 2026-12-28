@@ -450,7 +450,7 @@ fn apply_length(view: &mut SessionView, track: TrackId, input: StudioInput, leng
     let before = view.session.stamp();
     let after = view.session.apply_manual(before, &input.commands).unwrap();
     view.studio
-        .keep_slot_selection_after_resize(before, after, track, 0);
+        .keep_selection_after_edit(before, after, &input.commands);
     assert_eq!(
         view.studio.session_selection(&view.session),
         Some(SessionSelection::Slot { track, scene: 0 })
@@ -618,4 +618,138 @@ fn session_inspector_length_double_click_edits_audio_without_rewriting_the_sourc
         view.session.document().manifest()["tracks"][1]["sessionSlots"][0],
         before
     );
+}
+
+#[test]
+fn session_inspector_colors_toggle_inheritance_and_keep_the_edited_target() {
+    use ndms_session::{SessionScenePatch, SessionSlotPatch};
+
+    let fixture = session().document().clone();
+    let mut manifest = fixture.manifest().clone();
+    manifest["tracks"][1]["sessionSlots"] = json!([]);
+    let session = ProjectSession::new(fixture.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let mut view = SessionView::new(350.0, session);
+    view.preferences.session_inspector = true;
+    view.studio.select_slot(view.session.stamp(), track, 0);
+    let mut starting = view.session.document().manifest().clone();
+    starting["tracks"][0]["sessionSlots"][0]["color"] = json!(-1);
+    starting["session"]["scenes"][0]["color"] = json!(-1);
+    let label = "Color 9 (Light)";
+    let apply = |view: &mut SessionView, input: StudioInput| {
+        let before = view.session.stamp();
+        let after = view.session.apply_manual(before, &input.commands).unwrap();
+        view.studio
+            .keep_selection_after_edit(before, after, &input.commands);
+    };
+    let (_, tree) = view.frame(vec![]);
+    let count = tree
+        .nodes
+        .iter()
+        .filter(|(_, node)| {
+            node.label()
+                .is_some_and(|label| label.starts_with("Color "))
+        })
+        .count();
+    assert_eq!(count, 18);
+    assert!(
+        tree.nodes
+            .iter()
+            .all(|(_, node)| node.label() != Some("Automatic"))
+    );
+    assert!(control(&tree, label).1.bounds().unwrap().x1 <= f64::from(view.width));
+    view.runtime.session_recording = true;
+    assert!(view.click(label).commands.is_empty());
+    view.runtime.session_recording = false;
+
+    for color in [25, -1] {
+        let input = view.click(label);
+        assert_eq!(
+            input.commands,
+            [Command::SetSessionSlot {
+                track,
+                scene: 0,
+                settings: SessionSlotPatch {
+                    color: Some(color),
+                    ..Default::default()
+                },
+            }]
+        );
+        apply(&mut view, input);
+        assert_eq!(
+            view.studio.session_selection(&view.session),
+            Some(SessionSelection::Slot { track, scene: 0 })
+        );
+        let (_, tree) = view.frame(vec![]);
+        assert_eq!(
+            control(&tree, label).1.toggled(),
+            Some(if color >= 0 {
+                accesskit::Toggled::True
+            } else {
+                accesskit::Toggled::False
+            })
+        );
+    }
+    assert_eq!(
+        view.session.document().manifest()["tracks"],
+        starting["tracks"]
+    );
+    view.session.undo(view.session.stamp()).unwrap();
+    assert_eq!(
+        view.session.document().manifest()["tracks"][0]["sessionSlots"][0]["color"],
+        25
+    );
+
+    assert_eq!(
+        view.click("Launch Intro").playback,
+        Some(StudioPlayback::LaunchScene(0))
+    );
+    let input = view.click("Color 1");
+    assert_eq!(
+        input.commands,
+        [Command::SetSessionScene {
+            scene: 0,
+            settings: SessionScenePatch {
+                color: Some(0),
+                ..Default::default()
+            },
+        }]
+    );
+    apply(&mut view, input);
+    assert_eq!(
+        view.studio.session_selection(&view.session),
+        Some(SessionSelection::Scene(0))
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session-colors.nota");
+    ndms_storage::save_as(view.session.document(), &path).unwrap();
+    let reopened = ProjectDocument::open(&path).unwrap();
+    assert_eq!(
+        reopened.manifest()["tracks"][0]["sessionSlots"][0]["color"],
+        25
+    );
+    assert_eq!(reopened.manifest()["session"]["scenes"][0]["color"], 0);
+
+    let (_, tree) = view.frame(vec![]);
+    assert_eq!(
+        control(&tree, "Color 1").1.toggled(),
+        Some(accesskit::Toggled::True)
+    );
+    let input = view.click("Color 1");
+    apply(&mut view, input);
+    assert_eq!(
+        view.session.document().manifest()["session"]["scenes"][0],
+        starting["session"]["scenes"][0]
+    );
+
+    let (_, tree) = view.frame(vec![]);
+    let stale = control(&tree, label).0;
+    view.session
+        .apply_manual(
+            view.session.stamp(),
+            &[Command::InsertSessionScene { scene: 0 }],
+        )
+        .unwrap();
+    assert!(view.frame(activate(stale)).0.commands.is_empty());
 }

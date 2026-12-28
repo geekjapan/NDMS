@@ -6,13 +6,23 @@
 mod eligibility_tests;
 
 use super::*;
-use crate::{arrangement::Scale, editor::AutomationPreview, song::Track};
+use crate::{
+    arrangement::{ClipClipboardAction, Scale, clipboard_shortcut, delete_pressed},
+    edit_grid::EditGrid,
+    editor::AutomationPreview,
+    song::Track,
+};
 use eframe::egui::{self, Key, PointerButton};
-use ndms_session::{AutomationLaneKey as Address, DeviceKind, ProjectSession, TrackId};
+use ndms_session::{
+    AutomationBreakpoint as Breakpoint, AutomationLaneKey as Address, DeviceKind, ProjectSession,
+    TrackId,
+};
 use std::collections::HashMap;
 
 const VOLUME: Address = Address(0, -1, -1);
 const PAN: Address = Address(1, -1, -1);
+const TEMPO: Address = Address(6, -1, -1);
+const BEAT_EPSILON: f64 = 1e-6;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LaneKind {
@@ -24,6 +34,7 @@ pub(crate) enum LaneKind {
 pub(crate) struct ArrangementLanes {
     rows: HashMap<Option<TrackId>, Row>,
     stamp: Option<Stamp>,
+    clipboard: RangeClipboard,
 }
 
 #[derive(Default)]
@@ -32,6 +43,8 @@ struct Row {
     edit: Lanes,
     drag: Option<Drag>,
     visible: bool,
+    selection_target: Option<AutomationTarget>,
+    paste_beat: Option<f64>,
     devices: Vec<DeviceControls>,
 }
 
@@ -185,7 +198,13 @@ impl<'a> Owner<'a> {
         )
     }
 
-    fn choose(&self, ui: &mut Ui, row: &mut Row, key: Option<Address>) -> Option<Address> {
+    fn choose(
+        &self,
+        ui: &mut Ui,
+        row: &mut Row,
+        key: Option<Address>,
+        include_tempo: bool,
+    ) -> Option<Address> {
         let mut picked = None;
         let mut option = |ui: &mut Ui, id: Address, label: String| {
             let Some(points) = self.points(id) else {
@@ -201,7 +220,38 @@ impl<'a> Owner<'a> {
                 ui.close();
             }
         };
+        let automated = (self.id().is_none()).then_some(VOLUME).into_iter().chain(
+            array(&self.node["automation"])
+                .iter()
+                .filter_map(Address::from_lane)
+                .filter(|&id| self.id().is_some() || id != VOLUME),
+        );
+        let mut pinned = false;
+        for id in automated.filter(|&id| self.points(id).is_some_and(|points| !points.is_empty())) {
+            let label = if id == TEMPO && include_tempo {
+                Some("Tempo".into())
+            } else {
+                row.resolve(self, id).map(|control| {
+                    id.device().map_or_else(
+                        || control.name.clone(),
+                        |(kind, index, _)| {
+                            format!("{} · {}", device_title(kind, index), control.name)
+                        },
+                    )
+                })
+            };
+            if let Some(label) = label {
+                pinned = true;
+                option(ui, id, label);
+            }
+        }
+        if pinned {
+            ui.separator();
+        }
         option(ui, VOLUME, "Volume".into());
+        if include_tempo {
+            option(ui, TEMPO, "Tempo".into());
+        }
         option(ui, PAN, "Pan".into());
         if self.node["type"] == 1 && self.id().is_some() {
             ui.menu_button("MIDI controllers", |ui| {
@@ -216,30 +266,16 @@ impl<'a> Owner<'a> {
                     });
             });
         }
-        for (kind, name, count) in [
-            (
-                DeviceKind::Midi,
-                "MIDI FX",
-                array(&self.node["midiEffects"]).len(),
-            ),
+        for (kind, count) in [
+            (DeviceKind::Midi, array(&self.node["midiEffects"]).len()),
             (
                 DeviceKind::Instrument,
-                "Instrument",
                 usize::from(self.node["type"] == 1 && self.id().is_some()),
             ),
-            (
-                DeviceKind::Audio,
-                "Audio FX",
-                array(&self.node["devices"]).len(),
-            ),
+            (DeviceKind::Audio, array(&self.node["devices"]).len()),
         ] {
             for index in 0..count {
-                let title = if kind == DeviceKind::Instrument {
-                    name.into()
-                } else {
-                    format!("{name} {}", index + 1)
-                };
-                ui.menu_button(title, |ui| {
+                ui.menu_button(device_title(kind, index), |ui| {
                     egui::ScrollArea::vertical()
                         .max_height(260.)
                         .show(ui, |ui| {
@@ -255,6 +291,14 @@ impl<'a> Owner<'a> {
             }
         }
         picked
+    }
+}
+
+fn device_title(kind: DeviceKind, index: usize) -> String {
+    match kind {
+        DeviceKind::Instrument => "Instrument".into(),
+        DeviceKind::Audio => format!("Audio FX {}", index + 1),
+        DeviceKind::Midi => format!("MIDI FX {}", index + 1),
     }
 }
 
@@ -327,6 +371,7 @@ impl ArrangementLanes {
             .is_some_and(|prior| prior.generation != stamp.generation)
         {
             self.rows.clear();
+            self.clipboard = RangeClipboard::default();
         }
         if self.stamp != Some(stamp) {
             self.rows
@@ -383,19 +428,19 @@ impl ArrangementLanes {
             .truncate()
             .selected_text(&name)
             .show_ui(ui, |ui| {
-                let value = (active == LaneKind::Parameter).then_some(key);
-                if let Some(id) = owner.choose(ui, row, value) {
-                    row.select(id);
-                    selected = Some(LaneKind::Parameter);
-                }
-                if track.is_none()
-                    && ui
-                        .selectable_label(active == LaneKind::Tempo, "Tempo")
-                        .clicked()
-                {
-                    row.clear_drag();
-                    selected = Some(LaneKind::Tempo);
-                    ui.close();
+                let value = match active {
+                    LaneKind::Tempo => TEMPO,
+                    LaneKind::Parameter => key,
+                };
+                if let Some(id) = owner.choose(ui, row, Some(value), track.is_none()) {
+                    if id == TEMPO {
+                        row.clear_drag();
+                        row.edit.automation_range = None;
+                        selected = Some(LaneKind::Tempo);
+                    } else {
+                        row.select(id);
+                        selected = Some(LaneKind::Parameter);
+                    }
                 }
             })
             .response
@@ -403,6 +448,24 @@ impl ArrangementLanes {
         selected
     }
 
+    pub(crate) fn set_paste_ruler(&mut self, id: egui::Id) {
+        self.clipboard.ruler = Some(id);
+    }
+
+    pub(crate) fn keyboard_range_edit(
+        &mut self,
+        ui: &Ui,
+        response: &egui::Response,
+        points: &mut Vec<Breakpoint>,
+        selection: &mut Option<[f64; 2]>,
+        paste_at: f64,
+    ) -> bool {
+        self.clipboard
+            .shortcut(ui, response)
+            .is_some_and(|action| self.clipboard.edit(points, selection, action, paste_at))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn show(
         &mut self,
         ui: &mut Ui,
@@ -410,6 +473,8 @@ impl ArrangementLanes {
         track: Option<&Track>,
         rect: Rect,
         scale: Scale<'_>,
+        grid: &EditGrid<'_>,
+        playhead: f64,
         out: &mut Vec<Command>,
     ) {
         let owner = Owner::new(session, track);
@@ -431,15 +496,51 @@ impl ArrangementLanes {
                 ),
             )
         });
+        if response.drag_started_by(PointerButton::Primary) || response.clicked() {
+            response.request_focus();
+        }
+        let data = row.resolve(&owner, key).zip(owner.points(key));
+        let target = data.as_ref().map(|(control, _)| control.lane.target);
+        if row.selection_target != target {
+            row.clear_drag();
+            row.edit.automation_range = None;
+            row.selection_target = target;
+        }
+        let mut context_action = None;
+        if response.secondary_clicked() {
+            row.paste_beat = response
+                .interact_pointer_pos()
+                .map(|pos| grid.snap(scale.beat(pos.x)));
+        }
         response.context_menu(|ui| {
-            if let Some(selected) = owner.choose(ui, row, Some(key)) {
+            if data.is_some() {
+                let selected = row.edit.automation_range.is_some();
+                for (action, label, enabled) in [
+                    (RangeAction::Copy, "Copy automation", selected),
+                    (RangeAction::Cut, "Cut automation", selected),
+                    (
+                        RangeAction::Paste,
+                        "Paste automation",
+                        self.clipboard.contents.is_some(),
+                    ),
+                    (RangeAction::Delete, "Delete automation selection", selected),
+                ] {
+                    if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                        context_action = Some(action);
+                        response.request_focus();
+                        ui.close();
+                    }
+                }
+                ui.separator();
+            }
+            if let Some(selected) = owner.choose(ui, row, Some(key), false) {
                 row.select(selected);
             }
         });
-        let Some((control, raw)) = row.resolve(&owner, key).zip(owner.points(key)) else {
+        let Some((control, raw)) = data else {
             return;
         };
-        let Some(points) = raw
+        let Some(mut points) = raw
             .iter()
             .map(|p| {
                 let value = p["value"].as_f64().filter(|v| (*v as f32).is_finite())?;
@@ -455,6 +556,53 @@ impl ArrangementLanes {
         };
         if points.windows(2).any(|w| w[0].time > w[1].time) {
             return;
+        }
+        if row.drag.is_none() && row.edit.range_gesture.is_none() {
+            let action = context_action
+                .map(|action| {
+                    (
+                        action,
+                        row.paste_beat.unwrap_or_else(|| grid.snap(playhead)),
+                    )
+                })
+                .or_else(|| {
+                    self.clipboard
+                        .shortcut(ui, &response)
+                        .map(|action| (action, grid.snap(playhead)))
+                });
+            if let Some((action, paste_at)) = action {
+                let mut edited = points
+                    .iter()
+                    .map(|point| Breakpoint {
+                        beat: point.time,
+                        value: point.value,
+                        curve: point.curve,
+                    })
+                    .collect();
+                let mut selection = row.edit.automation_range;
+                if self
+                    .clipboard
+                    .edit(&mut edited, &mut selection, action, paste_at)
+                {
+                    let next: Vec<_> = edited
+                        .into_iter()
+                        .map(|point| Point {
+                            time: point.beat,
+                            value: point.value,
+                            curve: point.curve,
+                        })
+                        .collect();
+                    let [min, max] = control.lane.range;
+                    if next
+                        .iter()
+                        .all(|p| (min..=max).contains(&p.value) || points.contains(p))
+                        && append_changes(control.lane.target, &points, &next, out)
+                    {
+                        points = next;
+                        row.edit.automation_range = selection;
+                    }
+                }
+            }
         }
         row.graph(
             ui,
@@ -677,5 +825,148 @@ impl Row {
                 color(INK),
             );
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RangeAction {
+    Copy,
+    Cut,
+    Paste,
+    Duplicate,
+    Delete,
+}
+
+impl RangeAction {
+    fn shortcut(ui: &Ui) -> Option<Self> {
+        match ui.input_mut(clipboard_shortcut) {
+            Some(ClipClipboardAction::Copy) => Some(Self::Copy),
+            Some(ClipClipboardAction::Cut) => Some(Self::Cut),
+            Some(ClipClipboardAction::Paste) => Some(Self::Paste),
+            _ if ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::D)) => {
+                Some(Self::Duplicate)
+            }
+            _ if delete_pressed(ui) => Some(Self::Delete),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct RangeClipboard {
+    contents: Option<(f64, Vec<Breakpoint>)>,
+    ruler: Option<egui::Id>,
+    last_lane: Option<egui::Id>,
+}
+
+impl RangeClipboard {
+    fn shortcut(&mut self, ui: &Ui, response: &egui::Response) -> Option<RangeAction> {
+        if !ui.input(|input| input.focused)
+            || egui::Popup::is_any_open(ui.ctx())
+            || !ui.memory(|memory| memory.is_above_modal_layer(response.layer_id))
+        {
+            return None;
+        }
+        if response.has_focus() {
+            self.last_lane = Some(response.id);
+            return RangeAction::shortcut(ui);
+        }
+        if self.contents.is_some()
+            && self
+                .ruler
+                .is_some_and(|id| ui.memory(|memory| memory.has_focus(id)))
+            && self
+                .last_lane
+                .is_none_or(|id| id == response.id || ui.ctx().read_response(id).is_none())
+            && ui.input(|input| {
+                input.events.iter().any(|event| match event {
+                    egui::Event::Paste(_) => true,
+                    egui::Event::Key {
+                        key: Key::V,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => modifiers.matches_logically(egui::Modifiers::COMMAND),
+                    _ => false,
+                })
+            })
+        {
+            return (ui.input_mut(clipboard_shortcut) == Some(ClipClipboardAction::Paste))
+                .then_some(RangeAction::Paste);
+        }
+        None
+    }
+
+    fn edit(
+        &mut self,
+        points: &mut Vec<Breakpoint>,
+        selection: &mut Option<[f64; 2]>,
+        action: RangeAction,
+        paste_at: f64,
+    ) -> bool {
+        let duplicate;
+        let (at, contents) = if action == RangeAction::Paste {
+            (paste_at, self.contents.as_ref())
+        } else {
+            let Some([start, end]) = *selection else {
+                return false;
+            };
+            let length = end - start;
+            if !length.is_finite() || length <= BEAT_EPSILON {
+                return false;
+            }
+            let includes =
+                |p: &Breakpoint| (start - BEAT_EPSILON..=end + BEAT_EPSILON).contains(&p.beat);
+            let contents = || {
+                let source: Vec<_> = points
+                    .iter()
+                    .filter(|p| includes(p))
+                    .map(|p| Breakpoint {
+                        beat: (p.beat - start).clamp(0.0, length),
+                        ..*p
+                    })
+                    .collect();
+                (!source.is_empty()).then_some((length, source))
+            };
+            match action {
+                RangeAction::Duplicate => {
+                    duplicate = contents();
+                    (end, duplicate.as_ref())
+                }
+                RangeAction::Copy | RangeAction::Cut | RangeAction::Delete => {
+                    if action != RangeAction::Delete {
+                        self.contents = contents();
+                    }
+                    if action == RangeAction::Copy {
+                        return false;
+                    }
+                    points.retain(|p| !includes(p));
+                    return true;
+                }
+                RangeAction::Paste => unreachable!(),
+            }
+        };
+        let Some((length, source)) = contents else {
+            return false;
+        };
+        let end = at + length;
+        if !at.is_finite() || at < 0.0 || !end.is_finite() || end <= at {
+            return false;
+        }
+        // Keep an existing point at the seam, including both sides of a tempo step.
+        let boundary = points.iter().any(|p| (p.beat - at).abs() <= BEAT_EPSILON);
+        points.retain(|p| p.beat <= at + BEAT_EPSILON || p.beat > end + BEAT_EPSILON);
+        points.extend(
+            source
+                .iter()
+                .filter(|p| !boundary || p.beat > BEAT_EPSILON)
+                .map(|p| Breakpoint {
+                    beat: at + p.beat,
+                    ..*p
+                }),
+        );
+        points.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+        *selection = Some([at, end]);
+        true
     }
 }

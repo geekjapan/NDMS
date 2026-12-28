@@ -94,13 +94,13 @@ fn simulate(
         .get_or_insert_with(TestPort::default)
         .queued
         .extend(packets);
-    let (commands, edits) = controller.poll_with_hosted(
+    let (commands, edits, _) = controller.poll_with_hosted(
         &Context::default(),
-        Some(session),
-        session.track_id(1),
+        (Some(session), session.track_id(1)),
         true,
         (surface, intent),
         &mut |_, _, _, _| {},
+        None,
     );
     assert!(
         commands.is_empty(),

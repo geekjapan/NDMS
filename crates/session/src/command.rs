@@ -263,6 +263,15 @@ impl BuiltinDeviceEdit {
     }
 }
 
+/// Note-relative replacement curves for a version-five LILT take.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NoteLiltEdit {
+    pub note: NoteId,
+    pub fields: [f64; 18],
+    /// Vibrato, attack, release, and drift. A missing curve keeps that layer.
+    pub layers: [Option<Vec<[f64; 2]>>; 4],
+}
+
 /// Authored properties of a Session MIDI note.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -646,6 +655,10 @@ pub enum Command {
         scene: usize,
         rule: crate::SessionLandingRule,
     },
+    SetSessionLaunchMapping {
+        target: crate::LaunchTarget,
+        mapping: Option<crate::LaunchMapping>,
+    },
     SetSessionSlotStopButton {
         track: TrackId,
         scene: usize,
@@ -758,6 +771,11 @@ pub enum Command {
         delay_ms: f64,
         fade_ms: f64,
         replace_bend: bool,
+    },
+    #[serde(skip)]
+    StoreNoteLilt {
+        clip: ClipId,
+        takes: Vec<NoteLiltEdit>,
     },
     SetNoteLiltBypass {
         clip: ClipId,

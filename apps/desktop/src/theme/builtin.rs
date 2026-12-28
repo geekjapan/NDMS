@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use eframe::egui::{self, Color32};
 use serde::{Deserialize, Serialize};
 
+use super::track_palette::{RETURN_A, RETURN_B, SHADE_DOWN, SHADE_UP};
 use super::{
     AMBER, AMBER_WELL, BASE, CANVAS, CONTROL, DANGER, GREEN, GRID, INK, LINE, MUTED, PANEL,
     SELECTED, SOLO, SUBTLE, TRACKS, WARNING, WELL,
@@ -223,6 +224,23 @@ pub(super) fn wear(look: bool, appearance: Appearance, palette: Option<Palette>)
         if let Some(palette) = palette {
             for (stock, shade) in STOCK.into_iter().chain(TRACKS).zip(palette.tokens(look)) {
                 colors.insert(stock.to_array(), rgb(*shade));
+            }
+            let (lighter, darker, second_return) = match palette {
+                Palette::StudioDark => (0xFFFFFF, 0x17181A, 0x7A889A),
+                Palette::StudioLight => (0xFFFFFF, 0x16171A, 0x4E5B6D),
+                Palette::EmberGraphite => (0xFFFFFF, 0x141210, 0x6B907B),
+                Palette::EmberPaper => (0xFFFCF2, 0x3A3227, 0x3E6A4D),
+            };
+            for (stock, shade) in [
+                (SHADE_UP, lighter),
+                (SHADE_DOWN, darker),
+                (
+                    RETURN_A,
+                    palette.tokens(look)[STOCK.len() + TRACKS.len() - 1],
+                ),
+                (RETURN_B, second_return),
+            ] {
+                colors.insert(stock.to_array(), rgb(shade));
             }
         }
         if let Some(accent) = appearance.accent.override_color(appearance.custom_accent) {

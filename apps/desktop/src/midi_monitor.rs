@@ -3,12 +3,16 @@
 use eframe::egui::Context;
 use ndms_session::{Command, ProjectSession, TrackId};
 
+pub(crate) mod cue_learn;
+
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod gamepad;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) mod hosted;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod mapping;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub(crate) mod session_launch;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use controller::*;
 
@@ -144,9 +148,26 @@ impl Monitor {
         Some(response)
     }
 
-    pub(crate) fn prepare_hosted_card(&self, _ctx: &Context, _session: Option<&ProjectSession>) {
+    pub(crate) fn prepare_hosted_card(
+        &mut self,
+        _ctx: &Context,
+        _session: Option<&ProjectSession>,
+    ) {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        hosted::prepare_card(_ctx, self.controller.card_controls(_session));
+        {
+            self.controller.sync_project(_session);
+            hosted::prepare_card(_ctx, self.controller.card_controls(_session));
+            cue_learn::prepare(
+                _ctx,
+                _session
+                    .filter(|_| self.controller.learn_input_available())
+                    .map(ProjectSession::stamp),
+            );
+            session_launch::prepare(
+                _ctx,
+                self.controller.learn_session && self.controller.learn_input_available(),
+            );
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -156,12 +177,12 @@ impl Monitor {
         poll: &ndms_io::gamepad::Poll,
         session: Option<&ProjectSession>,
         selected: Option<TrackId>,
-        (editing, receiving): (bool, bool),
+        (editing, receiving, recording): (bool, bool, Option<ndms_session::LaunchTarget>),
         editor: &mut crate::devices_editor::DeviceEditor,
-    ) -> (GamepadActivity, Vec<Command>) {
+    ) -> (GamepadActivity, Vec<Command>, Vec<session_launch::Edge>) {
         if poll.devices.is_empty() && poll.events.is_empty() && !self.controller.has_gamepad_state()
         {
-            return (GamepadActivity::default(), Vec::new());
+            return (GamepadActivity::default(), Vec::new(), Vec::new());
         }
         #[cfg(any(
             target_os = "macos",
@@ -188,6 +209,7 @@ impl Monitor {
                 editing,
                 receiving,
             },
+            recording,
         );
         #[cfg(any(
             target_os = "macos",
@@ -205,18 +227,20 @@ impl Monitor {
                 std::mem::take(&mut edits.hosted).into_values().collect(),
             );
         }
-        (activity, edits.commands())
+        let launches = std::mem::take(&mut edits.launches);
+        (activity, edits.commands(), launches)
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub(crate) fn poll_hosted(
         &mut self,
         ctx: &Context,
         session: Option<&ProjectSession>,
         selected: Option<TrackId>,
-        enabled: bool,
+        (enabled, recording): (bool, Option<ndms_session::LaunchTarget>),
         _editor: &mut crate::devices_editor::DeviceEditor,
         mut incoming: impl FnMut(bool, u8, u8, u8),
-    ) -> Vec<Command> {
+    ) -> (Vec<Command>, Vec<session_launch::Edge>) {
         #[cfg(any(
             target_os = "macos",
             all(
@@ -226,13 +250,13 @@ impl Monitor {
         ))]
         {
             let surface = session.and_then(|session| _editor.hosted_midi_surface(session));
-            let (mut commands, edits) = self.controller.poll_with_hosted(
+            let (mut commands, edits, launches) = self.controller.poll_with_hosted(
                 ctx,
-                session,
-                selected,
+                (session, selected),
                 enabled,
                 (surface.as_ref(), hosted::take_intent(ctx)),
                 &mut incoming,
+                Some(recording),
             );
             if let Some(session) = session.filter(|_| enabled) {
                 _editor.stage_hosted_midi(ctx, session, edits);
@@ -246,7 +270,7 @@ impl Monitor {
                     &mut |_, _, _, _| {},
                 ));
             }
-            commands
+            (commands, launches)
         }
         #[cfg(not(any(
             target_os = "macos",
@@ -255,7 +279,17 @@ impl Monitor {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         )))]
-        self.poll(ctx, session, selected, enabled, incoming)
+        {
+            let (commands, _, launches) = self.controller.poll_with_hosted(
+                ctx,
+                (session, selected),
+                enabled,
+                (None, None),
+                &mut incoming,
+                Some(recording),
+            );
+            (commands, launches)
+        }
     }
 
     #[cfg(any(

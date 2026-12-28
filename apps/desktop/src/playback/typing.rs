@@ -330,13 +330,14 @@ impl Desktop {
             .recording
             .gamepad_take()
             .map(|(path, start)| (path.to_owned(), start));
-        let gamepad_available = gamepad_enabled
+        let gamepad_mapping_available = gamepad_enabled
             && available
-            && (!self.recording.busy() || take.is_some())
             && (detached.is_some()
                 || ctx.input(|input| {
                     input.focused && !input.events.contains(&Event::WindowFocused(false))
                 }));
+        let gamepad_available =
+            gamepad_mapping_available && (!self.recording.busy() || take.is_some());
         let ready = self.workspace.as_ref().filter(|w| {
             (keyboard_available || gamepad_available) && self.playback.studio_ready(&w.session)
         });
@@ -361,14 +362,20 @@ impl Desktop {
             });
         let poll = self.playback.typing.gamepads.poll(ctx, gamepad_enabled);
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        let (mapped, commands) = self.midi_monitor.map_gamepads(
+        let controller_slot = self.controller_recording_slot();
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        let (mapped, commands, launches) = self.midi_monitor.map_gamepads(
             ctx,
             &poll,
             self.workspace.as_ref().map(|w| &w.session),
             self.workspace
                 .as_ref()
                 .and_then(crate::Workspace::selected_track),
-            (available && !self.recording.busy(), gamepad_available),
+            (
+                available && !self.recording.busy(),
+                gamepad_mapping_available,
+                controller_slot,
+            ),
             &mut self.device_editor,
         );
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -479,7 +486,11 @@ impl Desktop {
                 Some("Gamepad input overflowed. Held notes were released.".into());
         }
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        if !commands.is_empty() {
+        for launch in launches {
+            self.controller_launch(ctx, launch);
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        if !commands.is_empty() && !self.recording.busy() {
             let before = self.workspace.as_ref().map(|w| stamp(&w.session));
             self.edit_with_routing(ctx, true, |session| {
                 session.apply_manual(session.stamp(), &commands)

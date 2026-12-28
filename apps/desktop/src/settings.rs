@@ -24,6 +24,8 @@ pub enum Shortcut {
     SaveAs,
     Export,
     Quit,
+    #[serde(rename = "view.openMenu")]
+    OpenMenu,
     #[serde(rename = "view.fullscreen")]
     Fullscreen,
     #[serde(rename = "view.automation")]
@@ -108,6 +110,11 @@ const PIANO: [(Shortcut, &str, Key); 17] = [
 ];
 
 fn commands() -> impl Iterator<Item = (Shortcut, &'static str, KeyboardShortcut)> {
+    command_bindings()
+        .filter(|(id, ..)| *id != OpenMenu || crate::workspace_ui::app_menu::PLATFORM_HAS_MENU_KEY)
+}
+
+fn command_bindings() -> impl Iterator<Item = (Shortcut, &'static str, KeyboardShortcut)> {
     COMMANDS.iter().copied().chain(
         PIANO.map(|(id, label, key)| (id, label, KeyboardShortcut::new(Modifiers::NONE, key))),
     )
@@ -143,6 +150,11 @@ const COMMANDS: &[(Shortcut, &str, KeyboardShortcut)] = &[
         Quit,
         "Quit NDMS",
         KeyboardShortcut::new(Modifiers::COMMAND, Key::Q),
+    ),
+    (
+        OpenMenu,
+        "Open menu",
+        KeyboardShortcut::new(Modifiers::NONE, Key::F10),
     ),
     (Fullscreen, "Toggle full screen", FULLSCREEN_BINDING),
     (
@@ -278,6 +290,12 @@ impl Language {
             "File" => "ファイル",
             "Edit" => "編集",
             "View" => "表示",
+            "Menu" => "メニュー",
+            "Open menu" => "メニューを開く",
+            "Menu bar" => "メニューバー",
+            "Show menu bar" => "メニューバーを表示",
+            "Hidden" => "非表示",
+            "Shown" => "表示",
             "Toggle full screen" => "全画面表示を切り替え",
             "Clip editor fills the window" => "クリップエディターをウィンドウいっぱいに表示",
             "Restore split view" => "分割表示に戻す",
@@ -672,6 +690,12 @@ impl Language {
             "Discard and retry take" => "テイクを破棄して録り直す",
             "Tap the beat to set the tempo" => "拍に合わせてタップしてテンポを設定",
             "Automation" => "オートメーション",
+            "Automation Record" => "オートメーション録音",
+            "Undo palette insertion" => "パレットからの挿入を取り消す",
+            "Record tempo changes during playback" => "再生中のテンポ操作を記録",
+            "Tempo automation recording needs Arrangement playback without loop or count-in." => {
+                "テンポの記録には、ループやカウントインのないアレンジメント再生が必要です。"
+            }
             "Toggle automation mode" => "オートメーションの表示を切り替え",
             "Re-enable automation" => "オートメーションを再有効化",
             "Beat" => "拍",
@@ -1037,6 +1061,7 @@ pub struct Preferences {
     pub fade_audio_on_split: bool,
     pub open_detail_on_select: bool,
     pub(crate) detail_tab_text: bool,
+    pub(crate) show_menu_bar: bool,
     pub arrangement_show_meter_track: bool,
     pub transport_show_time: bool,
     pub(crate) arm_on_select: bool,
@@ -1082,6 +1107,7 @@ impl Default for Preferences {
             fade_audio_on_split: true,
             open_detail_on_select: false,
             detail_tab_text: false,
+            show_menu_bar: false,
             arrangement_show_meter_track: false,
             transport_show_time: false,
             arm_on_select: false,
@@ -1155,6 +1181,7 @@ impl Preferences {
             BrowserEditPath,
         ]
         .into_iter()
+        .chain(crate::workspace_ui::app_menu::PLATFORM_HAS_MENU_KEY.then_some(OpenMenu))
         .chain(displaced)
         {
             if !prefs.is_edited(id)
@@ -1204,7 +1231,7 @@ impl Preferences {
 
     fn binding(&self, command: Shortcut) -> KeyboardShortcut {
         self.shortcuts.get(&command).copied().unwrap_or_else(|| {
-            commands()
+            command_bindings()
                 .find(|(id, ..)| *id == command)
                 .expect("registered shortcut")
                 .2
@@ -1257,6 +1284,7 @@ impl Preferences {
                 && !(matches!(
                     command,
                     Fullscreen
+                        | OpenMenu
                         | AutomationMode
                         | MaximizeClip
                         | Consolidate

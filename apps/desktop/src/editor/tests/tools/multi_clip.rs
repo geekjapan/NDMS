@@ -79,6 +79,10 @@ fn select_arrangement_clips(roll: &mut Roll) {
 }
 
 fn selected_roll() -> Roll {
+    selected_roll_with(|_| {})
+}
+
+fn selected_roll_with(setup: impl FnOnce(&mut Value)) -> Roll {
     let mut roll = Roll::new();
     let mut manifest = roll.session.document().manifest().clone();
     let first = &mut manifest["tracks"][0]["midiClips"][0];
@@ -97,6 +101,7 @@ fn selected_roll() -> Roll {
             ]}
         ]
     });
+    setup(&mut manifest);
     let document = roll.session.document().with_manifest(manifest).unwrap();
     roll.session = ProjectSession::new(document);
     select_arrangement_clips(&mut roll);
@@ -151,6 +156,44 @@ fn generator_previews_distinct_selected_clips_with_their_own_length_and_one_undo
     assert_eq!(roll.session.document().manifest(), &before);
     assert!(!roll.session.can_undo());
     let expected = result.clone();
+    let graph = ndms_realtime::GraphStamp {
+        generation: stamp.generation,
+        revision: stamp.revision,
+    };
+    let mut renderer = ndms_engine::Renderer::prepare(roll.session.document(), 48_000).unwrap();
+    let instruments = renderer.observe_instruments().unwrap().unwrap();
+    let (mut control, mut endpoint) = ndms_realtime::connect(renderer, graph);
+    control
+        .preview_midi(
+            graph,
+            ndms_engine::MidiPreview::prepare(candidate.document(), 48_000.0).unwrap(),
+        )
+        .unwrap();
+    let mut block = [[0.0; 2]; 128];
+    control.play();
+    for (track, sample) in [(0, 0), (1, 144_000)] {
+        control.seek(sample);
+        endpoint.process(&mut block);
+        assert_eq!(instruments.sounding_notes(track), Some([1 << 36, 0]));
+        assert!(block.iter().flatten().any(|sample| sample.abs() > 1e-3));
+    }
+    roll.choose(Key::Escape);
+    assert!(roll.editor.piano_preview(stamp).is_none());
+    control.cancel_midi_preview();
+    endpoint.process(&mut block);
+    assert_eq!(instruments.sounding_notes(1), Some([0, 0]));
+    control.seek(150_001);
+    endpoint.process(&mut block);
+    assert_eq!(instruments.sounding_notes(1), Some([0, 1 << (67 - 64)]));
+    assert_eq!(roll.session.document().manifest(), &before);
+    assert!(!roll.session.can_undo());
+
+    roll.generate("Euclidean", false);
+    assert!(roll.control("More…").1.is_empty());
+    assert!(roll.control("Clip scope").1.is_empty());
+    assert!(roll.control("Whole selected clips").1.is_empty());
+    assert!(roll.control("Clip scope").1.is_empty());
+    assert!(roll.control("More…").1.is_empty());
     let (_, edits) = roll.control("Apply");
     let mut app = crate::Desktop::empty(None, vec![]);
     let mut workspace =
@@ -210,4 +253,256 @@ fn transform_changes_only_the_notes_selected_in_each_clip_and_cancels_without_hi
     assert!(roll.editor.piano_preview(roll.session.stamp()).is_none());
     assert_eq!(roll.session.document().manifest(), &before);
     assert!(!roll.session.can_undo());
+}
+
+fn tool_preview(roll: &Roll) -> Option<Value> {
+    let stamp = roll.session.stamp();
+    let (_, commands) = roll.editor.piano_preview(stamp)?;
+    Some(
+        roll.session
+            .preview(stamp, commands)
+            .unwrap()
+            .document()
+            .manifest()
+            .clone(),
+    )
+}
+
+fn set_numeric(roll: &mut Roll, display: &str, value: f64) {
+    use eframe::egui::accesskit::ActionData;
+
+    let tree = roll
+        .frame(Vec::new())
+        .0
+        .platform_output
+        .accesskit_update
+        .unwrap();
+    let target = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.value() == Some(display))
+        .unwrap_or_else(|| {
+            panic!(
+                "missing numeric control {display}: {:?}",
+                tree.nodes
+                    .iter()
+                    .filter_map(|(_, node)| node.value())
+                    .collect::<Vec<_>>()
+            )
+        })
+        .0;
+    assert!(
+        roll.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+            target,
+            action: Action::SetValue,
+            data: Some(ActionData::NumericValue(value)),
+        })])
+        .1
+        .is_empty()
+    );
+}
+
+#[test]
+fn all_clip_tools_preview_and_apply_to_the_selected_notes_in_two_clips() {
+    for (tool, transform) in [
+        ("Rhythm", false),
+        ("Seed", false),
+        ("Stacks", false),
+        ("Euclidean", false),
+        ("Melodic Steps", false),
+        ("Shape", false),
+        ("Arpeggiate", true),
+        ("Connect", true),
+        ("Ornament", true),
+        ("Quantize", true),
+        ("Randomize", true),
+        ("Recombine", true),
+        ("Span", true),
+        ("Strum", true),
+        ("Time Warp", true),
+        ("Velocity Shaper", true),
+    ] {
+        let mut roll = selected_roll_with(|manifest| {
+            for (track, chord, landing, shift) in [(0, [60, 65], 69, 0.0), (1, [63, 67], 70, 0.05)]
+            {
+                let notes = json!([
+                    {"pitch": chord[0], "start": 0.53 + shift, "length": 0.6, "velocity": 0.75},
+                    {"pitch": chord[1], "start": 0.53 + shift, "length": 0.06, "velocity": 0.62},
+                    {"pitch": landing, "start": 1.38 + shift, "length": 0.2, "velocity": 0.8},
+                    {"pitch": 56, "start": 1.8, "length": 0.15, "velocity": 0.6, "marker": "untouched"}
+                ]);
+                manifest["tracks"][track]["midiClips"][0]["notes"] = notes.clone();
+                if track == 0 {
+                    manifest["tracks"][track]["midiClips"][1]["notes"] = notes;
+                }
+            }
+        });
+        let before = roll.session.document().manifest().clone();
+        for track in 0..2 {
+            let track = roll.session.track_id(track).unwrap();
+            let clip = roll.session.clip_id(track, ClipKind::Midi, 0).unwrap();
+            roll.editor
+                .selected_notes
+                .extend(&roll.session.note_ids(clip).unwrap()[..3]);
+        }
+        roll.generate(tool, transform);
+        assert!(roll.control("More…").1.is_empty());
+        match tool {
+            "Randomize" => {
+                set_numeric(&mut roll, "50.0%", 100.0);
+                assert!(roll.control("Stay in scale").1.is_empty());
+            }
+            "Recombine" => {
+                assert!(roll.control("Shuffle Pitch").1.is_empty());
+                assert!(roll.control("Mirror Pitch").1.is_empty());
+            }
+            _ => {}
+        }
+        assert!(roll.control("More…").1.is_empty());
+        let original_tuning = tool_preview(&roll);
+        for control in ["Set Scale", "D", "Harmonic Minor", "Set Scale"] {
+            assert!(roll.control(control).1.is_empty(), "{tool}: {control}");
+        }
+        assert!(roll.control("More…").1.is_empty());
+        let replace = tool_preview(&roll).unwrap_or_else(|| panic!("{tool}: no Replace preview"));
+        assert!(roll.control("New seed").1.is_empty());
+        let rerolled = tool_preview(&roll);
+        if matches!(tool, "Rhythm" | "Seed" | "Melodic Steps" | "Randomize") {
+            assert_ne!(rerolled.as_ref(), Some(&replace), "{tool}: New seed");
+        } else {
+            assert_eq!(
+                rerolled.as_ref(),
+                Some(&replace),
+                "{tool}: deterministic settings"
+            );
+        }
+        set_numeric(&mut roll, "Seed 2", 1.0);
+        assert_eq!(
+            tool_preview(&roll).as_ref(),
+            Some(&replace),
+            "{tool}: fixed seed"
+        );
+
+        if matches!(
+            tool,
+            "Seed" | "Stacks" | "Melodic Steps" | "Shape" | "Connect" | "Ornament"
+        ) {
+            assert_ne!(
+                original_tuning.as_ref(),
+                Some(&replace),
+                "{tool}: scale preview"
+            );
+        }
+
+        assert!(roll.control("Add").1.is_empty());
+        let add = tool_preview(&roll).unwrap_or_else(|| before.clone());
+        assert!(roll.control("More…").1.is_empty());
+        for (track, clip_len) in [(0, 4.0), (1, 2.0)] {
+            let original = array(&before["tracks"][track]["midiClips"][0]["notes"]);
+            let replace_notes = array(&replace["tracks"][track]["midiClips"][0]["notes"]);
+            let add_notes = array(&add["tracks"][track]["midiClips"][0]["notes"]);
+            assert_ne!(replace_notes, original, "{tool}, track {track}: Replace");
+            assert_eq!(
+                &add_notes[..original.len()],
+                original,
+                "{tool}, track {track}: Add"
+            );
+            assert!(
+                replace_notes.contains(&original[3]),
+                "{tool}, track {track}: unselected note"
+            );
+            for note in replace_notes.iter().chain(add_notes) {
+                let start = note["start"].as_f64().unwrap();
+                let len = note["length"].as_f64().unwrap();
+                assert!(
+                    start >= 0.0 && len > 0.0 && start + len <= clip_len,
+                    "{tool}: {note}"
+                );
+                if matches!(
+                    tool,
+                    "Seed"
+                        | "Stacks"
+                        | "Melodic Steps"
+                        | "Shape"
+                        | "Connect"
+                        | "Ornament"
+                        | "Randomize"
+                        | "Recombine"
+                ) && !original.iter().any(|old| old["pitch"] == note["pitch"])
+                {
+                    let pitch = note["pitch"].as_u64().unwrap();
+                    assert!(
+                        matches!(pitch % 12, 1 | 2 | 4 | 5 | 7 | 9 | 10),
+                        "{tool}: {note}"
+                    );
+                }
+                if matches!(tool, "Rhythm" | "Euclidean") && !original.contains(note) {
+                    assert_eq!(note["pitch"], 36, "{tool}");
+                }
+            }
+            if matches!(
+                tool,
+                "Rhythm"
+                    | "Seed"
+                    | "Stacks"
+                    | "Euclidean"
+                    | "Melodic Steps"
+                    | "Shape"
+                    | "Connect"
+                    | "Ornament"
+                    | "Quantize"
+                    | "Strum"
+            ) {
+                assert!(
+                    add_notes.len() > original.len(),
+                    "{tool}, track {track}: Add produced no notes"
+                );
+            }
+        }
+        assert_eq!(
+            replace["tracks"][1]["midiClips"][1],
+            before["tracks"][1]["midiClips"][1]
+        );
+        assert_eq!(
+            add["tracks"][1]["midiClips"][1],
+            before["tracks"][1]["midiClips"][1]
+        );
+
+        let (_, commands) = roll.control("Apply");
+        if add == before {
+            assert!(
+                commands.is_empty(),
+                "{tool}: Add would duplicate existing notes"
+            );
+        } else {
+            roll.apply(&commands);
+            assert_eq!(roll.session.document().manifest(), &add, "{tool}: Add");
+            roll.undo();
+            assert_eq!(
+                roll.session.document().manifest(),
+                &before,
+                "{tool}: undo Add"
+            );
+        }
+
+        assert!(roll.control("More…").1.is_empty());
+        assert!(roll.control("Replace").1.is_empty());
+        assert!(roll.control("More…").1.is_empty());
+        assert_eq!(roll.session.document().manifest(), &before);
+        assert!(!roll.session.can_undo());
+        let (_, commands) = roll.control("Apply");
+        roll.apply(&commands);
+        assert_eq!(roll.session.document().manifest(), &replace, "{tool}");
+        roll.undo();
+        assert_eq!(roll.session.document().manifest(), &before, "{tool}");
+
+        assert!(roll.control("More…").1.is_empty());
+        assert!(roll.control("New seed").1.is_empty());
+        assert!(roll.control("More…").1.is_empty());
+        assert!(tool_preview(&roll).is_some(), "{tool}: rearmed preview");
+        assert!(roll.control("Cancel").1.is_empty());
+        assert!(tool_preview(&roll).is_none(), "{tool}: canceled audition");
+        assert_eq!(roll.session.document().manifest(), &before, "{tool}");
+        assert!(!roll.session.can_undo());
+    }
 }

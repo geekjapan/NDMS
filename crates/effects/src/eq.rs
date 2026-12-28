@@ -653,7 +653,7 @@ impl Processor for Eq {
         };
         let decay = (-(frames.len() as f64) / (0.3 * self.rate)).exp() as f32;
         let auto_db = (20.0 * self.auto_target.log10()) as f32;
-        let silent = frames.iter().flatten().all(|sample| sample.abs() <= 1e-5);
+        let silent = crate::quiet_audio(frames);
         if !matches!(self.phase, Phase::Linear(_)) && silent && self.quiet_frames > 16_384 {
             if let Some(meter) = &mut self.meter {
                 meter.begin();

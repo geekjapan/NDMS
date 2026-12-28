@@ -819,6 +819,10 @@ impl VoiceEngine for Volt {
         };
         let wheel_lfo = f64::from(self.wheel_lfo * self.mod_wheel) * 2.0;
         let rate_inverse = self.rate.recip();
+        let oscillator_levels = self
+            .oscillators
+            .each_ref()
+            .map(|oscillator| f64::from(oscillator.level) / (1.0 + self.partner_level));
 
         for output in output {
             let lfo = [
@@ -895,8 +899,8 @@ impl VoiceEngine for Volt {
                             &mut voice.partner_phases[index],
                             advance * self.partner_ratio,
                         );
-                        signal[0] = (main + detuned * self.partner_level)
-                            * (f64::from(oscillator.level) / (1.0 + self.partner_level));
+                        signal[0] =
+                            (main + detuned * self.partner_level) * oscillator_levels[index];
                         signal[1] = signal[0];
                     } else {
                         for (phase, copy) in voice.phases[index]

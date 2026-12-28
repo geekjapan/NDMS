@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{project_focus, quiet_button, strong};
+use super::{documentation, project_focus, quiet_button, strong};
 use crate::{Action, settings::Language};
 use eframe::egui::{self, Context, Id, Key, Modifiers, Ui, vec2};
 
@@ -108,9 +108,21 @@ impl Dialog {
     }
 }
 
-pub(super) fn menu(ui: &mut Ui, language: Language, actions: &mut Vec<Action>) {
+pub(super) fn menu(
+    ui: &mut Ui,
+    language: Language,
+    actions: &mut Vec<Action>,
+    return_focus: Option<Id>,
+) -> Id {
     let mut page = None;
+    let mut opened_docs = false;
     let menu = ui.menu_button(language.text("Help"), |ui| {
+        let docs = ui.button(documentation::label(language));
+        if project_focus(ui, docs).clicked() {
+            documentation::Page::Home.open(ui.ctx());
+            opened_docs = true;
+            ui.close();
+        }
         for item in [Page::WhatsNew, Page::About] {
             let response = ui.button(language.text(item.title()));
             if project_focus(ui, response).clicked() {
@@ -122,13 +134,15 @@ pub(super) fn menu(ui: &mut Ui, language: Language, actions: &mut Vec<Action>) {
     if let Some(page) = page {
         actions.push(Action::OpenHelp(Dialog {
             page,
-            source: menu.response.id,
+            source: return_focus.unwrap_or(menu.response.id),
             initial_focus: true,
         }));
-    } else if menu.inner.is_some() && ui.input(|input| input.key_pressed(Key::Escape)) {
+    } else if opened_docs
+        || (menu.inner.is_some() && ui.input(|input| input.key_pressed(Key::Escape)))
+    {
         menu.response.request_focus();
     }
-    opener_focus(ui, menu.response);
+    opener_focus(ui, menu.response).id
 }
 
 pub(super) fn version_button(
@@ -162,7 +176,7 @@ pub(super) fn version_button(
     }
 }
 
-fn opener_focus(ui: &Ui, response: egui::Response) -> egui::Response {
+pub(super) fn opener_focus(ui: &Ui, response: egui::Response) -> egui::Response {
     let pending = Id::new(RETURN_FOCUS);
     if ui.data(|data| data.get_temp::<Id>(pending)) == Some(response.id) {
         // egui still blocks the underlying layer on the frame after dismissal.

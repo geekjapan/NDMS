@@ -105,7 +105,7 @@ impl Rebase {
         let new_paths = take_paths(&mut after);
         if before != after
             || old_paths.len() != new_paths.len()
-            || !current.same_pattern_rows(&saved)
+            || !current.same_track_sidecars(&saved)
         {
             return Err(SessionError::SavedDocumentMismatch);
         }
@@ -139,7 +139,7 @@ impl Rebase {
             saved
         } else {
             let reopened = ProjectDocument::open_with_roots(saved.root(), &roots)?;
-            if reopened.manifest() != saved.manifest() || !reopened.same_pattern_rows(&saved) {
+            if reopened.manifest() != saved.manifest() || !reopened.same_track_sidecars(&saved) {
                 return Err(SessionError::SavedDocumentMismatch);
             }
             reopened
@@ -169,6 +169,7 @@ impl Rebase {
         };
         let mut rebased = rebased.with_session_manifest(manifest)?;
         rebased.rebase_pattern_rows(document);
+        rebased.rebase_midi_map(document);
         Ok(rebased)
     }
 

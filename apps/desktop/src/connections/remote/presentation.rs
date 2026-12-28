@@ -17,8 +17,13 @@ use ndms_session::{DeviceId, DeviceKind, ProjectSession, SessionTakeKind, Stamp,
 use serde_json::{Value, json};
 
 use crate::{
-    Workspace, playback::Playback, record::RemoteSlotTake, settings::SessionGridOrientation,
-    song::Assets, studio::SessionSelection, theme,
+    Workspace,
+    playback::Playback,
+    record::RemoteSlotTake,
+    settings::SessionGridOrientation,
+    song::{Assets, track_palette_index},
+    studio::SessionSelection,
+    theme,
 };
 
 use super::RemoteSessionPresentation;
@@ -79,7 +84,7 @@ const THEME_COLORS: [(&str, Color32, [&str; 2]); 22] = [
 struct Appearance {
     classic: bool,
     skin: Option<([Color32; THEME_COLORS.len()], [u8; 2])>,
-    track_colors: [Color32; 9],
+    track_colors: [Color32; theme::track_palette::SIZE + 2],
 }
 
 impl Appearance {
@@ -128,12 +133,7 @@ impl Presentation {
                 .tracks
                 .iter()
                 .take(MAX_TRACKS)
-                .map(|track| {
-                    (
-                        track.id,
-                        css(appearance.track_colors[track.color % appearance.track_colors.len()]),
-                    )
-                })
+                .map(|track| (track.id, css(theme::track_color(track.color))))
                 .collect();
             hub.set_track_colors(stamp, colors);
         }
@@ -393,11 +393,11 @@ fn clip_previews(session: &ProjectSession, assets: &Assets) -> ClipGrid {
                 .filter(|name| !name.is_empty())
                 .or_else(|| audio["name"].as_str().filter(|name| !name.is_empty()));
             let title = title.map_or_else(|| slot_title(track, index, scene), str::to_owned);
-            let color = slot["color"]
-                .as_u64()
-                .or_else(|| track["colorIndex"].as_u64())
-                .unwrap_or(index as u64);
-            let color = theme::track_color(color as usize);
+            let color = slot["color"].as_u64().map_or_else(
+                || track_palette_index(tracks, index),
+                |color| color as usize,
+            );
+            let color = theme::track_color(color);
             let content = if audio.is_null() {
                 ClipContent::Notes(note_bars(array(&slot["notes"]), duration))
             } else {
@@ -437,8 +437,9 @@ fn recording_clip(
     if index >= MAX_TRACKS || plan.scene >= scene_count(session) {
         return None;
     }
-    let track = &session.document().manifest()["tracks"][index];
-    let color = theme::track_color(track["colorIndex"].as_u64().unwrap_or(index as u64) as usize);
+    let tracks = array(&session.document().manifest()["tracks"]);
+    let track = &tracks[index];
+    let color = theme::track_color(track_palette_index(tracks, index));
     let (length, content) = if let Some((preview, frame)) = input {
         let tempo = session.playback_tempo().ok()?;
         let relative_beat = |frame: u64| {

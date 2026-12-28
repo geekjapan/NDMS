@@ -146,8 +146,8 @@ pub(super) fn stacks(mut input: Vec<Note>, s: Settings<'_>, ctx: ToolContext) ->
     let voicing = s.int("voicing");
     let spread = s.int("spread");
     let falloff = s.value("falloff");
-    let in_scale = ctx.scale && s.flag("scale");
-    let degree_step = [2, 3, 4, ctx.degrees().len() as i32, 1][interval];
+    let in_scale = ctx.scale.enabled && s.flag("scale");
+    let degree_step = [2, 3, 4, ctx.degree_count(), 1][interval];
     let semitones = [
         [0, 4, 7, 11, 14, 17],
         [0, 5, 10, 15, 20, 25],

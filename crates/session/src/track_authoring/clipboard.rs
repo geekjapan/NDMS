@@ -282,7 +282,7 @@ fn insert(
     }
     edit.tracks_mut()?.splice(insertion..insertion, copies);
     edit.ids.0.splice(insertion..insertion, ids);
-    edit.sync_pattern_tracks()?;
+    edit.sync_track_sidecars()?;
     if snapshot.document.has_pattern_rows_sidecar() {
         edit.document
             .to_mut()

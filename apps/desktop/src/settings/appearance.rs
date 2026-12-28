@@ -66,6 +66,15 @@ impl Editor {
                     .labelled_by(label.id);
             }
         });
+        if crate::workspace_ui::app_menu::enabled(ui.ctx()) {
+            ui.horizontal_wrapped(|ui| {
+                let label = ui.label(tr("Menu bar"));
+                for (shown, caption) in [(false, "Hidden"), (true, "Shown")] {
+                    ui.selectable_value(&mut draft.show_menu_bar, shown, tr(caption))
+                        .labelled_by(label.id);
+                }
+            });
+        }
         let appearance = &mut draft.appearance;
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Clips"));

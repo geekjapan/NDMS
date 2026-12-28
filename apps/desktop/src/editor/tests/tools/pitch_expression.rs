@@ -254,3 +254,219 @@ fn notes_lilt_restores_a_saved_baked_only_take_and_removes_it_in_one_undo_step()
     roll.undo();
     assert_eq!(roll.session.document().manifest(), &before);
 }
+
+use crate::editor::pitch_expression::lilt::Decoders;
+
+struct LiltDecoder {
+    vibrato: bool,
+}
+
+fn fixture_decoders() -> Decoders {
+    Decoders {
+        vibrato: Box::new(LiltDecoder { vibrato: true }),
+        expression: Box::new(LiltDecoder { vibrato: false }),
+    }
+}
+
+impl ndms_analysis::TensorRunner for LiltDecoder {
+    fn first_input_name(&self) -> Option<&str> {
+        Some("latent")
+    }
+
+    fn run(
+        &mut self,
+        inputs: &[ndms_analysis::Input<'_>],
+        _: &[&str],
+        cancellation: &ndms_analysis::Cancellation,
+    ) -> Result<Vec<ndms_analysis::Tensor>, ndms_analysis::AnalysisError> {
+        cancellation.check()?;
+        let latent = inputs[0].data[0];
+        let condition = inputs[1].data;
+        assert_eq!(condition.len(), if self.vibrato { 4 } else { 3 });
+        let data: Vec<_> = if self.vibrato {
+            (0..400).map(|i| (i as f32 * 0.17 + latent).sin()).collect()
+        } else {
+            vec![condition[2] * 0.5 + 0.5 + latent * 0.05; 100]
+        };
+        Ok(vec![ndms_analysis::Tensor {
+            shape: vec![1, data.len()],
+            data,
+        }])
+    }
+}
+
+fn open_lilt(roll: &mut Roll) {
+    assert!(roll.control("Pitch expression").1.is_empty());
+    assert!(roll.control("LILT ⏵").1.is_empty());
+}
+
+fn await_lilt(roll: &mut Roll, mut commands: Vec<Command>) -> Vec<Command> {
+    let timeout = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while commands.is_empty() && std::time::Instant::now() < timeout {
+        std::thread::yield_now();
+        commands = roll.frame(Vec::new()).1;
+    }
+    assert!(matches!(
+        commands.as_slice(),
+        [Command::StoreNoteLilt { .. }]
+    ));
+    commands
+}
+
+#[test]
+fn notes_lilt_generates_all_layers_and_retakes_one_through_the_notes_workflow() {
+    let mut roll = Roll::with_note_fixture(true, |notes| {
+        notes[0]["mpe"]
+            .as_object_mut()
+            .unwrap()
+            .remove("liltSettings");
+    });
+    roll.editor.pitch_expression.lilt.decoder = Some(fixture_decoders);
+    let before = roll.session.document().manifest().clone();
+    let notes_before = roll.notes(0).to_vec();
+    let original = &notes_before[0]["mpe"];
+    let initial_bend = bend_events(&roll, 60);
+    assert!(roll.click(roll.at(0.875, 60), Modifiers::NONE).is_empty());
+
+    open_lilt(&mut roll);
+    let commands = roll.control("Generate LILT").1;
+    let commands = await_lilt(&mut roll, commands);
+    roll.apply(&commands);
+    let baked = roll.notes(0)[0]["mpe"].clone();
+    assert_ne!(bend_events(&roll, 60), initial_bend);
+    let beat = baked["bend"][80].as_f64().unwrap();
+    let generated: f64 = ["liltVibrato", "liltExpression", "liltRelease", "liltDrift"]
+        .iter()
+        .map(|&field| {
+            assert_eq!(baked[field][80].as_f64().unwrap(), beat);
+            baked[field][81].as_f64().unwrap()
+        })
+        .sum();
+    let authored = baked["bend"][81].as_f64().unwrap() - generated;
+    assert!((authored - 0.8 * beat).abs() < 1e-10);
+    for field in ["liltVibrato", "liltExpression", "liltRelease", "liltDrift"] {
+        let curve = array(&baked[field]);
+        assert!(
+            curve
+                .chunks_exact(2)
+                .any(|pair| pair[1].as_f64().unwrap() != 0.0)
+        );
+    }
+    for field in ["bendRoute", "pressure", "extra"] {
+        assert_eq!(baked[field], original[field]);
+    }
+    assert_eq!(roll.notes(1)[0]["mpe"], baked);
+    assert_eq!(&roll.notes(0)[1..], &notes_before[1..]);
+
+    open_lilt(&mut roll);
+    let commands = roll.control("Retake attack").1;
+    let commands = await_lilt(&mut roll, commands);
+    roll.apply(&commands);
+    let retake = &roll.notes(0)[0]["mpe"];
+    assert_ne!(retake["liltExpression"], baked["liltExpression"]);
+    assert_ne!(retake["liltSettings"][5], baked["liltSettings"][5]);
+    for field in [
+        "liltVibrato",
+        "liltRelease",
+        "liltDrift",
+        "bendRoute",
+        "pressure",
+        "extra",
+    ] {
+        assert_eq!(retake[field], baked[field]);
+    }
+
+    let scratch = tempfile::tempdir().unwrap();
+    let saved = ndms_storage::save_as(roll.session.document(), &scratch.path().join("retake.nota"))
+        .unwrap();
+    assert_eq!(
+        saved.manifest()["tracks"][0]["midiClips"][0]["notes"][0]["mpe"],
+        *retake
+    );
+    roll.session.undo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.notes(0)[0]["mpe"], baked);
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+    assert_eq!(bend_events(&roll, 60), initial_bend);
+}
+
+#[test]
+fn notes_lilt_without_models_reports_gate_and_can_retake_bypassed_drift() {
+    let mut roll = Roll::with_note_fixture(true, lilt_fixture);
+    assert!(roll.click(roll.at(0.875, 60), Modifiers::NONE).is_empty());
+    lilt_control(&mut roll, "Bypass LILT");
+    let before = roll.notes(0)[0]["mpe"].clone();
+
+    open_lilt(&mut roll);
+    let output = roll
+        .frame(Vec::new())
+        .0
+        .platform_output
+        .accesskit_update
+        .unwrap();
+    assert!(output.nodes.iter().any(|(_, node)| {
+        [node.label(), node.value()].contains(&Some(ndms_analysis::lilt::MISSING_MODEL_IDENTITY))
+    }));
+    assert!(roll.control("Generate LILT").1.is_empty());
+    let commands = roll.control("Retake drift").1;
+    let commands = await_lilt(&mut roll, commands);
+    roll.apply(&commands);
+    let retake = &roll.notes(0)[0]["mpe"];
+    assert_ne!(retake["liltDrift"], before["liltDrift"]);
+    assert_eq!(retake["liltSettings"][33], 1);
+    for field in [
+        "bend",
+        "liltVibrato",
+        "liltExpression",
+        "liltRelease",
+        "bendRoute",
+        "pressure",
+        "extra",
+    ] {
+        assert_eq!(retake[field], before[field]);
+    }
+    roll.session.undo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.notes(0)[0]["mpe"], before);
+}
+
+#[test]
+fn notes_lilt_discards_a_pending_result_after_a_note_edit() {
+    use std::{
+        sync::{Mutex, mpsc},
+        time::Duration,
+    };
+    static GATE: Mutex<Option<mpsc::Receiver<()>>> = Mutex::new(None);
+    let (release, wait) = mpsc::channel();
+    *GATE.lock().unwrap() = Some(wait);
+    let mut roll = Roll::with_note_fixture(true, lilt_fixture);
+    roll.editor.pitch_expression.lilt.decoder = Some(|| {
+        let wait = GATE.lock().unwrap().take().unwrap();
+        wait.recv_timeout(Duration::from_secs(3)).unwrap();
+        fixture_decoders()
+    });
+    assert!(roll.click(roll.at(0.875, 60), Modifiers::NONE).is_empty());
+    open_lilt(&mut roll);
+    assert!(roll.control("Generate LILT").1.is_empty());
+    let before = roll.notes(0)[0].clone();
+    roll.apply(&[Command::SetNoteVelocity {
+        note: roll.ids(0)[0],
+        velocity: 0.2,
+    }]);
+    assert!(roll.frame(Vec::new()).1.is_empty());
+    release.send(()).unwrap();
+    open_lilt(&mut roll);
+    let output = roll
+        .frame(Vec::new())
+        .0
+        .platform_output
+        .accesskit_update
+        .unwrap();
+    assert!(output.nodes.iter().any(|(_, node)| {
+        [node.label(), node.value()].contains(&Some(
+            "The project or selected notes changed during LILT generation.",
+        ))
+    }));
+    assert_eq!(roll.notes(0)[0]["mpe"], before["mpe"]);
+    roll.undo();
+    assert_eq!(roll.notes(0)[0], before);
+}

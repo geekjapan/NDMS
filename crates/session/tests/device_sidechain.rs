@@ -110,6 +110,68 @@ fn typed_sidechain_edits_change_offline_detector_and_round_trip() {
     let silent_snare = render(session.document());
     assert_eq!(silent_snare, post);
     assert!(kick[1024][0] < silent_snare[1024][0] / 2.);
+
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+    use ndms_session::{DeviceKind, RackEdit};
+
+    let mut rack = RackState::empty(RackKind::Audio);
+    rack.chains.push(Chain {
+        effects: vec![Child {
+            kind: 1,
+            params: vec![-35., 8., 0.1, 20., 0., 0., 100., 1.],
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    let (doc, state, _) = session
+        .document()
+        .with_retained_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut manifest = before;
+    manifest["tracks"][0]["devices"] = json!([{"builtinKind": 5, "state": state}]);
+    let mut nested = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let listener = nested.track_id(0).unwrap();
+    let source = nested.track_id(1).unwrap();
+    let rack = nested.device_id(listener, DeviceKind::Audio, 0).unwrap();
+    let route = |source, part, tap_pre| Command::EditRack {
+        rack,
+        edit: RackEdit::SetSidechain {
+            chain: 0,
+            slot: 0,
+            source,
+            part,
+            tap_pre,
+        },
+    };
+    assert!(
+        nested
+            .apply(nested.stamp(), &[route(Some(listener), None, None)])
+            .is_err()
+    );
+    assert!(
+        nested
+            .apply(nested.stamp(), &[route(Some(source), Some(0), None)])
+            .is_err()
+    );
+    assert!(!nested.can_undo());
+    nested
+        .apply(nested.stamp(), &[route(Some(source), None, Some(false))])
+        .unwrap();
+    let nested_post = render(nested.document());
+    nested
+        .apply(nested.stamp(), &[route(Some(source), None, Some(true))])
+        .unwrap();
+    let nested_pre = render(nested.document());
+    let authored = &nested.document().manifest()["tracks"][0];
+    assert_eq!(authored["devices"][0]["state"], state);
+    assert_eq!(
+        authored["nestedSidechains"],
+        json!([{"host": 0, "chain": 0, "slot": 0, "source": 1, "part": -1, "tapPre": true}]),
+    );
+    assert_eq!(nested_pre[..777], nested_post[..777]);
+    assert!(nested_pre[1024][0] < nested_post[1024][0] / 2.);
+    nested.undo(nested.stamp()).unwrap();
+    assert_eq!(render(nested.document()), nested_post);
 }
 
 #[test]
@@ -197,4 +259,83 @@ fn drum_rack_sidechain_detector_listens_only_to_the_selected_pad() {
             assert!(render(session.document()) == other_pad);
         }
     }
+}
+
+#[test]
+fn rack_child_with_an_audio_part_key_cannot_switch_to_midi_trigger() {
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+    use ndms_session::{DeviceKind, RackEdit};
+
+    let mut state = RackState::empty(RackKind::Audio);
+    let mut shutter = Child {
+        kind: 19,
+        params: ndms_effects::builtin_parameters(19)
+            .unwrap()
+            .iter()
+            .map(|param| param.default)
+            .collect(),
+        ..Child::default()
+    };
+    shutter.params[16] = 0.5;
+    shutter.params[24] = 0.0;
+    state.chains.push(Chain {
+        effects: vec![shutter],
+        ..Chain::default()
+    });
+    let (doc, reference, _) = ProjectDocument::new()
+        .with_retained_plugin_state(&state.encode().unwrap())
+        .unwrap();
+    let mut session = ProjectSession::new(
+        doc.with_manifest(json!({
+            "formatVersion": 39,
+            "tracks": [
+                {"type": 0, "devices": [{"builtinKind": 5, "state": reference}]},
+                {"type": 1, "instrument": {"kind": 12}},
+            ],
+        }))
+        .unwrap(),
+    );
+    let rack = session
+        .device_id_at_track_index(0, DeviceKind::Audio, 0)
+        .unwrap();
+    let source = session.track_id(1).unwrap();
+    let route = |source, part| Command::EditRack {
+        rack,
+        edit: RackEdit::SetSidechain {
+            chain: 0,
+            slot: 0,
+            source,
+            part,
+            tap_pre: None,
+        },
+    };
+    let midi = Command::EditRack {
+        rack,
+        edit: RackEdit::SetDeviceParameter {
+            chain: 0,
+            kind: DeviceKind::Audio,
+            slot: 0,
+            index: 24,
+            value: 1.0,
+        },
+    };
+    session
+        .apply(session.stamp(), &[route(Some(source), Some(0))])
+        .unwrap();
+    let saved = session.document().manifest().clone();
+    assert!(
+        session
+            .apply(session.stamp(), std::slice::from_ref(&midi))
+            .is_err()
+    );
+    assert_eq!(session.document().manifest(), &saved);
+    session
+        .apply(session.stamp(), &[route(None, None), midi])
+        .unwrap();
+    assert_eq!(
+        session.rack_state(rack).unwrap().chains[0].effects[0].params[24],
+        1.0
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &saved);
 }

@@ -4,7 +4,7 @@
 
 use eframe::egui::{self, Button, Modifiers, Ui};
 use ndms_racks::{grouping, links::LinkOwner};
-use ndms_session::{Command, DeviceId, DeviceKind, Stamp, TrackId};
+use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
 
 use super::{
     Card, Chain, DeviceEditor, card_name, is_plugin, kind, rack_kind, stage_values, track_name,
@@ -32,6 +32,22 @@ impl DeviceEditor {
                 .device_id_at_track_index(row, DeviceKind::Audio, slot)
                 .filter(|&id| id == selected)
         })
+    }
+
+    pub(crate) fn palette_anchor(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+    ) -> Option<DeviceId> {
+        (self.selection.owner == Some((session.stamp().generation, track)))
+            .then_some(self.selected)
+            .flatten()
+    }
+
+    pub(crate) fn select_palette_device(&mut self, stamp: Stamp, track: TrackId, device: DeviceId) {
+        self.track_selection(Some((stamp.generation, track)));
+        self.select_one(Some(device));
+        self.reveal = Some(device);
     }
 
     pub(super) fn track_selection(&mut self, owner: Option<(u64, TrackId)>) {

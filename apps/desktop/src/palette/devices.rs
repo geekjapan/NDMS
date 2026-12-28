@@ -1,0 +1,750 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Insertion targeting adapted from Nota PaletteTargets.cs and DeviceInsertService.cs at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors.
+
+use std::sync::OnceLock;
+
+use eframe::egui::{self, Context, Id, Modifiers};
+use ndms_session::preset::{self, PresetPatch, PresetTarget};
+use ndms_session::{Command, DeviceId, DeviceKind, SessionError, Stamp, TrackId, TrackKind};
+
+use crate::devices_editor::{chain_rows, registered_slug, stage_values};
+use crate::{Action, Desktop, View, Workspace, browser::BrowserState};
+
+const STAGES: [DeviceKind; 3] = [DeviceKind::Instrument, DeviceKind::Audio, DeviceKind::Midi];
+
+#[derive(Clone, PartialEq)]
+enum Source {
+    Builtin,
+    Factory(&'static str),
+    User(PresetPatch),
+}
+
+pub(super) struct Entry {
+    pub(super) name: String,
+    pub(super) stage: DeviceKind,
+    builtin: i32,
+    source: Source,
+    name_key: String,
+    search: String,
+}
+
+impl Entry {
+    fn new(name: String, stage: DeviceKind, builtin: i32, source: Source, aliases: &str) -> Self {
+        let name_key = name.to_lowercase();
+        let slug = registered_slug(stage, builtin).unwrap_or_default();
+        let search = format!("{name_key} {slug} {aliases} {}", family(stage)).to_lowercase();
+        Self {
+            name,
+            stage,
+            builtin,
+            source,
+            name_key,
+            search,
+        }
+    }
+
+    pub(super) fn category(&self) -> &'static str {
+        match self.source {
+            Source::Builtin => family(self.stage),
+            Source::Factory(_) => "Factory preset",
+            Source::User(_) => "User preset",
+        }
+    }
+
+    pub(super) fn id(&self) -> ItemId {
+        ItemId {
+            stage: self.stage,
+            builtin: self.builtin,
+            name: self.name.clone(),
+            source: self.source.clone(),
+        }
+    }
+
+    fn score(&self, query: &str) -> Option<u8> {
+        if query == self.name_key {
+            return Some(0);
+        }
+        let mut score = 1;
+        for term in query.split_whitespace() {
+            if self.name_key.contains(term) {
+                continue;
+            }
+            if self.search.contains(term) {
+                score = score.max(2);
+                continue;
+            }
+            if term.chars().count() < 3 {
+                return None;
+            }
+            if self
+                .name_key
+                .split_whitespace()
+                .any(|word| one_edit(term, word))
+            {
+                score = score.max(3);
+                continue;
+            }
+            let mut text = self.name_key.chars();
+            if !term
+                .chars()
+                .all(|letter| text.any(|candidate| candidate == letter))
+            {
+                return None;
+            }
+            score = score.max(4);
+        }
+        Some(score)
+    }
+}
+
+fn one_edit(left: &str, right: &str) -> bool {
+    let mut left = left.chars().peekable();
+    let mut right = right.chars().peekable();
+    while left.peek().is_some() && left.peek() == right.peek() {
+        left.next();
+        right.next();
+    }
+    let a = left.next();
+    let b = right.next();
+    left.clone().eq(right.clone())
+        || b.into_iter().chain(right.clone()).eq(left.clone())
+        || a.into_iter().chain(left.clone()).eq(right.clone())
+        || (left.next() == b && right.next() == a && left.eq(right))
+}
+
+fn family(stage: DeviceKind) -> &'static str {
+    match stage {
+        DeviceKind::Instrument => "Instrument",
+        DeviceKind::Audio => "Audio effect",
+        DeviceKind::Midi => "MIDI effect",
+    }
+}
+
+fn builtins() -> &'static [Entry] {
+    static ENTRIES: OnceLock<Vec<Entry>> = OnceLock::new();
+    ENTRIES.get_or_init(|| {
+        STAGES
+            .into_iter()
+            .flat_map(|stage| {
+                crate::browser::palette_builtins(stage).map(
+                    move |(builtin, name, aliases, category)| {
+                        Entry::new(
+                            name,
+                            stage,
+                            builtin,
+                            Source::Builtin,
+                            &format!("{aliases} {category}"),
+                        )
+                    },
+                )
+            })
+            .collect()
+    })
+}
+
+fn factory() -> &'static [Entry] {
+    static ENTRIES: OnceLock<Vec<Entry>> = OnceLock::new();
+    ENTRIES.get_or_init(|| {
+        preset::factory_catalog()
+            .iter()
+            .map(|preset| {
+                Entry::new(
+                    preset.name().into(),
+                    preset.kind,
+                    preset.builtin_kind,
+                    Source::Factory(&preset.id),
+                    &preset.category,
+                )
+            })
+            .collect()
+    })
+}
+
+pub(super) fn user_presets(browser: &BrowserState) -> Vec<Entry> {
+    browser
+        .palette_presets()
+        .map(|(name, patch)| {
+            Entry::new(
+                name.to_owned(),
+                patch.kind,
+                patch.builtin_kind,
+                Source::User(patch),
+                "",
+            )
+        })
+        .collect()
+}
+
+pub(super) fn search<'a>(query: &str, prefix: Option<char>, user: &'a [Entry]) -> Vec<&'a Entry> {
+    if query.is_empty() && prefix.is_none() {
+        return Vec::new();
+    }
+    let devices = (prefix != Some('#')).then(builtins).into_iter().flatten();
+    let presets = (prefix != Some('+'))
+        .then(|| factory().iter().chain(user))
+        .into_iter()
+        .flatten();
+    let mut hits: Vec<_> = devices
+        .chain(presets)
+        .filter_map(|entry| Some((entry.score(query)?, entry)))
+        .collect();
+    hits.sort_by(|(a_score, a), (b_score, b)| {
+        a_score
+            .cmp(b_score)
+            .then_with(|| a.name_key.cmp(&b.name_key))
+    });
+    hits.into_iter().take(60).map(|(_, entry)| entry).collect()
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct ItemId {
+    stage: DeviceKind,
+    builtin: i32,
+    name: String,
+    source: Source,
+}
+
+impl ItemId {
+    fn patch(&self, browser: &BrowserState) -> Option<(PresetPatch, (String, String))> {
+        match &self.source {
+            Source::Builtin => None,
+            Source::Factory(id) => preset::factory_catalog()
+                .iter()
+                .find(|row| {
+                    row.id == *id && row.kind == self.stage && row.builtin_kind == self.builtin
+                })
+                .and_then(|row| Some((row.patch(false)?, (row.id.clone(), row.name().into())))),
+            Source::User(expected) => browser
+                .palette_presets()
+                .find(|(name, patch)| *name == self.name && patch == expected)
+                .map(|(name, patch)| (patch, (name.into(), name.into()))),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub(super) struct Target {
+    track: Option<TrackId>,
+    anchor: Option<DeviceId>,
+}
+
+impl Target {
+    pub(super) fn snapshot(app: &Desktop, ctx: &Context, workspace: &Workspace) -> Self {
+        let frame = ctx.cumulative_frame_nr();
+        let dock =
+            ctx.data(|data| data.get_temp::<(u64, egui::Rect)>(Id::new("palette-device-dock")));
+        let focus = ctx.memory(|memory| memory.focused());
+        let chain_focus = ctx.data(|data| data.get_temp::<Id>(Id::new("palette-chain-focus")));
+        let from_chain = focus.is_some() && focus == chain_focus
+            || dock.is_some_and(|(drawn, bounds)| {
+                frame.saturating_sub(drawn) <= 1
+                    && focus
+                        .and_then(|id| ctx.read_response(id))
+                        .is_some_and(|response| bounds.intersects(response.interact_rect))
+            });
+        let track = if !from_chain
+            && app.view == View::Session
+            && let Some(crate::studio::SessionSelection::Slot { track, .. }) =
+                app.studio.session_selection(&workspace.session)
+        {
+            Some(track)
+        } else {
+            workspace.selected_track()
+        };
+        let anchor = track
+            .filter(|_| from_chain)
+            .and_then(|track| app.device_editor.palette_anchor(&workspace.session, track));
+        Self { track, anchor }
+    }
+
+    pub(super) fn destination(
+        self,
+        entry: &Entry,
+        mode: Mode,
+        workspace: &Workspace,
+    ) -> Result<Destination, &'static str> {
+        self.resolve(entry.stage, entry.builtin, &entry.source, mode, workspace)
+    }
+
+    fn resolve(
+        self,
+        stage: DeviceKind,
+        builtin: i32,
+        source: &Source,
+        mode: Mode,
+        workspace: &Workspace,
+    ) -> Result<Destination, &'static str> {
+        let session = &workspace.session;
+        let instrument = stage == DeviceKind::Instrument;
+        let track = match self.track {
+            Some(track) => track,
+            None if instrument => return Ok(Destination::New),
+            None => return Err("Select a track to add this effect."),
+        };
+        let row = session
+            .track_index(track)
+            .ok_or("The original track was removed.")?;
+        let node = &session.document().manifest()["tracks"][row];
+        let midi_track = node["type"] == 1;
+        if instrument && (mode.new_track || !midi_track) {
+            return Ok(Destination::New);
+        }
+        if !node["frozenState"].is_null() && node["frozenState"] != "" {
+            return Err("The target track is frozen.");
+        }
+        if stage == DeviceKind::Midi && !midi_track {
+            return Err("MIDI effects require an instrument track.");
+        }
+        let anchor =
+            self.anchor
+                .map(|device| {
+                    STAGES
+                        .into_iter()
+                        .find_map(|kind| {
+                            stage_values(node, kind).iter().enumerate().find_map(
+                                |(index, value)| {
+                                    (session.device_id(track, kind, index) == Some(device))
+                                        .then_some((device, kind, index, value))
+                                },
+                            )
+                        })
+                        .ok_or("The original device was removed.")
+                })
+                .transpose()?;
+        let values = stage_values(node, stage);
+        if instrument {
+            return match node["instrument"]["kind"].as_i64() {
+                None | Some(-2) => Ok(Destination::Insert { track, index: 0 }),
+                Some(current)
+                    if !matches!(source, Source::Builtin) && current == i64::from(builtin) =>
+                {
+                    Ok(Destination::Apply { track })
+                }
+                Some(3 | 4) if !matches!(source, Source::Builtin) => Ok(Destination::New),
+                Some(3 | 4) if matches!(builtin, 3 | 4 | 20) => {
+                    Err("Use a new track for this instrument.")
+                }
+                Some(current @ (3 | 4)) => {
+                    let rack = session
+                        .device_id(track, stage, 0)
+                        .ok_or("The rack was removed.")?;
+                    Ok(Destination::Rack {
+                        track,
+                        rack,
+                        drum: current == 4,
+                    })
+                }
+                Some(current)
+                    if builtin != 20
+                        && u32::try_from(current)
+                            .is_ok_and(DeviceKind::supports_builtin_instrument) =>
+                {
+                    Ok(Destination::ReplaceInstrument { track })
+                }
+                Some(_) => Err("Use a new track to preserve the current instrument."),
+            };
+        }
+        match anchor {
+            Some((device, kind, index, value)) if kind == stage && mode.replace => {
+                if value["pluginId"].is_string()
+                    || value["builtinKind"] == -1
+                    || matches!(
+                        (kind, value["builtinKind"].as_i64(), value["kind"].as_i64()),
+                        (DeviceKind::Audio, Some(5 | 28), _) | (DeviceKind::Midi, _, Some(6 | 7))
+                    )
+                {
+                    return Err("This device cannot be replaced from the palette.");
+                }
+                Ok(Destination::Replace {
+                    track,
+                    index,
+                    device,
+                })
+            }
+            Some((_, kind, index, _)) if kind == stage => Ok(Destination::Insert {
+                track,
+                index: index + 1,
+            }),
+            Some((_, DeviceKind::Instrument, _, _)) if stage == DeviceKind::Audio => {
+                Ok(Destination::Insert { track, index: 0 })
+            }
+            _ => Ok(Destination::Insert {
+                track,
+                index: values.len(),
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Mode {
+    new_track: bool,
+    replace: bool,
+    keep_open: bool,
+}
+
+impl From<Modifiers> for Mode {
+    fn from(modifiers: Modifiers) -> Self {
+        Self {
+            new_track: modifiers.command,
+            replace: modifiers.alt,
+            keep_open: modifiers.shift,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Destination {
+    New,
+    Insert {
+        track: TrackId,
+        index: usize,
+    },
+    Apply {
+        track: TrackId,
+    },
+    ReplaceInstrument {
+        track: TrackId,
+    },
+    Replace {
+        track: TrackId,
+        index: usize,
+        device: DeviceId,
+    },
+    Rack {
+        track: TrackId,
+        rack: DeviceId,
+        drum: bool,
+    },
+}
+
+impl Destination {
+    pub(super) fn label(self, entry: &Entry, workspace: &Workspace) -> String {
+        let (track, detail) = match self {
+            Self::New => return "→ New instrument track".into(),
+            Self::Apply { track } => (track, "apply to instrument".into()),
+            Self::ReplaceInstrument { track } => (track, "replace instrument".into()),
+            Self::Rack { track, drum, .. } => (
+                track,
+                if drum {
+                    "new drum pad"
+                } else {
+                    "new rack chain"
+                }
+                .into(),
+            ),
+            Self::Replace { track, index, .. } => {
+                let name = card_label(workspace, track, entry.stage, index).unwrap_or_default();
+                (track, format!("replace {name}"))
+            }
+            Self::Insert { track, index } => {
+                let detail = if entry.stage == DeviceKind::Instrument {
+                    "instrument slot".into()
+                } else if let Some(name) = index
+                    .checked_sub(1)
+                    .and_then(|index| card_label(workspace, track, entry.stage, index))
+                {
+                    format!("after {name}")
+                } else if entry.stage == DeviceKind::Audio
+                    && let Some(name) = card_label(workspace, track, DeviceKind::Instrument, 0)
+                {
+                    format!("after {name}")
+                } else {
+                    format!("{} chain", family(entry.stage))
+                };
+                (track, detail)
+            }
+        };
+        let name = workspace
+            .song
+            .track(track)
+            .map_or("Track", |track| track.title.as_str());
+        format!("→ {name} · {detail}")
+    }
+}
+
+fn card_label(
+    workspace: &Workspace,
+    track: TrackId,
+    stage: DeviceKind,
+    index: usize,
+) -> Option<String> {
+    let session = &workspace.session;
+    let row = session.track_index(track)?;
+    chain_rows(
+        session,
+        track,
+        &session.document().manifest()["tracks"][row],
+        stage,
+    )
+    .nth(index)
+    .map(|(_, name, _)| name)
+}
+
+pub(crate) struct Insert {
+    stamp: Stamp,
+    target: Target,
+    item: ItemId,
+    mode: Mode,
+}
+
+impl Insert {
+    pub(super) fn new(stamp: Stamp, target: Target, entry: &Entry, mode: Mode) -> Self {
+        Self {
+            stamp,
+            target,
+            item: entry.id(),
+            mode,
+        }
+    }
+
+    fn commands(
+        &self,
+        workspace: &Workspace,
+        browser: &BrowserState,
+    ) -> Result<(TrackId, usize, Vec<Command>, bool), SessionError> {
+        use Destination::*;
+        let session = &workspace.session;
+        let item = &self.item;
+        let patch = item.patch(browser);
+        if !matches!(item.source, Source::Builtin) && patch.is_none() {
+            return Err(SessionError::InvalidEdit(
+                "the preset is no longer available",
+            ));
+        }
+        let destination = self
+            .target
+            .resolve(item.stage, item.builtin, &item.source, self.mode, workspace)
+            .map_err(SessionError::InvalidEdit)?;
+        let setup = |track, index| Command::InsertDevice {
+            track,
+            kind: item.stage,
+            builtin_kind: item.builtin,
+            index,
+        };
+        let (track, index, mut commands) = match destination {
+            New => {
+                let reservation = session.reserve_track();
+                let track = reservation.id();
+                let mut commands = if item.builtin == 20 {
+                    vec![
+                        Command::CreateReservedTrack {
+                            reservation,
+                            kind: TrackKind::Instrument,
+                            name: item.name.clone(),
+                        },
+                        setup(track, 0),
+                    ]
+                } else {
+                    vec![
+                        Command::CreateReservedInstrumentTrack {
+                            reservation,
+                            kind: item.builtin as u32,
+                        },
+                        Command::RenameTrack {
+                            track,
+                            name: item.name.clone(),
+                        },
+                    ]
+                };
+                commands.push(Command::CreateMidiClip {
+                    track,
+                    start_beat: 0.0,
+                    length_beats: 4.0,
+                });
+                (track, 0, commands)
+            }
+            Insert { track, index } => (track, index, vec![setup(track, index)]),
+            Replace {
+                track,
+                index,
+                device,
+            } => (
+                track,
+                index,
+                vec![Command::RemoveDevice { device }, setup(track, index)],
+            ),
+            ReplaceInstrument { track } => (
+                track,
+                0,
+                vec![Command::ReplaceBuiltinInstrument {
+                    track,
+                    kind: item.builtin as u32,
+                }],
+            ),
+            Apply { track } => (track, 0, Vec::new()),
+            Rack { track, rack, drum } => {
+                use ndms_session::RackEdit;
+                let mut commands = vec![Command::EditRack {
+                    rack,
+                    edit: RackEdit::AddChain {
+                        instrument_kind: Some(item.builtin),
+                    },
+                }];
+                if drum {
+                    let state = session.rack_state(rack)?;
+                    let note = (36..52)
+                        .find(|note| {
+                            !state
+                                .chains
+                                .iter()
+                                .any(|chain| chain.trigger == i32::from(*note))
+                        })
+                        .ok_or(SessionError::InvalidEdit("all drum pads are in use"))?;
+                    commands.push(Command::EditRack {
+                        rack,
+                        edit: RackEdit::SetChainTrigger {
+                            chain: state.chains.len(),
+                            note,
+                        },
+                    });
+                }
+                (track, 0, commands)
+            }
+        };
+        if let Some((patch, tag)) = patch {
+            commands.push(Command::ApplyDevicePreset {
+                target: PresetTarget::InPlace { track, index },
+                patch,
+                tag: Some(tag),
+            });
+        }
+        Ok((track, index, commands, matches!(destination, New)))
+    }
+}
+
+pub(crate) struct UndoNotice {
+    stamp: Stamp,
+    message: String,
+    expires: f64,
+}
+
+impl Desktop {
+    pub(crate) fn insert_palette_item(&mut self, insert: Insert, ctx: &Context) {
+        if self.palette.as_ref().is_none_or(|palette| {
+            palette.generation != insert.stamp.generation || palette.device_target != insert.target
+        }) || !self.palette_available()
+            || self.recording.busy()
+            || self.device_editing_blocked()
+            || !ctx.input(|input| input.focused)
+            || self.ime_active
+            || self.ime_input
+        {
+            return;
+        }
+        let workspace = self.workspace.as_ref().expect("palette needs a workspace");
+        if workspace.session.stamp() != insert.stamp {
+            self.palette.as_mut().unwrap().device_notice =
+                Some("The project changed before the palette item could be inserted.".into());
+            return;
+        }
+        let (track, index, commands, new_track) = match insert.commands(workspace, &self.browser) {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.palette.as_mut().unwrap().device_notice = Some(error.to_string());
+                return;
+            }
+        };
+        let mut failure = None;
+        self.edit(ctx, |session| {
+            let result = session.apply(insert.stamp, &commands);
+            failure = result.as_ref().err().map(ToString::to_string);
+            result
+        });
+        let palette = self.palette.as_mut().unwrap();
+        palette.device_notice = failure;
+        if palette.device_notice.is_some() {
+            return;
+        }
+        let workspace = self.workspace.as_mut().expect("palette needs a workspace");
+        let stamp = workspace.session.stamp();
+        if new_track {
+            workspace.arrangement.select_added_track(track);
+        } else if workspace.selected_track() != Some(track) {
+            workspace.arrangement.select(track);
+        }
+        let device = workspace.session.device_id(track, insert.item.stage, index);
+        if let Some(device) = device {
+            self.device_editor
+                .select_palette_device(stamp, track, device);
+        }
+        if self.view != View::Modular {
+            self.show_devices_detail();
+        }
+        let message = format!("Applied {}", insert.item.name);
+        if stamp != insert.stamp {
+            self.palette_undo = Some(UndoNotice {
+                stamp,
+                message,
+                expires: ctx.input(|input| input.time) + 5.0,
+            });
+        }
+        if insert.mode.keep_open {
+            if let Some(palette) = &mut self.palette {
+                palette.device_target = Target {
+                    track: Some(track),
+                    anchor: device,
+                };
+                palette.focus_search = true;
+                ctx.request_repaint();
+            }
+        } else if self.palette.is_some() {
+            self.toggle_palette(ctx);
+        }
+    }
+
+    pub(crate) fn undo_palette_item(&mut self, stamp: Stamp, ctx: &Context) {
+        if !self.palette_available() || self.recording.busy() || self.device_editing_blocked() {
+            return;
+        }
+        if self.workspace.as_ref().is_some_and(|workspace| {
+            workspace.session.stamp() == stamp && workspace.session.can_undo()
+        }) {
+            self.palette_undo = None;
+            self.edit(ctx, |session| session.undo(stamp));
+        }
+    }
+
+    pub(crate) fn show_palette_undo(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        if self.palette.is_some() || !self.palette_available() || self.device_editing_blocked() {
+            return;
+        }
+        let Some(notice) = &self.palette_undo else {
+            return;
+        };
+        let remaining = notice.expires - ctx.input(|input| input.time);
+        if remaining <= 0.0
+            || self
+                .workspace
+                .as_ref()
+                .is_none_or(|ws| ws.session.stamp() != notice.stamp)
+        {
+            self.palette_undo = None;
+            return;
+        }
+        ctx.request_repaint_after_secs(remaining as f32);
+        egui::Area::new(Id::new("palette undo"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_BOTTOM, [-12.0, -32.0])
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Label::new(&notice.message).truncate());
+                        let language = self.settings.preview().language;
+                        let undo = ui.button(language.text("Undo"));
+                        undo.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                true,
+                                language.text("Undo palette insertion"),
+                            )
+                        });
+                        if undo.clicked() {
+                            actions.push(Action::UndoPaletteItem(notice.stamp));
+                        }
+                    });
+                });
+            });
+    }
+}

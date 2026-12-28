@@ -79,6 +79,12 @@ impl Preset {
         &self.name
     }
 
+    pub(super) fn palette_patch(&self) -> Option<PresetPatch> {
+        preset::valid_preset_name(&self.name).then_some(())?;
+        let builtin = i32::try_from(self.kind).ok()?;
+        PresetPatch::from_values(self.family.kind(), builtin, &self.params)
+    }
+
     pub(super) fn audition_patch(&self) -> Option<PresetPatch> {
         let kind = self.family.kind();
         let builtin = i32::try_from(self.kind).ok()?;

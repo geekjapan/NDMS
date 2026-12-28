@@ -372,6 +372,7 @@ impl Arrangement {
                 displayed = saved.toggled(&song.meter);
                 output.commands.push(displayed.command());
             } else {
+                response.request_focus();
                 output.seek = Some(beat);
             }
         } else if let Some(pointer) = response.hover_pos() {

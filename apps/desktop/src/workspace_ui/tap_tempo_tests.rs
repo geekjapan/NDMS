@@ -191,3 +191,24 @@ fn f0140_tap_tempo_accepts_focused_keys_and_accessibility_but_ignores_repeats_an
     assert_eq!(ui.bpm(), 100.0);
     assert_eq!(lit_dots(&ui.frame(1.9, vec![]), rect), 2);
 }
+
+#[test]
+fn f0140_tap_tempo_discards_gaps_older_than_the_last_eight() {
+    let mut ui = TransportUi::new(ProjectDocument::new());
+    let pos = tap_control(&ui.frame(0.0, vec![])).1.center();
+    for time in [0.1, 0.7, 1.2, 1.7, 2.2, 2.7, 3.2, 3.7, 4.2] {
+        ui.frame(
+            time,
+            vec![
+                Event::PointerMoved(pos),
+                pointer(pos, true),
+                pointer(pos, false),
+            ],
+        );
+    }
+    assert_eq!(ui.bpm(), 117.0);
+    ui.frame(4.6, vec![pointer(pos, true), pointer(pos, false)]);
+    assert_eq!(ui.bpm(), 123.0);
+    ui.frame(5.15, vec![pointer(pos, true), pointer(pos, false)]);
+    assert_eq!(ui.bpm(), 122.0);
+}

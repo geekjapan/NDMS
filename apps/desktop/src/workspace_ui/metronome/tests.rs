@@ -9,7 +9,10 @@ use egui::{
 use ndms_project::ProjectDocument;
 use serde_json::json;
 
-fn button(output: &FullOutput, label: &str) -> (egui::accesskit::NodeId, Pos2) {
+fn node<'a>(
+    output: &'a FullOutput,
+    label: &str,
+) -> (egui::accesskit::NodeId, &'a egui::accesskit::Node) {
     let (id, node) = output
         .platform_output
         .accesskit_update
@@ -19,14 +22,20 @@ fn button(output: &FullOutput, label: &str) -> (egui::accesskit::NodeId, Pos2) {
         .iter()
         .find(|(_, node)| node.label() == Some(label))
         .unwrap_or_else(|| panic!("Missing {label}"));
+    (*id, node)
+}
+
+fn rect(node: &egui::accesskit::Node) -> Rect {
     let bounds = node.bounds().unwrap();
-    (
-        *id,
-        Pos2::new(
-            (bounds.x0 + bounds.x1) as f32 / 2.0,
-            (bounds.y0 + bounds.y1) as f32 / 2.0,
-        ),
+    Rect::from_min_max(
+        Pos2::new(bounds.x0 as f32, bounds.y0 as f32),
+        Pos2::new(bounds.x1 as f32, bounds.y1 as f32),
     )
+}
+
+fn button(output: &FullOutput, label: &str) -> (egui::accesskit::NodeId, Pos2) {
+    let (id, node) = node(output, label);
+    (id, rect(node).center())
 }
 
 fn activate(output: &FullOutput, label: &str) -> Event {
@@ -35,6 +44,23 @@ fn activate(output: &FullOutput, label: &str) -> Event {
         target: button(output, label).0,
         data: None,
     })
+}
+
+fn transport_frame(ctx: &Context, app: &mut Desktop, events: Vec<Event>) -> FullOutput {
+    ctx.run(
+        RawInput {
+            events,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(940.0, 700.0))),
+            ..Default::default()
+        },
+        |ctx| {
+            let mut actions = Vec::new();
+            app.transport(ctx, &mut actions);
+            for action in actions {
+                app.dispatch(action, ctx);
+            }
+        },
+    )
 }
 
 #[test]
@@ -52,23 +78,7 @@ fn f0068_right_click_opens_meter_pattern_and_the_pads_edit_the_project() {
     app.settings.current.language = Language::English;
     app.replace(project.with_manifest(manifest).unwrap(), &ctx);
     app.dispatch(Action::Seek(8.5), &ctx);
-    let frame = |app: &mut Desktop, events| {
-        ctx.run(
-            RawInput {
-                events,
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1230.0, 700.0))),
-                ..Default::default()
-            },
-            |ctx| {
-                let mut actions = Vec::new();
-                app.transport(ctx, &mut actions);
-                for action in actions {
-                    app.dispatch(action, ctx);
-                }
-            },
-        )
-    };
-    let first = frame(&mut app, vec![]);
+    let first = transport_frame(&ctx, &mut app, vec![]);
     let (_, click) = button(&first, "Click");
     let press = |pressed| Event::PointerButton {
         pos: click,
@@ -76,9 +86,13 @@ fn f0068_right_click_opens_meter_pattern_and_the_pads_edit_the_project() {
         pressed,
         modifiers: Modifiers::NONE,
     };
-    frame(&mut app, vec![Event::PointerMoved(click), press(true)]);
-    frame(&mut app, vec![press(false)]);
-    let opened = frame(&mut app, vec![]);
+    transport_frame(
+        &ctx,
+        &mut app,
+        vec![Event::PointerMoved(click), press(true)],
+    );
+    transport_frame(&ctx, &mut app, vec![press(false)]);
+    let opened = transport_frame(&ctx, &mut app, vec![]);
     button(&opened, "Click 7: Normal");
     button(&opened, "Preview");
     assert_ne!(
@@ -91,9 +105,9 @@ fn f0068_right_click_opens_meter_pattern_and_the_pads_edit_the_project() {
         true,
     );
 
-    let changed = frame(&mut app, vec![activate(&opened, "Click 1: Strong")]);
-    frame(&mut app, vec![activate(&changed, "Close")]);
-    let closed = frame(&mut app, vec![]);
+    let changed = transport_frame(&ctx, &mut app, vec![activate(&opened, "Click 1: Strong")]);
+    transport_frame(&ctx, &mut app, vec![activate(&changed, "Close")]);
+    let closed = transport_frame(&ctx, &mut app, vec![]);
     assert!(
         closed
             .platform_output
@@ -103,9 +117,13 @@ fn f0068_right_click_opens_meter_pattern_and_the_pads_edit_the_project() {
             .iter()
             .all(|(_, node)| { node.label() != Some("Click 7: Normal") })
     );
-    let anchor = frame(&mut app, vec![]);
-    frame(&mut app, vec![activate(&anchor, "Metronome settings")]);
-    let reopened = frame(&mut app, vec![]);
+    let anchor = transport_frame(&ctx, &mut app, vec![]);
+    transport_frame(
+        &ctx,
+        &mut app,
+        vec![activate(&anchor, "Metronome settings")],
+    );
+    let reopened = transport_frame(&ctx, &mut app, vec![]);
     button(&reopened, "Click 1: Normal");
 
     let session = &app.workspace.as_ref().unwrap().session;
@@ -120,7 +138,7 @@ fn f0068_right_click_opens_meter_pattern_and_the_pads_edit_the_project() {
         1
     );
     app.dispatch(Action::Undo, &ctx);
-    let restored = frame(&mut app, vec![]);
+    let restored = transport_frame(&ctx, &mut app, vec![]);
     button(&restored, "Click 1: Strong");
 
     let (_, name) = button(&restored, "Preset name");
@@ -130,14 +148,18 @@ fn f0068_right_click_opens_meter_pattern_and_the_pads_edit_the_project() {
         pressed,
         modifiers: Modifiers::NONE,
     };
-    frame(&mut app, vec![Event::PointerMoved(name), pointer(true)]);
-    frame(&mut app, vec![pointer(false)]);
-    let named = frame(&mut app, vec![Event::Text("My region".into())]);
-    let saved = frame(&mut app, vec![activate(&named, "Save preset")]);
-    frame(&mut app, vec![activate(&saved, "Pattern presets")]);
-    let expanded = frame(&mut app, vec![]);
-    frame(&mut app, vec![activate(&expanded, "5/4 · 3+2")]);
-    let grouped = frame(&mut app, vec![]);
+    transport_frame(
+        &ctx,
+        &mut app,
+        vec![Event::PointerMoved(name), pointer(true)],
+    );
+    transport_frame(&ctx, &mut app, vec![pointer(false)]);
+    let named = transport_frame(&ctx, &mut app, vec![Event::Text("My region".into())]);
+    let saved = transport_frame(&ctx, &mut app, vec![activate(&named, "Save preset")]);
+    transport_frame(&ctx, &mut app, vec![activate(&saved, "Pattern presets")]);
+    let expanded = transport_frame(&ctx, &mut app, vec![]);
+    transport_frame(&ctx, &mut app, vec![activate(&expanded, "5/4 · 3+2")]);
+    let grouped = transport_frame(&ctx, &mut app, vec![]);
     button(&grouped, "Click 4: Strong");
     let marker = app.workspace.as_ref().unwrap().song.meter.at_bar(2).marker;
     assert_eq!(
@@ -145,8 +167,8 @@ fn f0068_right_click_opens_meter_pattern_and_the_pads_edit_the_project() {
         (7, 8, 5)
     );
 
-    frame(&mut app, vec![activate(&grouped, "My region")]);
-    let custom = frame(&mut app, vec![]);
+    transport_frame(&ctx, &mut app, vec![activate(&grouped, "My region")]);
+    let custom = transport_frame(&ctx, &mut app, vec![]);
     button(&custom, "Click 7: Normal");
     assert_eq!(
         app.workspace
@@ -160,9 +182,9 @@ fn f0068_right_click_opens_meter_pattern_and_the_pads_edit_the_project() {
         7
     );
 
-    frame(&mut app, vec![activate(&custom, "Options")]);
-    let options = frame(&mut app, vec![]);
-    frame(&mut app, vec![activate(&options, "2")]);
+    transport_frame(&ctx, &mut app, vec![activate(&custom, "Options")]);
+    let options = transport_frame(&ctx, &mut app, vec![]);
+    transport_frame(&ctx, &mut app, vec![activate(&options, "2")]);
     let marker = app.workspace.as_ref().unwrap().song.meter.at_bar(2).marker;
     assert_eq!((marker.grid_count, marker.grid_accents), (7, 2));
     assert_eq!(
@@ -247,4 +269,85 @@ fn f0068_preset_keeps_both_copied_tones_after_sources_are_removed() {
     .unwrap();
     assert!(store_sound(&root, &too_long).is_err());
     assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+}
+
+#[test]
+fn f0068_click_count_boundaries_pad_padding_and_playback_highlight() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    crate::theme::install_offscreen(&ctx, false);
+    let mut app = Desktop::empty(None, Vec::new());
+    app.settings.current.language = Language::English;
+    app.replace(ProjectDocument::new(), &ctx);
+    let transport = transport_frame(&ctx, &mut app, vec![]);
+    transport_frame(
+        &ctx,
+        &mut app,
+        vec![activate(&transport, "Metronome settings")],
+    );
+    let mut open = transport_frame(&ctx, &mut app, vec![]);
+    for _ in 0..3 {
+        transport_frame(&ctx, &mut app, vec![activate(&open, "Remove a click")]);
+        open = transport_frame(&ctx, &mut app, vec![]);
+    }
+    assert!(node(&open, "Remove a click").1.is_disabled());
+    button(&open, "Click 1: Strong");
+    let count = |app: &Desktop| {
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .song
+            .meter
+            .at_bar(0)
+            .marker
+            .click_count
+    };
+    assert_eq!(count(&app), 1);
+    for expected in 2..=32 {
+        transport_frame(&ctx, &mut app, vec![activate(&open, "Add a click")]);
+        open = transport_frame(&ctx, &mut app, vec![]);
+        assert_eq!(count(&app), expected);
+    }
+    assert!(node(&open, "Add a click").1.is_disabled());
+
+    let pad = rect(node(&open, "Click 32: Normal").1);
+    let padded_edge = Pos2::new(pad.left() + 3.0, pad.center().y);
+    let secondary = |pressed| Event::PointerButton {
+        pos: padded_edge,
+        button: PointerButton::Secondary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    transport_frame(
+        &ctx,
+        &mut app,
+        vec![Event::PointerMoved(padded_edge), secondary(true)],
+    );
+    transport_frame(&ctx, &mut app, vec![secondary(false)]);
+    let choices = transport_frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+    transport_frame(&ctx, &mut app, vec![activate(&choices, "Strong")]);
+    let edited = transport_frame(&ctx, &mut app, vec![]);
+    let marker = app.workspace.as_ref().unwrap().song.meter.at_bar(0).marker;
+    assert_eq!(marker.click_accent(31), ndms_transport::ClickAccent::Strong);
+    assert_eq!(marker.click_accent(30), ndms_transport::ClickAccent::Normal);
+
+    let selected = |output: &FullOutput, label| {
+        node(output, label).1.toggled() == Some(egui::accesskit::Toggled::True)
+    };
+    assert!(!selected(&edited, "Click 32: Strong"));
+    app.playback.playing = true;
+    app.playback.beat = 3.9;
+    let last = transport_frame(&ctx, &mut app, vec![Event::PointerGone]);
+    let pad = rect(node(&last, "Click 32: Strong").1);
+    let fill = ctx.style().visuals.selection.bg_fill;
+    assert!(selected(&last, "Click 32: Strong"));
+    assert!(last.shapes.iter().any(|shape| {
+        matches!(&shape.shape, egui::Shape::Rect(face) if face.fill == fill && face.rect.contains(pad.center()))
+    }));
+    app.playback.beat = 4.0;
+    let next_bar = transport_frame(&ctx, &mut app, vec![]);
+    assert!(selected(&next_bar, "Click 1: Strong"));
+    assert!(!selected(&next_bar, "Click 32: Strong"));
 }

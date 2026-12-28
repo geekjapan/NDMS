@@ -799,8 +799,6 @@ impl Effects {
                 .as_ref()
                 .is_some_and(|inhibited| inhibited.load(Relaxed))
             && let NodeId::Track(track) = id.node
-            && matches!(&tracks[track], crate::TrackSource::Instrument(source)
-                if source.instrument.active_voices() == Some(0))
             && !key.connected
             && automation.addressed_lanes().next().is_none()
             && self.midi_keys.at(id).next().is_none()
@@ -811,6 +809,8 @@ impl Effects {
                 .iter()
                 .flatten()
                 .all(|insert| matches!(insert, Insert::Leaf(effect) if effect.is_idle()))
+            && matches!(&tracks[track], crate::TrackSource::Instrument(source)
+                if source.instrument.active_voices() == Some(0))
             && frames.iter().all(|frame| *frame == [0.0; 2])
         {
             return false;

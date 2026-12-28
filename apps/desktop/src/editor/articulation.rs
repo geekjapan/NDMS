@@ -723,7 +723,10 @@ pub(super) fn swatch(entry: &Value) -> Color32 {
             .as_i64()
             .or_else(|| entry["id"].as_i64())
             .unwrap_or(0);
-        track_color(index.rem_euclid(crate::theme::TRACKS.len() as i64) as usize)
+        track_color(
+            index.rem_euclid(crate::theme::TRACKS.len() as i64) as usize
+                * crate::theme::track_palette::SHADES,
+        )
     }
 }
 

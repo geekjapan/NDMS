@@ -224,6 +224,110 @@ fn export_form_submits_loop_full_and_custom_ranges_to_the_offline_encoder() {
 }
 
 #[test]
+fn export_format_menu_gates_dither_rates_and_mp3_quality() {
+    let document = ProjectDocument::new();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    crate::theme::install_offscreen(&ctx, false);
+    let workspace = Workspace::new(document, &ctx, false);
+    let mut form = ExportForm::new(&workspace);
+
+    const DITHER: &str = "Apply TPDF dither";
+    fn has(tree: &TreeUpdate, label: &str) -> bool {
+        tree.nodes
+            .iter()
+            .any(|(_, node)| node.label().or(node.value()) == Some(label))
+    }
+    fn select(ctx: &Context, form: &mut ExportForm, current: &str, choice: &str) {
+        let tree = frame(ctx, form, vec![]).0;
+        click(ctx, form, &tree, current);
+        let menu = frame(ctx, form, vec![]).0;
+        click(ctx, form, &menu, choice);
+        let closed = frame(ctx, form, vec![]).0;
+        assert!(
+            !has(&closed, current),
+            "Menu stayed open after choosing {choice}"
+        );
+        control(&closed, choice);
+    }
+
+    let tree = frame(&ctx, &mut form, vec![]).0;
+    assert!(!has(&tree, DITHER));
+    let mut current = "WAV 32-bit float";
+    for (label, format, allows_dither) in [
+        ("WAV 16-bit PCM", ExportFormat::Wav16, true),
+        ("WAV 24-bit PCM", ExportFormat::Wav24, false),
+        ("FLAC 16-bit", ExportFormat::Flac16, true),
+        ("FLAC 24-bit", ExportFormat::Flac24, false),
+        ("FLAC 16-bit", ExportFormat::Flac16, true),
+        ("WAV 32-bit float", ExportFormat::WavF32, false),
+        ("WAV 16-bit PCM", ExportFormat::Wav16, true),
+        ("MP3", ExportFormat::Mp3, false),
+    ] {
+        select(&ctx, &mut form, current, label);
+        current = label;
+        let tree = frame(&ctx, &mut form, vec![]).0;
+        assert_eq!(has(&tree, DITHER), allows_dither, "{label}");
+        if allows_dither {
+            assert_eq!(
+                control(&tree, DITHER).1.toggled(),
+                Some(egui::accesskit::Toggled::False)
+            );
+            click(&ctx, &mut form, &tree, DITHER);
+            let tree = frame(&ctx, &mut form, vec![]).0;
+            assert_eq!(
+                control(&tree, DITHER).1.toggled(),
+                Some(egui::accesskit::Toggled::True)
+            );
+        }
+        if format == ExportFormat::Wav16 {
+            let tree = frame(&ctx, &mut form, vec![]).0;
+            if has(&tree, "48000 Hz") {
+                select(&ctx, &mut form, "48000 Hz", "96000 Hz");
+            }
+        }
+        let tree = frame(&ctx, &mut form, vec![]).0;
+        assert_eq!(
+            click(&ctx, &mut form, &tree, "Choose destination…"),
+            Some(true)
+        );
+        let options = form.draft.options_at(&workspace.song.tempo);
+        assert_eq!(options.format, format);
+        assert_eq!(options.dither, allows_dither);
+        if format == ExportFormat::Wav16 {
+            assert_eq!(options.sample_rate, 96_000);
+        }
+    }
+
+    let tree = frame(&ctx, &mut form, vec![]).0;
+    click(&ctx, &mut form, &tree, "48000 Hz");
+    let rates = frame(&ctx, &mut form, vec![]).0;
+    control(&rates, "44100 Hz");
+    assert!(!has(&rates, "88200 Hz"));
+    assert!(!has(&rates, "96000 Hz"));
+    click(&ctx, &mut form, &rates, "44100 Hz");
+    let mut current_quality = "320 kbps";
+    for (quality, kbps) in [
+        ("128 kbps", 128),
+        ("192 kbps", 192),
+        ("256 kbps", 256),
+        ("320 kbps", 320),
+    ] {
+        select(&ctx, &mut form, current_quality, quality);
+        current_quality = quality;
+        let tree = frame(&ctx, &mut form, vec![]).0;
+        assert_eq!(
+            click(&ctx, &mut form, &tree, "Choose destination…"),
+            Some(true)
+        );
+        let options = form.draft.options_at(&workspace.song.tempo);
+        assert_eq!(options.sample_rate, 44_100);
+        assert_eq!(options.mp3_bitrate_kbps, kbps);
+        assert!(!options.dither);
+    }
+}
+
+#[test]
 fn export_loop_defaults_to_four_bars_in_the_project_meter() {
     let document = ProjectDocument::new();
     let mut manifest = document.manifest().clone();

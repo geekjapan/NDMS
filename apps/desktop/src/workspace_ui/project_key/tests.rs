@@ -98,29 +98,36 @@ impl TransportUi {
 fn transport_controls_remain_separate_at_minimum_and_standard_widths() {
     use crate::settings::Language;
     for language in [Language::English, Language::Japanese] {
-        let mut ui = TransportUi::new(ProjectDocument::new());
-        ui.app.settings.current.language = language;
-        for width in [940., 1200., 1440., 1519., 1520., 1639., 1640., 1720., 1840.] {
-            ui.width = width;
-            ui.frame(vec![]);
-            let output = ui.frame(vec![]);
-            let tree = output.platform_output.accesskit_update.unwrap();
-            let controls: Vec<_> = tree
-                .nodes
-                .iter()
-                .filter_map(|(_, node)| Some((node.label()?, node.bounds()?)))
-                .collect();
-            assert!(controls.len() >= 15);
-            for (i, (label, r)) in controls.iter().enumerate() {
-                assert!(
-                    r.x0 >= 0. && r.x1 <= f64::from(width) && r.y1 <= 86.0,
-                    "{width}: {label} {r:?}"
-                );
-                for (other, s) in &controls[..i] {
+        for collapsed in [false, true] {
+            let mut ui = TransportUi::new(ProjectDocument::new());
+            ui.ctx.data_mut(|data| {
+                data.insert_temp(egui::Id::new("app-menu-test-platform"), collapsed)
+            });
+            ui.app.settings.current.language = language;
+            for width in [
+                940., 1200., 1440., 1519., 1520., 1639., 1640., 1720., 1759., 1760., 1806., 1840.,
+            ] {
+                ui.width = width;
+                ui.frame(vec![]);
+                let output = ui.frame(vec![]);
+                let tree = output.platform_output.accesskit_update.unwrap();
+                let controls: Vec<_> = tree
+                    .nodes
+                    .iter()
+                    .filter_map(|(_, node)| Some((node.label()?, node.bounds()?)))
+                    .collect();
+                assert!(controls.len() >= 15);
+                for (i, (label, r)) in controls.iter().enumerate() {
                     assert!(
-                        r.x0 >= s.x1 || s.x0 >= r.x1 || r.y0 >= s.y1 || s.y0 >= r.y1,
-                        "{width}: {label} {r:?} overlaps {other} {s:?}"
+                        r.x0 >= 0. && r.x1 <= f64::from(width) && r.y1 <= 86.0,
+                        "{width}: {label} {r:?}"
                     );
+                    for (other, s) in &controls[..i] {
+                        assert!(
+                            r.x0 >= s.x1 || s.x0 >= r.x1 || r.y0 >= s.y1 || s.y0 >= r.y1,
+                            "{width}: {label} {r:?} overlaps {other} {s:?}"
+                        );
+                    }
                 }
             }
         }

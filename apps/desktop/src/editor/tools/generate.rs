@@ -17,8 +17,6 @@ const TOOL_MIN_LENGTH: f64 = 1.0 / 64.0;
 const MAX_OUTPUT: usize = 16_384;
 const SCOPE_CLIP_LIST_HEIGHT: f32 = 80.0;
 const SCOPE_NOTE_LIST_HEIGHT: f32 = 100.0;
-const CHROMATIC: &[i32] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
-const MAJOR: &[i32] = &[0, 2, 4, 5, 7, 9, 11];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Note {
@@ -91,38 +89,47 @@ impl Settings<'_> {
 struct ToolContext {
     len: f64,
     grid: f64,
-    scale: bool,
+    scale: crate::editor::scale::Scale,
     bpm: f64,
     seed: i32,
 }
 
 impl ToolContext {
-    fn degrees(self) -> &'static [i32] {
-        if self.scale { MAJOR } else { CHROMATIC }
+    fn degree_count(self) -> i32 {
+        self.scale.mask().count_ones() as i32
     }
 
     fn degree(self, pitch: u8) -> i32 {
-        let degrees = self.degrees();
-        let pitch = i32::from(pitch);
-        let pc = pitch % 12;
-        (pitch / 12) * degrees.len() as i32 + degrees.partition_point(|&d| d <= pc) as i32 - 1
+        let relative = i32::from(pitch) - self.scale.root as i32;
+        let pc = relative.rem_euclid(12);
+        let through_pitch = (1 << (pc + 1)) - 1;
+        relative.div_euclid(12) * self.degree_count()
+            + (self.scale.mask() & through_pitch).count_ones() as i32
+            - 1
     }
 
     fn pitch(self, degree: i32) -> i32 {
-        let degrees = self.degrees();
-        let count = degrees.len() as i32;
-        12 * degree.div_euclid(count) + degrees[degree.rem_euclid(count) as usize]
+        let count = self.degree_count();
+        let offset = (0..12)
+            .filter(|offset| self.scale.mask() & (1 << offset) != 0)
+            .nth(degree.rem_euclid(count) as usize)
+            .expect("valid scale degree");
+        self.scale.root as i32 + 12 * degree.div_euclid(count) + offset
     }
 
     fn snap(self, pitch: i32, prefer_up: bool) -> i32 {
-        if !self.scale || MAJOR.contains(&pitch.rem_euclid(12)) {
+        if self.scale.contains(pitch) {
             return pitch;
         }
-        let pitch = pitch.clamp(0, 127);
         (0..=127)
-            .filter(|p| MAJOR.contains(&(p % 12)))
-            .min_by_key(|&p| ((p - pitch).abs(), if prefer_up { -p } else { p }))
-            .expect("C major contains MIDI pitches")
+            .filter(|&candidate| self.scale.contains(candidate))
+            .min_by_key(|&candidate| {
+                (
+                    (candidate - pitch).abs(),
+                    if prefer_up { -candidate } else { candidate },
+                )
+            })
+            .expect("scale contains MIDI pitches")
     }
 
     fn steps(self, rate: f64) -> usize {
@@ -439,15 +446,19 @@ impl Generate {
             changed
         };
         use super::super::side_panel;
-        let rows = rows + 3.0 + scope_rows;
-        if show_scope && !side_panel::fits(ui, rows + 1.0) {
+        let overflow = !side_panel::fits(ui, rows + 4.0 + scope_rows);
+        if show_scope && overflow {
             ui.horizontal(|ui| {
                 changed |= choose_tool(ui, self, true);
                 side_panel::more_menu(ui, |ui| changed |= options(ui, self));
             });
         } else {
             changed |= choose_tool(ui, self, false);
-            side_panel::more(ui, rows, |ui| changed |= options(ui, self));
+            if overflow {
+                side_panel::more_menu(ui, |ui| changed |= options(ui, self));
+            } else {
+                changed |= options(ui, self);
+            }
         }
 
         let has_selection = !selected.is_empty();
@@ -921,7 +932,7 @@ impl Editor {
                 context: ToolContext {
                     len: source_length(open.target),
                     grid: self.edit_grid(open.target).step(open.target.clip.start),
-                    scale: self.scale_highlight,
+                    scale: self.scale,
                     bpm: open.target.song.tempo.bpm_at(open.target.clip.start),
                     seed: 1,
                 },

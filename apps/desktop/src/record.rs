@@ -5,6 +5,7 @@ mod mcp;
 mod retry;
 pub(crate) use capture::midi_source_uid;
 mod slot;
+pub(crate) mod tempo;
 pub(crate) use slot::RemoteSlotTake;
 
 use std::path::{Path, PathBuf};

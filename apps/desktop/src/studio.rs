@@ -54,11 +54,25 @@ pub(crate) struct StudioInput {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StudioPlayback {
     LaunchScene(usize),
-    LaunchSlot { track: TrackId, scene: usize },
-    ReleaseSlot { track: TrackId, scene: usize },
+    LaunchSlot {
+        track: TrackId,
+        scene: usize,
+    },
+    LaunchSlotWithVelocity {
+        track: TrackId,
+        scene: usize,
+        velocity: u16,
+    },
+    ReleaseSlot {
+        track: TrackId,
+        scene: usize,
+    },
     StopSlot(TrackId),
     CancelScene(usize),
-    CancelSlot { track: TrackId, scene: usize },
+    CancelSlot {
+        track: TrackId,
+        scene: usize,
+    },
     StopAll,
     ReturnToArrangement,
 }
@@ -228,14 +242,32 @@ impl StudioState {
         input
     }
 
-    pub(crate) fn keep_slot_selection_after_resize(
+    pub(crate) fn keep_selection_after_edit(
         &mut self,
         previous: Stamp,
         current: Stamp,
-        track: TrackId,
-        scene: usize,
+        commands: &[Command],
     ) {
-        let target = authoring::Target::Slot { track, scene };
+        let target = match commands {
+            [Command::SetSessionSlotLength { track, scene, .. }] => authoring::Target::Slot {
+                track: *track,
+                scene: *scene,
+            },
+            [
+                Command::SetSessionSlot {
+                    track,
+                    scene,
+                    settings,
+                },
+            ] if settings.color.is_some() => authoring::Target::Slot {
+                track: *track,
+                scene: *scene,
+            },
+            [Command::SetSessionScene { scene, settings }] if settings.color.is_some() => {
+                authoring::Target::Scene(*scene)
+            }
+            _ => return,
+        };
         if self.selection == Some((previous, target))
             && previous.generation == current.generation
             && previous.revision.checked_add(1) == Some(current.revision)
@@ -295,7 +327,7 @@ impl StudioState {
     }
 }
 
-fn scene_count(session: &ProjectSession) -> usize {
+pub(crate) fn scene_count(session: &ProjectSession) -> usize {
     index(&session.document().manifest()["sceneCount"])
         .unwrap_or(8)
         .min(MAX_SCENES)

@@ -343,7 +343,7 @@ fn map_shift_locks_the_dominant_axis_and_solo_dims_other_tracks_except_returns()
     let (output, _) = plot_frame(&ctx, &session, None, input(vec![], 0.0, Modifiers::SHIFT));
     for (label, expected) in [
         ("Stereo Map · Lead", track_color(0)),
-        ("Stereo Map · Room", track_color(1)),
+        ("Stereo Map · Room", track_color(27)),
         ("Stereo Map · Muted", CONTROL),
     ] {
         let center = node_center(&output, label);

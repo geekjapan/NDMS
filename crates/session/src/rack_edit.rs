@@ -248,19 +248,39 @@ pub(super) fn apply_operation(
             index,
             value,
         } => {
-            let chain = state
+            let branch = state
                 .chains
                 .get_mut(*chain)
                 .ok_or(SessionError::InvalidEdit("unknown rack chain"))?;
             let child = match kind {
-                DeviceKind::Audio => chain.effects.get_mut(*slot),
-                DeviceKind::Midi => chain.midi.get_mut(*slot),
-                DeviceKind::Instrument if *slot == 0 => Some(&mut chain.instrument),
+                DeviceKind::Audio => branch.effects.get_mut(*slot),
+                DeviceKind::Midi => branch.midi.get_mut(*slot),
+                DeviceKind::Instrument if *slot == 0 => Some(&mut branch.instrument),
                 DeviceKind::Instrument => None,
             }
             .ok_or(SessionError::InvalidEdit("unknown rack child"))?;
             if !set_parameter(child, *kind, *index, *value)? {
                 return Ok(false);
+            }
+            if *kind == DeviceKind::Audio
+                && child.kind == 19
+                && matches!(*index, 16 | 24)
+                && !DeviceKind::builtin_sidechain_part(child.kind, |index| {
+                    child.params.get(index).copied()
+                })
+                && let LinkOwner::Track(track) = owner
+                && links::nested_sidechains(&manifest["tracks"][track])?
+                    .iter()
+                    .any(|route| {
+                        route.host == host
+                            && route.chain == *chain
+                            && usize::try_from(route.slot) == Ok(*slot)
+                            && route.part.is_some()
+                    })
+            {
+                return Err(SessionError::InvalidEdit(
+                    "MIDI sidechain keys require a whole track",
+                ));
             }
         }
         _ => unreachable!(),

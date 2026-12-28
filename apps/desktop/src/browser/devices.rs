@@ -325,6 +325,17 @@ impl Row {
     }
 }
 
+pub(super) fn palette_builtins(
+    stage: DeviceKind,
+) -> impl Iterator<Item = (i32, String, &'static str, &'static str)> {
+    catalog(stage, &[])
+        .into_iter()
+        .filter_map(|row| match row.source {
+            Source::Builtin(kind) => Some((kind, row.name, row.alias, row.category)),
+            Source::Plugin(_) => None,
+        })
+}
+
 fn catalog(stage: DeviceKind, plugins: &[PluginDescriptor]) -> Vec<Row> {
     let (categories, detail, prefix) = match stage {
         DeviceKind::Instrument => (INSTRUMENTS, "Instrument", "instrument"),

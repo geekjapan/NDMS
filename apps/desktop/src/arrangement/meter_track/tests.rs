@@ -39,6 +39,7 @@ fn keyboard(key: egui::Key) -> Event {
 #[test]
 fn meter_track_add_edit_drag_delete_undo_and_bundle_roundtrip() {
     let mut ui = Harness::new(48.);
+    ui.app.settings.current.show_menu_bar = true;
     let hidden = ui.frame(vec![]);
     assert!(!paints_text(&hidden, "Time signatures", SCREEN));
     let shown = click(&mut ui, at(&hidden, "Meter"), PointerButton::Primary);
@@ -119,6 +120,7 @@ fn meter_track_add_edit_drag_delete_undo_and_bundle_roundtrip() {
 #[test]
 fn meter_track_view_menu_and_double_click_allow_a_new_denominator() {
     let mut ui = Harness::new(48.);
+    ui.app.settings.current.show_menu_bar = true;
     let initial = ui.frame(vec![]);
     let menu = click(&mut ui, at(&initial, "View"), PointerButton::Primary);
     let shown = click(
@@ -139,4 +141,137 @@ fn meter_track_view_menu_and_double_click_allow_a_new_denominator() {
     assert_eq!(meter.at_beat(12.499).marker.denominator, 8);
     assert_eq!(meter.at_beat(12.5).marker.denominator, 16);
     assert_eq!(meter.beat_at_bar(6), 13.25);
+}
+
+#[test]
+fn f0061_f0073_hidden_meter_updates_transport_clicks_and_both_roundtripped_grids() {
+    let mut ui = Harness::new(48.);
+    ui.app.show_mixer = false;
+    let project = ui.workspace().session.document();
+    let mut manifest = project.manifest().clone();
+    manifest["tracks"][0]["midiClips"][0]["lengthBeats"] = json!(12);
+    let edited = project.with_manifest(manifest).unwrap();
+    ui.app.replace(edited, &ui.ctx);
+    ui.app
+        .workspace
+        .as_mut()
+        .unwrap()
+        .arrangement
+        .pixels_per_beat = 48.;
+    ui.app.dispatch(Action::Seek(8.75), &ui.ctx);
+    let hidden = ui.frame(vec![]);
+    assert!(!paints_text(&hidden, "Time signatures", SCREEN));
+
+    let enabled = click(&mut ui, at(&hidden, "Click"), PointerButton::Primary);
+    let click_settings = click(
+        &mut ui,
+        at(&enabled, "Metronome settings"),
+        PointerButton::Primary,
+    );
+    let options = click(
+        &mut ui,
+        at(&click_settings, "Options"),
+        PointerButton::Primary,
+    );
+    click(&mut ui, at(&options, "2"), PointerButton::Primary);
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("meter-accents.nota");
+    ndms_storage::save_as(ui.workspace().session.document(), &bundle).unwrap();
+    let saved = ProjectDocument::open(&bundle).unwrap();
+    assert_eq!(
+        saved.manifest()["transport"]["meterMarkers"][1]["gridAccents"],
+        2
+    );
+
+    let mut transport = ndms_transport::Transport::from_manifest(saved.manifest(), 48_000).unwrap();
+    let mut pulses = Vec::new();
+    transport.seek(7.).unwrap();
+    transport.play(false);
+    transport.process_block(60_001, |segment| {
+        pulses.extend(segment.clicks());
+    });
+    use ndms_transport::ClickAccent::{Normal, Strong};
+    assert_eq!(
+        pulses,
+        [
+            (0, Normal),
+            (24_000, Strong),
+            (36_000, Normal),
+            (48_000, Normal),
+            (60_000, Strong)
+        ]
+    );
+
+    ui.app.replace(saved, &ui.ctx);
+    ui.app
+        .workspace
+        .as_mut()
+        .unwrap()
+        .arrangement
+        .pixels_per_beat = 48.;
+    ui.app.editor_visible = true;
+    ui.app.dispatch(Action::Seek(8.75), &ui.ctx);
+    let reopened = ui.frame(vec![]);
+    let grids = click(&mut ui, at(&reopened, "Phrase"), PointerButton::Primary);
+    assert!(!paints_text(&grids, "Time signatures", SCREEN));
+    assert_eq!(
+        control(&grids, "Time signature numerator")
+            .1
+            .numeric_value(),
+        Some(3.)
+    );
+    assert_eq!(
+        control(&grids, "Time signature denominator")
+            .1
+            .numeric_value(),
+        Some(8.)
+    );
+
+    let accent_at = |x: f32, y: f32| {
+        paints(&grids, |shape, clip| {
+            matches!(shape, Shape::LineSegment { points: [top, bottom], stroke }
+                if stroke.width == 2.0 && stroke.color == GRID
+                    && (top.x - x).abs() < 0.05 && (bottom.x - x).abs() < 0.05
+                    && top.y < y && bottom.y > y && clip.contains(pos2(x, y)))
+        })
+    };
+    let ruler = bounds(control(&grids, "Seek using time ruler").1);
+    let x = |beat: f32| ruler.left() + beat * 48.;
+    let track_y = at(&grids, "Bus").y;
+    assert!(accent_at(x(8.5), track_y) && accent_at(x(10.), track_y));
+    assert!(!accent_at(x(7.5), track_y) && !accent_at(x(9.), track_y));
+
+    let roll = grids
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.label() == Some("Piano roll"))
+        .map(|(_, node)| bounds(node))
+        .max_by(|a, b| a.width().total_cmp(&b.width()))
+        .unwrap();
+    let bar_x = |label| {
+        let x = std::cell::Cell::new(None);
+        assert!(paints(&grids, |shape, clip| {
+            if let Shape::Text(text) = shape
+                && text.galley.text() == label
+                && roll.intersect(clip).contains(text.pos)
+            {
+                x.set(Some(text.pos.x - 4.0));
+                return true;
+            }
+            false
+        }));
+        x.get().unwrap()
+    };
+    let bar2 = bar_x("2");
+    let bar3 = bar_x("3");
+    let bar4 = bar_x("4");
+    let beat_width = (bar3 - bar2) / 4.;
+    assert!((bar4 - bar3 - 1.5 * beat_width).abs() < 0.05);
+    assert!(accent_at(bar3 + 0.5 * beat_width, roll.center().y));
+    assert!(accent_at(bar4 + 0.5 * beat_width, roll.center().y));
+    assert!(!accent_at(bar3 + beat_width, roll.center().y));
 }

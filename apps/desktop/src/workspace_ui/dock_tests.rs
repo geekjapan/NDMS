@@ -79,7 +79,9 @@ impl Harness {
             .nodes
             .into_iter()
             .find_map(|(id, node)| {
-                (node.label() == Some(label) && node.bounds().is_some()).then_some(id)
+                (node.label().map(|name| name.trim_end_matches([' ', '⏵'])) == Some(label)
+                    && node.bounds().is_some())
+                .then_some(id)
             })
             .unwrap_or_else(|| panic!("missing {label}"));
         self.frame(vec![Event::AccessKitActionRequest(
@@ -358,6 +360,9 @@ fn f2112_settings_preview_and_apply_restore_an_explicit_legacy_center_layout() {
 #[test]
 fn f1992_show_devices_uses_the_bottom_dock_and_keeps_the_inspector_independent() {
     let mut app = Harness::new(Preferences::default());
+    app.context
+        .data_mut(|d| d.insert_temp(eframe::egui::Id::new("app-menu-test-platform"), true));
+    app.activate("Menu");
     app.activate("View");
     app.activate("Show devices");
     let frame = app.frame(Vec::new());

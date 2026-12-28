@@ -7,7 +7,7 @@ use ndms_session::{Command, Stamp};
 use ndms_transport::MeterMarker;
 
 use super::project_focus;
-use crate::{settings::Language, song::Song, theme::*};
+use crate::{record::tempo::Gesture, settings::Language, song::Song, theme::*};
 
 pub(super) fn position(
     ui: &mut Ui,
@@ -51,10 +51,8 @@ pub(super) fn position(
     }
 }
 
-pub(super) fn tempo(ui: &mut Ui, bpm: f64, stamp: Stamp, language: Language) -> Option<Command> {
-    Field::Tempo
-        .show(ui, bpm, stamp, language)
-        .map(|bpm| Command::SetTempo { bpm })
+pub(super) fn tempo(ui: &mut Ui, bpm: f64, stamp: Stamp, language: Language) -> Option<Gesture> {
+    Field::Tempo.show(ui, bpm, stamp, language)
 }
 
 pub(super) fn meter(
@@ -66,10 +64,11 @@ pub(super) fn meter(
 ) -> Option<Command> {
     let language_text = language.text("The time signature track controls this meter.");
     let response = ui.add_enabled_ui(!locked, |ui| {
-        let numerator = Field::Numerator.show(ui, f64::from(meter.numerator), stamp, language);
+        let numerator =
+            committed(Field::Numerator.show(ui, f64::from(meter.numerator), stamp, language));
         ui.label(secondary("/"));
         let denominator =
-            Field::Denominator.show(ui, f64::from(meter.denominator), stamp, language);
+            committed(Field::Denominator.show(ui, f64::from(meter.denominator), stamp, language));
         (numerator, denominator)
     });
     if locked {
@@ -84,6 +83,13 @@ pub(super) fn meter(
         denominator: u8::try_from(denominator.map_or(meter.denominator, |value| value as u32))
             .ok()?,
     })
+}
+
+fn committed(gesture: Option<Gesture>) -> Option<f64> {
+    match gesture? {
+        Gesture::Set(bpm) | Gesture::Release { bpm, changed: true } => Some(bpm),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, Hash)]
@@ -101,7 +107,7 @@ struct Drag {
 }
 
 impl Field {
-    fn show(self, ui: &mut Ui, original: f64, stamp: Stamp, language: Language) -> Option<f64> {
+    fn show(self, ui: &mut Ui, original: f64, stamp: Stamp, language: Language) -> Option<Gesture> {
         let (name, range, decimals, width) = match self {
             Self::Tempo => ("Tempo in BPM", 20.0..=300.0, 2, 56.0),
             Self::Numerator => ("Time signature numerator", 1.0..=16.0, 0, 26.0),
@@ -125,7 +131,7 @@ impl Field {
             let response = project_focus(ui, response);
             let editing =
                 response.enabled() && ui.input(|i| i.focused && !i.key_pressed(egui::Key::Escape));
-            let mut committed = None;
+            let mut gesture = None;
             if editing {
                 if let Some(pointer) = response.interact_pointer_pos() {
                     let drag = previous.or_else(|| {
@@ -149,12 +155,18 @@ impl Field {
                             ui.data_mut(|data| data.insert_temp(key, drag));
                             if response.dragged() {
                                 ui.ctx().request_repaint();
+                                gesture = Some(Gesture::Drag {
+                                    bpm: drag.preview,
+                                    changed: drag.preview != drag.start,
+                                });
                             }
                         } else if response.drag_stopped_by(egui::PointerButton::Primary)
                             && ui.input(|i| i.pointer.primary_released())
-                            && drag.preview != drag.start
                         {
-                            committed = Some(drag.preview);
+                            gesture = Some(Gesture::Release {
+                                bpm: drag.preview,
+                                changed: drag.preview != drag.start,
+                            });
                         }
                     }
                 }
@@ -164,7 +176,7 @@ impl Field {
                     && value.is_finite()
                 {
                     value = self.normalize(value, false);
-                    committed = (value != original).then_some(value);
+                    gesture = (value != original).then_some(Gesture::Set(value));
                 } else {
                     value = ui
                         .data(|data| data.get_temp::<Drag>(key))
@@ -178,7 +190,7 @@ impl Field {
                 info.label = Some(language.text(name).into());
                 info
             });
-            committed
+            gesture
         })
         .inner
     }

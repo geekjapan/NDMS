@@ -977,11 +977,7 @@ fn set_device_sidechain(
     if let Some(gain) = gain_db {
         set_number(effect, "sidechainGain", gain.clamp(-24., 24.), 0.)?;
     }
-    if source.is_some() && sidechain_keys(&edit.manifest).len() > SIDECHAIN_ROUTE_CAPACITY {
-        return Err(SessionError::InvalidEdit(
-            "all sixteen sidechain routes are in use",
-        ));
-    }
+    validate_sidechain_capacity(edit, source)?;
     edit.validate_audio_routes |= route_changed;
     Ok(())
 }
@@ -1021,16 +1017,24 @@ fn set_instrument_sidechain(
     }
     instrument["sidechainSource"] = json!(next_source);
     instrument["sidechainPart"] = json!(next_part);
+    validate_sidechain_capacity(edit, source)?;
+    edit.validate_audio_routes = true;
+    Ok(())
+}
+
+pub(super) fn validate_sidechain_capacity(
+    edit: &Candidate<'_>,
+    source: Option<usize>,
+) -> Result<(), SessionError> {
     if source.is_some() && sidechain_keys(&edit.manifest).len() > SIDECHAIN_ROUTE_CAPACITY {
         return Err(SessionError::InvalidEdit(
             "all sixteen sidechain routes are in use",
         ));
     }
-    edit.validate_audio_routes = true;
     Ok(())
 }
 
-fn validate_sidechain_part(
+pub(super) fn validate_sidechain_part(
     edit: &Candidate<'_>,
     source: Option<usize>,
     part: u8,

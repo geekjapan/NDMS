@@ -50,7 +50,7 @@ impl ManualVibrato {
         ])
     }
 
-    fn read(fields: &Value) -> Option<Self> {
+    pub(super) fn read(fields: &Value) -> Option<Self> {
         let numbers: Vec<_> = fields
             .as_array()?
             .iter()

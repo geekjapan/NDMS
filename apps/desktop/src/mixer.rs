@@ -725,24 +725,6 @@ fn sends(
         });
 }
 
-fn slider(
-    ui: &mut Ui,
-    layout: StripLayout,
-    original: f64,
-    range: RangeInclusive<f64>,
-    suffix: &str,
-    label: Id,
-    name: &str,
-) -> Option<f64> {
-    let key = label.with("gesture-value");
-    let mut value = ui
-        .data(|data| data.get_temp::<f64>(key))
-        .unwrap_or(original);
-    let (rail, field) = slider_widget(ui, layout, &mut value, range, suffix, name, false);
-    let response = rail.union(field);
-    finish_gesture(ui, key, original, value, &response)
-}
-
 fn slider_widget(
     ui: &mut Ui,
     layout: StripLayout,

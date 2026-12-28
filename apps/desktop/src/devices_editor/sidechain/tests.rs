@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::fs;
+
+use ndms_project::ProjectDocument;
+use ndms_racks::{Chain, Child, EmbeddedSample, RackKind, RackState};
+use ndms_session::{Command, ProjectSession};
+use serde_json::json;
+
+use crate::devices_editor::{
+    DeviceEditor,
+    tests::{frame, test_context, text_position},
+};
+
+#[test]
+fn f0442_sidechain_picker_drives_the_selected_pad_or_chain_at_the_selected_tap() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("routing.nota");
+    fs::create_dir_all(root.join("samples")).unwrap();
+    fs::create_dir(root.join("plugin-states")).unwrap();
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.05; 2]; 4096],
+    }
+    .write_wav(&root.join("samples/program.wav"))
+    .unwrap();
+
+    let rack_bytes = |kind, name: &str| {
+        let mut rack = RackState::empty(kind);
+        rack.chains.push(Chain {
+            name: name.into(),
+            trigger: 36,
+            mute: true,
+            gain: 0.0,
+            instrument: Child {
+                kind: 1,
+                ..Child::default()
+            },
+            sampler: Some(EmbeddedSample {
+                root: 36,
+                loop_enabled: false,
+                channels: 1,
+                frames: 4096,
+                sample_rate: 48_000.0,
+                samples: vec![0.8; 4096],
+            }),
+            ..Chain::default()
+        });
+        rack.encode().unwrap()
+    };
+    fs::write(
+        root.join("plugin-states/drum.bin"),
+        rack_bytes(RackKind::Drum, "Ghost pad"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("plugin-states/rack.bin"),
+        rack_bytes(RackKind::Instrument, "Low layer"),
+    )
+    .unwrap();
+    let source = |name, kind, state| {
+        json!({
+            "type": 1, "name": name, "mainOutput": -1,
+            "instrument": {"kind": kind, "state": state},
+            "midiClips": [{"startBeat": 0, "lengthBeats": 0.25,
+                "notes": [{"pitch": 36, "velocity": 1.0, "start": 0.03, "length": 0.15}]}],
+        })
+    };
+    fs::write(
+        root.join("project.json"),
+        json!({
+            "formatVersion": 39,
+            "tracks": [
+                {"type": 0, "name": "Program",
+                 "audioClips": [{"sample": "samples/program.wav", "startBeat": 0}],
+                 "devices": [{"builtinKind": 1, "params": [-35, 8, 0.1, 20, 0, 0, 100, 1]}]},
+                source("Drums", 4, Some("plugin-states/drum.bin")),
+                source("Layers", 3, Some("plugin-states/rack.bin")),
+                source("Rhythm", 12, None),
+            ],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::open(&root).unwrap());
+    let track = session.track_id(0).unwrap();
+    let ctx = test_context();
+    let mut editor = DeviceEditor::default();
+    let click = |editor: &mut DeviceEditor, session: &ProjectSession, name| {
+        let (shapes, _) = frame(&ctx, editor, session, track, None);
+        frame(
+            &ctx,
+            editor,
+            session,
+            track,
+            Some(text_position(&shapes, name)),
+        )
+        .1
+    };
+    let render = |session: &ProjectSession| {
+        ndms_engine::Renderer::prepare(session.document(), 48_000)
+            .unwrap()
+            .render(4096, 128)
+            .unwrap()
+            .frames
+    };
+    click(&mut editor, &session, "Compressor");
+    for (index, name) in [(1, "Ghost pad"), (2, "Low layer")] {
+        click(&mut editor, &session, "Internal");
+        let commands = click(&mut editor, &session, name);
+        assert_eq!(commands.len(), 1);
+        session.apply(session.stamp(), &commands).unwrap();
+        let effect = |session: &ProjectSession| {
+            session.document().manifest()["tracks"][0]["devices"][0].clone()
+        };
+        assert_eq!(effect(&session)["sidechainSource"], index);
+        assert_eq!(effect(&session)["sidechainPart"], 0);
+        let post = render(&session);
+        let commands = click(&mut editor, &session, "Post FX");
+        assert_eq!(commands.len(), 1);
+        let old = session.stamp();
+        let invalid = Command::SetTrackSidechain {
+            track,
+            device_index: Some(0),
+            source: session.track_id(index),
+            part: Some(127),
+            tap_pre: Some(true),
+            gain_db: None,
+        };
+        assert!(session.apply(old, &[invalid]).is_err());
+        assert_eq!(session.stamp(), old);
+        session.apply(old, &commands).unwrap();
+        assert!(session.apply(old, &commands).is_err());
+        assert_eq!(effect(&session)["sidechainSource"], index);
+        assert_eq!(effect(&session)["sidechainPart"], 0);
+        assert_eq!(effect(&session)["sidechainTapPre"], true);
+        let pre = render(&session);
+        assert_eq!(pre[..720], post[..720]);
+        assert_eq!(post[1024], [0.05 * std::f32::consts::FRAC_1_SQRT_2; 2]);
+        assert!(pre[1024][0] < post[1024][0] / 2.0);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(render(&session), post);
+        session.undo(session.stamp()).unwrap();
+        assert!(!session.can_undo());
+    }
+}
+
+#[test]
+fn nested_sidechain_picker_keeps_the_selected_voice_when_switching_tap() {
+    use crate::devices_editor::tests::{find_text_position, frame_at_height};
+
+    let mut rack = RackState::empty(RackKind::Audio);
+    rack.chains.push(Chain {
+        name: "Detector branch".into(),
+        effects: vec![Child {
+            kind: 1,
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    let (doc, state, _) = ProjectDocument::new()
+        .with_retained_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut session = ProjectSession::new(
+        doc.with_manifest(json!({
+            "formatVersion": 39,
+            "tracks": [
+                {"type": 0, "devices": [{"builtinKind": 5, "state": state}]},
+                {"type": 1, "name": "Rhythm", "instrument": {"kind": 12}},
+            ],
+        }))
+        .unwrap(),
+    );
+    let owner = session.track_id(0).unwrap();
+    let context = test_context();
+    let mut editor = DeviceEditor::default();
+    let click = |editor: &mut DeviceEditor, session: &ProjectSession, name| {
+        for _ in 0..120 {
+            let (shapes, _) = frame_at_height(&context, editor, session, owner, None, 920.0);
+            if let Some(pos) = find_text_position(&shapes, name) {
+                return frame_at_height(&context, editor, session, owner, Some(pos), 920.0).1;
+            }
+            std::thread::yield_now();
+        }
+        panic!("missing rack control {name:?}");
+    };
+
+    click(&mut editor, &session, "Audio Effect Rack");
+    click(&mut editor, &session, "Detector branch");
+    click(&mut editor, &session, "Compressor");
+    click(&mut editor, &session, "Internal");
+    let commands = click(&mut editor, &session, "1 Kick");
+    assert_eq!(commands.len(), 1);
+    session.apply(session.stamp(), &commands).unwrap();
+    let before = session.document().manifest()["tracks"][0]["nestedSidechains"].clone();
+
+    let commands = click(&mut editor, &session, "Post FX");
+    assert_eq!(commands.len(), 1);
+    session.apply(session.stamp(), &commands).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["nestedSidechains"],
+        json!([{"host": 0, "chain": 0, "slot": 0, "source": 1, "part": 0, "tapPre": true}]),
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["nestedSidechains"],
+        before
+    );
+}

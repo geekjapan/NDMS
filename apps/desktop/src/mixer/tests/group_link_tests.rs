@@ -250,6 +250,7 @@ fn f0377_auto_arm_follows_instrument_selection_and_respects_manual_arms() {
         vec2(1700.0, 1050.0),
     );
     dock.app.show_mixer = false;
+    dock.app.settings.current.show_menu_bar = true;
     let arrangement = dock.frame(vec![]);
     dock.frame(vec![click(&arrangement, "Lead")]);
     assert_eq!(armed_tracks(&dock), ["Other"]);

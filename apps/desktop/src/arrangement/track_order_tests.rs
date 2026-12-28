@@ -541,10 +541,10 @@ fn header_copy_cut_paste_keep_focus_and_leave_clip_delete_on_its_own_path() {
 }
 
 #[test]
-fn header_selection_context_menu_changes_the_selected_colors_in_one_undo() {
+fn f1933_header_colors_store_shades_for_a_selection_and_undo_together() {
     let mut ui = project(json!([
-        {"type":1,"name":"First"},
-        {"type":1,"name":"Second"},
+        {"type":1,"name":"First","colorIndex":2},
+        {"type":1,"name":"Second","colorIndex":0},
         {"type":0,"name":"Outside"}
     ]));
     let initial = ui.frame(vec![]);
@@ -552,29 +552,73 @@ fn header_selection_context_menu_changes_the_selected_colors_in_one_undo() {
     click(&mut ui, title(row(&initial, "First")), Modifiers::NONE);
     let second = title(row(&initial, "Second"));
     click(&mut ui, second, command());
-    for pressed in [true, false] {
-        ui.frame(vec![
-            Event::PointerMoved(second),
-            Event::PointerButton {
-                pos: second,
-                button: PointerButton::Secondary,
-                pressed,
-                modifiers: Modifiers::NONE,
-            },
-        ]);
-    }
-    let menu = ui.frame(vec![]);
-    let color = bounds(control(&menu, "Track color ⏵").1).center();
-    click(&mut ui, color, Modifiers::NONE);
-    let choices = ui.frame(vec![]);
-    let blue = bounds(control(&choices, "Blue").1).center();
-    click(&mut ui, blue, Modifiers::NONE);
-    assert_eq!(manifest(&ui)["tracks"][0]["colorIndex"], 1);
-    assert_eq!(manifest(&ui)["tracks"][1]["colorIndex"], 1);
-    assert_eq!(
-        manifest(&ui)["tracks"][2]["colorIndex"],
-        before["tracks"][2]["colorIndex"]
+    let context_menu = |ui: &mut Harness| {
+        for pressed in [true, false] {
+            ui.frame(vec![
+                Event::PointerMoved(second),
+                Event::PointerButton {
+                    pos: second,
+                    button: PointerButton::Secondary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        ui.frame(vec![])
+    };
+    let choices = context_menu(&mut ui);
+    use egui::accesskit::{Action, ActionRequest, Role, Toggled};
+    let tree = choices.platform_output.accesskit_update.as_ref().unwrap();
+    let palette: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter(|(_, node)| {
+            node.role() == Role::Button
+                && node
+                    .label()
+                    .is_some_and(|name| name.starts_with("Color ") || name == "Automatic")
+        })
+        .collect();
+    assert_eq!(palette.len(), 28);
+    assert!(
+        palette
+            .iter()
+            .all(|(_, node)| node.toggled() == Some(Toggled::False))
     );
+    let first_color = bounds(control(&choices, "Color 1").1);
+    let auto = bounds(control(&choices, "Automatic").1);
+    assert!(auto.right() - first_color.left() < 240.0);
+
+    let (light, _) = control(&choices, "Color 9 (Light)");
+    ui.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+        target: light,
+        action: Action::Focus,
+        data: None,
+    })]);
+    track_key(&mut ui, egui::Key::ArrowDown, Modifiers::NONE);
+    track_key(&mut ui, egui::Key::Enter, Modifiers::NONE);
+    assert_eq!(manifest(&ui)["tracks"][0]["colorIndex"], 26);
+    assert_eq!(manifest(&ui)["tracks"][1]["colorIndex"], 26);
+    assert_eq!(manifest(&ui)["tracks"][2], before["tracks"][2]);
+
+    let temp = tempfile::tempdir().unwrap();
+    let bundle = temp.path().join("colors.nota");
+    ndms_storage::save_as(ui.workspace().session.document(), &bundle).unwrap();
+    let reopened = ProjectDocument::open(&bundle).unwrap();
+    assert_eq!(reopened.manifest()["tracks"][0]["colorIndex"], 26);
+    assert_eq!(reopened.manifest()["tracks"][1]["colorIndex"], 26);
+
+    let choices = context_menu(&mut ui);
+    let (_, selected) = control(&choices, "Color 9 (Dark)");
+    assert_eq!(selected.toggled(), Some(Toggled::True));
+    let auto = bounds(control(&choices, "Automatic").1).center();
+    click(&mut ui, auto, Modifiers::NONE);
+    for track in &manifest(&ui)["tracks"].as_array().unwrap()[..2] {
+        assert_eq!(track["colorIndex"].as_i64().unwrap_or(-1), -1);
+    }
+    track_key(&mut ui, egui::Key::Z, command());
+    assert_eq!(manifest(&ui)["tracks"][0]["colorIndex"], 26);
+    assert_eq!(manifest(&ui)["tracks"][1]["colorIndex"], 26);
     track_key(&mut ui, egui::Key::Z, command());
     assert_eq!(manifest(&ui), &before);
 }

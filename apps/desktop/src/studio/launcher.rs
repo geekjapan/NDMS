@@ -3,14 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui::{self, Button, Key, Label, Response, RichText, Stroke, Ui};
-use ndms_session::{Command, ProjectSession, Stamp, TrackId};
+use ndms_session::{Command, ProjectSession, SessionScenePatch, SessionSlotPatch, Stamp, TrackId};
 use serde_json::Value;
 
 use crate::arrangement::add_track::TrackMenu;
 use crate::mixer::cue_key;
 use crate::mixer::group_link::{self, GroupLinks};
 use crate::settings::{Language, SessionGridOrientation};
-use crate::song::array;
+use crate::song::{array, track_palette_index};
 use crate::theme::{self, AMBER, AMBER_WELL, CONTROL, GREEN, MUTED, PANEL, WARNING, WELL};
 use crate::workspace_ui::dock::TrackHeadersSide;
 
@@ -45,6 +45,7 @@ pub(super) struct SessionGrid {
 
 struct Scene {
     name: String,
+    color: Option<i64>,
     tempo: Option<f64>,
 }
 
@@ -56,6 +57,8 @@ struct TrackColumn {
     armed: bool,
     cued: bool,
     edit_link: bool,
+    color: i64,
+    effective_color: usize,
     slots: BTreeMap<usize, ClipSlot>,
     no_stop: BTreeSet<usize>,
 }
@@ -80,6 +83,7 @@ impl TrackKind {
 
 struct ClipSlot {
     title: String,
+    color: Option<i64>,
     audio: bool,
     held: bool,
     length: f64,
@@ -132,7 +136,7 @@ impl HeldSlot {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
 enum LaunchState {
     Ready,
     Queued,
@@ -184,6 +188,7 @@ impl SessionGrid {
                             scene,
                             ClipSlot {
                                 title,
+                                color: slot["color"].as_i64().filter(|&color| color >= 0),
                                 audio,
                                 held,
                                 length,
@@ -199,6 +204,8 @@ impl SessionGrid {
                     armed: track["armed"] == true,
                     cued: track["cue"] == true,
                     edit_link: track["editLink"] == true,
+                    color: track["colorIndex"].as_i64().unwrap_or(-1),
+                    effective_color: track_palette_index(source, track_index),
                     slots,
                     no_stop: array(&track["sessionNoStop"])
                         .iter()
@@ -449,6 +456,14 @@ impl SessionGrid {
                 }
             });
             if inspector {
+                let selected_slot = match selected {
+                    Some(Target::Slot { track, scene }) => self
+                        .tracks
+                        .iter()
+                        .find(|column| column.id == track && column.kind.editable())
+                        .and_then(|column| column.slots.get(&scene)),
+                    _ => None,
+                };
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
                     let title = match selected {
@@ -467,11 +482,7 @@ impl SessionGrid {
                     };
                     ui.add(Label::new(theme::secondary(title)).truncate());
                     if let Some(Target::Slot { track, scene }) = selected
-                        && let Some(slot) = self.tracks.iter().find_map(|column| {
-                            (column.id == track && column.kind.editable())
-                                .then(|| column.slots.get(&scene))
-                                .flatten()
-                        })
+                        && let Some(slot) = selected_slot
                     {
                         let next = ui
                             .horizontal(|ui| {
@@ -514,6 +525,49 @@ impl SessionGrid {
                         *edit = selected;
                     }
                 });
+                let pick = |ui: &mut Ui, color| {
+                    ui.add_enabled_ui(!runtime.session_recording, |ui| {
+                        ui.push_id(stamp.revision, |ui| {
+                            theme::track_palette::pick_inherited(ui, language, color)
+                        })
+                        .inner
+                    })
+                    .inner
+                };
+                match selected {
+                    Some(Target::Scene(scene)) => {
+                        let current = self.scenes.get(&scene).and_then(|scene| scene.color);
+                        if let Some(color) = ui
+                            .push_id(("scene-color", scene), |ui| pick(ui, current))
+                            .inner
+                        {
+                            input.commands.push(Command::SetSessionScene {
+                                scene,
+                                settings: SessionScenePatch {
+                                    color: Some(color),
+                                    ..Default::default()
+                                },
+                            });
+                        }
+                    }
+                    Some(Target::Slot { track, scene }) => {
+                        if let Some(slot) = selected_slot
+                            && let Some(color) = ui
+                                .push_id(("slot-color", track, scene), |ui| pick(ui, slot.color))
+                                .inner
+                        {
+                            input.commands.push(Command::SetSessionSlot {
+                                track,
+                                scene,
+                                settings: SessionSlotPatch {
+                                    color: Some(color),
+                                    ..Default::default()
+                                },
+                            });
+                        }
+                    }
+                    _ => {}
+                }
             }
             if let Err(error) = &runtime.launch {
                 ui.label(theme::secondary(language.text(error)).color(WARNING));
@@ -829,15 +883,25 @@ impl SessionGrid {
             && controls
                 .launch
                 .is_some_and(|runtime| self.can_play_group(track, runtime));
-        let response = launch_button(
+        let (response, learning) = launch_button(
             ui,
-            (controls.stamp.revision, queued),
             width,
             format!("{summary}{suffix}"),
             state,
             can_play || queued,
             &tooltip,
+            (
+                controls.stamp,
+                ndms_session::LaunchTarget::Slot {
+                    track: track.id,
+                    scene,
+                },
+                &track.name,
+            ),
         );
+        if learning {
+            return response;
+        }
         if !colors.is_empty() {
             let width = (response.rect.width() - 12.0) / colors.len() as f32;
             for (index, color) in colors.into_iter().enumerate() {
@@ -891,7 +955,7 @@ impl SessionGrid {
         &self,
         ui: &mut Ui,
         scene: usize,
-        revision: u64,
+        stamp: Stamp,
         launch: Option<&StudioLaunch>,
         input: &mut StudioInput,
     ) -> Response {
@@ -931,16 +995,19 @@ impl SessionGrid {
         } else {
             format!("{action} {title}")
         };
-        let response = launch_button(
+        let (response, learning) = launch_button(
             ui,
-            (revision, is_cancel),
             SCENE_WIDTH - EDIT_WIDTH - EDIT_GAP,
             format!("{title}{status}"),
             state,
             can_launch || is_cancel,
             &tooltip,
+            (stamp, ndms_session::LaunchTarget::Scene(scene), &title),
         );
-        if response.clicked() {
+        if let Some(color) = detail.and_then(|scene| scene.color) {
+            mark_color(ui, &response, color as usize);
+        }
+        if !learning && response.clicked() {
             input.selection = Some(Target::Scene(scene));
             input.playback = Some(if is_cancel {
                 StudioPlayback::CancelScene(scene)
@@ -973,7 +1040,7 @@ impl GridControls<'_> {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = EDIT_GAP;
             let target = Target::Scene(scene);
-            let launch = grid.show_scene(ui, scene, self.stamp.revision, self.launch, self.input);
+            let launch = grid.show_scene(ui, scene, self.stamp, self.launch, self.input);
             let edit = edit_button(ui, format!("Edit scene {}", scene + 1));
             if edit.clicked() {
                 *self.edit = Some(target);
@@ -1345,6 +1412,7 @@ impl Scene {
         Self {
             name: label(&value["name"])
                 .map_or_else(|| format!("Scene {}", scene + 1), str::to_owned),
+            color: value["color"].as_i64().filter(|&color| color >= 0),
             tempo: value["tempo"].as_f64().filter(|tempo| *tempo > 0.0),
         }
     }
@@ -1372,16 +1440,23 @@ fn show_slot(
             None => ("Record slot", LaunchState::Ready),
         };
         let able = launch.is_some_and(|launch| launch.slots.is_some());
-        let response = launch_button(
+        let (response, learning) = launch_button(
             ui,
-            (stamp.revision, recording.is_some()),
             width,
             label.to_owned(),
             button_state,
             recording.is_some() || (able && !another_recording),
             "Record into this armed slot at the Session launch boundary.",
+            (
+                stamp,
+                ndms_session::LaunchTarget::Slot {
+                    track: track.id,
+                    scene,
+                },
+                &track.name,
+            ),
         );
-        if response.clicked() {
+        if !learning && response.clicked() {
             input.select_track = Some(track.id);
             input.selection = Some(Target::Slot {
                 track: track.id,
@@ -1412,7 +1487,7 @@ fn show_slot(
         }
         None if !track.no_stop.contains(&scene)
             && (track.kind == TrackKind::Midi
-                || track.kind == TrackKind::Audio && live.is_some()) =>
+                || track.kind == TrackKind::Audio && (live.is_some() || learning_launch(ui))) =>
         {
             ("Stop track", None)
         }
@@ -1449,15 +1524,31 @@ fn show_slot(
         LaunchState::Ready if reason.is_some() => " · Unavailable",
         LaunchState::Ready => "",
     };
-    let response = launch_button(
+    let (response, learning) = launch_button(
         ui,
-        (stamp.revision, is_cancel),
         width,
         format!("{title}{suffix}"),
         slot_state,
         live.is_some() && (reason.is_none() || is_cancel),
         &tooltip,
+        (
+            stamp,
+            ndms_session::LaunchTarget::Slot {
+                track: track.id,
+                scene,
+            },
+            &track.name,
+        ),
     );
+    if let Some(slot) = slot {
+        let color = slot
+            .color
+            .map_or(track.effective_color, |color| color as usize);
+        mark_color(ui, &response, color);
+    }
+    if learning {
+        return response;
+    }
     if held_mode && live.is_some() && !is_cancel {
         if !is_cancel
             && held.is_none()
@@ -1587,10 +1678,23 @@ fn show_track(
             Button::new(theme::strong(&track.name, 13.0)).truncate(),
         )
         .on_hover_text(format!("Select {}", track.name));
+    mark_color(ui, &header, track.effective_color);
     if header.clicked() {
         input.select_track = Some(track.id);
     }
-    header.context_menu(|ui| track_menu.button(ui, Some(track.id), &mut input.add_track));
+    header.context_menu(|ui| {
+        if let Some(color_index) =
+            theme::track_palette::pick(ui, track_menu.language, Some(track.color))
+        {
+            input.commands.push(Command::SetTrackColor {
+                track: track.id,
+                color_index,
+            });
+            ui.close();
+        }
+        ui.separator();
+        track_menu.button(ui, Some(track.id), &mut input.add_track);
+    });
 }
 
 fn show_stop(
@@ -1642,37 +1746,83 @@ fn queue_time(launch: &StudioLaunch) -> Option<f64> {
     (launch.sample_rate != 0.0 && launch.playing).then(|| remaining as f64 / launch.sample_rate)
 }
 
+fn mark_color(ui: &Ui, response: &Response, index: usize) {
+    let rect = response.rect;
+    if rect.width() >= 12.0 {
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(
+                rect.left_bottom() + egui::vec2(4.0, -5.0),
+                egui::vec2(rect.width() - 8.0, 2.0),
+            ),
+            1.0,
+            theme::track_color(index),
+        );
+    }
+}
+
 fn launch_button(
     ui: &mut Ui,
-    action_id: (u64, bool),
     width: f32,
     text: String,
     state: LaunchState,
     enabled: bool,
     tooltip: &str,
-) -> Response {
-    let (fill, stroke) = match state {
+    learn: (Stamp, ndms_session::LaunchTarget, &str),
+) -> (Response, bool) {
+    let learning = learning_launch(ui);
+    let enabled = enabled || learning;
+    let learn_tooltip;
+    let tooltip = if learning {
+        learn_tooltip = match learn.1 {
+            ndms_session::LaunchTarget::Scene(_) => format!("MIDI Learn · Launch · {}", learn.2),
+            ndms_session::LaunchTarget::Slot { scene, .. } => {
+                format!("MIDI Learn · Launch · {} · Scene {}", learn.2, scene + 1)
+            }
+        };
+        learn_tooltip.as_str()
+    } else {
+        tooltip
+    };
+    let (mut fill, mut stroke) = match state {
         LaunchState::Ready => (CONTROL, theme::LINE),
         LaunchState::Queued => (AMBER_WELL, AMBER),
         LaunchState::Active => (theme::mix(WELL, GREEN, 0.12), GREEN),
     };
+    if learning {
+        fill = AMBER_WELL;
+        stroke = AMBER;
+    }
     // A delayed click must still target the same project revision and action.
     let response = ui
-        .push_id(action_id, |ui| {
-            if !enabled {
-                ui.disable();
-            }
-            ui.add_sized(
-                [width, ROW_HEIGHT],
-                Button::new(RichText::new(text))
-                    .truncate()
-                    .fill(fill)
-                    .stroke(Stroke::new(1.0, stroke)),
-            )
-        })
+        .push_id(
+            (learn.0.generation, learn.0.revision, state, learning),
+            |ui| {
+                if !enabled {
+                    ui.disable();
+                }
+                ui.add_sized(
+                    [width, ROW_HEIGHT],
+                    Button::new(RichText::new(text))
+                        .truncate()
+                        .fill(fill)
+                        .stroke(Stroke::new(1.0, stroke)),
+                )
+            },
+        )
         .inner
         .on_hover_text(tooltip)
         .on_disabled_hover_text(tooltip);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tooltip));
-    response
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    if learning {
+        crate::midi_monitor::session_launch::pick(ui, &response, learn.0, learn.1);
+    }
+    (response, learning)
+}
+
+fn learning_launch(_ui: &Ui) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    return crate::midi_monitor::session_launch::armed(_ui);
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    false
 }

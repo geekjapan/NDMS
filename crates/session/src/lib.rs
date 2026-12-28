@@ -24,6 +24,8 @@ pub use factory_kit::{
 };
 mod hosted;
 mod identity;
+mod launch_mapping;
+pub use launch_mapping::{LaunchMapping, LaunchSource, LaunchTarget};
 mod midi_import;
 pub use midi_import::{MidiImportTarget, MidiImportWork, PreparedMidiImport};
 mod midi_input;
@@ -73,8 +75,8 @@ pub use clipboard::ClipSnapshot;
 pub use command::SampleInstrumentKind;
 pub use command::{
     AutomationPoint, AutomationTarget, BuiltinDeviceEdit, ClipAdsr, ClipKind, ClipLoop, ClipWarp,
-    ClipWarpMode, Command, DeviceKind, ExpressionDimension, HostedEffect, RecordInput, SessionNote,
-    TrackKind, TrackOutput, WarpMarker,
+    ClipWarpMode, Command, DeviceKind, ExpressionDimension, HostedEffect, NoteLiltEdit,
+    RecordInput, SessionNote, TrackKind, TrackOutput, WarpMarker,
 };
 pub use device::rhythm::{
     RhythmEdit, RhythmFx, RhythmMacro, RhythmMacroDestination, RhythmMacroTarget, RhythmRow,
@@ -1160,7 +1162,7 @@ impl Snapshot {
     fn changes_beyond_piano_fold(&self, preview: &EditPreview) -> bool {
         if self.ids != preview.snapshot.ids
             || !self.document.same_script_edits(preview.document())
-            || !self.document.same_pattern_rows(preview.document())
+            || !self.document.same_track_sidecars(preview.document())
         {
             return true;
         }
@@ -1197,7 +1199,7 @@ impl Snapshot {
             if &manifest == self.document.manifest()
                 && (Arc::ptr_eq(&ids, &self.ids) || ids == self.ids)
                 && self.document.same_script_edits(&base)
-                && self.document.same_pattern_rows(&base)
+                && self.document.same_track_sidecars(&base)
             {
                 self.clone()
             } else {

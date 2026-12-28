@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tempo write behavior adapted from Nota's EngineAutomationWrite.cpp at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use eframe::egui::Context;
+use ndms_session::{
+    AutomationBreakpoint as Point, AutomationLaneKey, Command, MAX_BUILTIN_AUTOMATION_POINTS,
+    ProjectSession, SessionError, Stamp,
+};
+use ndms_transport::TempoMap;
+
+use crate::{Desktop, playback::GraphChange, song::array};
+
+#[derive(Clone, Copy)]
+pub(crate) enum Gesture {
+    Drag { bpm: f64, changed: bool },
+    Release { bpm: f64, changed: bool },
+    Set(f64),
+}
+
+#[derive(Default)]
+pub(crate) struct TempoRecording {
+    pub(crate) armed: bool,
+    drag: DragPass,
+}
+
+#[derive(Default)]
+enum DragPass {
+    #[default]
+    Idle,
+    Writing(Pass),
+    Cancelled,
+}
+
+struct Pass {
+    stamp: Stamp,
+    values: Vec<Point>,
+    last_beat: f64,
+}
+
+impl Pass {
+    fn sample(&mut self, beat: f64, bpm: f64) -> Result<(), SessionError> {
+        if !(0.0..=1e8).contains(&beat) || !(20.0..=300.0).contains(&bpm) {
+            return Err(SessionError::InvalidEdit(
+                "invalid tempo write position or BPM",
+            ));
+        }
+        if beat < self.last_beat {
+            return Err(SessionError::InvalidEdit(
+                "the tempo write crossed a seek or loop",
+            ));
+        }
+        let held_at = std::mem::replace(&mut self.last_beat, beat);
+        if let Some(last) = self.values.last_mut() {
+            if beat == last.beat {
+                last.value = bpm;
+                return Ok(());
+            }
+            if last.value == bpm {
+                return Ok(());
+            }
+            if held_at > last.beat && held_at < beat {
+                let value = last.value;
+                self.values.push(Point {
+                    beat: held_at,
+                    value,
+                    curve: 0.0,
+                });
+            }
+        }
+        if self.values.len() >= MAX_BUILTIN_AUTOMATION_POINTS {
+            return Err(SessionError::InvalidEdit("automation point limit reached"));
+        }
+        self.values.push(Point {
+            beat,
+            value: bpm,
+            curve: 0.0,
+        });
+        Ok(())
+    }
+
+    fn commit(
+        mut self,
+        session: &mut ProjectSession,
+        end: f64,
+        bpm: f64,
+    ) -> Result<Stamp, SessionError> {
+        if self.stamp != session.stamp() {
+            return Err(SessionError::Stale {
+                expected: self.stamp,
+                current: session.stamp(),
+            });
+        }
+        self.sample(end, bpm)?;
+        let manifest = session.document().manifest();
+        let original = TempoMap::from_manifest(manifest)?;
+        let lane = array(&manifest["master"]["automation"])
+            .iter()
+            .find(|lane| AutomationLaneKey::from_lane(lane) == Some(AutomationLaneKey(6, -1, -1)));
+        let mut old = lane
+            .map_or(&[][..], |lane| array(&lane["points"]))
+            .iter()
+            .map(|point| Point {
+                beat: point["beat"].as_f64().unwrap_or_default(),
+                value: point["value"].as_f64().unwrap_or_default(),
+                curve: point["curve"].as_f64().unwrap_or_default(),
+            })
+            .collect::<Vec<_>>();
+        old.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+
+        let start = self.values[0].beat;
+        let prefix = old.partition_point(|p| p.beat < start);
+        let suffix = old.partition_point(|p| p.beat <= end);
+        let mut points = old[..prefix].to_vec();
+        if start > 0.0 {
+            if let Some(left) = points.last_mut() {
+                if let Some(right) = old.get(prefix) {
+                    left.curve *= (start - left.beat) / (right.beat - left.beat);
+                }
+            } else {
+                points.push(Point {
+                    beat: 0.0,
+                    value: original.bpm_at(0.0),
+                    curve: 0.0,
+                });
+            }
+            points.push(Point {
+                beat: start,
+                value: original.bpm_before(start),
+                curve: 0.0,
+            });
+        }
+        points.extend_from_slice(&self.values);
+        if let Some(right) = old.get(suffix) {
+            if points.last().is_some_and(|last| last.beat < end) {
+                points.push(Point {
+                    beat: end,
+                    value: bpm,
+                    curve: 0.0,
+                });
+            }
+            if let Some(left) = suffix.checked_sub(1).and_then(|index| old.get(index)) {
+                points.last_mut().unwrap().curve =
+                    left.curve * (right.beat - end) / (right.beat - left.beat);
+            }
+            points.extend_from_slice(&old[suffix..]);
+        }
+
+        let compiled = TempoMap::from_points(
+            &points
+                .iter()
+                .map(|point| ndms_transport::TempoPoint {
+                    beat: point.beat,
+                    bpm: point.value,
+                    curve: point.curve,
+                })
+                .collect::<Vec<_>>(),
+        )?;
+        if !self
+            .values
+            .iter()
+            .all(|point| compiled.change_beats().any(|beat| beat == point.beat))
+        {
+            return Err(SessionError::InvalidEdit(
+                "tempo write points are too close together",
+            ));
+        }
+        session.apply_recorded_tempo(self.stamp, points)
+    }
+}
+
+impl TempoRecording {
+    pub(crate) fn in_progress(&self) -> bool {
+        !matches!(self.drag, DragPass::Idle)
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        if self.in_progress() {
+            self.drag = DragPass::Cancelled;
+        }
+    }
+}
+
+impl Desktop {
+    pub(crate) fn tempo_gesture(
+        &mut self,
+        stamp: Stamp,
+        gesture: Option<Gesture>,
+        ctx: &Context,
+    ) -> bool {
+        if self.recording.busy() || self.modal.is_some() || self.settings.is_open() {
+            self.tempo_recording.cancel();
+            return false;
+        }
+        let Some(gesture) = gesture else {
+            self.tempo_recording.drag = DragPass::Idle;
+            return false;
+        };
+        let Some(workspace) = &mut self.workspace else {
+            return false;
+        };
+        if stamp != workspace.session.stamp() {
+            self.tempo_recording.cancel();
+            return false;
+        }
+
+        let drag = std::mem::take(&mut self.tempo_recording.drag);
+        if matches!(drag, DragPass::Cancelled) {
+            if matches!(gesture, Gesture::Drag { .. }) {
+                self.tempo_recording.drag = DragPass::Cancelled;
+            }
+            return false;
+        }
+        let active = self.tempo_recording.armed && self.playback.playing;
+        if !active {
+            let bpm = match (drag, gesture) {
+                (DragPass::Idle, Gesture::Set(bpm) | Gesture::Release { bpm, changed: true }) => {
+                    bpm
+                }
+                (DragPass::Writing(_), Gesture::Drag { .. }) => {
+                    self.tempo_recording.drag = DragPass::Cancelled;
+                    return false;
+                }
+                _ => return false,
+            };
+            let mut accepted = false;
+            self.edit(ctx, |session| {
+                let result = session.apply_manual(stamp, &[Command::SetTempo { bpm }]);
+                accepted = result.is_ok();
+                result
+            });
+            return accepted;
+        }
+
+        let beat = self.playback.beat;
+        let pass = match drag {
+            DragPass::Writing(pass) if !matches!(gesture, Gesture::Set(_)) => Some(pass),
+            _ => None,
+        };
+        let (bpm, finished, changed) = match gesture {
+            Gesture::Drag { bpm, changed } => (bpm, false, changed),
+            Gesture::Release { bpm, changed } => (bpm, true, changed),
+            Gesture::Set(bpm) => (bpm, true, true),
+        };
+        if pass.is_none() && (!changed || bpm == workspace.song.tempo.bpm_at(beat)) {
+            return false;
+        }
+        if self.freeze.is_some()
+            || self.script_scene_capture.is_some()
+            || !self.playback.tempo_write_available(&workspace.session)
+        {
+            let message = self.settings.preview().language.text(
+                "Tempo automation recording needs Arrangement playback without loop or count-in.",
+            );
+            self.status(message);
+            if !finished {
+                self.tempo_recording.drag = DragPass::Cancelled;
+            }
+            return false;
+        }
+        let mut pass = pass.unwrap_or_else(|| Pass {
+            stamp,
+            values: Vec::new(),
+            last_beat: beat,
+        });
+        if pass.stamp != stamp {
+            return false;
+        }
+        if !finished {
+            match pass.sample(beat, bpm) {
+                Ok(()) => self.tempo_recording.drag = DragPass::Writing(pass),
+                Err(error) => {
+                    self.tempo_recording.drag = DragPass::Cancelled;
+                    self.error("Could not record tempo", error);
+                }
+            }
+            return false;
+        }
+        match pass.commit(&mut workspace.session, beat, bpm) {
+            Ok(after) => {
+                if after != stamp {
+                    self.revision_changed_for_graph(ctx, GraphChange::Tempo);
+                }
+                true
+            }
+            Err(error) => {
+                self.error("Could not record tempo", error);
+                false
+            }
+        }
+    }
+}

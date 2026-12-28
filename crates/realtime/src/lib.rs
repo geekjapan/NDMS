@@ -695,6 +695,12 @@ impl Control {
     /// Advance one presentation-only revision without touching devices or their queues.
     /// The caller must verify that the only manifest changes are device folds.
     pub fn publish_device_fold(&mut self, stamp: GraphStamp) -> Result<(), PublishError> {
+        self.publish_applied_revision(stamp)
+    }
+
+    /// Advance the document revision when the live graph already has the committed state.
+    /// No pending graph update or unapplied edit may be included in this revision.
+    pub fn publish_applied_revision(&mut self, stamp: GraphStamp) -> Result<(), PublishError> {
         if !self.shared.accepting_graphs.load(Acquire) {
             return Err(PublishError::Closed);
         }

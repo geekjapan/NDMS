@@ -191,6 +191,7 @@ fn f0152_palette_shortcut_and_transport_menu_restart_only_an_active_take() {
             assert!(app.recording.can_retry_take());
             frame(&mut app, &ctx, vec![period(true)], false);
         } else {
+            app.settings.current.show_menu_bar = true;
             let output = frame(&mut app, &ctx, vec![], false);
             frame(&mut app, &ctx, vec![click(&output, "Transport")], false);
             let output = frame(&mut app, &ctx, vec![], false);

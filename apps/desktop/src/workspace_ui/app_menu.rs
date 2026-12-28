@@ -1,0 +1,556 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+
+#[cfg(test)]
+mod tests;
+
+use egui::{Event, Id, Modifiers, Popup, PopupCloseBehavior, RawInput, SetOpenCommand};
+
+pub(crate) const PLATFORM_HAS_MENU_KEY: bool =
+    cfg!(any(target_os = "linux", target_os = "windows"));
+
+pub(crate) fn enabled(_ctx: &Context) -> bool {
+    #[cfg(test)]
+    if let Some(enabled) =
+        _ctx.data(|data| data.get_temp::<bool>(Id::new("app-menu-test-platform")))
+    {
+        return enabled;
+    }
+    PLATFORM_HAS_MENU_KEY
+}
+
+#[derive(Clone, Copy, Default)]
+enum AltTap {
+    #[default]
+    Idle,
+    Armed,
+    Chord,
+    Released,
+}
+
+impl AltTap {
+    fn observe(self, ctx: &Context, input: &RawInput) -> Self {
+        let interrupted = ctx.input(|previous| previous.pointer.any_down())
+            || input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    Event::Key { .. }
+                        | Event::PointerButton { .. }
+                        | Event::MouseWheel { .. }
+                        | Event::Touch { .. }
+                        | Event::Text(_)
+                        | Event::Ime(_)
+                )
+            });
+        match (self, input.modifiers, interrupted) {
+            (Self::Chord, modifiers, _) if modifiers.alt => Self::Chord,
+            (_, Modifiers::ALT, false) => Self::Armed,
+            (Self::Armed, Modifiers::NONE, false) => Self::Released,
+            (_, modifiers, _) if modifiers.alt => Self::Chord,
+            _ => Self::Idle,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct MenuKey {
+    alt: AltTap,
+    keyboard: bool,
+    previous_focus: Option<Id>,
+}
+
+impl MenuKey {
+    fn load(ctx: &Context) -> Self {
+        ctx.data(|data| {
+            data.get_temp(Id::new("app-menu-key-state"))
+                .unwrap_or_default()
+        })
+    }
+
+    fn store(self, ctx: &Context) {
+        ctx.data_mut(|data| data.insert_temp(Id::new("app-menu-key-state"), self));
+    }
+
+    fn popup_id() -> Id {
+        Id::new("app-menu-key-popup")
+    }
+}
+
+impl Desktop {
+    pub(super) fn collapsed_app_menu(&self, ctx: &Context) -> bool {
+        enabled(ctx) && !self.settings.current.show_menu_bar
+    }
+
+    fn menu_key_available(&self, ctx: &Context) -> bool {
+        self.collapsed_app_menu(ctx)
+            && ctx.viewport_id() == ViewportId::ROOT
+            && self.modal.is_none()
+            && !self.operation_modal_active()
+            && self.pending_project_save.is_none()
+            && !self.settings.is_open()
+            && self.palette.is_none()
+            && !self.exit_approved
+            && ctx.memory(|memory| memory.top_modal_layer().is_none())
+    }
+
+    pub(crate) fn observe_app_menu_input(&self, ctx: &Context, input: &RawInput) {
+        if !enabled(ctx) {
+            return;
+        }
+        let mut state = MenuKey::load(ctx);
+        if !self.menu_key_available(ctx)
+            || !input.focused
+            || input.events.contains(&Event::WindowFocused(false))
+        {
+            state.alt = if input.modifiers.alt {
+                AltTap::Chord
+            } else {
+                AltTap::Idle
+            };
+        } else {
+            state.alt = state.alt.observe(ctx, input);
+        }
+        state.store(ctx);
+    }
+
+    pub(crate) fn app_menu_shortcut(&self, ctx: &Context) {
+        if !self.menu_key_available(ctx)
+            || !ctx.input(|input| {
+                input.focused && !input.events.contains(&Event::WindowFocused(false))
+            })
+        {
+            return;
+        }
+        let mut state = MenuKey::load(ctx);
+        let shortcut =
+            ctx.input_mut(|input| self.settings.current.consume(input, Shortcut::OpenMenu));
+        if (shortcut || matches!(state.alt, AltTap::Released)) && !Popup::is_any_open(ctx) {
+            state.previous_focus = ctx.memory(|memory| memory.focused());
+            state.keyboard = true;
+            Popup::open_id(ctx, MenuKey::popup_id());
+        }
+        if matches!(state.alt, AltTap::Released) {
+            state.alt = AltTap::Idle;
+        }
+        state.store(ctx);
+    }
+
+    pub(super) fn menu_key(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let ctx = &ui.ctx().clone();
+        let language = self.settings.preview().language;
+        let available = self.menu_key_available(ctx);
+        let mut state = MenuKey::load(ctx);
+        let before = ctx.memory(|memory| memory.focused());
+        let popup_id = MenuKey::popup_id();
+        let was_open = Popup::is_id_open(ctx, popup_id);
+        let button = ui
+            .add_enabled(
+                available,
+                quiet_button("")
+                    .min_size(vec2(38.0, 34.0))
+                    .selected(was_open),
+            )
+            .on_hover_text(
+                match self
+                    .settings
+                    .current
+                    .label(ctx, Shortcut::OpenMenu)
+                    .as_str()
+                {
+                    "" => format!("{} · Alt", language.text("Open menu")),
+                    shortcut => format!("{} · Alt / {shortcut}", language.text("Open menu")),
+                },
+            );
+        button.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                button.enabled(),
+                language.text("Menu"),
+            )
+        });
+        let center = button.rect.center();
+        let foreground = ui.style().interact(&button).fg_stroke.color;
+        for offset in [-4.0, 0.0, 4.0] {
+            ui.painter().line_segment(
+                [center + vec2(-7.0, offset), center + vec2(7.0, offset)],
+                Stroke::new(1.5, foreground),
+            );
+        }
+        let button = help::opener_focus(ui, button);
+
+        if button.clicked() && !was_open {
+            state.previous_focus = before.filter(|id| *id != button.id);
+            state.keyboard =
+                before == Some(button.id) && !button.clicked_by(egui::PointerButton::Primary);
+        }
+        let open = if !available || !ctx.input(|input| input.focused) {
+            Some(SetOpenCommand::Bool(false))
+        } else {
+            button.clicked().then_some(SetOpenCommand::Toggle)
+        };
+        let return_focus = state.previous_focus.unwrap_or(button.id);
+        let shown = Popup::menu(&button)
+            .id(popup_id)
+            .open_memory(open)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                let initial_focus = !ui.is_sizing_pass() && std::mem::take(&mut state.keyboard);
+                self.app_menus(ui, actions, initial_focus, Some(button.id));
+            });
+        if (was_open || shown.is_some()) && !Popup::is_id_open(ctx, popup_id) {
+            if ctx.memory(|memory| memory.focused()).is_none_or(|id| {
+                id == button.id
+                    || ctx
+                        .read_response(id)
+                        .is_some_and(|response| response.layer_id.order == egui::Order::Foreground)
+            }) {
+                ctx.memory_mut(|memory| memory.request_focus(return_focus));
+            }
+            state.previous_focus = None;
+            state.keyboard = false;
+            ctx.request_repaint();
+        }
+        state.store(ctx);
+    }
+}
+
+impl Desktop {
+    pub(super) fn app_menus(
+        &mut self,
+        ui: &mut Ui,
+        actions: &mut Vec<Action>,
+        initial_focus: bool,
+        return_focus: Option<egui::Id>,
+    ) {
+        let ctx = &ui.ctx().clone();
+        let grid_target = self.grid_target(ctx);
+        let language = self.settings.preview().language;
+        let tr = |s: &'static str| language.text(s);
+        let before = actions.len();
+        let file = ui.menu_button(tr("File"), |ui| self.file_menu(ui, actions));
+        if initial_focus {
+            file.response.request_focus();
+        }
+        if file.inner.is_some()
+            && ctx.input(|input| {
+                input.key_pressed(Key::Escape)
+                    || (actions.len() != before
+                        && (input.key_pressed(Key::Enter) || input.key_pressed(Key::Space)))
+            })
+        {
+            file.response.request_focus();
+        }
+        let file = project_focus(ui, file.response);
+        let view = ui.menu_button(tr("View"), |ui| {
+            if enabled(ctx)
+                && ui
+                    .checkbox(
+                        &mut self.settings.current.show_menu_bar,
+                        tr("Show menu bar"),
+                    )
+                    .changed()
+            {
+                ctx.request_repaint();
+                ui.close();
+            }
+            if let Some(workspace) = self.workspace.as_ref().filter(|_| !self.show_welcome) {
+                let mut following = workspace.arrangement.follow;
+                let suspended = workspace.arrangement.follow_suspended();
+                let label = if suspended { "Follow paused" } else { "Follow" };
+                if ui.checkbox(&mut following, tr(label)).changed() {
+                    actions.push(Action::ToggleFollowPlayhead);
+                    ui.close();
+                }
+            }
+            menu(
+                ui,
+                tr("Show playhead"),
+                &self.settings.current.label(ctx, Shortcut::ShowPlayhead),
+                self.arrangement_visible() && self.workspace.is_some(),
+                Action::ShowPlayhead,
+                actions,
+            );
+            menu(
+                ui,
+                tr("Toggle full screen"),
+                &self.settings.current.label(ctx, Shortcut::Fullscreen),
+                self.can_toggle_fullscreen(ctx),
+                Action::ToggleFullscreen,
+                actions,
+            );
+            let mut maximized = self.clip_maximized;
+            if ui
+                .add_enabled(
+                    self.can_toggle_clip_maximized(ctx),
+                    egui::Checkbox::new(&mut maximized, tr("Clip editor fills the window")),
+                )
+                .on_hover_text(self.settings.current.label(ctx, Shortcut::MaximizeClip))
+                .changed()
+            {
+                actions.push(Action::ToggleClipMaximized);
+                ui.close();
+            }
+            ui.add_enabled_ui(self.workspace.is_some() && !self.show_welcome, |ui| {
+                let mut visible = self.detail_docked();
+                if ui.checkbox(&mut visible, tr("Detail panel")).changed() {
+                    if visible {
+                        self.show_selection_detail(crate::arrangement::SelectionDetail::Open, ctx);
+                        if !self.editor_visible && !self.devices_detail_visible {
+                            self.show_devices_detail();
+                        }
+                    } else {
+                        self.close_detail_dock(ctx);
+                    }
+                    ui.close();
+                }
+                if ui.button(tr("Show devices")).clicked() {
+                    self.show_devices_detail();
+                    ctx.request_repaint();
+                    ui.close();
+                }
+                if ui
+                    .checkbox(
+                        &mut self.settings.current.arrangement_show_meter_track,
+                        tr("Time signature track"),
+                    )
+                    .changed()
+                {
+                    ui.close();
+                }
+            });
+            if !self.show_welcome
+                && let Some(workspace) = &self.workspace
+                && ui.button(tr("Articulation maps…")).clicked()
+            {
+                self.articulation
+                    .open(&workspace.session, workspace.selected_track());
+                ui.close();
+            }
+        });
+        let tools = ui.menu_button(tr("Tools"), |ui| {
+            menu(
+                ui,
+                tr("Command palette…"),
+                &crate::palette::shortcut_label(ctx),
+                self.palette_available(),
+                Action::TogglePalette,
+                actions,
+            );
+            if ui.button(tr("Settings…")).clicked() {
+                self.settings.open();
+                ui.close();
+            }
+            ui.separator();
+            ui.add_enabled_ui(self.workspace.is_some() && !self.show_welcome, |ui| {
+                let mut visible = self.browser_visible && !self.clip_maximized;
+                let response = ui.checkbox(&mut visible, tr("Sample browser"));
+                if response.changed() {
+                    self.browser_visible = visible;
+                    self.clip_maximized = false;
+                }
+                response
+            });
+            if ui.button(tr("Audio analysis…")).clicked() {
+                self.analysis_visible = true;
+                ui.close();
+            }
+            if ui.button(tr("Downloads…")).clicked() {
+                self.downloads_visible = true;
+                ui.close();
+            }
+            menu(
+                ui,
+                tr("Scripts…"),
+                "",
+                self.workspace.is_some() && !self.show_welcome,
+                Action::OpenScripts,
+                actions,
+            );
+            if ui
+                .add_enabled(
+                    self.playback.has_remembered_custom_approvals(),
+                    egui::Button::new("Forget all remembered Custom DSP approvals"),
+                )
+                .on_hover_text(concat!(
+                    "Remove approvals saved on this computer and deactivate ",
+                    "all matching Custom DSP in the open project.",
+                ))
+                .clicked()
+            {
+                actions.push(Action::ForgetCustomApprovals);
+                ui.close();
+            }
+            let label = if self.mcp.server.is_some() {
+                "Local MCP · Running"
+            } else {
+                "Local MCP…"
+            };
+            menu(ui, tr(label), "", true, Action::OpenMcp, actions);
+            if self.mcp.server.is_some() {
+                menu(ui, tr("Stop local MCP"), "", true, Action::StopMcp, actions);
+            }
+            let label = if self.remote.running() {
+                "Remote Control · Running"
+            } else {
+                "Remote Control…"
+            };
+            menu(ui, tr(label), "", true, Action::OpenRemote, actions);
+            menu(
+                ui,
+                tr("Assistant…"),
+                "",
+                true,
+                Action::OpenAssistant,
+                actions,
+            );
+        });
+        let help = help::menu(ui, language, actions, return_focus);
+        let mut categories = [
+            file.id,
+            view.response.id,
+            tools.response.id,
+            help,
+            help,
+            help,
+        ];
+        let mut category_count = 4;
+        if return_focus.is_none()
+            && self.view == View::Arrangement
+            && self.workspace.is_some()
+            && !self.show_welcome
+        {
+            ui.toggle_value(
+                &mut self.settings.current.arrangement_show_meter_track,
+                tr("Meter"),
+            )
+            .on_hover_text(tr("Time signature track"));
+        }
+        if let Some(workspace) = &self.workspace
+            && !self.show_welcome
+        {
+            let transport = ui.menu_button(tr("Transport"), |ui| {
+                if ui
+                    .checkbox(
+                        &mut self.settings.current.arm_on_select,
+                        tr("Auto-arm selected track"),
+                    )
+                    .changed()
+                {
+                    ui.close();
+                }
+                menu(
+                    ui,
+                    tr("Discard and retry take"),
+                    &self.settings.current.label(ctx, Shortcut::RetryTake),
+                    self.recording.can_retry_take(),
+                    Action::Recording(crate::record::RecordingAction::RetryTake),
+                    actions,
+                );
+                menu(
+                    ui,
+                    tr("Switch MIDI loop recording mode"),
+                    &self.settings.current.label(ctx, Shortcut::LoopRecordMode),
+                    true,
+                    Action::Recording(crate::record::RecordingAction::SetLoopMode {
+                        replace: !self.recording.loop_record_replace(),
+                    }),
+                    actions,
+                );
+            });
+            let edit = ui.menu_button(tr("Edit"), |ui| {
+                use crate::arrangement::ClipClipboardAction::*;
+                menu(
+                    ui,
+                    tr("Undo"),
+                    &self.settings.current.label(ctx, Shortcut::Undo),
+                    workspace.session.can_undo(),
+                    Action::Undo,
+                    actions,
+                );
+                menu(
+                    ui,
+                    tr("Redo"),
+                    &self.settings.current.label(ctx, Shortcut::Redo),
+                    workspace.session.can_redo(),
+                    Action::Redo,
+                    actions,
+                );
+                if self.view == View::Arrangement && !self.clip_maximized {
+                    ui.separator();
+                    for (label, action) in [
+                        ("Cut clip", Cut),
+                        ("Copy clip", Copy),
+                        ("Paste at playhead", Paste),
+                        ("Paste linked at playhead", PasteLinked),
+                    ] {
+                        menu(
+                            ui,
+                            tr(label),
+                            "",
+                            !self.recording.capturing()
+                                && workspace.arrangement.clipboard_enabled(action),
+                            Action::ClipClipboard(action),
+                            actions,
+                        );
+                    }
+                    menu(
+                        ui,
+                        tr("Consolidate clips"),
+                        &self.settings.current.label(ctx, Shortcut::Consolidate),
+                        self.consolidation.is_none()
+                            && !self.recording.capturing()
+                            && workspace.arrangement.has_clip_or_range_selection(),
+                        Action::ConsolidateClips,
+                        actions,
+                    );
+                }
+                ui.separator();
+                if let Some(target) = grid_target {
+                    ui.menu_button(tr("Grid"), |ui| {
+                        self.settings
+                            .current
+                            .grid_mut(target)
+                            .menu(ui, target == GridTarget::Clip);
+                    });
+                }
+                menu(
+                    ui,
+                    tr("Rename track…"),
+                    &self.settings.current.label(ctx, Shortcut::Rename),
+                    workspace.arrangement.selection.is_some(),
+                    Action::Rename,
+                    actions,
+                );
+            });
+            categories[4] = transport.response.id;
+            categories[5] = edit.response.id;
+            category_count = 6;
+        }
+
+        if return_focus.is_some()
+            && let Some(index) = ctx.memory(|memory| memory.focused()).and_then(|focused| {
+                categories[..category_count]
+                    .iter()
+                    .position(|&id| id == focused)
+            })
+        {
+            let next = ctx.input_mut(|input| {
+                if input.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                    Some((index + 1) % category_count)
+                } else if input.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                    Some((index + category_count - 1) % category_count)
+                } else {
+                    None
+                }
+            });
+            if let Some(next) = next {
+                ctx.memory_mut(|memory| {
+                    memory.move_focus(egui::FocusDirection::None);
+                    memory.request_focus(categories[next]);
+                });
+                ctx.request_repaint();
+            }
+        }
+    }
+}

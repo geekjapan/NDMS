@@ -5,7 +5,9 @@ pub(crate) use ndms_session::pristine_instrument;
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
 
+use crate::settings::Language;
 use crate::theme::{self, LINE, PANEL, SELECTED, WARNING};
+use crate::workspace_ui::documentation;
 
 #[cfg(test)]
 mod card_tests;
@@ -32,6 +34,7 @@ mod racks;
 #[path = "devices_editor/replacement_tests.rs"]
 mod replacement_tests;
 mod selection;
+pub(crate) mod sidechain;
 mod synth;
 mod transfer;
 mod window;
@@ -466,7 +469,14 @@ impl DeviceEditor {
         selected_track: Option<TrackId>,
         commands: &mut Vec<Command>,
     ) {
-        self.show_chain(ui, session, selected_track, commands, None);
+        self.show_chain(
+            ui,
+            session,
+            selected_track,
+            Language::default(),
+            commands,
+            None,
+        );
     }
 
     fn choose_instrument(
@@ -524,6 +534,7 @@ impl DeviceEditor {
         ui: &mut Ui,
         session: &ProjectSession,
         selected_track: Option<TrackId>,
+        language: Language,
         commands: &mut Vec<Command>,
         dock: Option<window::DockControls>,
     ) {
@@ -609,6 +620,7 @@ impl DeviceEditor {
                                     tracks,
                                     node,
                                     len: values.len(),
+                                    language,
                                 };
                                 self.card(ui, card, chain, commands, dock);
                             }
@@ -711,9 +723,17 @@ impl DeviceEditor {
                     && rack_kind(card).is_none()
                     && unsupported(card).is_none();
 
+                let docs = |ui: &mut Ui| {
+                    if ui.button(documentation::label(chain.language)).clicked() {
+                        let builtin = (!is_plugin(card)).then(|| kind(card)).flatten();
+                        documentation::Page::Device(card.stage, builtin).open(ui.ctx());
+                        ui.close();
+                    }
+                };
                 if in_window {
-                    if can_compare {
-                        title.context_menu(|ui| {
+                    title.context_menu(|ui| {
+                        docs(ui);
+                        if can_compare {
                             let instrument = self
                                 .instrument_values
                                 .as_ref()
@@ -724,13 +744,14 @@ impl DeviceEditor {
                                 .and_then(|cached| cached.values.as_ref());
                             self.compare
                                 .menu(ui, card, chain.session.stamp(), instrument);
-                        });
-                    }
+                        }
+                    });
                 } else {
                     if title.secondary_clicked() && !self.is_selected(card.id) {
                         self.select_one(Some(card.id));
                     }
                     if title.clicked() {
+                        title.request_focus();
                         let modifiers = ui.input(|input| input.modifiers);
                         if title.double_clicked()
                             && self.last_header_click == Some(card.id)
@@ -747,11 +768,19 @@ impl DeviceEditor {
                         }
                         ui.ctx().request_repaint();
                     }
+                    if title.has_focus() {
+                        ui.data_mut(|data| {
+                            data.insert_temp(egui::Id::new("palette-chain-focus"), title.id);
+                        });
+                    }
                     self.header_drag(ui, &title, card, chain, commands);
                     self.header_keys(&title, chain, commands);
                     title.context_menu(|ui| {
-                        if self.selection_menu(ui, card, chain, commands) && can_compare && !folded
-                        {
+                        if !self.selection_menu(ui, card, chain, commands) || folded {
+                            return;
+                        }
+                        docs(ui);
+                        if can_compare {
                             let instrument = self
                                 .instrument_values
                                 .as_ref()
@@ -838,7 +867,7 @@ impl DeviceEditor {
                 }
                 if rack_kind(card).is_some() {
                     self.racks
-                        .show(ui, chain.session.stamp(), chain.track, card, commands);
+                        .show(ui, chain.session, chain.track, card, commands);
                     return;
                 }
                 if external_midi(card) {
@@ -853,13 +882,36 @@ impl DeviceEditor {
                     sample_selector(ui, card, chain.tracks, commands);
                 }
                 if card.stage == DeviceKind::Audio
-                    && kind(card)
-                        .and_then(|kind| u32::try_from(kind).ok())
-                        .filter(|kind| *kind != 27)
-                        .and_then(ndms_effects::builtin_accepts_sidechain)
-                        == Some(true)
+                    && kind(card).is_some_and(DeviceKind::builtin_sidechain)
                 {
-                    sidechain(ui, card, chain, commands);
+                    let label = ui.label(theme::secondary("Sidechain source"));
+                    commands.extend(sidechain::effect(
+                        ui,
+                        chain.session,
+                        chain.track,
+                        card.id,
+                        card.slot,
+                        card.value,
+                        (label.id, "Internal"),
+                    ));
+                }
+                if card.stage == DeviceKind::Instrument && kind(card) == Some(11) {
+                    let label = ui.label(theme::secondary("React source"));
+                    if let Some(change) = sidechain::picker(
+                        ui,
+                        chain.session,
+                        chain.track,
+                        sidechain::Route::track(card.value),
+                        (label.id, "No source"),
+                        true,
+                        false,
+                    ) {
+                        commands.push(Command::SetInstrumentSidechain {
+                            device: card.id,
+                            source: change.source,
+                            part: change.part,
+                        });
+                    }
                 }
 
                 let instrument = self
@@ -943,6 +995,7 @@ struct Chain<'a> {
     tracks: &'a [Value],
     node: &'a Value,
     len: usize,
+    language: Language,
 }
 
 fn find_card<'a>(
@@ -1433,56 +1486,6 @@ fn sample_selector(ui: &mut Ui, card: Card<'_>, tracks: &[Value], commands: &mut
                 }
             }
         });
-}
-
-fn sidechain(ui: &mut Ui, card: Card<'_>, chain: Chain<'_>, commands: &mut Vec<Command>) {
-    let source_index = card.value["sidechainSource"]
-        .as_u64()
-        .and_then(|index| usize::try_from(index).ok());
-    let caption = match source_index {
-        Some(index) => chain
-            .tracks
-            .get(index)
-            .map(|track| track_name(track, index))
-            .unwrap_or_else(|| "Missing source".into()),
-        None => "Internal".into(),
-    };
-
-    let label = ui.label(theme::secondary("Sidechain source"));
-    ComboBox::from_id_salt("sidechain-source")
-        .selected_text(caption)
-        .width(ui.available_width().min(185.0))
-        .height(220.0)
-        .show_ui(ui, |ui| {
-            if ui
-                .selectable_label(source_index.is_none(), "Internal")
-                .clicked()
-                && source_index.is_some()
-            {
-                commands.push(Command::SetDeviceSidechain {
-                    device: card.id,
-                    source: None,
-                });
-            }
-            for (index, node) in chain.tracks.iter().enumerate() {
-                if let Some(source) = chain
-                    .session
-                    .track_id(index)
-                    .filter(|id| *id != chain.track)
-                    && ui
-                        .selectable_label(source_index == Some(index), track_name(node, index))
-                        .clicked()
-                    && source_index != Some(index)
-                {
-                    commands.push(Command::SetDeviceSidechain {
-                        device: card.id,
-                        source: Some(source),
-                    });
-                }
-            }
-        })
-        .response
-        .labelled_by(label.id);
 }
 
 #[cfg(any(

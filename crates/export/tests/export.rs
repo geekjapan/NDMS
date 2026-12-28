@@ -154,6 +154,149 @@ fn adjacent_ranges_rejoin_full_stateful_render_across_block_sizes() {
 }
 
 #[test]
+fn modulated_flux_arp_matches_playback_in_export_freeze_and_bounce() {
+    use ndms_export::{bounce_range, freeze_track};
+
+    let root = TempDir::new().unwrap();
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["transport"]["bpm"] = json!(120);
+    manifest["tracks"] = json!([{
+        "type": 1,
+        "instrument": {"kind": 11},
+        "midiClips": [{
+            "startBeat": 0,
+            "lengthBeats": 0.8,
+            "notes": [
+                {"pitch": 57, "start": 777.0 / 24000.0, "length": 0.6, "velocity": 0.8},
+                {"pitch": 64, "start": 777.0 / 24000.0, "length": 0.6, "velocity": 0.7}
+            ]
+        }],
+        "midiEffects": [{"kind": 0, "params": [5, 1, 8, 0.6]}],
+        "devices": [{"builtinKind": 4}],
+        "modulators": [{"id": 3, "kind": 0, "waveform": 3, "tempoSync": false, "rateHz": 13.0}],
+        "cvLinks": [{"source": 3, "device": 0, "param": 7}],
+        "automation": [{"target": 0, "points": [
+            {"beat": 0.0, "value": 0.8, "curve": 0.4}, {"beat": 0.5, "value": 0.35}
+        ]}]
+    }]);
+    let doc = ProjectDocument::new().with_manifest(manifest).unwrap();
+    let range = 4079..15791;
+    let mut playback = Renderer::prepare(&doc, RATE).unwrap();
+    let mut main = vec![[0.0; 2]; range.end];
+    let mut tap = main.clone();
+    for (out, pre_fader) in main.chunks_mut(193).zip(tap.chunks_mut(193)) {
+        playback.process_track_tap(out, 0, pre_fader).unwrap();
+    }
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["midiClips"][0]["notes"] = json!([]);
+    let no_notes = doc.with_manifest(manifest).unwrap();
+    let no_notes = Renderer::prepare(&no_notes, RATE)
+        .unwrap()
+        .render(1024, 193)
+        .unwrap();
+    assert_eq!(
+        main.iter().zip(&no_notes.frames).position(|(a, b)| a != b),
+        Some(777),
+        "the first arpeggiated note changes Flux at its authored sample"
+    );
+    assert!(tap[range.clone()].iter().any(|f| f[0].abs() > 0.01));
+
+    for control in ["midiEffects", "cvLinks", "automation"] {
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"][0][control] = json!([]);
+        let dry = doc.with_manifest(manifest).unwrap();
+        let dry = Renderer::prepare(&dry, RATE)
+            .unwrap()
+            .render(range.end, 193)
+            .unwrap();
+        assert!(
+            dry.frames[range.clone()] != main[range.clone()],
+            "{control}"
+        );
+    }
+
+    let cancel = AtomicBool::new(false);
+    for block_size in [113, 32_768] {
+        let out = root.path().join(format!("modulation-{block_size}.wav"));
+        export_mix(
+            &doc,
+            &out,
+            &ExportOptions {
+                range: Some(range.start as u64..range.end as u64),
+                block_size,
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert_pcm(
+            &Audio::read(&out).unwrap().frames,
+            &main[range.clone()],
+            32,
+            "mix",
+        );
+    }
+    let frozen = freeze_track(&doc, 0, range.end as u64, RATE, &cancel).unwrap();
+    assert_pcm(&frozen.audio().frames[..range.end], &tap, 32, "freeze");
+    let bounce =
+        bounce_range(&doc, 0, range.start as u64..range.end as u64, RATE, &cancel).unwrap();
+    assert_pcm(&bounce.frames, &tap[range], 32, "bounce");
+}
+
+#[test]
+fn bounce_renders_streamed_wav_pages_or_reports_a_read_failure() {
+    use std::sync::Arc;
+
+    use ndms_export::bounce_range;
+    use ndms_media::{DiskAudio, WavReader};
+
+    let root = TempDir::new().unwrap();
+    let doc = project_with_audio(root.path(), 1, 120_000, |_, _| [0.125, -0.25]);
+    let path = root
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("test-source-0.wav");
+    let reader = WavReader::open(fs::File::open(&path).unwrap()).unwrap();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["audioClips"][0]["sample"] = json!(path);
+    let doc = doc
+        .with_streamed_sample_file(
+            path.parent().unwrap(),
+            &path,
+            Arc::new(DiskAudio::new(reader)),
+        )
+        .unwrap()
+        .with_manifest(manifest)
+        .unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let range = 0..100_000;
+    let bounce = bounce_range(&doc, 0, range.clone(), RATE, &cancel).unwrap();
+    assert_eq!(bounce.frames.len(), range.end as usize);
+    let after_fade = RATE as usize * 3 / 1000;
+    assert!(
+        bounce.frames[after_fade..]
+            .iter()
+            .all(|&f| f == [0.125, -0.25])
+    );
+
+    // Keep the initial pages readable and make a later page fail after the WAV was opened.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(600_000)
+        .unwrap();
+    assert!(matches!(
+        bounce_range(&doc, 0, range, RATE, &cancel),
+        Err(ExportError::Render(RenderError::Streaming(
+            "WAV page read failed"
+        )))
+    ));
+}
+
+#[test]
 fn encoders_round_trip_and_dither_only_affects_sixteen_bits() {
     let root = TempDir::new().unwrap();
     let doc = impulses(root.path(), 1, FRAMES);
@@ -252,6 +395,327 @@ fn encoders_round_trip_and_dither_only_affects_sixteen_bits() {
     assert_eq!(pcm.len(), FRAMES);
     for (decoded, original) in pcm[2048].into_iter().zip(mix.frames[2048]) {
         assert!((decoded - original).abs() < 0.08, "{decoded} vs {original}");
+    }
+}
+
+#[test]
+fn warp_export_rebuilds_for_each_format_rate_and_keeps_the_play_window() {
+    let root = TempDir::new().unwrap();
+    let doc = tones(root.path(), 1, 9600);
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"]["bpm"] = json!(120);
+    manifest["tracks"][0]["audioClips"][0] = json!({
+        "sample": "test-source-0.wav",
+        "startBeat": 0.125,
+        "warpEnabled": 1,
+        "warpMode": 3,
+        "warpPlayStart": 0.125,
+        "warpPlayEnd": 0.625,
+        "warpMarkers": [{"src": 0, "beat": 0.0}, {"src": 9600, "beat": 0.75}]
+    });
+    let doc = doc.with_manifest(manifest).unwrap();
+    let cancel = AtomicBool::new(false);
+    for rate in [48_000, 96_000, 44_100, 88_200, 48_000] {
+        let start = (f64::from(rate) / 16.0).round() as usize;
+        let end = (f64::from(rate) * 5.0 / 16.0).round() as usize;
+        let mut renderer = Renderer::prepare(&doc, rate).unwrap();
+        assert_eq!(renderer.duration_frames(), end as u64, "{rate}");
+        let reference = renderer.render(end + 97, 257).unwrap().frames;
+        assert!(reference[..start].iter().all(|&f| f == [0.0; 2]));
+        let late = &reference[end - rate as usize / 64..end];
+        let rms = (late.iter().map(|f| f[0] * f[0]).sum::<f32>() / late.len() as f32).sqrt();
+        assert!(rms > 0.01, "{rate}: final warped interval RMS {rms}");
+        assert!(reference[end..].iter().all(|&f| f == [0.0; 2]));
+
+        for (format, bits) in [
+            (ExportFormat::F32le, 32),
+            (ExportFormat::Wav16, 16),
+            (ExportFormat::Wav24, 24),
+            (ExportFormat::WavF32, 32),
+            (ExportFormat::Flac16, 16),
+            (ExportFormat::Flac24, 24),
+            (ExportFormat::Mp3, 0),
+        ] {
+            if format == ExportFormat::Mp3 && rate > 48_000 {
+                continue;
+            }
+            let label = format!("{format:?}-{rate}");
+            let mut previous = None;
+            for block_size in [113, 32_768] {
+                let path = root
+                    .path()
+                    .join(format!("{label}-{block_size}.{}", format.extension()));
+                let report = export_mix(
+                    &doc,
+                    &path,
+                    &ExportOptions {
+                        format,
+                        sample_rate: rate,
+                        block_size,
+                        ..Default::default()
+                    },
+                    &cancel,
+                )
+                .unwrap_or_else(|err| panic!("{label}: {err}"));
+                assert_eq!(report.frames, end as u64, "{label}");
+                let frames = if format == ExportFormat::F32le {
+                    let raw = fs::read(&path).unwrap();
+                    assert_eq!(raw.len(), end * 8, "{label}");
+                    raw.chunks_exact(8)
+                        .map(|f| {
+                            [0, 4].map(|offset| {
+                                f32::from_le_bytes(f[offset..offset + 4].try_into().unwrap())
+                            })
+                        })
+                        .collect()
+                } else {
+                    let decoded = decode_with_metadata(&path).unwrap();
+                    assert_eq!(decoded.metadata.sample_rate, rate, "{label}");
+                    decoded.audio.frames
+                };
+                assert_pcm(&frames, &reference[..end], bits, &label);
+                let encoded = fs::read(&path).unwrap();
+                if let Some(previous) = previous.as_ref() {
+                    assert!(
+                        *previous == encoded,
+                        "{label}: encoded bytes depend on block size"
+                    );
+                }
+                previous = Some(encoded);
+                fs::remove_file(&path).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn master_encoder_matrix_preserves_container_rate_depth_bitrate_and_range() {
+    let root = TempDir::new().unwrap();
+    let doc = tones(root.path(), 1, FRAMES);
+    let cancel = AtomicBool::new(false);
+    let range = 203..5126;
+    for rate in [44_100, 48_000, 88_200, 96_000] {
+        let reference = Renderer::prepare(&doc, rate)
+            .unwrap()
+            .render(range.end, 257)
+            .unwrap();
+        let expected = &reference.frames[range.clone()];
+        for (format, kind, bits, kbps) in [
+            (ExportFormat::Wav16, InputFormat::Wav, 16, 0),
+            (ExportFormat::Wav24, InputFormat::Wav, 24, 0),
+            (ExportFormat::WavF32, InputFormat::Wav, 32, 0),
+            (ExportFormat::Flac16, InputFormat::Flac, 16, 0),
+            (ExportFormat::Flac24, InputFormat::Flac, 24, 0),
+            (ExportFormat::Mp3, InputFormat::Mp3, 0, 128),
+            (ExportFormat::Mp3, InputFormat::Mp3, 0, 192),
+            (ExportFormat::Mp3, InputFormat::Mp3, 0, 256),
+            (ExportFormat::Mp3, InputFormat::Mp3, 0, 320),
+        ] {
+            if kind == InputFormat::Mp3 && rate > 48_000 {
+                continue;
+            }
+            let label = format!("{format:?}-{rate}-{kbps}");
+            let path = root.path().join(format!("{label}.{}", format.extension()));
+            let report = export_mix(
+                &doc,
+                &path,
+                &ExportOptions {
+                    format,
+                    sample_rate: rate,
+                    range: Some(range.start as u64..range.end as u64),
+                    mp3_bitrate_kbps: kbps,
+                    block_size: 113,
+                    ..Default::default()
+                },
+                &cancel,
+            )
+            .unwrap_or_else(|err| panic!("{label}: {err}"));
+            assert_eq!(report.frames, expected.len() as u64, "{label}");
+            let decoded =
+                decode_with_metadata(&path).unwrap_or_else(|err| panic!("{label}: {err}"));
+            assert_eq!(decoded.metadata.format, kind, "{label}");
+            assert_eq!(decoded.metadata.sample_rate, rate, "{label}");
+            assert_eq!(decoded.metadata.channels, 2, "{label}");
+            assert_eq!(decoded.audio.frames.len(), expected.len(), "{label}");
+            match kind {
+                InputFormat::Wav => {
+                    let spec = hound::WavReader::open(&path).unwrap().spec();
+                    assert_eq!(spec.bits_per_sample, bits, "{label}");
+                    let format = if bits == 32 {
+                        hound::SampleFormat::Float
+                    } else {
+                        hound::SampleFormat::Int
+                    };
+                    assert_eq!(spec.sample_format, format, "{label}");
+                }
+                InputFormat::Flac => {
+                    let bytes = fs::read(&path).unwrap();
+                    assert_eq!(&bytes[..4], b"fLaC", "{label}");
+                    let stream_info = u64::from_be_bytes(bytes[18..26].try_into().unwrap());
+                    assert_eq!(stream_info >> 44, u64::from(rate), "{label}");
+                    assert_eq!((stream_info >> 36 & 31) + 1, u64::from(bits), "{label}");
+                    assert_eq!(stream_info & ((1 << 36) - 1), report.frames, "{label}");
+                }
+                InputFormat::Mp3 => {
+                    assert_cbr_mp3(&path, rate, kbps, &label);
+                    assert!(
+                        decoded.metadata.delay_frames.is_some_and(|n| n > 0),
+                        "{label}"
+                    );
+                    assert!(
+                        decoded.metadata.padding_frames.is_some_and(|n| n > 0),
+                        "{label}"
+                    );
+                }
+                InputFormat::Aiff => unreachable!(),
+            }
+            assert_pcm(&decoded.audio.frames, expected, bits, &label);
+        }
+    }
+}
+
+fn assert_cbr_mp3(path: &Path, rate: u32, kbps: u16, label: &str) {
+    const BITRATES: [u32; 16] = [
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+    ];
+    let bytes = fs::read(path).unwrap();
+    let mut data = bytes.as_slice();
+    let mut frames = 0;
+    while !data.is_empty() {
+        assert!(data.len() >= 4, "{label}");
+        assert_eq!(data[0], 0xff, "{label}");
+        assert_eq!(data[1] & 0xfe, 0xfa, "{label}: MPEG-1 Layer III");
+        assert_eq!((data[2] >> 2) & 3, u8::from(rate == 48_000), "{label}");
+        let bitrate = BITRATES[usize::from(data[2] >> 4)];
+        assert_ne!(bitrate, 0, "{label}");
+        let size = (144_000 * bitrate / rate + u32::from(data[2] >> 1 & 1)) as usize;
+        assert!(size <= data.len(), "{label}: truncated frame");
+        if frames == 0 {
+            let crc_size = if data[1] & 1 == 0 { 2 } else { 0 };
+            let metadata_start = 4 + crc_size + 32;
+            assert_eq!(
+                &data[metadata_start..metadata_start + 4],
+                b"Info",
+                "{label}"
+            );
+        } else {
+            assert_eq!(bitrate, u32::from(kbps), "{label}: frame {frames}");
+        }
+        data = &data[size..];
+        frames += 1;
+    }
+    assert!(frames > 1, "{label}: no audio frames");
+}
+
+fn assert_pcm(actual: &[[f32; 2]], expected: &[[f32; 2]], bits: u16, label: &str) {
+    assert_eq!(actual.len(), expected.len(), "{label}");
+    if bits == 0 {
+        let (error, signal) = actual
+            .as_flattened()
+            .iter()
+            .zip(expected.as_flattened())
+            .fold((0.0_f32, 0.0_f32), |(error, signal), (actual, expected)| {
+                (
+                    error + (actual - expected).powi(2),
+                    signal + expected.powi(2),
+                )
+            });
+        assert!(
+            error < 0.04 * signal,
+            "{label}: relative squared PCM error {}",
+            error / signal
+        );
+    }
+    for (offset, (&actual, &expected)) in actual
+        .as_flattened()
+        .iter()
+        .zip(expected.as_flattened())
+        .enumerate()
+    {
+        match bits {
+            0 => assert!(
+                (actual - expected).abs() < 0.08,
+                "{label} sample {offset}: {actual} vs {expected}"
+            ),
+            32 => assert_eq!(actual, expected, "{label} sample {offset}"),
+            _ => {
+                let unit = (1u32 << (bits - 1)) as f32;
+                let expected = (expected.clamp(-1.0, 1.0) * (unit - 1.0)).round_ties_even() / unit;
+                assert_eq!(actual, expected, "{label} sample {offset}");
+            }
+        }
+    }
+}
+
+#[test]
+fn stems_match_audio_and_instrument_ids_and_pcm_in_every_container() {
+    let root = TempDir::new().unwrap();
+    let doc = tones(root.path(), 1, FRAMES);
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["id"] = json!(42);
+    manifest["tracks"].as_array_mut().unwrap().push(json!({
+        "id": 17, "type": 1, "volume": 1.0, "pan": 0.8,
+        "instrument": {"kind": 0},
+        "midiClips": [{"startBeat": 0.02, "lengthBeats": 0.2, "notes": [
+            {"pitch": 57, "start": 0, "length": 0.15, "velocity": 0.75}
+        ]}]
+    }));
+    let doc = doc.with_manifest(manifest).unwrap();
+    let reference = [1, 0].map(|mute| {
+        let mut isolated = doc.manifest().clone();
+        isolated["tracks"][mute]["mute"] = json!(true);
+        Renderer::prepare(&doc.with_manifest(isolated).unwrap(), RATE)
+            .unwrap()
+            .render(FRAMES, 257)
+            .unwrap()
+            .frames
+    });
+    for (track, stem) in reference.iter().enumerate() {
+        let peak = stem
+            .as_flattened()
+            .iter()
+            .fold(0.0_f32, |peak, v| peak.max(v.abs()));
+        assert!(peak > 0.05, "track {track} peak {peak}");
+    }
+    assert_ne!(reference[0], reference[1]);
+
+    for (format, kind, bits) in [
+        (ExportFormat::WavF32, InputFormat::Wav, 32),
+        (ExportFormat::Flac24, InputFormat::Flac, 24),
+        (ExportFormat::Mp3, InputFormat::Mp3, 0),
+    ] {
+        let directory = root.path().join(format.extension());
+        let report = export_stems(
+            &doc,
+            &directory,
+            &ExportOptions {
+                format,
+                range: Some(0..FRAMES as u64),
+                ..Default::default()
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(report.frames, FRAMES as u64);
+        let expected_paths = ["01 Audio 42", "02 Inst 17"]
+            .map(|name| directory.join(format!("{name}.{}", format.extension())));
+        assert_eq!(report.files, expected_paths);
+        assert_eq!(
+            fs::read_dir(&directory).unwrap().count(),
+            expected_paths.len()
+        );
+        for (path, expected) in expected_paths.iter().zip(&reference) {
+            let stem = decode_with_metadata(path).unwrap();
+            assert_eq!(stem.metadata.format, kind);
+            assert_eq!(stem.metadata.sample_rate, RATE);
+            assert_eq!(stem.metadata.channels, 2);
+            assert_pcm(
+                &stem.audio.frames,
+                expected,
+                bits,
+                &path.display().to_string(),
+            );
+        }
     }
 }
 

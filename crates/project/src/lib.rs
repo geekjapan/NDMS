@@ -2,7 +2,9 @@
 
 mod json;
 mod midi_geometry;
+mod midi_map;
 pub use midi_geometry::{MidiNoteGeometry, MidiNoteValues, NoteSpanReader};
+pub use midi_map::{MIDI_MAP_SIDECAR, midi_track_fields};
 mod note_starts;
 mod pattern_rows;
 pub use pattern_rows::{
@@ -113,6 +115,7 @@ pub struct ProjectDocument {
     removed_script_items: BTreeSet<String>,
     manifest: note_starts::NoteManifest,
     pattern_rows: pattern_rows::PatternRows,
+    midi_map: midi_map::MidiMap,
     // Holding another Arc to the original manifest would force a full copy on note edits.
     source_digest: Option<[u8; 32]>,
     midi_geometry: midi_geometry::MidiGeometry,
@@ -179,6 +182,7 @@ impl ProjectDocument {
         }
         root.insert("formatVersion".into(), json!(CURRENT_VERSION));
         projection::add_defaults(root);
+        let midi_map = midi_map::MidiMap::open(&bundle);
         let sample_roots = search_roots(roots)?;
         let pattern_rows = pattern_rows::PatternRows::open(&bundle);
         let manifest = note_starts::NoteManifest::new(manifest);
@@ -193,6 +197,7 @@ impl ProjectDocument {
             staged_scripts: BTreeMap::new(),
             removed_script_items: BTreeSet::new(),
             pattern_rows,
+            midi_map,
             source_digest: Some(source_digest),
             manifest,
             original_version,
@@ -577,6 +582,10 @@ impl ProjectDocument {
         self.pattern_rows.present()
     }
 
+    pub fn same_track_sidecars(&self, other: &Self) -> bool {
+        self.same_pattern_rows(other) && self.midi_map_rows() == other.midi_map_rows()
+    }
+
     pub fn same_pattern_rows(&self, other: &Self) -> bool {
         self.pattern_rows.same_value(&other.pattern_rows)
     }
@@ -640,10 +649,13 @@ impl ProjectDocument {
     /// Validates a v39 replacement in the same bundle and sample directories.
     pub fn with_manifest(&self, manifest: Value) -> Result<Self, ProjectError> {
         let mut document = self.with_session_manifest(manifest)?;
-        if document.has_pattern_rows_sidecar()
-            && self.manifest().get("tracks") != document.manifest().get("tracks")
-        {
-            document.pattern_rows.unverified_layout = true;
+        if self.manifest().get("tracks") != document.manifest().get("tracks") {
+            if document.has_pattern_rows_sidecar() {
+                document.pattern_rows.unverified_layout = true;
+            }
+            if !document.midi_map_rows().is_empty() {
+                document.midi_map.unverified_layout = true;
+            }
         }
         Ok(document)
     }
@@ -669,6 +681,7 @@ impl ProjectDocument {
             removed_script_items: self.removed_script_items.clone(),
             manifest: note_starts::NoteManifest::new(manifest),
             pattern_rows: self.pattern_rows.clone(),
+            midi_map: self.midi_map.clone(),
             source_digest: self.source_digest,
             original_version: self.original_version,
             import_warnings: self.import_warnings.clone(),
@@ -692,6 +705,7 @@ impl ProjectDocument {
             staged_scripts: BTreeMap::new(),
             removed_script_items: BTreeSet::new(),
             pattern_rows: Default::default(),
+            midi_map: Default::default(),
             source_digest: None,
             manifest: note_starts::NoteManifest::new(json!({
                 "formatVersion": CURRENT_VERSION,

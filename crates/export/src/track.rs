@@ -25,7 +25,7 @@ pub fn bounce_range(
     capture(
         render,
         |_, _| {},
-        |renderer, output, tap| renderer.process_track_tap(output, track, tap),
+        |renderer, output, tap| renderer.process_offline_track_tap(output, track, tap),
     )
 }
 

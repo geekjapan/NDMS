@@ -195,12 +195,17 @@ fn f0372_single_header_exposes_state_and_rejects_cancelled_or_stale_results() {
 #[test]
 fn f0372_freeze_ready_applicable_tracks_only_and_guard_unapproved_plugins() {
     let mut ui = arrangement();
-    let selection = menu(&mut ui, "External");
-    assert!(!has_control(&selection, "Freeze track"));
-    let selection = menu(&mut ui, "Folder");
-    assert!(!has_control(&selection, "Freeze track"));
-    let selection = menu(&mut ui, "Room");
-    assert!(!has_control(&selection, "Freeze track"));
+    for name in ["External", "Folder", "Room"] {
+        let selection = menu(&mut ui, name);
+        assert!(
+            has_control(&selection, "Delete tracks"),
+            "missing {name} menu"
+        );
+        assert!(!has_control(&selection, "Freeze track"));
+        // The full swatch grid can cover the next track header.
+        ui.frame(vec![key(egui::Key::Escape, Modifiers::NONE, false)]);
+        assert!(!has_control(&ui.frame(vec![]), "Delete tracks"));
+    }
 
     ui.app.playback.playing = true;
     let selection = menu(&mut ui, "First");

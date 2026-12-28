@@ -5,8 +5,10 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 
-use super::{Candidate, NoteEdit, note_length, object, validate_expression};
-use crate::{ClipId, ExpressionDimension, NoteId, ProjectSession, SessionError};
+use super::{
+    Candidate, NoteEdit, note_length, object, pitch_expression::ManualVibrato, validate_expression,
+};
+use crate::{ClipId, ExpressionDimension, NoteId, NoteLiltEdit, ProjectSession, SessionError};
 
 const LAYERS: [&str; 4] = ["liltVibrato", "liltExpression", "liltRelease", "liltDrift"];
 const ROUTE: usize = 15;
@@ -91,6 +93,144 @@ pub(super) fn edit(
         }
     }
     Ok(())
+}
+
+pub(super) fn store(
+    edit: &mut Candidate<'_>,
+    clip: ClipId,
+    takes: &[NoteLiltEdit],
+) -> Result<(), SessionError> {
+    if takes.len() > 4096 {
+        return Err(SessionError::InvalidEdit(
+            "LILT selection has too many notes",
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    let mut points = 0;
+    for take in takes {
+        let (position, index) = edit.note_position(take.note)?;
+        if !seen.insert(take.note) || edit.ids.clip(position).id != clip {
+            return Err(SessionError::InvalidEdit(
+                "LILT take has duplicate or out-of-scope notes",
+            ));
+        }
+        if edit.clip(position)["notes"][index]["muted"].as_bool() == Some(true) {
+            return Err(SessionError::InvalidEdit(
+                "cannot generate LILT on muted notes",
+            ));
+        }
+        points += take.layers.iter().flatten().map(Vec::len).sum::<usize>();
+        if points > 4 * 3600 * 200 {
+            return Err(SessionError::InvalidEdit(
+                "LILT selection has too many points",
+            ));
+        }
+        edit.edit_notes(position, NoteEdit::StoreLilt { index, take })?;
+    }
+    Ok(())
+}
+
+pub(super) fn store_take(note: &mut Value, take: &NoteLiltEdit) -> Result<(), SessionError> {
+    let length = note_length(note)?;
+    let note = object(note, "note")?;
+    let mpe = note.entry("mpe").or_insert_with(|| json!({}));
+    if mpe.is_null() {
+        *mpe = json!({});
+    }
+    let mpe = object(mpe, "mpe")?;
+    let old_fields = mpe.get("liltSettings").unwrap_or(&Value::Null);
+    let old = Settings::read(old_fields);
+    let manual = ManualVibrato::read(old_fields).is_some();
+    let fields = Value::Array(
+        take.fields
+            .iter()
+            .enumerate()
+            .flat_map(|(index, &value)| {
+                let previous = old_fields
+                    .get(2 * index + 1)
+                    .filter(|old| old.as_f64() == Some(value));
+                [
+                    json!(index),
+                    previous.cloned().unwrap_or_else(|| json!(value)),
+                ]
+            })
+            .collect(),
+    );
+    let settings = Settings::read(&fields).ok_or(INVALID_CURVE)?;
+    if (!old_fields.is_null() && old.is_none() && !manual)
+        || (old.is_none() && take.layers.iter().any(Option::is_none))
+    {
+        return Err(INVALID_CURVE);
+    }
+    let count = |field: &str| {
+        mpe.get(field)
+            .and_then(Value::as_array)
+            .map_or(0, |points| points.len() / 2)
+    };
+    let old_count = count("bend") + LAYERS.iter().map(|field| count(field)).sum::<usize>();
+    let new_count = take
+        .layers
+        .iter()
+        .zip(LAYERS)
+        .map(|(curve, field)| curve.as_ref().map_or_else(|| count(field), Vec::len))
+        .sum::<usize>();
+    if old_count > MAX_POINTS_PER_NOTE || new_count > MAX_POINTS_PER_NOTE {
+        return Err(SessionError::InvalidEdit(
+            "baked LILT curves have too many points",
+        ));
+    }
+
+    let mut bend = read_curve(mpe.get("bend"), length)?;
+    let had_bend = !bend.is_empty();
+    let mut subtract = Vec::new();
+    let mut add = Vec::new();
+    for (index, (field, replacement)) in LAYERS.into_iter().zip(&take.layers).enumerate() {
+        let was_on = old.is_some_and(|state| !state.bypassed) || (manual && index == 0);
+        let on = !settings.bypassed;
+        if replacement.is_none() && was_on == on && (had_bend || !on) {
+            continue;
+        }
+        let previous = read_curve(mpe.get(field), length)?;
+        if was_on && had_bend && !previous.is_empty() {
+            subtract.push(previous.clone());
+        }
+        if let Some(curve) = replacement {
+            validate_expression(ExpressionDimension::Bend, curve, length)?;
+            if curve.windows(2).any(|pair| pair[0][0] == pair[1][0]) {
+                return Err(INVALID_CURVE);
+            }
+            mpe.insert(field.into(), curve_value(curve));
+        }
+        if on {
+            add.push(replacement.clone().unwrap_or(previous));
+        }
+    }
+    if !subtract.is_empty() {
+        bend = combine(bend, subtract, -1.0, length)?;
+    }
+    if !add.is_empty() {
+        bend = combine(bend, add, 1.0, length)?;
+    }
+    if bend.len() + new_count > MAX_POINTS_PER_NOTE {
+        return Err(SessionError::InvalidEdit(
+            "baked LILT curves have too many points",
+        ));
+    }
+    if bend.is_empty() {
+        mpe.remove("bend");
+    } else {
+        mpe.insert("bend".into(), curve_value(&bend));
+        if !settings.bypassed && mpe.get("bendRoute").is_none_or(Value::is_null) {
+            mpe.insert("bendRoute".into(), json!([0, settings.route]));
+        }
+    }
+    mpe.insert("liltSettings".into(), fields);
+    note.remove("ndmsAbiExprId");
+    Ok(())
+}
+
+fn curve_value(points: &[[f64; 2]]) -> Value {
+    json!(points.iter().flatten().copied().collect::<Vec<_>>())
 }
 
 pub(super) fn apply(note: &mut Value, bypassed: Option<bool>) -> Result<(), SessionError> {

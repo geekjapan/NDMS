@@ -9,13 +9,13 @@ use ndms_io::{
     MidiEvent, MidiInput, MidiInputPoll, MidiInventory, MidiOutput, MidiPortInfo,
     midi_host_delta_frames, midi_host_time,
 };
-use ndms_session::{Command, ProjectSession, Stamp, TrackId};
+use ndms_session::{Command, LaunchMapping, LaunchTarget, ProjectSession, Stamp, TrackId};
 
 use super::mapping::{
     Control, Edits, Kind, LearnTarget, Parameter, Port, Preferences, Signal, device, track_name,
 };
 use super::profiles::{Catalog, Runtime};
-use super::{GamepadActivity, gamepad, hosted};
+use super::{GamepadActivity, gamepad, hosted, session_launch};
 use crate::theme::*;
 
 const STORAGE_KEY: &str = "midi-controller-mappings";
@@ -41,6 +41,10 @@ pub(super) struct Controller {
     picker: LearnPicker,
     follow_selection: bool,
     held: BTreeSet<Control>,
+    pub(super) learn_session: bool,
+    launch_mappings: Vec<(LaunchTarget, LaunchMapping)>,
+    launch_holds: session_launch::Holds<Control>,
+    mapping_edit: Option<(Stamp, Command)>,
     received: u64,
     last: Option<MidiEvent>,
     error: Option<String>,
@@ -52,6 +56,8 @@ pub(super) struct Controller {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LearnPicker {
     Mixer(Parameter),
+    Cue,
+    CueLevel,
     Device(device::Target),
 }
 
@@ -167,6 +173,7 @@ impl Controller {
             ui.label(secondary("Waiting for MIDI input."));
         }
         self.mapping_ui(ui, session, selected);
+        self.session_mapping_ui(ui, session);
         ui.horizontal(|ui| {
             if port(
                 ui,
@@ -288,6 +295,8 @@ impl Controller {
                 .unwrap_or_default();
             let label = match self.picker {
                 LearnPicker::Mixer(parameter) => parameter.label(),
+                LearnPicker::Cue => Parameter::Cue.label(),
+                LearnPicker::CueLevel => Parameter::CueLevel.label(),
                 LearnPicker::Device(target) => devices
                     .iter()
                     .find(|(device, _)| *device == target)
@@ -303,6 +312,12 @@ impl Controller {
                             parameter.label(),
                         );
                     }
+                    ui.selectable_value(&mut self.picker, LearnPicker::Cue, Parameter::Cue.label());
+                    ui.selectable_value(
+                        &mut self.picker,
+                        LearnPicker::CueLevel,
+                        Parameter::CueLevel.label(),
+                    );
                     if !devices.is_empty() {
                         ui.separator();
                     }
@@ -324,6 +339,13 @@ impl Controller {
                             }
                         })
                 }
+                LearnPicker::Cue => session.zip(selected).and_then(|(session, track)| {
+                    Some((
+                        LearnTarget::Fixed(track, Parameter::Cue),
+                        track_name(session, track)?,
+                    ))
+                }),
+                LearnPicker::CueLevel => session.map(|_| (LearnTarget::CueLevel, "Cue mix")),
                 LearnPicker::Device(target) => devices
                     .iter()
                     .any(|(device, _)| *device == target)
@@ -397,6 +419,57 @@ impl Controller {
         }
     }
 
+    fn session_mapping_ui(&mut self, ui: &mut Ui, session: Option<&ProjectSession>) {
+        let Some(session) = session else { return };
+        ui.add_enabled(
+            self.learn_input_available(),
+            egui::Checkbox::new(&mut self.learn_session, "Learn Session launch buttons"),
+        );
+        if !self.learn_session && matches!(self.pending, Some(LearnTarget::Session(_))) {
+            self.pending = None;
+        }
+        if self.learn_session {
+            ui.label(if matches!(self.pending, Some(LearnTarget::Session(_))) {
+                "Move a controller or press a button."
+            } else {
+                "Select a launch button in the Session grid."
+            });
+        }
+        for &(target, mut mapping) in &self.launch_mappings {
+            let label = session_launch::label(session, target);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(secondary(format!(
+                    "{} → {label}",
+                    gamepad::source_label(mapping.source)
+                )));
+                let min = ui.add(
+                    egui::DragValue::new(&mut mapping.min)
+                        .range(0.0..=1.0)
+                        .prefix("Min "),
+                );
+                let max = ui.add(
+                    egui::DragValue::new(&mut mapping.max)
+                        .range(0.0..=1.0)
+                        .prefix("Max "),
+                );
+                let invert = ui.checkbox(&mut mapping.invert, "Invert");
+                let remove = ui
+                    .add(quiet_button("Remove"))
+                    .on_hover_text(format!("Remove mapping to {label}"))
+                    .clicked();
+                if remove || min.changed() || max.changed() || invert.changed() {
+                    self.mapping_edit = Some((
+                        session.stamp(),
+                        Command::SetSessionLaunchMapping {
+                            target,
+                            mapping: (!remove).then_some(mapping),
+                        },
+                    ));
+                }
+            });
+        }
+    }
+
     pub(super) fn learn_target(&mut self, target: LearnTarget) {
         self.pending = Some(target);
         self.learn_error = None;
@@ -408,7 +481,7 @@ impl Controller {
         self.gamepads.start_learning();
     }
 
-    fn learn_input_available(&self) -> bool {
+    pub(super) fn learn_input_available(&self) -> bool {
         self.gamepads.connected()
             || (self.input.is_some() || self.test.is_some()) && !self.listening_paused
     }
@@ -417,16 +490,27 @@ impl Controller {
         self.gamepads.has_input_state()
     }
 
+    pub(super) fn gamepad_launch_active(&self, id: ndms_io::gamepad::PadId) -> bool {
+        self.gamepads.launch_active(id)
+    }
+
     pub(super) fn gamepad_frame(
         &mut self,
         poll: &ndms_io::gamepad::Poll,
         routing: gamepad::Routing<'_>,
+        recording: Option<LaunchTarget>,
     ) -> (GamepadActivity, Edits) {
         self.sync_project(routing.session);
         let mut activity = GamepadActivity::default();
         let edits = self.gamepads.frame(
             poll,
             routing,
+            routing.session.map(|session| session_launch::Routing {
+                mappings: &self.launch_mappings,
+                stamp: session.stamp(),
+                editing: routing.editing,
+                recording,
+            }),
             gamepad::Learner {
                 preferences: &mut self.preferences,
                 pending: &mut self.pending,
@@ -474,12 +558,18 @@ impl Controller {
         let changed_project = stamp.map(generation) != self.project_stamp.map(generation);
         if changed_project {
             self.arm(false);
+            self.learn_session = false;
+            self.mapping_edit = None;
+            self.launch_holds.clear();
             self.profile.reset();
             self.activity.clear();
             self.clear_profile_activity();
         }
         self.project_stamp = stamp;
         self.preferences.sync(session, changed_project);
+        self.launch_mappings = session
+            .map(|session| session.launch_mappings().collect())
+            .unwrap_or_default();
     }
 
     pub fn poll(
@@ -490,8 +580,15 @@ impl Controller {
         enabled: bool,
         incoming: &mut impl FnMut(bool, u8, u8, u8),
     ) -> Vec<Command> {
-        self.poll_with_hosted(ctx, session, selected, enabled, (None, None), incoming)
-            .0
+        self.poll_with_hosted(
+            ctx,
+            (session, selected),
+            enabled,
+            (None, None),
+            incoming,
+            None,
+        )
+        .0
     }
 
     pub(super) fn card_controls(&self, session: Option<&ProjectSession>) -> hosted::CardControls {
@@ -512,13 +609,15 @@ impl Controller {
     pub(super) fn poll_with_hosted(
         &mut self,
         ctx: &Context,
-        session: Option<&ProjectSession>,
-        selected: Option<TrackId>,
+        (session, selected): (Option<&ProjectSession>, Option<TrackId>),
         enabled: bool,
         (surface, intent): (Option<&hosted::Surface<'_>>, Option<hosted::Intent>),
         incoming: &mut impl FnMut(bool, u8, u8, u8),
-    ) -> (Vec<Command>, Vec<hosted::Edit>) {
+        launch_input: Option<Option<LaunchTarget>>,
+    ) -> (Vec<Command>, Vec<hosted::Edit>, Vec<session_launch::Edge>) {
         self.sync_project(session);
+        let launch_pick = launch_input.and_then(|_| session_launch::take_pick(ctx));
+        let cue_pick = super::cue_learn::take_pick(ctx);
         let learn_enabled = enabled && (!self.listening_paused || self.gamepads.connected());
         if !learn_enabled {
             self.pending = None;
@@ -535,6 +634,21 @@ impl Controller {
                 self.pending = None;
                 self.learn_error =
                     Some("The plug-in parameter is no longer available for MIDI Learn.");
+            }
+            if self.learn_input_available()
+                && let Some(pick) = cue_pick
+                && pick.stamp == session.stamp()
+            {
+                self.learn_target(pick.track.map_or(LearnTarget::CueLevel, |track| {
+                    LearnTarget::Fixed(track, Parameter::Cue)
+                }));
+            }
+            if self.learn_session
+                && self.learn_input_available()
+                && let Some(pick) = launch_pick
+                && pick.stamp == session.stamp()
+            {
+                self.learn_target(LearnTarget::Session(pick));
             }
             match intent {
                 Some(hosted::Intent::Learn(address, name))
@@ -556,22 +670,50 @@ impl Controller {
             }
         }
         let enabled = enabled && !self.listening_paused;
-        let session = session.filter(|_| enabled);
-        if !enabled || !self.was_enabled {
+        let launch_routing =
+            session
+                .zip(launch_input)
+                .map(|(session, recording)| session_launch::Routing {
+                    mappings: &self.launch_mappings,
+                    stamp: session.stamp(),
+                    editing: enabled,
+                    recording: recording.filter(|_| !self.listening_paused),
+                });
+        let session = session
+            .filter(|_| enabled || launch_routing.is_some_and(|route| route.recording.is_some()));
+        let input_available = self.input.is_some() || self.test.is_some();
+        let listening = session.is_some() && !self.listening_paused && input_available;
+        if !listening || !self.was_enabled {
             self.cutoff = midi_host_time();
         }
-        self.was_enabled = enabled;
+        self.was_enabled = listening;
         let auto_mixer = self.profile.auto_mixer(self.preferences.auto_mixer);
         let mut edits = Edits::default();
+        if let Some(routing) = launch_routing {
+            if let Some((stamp, command)) = self.mapping_edit.take()
+                && enabled
+                && stamp == routing.stamp
+            {
+                edits.launch_mappings.push(command);
+            }
+            if !listening {
+                self.launch_holds
+                    .release(routing, |_, _| true, &mut edits.launches);
+            }
+        }
+        let mut disconnected = false;
+        let source = self.preferences.source.clone();
         for _ in 0..128 {
             let polled = if let Some(test) = &mut self.test {
                 test.queued
                     .pop_front()
                     .map(|packet| {
                         let word = u32::from_be_bytes([0x20, packet[0], packet[1], packet[2]]);
+                        let timestamp = midi_host_time();
+                        #[cfg(test)]
+                        let timestamp = test.timestamp.unwrap_or(timestamp);
                         MidiInputPoll::Event(
-                            MidiEvent::new(midi_host_time(), &[word])
-                                .expect("one validated MIDI word"),
+                            MidiEvent::new(timestamp, &[word]).expect("one validated MIDI word"),
                         )
                     })
                     .unwrap_or(MidiInputPoll::Empty)
@@ -611,6 +753,13 @@ impl Controller {
                         self.held.remove(&signal.control)
                     };
                     if packet.host_time < self.cutoff {
+                        if let Some(routing) = launch_routing {
+                            self.launch_holds.release(
+                                routing,
+                                |key, invert| key == signal.control && signal.pressed() == invert,
+                                &mut edits.launches,
+                            );
+                        }
                         continue;
                     }
                     if enabled {
@@ -630,58 +779,95 @@ impl Controller {
                             self.activity.clear();
                         }
                     }
-                    if let (Some(session), Some(port)) = (session, &self.preferences.source) {
-                        if signal.learnable()
-                            && let Some(target) = self.pending.take()
-                        {
-                            if let Err(error) = self.preferences.bind(
-                                port.clone(),
-                                signal.control,
-                                target,
-                                session,
-                                surface,
-                            ) {
-                                self.learn_error = Some(error);
-                            }
-                        } else if self.profile.active.is_some()
-                            && self
+                    if let (Some(session), Some(port)) = (session, &source) {
+                        let captured = enabled && signal.learnable() && self.pending.is_some();
+                        if captured && let Some(target) = self.pending.take() {
+                            let result = match target {
+                                LearnTarget::Session(learn) if launch_input.is_some() => {
+                                    session_launch::learn_command(
+                                        learn,
+                                        LaunchMapping::new(signal.control.launch_source()),
+                                        session,
+                                    )
+                                    .map(|command| edits.launch_mappings.push(command))
+                                }
+                                _ => self.preferences.bind(
+                                    port.clone(),
+                                    signal.control,
+                                    target,
+                                    session,
+                                    surface,
+                                ),
+                            };
+                            self.learn_error = result.err();
+                        }
+                        let matched = launch_routing.is_some_and(|routing| {
+                            let velocity = if signal.control.kind == Kind::Note {
+                                (signal.value * f64::from(u16::MAX)).round() as u16
+                            } else {
+                                u16::MAX
+                            };
+                            self.launch_holds.edge(
+                                routing,
+                                (
+                                    signal.control,
+                                    crate::playback::MappedSource::Midi,
+                                    signal.control.launch_source(),
+                                ),
+                                (was_pressed, signal.pressed()),
+                                velocity,
+                                captured,
+                                &mut edits.launches,
+                            )
+                        });
+                        if enabled && !captured {
+                            let explicit = self
                                 .preferences
                                 .binding(port, signal.control, session)
-                                .is_none()
-                        {
-                            self.profile.apply(
-                                signal,
-                                session,
-                                was_pressed,
-                                &mut edits,
-                                |track, parameter| {
-                                    self.preferences
-                                        .has_target(port, session, selected, track, parameter)
-                                },
-                            );
-                        } else {
-                            self.preferences.apply(
-                                port,
-                                signal,
-                                session,
-                                selected,
-                                was_pressed,
-                                auto_mixer,
-                                surface,
-                                &mut edits,
-                            );
+                                .is_some();
+                            if matched && !explicit {
+                                continue;
+                            }
+                            if self.profile.active.is_some() && !explicit {
+                                self.profile.apply(
+                                    signal,
+                                    session,
+                                    was_pressed,
+                                    &mut edits,
+                                    |track, parameter| {
+                                        self.preferences
+                                            .has_target(port, session, selected, track, parameter)
+                                    },
+                                );
+                            } else {
+                                self.preferences.apply(
+                                    port,
+                                    signal,
+                                    session,
+                                    selected,
+                                    was_pressed,
+                                    auto_mixer,
+                                    surface,
+                                    &mut edits,
+                                );
+                            }
                         }
                     }
                 }
                 MidiInputPoll::Empty => break,
                 MidiInputPoll::Disconnected => {
-                    self.disconnect();
+                    disconnected = true;
                     self.error = Some(
                         "MIDI input disconnected. Refresh devices before reconnecting.".into(),
                     );
                     break;
                 }
                 MidiInputPoll::Overrun => {
+                    if let Some(routing) = launch_routing {
+                        self.launch_holds
+                            .release(routing, |_, _| true, &mut edits.launches);
+                    }
+                    self.held.clear();
                     self.last = None;
                     self.pending = None;
                     self.error = Some("MIDI input fell behind. Some packets were dropped.".into());
@@ -689,16 +875,31 @@ impl Controller {
                 }
             }
         }
+        if disconnected && let Some(routing) = launch_routing {
+            self.launch_holds
+                .release(routing, |_, _| true, &mut edits.launches);
+        }
         let hosted: Vec<_> = std::mem::take(&mut edits.hosted).into_values().collect();
+        let launches = std::mem::take(&mut edits.launches);
         let commands = edits.commands();
-        let idle = commands.is_empty() && hosted.is_empty();
+        let idle = !disconnected && commands.is_empty() && hosted.is_empty() && launches.is_empty();
         if idle
             && enabled
             && let (Some(feedback), Some(source)) = (&mut self.feedback, &self.preferences.source)
         {
             let values = session.map_or_else(BTreeMap::new, |session| {
-                self.preferences
-                    .feedback(source, session, selected, auto_mixer, surface)
+                let mut values = self
+                    .preferences
+                    .feedback(source, session, selected, auto_mixer, surface);
+                if let Some(routing) = launch_routing {
+                    values.retain(|control, _| {
+                        !routing
+                            .mappings
+                            .iter()
+                            .any(|(_, mapping)| mapping.source == control.launch_source())
+                    });
+                }
+                values
             });
             if let Err(error) = feedback
                 .sent
@@ -724,16 +925,21 @@ impl Controller {
                 Ok(())
             });
         }
+        if disconnected {
+            self.disconnect();
+        }
         if self.input.is_some() {
             ctx.request_repaint_after(Duration::from_millis(40));
         }
-        (commands, hosted)
+        (commands, hosted, launches)
     }
 }
 
 #[derive(Default)]
 pub(super) struct TestPort {
     pub queued: VecDeque<[u8; 3]>,
+    #[cfg(test)]
+    pub timestamp: Option<u64>,
     pub reply: Vec<u8>,
     sent: SentFeedback,
 }
@@ -815,6 +1021,7 @@ fn port(ui: &mut Ui, label: &str, selection: &mut Option<Port>, devices: &[MidiP
 mod tests {
     use super::*;
 
+    mod cue_learn;
     mod device_learn;
     mod gamepad_learn;
     mod hosted_learn;

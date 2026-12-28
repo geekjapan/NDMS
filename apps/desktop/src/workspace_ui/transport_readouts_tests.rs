@@ -4,6 +4,7 @@ use super::*;
 use egui::accesskit::{Action as AccessAction, ActionRequest, Node, NodeId};
 use egui::{Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, Shape};
 use ndms_project::ProjectDocument;
+use ndms_transport::TempoMap;
 use serde_json::json;
 
 struct Harness {
@@ -376,4 +377,105 @@ fn f0120_audio_ruler_tracks_the_played_origin_in_source_and_reversed_warp_views(
         assert!((tick.x - expected_x).abs() < 1.0);
         assert!(text_position(&time, "2", rect).is_none());
     }
+}
+
+const TEMPO_ARM: &str = "Automation Record";
+
+#[test]
+fn f0075_armed_drag_writes_a_master_tempo_pass_and_undoes_once() {
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["master"]["automation"] = json!([
+        {"target": 1, "points": [{"beat": 0, "value": 0.2, "curve": 0}]},
+        {"target": 6, "points": [
+            {"beat": 0, "value": 120, "curve": 0},
+            {"beat": 6, "value": 120, "curve": 0},
+            {"beat": 8, "value": 90, "curve": 0}
+        ]}
+    ]);
+    let document = doc.with_manifest(manifest.clone()).unwrap();
+    let mut ui = Harness::new(document);
+    let initial = ui.frame(vec![]);
+    let arm = bounds(node(&initial, TEMPO_ARM).1).center();
+    ui.click(arm);
+    let armed = ui.frame(vec![]);
+    let field = bounds(node(&armed, BPM).1).center();
+
+    ui.app.playback.playing = true;
+    ui.app.playback.beat = 1.0;
+    ui.frame(vec![Event::PointerMoved(field), pointer(field, true)]);
+    let first = field + vec2(0.0, -40.0);
+    ui.app.playback.beat = 2.0;
+    let preview = ui.frame(vec![Event::PointerMoved(first)]);
+    assert_eq!(node(&preview, BPM).1.numeric_value(), Some(140.0));
+    ui.app.playback.beat = 2.5;
+    ui.frame(vec![]);
+    let last = field + vec2(0.0, -80.0);
+    ui.app.playback.beat = 3.0;
+    ui.frame(vec![Event::PointerMoved(last)]);
+    assert_eq!(ui.session().document().manifest(), &manifest);
+    assert!(!ui.session().can_undo());
+    ui.app.playback.beat = 4.0;
+    ui.frame(vec![pointer(last, false)]);
+
+    let stored = ui.session().document().manifest();
+    let map = ui.session().playback_tempo().unwrap();
+    assert!(ui.session().tempo_automated());
+    assert_eq!(stored["transport"]["bpm"], manifest["transport"]["bpm"]);
+    assert_eq!(
+        stored["master"]["automation"][0],
+        manifest["master"]["automation"][0]
+    );
+    assert_eq!(map.bpm_at(1.0), 120.0);
+    assert_eq!(map.seconds_at(2.0), 1.0);
+    assert_eq!(map.bpm_before(2.0), 120.0);
+    assert_eq!(map.bpm_at(2.0), 140.0);
+    assert_eq!(map.bpm_at(2.5), 140.0);
+    assert_eq!(map.bpm_at(3.0), 160.0);
+    assert_eq!(map.bpm_at(4.0), 160.0);
+    assert_eq!(map.bpm_at(6.0), 120.0);
+    assert_eq!(map.bpm_at(8.0), 90.0);
+    assert_eq!(ui.app.playback.beat, 4.0);
+
+    let saved = tempfile::tempdir().unwrap();
+    let path = saved.path().join("tempo.nota");
+    crate::files::save_copy(ui.session().document(), &path, false).unwrap();
+    let reopened = ProjectDocument::open(&path).unwrap();
+    assert_eq!(TempoMap::from_manifest(reopened.manifest()).unwrap(), map);
+
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.session().document().manifest(), &manifest);
+    assert!(!ui.session().can_undo());
+    ui.app.dispatch(Action::Redo, &ui.ctx);
+    assert_eq!(ui.session().playback_tempo().unwrap(), map);
+}
+
+#[test]
+fn f0075_cancelled_recording_has_no_effect_and_stopped_entry_is_manual() {
+    let mut ui = Harness::new(ProjectDocument::new());
+    let initial = ui.frame(vec![]);
+    ui.click(bounds(node(&initial, TEMPO_ARM).1).center());
+    let armed = ui.frame(vec![]);
+    let field = bounds(node(&armed, BPM).1).center();
+    let baseline = ui.session().document().manifest().clone();
+    ui.app.playback.playing = true;
+    ui.app.playback.beat = 2.0;
+    ui.frame(vec![Event::PointerMoved(field), pointer(field, true)]);
+    let end = field + vec2(0.0, -80.0);
+    ui.frame(vec![Event::PointerMoved(end)]);
+    ui.frame(vec![Event::Key {
+        key: Key::Escape,
+        physical_key: Some(Key::Escape),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    ui.frame(vec![pointer(end, false)]);
+    assert_eq!(ui.session().document().manifest(), &baseline);
+    assert!(!ui.session().can_undo());
+
+    ui.app.playback.playing = false;
+    ui.drag(BPM, vec2(0.0, -60.0), 150.0);
+    assert_eq!(ui.session().playback_tempo().unwrap().bpm_at(0.0), 150.0);
+    assert!(!ui.session().tempo_automated());
 }

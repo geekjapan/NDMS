@@ -53,6 +53,7 @@ pub(super) struct Compressor {
     makeup: Ramp,
     mix: Ramp,
     quiet: usize,
+    pristine: bool,
     telemetry: Option<Box<Telemetry>>,
 }
 
@@ -66,6 +67,7 @@ impl Compressor {
             makeup: Ramp::default(),
             mix: Ramp::default(),
             quiet: 0,
+            pristine: true,
             telemetry: None,
         })
     }
@@ -148,8 +150,12 @@ impl Processor for Compressor {
             .sidechain
             .filter(|key| external >= 0.5 && key.frames.len() >= frames.len());
         let delay = self.latency_frames();
-        let self_silent = silent(frames);
-        let key_silent = key.is_none_or(|key| silent(&key.frames[..frames.len()]));
+        let exact_zeros = self.pristine
+            && exact_silence(frames)
+            && key.is_none_or(|key| exact_silence(&key.frames[..frames.len()]));
+        let self_silent = exact_zeros || crate::quiet_audio(frames);
+        let key_silent =
+            exact_zeros || key.is_none_or(|key| crate::quiet_audio(&key.frames[..frames.len()]));
         if self_silent && key_silent && self.quiet > 16384 {
             if let Some(telemetry) = &mut self.telemetry {
                 telemetry.begin(frames.len());
@@ -165,6 +171,30 @@ impl Processor for Compressor {
                     key.is_some(),
                 );
             }
+            return;
+        }
+
+        self.pristine = exact_zeros;
+        if self.pristine {
+            // Zero input leaves pristine detectors and a zero-filled delay unchanged.
+            self.delay.write_silence(frames.len());
+            self.makeup.begin(makeup, frames.len());
+            self.mix.begin(mix * 0.01, frames.len());
+            self.makeup.tick_to_end();
+            self.mix.tick_to_end();
+            if let Some(telemetry) = &mut self.telemetry {
+                telemetry.begin(frames.len());
+                telemetry.pristine_silence(frames.len());
+                telemetry.finish(
+                    frames.len(),
+                    atk as f32 * 1000.0,
+                    rel as f32 * 1000.0,
+                    context.bpm,
+                    delay,
+                    key.is_some(),
+                );
+            }
+            self.quiet = self.quiet.saturating_add(frames.len());
             return;
         }
 
@@ -315,7 +345,7 @@ impl Processor for Compressor {
             );
         }
 
-        if self_silent && key_silent && silent(frames) {
+        if self_silent && key_silent && crate::quiet_audio(frames) {
             self.quiet = self.quiet.saturating_add(frames.len());
         } else {
             self.quiet = 0;
@@ -328,6 +358,7 @@ impl Processor for Compressor {
         self.makeup = Ramp::default();
         self.mix = Ramp::default();
         self.quiet = 0;
+        self.pristine = true;
         if let Some(telemetry) = &mut self.telemetry {
             telemetry.reset();
         }
@@ -380,8 +411,12 @@ impl Delay {
     }
 }
 
-fn silent(frames: &[Frame]) -> bool {
-    frames.iter().flatten().all(|sample| sample.abs() <= 1e-5)
+fn exact_silence(frames: &[Frame]) -> bool {
+    frames
+        .as_flattened()
+        .iter()
+        .fold(0, |bits, sample| bits | sample.to_bits())
+        == 0
 }
 
 #[cfg(test)]
@@ -430,6 +465,67 @@ mod tests {
                 assert_eq!(observer.gain_reduction_db().to_bits(), 0);
                 assert_eq!(*output, input);
             }
+        }
+    }
+
+    #[test]
+    fn pristine_silence_preserves_pcm_and_observer_history_when_the_key_wakes() {
+        let new = || {
+            let mut compressor = Compressor::new(
+                &DeviceState {
+                    params: &[],
+                    bytes: None,
+                },
+                48_000.0,
+            )
+            .unwrap();
+            compressor.set_parameter(7, 3.0);
+            let observer = compressor.enable_compressor_observation().unwrap();
+            (compressor, observer)
+        };
+        let (mut batched, batched_observer) = new();
+        let (mut samplewise, samplewise_observer) = new();
+        samplewise.pristine = false;
+        let mut position = 0;
+        for block in 0..75 {
+            let frames = [1, 71, 509, 257][block % 4];
+            let (input, key) = match block {
+                71 => ([0.0; 2], [-0.75, 0.25]),
+                72.. => ([0.375, -0.25], [-0.75, 0.25]),
+                _ => ([0.0; 2], [0.0; 2]),
+            };
+            if block == 15 || block == 35 {
+                for compressor in [&mut batched, &mut samplewise] {
+                    compressor.set_parameter(4, block as f32 * 0.3);
+                    compressor.set_parameter(6, 70.0);
+                }
+            }
+            let keys = vec![key; frames];
+            let context = ProcessContext {
+                start_frame: position,
+                beat: position as f64 / 24_000.0,
+                bpm: 120.0,
+                playing: true,
+                beats_per_bar: 4.0,
+                sidechain: Some(crate::Sidechain {
+                    frames: &keys,
+                    gain_db: 2.0,
+                    mix: 1.0,
+                }),
+            };
+            let mut a = vec![input; frames];
+            let mut b = a.clone();
+            batched.process(&mut a, context);
+            samplewise.process(&mut b, context);
+            assert_eq!(a, b, "PCM in block {block}");
+            let mut a = [0.0; crate::COMPRESSOR_SCOPE_CAPACITY];
+            let mut b = a;
+            assert_eq!(batched_observer.read(&mut a), a.len());
+            assert_eq!(samplewise_observer.read(&mut b), b.len());
+            a[11] = 0.0;
+            b[11] = 0.0;
+            assert_eq!(a, b, "scope in block {block}");
+            position += frames as u64;
         }
     }
 

@@ -1,24 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row editing follows Nota's PatternRowStore and PatternView, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use super::super::NOTES;
-use super::{DEFAULT_RESOLUTION, Hit, RESOLUTIONS, Resolution, TOLERANCE, note_name};
+use super::super::{NOTES, scale::MODES};
+use super::{DEFAULT_RESOLUTION, Hit, RESOLUTIONS, Resolution, RowMenu, TOLERANCE, note_name};
 use eframe::egui::{self, ComboBox, Ui};
 use ndms_session::{Command, PatternRow, PatternRowEdit, PatternScale, PatternTrack, TrackId};
 use std::collections::BTreeMap;
-
-const MODES: [&str; 10] = [
-    "Major",
-    "Natural Minor",
-    "Harmonic Minor",
-    "Dorian",
-    "Phrygian",
-    "Lydian",
-    "Mixolydian",
-    "Pentatonic Major",
-    "Pentatonic Minor",
-    "Chromatic",
-];
 
 pub(super) struct Rows {
     pub all: Vec<PatternRow>,
@@ -178,38 +165,42 @@ impl Rows {
     pub fn menu(
         &self,
         ui: &mut Ui,
-        id: egui::Id,
+        menu: &mut RowMenu,
         row: &PatternRow,
         hits: &[Hit],
         out: &mut Vec<Command>,
     ) {
         let pitch = row.pitch;
-        let mut name = ui
-            .data(|d| d.get_temp::<String>(id))
-            .unwrap_or_else(|| row.name.clone().unwrap_or_default());
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
         let label = ui.label(format!("Row name · {}", note_name(pitch)));
-        let input = ui
-            .add(
-                egui::TextEdit::singleline(&mut name)
-                    .hint_text("New name")
-                    .desired_width(144.0),
-            )
-            .labelled_by(label.id);
-        if input.changed() {
-            ui.data_mut(|d| d.insert_temp(id, name.clone()));
+        let mut input = egui::TextEdit::singleline(&mut menu.name)
+            .hint_text("New name")
+            .desired_width(144.0)
+            .show(ui);
+        input.response = input.response.labelled_by(label.id);
+        if std::mem::take(&mut menu.focus_name) {
+            use egui::text::{CCursor, CCursorRange};
+            input.response.request_focus();
+            input.state.cursor.set_char_range(Some(CCursorRange::two(
+                CCursor::new(0),
+                CCursor::new(menu.name.chars().count()),
+            )));
+            input.state.store(ui.ctx(), input.response.id);
         }
         if ui.button("Rename").clicked()
-            || (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+            || (enter && (input.response.has_focus() || input.response.lost_focus()))
         {
-            self.edit(
-                PatternRowEdit::Rename {
-                    pitch,
-                    name: Some(name),
-                    pad_row: self.pads,
-                },
-                out,
-            );
-            ui.data_mut(|d| d.remove::<String>(id));
+            let current = row.name.clone().unwrap_or_else(|| note_name(pitch));
+            if menu.name.trim() != current {
+                self.edit(
+                    PatternRowEdit::Rename {
+                        pitch,
+                        name: Some(menu.name.clone()),
+                        pad_row: self.pads,
+                    },
+                    out,
+                );
+            }
             ui.close();
         }
         if !self.pads {

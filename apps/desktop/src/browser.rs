@@ -139,6 +139,12 @@ pub(crate) struct BrowserState {
     projects: projects::Projects,
 }
 
+pub(crate) fn palette_builtins(
+    stage: ndms_session::DeviceKind,
+) -> impl Iterator<Item = (i32, String, &'static str, &'static str)> {
+    devices::palette_builtins(stage)
+}
+
 impl BrowserState {
     pub(crate) fn synthetic_preview() -> Self {
         Self {
@@ -173,6 +179,15 @@ impl BrowserState {
 
     pub(crate) fn mcp_preset_store_available(&self) -> bool {
         self.settings_error.is_none() && self.state_root.is_some()
+    }
+
+    pub(crate) fn palette_presets(
+        &self,
+    ) -> impl Iterator<Item = (&str, ndms_session::preset::PresetPatch)> {
+        self.preferences
+            .presets
+            .iter()
+            .filter_map(|preset| Some((preset.name(), preset.palette_patch()?)))
     }
 
     pub(crate) fn mcp_user_presets(&self) -> Vec<ndms_mcp::UserPreset> {

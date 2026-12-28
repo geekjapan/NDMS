@@ -84,6 +84,28 @@ fn fused_filters_keep_the_residual_after_cancellation() {
 
 pub type Frame = [f32; 2];
 
+fn quiet_audio(frames: &[Frame]) -> bool {
+    // Magnitude bits retain the float ordering, with NaNs above the threshold.
+    frames.as_flattened().chunks(64).all(|samples| {
+        samples
+            .iter()
+            .fold(0, |max, sample| max.max(sample.to_bits() & 0x7fff_ffff))
+            <= 1e-5_f32.to_bits()
+    })
+}
+
+#[test]
+fn quiet_audio_keeps_threshold_and_nonfinite_behavior() {
+    let threshold = 1e-5_f32;
+    let above = f32::from_bits(threshold.to_bits() + 1);
+    let mut frames = [[-0.0, threshold]; 69];
+    assert!(quiet_audio(&frames));
+    for value in [above, -above, f32::INFINITY, -f32::INFINITY, f32::NAN] {
+        frames[68][0] = value;
+        assert!(!quiet_audio(&frames));
+    }
+}
+
 /// Optional external key with the same frame span as the associated input.
 #[derive(Clone, Copy, Debug)]
 pub struct Sidechain<'a> {

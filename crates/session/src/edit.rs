@@ -47,7 +47,7 @@ pub(crate) struct Candidate<'a> {
     pub(crate) manifest: Value,
     pub(crate) ids: CandidateIds,
     pub(crate) original_ids: &'a Identities,
-    pattern_track_ids: Option<Vec<TrackId>>,
+    sidecar_track_ids: Option<Vec<TrackId>>,
     pub(crate) prepared_samples: Vec<PreparedAudio>,
     pub(crate) state_prune_candidates: BTreeSet<String>,
     pub(crate) sample_prune_candidates: BTreeSet<String>,
@@ -66,7 +66,7 @@ impl<'a> Candidate<'a> {
                 shared: ids.clone(),
             },
             original_ids: ids,
-            pattern_track_ids: None,
+            sidecar_track_ids: None,
             prepared_samples: Vec::new(),
             state_prune_candidates: BTreeSet::new(),
             sample_prune_candidates: BTreeSet::new(),
@@ -94,7 +94,9 @@ impl<'a> Candidate<'a> {
         if self.validate_midi_routes {
             routing::validate_midi(&self.manifest)?;
         }
-        self.sync_pattern_tracks()?;
+        if self.document.has_pattern_rows_sidecar() || !self.document.midi_map_rows().is_empty() {
+            self.sync_track_sidecars()?;
+        }
         if !self.state_prune_candidates.is_empty() {
             self.document
                 .to_mut()
@@ -108,11 +110,8 @@ impl<'a> Candidate<'a> {
         Ok((self.document, self.manifest, self.ids.shared))
     }
 
-    pub(crate) fn sync_pattern_tracks(&mut self) -> Result<(), SessionError> {
-        if !self.document.has_pattern_rows_sidecar() {
-            return Ok(());
-        }
-        let before = self.pattern_track_ids.as_deref();
+    pub(crate) fn sync_track_sidecars(&mut self) -> Result<(), SessionError> {
+        let before = self.sidecar_track_ids.as_deref();
         let old_count = before.map_or(self.original_ids.0.len(), <[TrackId]>::len);
         let old_id =
             |index: usize| before.map_or_else(|| self.original_ids.0[index].id, |ids| ids[index]);
@@ -139,7 +138,8 @@ impl<'a> Candidate<'a> {
         self.document
             .to_mut()
             .remap_pattern_rows(&positions, self.ids.0.len())?;
-        self.pattern_track_ids = Some(self.ids.0.iter().map(|track| track.id).collect());
+        crate::launch_mapping::remap_tracks(self.document.to_mut(), &positions, self.ids.0.len())?;
+        self.sidecar_track_ids = Some(self.ids.0.iter().map(|track| track.id).collect());
         Ok(())
     }
 
@@ -217,10 +217,10 @@ impl<'a> Candidate<'a> {
                 if self.tracks()[index]["type"].as_u64() != Some(1) {
                     return Err(SessionError::InvalidEdit("expected an instrument track"));
                 }
-                self.sync_pattern_tracks()?;
+                self.sync_track_sidecars()?;
                 self.document.to_mut().edit_pattern_rows(index, edit)?;
-                if self.pattern_track_ids.is_none() {
-                    self.pattern_track_ids =
+                if self.sidecar_track_ids.is_none() {
+                    self.sidecar_track_ids =
                         Some(self.ids.0.iter().map(|track| track.id).collect());
                 }
             }
@@ -480,6 +480,10 @@ impl<'a> Candidate<'a> {
             | SetSessionSlotTakeLength { .. }
             | SetSessionSlotLandingRule { .. }
             | SetSessionSlotStopButton { .. } => crate::session_scenes::apply(self, command)?,
+            SetSessionLaunchMapping { target, mapping } => {
+                self.sync_track_sidecars()?;
+                crate::launch_mapping::edit(self, *target, *mapping)?;
+            }
             MakeClipUnique { clip } => {
                 let position = self.clip_position(*clip)?;
                 if source_id(self.clip(position))?.is_some() {
@@ -889,6 +893,7 @@ impl<'a> Candidate<'a> {
                 },
                 *replace_bend,
             )?,
+            StoreNoteLilt { clip, takes } => lilt::store(self, *clip, takes)?,
             SetNoteLiltBypass {
                 clip,
                 notes,
@@ -1664,6 +1669,10 @@ enum NoteEdit<'a> {
         settings: pitch_expression::ManualVibrato,
         curve: &'a Value,
     },
+    StoreLilt {
+        index: usize,
+        take: &'a crate::NoteLiltEdit,
+    },
     Lilt {
         index: usize,
         bypassed: Option<bool>,
@@ -1692,6 +1701,7 @@ impl NoteEdit<'_> {
             | Self::Split { index, .. }
             | Self::Delete { index }
             | Self::Vibrato { index, .. }
+            | Self::StoreLilt { index, .. }
             | Self::Lilt { index, .. }
             | Self::Resize { index, .. }
             | Self::Expression { index, .. } => Some(*index),
@@ -1753,6 +1763,10 @@ impl NoteEdit<'_> {
                 curve,
             } => {
                 pitch_expression::store(&mut notes[index], settings, curve)?;
+                Ok(NoteIdentityChange::Keep)
+            }
+            Self::StoreLilt { index, take } => {
+                lilt::store_take(&mut notes[index], take)?;
                 Ok(NoteIdentityChange::Keep)
             }
             Self::Lilt { index, bypassed } => {

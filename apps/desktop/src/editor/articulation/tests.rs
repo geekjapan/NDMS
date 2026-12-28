@@ -364,6 +364,7 @@ fn shared_map_save_preserves_different_embedded_extensions_on_conflict() {
     );
     let before = ui.session().stamp();
     assert_eq!(tracks(ui.session())[1]["articulationMap"], alternate);
+    ui.app.settings.current.show_menu_bar = true;
     let view = ui.frame(vec![], vec![]);
     let menu = ui.click(label(&view, "View"));
     let manager = ui.click(label(&menu, "Articulation maps…"));

@@ -350,42 +350,23 @@ impl Arrangement {
                 .extend(self.group_selection(session, song, false));
             ui.close();
         }
-        ui.menu_button(language.text("Track color"), |ui| {
-            let rows = crate::song::array(&session.document().manifest()["tracks"]);
-            let matches_color = |color: i32| {
-                targets.iter().all(|&id| {
-                    session.track_index(id).is_some_and(|index| {
-                        rows[index]["colorIndex"].as_i64().unwrap_or(-1) == i64::from(color)
-                    })
-                })
-            };
-            let mut choice = ui
-                .selectable_label(matches_color(-1), language.text("Automatic"))
-                .clicked()
-                .then_some(-1);
-            for (index, name) in [
-                "Teal", "Blue", "Violet", "Rose", "Peach", "Olive", "Sky", "Green", "Coral",
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let label = egui::RichText::new(language.text(name)).color(track_color(index));
-                if ui
-                    .selectable_label(matches_color(index as i32), label)
-                    .clicked()
-                {
-                    choice = Some(index as i32);
-                }
-            }
-            if let Some(color_index) = choice {
-                result.commands.extend(
-                    targets
-                        .iter()
-                        .map(|&track| Command::SetTrackColor { track, color_index }),
-                );
-                ui.close();
-            }
+        let rows = crate::song::array(&session.document().manifest()["tracks"]);
+        let mut stored = targets.iter().filter_map(|&id| {
+            session
+                .track_index(id)
+                .map(|index| rows[index]["colorIndex"].as_i64().unwrap_or(-1))
         });
+        let current = stored
+            .next()
+            .filter(|first| stored.all(|color| color == *first));
+        if let Some(color_index) = crate::theme::track_palette::pick(ui, language, current) {
+            result.commands.extend(
+                targets
+                    .iter()
+                    .map(|&track| Command::SetTrackColor { track, color_index }),
+            );
+            ui.close();
+        }
         ui.separator();
     }
 

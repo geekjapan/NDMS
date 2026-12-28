@@ -9,6 +9,7 @@ mod builtin;
 #[cfg(any(test, target_os = "windows", target_os = "linux"))]
 mod japanese_fonts;
 mod preview;
+pub(crate) mod track_palette;
 pub(crate) mod user;
 pub(crate) use builtin::{
     Accent, Appearance, ClipStyle, ColorMode, Palette, SCALES, TEXT_STEPS, WaveformStyle,
@@ -75,7 +76,7 @@ pub fn digits(text: impl Into<String>, size: f32) -> RichText {
 }
 
 pub fn track_color(index: usize) -> Color32 {
-    color(TRACKS[index % TRACKS.len()])
+    track_palette::paint(index)
 }
 
 pub fn mix(a: Color32, b: Color32, amount: f32) -> Color32 {

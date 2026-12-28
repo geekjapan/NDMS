@@ -86,19 +86,19 @@ impl RackInspector {
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
-        stamp: Stamp,
+        session: &ProjectSession,
         track: TrackId,
         card: Card<'_>,
         commands: &mut Vec<Command>,
     ) {
         let key = CacheKey {
-            stamp,
+            stamp: session.stamp(),
             device: card.id,
         };
         match self.loaded.as_ref().filter(|(cached, _)| *cached == key) {
             Some((_, Ok(details))) => {
                 let mut edit =
-                    RackEditor::new(card.id, stamp, track, commands, &mut self.confirmation);
+                    RackEditor::new(card, session, track, commands, &mut self.confirmation);
                 details.show(ui, &mut edit);
             }
             Some((_, Err(error))) => {
@@ -171,6 +171,7 @@ struct ChildDetails {
     parameters: Result<Vec<Parameter>, String>,
     bypassed: bool,
     may_activate: bool,
+    sidechain_kind: Option<i32>,
 }
 
 #[derive(Clone, Copy)]
@@ -245,6 +246,9 @@ impl RackDetails {
                             ui.collapsing(collapse_title(ui, &child.name), |ui| {
                                 if address.kind != DeviceKind::Instrument {
                                     child_actions(ui, index, address, child, edit);
+                                }
+                                if let Some(kind) = child.sidechain_kind {
+                                    edit.sidechain(ui, index, address.slot, kind);
                                 }
                                 match &child.parameters {
                                     Ok(params) => {
@@ -407,6 +411,12 @@ fn child_device(child: &Child, address: ChildAddress) -> ChildDetails {
     ChildDetails {
         name,
         bypassed: child.bypassed,
+        sidechain_kind: (stage == DeviceKind::Audio
+            && child.plugin_id.is_empty()
+            && DeviceKind::builtin_sidechain_part(child.kind, |index| {
+                child.params.get(index).copied()
+            }))
+        .then_some(child.kind),
         may_activate,
         rack: rack.map(RackDetails::from_state),
         address,

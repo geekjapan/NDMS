@@ -419,19 +419,31 @@ impl Editor {
         });
         ui.horizontal(|ui| {
             ui.label(tr("Clicks per bar"));
-            if ui
+            let fewer = ui
                 .add_enabled(count > 1, egui::Button::new("−"))
-                .on_hover_text(tr("Remove a click"))
-                .clicked()
-            {
+                .on_hover_text(tr("Remove a click"));
+            fewer.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    fewer.enabled(),
+                    tr("Remove a click"),
+                )
+            });
+            if fewer.clicked() {
                 count -= 1;
             }
             ui.add(egui::DragValue::new(&mut count).range(1..=32));
-            if ui
+            let more = ui
                 .add_enabled(count < 32, egui::Button::new("+"))
-                .on_hover_text(tr("Add a click"))
-                .clicked()
-            {
+                .on_hover_text(tr("Add a click"));
+            more.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    more.enabled(),
+                    tr("Add a click"),
+                )
+            });
+            if more.clicked() {
                 count += 1;
             }
         });

@@ -172,9 +172,7 @@ impl Sleep {
     }
 }
 
-fn silent(frames: &[Frame]) -> bool {
-    frames.iter().flatten().all(|value| value.abs() <= 1.0e-5)
-}
+use crate::quiet_audio as silent;
 
 fn index(names: &[&str], key: &str) -> Option<u32> {
     names

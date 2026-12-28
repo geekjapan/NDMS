@@ -116,8 +116,16 @@ impl Delay {
     fn tick(&mut self, frame: Frame, delay: usize) -> Frame {
         let len = self.frames.len();
         self.frames[self.write] = frame;
-        let output = self.frames[(self.write + len - delay) % len];
-        self.write = (self.write + 1) % len;
+        let read = if self.write >= delay {
+            self.write - delay
+        } else {
+            len - (delay - self.write)
+        };
+        let output = self.frames[read];
+        self.write += 1;
+        if self.write == len {
+            self.write = 0;
+        }
         output
     }
 }
@@ -145,6 +153,11 @@ impl Ramp {
         } else {
             0.0
         };
+    }
+
+    fn tick_to_end(&mut self) {
+        self.remaining = 0;
+        self.value = Some(self.target);
     }
 
     fn tick(&mut self) -> f32 {

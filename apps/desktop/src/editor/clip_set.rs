@@ -1404,7 +1404,8 @@ impl Editor {
             } else {
                 let octave = roll_arrow(ui, Modifiers::SHIFT, key);
                 if octave || roll_arrow(ui, Modifiers::NONE, key) {
-                    let chromatic = octave.then(|| PitchRows::new(false, false, &[], None));
+                    let chromatic = octave
+                        .then(|| PitchRows::new(false, super::scale::Scale::default(), &[], None));
                     let map = chromatic.as_ref().unwrap_or(grid.pitches);
                     let mut edge = if down > 0 { 127 } else { 0 };
                     self.move_roll_notes(

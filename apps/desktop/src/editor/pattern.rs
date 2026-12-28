@@ -5,11 +5,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui::{
-    self, Button, ComboBox, Layout, PointerButton, Pos2, Rect, ScrollArea, Sense, Ui, WidgetInfo,
-    WidgetType, pos2, vec2,
+    self, Button, ComboBox, Key, Layout, PointerButton, Pos2, Rect, ScrollArea, Sense, Ui,
+    WidgetInfo, WidgetType, pos2, vec2,
 };
 use ndms_project::MidiNoteGeometry;
-use ndms_session::{Command, NoteId, PatternRow, PatternRowEdit, Stamp};
+use ndms_session::{ClipId, Command, NoteId, PatternRow, PatternRowEdit, Stamp};
 
 mod rows;
 use rows::Rows;
@@ -92,8 +92,25 @@ pub(super) struct Pattern {
     pitch: Option<u8>,
     page_beat: Option<f64>,
     stroke: Option<Stroke>,
+    held_row: Option<RowTarget>,
+    row_menu: Option<RowMenu>,
     pub(super) audition: Option<(usize, u8)>,
     solo_restore: BTreeSet<NoteId>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RowTarget {
+    clip: ClipId,
+    stamp: Stamp,
+    viewport: egui::ViewportId,
+    pitch: u8,
+}
+
+struct RowMenu {
+    target: RowTarget,
+    popup: egui::Id,
+    name: String,
+    focus_name: bool,
 }
 
 struct Hit {
@@ -195,6 +212,8 @@ fn velocity_at(rect: Rect, point: Pos2) -> f64 {
 impl Pattern {
     pub(super) fn cancel(&mut self) {
         self.stroke = None;
+        self.held_row = None;
+        self.row_menu = None;
         self.audition = None;
     }
 
@@ -274,11 +293,13 @@ impl Pattern {
                 input.pointer.button_released(primary),
                 input.modifiers.shift,
                 !input.focused
-                    || input.key_pressed(egui::Key::Escape)
-                    || input
-                        .events
-                        .iter()
-                        .any(|event| matches!(event, egui::Event::PointerGone)),
+                    || input.key_pressed(Key::Escape)
+                    || input.events.iter().any(|event| {
+                        matches!(
+                            event,
+                            egui::Event::PointerGone | egui::Event::WindowFocused(false)
+                        )
+                    }),
             )
         });
         let stamp = target.session.stamp();
@@ -287,7 +308,23 @@ impl Pattern {
             stroke.stamp != stamp
                 || (stroke.viewport == viewport && (cancelled || (!down && !released)))
         }) {
-            self.cancel();
+            self.stroke = None;
+        }
+        let stale_row = |row: RowTarget| {
+            row.clip != target.id || row.stamp != stamp || (row.viewport == viewport && cancelled)
+        };
+        if self
+            .held_row
+            .is_some_and(|row| stale_row(row) || (row.viewport == viewport && (!down || released)))
+        {
+            self.held_row = None;
+        }
+        if self
+            .row_menu
+            .as_ref()
+            .is_some_and(|menu| stale_row(menu.target))
+        {
+            self.close_row_menu(ui.ctx());
         }
         let cursor = position
             .filter(|beat| (target.clip.start..target.clip.end).contains(beat))
@@ -442,6 +479,7 @@ impl Pattern {
         {
             scroll = scroll.vertical_scroll_offset(index as f32 * (height + row_spacing));
         }
+        let mut menu_shown = false;
         scroll.show_rows(ui, height, rows.len(), |ui, visible| {
             ui.spacing_mut().interact_size.y = height.min(ui.spacing().interact_size.y);
             ui.spacing_mut().button_padding = vec2(3.0, 1.0);
@@ -462,26 +500,58 @@ impl Pattern {
                                         Button::new(secondary(&name)).frame(false).truncate(),
                                     )
                                     .on_hover_text(format!("{name} · MIDI {pitch} · Hold to audition · Right-click to edit"));
-                                if !cancelled && down && button.is_pointer_button_down_on() {
+                                let row_target = RowTarget {
+                                    clip: target.id,
+                                    stamp,
+                                    viewport,
+                                    pitch,
+                                };
+                                let edit = button.secondary_clicked()
+                                    || button.double_clicked()
+                                    || (button.clicked() && !button.clicked_by(primary))
+                                    || (button.has_focus() && ui.input(|i| i.key_pressed(Key::F2)));
+                                if !cancelled && edit {
+                                    self.held_row = None;
+                                    let popup = egui::Popup::default_response_id(&button);
+                                    egui::Popup::open_id(ui.ctx(), popup);
+                                    self.row_menu = Some(RowMenu {
+                                        target: row_target,
+                                        popup,
+                                        name: name.clone(),
+                                        focus_name: true,
+                                    });
+                                } else if !cancelled
+                                    && self.row_menu.is_none()
+                                    && down
+                                    && !released
+                                    && press.is_some()
+                                    && button.is_pointer_button_down_on()
+                                {
+                                    button.request_focus();
+                                    self.held_row = Some(row_target);
+                                }
+                                if self.held_row == Some(row_target) {
                                     self.audition = Some((target.track.number - 1, pitch));
                                 }
-                                let draft = button.id.with("row-label");
-                                let edit = button.secondary_clicked() || button.double_clicked() || (button.clicked() && !button.clicked_by(primary));
-                                if edit {
-                                    ui.data_mut(|d| d.remove::<String>(draft));
+                                if let Some(menu) = self
+                                    .row_menu
+                                    .as_mut()
+                                    .filter(|menu| menu.target == row_target)
+                                {
+                                    egui::Popup::menu(&button)
+                                        .open_memory(None)
+                                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                        .show(|ui| {
+                                            layout.menu(
+                                                ui,
+                                                menu,
+                                                row,
+                                                hits.get(&pitch).map_or(&[][..], Vec::as_slice),
+                                                out,
+                                            );
+                                        });
+                                    menu_shown = egui::Popup::is_id_open(ui.ctx(), menu.popup);
                                 }
-                                egui::Popup::menu(&button)
-                                    .open_memory(edit.then_some(egui::SetOpenCommand::Bool(true)))
-                                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                                    .show(|ui| {
-                                    layout.menu(
-                                        ui,
-                                        draft,
-                                        row,
-                                        hits.get(&pitch).map_or(&[][..], Vec::as_slice),
-                                        out,
-                                    );
-                                });
                                 row_buttons(ui, pitch, &hits, &mut self.solo_restore, out);
                                 if let Some(res) = resolution_picker(
                                     ui,
@@ -620,13 +690,30 @@ impl Pattern {
                 });
             }
         });
+        if self.held_row.is_some_and(|row| row.viewport == viewport) && self.audition.is_none() {
+            self.held_row = None;
+        }
+        if !menu_shown
+            && self
+                .row_menu
+                .as_ref()
+                .is_some_and(|menu| menu.target.viewport == viewport)
+        {
+            self.close_row_menu(ui.ctx());
+        }
         if released
             && self
                 .stroke
                 .as_ref()
                 .is_some_and(|stroke| stroke.viewport == viewport)
         {
-            self.cancel();
+            self.stroke = None;
+        }
+    }
+
+    fn close_row_menu(&mut self, ctx: &egui::Context) {
+        if let Some(menu) = self.row_menu.take() {
+            egui::Popup::close_id(ctx, menu.popup);
         }
     }
 }

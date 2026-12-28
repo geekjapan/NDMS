@@ -66,7 +66,9 @@ impl WorkingCopy {
         }
         let generation = Generation::read(&root)?;
         read_history(&root)?;
-        if ProjectDocument::open(&root)?.manifest() != document.manifest()
+        let opened = ProjectDocument::open(&root)?;
+        if opened.manifest() != document.manifest()
+            || !opened.same_track_sidecars(document)
             || generation != Generation::read(&root)?
         {
             return Err(HistoryError::ChangedProject(root));
@@ -241,6 +243,7 @@ impl WorkingCopy {
             if replacement != Generation::read(root)?
                 || self.generation != Generation::read(&previous)?
                 || saved.manifest() != prepared.manifest()
+                || !saved.same_track_sidecars(&prepared)
             {
                 return Err(HistoryError::ChangedProject(root.clone()));
             }

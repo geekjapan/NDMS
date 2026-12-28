@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use ndms_io::{MidiEvent, MidiPortInfo};
-use ndms_session::{Command, DeviceId, ProjectSession, TrackId};
+use ndms_session::{Command, DeviceId, LaunchSource, ProjectSession, TrackId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -48,6 +48,18 @@ impl Control {
                     Kind::Cc => 120,
                     Kind::Note => 128,
                 }
+    }
+
+    pub fn launch_source(self) -> LaunchSource {
+        let Self {
+            kind,
+            channel,
+            number,
+        } = self;
+        match kind {
+            Kind::Cc => LaunchSource::Cc { channel, number },
+            Kind::Note => LaunchSource::Note { channel, number },
+        }
     }
 
     pub fn label(self) -> String {
@@ -127,6 +139,8 @@ pub(super) enum Parameter {
     Mute,
     Solo,
     Device,
+    Cue,
+    CueLevel,
 }
 
 impl Parameter {
@@ -139,11 +153,13 @@ impl Parameter {
             Self::Mute => "Mute",
             Self::Solo => "Solo",
             Self::Device => "Device parameter",
+            Self::Cue => "Cue",
+            Self::CueLevel => "Cue level",
         }
     }
 
     fn is_button(self) -> bool {
-        matches!(self, Self::Mute | Self::Solo)
+        matches!(self, Self::Mute | Self::Solo | Self::Cue)
     }
 
     fn value(self, track: &Value) -> Option<f64> {
@@ -152,7 +168,8 @@ impl Parameter {
             Self::Pan => (track["pan"].as_f64().unwrap_or(0.0) + 1.0) / 2.0,
             Self::Mute => u8::from(track["mute"].as_bool().unwrap_or(false)).into(),
             Self::Solo => u8::from(track["solo"].as_bool().unwrap_or(false)).into(),
-            Self::Device => return None,
+            Self::Cue => u8::from(track["cue"] == true).into(),
+            Self::Device | Self::CueLevel => return None,
         };
         Some(value.clamp(0.0, 1.0))
     }
@@ -175,7 +192,11 @@ impl Parameter {
                 track,
                 value: value >= 0.5,
             },
-            Self::Device => return None,
+            Self::Cue => Command::SetCue {
+                track,
+                value: value >= 0.5,
+            },
+            Self::Device | Self::CueLevel => return None,
         })
     }
 }
@@ -186,6 +207,8 @@ pub(super) enum LearnTarget {
     Fixed(TrackId, Parameter),
     Device(device::Target),
     Hosted(device::Target, String),
+    CueLevel,
+    Session(super::session_launch::Learn),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -249,6 +272,11 @@ impl TrackLocation {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 enum Scope {
     Selected,
+    CueLevel {
+        project: Option<String>,
+        #[serde(skip)]
+        generation: Option<u64>,
+    },
     Fixed {
         location: Option<TrackLocation>,
         #[serde(skip)]
@@ -424,6 +452,13 @@ impl Binding {
     fn in_project(&self, session: Option<&ProjectSession>) -> bool {
         match &self.scope {
             Scope::Selected => true,
+            Scope::CueLevel {
+                project,
+                generation,
+            } => session.is_some_and(|session| {
+                *generation == Some(session.stamp().generation)
+                    || project_path(session).is_some_and(|path| project.as_deref() == Some(path))
+            }),
             Scope::Fixed { id, location } => {
                 id.is_some()
                     || location.as_ref().is_some_and(|location| {
@@ -442,7 +477,7 @@ impl Binding {
             Scope::Device {
                 persistence: DevicePersistence::NeedsSave | DevicePersistence::Unresolved,
                 ..
-            }
+            } | Scope::CueLevel { project: None, .. }
         )
     }
 
@@ -450,13 +485,14 @@ impl Binding {
         match self.scope {
             Scope::Selected => selected,
             Scope::Fixed { id, .. } => id,
-            Scope::Device { .. } => None,
+            Scope::Device { .. } | Scope::CueLevel { .. } => None,
         }
     }
 
     pub fn label(&self, session: Option<&ProjectSession>) -> String {
         let track = match &self.scope {
             Scope::Selected => "Selected track".into(),
+            Scope::CueLevel { .. } => return self.parameter.label().into(),
             Scope::Fixed { id, location } => id
                 .and_then(|id| session.and_then(|session| track_name(session, id)))
                 .map(str::to_owned)
@@ -568,8 +604,12 @@ impl Preferences {
             }
             binding.source().is_some()
                 && !matches!(binding.scope, Scope::Fixed { location: None, .. })
-                && (binding.parameter == Parameter::Device)
-                    == matches!(binding.scope, Scope::Device { .. })
+                && match binding.parameter {
+                    Parameter::Device => matches!(binding.scope, Scope::Device { .. }),
+                    Parameter::CueLevel => matches!(binding.scope, Scope::CueLevel { .. }),
+                    Parameter::Cue => matches!(binding.scope, Scope::Fixed { .. }),
+                    _ => matches!(binding.scope, Scope::Selected | Scope::Fixed { .. }),
+                }
         });
     }
 
@@ -597,6 +637,24 @@ impl Preferences {
         for binding in &mut self.bindings {
             match &mut binding.scope {
                 Scope::Selected => {}
+                Scope::CueLevel {
+                    project,
+                    generation,
+                } => {
+                    if changed_project {
+                        *generation = session
+                            .filter(|session| {
+                                project_path(session)
+                                    .is_some_and(|path| project.as_deref() == Some(path))
+                            })
+                            .map(|session| session.stamp().generation);
+                    } else if let Some(session) = session
+                        && *generation == Some(session.stamp().generation)
+                        && let Some(path) = project_path(session)
+                    {
+                        *project = Some(path.to_owned());
+                    }
+                }
                 Scope::Fixed { id, location } => {
                     if changed_project {
                         *id = session.and_then(|session| location.as_ref()?.resolve(session));
@@ -692,7 +750,15 @@ impl Preferences {
         hosted: Option<&hosted::Surface<'_>>,
     ) -> Result<(), &'static str> {
         let (parameter, scope) = match target {
+            LearnTarget::Session(_) => return Err("Select a launch button in the Session grid."),
             LearnTarget::Selected(parameter) => (parameter, Scope::Selected),
+            LearnTarget::CueLevel => (
+                Parameter::CueLevel,
+                Scope::CueLevel {
+                    project: project_path(session).map(str::to_owned),
+                    generation: Some(session.stamp().generation),
+                },
+            ),
             LearnTarget::Fixed(id, parameter) => {
                 if session.track_index(id).is_none() {
                     return Err("The track is no longer available for MIDI Learn.");
@@ -739,7 +805,8 @@ impl Preferences {
                 && (binding.source() == Some(source)
                     || binding.parameter == parameter
                         && match (&binding.scope, &scope) {
-                            (Scope::Selected, Scope::Selected) => true,
+                            (Scope::Selected, Scope::Selected)
+                            | (Scope::CueLevel { .. }, Scope::CueLevel { .. }) => true,
                             (Scope::Fixed { id: a, .. }, Scope::Fixed { id: b, .. }) => a == b,
                             (Scope::Device { target: a, .. }, Scope::Device { target: b, .. }) => {
                                 a == b
@@ -881,6 +948,7 @@ impl Preferences {
                     self.route(port, control, session, selected, auto_mixer, hosted)?;
                 let normalized = match target {
                     Destination::Track(track, parameter) => current(session, track, parameter)?,
+                    Destination::CueLevel => cue_level(session),
                     Destination::Hosted(_, parameter) => hosted?.normalized(parameter)?,
                     Destination::Device(target) => target.parameter(session)?.normalized(),
                 };
@@ -960,6 +1028,7 @@ impl Binding {
                     Some(Destination::Device(target))
                 }
             }
+            Scope::CueLevel { .. } => Some(Destination::CueLevel),
             _ => Some(Destination::Track(self.track(selected)?, self.parameter)),
         }
     }
@@ -996,6 +1065,11 @@ fn apply(
                 );
             }
         }
+        Destination::CueLevel => {
+            if change.write_continuous {
+                edits.cue_level = Some((cue_level(session), value));
+            }
+        }
         Destination::Track(track, parameter) => {
             let Some(current) = current(session, track, parameter) else {
                 return false;
@@ -1021,6 +1095,7 @@ fn apply(
 
 enum Destination<'a> {
     Track(TrackId, Parameter),
+    CueLevel,
     Device(device::Target),
     Hosted(hosted::Address, &'a ndms_plugins::ParameterInfo),
 }
@@ -1033,12 +1108,25 @@ pub(super) fn current(
     parameter.value(tracks(session).get(session.track_index(track)?)?)
 }
 
+// Nota's MIDI Cue level shares the track/master scaling, while the Cue fader travels to 2.0.
+const MIDI_CUE_LEVEL_MAX: f64 = 1.5;
+
+fn cue_level(session: &ProjectSession) -> f64 {
+    session.document().manifest()["mixer"]["cueVolume"]
+        .as_f64()
+        .unwrap_or(1.0)
+        / MIDI_CUE_LEVEL_MAX
+}
+
 #[derive(Default)]
 pub(super) struct Edits {
     pub tracks: BTreeMap<(TrackId, Parameter), (f64, f64)>,
     pub master: Option<(f64, f64)>,
+    cue_level: Option<(f64, f64)>,
     devices: BTreeMap<(DeviceId, usize), (f64, f64)>,
     pub hosted: BTreeMap<(DeviceId, u32), hosted::Edit>,
+    pub launches: Vec<super::session_launch::Edge>,
+    pub launch_mappings: Vec<Command>,
 }
 
 impl Edits {
@@ -1058,6 +1146,14 @@ impl Edits {
                             value,
                         },
                     ),
+            )
+            .chain(self.launch_mappings)
+            .chain(
+                self.cue_level
+                    .filter(|(old, new)| (old - new).abs() > f64::EPSILON)
+                    .map(|(_, new)| Command::SetCueVolume {
+                        value: new * MIDI_CUE_LEVEL_MAX,
+                    }),
             )
             .chain(
                 self.master

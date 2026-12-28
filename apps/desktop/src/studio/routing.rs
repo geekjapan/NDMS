@@ -107,7 +107,7 @@ pub(super) fn show(
                         ui.push_id(strip.id, |ui| {
                             main_route(ui, session, strip, &strips, &mut input);
                             send_routes(ui, strip, &strips, &mut input);
-                            sidechain_routes(ui, session, strip, &strips, &mut input);
+                            sidechain_routes(ui, session, strip, &mut input);
                         });
                     } else {
                         ui.label(theme::secondary(tr("Select a track to edit its routing.")));
@@ -344,7 +344,6 @@ fn sidechain_routes(
     ui: &mut Ui,
     session: &ProjectSession,
     strip: &Strip<'_>,
-    strips: &[Strip<'_>],
     input: &mut StudioInput,
 ) {
     theme::panel(PANEL, 10, 8).show(ui, |ui| {
@@ -363,51 +362,21 @@ fn sidechain_routes(
                 continue;
             };
             found = true;
-            let raw_source = device["sidechainSource"].as_i64().unwrap_or(-1);
-            let source = track_for_index(session, raw_source);
             let title = label(&device["name"]).unwrap_or(kind);
             ui.push_id(device_id, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let caption = ui.label(format!("{} · {}", slot + 1, title));
-                    let selected =
-                        source.and_then(|source| strips.iter().find(|track| track.id == source));
-                    ComboBox::from_id_salt("sidechain-source")
-                        .width(150.0)
-                        .truncate()
-                        .selected_text(selected.map_or(
-                            if raw_source == -1 {
-                                "Off"
-                            } else {
-                                "Missing source"
-                            },
-                            |track| track.name.as_str(),
-                        ))
-                        .show_ui(ui, |ui| {
-                            let off = raw_source == -1;
-                            if ui.selectable_label(off, "Off").clicked() && !off {
-                                input.commands.push(Command::SetDeviceSidechain {
-                                    device: device_id,
-                                    source: None,
-                                });
-                                ui.close();
-                            }
-                            for track in strips.iter().filter(|track| track.id != strip.id) {
-                                let selected = source == Some(track.id);
-                                if ui.selectable_label(selected, &track.name).clicked() && !selected
-                                {
-                                    input.commands.push(Command::SetDeviceSidechain {
-                                        device: device_id,
-                                        source: Some(track.id),
-                                    });
-                                    ui.close();
-                                }
-                            }
-                        })
-                        .response
-                        .labelled_by(caption.id);
-                    if device["bypassed"].as_bool() == Some(true) {
-                        ui.label(theme::secondary("Bypassed"));
-                    }
+                    input
+                        .commands
+                        .extend(crate::devices_editor::sidechain::effect(
+                            ui,
+                            session,
+                            strip.id,
+                            device_id,
+                            slot,
+                            device,
+                            (caption.id, "Off"),
+                        ));
                 });
             });
         }
@@ -431,7 +400,9 @@ fn cue_routes(
         ui.horizontal_wrapped(|ui| {
             if let Some(strip) = selected {
                 let mut value = strip.data["cue"].as_bool().unwrap_or(false);
-                if ui.checkbox(&mut value, "Cue this track").changed() {
+                let checkbox = ui.checkbox(&mut value, "Cue this track");
+                crate::midi_monitor::cue_learn::menu(&checkbox, Some(strip.id));
+                if checkbox.changed() {
                     input.commands.push(Command::SetCue {
                         track: strip.id,
                         value,

@@ -68,11 +68,17 @@ impl DeviceEditor {
             }
             EditorLocation::Docked => None,
         };
+        let frame = ui.ctx().cumulative_frame_nr();
+        let bounds = ui.clip_rect();
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(egui::Id::new("palette-device-dock"), (frame, bounds));
+        });
         self.refresh(session, track);
         self.show_chain(
             ui,
             session,
             track,
+            language,
             commands,
             Some(DockControls { language, restore }),
         );
@@ -168,6 +174,7 @@ impl DeviceEditor {
             tracks,
             node,
             len: stage_values(node, card.stage).len(),
+            language,
         };
         if !blocked {
             self.refresh_device(session, Some(target.track), Some(target.device));

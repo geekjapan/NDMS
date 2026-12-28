@@ -112,43 +112,18 @@ impl State {
                         }
                     });
 
-                    ui.label("Color");
-                    let saved = node["colorIndex"].as_i64().unwrap_or(-1);
-                    let display = if saved < 0 { index } else { saved as usize };
-                    ComboBox::from_id_salt("browser track color")
-                        .selected_text(if saved < 0 {
-                            "Automatic".into()
-                        } else {
-                            format!("Color {}", saved + 1)
-                        })
-                        .show_ui(ui, |ui| {
-                            if ui.selectable_label(saved < 0, "Automatic").clicked() {
-                                commands.push(Command::SetTrackColor {
-                                    track,
-                                    color_index: -1,
-                                });
-                            }
-                            for (index, label) in [
-                                "Teal", "Blue", "Violet", "Rose", "Peach", "Olive", "Sky", "Green",
-                                "Coral",
-                            ]
-                            .into_iter()
-                            .enumerate()
-                            {
-                                if ui
-                                    .selectable_label(
-                                        display == index && saved >= 0,
-                                        egui::RichText::new(label).color(theme::track_color(index)),
-                                    )
-                                    .clicked()
-                                {
-                                    commands.push(Command::SetTrackColor {
-                                        track,
-                                        color_index: index as i32,
-                                    });
-                                }
-                            }
-                        });
+                    let language = controls
+                        .as_ref()
+                        .map_or(Language::English, |controls| controls.language);
+                    ui.menu_button(language.text("Track color"), |ui| {
+                        let current = node["colorIndex"].as_i64().unwrap_or(-1);
+                        if let Some(color_index) =
+                            theme::track_palette::pick(ui, language, Some(current))
+                        {
+                            commands.push(Command::SetTrackColor { track, color_index });
+                            ui.close();
+                        }
+                    });
 
                     if kind == 0 {
                         audio_input(ui, target, track, index, tracks, &mut commands);

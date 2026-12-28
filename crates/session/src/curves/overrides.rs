@@ -9,8 +9,9 @@ use serde_json::Value;
 
 use super::automation_owner;
 use crate::{
-    Command, DeviceId, DeviceKind, EditPreview, ProjectSession, SessionError, Snapshot, Stamp,
-    TrackId, identity::items,
+    AutomationBreakpoint, AutomationLaneKey, AutomationTarget, BuiltinAutomationEdit, Command,
+    DeviceId, DeviceKind, EditPreview, ProjectSession, SessionError, Snapshot, Stamp, TrackId,
+    identity::items,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -126,6 +127,37 @@ impl ProjectSession {
             std::iter::once(ManualTarget::Tempo),
             |session| session.commit_preview(preview),
         )
+    }
+
+    /// Replace the master Tempo curve in one undo step and hand playback back to the lane.
+    pub fn apply_recorded_tempo(
+        &mut self,
+        expected: Stamp,
+        points: Vec<AutomationBreakpoint>,
+    ) -> Result<Stamp, SessionError> {
+        self.check_stamp(expected)?;
+        let key = AutomationLaneKey(6, -1, -1);
+        let lanes = items(&self.document().manifest()["master"]["automation"]);
+        let mut commands = Vec::new();
+        let index = lanes
+            .iter()
+            .position(|lane| AutomationLaneKey::from_lane(lane) == Some(key))
+            .unwrap_or_else(|| {
+                commands.push(Command::AddAutomationLane {
+                    target: AutomationTarget::Tempo,
+                });
+                lanes.len()
+            });
+        commands.push(Command::EditBuiltinAutomation {
+            track: None,
+            expected: key,
+            action: BuiltinAutomationEdit::Replace { index, points },
+        });
+        let stamp = self.apply(expected, &commands)?;
+        if stamp != expected {
+            self.manual_automation.remove(&ManualTarget::Tempo);
+        }
+        Ok(stamp)
     }
 
     pub fn apply_manual_hosted_state(

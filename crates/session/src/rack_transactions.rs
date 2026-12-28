@@ -8,7 +8,7 @@ mod mapping;
 use ndms_racks::{Payload, RackKind, RackState, grouping::DRUM_BASE, links::LinkOwner};
 use serde::{Deserialize, Serialize};
 
-use crate::{DeviceId, DeviceKind, SessionError, device, edit::Candidate, rack_edit};
+use crate::{DeviceId, DeviceKind, SessionError, TrackId, device, edit::Candidate, rack_edit};
 pub use mapping::{RackMappingCurve, RackMappingTarget, RackMixParameter, rack_mapping_range};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -18,6 +18,13 @@ pub enum RackEdit {
         index: usize,
         value: Option<f64>,
         name: Option<String>,
+    },
+    SetSidechain {
+        chain: usize,
+        slot: usize,
+        source: Option<TrackId>,
+        part: Option<u8>,
+        tap_pre: Option<bool>,
     },
     SetRackGain {
         volume: f64,
@@ -176,6 +183,71 @@ pub(crate) fn apply(
     let changed = match edit {
         RackEdit::SetMacro { index, value, name } => {
             set_macro(rack, *index, *value, name.as_deref())?
+        }
+        RackEdit::SetSidechain {
+            chain,
+            slot,
+            source,
+            part,
+            tap_pre,
+        } => {
+            let leaf = rack
+                .chains
+                .get(*chain)
+                .and_then(|chain| chain.effects.get(*slot))
+                .ok_or(SessionError::InvalidEdit("unknown rack sidechain effect"))?;
+            if !leaf.plugin_id.is_empty()
+                || !DeviceKind::builtin_sidechain_part(leaf.kind, |index| {
+                    leaf.params.get(index).copied()
+                })
+            {
+                return Err(SessionError::InvalidEdit(
+                    "rack child has no audio sidechain",
+                ));
+            }
+            let source = source.map(|id| batch.track_index(id)).transpose()?;
+            if source == Some(position.track) {
+                return Err(SessionError::InvalidEdit(
+                    "sidechain needs a different track",
+                ));
+            }
+            if let Some(part) = part {
+                device::validate_sidechain_part(batch, source, *part)?;
+            }
+            let bus = &mut batch.manifest["tracks"][position.track];
+            let rows = crate::edit::list(bus, "nestedSidechains")?;
+            let mut existing = rows.iter_mut().filter(|row| {
+                row["host"].as_i64().unwrap_or(0) == i64::from(host)
+                    && row["chain"].as_u64().unwrap_or(0) == *chain as u64
+                    && row["slot"].as_u64().unwrap_or(0) == *slot as u64
+            });
+            let row = existing.next();
+            if existing.next().is_some() {
+                return Err(SessionError::InvalidEdit(
+                    "duplicate rack sidechain destination",
+                ));
+            }
+            let next_source = source.map_or(-1, |index| index as i64);
+            let next_part = part.map_or(-1, i64::from);
+            match row {
+                Some(row) => {
+                    let row = crate::edit::object(row, "nested sidechain")?;
+                    row.insert("source".into(), serde_json::json!(next_source));
+                    row.insert("part".into(), serde_json::json!(next_part));
+                    if let Some(pre) = tap_pre {
+                        row.insert("tapPre".into(), serde_json::json!(pre));
+                    }
+                }
+                None if source.is_some() => rows.push(serde_json::json!({
+                    "host": host, "chain": chain, "slot": slot,
+                    "source": next_source, "part": next_part,
+                    "tapPre": tap_pre.unwrap_or_else(|| DeviceKind::builtin_sidechain_tap_pre(leaf.kind)),
+                })),
+                None => {}
+            }
+            device::validate_sidechain_capacity(batch, source)?;
+            batch.validate_audio_routes = true;
+            false
         }
         RackEdit::SetRackGain { volume } => {
             require_audio_signal(rack)?;

@@ -16,6 +16,7 @@ impl Keyboard {
         ctx.enable_accesskit();
         install_offscreen(&ctx, false);
         let mut app = Desktop::empty(None, recent);
+        app.settings.current.show_menu_bar = true;
         app.settings.current.language = Language::English;
         Self {
             ctx,

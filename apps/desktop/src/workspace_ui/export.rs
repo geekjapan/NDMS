@@ -101,7 +101,12 @@ impl ExportForm {
                     .width(208.0)
                     .show_ui(ui, |ui| {
                         for (value, label) in formats {
-                            ui.selectable_value(&mut options.format, value, label);
+                            if ui
+                                .selectable_value(&mut options.format, value, label)
+                                .clicked()
+                            {
+                                ui.close();
+                            }
                         }
                     });
                 ui.end_row();
@@ -120,11 +125,16 @@ impl ExportForm {
                     .width(124.0)
                     .show_ui(ui, |ui| {
                         for &rate in rates {
-                            ui.selectable_value(
-                                &mut options.sample_rate,
-                                rate,
-                                format!("{rate} Hz"),
-                            );
+                            if ui
+                                .selectable_value(
+                                    &mut options.sample_rate,
+                                    rate,
+                                    format!("{rate} Hz"),
+                                )
+                                .clicked()
+                            {
+                                ui.close();
+                            }
                         }
                     });
                 ui.end_row();
@@ -135,11 +145,16 @@ impl ExportForm {
                         .width(124.0)
                         .show_ui(ui, |ui| {
                             for rate in [128, 192, 256, 320] {
-                                ui.selectable_value(
-                                    &mut options.mp3_bitrate_kbps,
-                                    rate,
-                                    format!("{rate} kbps"),
-                                );
+                                if ui
+                                    .selectable_value(
+                                        &mut options.mp3_bitrate_kbps,
+                                        rate,
+                                        format!("{rate} kbps"),
+                                    )
+                                    .clicked()
+                                {
+                                    ui.close();
+                                }
                             }
                         });
                     ui.end_row();

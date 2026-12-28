@@ -15,7 +15,6 @@ pub(super) struct TempoLane {
     range: Option<[f64; 2]>,
     drag: Option<(Stamp, Gesture)>,
     selection: Option<[f64; 2]>,
-    clipboard: Option<(f64, Vec<Point>)>,
 }
 
 use crate::editor::LaneKind;
@@ -354,8 +353,17 @@ impl Arrangement {
                 );
             }
         } else {
-            self.lanes
-                .show(ui, session, None, canvas, scale, &mut output.commands);
+            let grid = self.edit_grid(song);
+            self.lanes.show(
+                ui,
+                session,
+                None,
+                canvas,
+                scale,
+                &grid,
+                self.playhead,
+                &mut output.commands,
+            );
         }
         if let Some(error) = &mapping.error {
             ui.scope_builder(egui::UiBuilder::new().max_rect(canvas.shrink(8.0)), |ui| {
@@ -511,9 +519,23 @@ impl Arrangement {
                 output.seek = Some(lane.scale.beat(pointer.x).max(0.0));
             }
         }
-        if response.has_focus() {
-            let action = ui.input_mut(clipboard_shortcut);
-            commit |= state.edit_selection(&mut preview, action, delete_pressed(ui), paste_beat);
+        if state.drag.is_none() {
+            let mut selection = state.selection;
+            let before = preview.clone();
+            if self.lanes.keyboard_range_edit(
+                ui,
+                response,
+                &mut preview,
+                &mut selection,
+                paste_beat,
+            ) {
+                if TEMPO.sorted_points(&preview, (20., 300.)).is_ok() {
+                    state.selection = selection;
+                    commit = true;
+                } else {
+                    preview = before;
+                }
+            }
         }
         if commit && preview != points {
             preview.sort_by(|a, b| a.beat.total_cmp(&b.beat));
@@ -540,57 +562,6 @@ impl TempoLane {
             || lane_index(session.document().manifest()).is_some(),
             |target| target == LaneKind::Tempo,
         )
-    }
-
-    fn edit_selection(
-        &mut self,
-        points: &mut Vec<Point>,
-        action: Option<ClipClipboardAction>,
-        delete: bool,
-        paste: f64,
-    ) -> bool {
-        if action == Some(ClipClipboardAction::Paste) {
-            if let Some((length, clipboard)) = &self.clipboard {
-                let end = paste + length;
-                points.retain(|point| point.beat <= paste + EPSILON || point.beat > end + EPSILON);
-                let boundary = points
-                    .iter()
-                    .any(|point| (point.beat - paste).abs() <= EPSILON);
-                points.extend(
-                    clipboard
-                        .iter()
-                        .filter(|point| !boundary || point.beat > EPSILON)
-                        .map(|point| Point {
-                            beat: paste + point.beat,
-                            ..*point
-                        }),
-                );
-                self.selection = Some([paste, end]);
-                return true;
-            }
-        } else if let Some([start, end]) = self.selection {
-            let includes =
-                |point: &Point| point.beat >= start - EPSILON && point.beat <= end + EPSILON;
-            if matches!(
-                action,
-                Some(ClipClipboardAction::Copy | ClipClipboardAction::Cut)
-            ) {
-                let contents: Vec<_> = points
-                    .iter()
-                    .filter(|p| includes(p))
-                    .map(|point| Point {
-                        beat: (point.beat - start).max(0.0),
-                        ..*point
-                    })
-                    .collect();
-                self.clipboard = (!contents.is_empty()).then_some((end - start, contents));
-            }
-            if delete || action == Some(ClipClipboardAction::Cut) {
-                points.retain(|point| !includes(point));
-                return true;
-            }
-        }
-        false
     }
 }
 

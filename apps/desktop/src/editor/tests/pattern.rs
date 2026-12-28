@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use ndms_session::PatternRowEdit;
+
 use super::*;
 
 struct PatternUi {
@@ -11,6 +13,7 @@ struct PatternUi {
     frame: u32,
     position: f64,
     width: f32,
+    bundle: Option<tempfile::TempDir>,
 }
 
 impl PatternUi {
@@ -42,6 +45,7 @@ impl PatternUi {
             frame: 0,
             position: 0.0,
             width: 940.0,
+            bundle: None,
         }
     }
 
@@ -77,6 +81,35 @@ impl PatternUi {
         (output, commands)
     }
 
+    fn reopen(&mut self) {
+        let root = tempfile::tempdir().unwrap();
+        let saved =
+            ndms_storage::save_as(self.session.document(), &root.path().join("pattern.nota"))
+                .unwrap();
+        let document = ProjectDocument::open(saved.root()).unwrap();
+        self.editor = Editor {
+            page: Page::Pattern,
+            ..Editor::default()
+        };
+        self.session = ProjectSession::new(document);
+        self.selection.track = self.session.track_id(0).unwrap();
+        self.assets = Assets::load(self.session.document(), &self.ctx);
+        self.bundle = Some(root);
+    }
+
+    fn wait_for_text(&mut self, text: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let (output, commands) = self.draw(Vec::new(), Modifiers::NONE);
+            assert!(commands.is_empty());
+            if labels(&output, text).next().is_some() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "missing {text}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     fn notes(&self) -> &Value {
         &self.session.document().manifest()["tracks"][0]["midiClips"][0]["notes"]
     }
@@ -84,21 +117,8 @@ impl PatternUi {
     fn text(&mut self, text: &str, row: Option<&str>) -> Pos2 {
         let (output, commands) = self.draw(Vec::new(), Modifiers::NONE);
         assert!(commands.is_empty());
-        let points = |text: &str| {
-            output
-                .shapes
-                .iter()
-                .filter_map(move |shape| match &shape.shape {
-                    Shape::Text(item) if item.galley.text() == text => {
-                        Some(item.visual_bounding_rect().center())
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        let row_y = row.map(|row| points(row).first().expect("pitch label").y);
-        points(text)
-            .into_iter()
+        let row_y = row.map(|row| labels(&output, row).next().expect("pitch label").y);
+        labels(&output, text)
             .find(|p| row_y.is_none_or(|y| (p.y - y).abs() < 4.0))
             .unwrap_or_else(|| panic!("missing {text} in row {row:?}"))
     }
@@ -144,6 +164,18 @@ impl PatternUi {
         assert!(!commands.is_empty());
         self.session.apply(self.session.stamp(), commands).unwrap();
     }
+}
+
+fn labels<'a>(output: &'a egui::FullOutput, text: &'a str) -> impl Iterator<Item = Pos2> + 'a {
+    output
+        .shapes
+        .iter()
+        .filter_map(move |shape| match &shape.shape {
+            Shape::Text(item) if item.galley.text() == text => {
+                Some(item.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
 }
 
 #[test]
@@ -525,14 +557,31 @@ fn pattern_scale_folds_without_removing_notes_and_new_rows_follow_the_key() {
         assert_eq!(rows.last().unwrap().pitch, pitch);
         assert!(rows.iter().any(|r| r.pitch == 61));
     }
-    let root = tempfile::tempdir().unwrap();
-    let saved =
-        ndms_storage::save_as(editor.session.document(), &root.path().join("scale.nota")).unwrap();
-    let loaded = ProjectDocument::open(saved.root()).unwrap();
+    let root = editor.text("C", None);
+    assert!(editor.click(root, Modifiers::NONE).is_empty());
+    let d = editor.text("D", None);
+    let commands = editor.click(d, Modifiers::NONE);
+    editor.apply(&commands);
+    let mode = editor.text("Major", None);
+    assert!(editor.click(mode, Modifiers::NONE).is_empty());
+    let mode = editor.text("Natural Minor", None);
+    let commands = editor.click(mode, Modifiers::NONE);
+    editor.apply(&commands);
+    let expected = editor.session.pattern_rows(track).unwrap();
     assert_eq!(
-        loaded.pattern_rows(0),
-        editor.session.pattern_rows(track).unwrap()
+        expected.scale,
+        Some(ndms_session::PatternScale { root: 2, mode: 1 })
     );
+    editor.reopen();
+    assert_eq!(
+        editor.session.pattern_rows(editor.selection.track).unwrap(),
+        expected
+    );
+    editor.text("D", None);
+    editor.text("Natural Minor", None);
+    editor.text("F4", None);
+    let output = editor.draw(vec![], Modifiers::NONE).0;
+    assert_eq!(labels(&output, "C♯4").count(), 0);
     assert_eq!(editor.notes(), &original);
     let scale = editor.text("Scale", None);
     let commands = editor.click(scale, Modifiers::NONE);
@@ -559,8 +608,7 @@ fn pattern_compact_rows_and_rename_are_independent_of_clip_notes() {
     for (name, apply) in [("Cancel", false), ("キック", true)] {
         let label = editor.text("C4", None);
         editor.row_menu(label);
-        let field = editor.text("New name", None);
-        assert!(editor.click(field, Modifiers::NONE).is_empty());
+        editor.text("Row name · C4", None);
         let (_, edits) = editor.draw(vec![Event::Text(name.to_owned())], Modifiers::NONE);
         assert!(edits.is_empty());
         editor.text(name, None);
@@ -580,6 +628,135 @@ fn pattern_compact_rows_and_rename_are_independent_of_clip_notes() {
 }
 
 #[test]
+fn pattern_drum_pads_follow_rack_state_and_restore_names_steps_and_notes_on_open() {
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+
+    let mut editor = PatternUi::new();
+    let mut rack = RackState::empty(RackKind::Drum);
+    let pad = |trigger, name: &str| Chain {
+        trigger,
+        name: name.into(),
+        instrument: Child {
+            kind: 6,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    rack.chains = vec![
+        pad(46, "Hat"),
+        pad(36, "Kick"),
+        pad(-1, "Invalid"),
+        pad(36, "Low"),
+        pad(50, ""),
+    ];
+    let (document, state) = editor
+        .session
+        .document()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"][0]["instrument"] = json!({ "kind": 4, "state": state });
+    editor.session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    editor.selection.track = editor.session.track_id(0).unwrap();
+    let track = editor.selection.track;
+    editor.apply(&[Command::EditPatternRows {
+        track,
+        edit: PatternRowEdit::SetScale(Some(ndms_session::PatternScale { root: 1, mode: 0 })),
+    }]);
+    editor.width = 530.0;
+    editor.wait_for_text("Kick / Low");
+
+    let kick = editor.text("Kick / Low", None);
+    assert!(kick.y < editor.text("Hat", None).y);
+    assert!(editor.text("Hat", None).y < editor.text("Volt", None).y);
+    let output = editor.draw(vec![], Modifiers::NONE).0;
+    for absent in ["Scale", "+ Row", "C4", "Invalid"] {
+        assert_eq!(labels(&output, absent).count(), 0, "{absent}");
+    }
+    assert_eq!(labels(&output, "Kick / Low").count(), 1);
+
+    assert!(editor.pointer(kick, true, Modifiers::NONE).is_empty());
+    assert_eq!(editor.editor.take_pattern_audition(), Some((0, 36)));
+    assert!(editor.pointer(kick, false, Modifiers::NONE).is_empty());
+    assert_eq!(editor.editor.take_pattern_audition(), None);
+    editor.row_menu(kick);
+    editor.text("Row name · C2", None);
+    editor.draw(vec![Event::Text("Bass drum".into())], Modifiers::NONE);
+    let commands = editor.draw(vec![press(Key::Enter)], Modifiers::NONE).1;
+    editor.apply(&commands);
+    let name = editor.text("Bass drum", None);
+    let step_size = editor.text("1/16", Some("Bass drum"));
+    assert!(editor.click(step_size, Modifiers::NONE).is_empty());
+    let triplet = editor.text("1/8T", None);
+    let commands = editor.click(triplet, Modifiers::NONE);
+    editor.apply(&commands);
+    let step = editor.text("02", Some("Bass drum"));
+    assert!((step.y - name.y).abs() < 4.0);
+    let commands = editor.click(step, Modifiers::NONE);
+    editor.apply(&commands);
+    assert_eq!(editor.notes().as_array().unwrap().len(), 4);
+    assert_eq!(editor.notes()[3]["pitch"], 36);
+    assert!((editor.notes()[3]["start"].as_f64().unwrap() - 1.0 / 3.0).abs() < 1e-12);
+
+    let notes = editor.notes().clone();
+    editor.reopen();
+    editor.wait_for_text("Bass drum");
+    editor.text("1/8T", Some("Bass drum"));
+    assert_eq!(editor.notes(), &notes);
+    let row = editor.text("Bass drum", None);
+    editor.row_menu(row);
+    let commands = editor
+        .draw(
+            vec![Event::Text(" ".into()), press(Key::Enter)],
+            Modifiers::NONE,
+        )
+        .1;
+    editor.apply(&commands);
+    editor.text("Kick / Low", None);
+    assert_eq!(editor.notes(), &notes);
+    editor.session.undo(editor.session.stamp()).unwrap();
+    editor.text("Bass drum", None);
+}
+
+#[test]
+fn pattern_row_rename_cancels_on_escape_focus_loss_and_stale_revision() {
+    let mut editor = PatternUi::new();
+    let notes = editor.notes().clone();
+    let key = editor.text("C4", None);
+    assert!(editor.click(key, Modifiers::NONE).is_empty());
+
+    assert!(
+        editor
+            .draw(vec![press(Key::F2)], Modifiers::NONE)
+            .1
+            .is_empty()
+    );
+    for cancel in [press(Key::Escape), Event::WindowFocused(false)] {
+        editor.text("Row name · C4", None);
+        editor.draw(vec![Event::Text("Discard".into())], Modifiers::NONE);
+        assert!(editor.draw(vec![cancel], Modifiers::NONE).1.is_empty());
+        let output = editor.draw(vec![], Modifiers::NONE);
+        assert!(output.1.is_empty());
+        assert_eq!(labels(&output.0, "Discard").count(), 0);
+        assert_eq!(labels(&output.0, "C4").count(), 1);
+        editor.row_menu(key);
+    }
+
+    editor.text("Row name · C4", None);
+    editor.draw(vec![Event::Text("Obsolete".into())], Modifiers::NONE);
+    let track = editor.selection.track;
+    editor.apply(&[Command::EditPatternRows {
+        track,
+        edit: PatternRowEdit::SetScale(Some(ndms_session::PatternScale { root: 0, mode: 0 })),
+    }]);
+    let (output, commands) = editor.draw(vec![press(Key::Enter)], Modifiers::NONE);
+    assert!(commands.is_empty());
+    assert_eq!(labels(&output, "Row name · C4").count(), 0);
+    assert_eq!(labels(&output, "C4").count(), 1);
+    assert_eq!(editor.notes(), &notes);
+}
+
+#[test]
 fn pattern_press_previews_until_release_without_opening_the_row_menu() {
     let mut editor = PatternUi::new();
     let point = editor.text("C4", None);
@@ -587,6 +764,10 @@ fn pattern_press_previews_until_release_without_opening_the_row_menu() {
     assert_eq!(editor.editor.take_pattern_audition(), Some((0, 60)));
     editor.draw(Vec::new(), Modifiers::NONE);
     assert_eq!(editor.editor.take_pattern_audition(), Some((0, 60)));
+    editor.draw(vec![Event::WindowFocused(false)], Modifiers::NONE);
+    assert_eq!(editor.editor.take_pattern_audition(), None);
+    editor.draw(vec![Event::WindowFocused(true)], Modifiers::NONE);
+    assert_eq!(editor.editor.take_pattern_audition(), None);
     assert!(editor.pointer(point, false, Modifiers::NONE).is_empty());
     assert_eq!(editor.editor.take_pattern_audition(), None);
     let (output, commands) = editor.draw(Vec::new(), Modifiers::NONE);

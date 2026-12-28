@@ -36,6 +36,7 @@ impl Harness {
         ctx.set_embed_viewports(true);
         install_offscreen(&ctx, false);
         let mut app = Desktop::empty(None, vec![]);
+        app.settings.current.show_menu_bar = true;
         app.replace(
             ProjectDocument::new()
                 .with_manifest(manifest("First"))

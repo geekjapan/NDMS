@@ -15,6 +15,7 @@ use crate::devices_editor::{
 struct Inspector {
     ctx: Context,
     editor: DeviceEditor,
+    events: Vec<egui::OutputCommand>,
 }
 
 impl Inspector {
@@ -22,6 +23,7 @@ impl Inspector {
         Self {
             ctx: test_context(),
             editor: DeviceEditor::default(),
+            events: Vec::new(),
         }
     }
 
@@ -63,6 +65,7 @@ impl Inspector {
                     self.editor.show(ui, session, Some(track), &mut commands)
                 });
         });
+        self.events = output.platform_output.commands;
         (output.shapes, commands)
     }
 
@@ -93,6 +96,72 @@ fn fixture() -> ProjectSession {
             {"name": "Other track", "type": 0, "devices": [{"builtinKind": 4}, {"builtinKind": 16}]}
         ]
     })).unwrap())
+}
+
+#[test]
+fn f2021_device_header_requests_its_page_without_project_data() {
+    let session = ProjectSession::new(ProjectDocument::new().with_manifest(json!({
+        "formatVersion": 39,
+        "tracks": [{
+            "name": "Synthetic track",
+            "type": 1,
+            "midiEffects": [{"kind": 4}],
+            "instrument": {"kind": 0},
+            "devices": [
+                {"builtinKind": 16},
+                {"builtinKind": -1, "pluginId": "https://invalid.example/hidden", "pluginName": "Synthetic plug-in", "bypassed": true},
+            ],
+        }]
+    })).unwrap());
+    let track = session.track_id(0).unwrap();
+
+    for (device, url) in [
+        (
+            "Velocity",
+            "https://nota-daw.github.io/nota-docs/devices/midi-effects/velocity/",
+        ),
+        (
+            "Synth",
+            "https://nota-daw.github.io/nota-docs/devices/instruments/synth/",
+        ),
+        (
+            "EQ Three",
+            "https://nota-daw.github.io/nota-docs/devices/audio-effects/eq-3/",
+        ),
+        (
+            "Synthetic plug-in",
+            "https://nota-daw.github.io/nota-docs/plugins/",
+        ),
+    ] {
+        let mut ui = Inspector::new();
+        assert!(
+            ui.click(
+                &session,
+                track,
+                device,
+                PointerButton::Secondary,
+                Modifiers::NONE
+            )
+            .is_empty()
+        );
+        assert!(ui.events.is_empty());
+        assert!(
+            ui.click(
+                &session,
+                track,
+                "Documentation",
+                PointerButton::Primary,
+                Modifiers::NONE
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            ui.events,
+            [egui::OutputCommand::OpenUrl(egui::OpenUrl::same_tab(url))]
+        );
+        ui.frame(&session, track, None);
+        assert!(ui.events.is_empty());
+    }
 }
 
 #[test]

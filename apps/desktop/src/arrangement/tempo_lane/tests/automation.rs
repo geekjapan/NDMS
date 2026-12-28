@@ -233,7 +233,7 @@ fn f1006_lane_keys_persist_effective_visibility_and_toolbar_clears_exceptions() 
     assert_eq!(restored.saved_lanes(&w.song), Some(vec![-1, 0]));
 }
 
-fn select_parameter(ui: &mut Harness, lane: &str, path: &[&str]) {
+fn open_picker(ui: &mut Harness, lane: &str) {
     use egui::accesskit::Role;
 
     let frame = ui.frame(vec![], Modifiers::NONE);
@@ -262,6 +262,12 @@ fn select_parameter(ui: &mut Harness, lane: &str, path: &[&str]) {
         ),
         PointerButton::Primary,
     );
+}
+
+fn select_parameter(ui: &mut Harness, lane: &str, path: &[&str]) {
+    use egui::accesskit::Role;
+
+    open_picker(ui, lane);
     for label in path {
         let out = ui.frame(vec![], Modifiers::NONE);
         let tree = out.platform_output.accesskit_update.as_ref().unwrap();
@@ -381,4 +387,179 @@ fn f1006_track_lane_toggle_preserves_implicit_master_tempo_on_reopen() {
         rect(&reopened_frame, "Keys automation · Pan");
         rect(&reopened_frame, "Master tempo automation lane");
     }
+}
+
+#[test]
+fn f1018_picker_pins_only_the_automated_device_parameter_for_each_channel() {
+    let manifest = json!({
+        "formatVersion": 39,
+        "transport": {"bpm":120.0},
+        "tracks": [
+            {"type":2,"name":"Echo","devices":[{"builtinKind":4},{"builtinKind":4}],
+             "automation":[{"target":2,"deviceIndex":1,"paramIndex":0,
+                            "points":[{"beat":2.0,"value":6.0}]}]},
+            {"type":2,"name":"Room","devices":[{"builtinKind":4},{"builtinKind":4}],
+             "automation":[{"target":2,"deviceIndex":1,"paramIndex":0,"points":[]}]}
+        ],
+        "master": {"devices":[{"builtinKind":4},{"builtinKind":4}],
+                   "automation":[{"target":2,"deviceIndex":0,"paramIndex":0,
+                                  "points":[{"beat":2.0,"value":-6.0}]}]},
+        "masterVolumeAutomation":[{"beat":0.0,"value":1.0}]
+    });
+    let mut ui = Harness::new(ProjectDocument::new().with_manifest(manifest).unwrap());
+    ui.app.dispatch(Action::ToggleAutomationMode, &ui.ctx);
+    ui.frame(vec![], Modifiers::NONE);
+
+    open_picker(&mut ui, "Echo automation · Gain");
+    let frame = ui.frame(vec![], Modifiers::NONE);
+    let pin = rect(&frame, "• Audio FX 2 · Gain");
+    assert!(pin.bottom() <= rect(&frame, "Volume").top());
+    ui.click(pin.center(), PointerButton::Primary);
+
+    open_picker(&mut ui, "Room automation · Volume");
+    let frame = ui.frame(vec![], Modifiers::NONE);
+    assert!(
+        !frame
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("• Audio FX 2 · Gain"))
+    );
+    ui.frame(
+        vec![key(egui::Key::Escape, Modifiers::NONE)],
+        Modifiers::NONE,
+    );
+
+    open_picker(&mut ui, "Master automation · Volume");
+    let frame = ui.frame(vec![], Modifiers::NONE);
+    let pin = rect(&frame, "• Audio FX 1 · Gain");
+    assert!(rect(&frame, "• Volume").bottom() <= pin.top());
+    assert!(pin.bottom() <= rect(&frame, "Pan").top());
+    ui.click(pin.center(), PointerButton::Primary);
+    let lane = rect(
+        &ui.frame(vec![], Modifiers::NONE),
+        "Master automation · Gain",
+    );
+    ui.double_click(at(lane, 3., 0.5));
+    let master = &ui.session().document().manifest()["master"]["automation"];
+    assert_eq!(master[0]["deviceIndex"], 0);
+    assert_eq!(master[0]["paramIndex"], 0);
+    assert_eq!(master[0]["points"][1]["beat"], 3.0);
+    assert_eq!(master.as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn f1020_arrangement_duplicate_chains_and_paste_preserves_the_seam_and_undo() {
+    let manifest = json!({
+        "formatVersion":39,
+        "transport":{"bpm":120.0},
+        "tracks":[{"type":2,"name":"Echo","automation":[{"target":1,"points":[
+            {"beat":1.0,"value":-0.5,"curve":0.4},
+            {"beat":2.0,"value":0.1,"curve":-0.25},
+            {"beat":3.0,"value":0.4,"curve":0.2},
+            {"beat":4.5,"value":0.2,"curve":0.0},
+            {"beat":5.0,"value":0.6,"curve":0.0},
+            {"beat":12.0,"value":0.9,"curve":0.0}
+        ]}]}]
+    });
+    let mut ui = Harness::new(ProjectDocument::new().with_manifest(manifest).unwrap());
+    ui.app.dispatch(Action::ToggleAutomationMode, &ui.ctx);
+    ui.frame(vec![], Modifiers::NONE);
+    let lane = rect(&ui.frame(vec![], Modifiers::NONE), "Echo automation · Pan");
+    let original = points(&ui).to_vec();
+    ui.drag(at(lane, 1., -0.75), at(lane, 3., -0.75), Modifiers::SHIFT);
+    ui.frame(vec![Event::Copy], Modifiers::NONE);
+
+    let mac = Modifiers {
+        mac_cmd: true,
+        ..Modifiers::COMMAND
+    };
+    ui.frame(vec![key(egui::Key::D, mac)], mac);
+    let duplicated = points(&ui).to_vec();
+    assert_eq!(
+        duplicated,
+        vec![
+            original[0].clone(),
+            original[1].clone(),
+            original[2].clone(),
+            json!({"beat":4.0,"value":0.1,"curve":-0.25}),
+            json!({"beat":5.0,"value":0.4,"curve":0.2}),
+            original[5].clone()
+        ]
+    );
+
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Modifiers::COMMAND
+    };
+    ui.frame(vec![key(egui::Key::D, ctrl)], ctrl);
+    assert_eq!(
+        points(&ui)[5],
+        json!({"beat":6.0,"value":0.1,"curve":-0.25})
+    );
+    assert_eq!(points(&ui)[6], json!({"beat":7.0,"value":0.4,"curve":0.2}));
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(points(&ui), duplicated);
+
+    let ruler = rect(&ui.frame(vec![], Modifiers::NONE), "Seek using time ruler");
+    ui.click(
+        pos2(ruler.left() + 5.0 * 48.0, ruler.center().y),
+        PointerButton::Primary,
+    );
+    ui.frame(vec![Event::Paste(String::new())], Modifiers::NONE);
+    assert_eq!(points(&ui)[4], duplicated[4]);
+    assert_eq!(
+        points(&ui)[5],
+        json!({"beat":6.0,"value":0.1,"curve":-0.25})
+    );
+    assert_eq!(points(&ui)[6], json!({"beat":7.0,"value":0.4,"curve":0.2}));
+    assert_eq!(points(&ui)[7], original[5]);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(points(&ui), duplicated);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(points(&ui), original);
+}
+
+#[test]
+fn f1020_tempo_duplicate_keeps_a_step_and_its_boundary_curve() {
+    let manifest = json!({
+        "formatVersion":39,
+        "transport":{"bpm":120.0},
+        "tracks":[],
+        "master":{"automation":[{"target":6,"points":[
+            {"beat":1.0,"value":120.0,"curve":0.0},
+            {"beat":2.0,"value":120.0,"curve":0.0},
+            {"beat":2.0,"value":150.0,"curve":-0.3},
+            {"beat":3.0,"value":170.0,"curve":0.4}
+        ]}]}
+    });
+    let mut ui = Harness::new(ProjectDocument::new().with_manifest(manifest).unwrap());
+    ui.frame(vec![], Modifiers::NONE);
+    let canvas = ui.canvas();
+    let original = ui.tempo_points().to_vec();
+    ui.drag(
+        position(&ui, canvas, 1., 100.),
+        position(&ui, canvas, 3., 100.),
+        Modifiers::SHIFT,
+    );
+    ui.frame(
+        vec![key(egui::Key::D, Modifiers::COMMAND)],
+        Modifiers::COMMAND,
+    );
+    assert_eq!(&ui.tempo_points()[..4], original);
+    assert_eq!(
+        ui.tempo_points()[4..],
+        [
+            json!({"beat":4.0,"value":120.0,"curve":0.0}),
+            json!({"beat":4.0,"value":150.0,"curve":-0.3}),
+            json!({"beat":5.0,"value":170.0,"curve":0.4})
+        ]
+    );
+    let map = ui.session().playback_tempo().unwrap();
+    assert!((map.bpm_before(4.0) - 120.0).abs() < 0.1);
+    assert!((map.bpm_at(4.0) - 150.0).abs() < 0.1);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.tempo_points(), original);
 }

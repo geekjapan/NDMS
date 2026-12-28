@@ -10,12 +10,15 @@ use ndms_io::{
     },
     midi_host_delta_frames,
 };
-use ndms_session::{ProjectSession, TrackId};
+use ndms_session::{LaunchMapping, LaunchSource, ProjectSession, TrackId};
 use serde::{Deserialize, Serialize};
+
+use crate::playback::MappedSource;
 
 use super::{
     GamepadActivity, hosted,
     mapping::{Binding, Edits, LearnTarget, Preferences, ValueChange},
+    session_launch,
 };
 
 const AXIS_LEARN_THRESHOLD: i32 = 24;
@@ -29,6 +32,13 @@ pub(super) enum PadControl {
 }
 
 impl PadControl {
+    fn launch_source(self) -> LaunchSource {
+        LaunchSource::Gamepad(match self {
+            Self::Button(id) => id,
+            Self::Axis(index) => -2000 - i32::from(index),
+        })
+    }
+
     pub fn is_valid(self) -> bool {
         match self {
             Self::Button(button) => BUTTON_IDS.contains(&button),
@@ -126,6 +136,17 @@ struct AxisMove {
     change: ValueChange,
 }
 
+pub(super) fn source_label(source: LaunchSource) -> String {
+    match source {
+        LaunchSource::Gamepad(id @ -2005..=-2000) => {
+            format!("Gamepad · {}", PadControl::Axis((-2000 - id) as u8).label())
+        }
+        LaunchSource::Gamepad(id) => format!("Gamepad · {}", PadControl::Button(id).label()),
+        LaunchSource::Note { channel, number } => format!("Note {number} · Ch {}", channel + 1),
+        LaunchSource::Cc { channel, number } => format!("CC {number} · Ch {}", channel + 1),
+    }
+}
+
 struct Hold {
     pads: BTreeSet<PadId>,
     binding: Binding,
@@ -138,6 +159,8 @@ pub(super) struct State {
     holds: BTreeMap<PadControl, Hold>,
     generation: Option<u64>,
     receiving: bool,
+    launch_receiving: bool,
+    launch_holds: session_launch::Holds<(PadId, PadControl)>,
 }
 
 impl State {
@@ -147,6 +170,10 @@ impl State {
 
     pub fn has_input_state(&self) -> bool {
         self.connected() || !self.holds.is_empty()
+    }
+
+    pub fn launch_active(&self, id: PadId) -> bool {
+        self.launch_receiving && self.axes.contains_key(&id)
     }
 
     pub fn start_learning(&mut self) {
@@ -163,12 +190,15 @@ impl State {
         &mut self,
         poll: &Poll,
         routing: Routing<'_>,
+        launch: Option<session_launch::Routing<'_>>,
         mut learner: Learner<'_>,
         activity: &mut GamepadActivity,
     ) -> Edits {
         let generation = routing.session.map(|session| session.stamp().generation);
         if self.generation != generation {
             self.holds.clear();
+            self.launch_holds.clear();
+            self.launch_receiving = false;
             self.axes.clear();
             self.receiving = false;
             self.generation = generation;
@@ -176,6 +206,11 @@ impl State {
         let receiving = routing.receiving && routing.editing && !poll.overrun;
         let was_receiving = std::mem::replace(&mut self.receiving, receiving);
         let receiving = receiving && was_receiving;
+        let launch_enabled = routing.receiving
+            && !poll.overrun
+            && launch.is_some_and(|launch| launch.editing || launch.recording.is_some());
+        let launch_receiving =
+            std::mem::replace(&mut self.launch_receiving, launch_enabled) && launch_enabled;
         let attached = |id| poll.devices.iter().any(|pad| pad.id == id);
         if poll.overrun {
             self.axes.clear();
@@ -200,6 +235,13 @@ impl State {
         let Some(session) = routing.session else {
             return edits;
         };
+        if let Some(launch) = launch {
+            self.launch_holds.release(
+                launch,
+                |(pad, _), _| !launch_receiving || !attached(pad),
+                &mut edits.launches,
+            );
+        }
         for hold in self.holds.values_mut() {
             hold.pads.retain(|&id| attached(id) && receiving);
         }
@@ -219,7 +261,21 @@ impl State {
                 continue;
             };
             let control = PadControl::Button(edge.button);
+            let source = MappedSource::Gamepad(edge.pad);
             if !edge.pressed {
+                if launch_receiving
+                    && attached(edge.pad)
+                    && let Some(launch) = launch
+                {
+                    self.launch_holds.edge(
+                        launch,
+                        ((edge.pad, control), source, control.launch_source()),
+                        (true, false),
+                        u16::MAX,
+                        false,
+                        &mut edits.launches,
+                    );
+                }
                 if receiving
                     && let Some(hold) = self.holds.get_mut(&control)
                     && hold.pads.remove(&edge.pad)
@@ -239,7 +295,26 @@ impl State {
             let live = receiving && !initial;
             let captured = live
                 && edge.host_time >= learner.since
-                && learner.bind(control, session, routing.surface);
+                && learner.bind(control, session, routing.surface, &mut edits);
+            if let Some(launch) = launch.filter(|_| launch_receiving && !initial)
+                && self.launch_holds.edge(
+                    launch,
+                    ((edge.pad, control), source, control.launch_source()),
+                    (false, true),
+                    u16::MAX,
+                    captured,
+                    &mut edits.launches,
+                )
+                && let Some((target, _)) = launch
+                    .mappings
+                    .iter()
+                    .find(|(_, mapping)| mapping.source == control.launch_source())
+            {
+                activity.buttons.insert(
+                    (edge.pad, edge.button),
+                    session_launch::label(session, *target),
+                );
+            }
             if let Some(binding) = learner.preferences.gamepad_binding(control, session) {
                 activity
                     .buttons
@@ -262,12 +337,43 @@ impl State {
                     .filter(|axis| axis.deliberate)
                     .max_by_key(|axis| axis.distance)
             })
-            .filter(|axis| learner.bind(axis.control, session, routing.surface));
+            .filter(|axis| learner.bind(axis.control, session, routing.surface, &mut edits));
         for axis in &axes {
+            let captured = learned_axis
+                .is_some_and(|learned| learned.pad == axis.pad && learned.control == axis.control);
+            if let Some(launch) = launch.filter(|_| launch_receiving)
+                && let Some(edges) = axis.change.edges
+                && self.launch_holds.edge(
+                    launch,
+                    (
+                        (axis.pad, axis.control),
+                        MappedSource::Gamepad(axis.pad),
+                        axis.control.launch_source(),
+                    ),
+                    edges,
+                    u16::MAX,
+                    captured,
+                    &mut edits.launches,
+                )
+                && (captured || axis.from_rest)
+                && let Some((target, _)) = launch
+                    .mappings
+                    .iter()
+                    .find(|(_, mapping)| mapping.source == axis.control.launch_source())
+            {
+                activity
+                    .axes
+                    .insert(axis.pad, session_launch::label(session, *target));
+            }
+            if captured
+                && let Some(ndms_session::Command::SetSessionLaunchMapping { target, .. }) =
+                    edits.launch_mappings.last()
+            {
+                activity
+                    .axes
+                    .insert(axis.pad, session_launch::label(session, *target));
+            }
             if let Some(binding) = learner.preferences.gamepad_binding(axis.control, session) {
-                let captured = learned_axis.is_some_and(|learned| {
-                    learned.pad == axis.pad && learned.control == axis.control
-                });
                 if receiving && !captured {
                     binding.apply(
                         session,
@@ -308,6 +414,7 @@ impl State {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Routing<'a> {
     pub session: Option<&'a ProjectSession>,
     pub selected: Option<TrackId>,
@@ -353,14 +460,23 @@ impl Learner<'_> {
         control: PadControl,
         session: &ProjectSession,
         surface: Option<&hosted::Surface<'_>>,
+        edits: &mut Edits,
     ) -> bool {
         let Some(target) = self.pending.take() else {
             return false;
         };
-        *self.error = self
-            .preferences
-            .bind_gamepad(control, target, session, surface)
-            .err();
+        let result = match target {
+            LearnTarget::Session(learn) => session_launch::learn_command(
+                learn,
+                LaunchMapping::new(control.launch_source()),
+                session,
+            )
+            .map(|command| edits.launch_mappings.push(command)),
+            _ => self
+                .preferences
+                .bind_gamepad(control, target, session, surface),
+        };
+        *self.error = result.err();
         true
     }
 }

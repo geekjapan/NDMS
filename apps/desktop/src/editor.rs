@@ -9,6 +9,7 @@ mod fold;
 mod lanes;
 mod pattern;
 mod pitch_expression;
+mod scale;
 mod side_panel;
 mod tools;
 pub(crate) mod warp;
@@ -89,7 +90,7 @@ pub(crate) struct Editor {
     follow_origin: Option<f64>,
     pub(crate) grid_settings: GridSettings,
     pub(crate) grid_available: bool,
-    scale_highlight: bool,
+    scale: scale::Scale,
     articulation_colours: bool,
     articulation_menu_stamp: Option<Stamp>,
     pattern: pattern::Pattern,
@@ -253,6 +254,8 @@ impl Editor {
     }
 
     pub(crate) fn cancel_gestures(&mut self) {
+        self.pattern.cancel();
+        self.pitch_expression.lilt.cancel();
         self.note_press = None;
         self.drag = None;
         self.multi_clip.cancel_drag();
@@ -796,6 +799,18 @@ impl Editor {
         {
             GridTarget::Clip.activate(ui.ctx());
         }
+        if self.page == Page::Clip && midi && track_mode == self.clip_panel.track_mode {
+            let accept = commands.is_empty() && self.drag.is_none() && !self.tools.active();
+            if let Some(command) =
+                self.pitch_expression
+                    .lilt
+                    .poll(target, &self.selected_notes, accept)
+            {
+                commands.push(command);
+            }
+        } else {
+            self.pitch_expression.lilt.cancel();
+        }
         commands
     }
 
@@ -925,8 +940,8 @@ impl Editor {
                 "Open MPE & CC to edit this loop’s source controllers.",
             ));
         }
-        let compact_tools =
-            show_lanes && ui.available_width() < 700.0 && ui.available_height() < 350.0;
+        let short = ui.available_width() < 700.0 && ui.available_height() < 350.0;
+        let compact_tools = show_lanes && short;
         let mut toolbar = |ui: &mut Ui, editor: &mut Self, out: &mut Vec<Command>| {
             if ui.button("Octave −").clicked() {
                 editor.high = editor.high.saturating_sub(12);
@@ -950,8 +965,7 @@ impl Editor {
                 true,
             );
             ui.add_enabled_ui(!editor.dragging_notes(), |ui| {
-                ui.toggle_value(&mut editor.scale_highlight, "C major")
-                    .on_hover_text("Highlight the notes of C major");
+                editor.scale.controls(ui);
                 ui.toggle_value(&mut requested_fold, "Fold").on_hover_text(
                     "Show scale pitches or drum pads and keep every pitch used in the clip",
                 );
@@ -1019,7 +1033,13 @@ impl Editor {
                 }
             });
         } else {
-            ui.horizontal_wrapped(|ui| toolbar(ui, self, out));
+            if short && clips.strip_height() > 0.0 {
+                egui::ScrollArea::horizontal()
+                    .id_salt("roll-toolbar")
+                    .show(ui, |ui| ui.horizontal(|ui| toolbar(ui, self, out)));
+            } else {
+                ui.horizontal_wrapped(|ui| toolbar(ui, self, out));
+            }
             palette(ui, self);
         }
         let fold_shortcut = !self.dragging_notes()
@@ -1054,7 +1074,7 @@ impl Editor {
         };
         let pitches = PitchRows::new(
             folded,
-            self.scale_highlight,
+            self.scale,
             row_notes,
             pads.as_deref().map(Vec::as_slice),
         );
@@ -1298,6 +1318,7 @@ impl Editor {
             let pitch = pitches.pitch(top + row);
             let top = grid.y(pitch);
             let black = black_key(pitch);
+            let in_scale = self.scale.enabled && self.scale.contains(i32::from(pitch));
             let pad = pad_rows.and_then(|pads| pads.iter().find(|(note, _)| *note == pitch));
             let key =
                 Rect::from_min_size(pos2(area.left(), top), vec2(gutter - 1.0, PITCH_ROW - 1.0));
@@ -1314,7 +1335,7 @@ impl Editor {
                 || pitches.compact
                 || pitch.is_multiple_of(12)
                 || self.label_all_notes
-                || self.scale_highlight && !black
+                || in_scale
             {
                 let name = pad
                     .filter(|(_, name)| !name.is_empty())
@@ -1327,10 +1348,10 @@ impl Editor {
                     if held { BASE } else { MUTED },
                 );
             }
-            let tone = if black {
-                WELL
-            } else if self.scale_highlight {
+            let tone = if in_scale {
                 PANEL
+            } else if black {
+                WELL
             } else {
                 CANVAS
             };
@@ -1882,7 +1903,8 @@ impl Editor {
                     if !octave && !roll_arrow(ui, Modifiers::NONE, key) {
                         continue;
                     }
-                    let chromatic = octave.then(|| PitchRows::new(false, false, &[], None));
+                    let chromatic =
+                        octave.then(|| PitchRows::new(false, scale::Scale::default(), &[], None));
                     let map = chromatic.as_ref().unwrap_or(&pitches);
                     let members = self.selected_note_indices(ids);
                     let shift =
@@ -2125,18 +2147,8 @@ impl Editor {
                         });
                 }
                 ui.add_enabled_ui(self.drag.is_none() && !self.tools.active(), |ui| {
-                    if self.multi_clip.scope.len() > 1 {
-                        let ids = target.session.note_ids(target.id).unwrap_or_default();
-                        let active = self
-                            .selected_note_indices(ids)
-                            .into_iter()
-                            .map(|(note, _)| note)
-                            .collect();
-                        self.pitch_expression.show(ui, target, &active, out);
-                    } else {
-                        self.pitch_expression
-                            .show(ui, target, &self.selected_notes, out);
-                    }
+                    self.pitch_expression
+                        .show(ui, target, &self.selected_notes, out);
                 });
             })
         });
@@ -2220,8 +2232,7 @@ impl Editor {
                     }
                 }
                 Section::Scale => {
-                    ui.toggle_value(&mut self.scale_highlight, "C major")
-                        .on_hover_text("Highlight the notes of C major");
+                    ui.horizontal_wrapped(|ui| self.scale.controls(ui));
                     let folded = target.track_data["pianoFold"].as_bool().unwrap_or(false);
                     let mut requested = folded;
                     if ui

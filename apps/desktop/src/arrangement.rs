@@ -994,6 +994,7 @@ impl Arrangement {
         );
         let (_, footer_canvas) = columns.split(footer);
         self.lanes.begin(session);
+        self.lanes.set_paste_ruler(ui.id().with("time-ruler"));
         let tempo_response = (self.master_lane_visible(session) && self.tempo_lane.showing_tempo(session)).then(|| {
             let response = ui.interact(footer_canvas, ui.id().with("master-tempo-lane"), Sense::click_and_drag())
                 .on_hover_text("Double-click to add or remove a point. Alt-drag to bend a curve. Shift-drag to select. Ctrl-drag a beat or bar to map time. Ctrl+Left/Right maps the boundary at the playhead.");
@@ -1208,6 +1209,7 @@ impl Arrangement {
                             ui,
                             session,
                             track,
+                            song,
                             lane,
                             scale,
                             canonical_scale,

@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Scale choices follow Nota ea4778c2 MidiScales.cs, Copyright (c) 2026 Nota DAW Team and contributors.
+
+use eframe::egui::{Popup, PopupCloseBehavior, Ui};
+use ndms_midi_effects::SCALE_MASKS;
+
+use super::NOTES;
+
+pub(super) const MODES: [&str; 10] = [
+    "Major",
+    "Natural Minor",
+    "Harmonic Minor",
+    "Dorian",
+    "Phrygian",
+    "Lydian",
+    "Mixolydian",
+    "Pentatonic Major",
+    "Pentatonic Minor",
+    "Chromatic",
+];
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct Scale {
+    pub(super) enabled: bool,
+    pub(super) root: usize,
+    mode: usize,
+}
+
+impl Scale {
+    pub(super) fn controls(&mut self, ui: &mut Ui) {
+        ui.toggle_value(
+            &mut self.enabled,
+            format!("{} {}", NOTES[self.root], MODES[self.mode].to_lowercase()),
+        )
+        .on_hover_text("Highlight pitches in the selected scale");
+        let button = ui.button("Set Scale");
+        Popup::menu(&button)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .width(260.0)
+            .show(|ui| {
+                ui.label("Key");
+                ui.horizontal_wrapped(|ui| {
+                    for (root, key) in NOTES.into_iter().enumerate() {
+                        self.enabled |= ui.selectable_value(&mut self.root, root, key).clicked();
+                    }
+                });
+                ui.label("Mode");
+                ui.horizontal_wrapped(|ui| {
+                    for (mode, name) in MODES.into_iter().enumerate() {
+                        self.enabled |= ui.selectable_value(&mut self.mode, mode, name).clicked();
+                    }
+                });
+            });
+    }
+
+    pub(super) fn mask(self) -> u16 {
+        if self.enabled {
+            SCALE_MASKS[self.mode]
+        } else {
+            0xfff
+        }
+    }
+
+    pub(super) fn contains(self, pitch: i32) -> bool {
+        let relative = (pitch - self.root as i32).rem_euclid(12);
+        self.mask() & (1 << relative) != 0
+    }
+}

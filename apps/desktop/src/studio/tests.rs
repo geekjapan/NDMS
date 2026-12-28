@@ -990,3 +990,51 @@ fn localized_session_stop_all_keeps_the_same_control_and_playback_action() {
             .any(|(_, node)| node.value() == Some("Synthetic audio graph error"))
     );
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[test]
+fn session_launch_learn_clicks_arm_a_target_without_launching_it() {
+    use crate::midi_monitor::session_launch::{prepare, take_pick};
+    use ndms_session::LaunchTarget;
+
+    let session = session();
+    let track = session.track_id(0).unwrap();
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    ctx.enable_accesskit();
+    prepare(&ctx, true);
+    let mut panel = StudioState::default();
+    let runtime = StudioRuntime {
+        launch: Err("No playback graph".into()),
+        session_recording: false,
+        connectable: false,
+    };
+    let mut show = |ui: &mut egui::Ui| panel.show_session(ui, &session, &runtime, TRACK_MENU);
+    let (_, tree) = frame(&ctx, vec![], &mut show);
+    for (name, target) in [
+        ("MIDI Learn · Launch · Intro", LaunchTarget::Scene(0)),
+        (
+            "MIDI Learn · Launch · Bass · Scene 3",
+            LaunchTarget::Slot { track, scene: 2 },
+        ),
+        (
+            "MIDI Learn · Launch · Bass · Scene 2",
+            LaunchTarget::Slot { track, scene: 1 },
+        ),
+        (
+            "MIDI Learn · Launch · Audio · Scene 1",
+            LaunchTarget::Slot {
+                track: session.track_id(1).unwrap(),
+                scene: 0,
+            },
+        ),
+    ] {
+        let (button, _) = control(&tree, name);
+        let (clicked, _) = frame(&ctx, activate(button), &mut show);
+        assert!(clicked.playback.is_none());
+        assert!(clicked.record_slot.is_none());
+        let pick = take_pick(&ctx).unwrap();
+        assert_eq!(pick.stamp, session.stamp());
+        assert_eq!(pick.target, target);
+    }
+}

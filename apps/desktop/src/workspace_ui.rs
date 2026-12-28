@@ -13,11 +13,13 @@ use crate::song::ClipContent;
 use crate::theme::*;
 use crate::{Action, Desktop, Inspector, Modal, Transition, View, Workspace, files, mixer};
 
+pub(super) mod app_menu;
 #[cfg(test)]
 mod clip_maximized_tests;
 mod detached_keys;
 mod detail;
 pub(crate) mod dock;
+pub(crate) mod documentation;
 mod export;
 pub(crate) use export::ExportForm;
 pub(crate) mod help;
@@ -324,6 +326,7 @@ impl Desktop {
             actions.push(Action::DeviceWindow);
         }
         self.show_palette(ctx, actions);
+        self.show_palette_undo(ctx, actions);
         self.dialog(ctx, actions);
     }
 
@@ -442,8 +445,6 @@ impl Desktop {
     }
 
     fn top(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
-        let mut open_settings = false;
-        let grid_target = self.grid_target(ctx);
         let language = self.settings.preview().language;
         let tr = |s: &'static str| language.text(s);
         egui::TopBottomPanel::top("project-bar")
@@ -461,265 +462,14 @@ impl Desktop {
                     ui.add_space(6.0);
                     ui.separator();
                     ui.add_space(3.0);
-                    let before = actions.len();
-                    let file = ui.menu_button(tr("File"), |ui| self.file_menu(ui, actions));
-                    if file.inner.is_some()
-                        && ctx.input(|input| {
-                            input.key_pressed(Key::Escape)
-                                || (actions.len() != before
-                                    && (input.key_pressed(Key::Enter)
-                                        || input.key_pressed(Key::Space)))
-                        })
-                    {
-                        file.response.request_focus();
-                    }
-                    project_focus(ui, file.response);
-                    ui.menu_button(tr("View"), |ui| {
-                        if let Some(workspace) = self.workspace.as_ref().filter(|_| !self.show_welcome) {
-                            let mut following = workspace.arrangement.follow;
-                            let suspended = workspace.arrangement.follow_suspended();
-                            let label = if suspended { "Follow paused" } else { "Follow" };
-                            if ui.checkbox(&mut following, tr(label)).changed() {
-                                actions.push(Action::ToggleFollowPlayhead);
-                                ui.close();
-                            }
-                        }
-                        menu(
-                            ui,
-                            tr("Show playhead"),
-                            &self.settings.current.label(ctx, Shortcut::ShowPlayhead),
-                            self.arrangement_visible() && self.workspace.is_some(),
-                            Action::ShowPlayhead,
-                            actions,
-                        );
-                        menu(
-                            ui,
-                            tr("Toggle full screen"),
-                            &self.settings.current.label(ctx, Shortcut::Fullscreen),
-                            self.can_toggle_fullscreen(ctx),
-                            Action::ToggleFullscreen,
-                            actions,
-                        );
-                        let mut maximized = self.clip_maximized;
-                        if ui
-                            .add_enabled(
-                                self.can_toggle_clip_maximized(ctx),
-                                egui::Checkbox::new(&mut maximized, tr("Clip editor fills the window")),
-                            )
-                            .on_hover_text(self.settings.current.label(ctx, Shortcut::MaximizeClip))
-                            .changed()
-                        {
-                            actions.push(Action::ToggleClipMaximized);
-                            ui.close();
-                        }
-                        ui.add_enabled_ui(self.workspace.is_some() && !self.show_welcome, |ui| {
-                            let mut visible = self.detail_docked();
-                            if ui.checkbox(&mut visible, tr("Detail panel")).changed() {
-                                if visible {
-                                    self.show_selection_detail(crate::arrangement::SelectionDetail::Open, ctx);
-                                    if !self.editor_visible && !self.devices_detail_visible {
-                                        self.show_devices_detail();
-                                    }
-                                } else {
-                                    self.close_detail_dock(ctx);
-                                }
-                                ui.close();
-                            }
-                            if ui.button(tr("Show devices")).clicked() {
-                                self.show_devices_detail();
-                                ctx.request_repaint();
-                                ui.close();
-                            }
-                            if ui.checkbox(
-                                &mut self.settings.current.arrangement_show_meter_track,
-                                tr("Time signature track"),
-                            ).changed() {
-                                ui.close();
-                            }
-                        });
-                        if !self.show_welcome
-                            && let Some(workspace) = &self.workspace
-                            && ui.button(tr("Articulation maps…")).clicked()
-                        {
-                            self.articulation.open(&workspace.session, workspace.selected_track());
-                            ui.close();
-                        }
-                    });
-                    ui.menu_button(tr("Tools"), |ui| {
-                        menu(
-                            ui,
-                            tr("Command palette…"),
-                            &crate::palette::shortcut_label(ctx),
-                            self.palette_available(),
-                            Action::TogglePalette,
-                            actions,
-                        );
-                        if ui.button(tr("Settings…")).clicked() {
-                            open_settings = true;
-                            ui.close();
-                        }
-                        ui.separator();
-                        ui.add_enabled_ui(self.workspace.is_some() && !self.show_welcome, |ui| {
-                            let mut visible = self.browser_visible && !self.clip_maximized;
-                            let response = ui.checkbox(&mut visible, tr("Sample browser"));
-                            if response.changed() {
-                                self.browser_visible = visible;
-                                self.clip_maximized = false;
-                            }
-                            response
-                        });
-                        if ui.button(tr("Audio analysis…")).clicked() {
-                            self.analysis_visible = true;
-                            ui.close();
-                        }
-                        if ui.button(tr("Downloads…")).clicked() {
-                            self.downloads_visible = true;
-                            ui.close();
-                        }
-                        menu(
-                            ui,
-                            tr("Scripts…"),
-                            "",
-                            self.workspace.is_some() && !self.show_welcome,
-                            Action::OpenScripts,
-                            actions,
-                        );
-                        if ui
-                            .add_enabled(
-                                self.playback.has_remembered_custom_approvals(),
-                                egui::Button::new("Forget all remembered Custom DSP approvals"),
-                            )
-                            .on_hover_text("Remove approvals saved on this computer and deactivate all matching Custom DSP in the open project.")
-                            .clicked()
-                        {
-                            actions.push(Action::ForgetCustomApprovals);
-                            ui.close();
-                        }
-                        let label = if self.mcp.server.is_some() {
-                            "Local MCP · Running"
-                        } else {
-                            "Local MCP…"
-                        };
-                        menu(ui, tr(label), "", true, Action::OpenMcp, actions);
-                        if self.mcp.server.is_some() {
-                            menu(ui, tr("Stop local MCP"), "", true, Action::StopMcp, actions);
-                        }
-                        let label = if self.remote.running() {
-                            "Remote Control · Running"
-                        } else {
-                            "Remote Control…"
-                        };
-                        menu(ui, tr(label), "", true, Action::OpenRemote, actions);
-                        menu(
-                            ui,
-                            tr("Assistant…"),
-                            "",
-                            true,
-                            Action::OpenAssistant,
-                            actions,
-                        );
-                    });
-                    help::menu(ui, language, actions);
-                    if self.view == View::Arrangement && self.workspace.is_some() && !self.show_welcome {
-                        ui.toggle_value(
-                            &mut self.settings.current.arrangement_show_meter_track,
-                            tr("Meter"),
-                        ).on_hover_text(tr("Time signature track"));
+                    if !self.collapsed_app_menu(ctx) {
+                        self.app_menus(ui, actions, false, None);
+                    } else if self.show_welcome || self.workspace.is_none() {
+                        self.menu_key(ui, actions);
                     }
                     if let Some(workspace) = &self.workspace
                         && !self.show_welcome
                     {
-                        ui.menu_button(tr("Transport"), |ui| {
-                            if ui
-                                .checkbox(
-                                    &mut self.settings.current.arm_on_select,
-                                    tr("Auto-arm selected track"),
-                                )
-                                .changed()
-                            {
-                                ui.close();
-                            }
-                            menu(
-                                ui,
-                                tr("Discard and retry take"),
-                                &self.settings.current.label(ctx, Shortcut::RetryTake),
-                                self.recording.can_retry_take(),
-                                Action::Recording(crate::record::RecordingAction::RetryTake),
-                                actions,
-                            );
-                            menu(
-                                ui,
-                                tr("Switch MIDI loop recording mode"),
-                                &self.settings.current.label(ctx, Shortcut::LoopRecordMode),
-                                true,
-                                Action::Recording(crate::record::RecordingAction::SetLoopMode {
-                                    replace: !self.recording.loop_record_replace(),
-                                }),
-                                actions,
-                            );
-                        });
-                        ui.menu_button(tr("Edit"), |ui| {
-                            use crate::arrangement::ClipClipboardAction::*;
-                            menu(
-                                ui,
-                                tr("Undo"),
-                                &self.settings.current.label(ctx, Shortcut::Undo),
-                                workspace.session.can_undo(),
-                                Action::Undo,
-                                actions,
-                            );
-                            menu(
-                                ui,
-                                tr("Redo"),
-                                &self.settings.current.label(ctx, Shortcut::Redo),
-                                workspace.session.can_redo(),
-                                Action::Redo,
-                                actions,
-                            );
-                            if self.view == View::Arrangement && !self.clip_maximized {
-                                ui.separator();
-                                for (label, action) in [
-                                    ("Cut clip", Cut),
-                                    ("Copy clip", Copy),
-                                    ("Paste at playhead", Paste),
-                                    ("Paste linked at playhead", PasteLinked),
-                                ] {
-                                    menu(
-                                        ui,
-                                        tr(label),
-                                        "",
-                                        !self.recording.capturing()
-                                            && workspace.arrangement.clipboard_enabled(action),
-                                        Action::ClipClipboard(action),
-                                        actions,
-                                    );
-                                }
-                                menu(
-                                    ui,
-                                    tr("Consolidate clips"),
-                                    &self.settings.current.label(ctx, Shortcut::Consolidate),
-                                    self.consolidation.is_none()
-                                        && !self.recording.capturing()
-                                        && workspace.arrangement.has_clip_or_range_selection(),
-                                    Action::ConsolidateClips,
-                                    actions,
-                                );
-                            }
-                            ui.separator();
-                            if let Some(target) = grid_target {
-                                ui.menu_button(tr("Grid"), |ui| {
-                                    self.settings.current.grid_mut(target).menu(ui, target == GridTarget::Clip);
-                                });
-                            }
-                            menu(
-                                ui,
-                                tr("Rename track…"),
-                                &self.settings.current.label(ctx, Shortcut::Rename),
-                                workspace.arrangement.selection.is_some(),
-                                Action::Rename,
-                                actions,
-                            );
-                        });
                         ui.add_space(9.0);
                         ui.separator();
                         ui.add_space(7.0);
@@ -791,9 +541,6 @@ impl Desktop {
                 ui.painter()
                     .hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, LINE));
             });
-        if open_settings {
-            self.settings.open();
-        }
     }
 
     fn transport(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
@@ -809,7 +556,7 @@ impl Desktop {
         let time = ctx.input(|input| input.time);
         self.metronome
             .poll_sounds(ctx, &mut self.settings.current, &mut self.playback);
-        let Some(workspace) = &mut self.workspace else {
+        let Some(workspace) = &self.workspace else {
             return;
         };
         let remaining = self.tap_tempo_until - time;
@@ -828,7 +575,14 @@ impl Desktop {
         )
         .is_empty();
         let overrides = workspace.session.has_automation_overrides();
-        let stacked = ctx.available_rect().width() < if overrides { 1840.0 } else { 1640.0 };
+        let collapsed = self.collapsed_app_menu(ctx);
+        let menu_width = if collapsed {
+            38.0 + ctx.style().spacing.item_spacing.x
+        } else {
+            0.0
+        };
+        let stacked =
+            ctx.available_rect().width() - menu_width < if overrides { 1960.0 } else { 1760.0 };
         let height = if stacked { 86.0 } else { 68.0 };
         let fits = Self::mixer_fits(detail_docked, ctx.available_rect().height() - height);
         let mut reveal_mixer = false;
@@ -852,6 +606,10 @@ impl Desktop {
                             ),
                             layout,
                             |ui| {
+                                if collapsed {
+                                    self.menu_key(ui, actions);
+                                }
+                                let workspace = self.workspace.as_mut().unwrap();
                                 let rewind = ui
                                     .add_sized([38.0, 34.0], quiet_button("|<"))
                                     .on_hover_text(format!(
@@ -922,11 +680,33 @@ impl Desktop {
                                     let field = ui.add_enabled_ui(!click_disabled, |ui| {
                                         transport_readouts::tempo(ui, bpm, stamp, language)
                                     });
-                                    if let Some(command) = field.inner {
-                                        actions.push(Action::PanelCommands(stamp, vec![command]));
+                                    if field.inner.is_some() || self.tempo_recording.in_progress() {
+                                        actions.push(Action::TempoGesture(stamp, field.inner));
                                     }
                                     ui.label(secondary("BPM"));
                                 });
+                                let arm = tr("Automation Record");
+                                let armed = self.tempo_recording.armed;
+                                let record = ui
+                                    .add_enabled(
+                                        !click_disabled,
+                                        Button::selectable(
+                                            armed,
+                                            if stacked { "BPM REC" } else { arm },
+                                        ),
+                                    )
+                                    .on_hover_text(tr("Record tempo changes during playback"));
+                                record.widget_info(|| {
+                                    egui::WidgetInfo::selected(
+                                        egui::WidgetType::Checkbox,
+                                        record.enabled(),
+                                        armed,
+                                        arm,
+                                    )
+                                });
+                                if record.clicked() {
+                                    actions.push(Action::ToggleTempoRecording);
+                                }
                                 if tap_tempo_button(ui, tap_ready, taps, language) {
                                     actions.push(Action::TapTempo(time));
                                 }
@@ -2368,6 +2148,10 @@ impl Desktop {
                             }
                         }
                     });
+                    let docs = ui.link(documentation::label(language));
+                    if project_focus(ui, docs).clicked() {
+                        documentation::Page::FirstTrack.open(ctx);
+                    }
                 });
                 if split {
                     let right = Rect::from_min_max(
@@ -3511,6 +3295,7 @@ mod tests {
             ctx.enable_accesskit();
             install_offscreen(&ctx, false);
             let mut app = Desktop::empty(None, vec![]);
+            app.settings.current.show_menu_bar = true;
             app.settings.current.language = language;
             let mut actions = Vec::new();
             let mut draw = |ctx: &Context| app.top(ctx, &mut actions);
@@ -3761,6 +3546,7 @@ mod tests {
         ctx.enable_accesskit();
         install_offscreen(&ctx, false);
         let mut app = Desktop::empty(None, vec![]);
+        app.settings.current.show_menu_bar = true;
         let document = ndms_project::ProjectDocument::new()
             .with_manifest(serde_json::json!({
                 "formatVersion": 39,
@@ -3815,6 +3601,7 @@ mod tests {
             let ctx = Context::default();
             ctx.enable_accesskit();
             let mut app = Desktop::initialize(&ctx, vec![], None, None, Preferences::default());
+            app.settings.current.show_menu_bar = true;
             app.settings.current.language = language;
             let document = ndms_project::ProjectDocument::new();
             let mut manifest = document.manifest().clone();

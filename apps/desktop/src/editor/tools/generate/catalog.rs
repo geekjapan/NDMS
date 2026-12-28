@@ -3,7 +3,7 @@
 
 use super::{Note, Settings, ToolContext, generators, transforms};
 use crate::editor::note_name;
-use eframe::egui::{ComboBox, DragValue, Ui};
+use eframe::egui::{CollapsingHeader, ComboBox, DragValue, Ui, containers::menu};
 
 pub(super) const RATES: [f64; 11] = [
     4.0,
@@ -56,16 +56,28 @@ impl Parameter {
             }
             Kind::Choice(choices) => {
                 let previous = *value;
-                ComboBox::from_id_salt(self.key)
-                    .selected_text(choices[*value as usize])
-                    .show_ui(ui, |ui| {
-                        for (index, choice) in choices.iter().enumerate() {
-                            if ui.selectable_value(value, index as f64, *choice).clicked() {
-                                ui.close();
-                            }
+                let current = choices[*value as usize];
+                let overflow = menu::is_in_menu(ui);
+                let select = |ui: &mut Ui| {
+                    for (index, choice) in choices.iter().enumerate() {
+                        if ui.selectable_value(value, index as f64, *choice).clicked() && !overflow
+                        {
+                            ui.close();
                         }
-                    })
-                    .response
+                    }
+                };
+                let response = if overflow {
+                    CollapsingHeader::new(current)
+                        .id_salt(self.key)
+                        .show(ui, select)
+                        .header_response
+                } else {
+                    ComboBox::from_id_salt(self.key)
+                        .selected_text(current)
+                        .show_ui(ui, select)
+                        .response
+                };
+                response
                     .labelled_by(ui.label(self.label).id)
                     .on_hover_text(self.label);
                 previous != *value

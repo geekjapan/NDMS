@@ -469,6 +469,7 @@ fn f0120_show_playhead_by_shortcut_menu_and_ruler_preserves_transport_and_edits(
     assert_playhead_at(&ui.frame(vec![]), 0.25);
     assert_eq!(ui.app.playback.beat, 96.0);
 
+    ui.app.settings.current.show_menu_bar = true;
     ui.app.playback.beat = 160.0;
     let output = ui.frame(vec![]);
     let arrow = bounds(control(&output, "Show playhead").1);

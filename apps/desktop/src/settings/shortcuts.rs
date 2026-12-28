@@ -13,7 +13,7 @@ impl Slot {
 
     pub(super) fn default_binding(self, id: Shortcut) -> Option<KeyboardShortcut> {
         if self == Self::Primary {
-            return commands()
+            return command_bindings()
                 .find(|(command, ..)| *command == id)
                 .map(|(_, _, binding)| binding);
         }

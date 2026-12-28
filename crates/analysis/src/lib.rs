@@ -5,6 +5,7 @@
 
 mod assets;
 mod dsp;
+pub mod lilt;
 #[cfg(feature = "onnx")]
 mod onnx;
 mod output;

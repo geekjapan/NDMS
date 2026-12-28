@@ -10,12 +10,13 @@ use eframe::egui::{self, Color32, CornerRadius, Stroke, Style};
 use ndms_mcp::{AppearanceLook, ThemeDraft, ThemeTemplates, theme_template};
 use serde_json::{Value, json};
 
+use super::track_palette::{RETURN_A, RETURN_B, SHADE_DOWN, SHADE_UP};
 use super::{
     AMBER, AMBER_WELL, BASE, CANVAS, CONTROL, DANGER, GREEN, INK, LINE, MUTED, PANEL, SELECTED,
     SOLO, SUBTLE, TRACKS, WARNING, WELL,
 };
 
-const ROLES: [(&str, Color32); 16] = [
+const ROLES: [(&str, Color32); 20] = [
     ("BgApp", BASE),
     ("CanvasBg", CANVAS),
     ("BgSunken", WELL),
@@ -32,6 +33,10 @@ const ROLES: [(&str, Color32); 16] = [
     ("Danger", DANGER),
     ("Success", GREEN),
     ("Solo", SOLO),
+    ("ShadeUp", SHADE_UP),
+    ("ShadeDown", SHADE_DOWN),
+    ("ReturnA", RETURN_A),
+    ("ReturnB", RETURN_B),
 ];
 
 thread_local! {

@@ -17,6 +17,8 @@ use ndms_session::{ProjectSession, SessionMedia, TrackId};
 use ndms_transport::{MeterMap, TempoMap};
 use serde_json::Value;
 
+use crate::theme::track_palette::{SHADES, SIZE};
+
 pub const EXPORT_RATE: u32 = 48_000;
 
 pub struct Song {
@@ -60,6 +62,45 @@ pub enum ClipContent {
     Midi(Vec<Note>),
 }
 
+pub(crate) fn track_palette_index(tracks: &[Value], index: usize) -> usize {
+    const AUTO_ORDER: [usize; 9] = [0, 3, 4, 5, 6, 1, 8, 7, 2];
+
+    fn effective(tracks: &[Value], index: usize, depth: usize) -> usize {
+        let track = &tracks[index];
+        if let Some(saved) = track["colorIndex"].as_u64() {
+            return saved as usize;
+        }
+        if track["type"] == 2 {
+            let nth = tracks[..index]
+                .iter()
+                .filter(|row| row["type"] == 2)
+                .count();
+            return SIZE + nth % 2;
+        }
+        if depth < 8
+            && let Some(group) = track["groupId"].as_u64().map(|id| id as usize)
+            && group != index
+            && tracks.get(group).is_some_and(|row| row["type"] == 3)
+        {
+            let parent = effective(tracks, group, depth + 1);
+            if parent < SIZE {
+                let nth = tracks[..index]
+                    .iter()
+                    .filter(|row| row["type"] != 2 && row["groupId"] == group)
+                    .count();
+                return (parent / SHADES) * SHADES + nth % SHADES;
+            }
+        }
+        let nth = tracks[..index]
+            .iter()
+            .filter(|row| row["type"] != 2)
+            .count();
+        AUTO_ORDER[nth % AUTO_ORDER.len()] * SHADES
+    }
+
+    effective(tracks, index, 0)
+}
+
 pub struct Note {
     pub start: f64,
     pub end: f64,
@@ -80,7 +121,8 @@ impl Song {
             MeterMap::default()
         });
         let mut end_beat: f64 = 0.0;
-        let tracks = array(&data["tracks"])
+        let rows = array(&data["tracks"]);
+        let tracks = rows
             .iter()
             .enumerate()
             .filter_map(|(index, track)| {
@@ -174,9 +216,7 @@ impl Song {
                 Some(Track {
                     id,
                     number: index + 1,
-                    color: track["colorIndex"]
-                        .as_u64()
-                        .map_or(index, |index| index as usize),
+                    color: track_palette_index(rows, index),
                     kind,
                     title,
                     clips,

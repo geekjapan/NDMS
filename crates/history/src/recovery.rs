@@ -149,6 +149,7 @@ impl RecoverySession {
             key.document.manifest() == document.manifest()
                 && key.document.root() == source
                 && key.document.same_script_edits(document)
+                && key.document.same_track_sidecars(document)
                 && key.origin == origin
                 && key.files == files
         });
@@ -437,6 +438,28 @@ mod tests {
 
     fn script(revision: &str) -> String {
         format!("throw new Error('synthetic {revision} script must stay inert');")
+    }
+
+    #[test]
+    fn autosave_includes_a_changed_midi_binding_when_the_manifest_is_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = RecoveryStore::new(&temp.path().join("recovery"));
+        let mut project = ProjectDocument::new();
+        let mut session = store.begin_session().unwrap();
+        let row = json!({"Kind":26,"ParamIndex":0,"SourceKind":1,"Number":59});
+        project.edit_midi_map().unwrap().push(row);
+        assert!(session.autosave(&project, None).unwrap());
+        project.edit_midi_map().unwrap()[0]["Number"] = json!(60);
+        assert!(session.autosave(&project, None).unwrap());
+        assert!(!session.autosave(&project, None).unwrap());
+        drop(session);
+        let restored = store
+            .discover()
+            .unwrap()
+            .unwrap()
+            .restore(&temp.path().join("restored.nota"))
+            .unwrap();
+        assert_eq!(restored.midi_map_rows(), project.midi_map_rows());
     }
 
     #[test]

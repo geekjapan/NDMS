@@ -133,6 +133,7 @@ impl Arrangement {
         ui: &mut Ui,
         session: &ProjectSession,
         track: &Track,
+        song: &Song,
         rect: Rect,
         scale: Scale<'_>,
         canonical: Scale<'_>,
@@ -165,8 +166,17 @@ impl Arrangement {
                 );
             }
         }
-        self.lanes
-            .show(ui, session, Some(track), rect, scale, &mut output.commands);
+        let grid = self.edit_grid(song);
+        self.lanes.show(
+            ui,
+            session,
+            Some(track),
+            rect,
+            scale,
+            &grid,
+            self.playhead,
+            &mut output.commands,
+        );
     }
 }
 

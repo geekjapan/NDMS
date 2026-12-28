@@ -404,7 +404,8 @@ impl ScriptPanel {
             StudioPlayback::LaunchScene(scene) => {
                 watch.input(ctx, "sceneLaunch", json!({"scene":scene}))
             }
-            StudioPlayback::LaunchSlot { track, scene } => {
+            StudioPlayback::LaunchSlot { track, scene }
+            | StudioPlayback::LaunchSlotWithVelocity { track, scene, .. } => {
                 watch.input(ctx, "clipLaunch", json!({"track":track,"scene":scene}))
             }
             _ => (),

@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Source choices follow Nota's SidechainSourcePicker and F0442 (ea4778c2).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use eframe::egui::{ComboBox, Id, Ui};
+use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
+use serde_json::Value;
+
+use super::{array, track_name};
+
+#[derive(Clone, Copy)]
+pub(super) struct Route {
+    source: Option<usize>,
+    part: i64,
+    pre: bool,
+}
+
+impl Route {
+    pub(super) fn track(row: &Value) -> Self {
+        Self {
+            source: row["sidechainSource"]
+                .as_u64()
+                .and_then(|index| usize::try_from(index).ok()),
+            part: row["sidechainPart"].as_i64().unwrap_or(-1),
+            pre: row["sidechainTapPre"].as_bool().unwrap_or(false),
+        }
+    }
+
+    pub(super) fn rack(row: Option<&Value>, kind: i32) -> Self {
+        Self {
+            source: row.and_then(|row| usize::try_from(row["source"].as_u64()?).ok()),
+            part: row.and_then(|row| row["part"].as_i64()).unwrap_or(-1),
+            pre: row.map_or_else(
+                || DeviceKind::builtin_sidechain_tap_pre(kind),
+                |row| row["tapPre"].as_bool().unwrap_or(false),
+            ),
+        }
+    }
+}
+
+pub(super) struct Change {
+    pub(super) source: Option<TrackId>,
+    pub(super) part: Option<u8>,
+    pub(super) pre: Option<bool>,
+}
+
+pub(crate) fn effect(
+    ui: &mut Ui,
+    session: &ProjectSession,
+    track: TrackId,
+    device: DeviceId,
+    slot: usize,
+    row: &Value,
+    label: (Id, &str),
+) -> Option<Command> {
+    let kind = super::builtin_kind(DeviceKind::Audio, row)?;
+    let parts = DeviceKind::builtin_sidechain_part(kind, |index| {
+        row["params"][index].as_f64().map(|value| value as f32)
+    });
+    let change = picker(ui, session, track, Route::track(row), label, parts, parts)?;
+    Some(if change.part.is_none() && change.pre.is_none() {
+        Command::SetDeviceSidechain {
+            device,
+            source: change.source,
+        }
+    } else {
+        Command::SetTrackSidechain {
+            track,
+            device_index: Some(slot),
+            source: change.source,
+            part: change.part,
+            tap_pre: change.pre,
+            gain_db: None,
+        }
+    })
+}
+
+pub(super) fn picker(
+    ui: &mut Ui,
+    session: &ProjectSession,
+    owner: TrackId,
+    current: Route,
+    (label, internal): (Id, &str),
+    parts: bool,
+    tap: bool,
+) -> Option<Change> {
+    let tracks = array(&session.document().manifest()["tracks"]);
+    let stamp = session.stamp();
+    let combo = ComboBox::from_id_salt(("sidechain-source", stamp.generation, stamp.revision));
+    let catalog = (parts && current.part >= 0).then(|| part_catalog(ui, session));
+    let part_info = |index| catalog.as_ref().and_then(|parts| parts.get(&index));
+    let caption = match current.source {
+        None => internal.to_owned(),
+        Some(index) => match tracks.get(index) {
+            None => "Missing source".into(),
+            Some(track) => {
+                let name = track_name(track, index);
+                if current.part == -1 {
+                    name
+                } else {
+                    let part = usize::try_from(current.part)
+                        .ok()
+                        .and_then(|part| part_info(index)?.names.get(part));
+                    format!("{name} · {}", part.map_or("Missing part", String::as_str))
+                }
+            }
+        },
+    };
+
+    let mut change = None;
+    combo
+        .selected_text(caption)
+        .width(ui.available_width().min(185.0))
+        .truncate()
+        .height(220.0)
+        .show_ui(ui, |ui| {
+            let catalog = parts.then(|| part_catalog(ui, session));
+            let routes = session.sidechain_routes();
+            let available = |index, part| {
+                routes.len() < ndms_session::SIDECHAIN_ROUTE_CAPACITY
+                    || routes.contains(&(index, part))
+            };
+
+            if ui
+                .selectable_label(current.source.is_none(), internal)
+                .clicked()
+                && current.source.is_some()
+            {
+                change = Some(Change {
+                    source: None,
+                    part: None,
+                    pre: None,
+                });
+            }
+            for (index, track) in tracks.iter().enumerate() {
+                let Some(source) = session.track_id(index).filter(|source| *source != owner) else {
+                    continue;
+                };
+                let selected = current.source == Some(index);
+                if choice(
+                    ui,
+                    selected && current.part == -1,
+                    track_name(track, index),
+                    available(index, -1),
+                    "All sidechain routes are in use.",
+                ) {
+                    change = Some(Change {
+                        source: Some(source),
+                        part: None,
+                        pre: None,
+                    });
+                }
+                if let Some(info) = catalog.as_ref().and_then(|parts| parts.get(&index)) {
+                    ui.indent(("sidechain-parts", source), |ui| {
+                        for (part, name) in info.names.iter().enumerate() {
+                            let Ok(part) = u8::try_from(part) else { break };
+                            let index_part = i64::from(part);
+                            if choice(
+                                ui,
+                                selected && current.part == index_part,
+                                name,
+                                info.playable && available(index, index_part),
+                                if info.playable {
+                                    "All sidechain routes are in use."
+                                } else {
+                                    "This instrument's parts are unavailable."
+                                },
+                            ) {
+                                change = Some(Change {
+                                    source: Some(source),
+                                    part: Some(part),
+                                    pre: None,
+                                });
+                            }
+                        }
+                    });
+                }
+            }
+            if change.is_some() {
+                ui.close();
+            }
+        })
+        .response
+        .labelled_by(label);
+
+    if tap
+        && let Some(index) = current.source
+        && let Some(source) = session.track_id(index).filter(|source| *source != owner)
+    {
+        let part = u8::try_from(current.part).ok();
+        let usable = current.part == -1
+            || part.is_some_and(|part| {
+                part_info(index)
+                    .is_some_and(|info| info.playable && usize::from(part) < info.names.len())
+            });
+        let tap = if current.pre { "Pre FX" } else { "Post FX" };
+        if ui
+            .add_enabled(usable, eframe::egui::Button::new(tap))
+            .on_hover_text("Switch the sidechain tap between Pre FX and Post FX.")
+            .clicked()
+        {
+            change = Some(Change {
+                source: Some(source),
+                part,
+                pre: Some(!current.pre),
+            });
+        }
+    }
+    change
+}
+
+fn choice(
+    ui: &mut Ui,
+    selected: bool,
+    name: impl Into<eframe::egui::WidgetText>,
+    enabled: bool,
+    reason: &str,
+) -> bool {
+    let response = ui.add_enabled(enabled, eframe::egui::Button::selectable(selected, name));
+    let response = if enabled {
+        response
+    } else {
+        response.on_disabled_hover_text(reason)
+    };
+    response.clicked() && !selected
+}
+
+struct Parts {
+    names: Vec<String>,
+    playable: bool,
+}
+
+fn part_catalog(ui: &Ui, session: &ProjectSession) -> Arc<BTreeMap<usize, Parts>> {
+    type Catalog = Arc<BTreeMap<usize, Parts>>;
+    let id = Id::new("sidechain-part-catalog");
+    let stamp = session.stamp();
+    if let Some((_, catalog)) = ui
+        .ctx()
+        .data_mut(|data| data.get_temp::<(Stamp, Catalog)>(id))
+        .filter(|(cached, _)| *cached == stamp)
+    {
+        return catalog;
+    }
+    let mut budget = ndms_racks::RackReadBudget::default();
+    let catalog: Catalog = Arc::new(
+        array(&session.document().manifest()["tracks"])
+            .iter()
+            .enumerate()
+            .filter_map(|(index, track)| {
+                let instrument = &track["instrument"];
+                if track["type"] != 1
+                    || (!instrument["pluginId"].is_null() && instrument["pluginId"] != "")
+                {
+                    return None;
+                }
+                let names = match instrument["kind"].as_i64()? {
+                    12 => [
+                        "Kick",
+                        "Snare",
+                        "Clap",
+                        "Rim",
+                        "Closed Hat",
+                        "Open Hat",
+                        "Tom",
+                        "Perc",
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, voice)| format!("{} {voice}", index + 1))
+                    .collect(),
+                    3 | 4 => {
+                        let rack =
+                            session.device_id_at_track_index(index, DeviceKind::Instrument, 0)?;
+                        let rack = session.rack_state_with_budget(rack, &mut budget).ok()?;
+                        rack.chains
+                            .iter()
+                            .enumerate()
+                            .map(|(index, chain)| {
+                                if !chain.name.is_empty() {
+                                    chain.name.clone()
+                                } else if rack.kind == ndms_racks::RackKind::Drum
+                                    && chain.trigger >= 0
+                                {
+                                    format!("Pad {}", chain.trigger)
+                                } else {
+                                    format!("Chain {}", index + 1)
+                                }
+                            })
+                            .collect()
+                    }
+                    _ => return None,
+                };
+                let playable = instrument["bypassed"] != true
+                    && track["frozenState"].as_str().is_none_or(str::is_empty);
+                Some((index, Parts { names, playable }))
+            })
+            .collect(),
+    );
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(id, (stamp, Arc::clone(&catalog))));
+    catalog
+}
+
+#[cfg(test)]
+mod tests;

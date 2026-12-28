@@ -266,6 +266,8 @@ enum Action {
     Recording(record::RecordingAction),
     OpenScripts,
     TogglePalette,
+    InsertPaletteItem(palette::Insert),
+    UndoPaletteItem(ndms_session::Stamp),
     ToggleClipTrackMode,
     RunPaletteTool(scripting::ScriptAction),
     OpenPaletteTransform(ndms_session::Stamp, ndms_session::ClipId, &'static str),
@@ -274,6 +276,8 @@ enum Action {
     Stop,
     Seek(f64),
     TapTempo(f64),
+    ToggleTempoRecording,
+    TempoGesture(ndms_session::Stamp, Option<record::tempo::Gesture>),
     ToggleMetronome,
     ToggleFollowPlayhead,
     ShowPlayhead,
@@ -393,6 +397,7 @@ struct Desktop {
     midi_drop: Option<midi_drop::Pending>,
     playback: Playback,
     tap_tempo: ndms_transport::TapTempo,
+    tempo_recording: record::tempo::TempoRecording,
     metronome: workspace_ui::metronome::Editor,
     tap_tempo_until: f64,
     devices: Devices,
@@ -446,6 +451,7 @@ struct Desktop {
     scripts_visible: bool,
     palette: Option<palette::Palette>,
     palette_return_focus: Option<egui::Id>,
+    palette_undo: Option<palette::UndoNotice>,
     detached: bool,
     show_mixer: bool,
     show_inspector: bool,
@@ -553,6 +559,7 @@ impl Desktop {
             show_welcome: false,
             playback: Playback::default(),
             tap_tempo: ndms_transport::TapTempo::default(),
+            tempo_recording: Default::default(),
             metronome: workspace_ui::metronome::Editor::new(state_root),
             tap_tempo_until: 0.0,
             devices: Devices::default(),
@@ -609,6 +616,7 @@ impl Desktop {
             scripts_visible: false,
             palette: None,
             palette_return_focus: None,
+            palette_undo: None,
             detached: false,
             show_mixer: true,
             show_inspector: true,
@@ -698,6 +706,7 @@ impl Desktop {
         self.analysis.discard_conversion();
         self.playback.replace_project();
         self.tap_tempo.reset();
+        self.tempo_recording = Default::default();
         self.tap_tempo_until = 0.0;
         self.browser.cancel_or_reset();
         self.midi_drop = None;
@@ -1247,7 +1256,9 @@ impl Desktop {
         match edit(&mut workspace.session) {
             Ok(stamp) if stamp != previous => {
                 let change = match routing {
-                    Some(before) if before.fold_only(&workspace.session) => GraphChange::DeviceFold,
+                    Some(before) if before.presentation_only(&workspace.session) => {
+                        GraphChange::PreserveRender
+                    }
                     Some(before)
                         if (self.playback.playing || route_while_stopped)
                             && before.matches(&workspace.session) =>
@@ -1840,6 +1851,9 @@ impl Desktop {
         if self.pending_project_save.is_some() {
             return;
         }
+        if matches!(action, Action::Stop | Action::PlayStop | Action::Seek(_)) {
+            self.tempo_recording.cancel();
+        }
         if self.recording.slot_indicator().is_some()
             && matches!(action, Action::Stop | Action::PlayStop)
         {
@@ -2148,6 +2162,8 @@ impl Desktop {
             Action::Recording(action) => self.recording_action(action, ctx),
             Action::OpenScripts => self.scripts_visible = true,
             Action::TogglePalette => self.toggle_palette(ctx),
+            Action::InsertPaletteItem(insert) => self.insert_palette_item(insert, ctx),
+            Action::UndoPaletteItem(stamp) => self.undo_palette_item(stamp, ctx),
             Action::ToggleClipTrackMode => {
                 self.settings.current.clip_panel.track_mode =
                     !self.settings.current.clip_panel.track_mode;
@@ -2211,6 +2227,9 @@ impl Desktop {
                 }
             }
             Action::PlayStop => {
+                if self.playback.cancel_mapped_session() {
+                    return;
+                }
                 if self.playback.playing {
                     if let Some(workspace) = &self.workspace {
                         self.playback.pause(&workspace.song.tempo);
@@ -2298,6 +2317,16 @@ impl Desktop {
                     workspace.arrangement.select_added_track(track);
                 }
             }
+            Action::ToggleTempoRecording => {
+                if !self.recording.busy() && self.modal.is_none() && !self.settings.is_open() {
+                    self.tempo_recording.armed = !self.tempo_recording.armed;
+                    self.tempo_recording.cancel();
+                    ctx.request_repaint();
+                }
+            }
+            Action::TempoGesture(stamp, gesture) => {
+                self.tempo_gesture(stamp, gesture, ctx);
+            }
             Action::TapTempo(time) => {
                 if !self.can_tap_tempo() {
                     return;
@@ -2308,18 +2337,15 @@ impl Desktop {
                 self.tap_tempo_until = time + 3.0;
                 let bpm = self.tap_tempo.tap(time * 1000.0);
                 ctx.request_repaint();
-                if let Some(bpm) = bpm {
-                    let mut applied = false;
-                    self.edit(ctx, |session| {
-                        let result =
-                            session.apply_manual(session.stamp(), &[Command::SetTempo { bpm }]);
-                        applied = result.is_ok();
-                        result
-                    });
-                    if applied {
-                        let label = self.settings.preview().language.text("Tap tempo");
-                        self.status(format!("{label} · {bpm:.0} BPM"));
-                    }
+                if let Some(bpm) = bpm
+                    && let Some(stamp) = self
+                        .workspace
+                        .as_ref()
+                        .map(|workspace| workspace.session.stamp())
+                    && self.tempo_gesture(stamp, Some(record::tempo::Gesture::Set(bpm)), ctx)
+                {
+                    let label = self.settings.preview().language.text("Tap tempo");
+                    self.status(format!("{label} · {bpm:.0} BPM"));
                 }
             }
             Action::ToggleMetronome => {
@@ -2371,18 +2397,15 @@ impl Desktop {
                         accepted = result.is_ok();
                         result
                     });
-                    if !accepted {
-                        self.reject_duplicate(&commands);
-                    } else if let [Command::SetSessionSlotLength { track, scene, .. }] =
-                        commands.as_slice()
-                        && let Some(workspace) = &self.workspace
-                    {
-                        self.studio.keep_slot_selection_after_resize(
+                    if accepted && let Some(workspace) = &self.workspace {
+                        self.studio.keep_selection_after_edit(
                             stamp,
                             workspace.session.stamp(),
-                            *track,
-                            *scene,
+                            &commands,
                         );
+                    }
+                    if !accepted {
+                        self.reject_duplicate(&commands);
                     } else if let [Command::GroupReservedTracks { reservation, .. }] =
                         commands.as_slice()
                         && let Some(workspace) = &mut self.workspace
@@ -2781,6 +2804,8 @@ impl Desktop {
     }
 
     fn tick(&mut self, ctx: &Context) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        self.sync_mapped_session_sources();
         if self.modal.is_some()
             || self.recording.busy()
             || self.export.is_some()
@@ -3014,6 +3039,7 @@ impl Desktop {
         if self.palette.is_some() {
             return;
         }
+        self.app_menu_shortcut(ctx);
         use settings::Shortcut::*;
         let text_active = focused_text(ctx);
         let prior_actions = actions.len();
@@ -3351,25 +3377,39 @@ impl eframe::App for Desktop {
         if !self.mcp.host.controllers.simulation_requested() {
             self.midi_monitor.clear_simulator();
         }
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         let selected = workspace.and_then(Workspace::selected_track);
-        let controls = self.midi_monitor.poll_hosted(
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        let controller_mode = (
+            self.controller_launch_available() && !self.recording.busy(),
+            self.controller_recording_slot(),
+        );
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        let (controls, launches) = self.midi_monitor.poll_hosted(
             ctx,
             workspace.map(|ws| &ws.session),
             selected,
-            !self.exit_approved
-                && self.modal.is_none()
-                && self.pending_project_save.is_none()
-                && !self.settings.is_open()
-                && !self.recording.busy()
-                && self.after_export.is_none(),
+            controller_mode,
             &mut self.device_editor,
             |note, channel, number, value| {
                 self.scripts
                     .midi_event(ctx, selected, note, channel, number, value)
             },
         );
-        if !controls.is_empty() {
-            self.dispatch(Action::Commands(controls), ctx);
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        {
+            for launch in launches {
+                self.controller_launch(ctx, launch);
+            }
+            if !controls.is_empty() && !self.recording.busy() {
+                self.dispatch(Action::Commands(controls), ctx);
+            }
+            self.sync_mapped_session_sources();
+            if let Some(workspace) = &self.workspace
+                && let Err(error) = self.playback.flush_mapped_session(&workspace.session)
+            {
+                self.error("Session playback request failed", error);
+            }
         }
         self.sync_mcp_appearance_view();
         self.poll_panels(ctx);
@@ -3411,6 +3451,7 @@ impl eframe::App for Desktop {
         if midi_drop::locate_external_drop(_ctx, input) {
             self.error("Could not import MIDI", "The drop location is unavailable.");
         }
+        self.observe_app_menu_input(_ctx, input);
         // egui handles focus keys before drawing widgets, so filter before that pass.
         self.ime_input = filter_ime_events(&mut input.events, input.focused, &mut self.ime_active);
     }

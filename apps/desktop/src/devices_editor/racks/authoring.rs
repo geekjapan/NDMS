@@ -4,11 +4,11 @@ use std::ops::RangeInclusive;
 
 use eframe::egui::{self, Ui};
 use ndms_racks::{Chain, RackKind, RackState};
-use ndms_session::{Command, DeviceId, DeviceKind, RackEdit, Stamp, TrackId};
+use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stamp, TrackId};
 
 use crate::{mixer, theme};
 
-use super::super::{available_devices, device_name};
+use super::super::{Card, array, available_devices, device_name, sidechain};
 use super::ChainDetails;
 
 mod macros;
@@ -77,6 +77,8 @@ impl ConfirmRackEdit {
 
 pub(super) struct RackEditor<'a> {
     rack: DeviceId,
+    session: &'a ProjectSession,
+    host: i32,
     outer_chain: Option<usize>,
     stamp: Stamp,
     track: TrackId,
@@ -86,16 +88,22 @@ pub(super) struct RackEditor<'a> {
 
 impl<'a> RackEditor<'a> {
     pub(super) fn new(
-        rack: DeviceId,
-        stamp: Stamp,
+        card: Card<'_>,
+        session: &'a ProjectSession,
         track: TrackId,
         commands: &'a mut Vec<Command>,
         confirmation: &'a mut Option<ConfirmRackEdit>,
     ) -> Self {
         Self {
-            rack,
+            rack: card.id,
+            session,
+            host: match card.stage {
+                DeviceKind::Instrument => -1,
+                DeviceKind::Audio => card.slot as i32,
+                DeviceKind::Midi => -1000 - card.slot as i32,
+            },
             outer_chain: None,
-            stamp,
+            stamp: session.stamp(),
             track,
             commands,
             confirmation,
@@ -105,11 +113,44 @@ impl<'a> RackEditor<'a> {
     pub(super) fn nested(&mut self, outer_chain: usize) -> RackEditor<'_> {
         RackEditor {
             rack: self.rack,
+            session: self.session,
+            host: ndms_racks::grouping::DRUM_BASE - outer_chain as i32,
             outer_chain: Some(outer_chain),
             stamp: self.stamp,
             track: self.track,
             commands: self.commands,
             confirmation: self.confirmation,
+        }
+    }
+
+    pub(super) fn sidechain(&mut self, ui: &mut Ui, chain: usize, slot: usize, kind: i32) {
+        let Some(index) = self.session.track_index(self.track) else {
+            return;
+        };
+        let bus = &self.session.document().manifest()["tracks"][index];
+        let row = array(&bus["nestedSidechains"]).iter().find(|row| {
+            row["host"].as_i64().unwrap_or(0) == i64::from(self.host)
+                && row["chain"].as_u64().unwrap_or(0) == chain as u64
+                && row["slot"].as_u64().unwrap_or(0) == slot as u64
+        });
+        let route = sidechain::Route::rack(row, kind);
+        let label = ui.label(theme::secondary("Sidechain source"));
+        if let Some(change) = sidechain::picker(
+            ui,
+            self.session,
+            self.track,
+            route,
+            (label.id, "Internal"),
+            true,
+            true,
+        ) {
+            self.apply(RackEdit::SetSidechain {
+                chain,
+                slot,
+                source: change.source,
+                part: change.part,
+                tap_pre: change.pre,
+            });
         }
     }
 

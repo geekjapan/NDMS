@@ -15,6 +15,7 @@ pub(crate) fn validate(
     after: &Value,
     bundle: &Path,
     managed_pattern: bool,
+    managed_midi_map: bool,
 ) -> Result<(), SaveError> {
     preserve(before, after, Shape::Object("ProjectDocument"), "")?;
     let sidecar = [
@@ -28,6 +29,7 @@ pub(crate) fn validate(
     .into_iter()
     .find(|name| {
         (!managed_pattern || *name != ndms_project::PATTERN_ROWS_SIDECAR)
+            && (!managed_midi_map || *name != ndms_project::MIDI_MAP_SIDECAR)
             && bundle.join(name).exists()
     });
     if let Some(sidecar) = sidecar

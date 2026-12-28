@@ -36,13 +36,19 @@ impl RoutingEdit {
                 .all(|(index, &id)| session.track_id(index) == Some(id))
     }
 
-    pub(crate) fn fold_only(&self, session: &ProjectSession) -> bool {
+    pub(crate) fn presentation_only(&self, session: &ProjectSession) -> bool {
         let before = self.document.manifest();
         let after = session.document().manifest();
+        if !self.same_tracks(session) {
+            return false;
+        }
+        if before == after {
+            let next = session.document();
+            return self.document.same_pattern_rows(next)
+                && self.document.midi_map_rows() != next.midi_map_rows();
+        }
         let fold = |old: &Value, next: &Value| same_except(old, next, &["folded"]);
-        self.same_tracks(session)
-            && before != after
-            && same_except(before, after, &["tracks"])
+        same_except(before, after, &["tracks"])
             && same_rows(&before["tracks"], &after["tracks"], |old, next| {
                 same_except(old, next, &["instrument", "devices", "midiEffects"])
                     && fold(&old["instrument"], &next["instrument"])
@@ -79,8 +85,16 @@ impl RoutingEdit {
                         "cvLinks",
                     ],
                 ) && same_rows(&old["devices"], &next["devices"], |old, next| {
-                    same_except(old, next, &["sidechainSource", "sidechainPart", "params"])
-                        && compatible_params(old, next, DeviceKind::Audio)
+                    same_except(
+                        old,
+                        next,
+                        &[
+                            "sidechainSource",
+                            "sidechainPart",
+                            "sidechainTapPre",
+                            "params",
+                        ],
+                    ) && compatible_params(old, next, DeviceKind::Audio)
                 }) && same_rows(&old["midiEffects"], &next["midiEffects"], |old, next| {
                     same_except(old, next, &["params"])
                         && compatible_params(old, next, DeviceKind::Midi)
@@ -213,7 +227,7 @@ mod tests {
             .unwrap();
         assert_eq!(session.device_id(track, DeviceKind::Midi, 1), Some(device));
         assert!(!before.matches(&session));
-        assert!(!before.fold_only(&session));
+        assert!(!before.presentation_only(&session));
         session.undo(session.stamp()).unwrap();
         session
             .apply(
@@ -226,7 +240,7 @@ mod tests {
             )
             .unwrap();
         assert!(before.matches(&session));
-        assert!(!before.fold_only(&session));
+        assert!(!before.presentation_only(&session));
     }
 
     #[test]

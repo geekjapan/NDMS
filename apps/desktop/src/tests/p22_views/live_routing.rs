@@ -483,3 +483,84 @@ fn folding_and_live_device_parameters_keep_the_playing_session_clip() {
     ui.await_frame("restored session", playing);
     assert!(level(&mut ui) > lowered * 2.);
 }
+
+#[test]
+fn launch_mapping_edits_and_history_keep_the_live_scene_and_next_boundary() {
+    use ndms_session::{Command, LaunchMapping, LaunchSource, LaunchTarget};
+
+    let doc = ProjectDocument::new().with_manifest(json!({
+        "formatVersion":39,"sceneCount":2,"session":{"launchQuant":8},
+        "tracks":[{"type":1,"instrument":{"kind":0},"sessionSlots":[
+            {"scene":0,"lengthBeats":16,"notes":[{"pitch":60,"start":0,"length":15,"velocity":0.8}]},
+            {"scene":1,"lengthBeats":16,"notes":[{"pitch":65,"start":0,"length":15,"velocity":0.8}]}
+        ]}]
+    })).unwrap();
+    let mut ui = Harness::from_document(doc);
+    ui.start_software_clock(None);
+    let scene = |index| Action::Studio(studio::StudioPlayback::LaunchScene(index));
+    ui.app.dispatch(scene(0), &ui.ctx);
+    ui.await_frame("launched session", |ui| {
+        ui.app
+            .playback
+            .studio_runtime(ui.session(), false)
+            .launch
+            .is_ok_and(|s| s.active_scene == Some(0))
+    });
+    ui.app.dispatch(scene(1), &ui.ctx);
+    ui.await_frame("scheduled scene", |ui| {
+        ui.app
+            .playback
+            .studio_runtime(ui.session(), false)
+            .launch
+            .is_ok_and(|s| s.pending_scene == Some(1))
+    });
+    let boundary = ui
+        .app
+        .playback
+        .studio_runtime(ui.session(), false)
+        .launch
+        .unwrap()
+        .pending_scene_frame
+        .unwrap();
+    let change = |mapping| {
+        Action::Commands(vec![Command::SetSessionLaunchMapping {
+            target: LaunchTarget::Scene(1),
+            mapping,
+        }])
+    };
+    let mapping = LaunchMapping::new(LaunchSource::Cc {
+        channel: 1,
+        number: 9,
+    });
+    for action in [
+        change(Some(mapping)),
+        change(Some(LaunchMapping {
+            invert: true,
+            ..mapping
+        })),
+        change(None),
+        Action::Undo,
+        Action::Redo,
+    ] {
+        let before = ui.session().stamp();
+        ui.app.dispatch(action, &ui.ctx);
+        assert_ne!(before, ui.session().stamp());
+        ui.await_frame("mapped revision", |ui| {
+            ui.app.playback.studio_ready(ui.session())
+        });
+        let s = ui
+            .app
+            .playback
+            .studio_runtime(ui.session(), false)
+            .launch
+            .unwrap();
+        assert_eq!(s.active_scene, Some(0));
+        assert_eq!(s.pending_scene, Some(1));
+        assert_eq!(s.pending_scene_frame, Some(boundary));
+        assert!(
+            ui.capture_master()
+                .iter()
+                .any(|frame| frame[0].abs() > 0.001)
+        );
+    }
+}

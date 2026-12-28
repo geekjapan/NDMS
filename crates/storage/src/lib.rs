@@ -4,7 +4,9 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use ndms_project::{PATTERN_ROWS_SIDECAR, PatternRowsWrite, ProjectDocument, ProjectError};
+use ndms_project::{
+    MIDI_MAP_SIDECAR, PATTERN_ROWS_SIDECAR, PatternRowsWrite, ProjectDocument, ProjectError,
+};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -108,9 +110,21 @@ fn save_as_with(
         stage.copy_bundle(document.root())?;
         let source = ProjectDocument::open(stage.path())?;
         let mut original = source.manifest().clone();
+        if !document.midi_map_matches_source(&source) {
+            return Err(SaveError::InputChanged(
+                document.root().join(MIDI_MAP_SIDECAR),
+            ));
+        }
+        let managed_midi_map = document.midi_map_tracks_managed();
         assets::apply_script_removals(document, &stage, &mut original, &manifest)?;
         let (managed_pattern, pattern_update) = document.pattern_rows_save_plan(Some(&source))?;
-        preservation::validate(&original, &manifest, stage.path(), managed_pattern)?;
+        preservation::validate(
+            &original,
+            &manifest,
+            stage.path(),
+            managed_pattern,
+            managed_midi_map,
+        )?;
         let uid = uid_of(source.manifest())?;
         if uid.is_some() && uid != edited_uid {
             return Err(SaveError::Uid("the source UID changed".into()));
@@ -124,6 +138,9 @@ fn save_as_with(
     }
 
     assets::prepare(document, &stage, &mut manifest)?;
+    if let Some(rows) = document.midi_map_update() {
+        stage.write_bundle_json(MIDI_MAP_SIDECAR, rows)?;
+    }
     match pattern_update {
         PatternRowsWrite::Keep => {}
         PatternRowsWrite::Replace(pattern_rows) => {
@@ -146,6 +163,9 @@ fn save_as_with(
     #[cfg(test)]
     tests::pause_save("after-manifest", stage.path());
     let staged = ProjectDocument::open(stage.path())?;
+    if document.midi_map_rows() != staged.midi_map_rows() {
+        return Err(SaveError::Metadata(MIDI_MAP_SIDECAR.into()));
+    }
     if !document.same_pattern_rows(&staged) {
         return Err(SaveError::Metadata(PATTERN_ROWS_SIDECAR.to_owned()));
     }

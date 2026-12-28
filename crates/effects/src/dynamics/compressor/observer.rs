@@ -203,6 +203,25 @@ impl Telemetry {
         self.key_end = self.key_end.saturating_add(1);
     }
 
+    pub(crate) fn pristine_silence(&mut self, frames: usize) {
+        let data = &self.observer.0;
+        let period = (self.rate * 0.001).max(1.0) as usize;
+        let elapsed = self.env_frames + frames;
+        let samples = elapsed / period;
+        self.env_frames = elapsed % period;
+        let floor = 20.0 * 1e-6_f32.log10();
+        for _ in 0..samples {
+            let index = self.env_end % HISTORY;
+            write(&data.level_ring[index], floor);
+            write(&data.reduction_ring[index], 0.0);
+            self.env_end = self.env_end.saturating_add(1);
+        }
+        for _ in 0..frames {
+            write(&data.key_ring[self.key_end % HISTORY], 0.0);
+            self.key_end = self.key_end.saturating_add(1);
+        }
+    }
+
     pub(crate) fn finish(
         &self,
         _frames: usize,

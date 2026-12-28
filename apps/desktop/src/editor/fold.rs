@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Folded row rules follow PianoRowMap at Nota ea4778c2.
 
+use std::collections::BTreeMap;
 use std::sync::{
     Arc,
     mpsc::{self, Receiver, TryRecvError},
@@ -9,10 +10,11 @@ use std::sync::{
 use std::time::Duration;
 
 use eframe::egui::Context;
-use ndms_racks::RackKind;
-use ndms_session::TrackId;
+use ndms_racks::{RackKind, RackState};
+use ndms_session::{DeviceKind, TrackId};
 
-use super::SelectedClip;
+use super::{SelectedClip, scale::Scale};
+use crate::devices_editor::{device_name, registered_slug};
 use crate::song::Note;
 
 pub(super) type PadNames = Arc<Vec<(u8, String)>>;
@@ -67,19 +69,7 @@ impl FoldPads {
                     .spawn(move || {
                         let pads = ndms_racks::read_state(&document, RackKind::Drum, Some(&state))
                             .ok()
-                            .map(|rack| {
-                                Arc::new(
-                                    rack.chains
-                                        .into_iter()
-                                        .filter_map(|chain| {
-                                            let pitch = u8::try_from(chain.trigger)
-                                                .ok()
-                                                .filter(|pitch| *pitch < 128)?;
-                                            Some((pitch, chain.name))
-                                        })
-                                        .collect(),
-                                )
-                            });
+                            .map(|rack| Arc::new(pad_names(rack)));
                         let _ = sender.send(pads);
                         ctx.request_repaint();
                     })
@@ -103,6 +93,32 @@ impl FoldPads {
     }
 }
 
+fn pad_names(rack: RackState) -> Vec<(u8, String)> {
+    let mut names = BTreeMap::<u8, String>::new();
+    for chain in rack.chains {
+        let Ok(pitch @ 0..=127) = u8::try_from(chain.trigger) else {
+            continue;
+        };
+        let name = if !chain.name.is_empty() {
+            chain.name
+        } else if !chain.instrument.plugin_id.is_empty() {
+            chain.instrument.plugin_id
+        } else if let Some(slug) = registered_slug(DeviceKind::Instrument, chain.instrument.kind) {
+            device_name(slug)
+        } else {
+            super::note_name(pitch)
+        };
+        names
+            .entry(pitch)
+            .and_modify(|label| {
+                label.push_str(" / ");
+                label.push_str(&name);
+            })
+            .or_insert(name);
+    }
+    names.into_iter().collect()
+}
+
 pub(super) struct PitchRows {
     pitches: Vec<u8>,
     indices: [u8; 128],
@@ -112,7 +128,7 @@ pub(super) struct PitchRows {
 impl PitchRows {
     pub(super) fn new(
         fold: bool,
-        scale: bool,
+        scale: Scale,
         notes: &[Note],
         pads: Option<&[(u8, String)]>,
     ) -> Self {
@@ -125,9 +141,9 @@ impl PitchRows {
                 for (pitch, _) in pads {
                     represented[usize::from(*pitch)] = true;
                 }
-            } else if scale {
+            } else if scale.enabled {
                 for (pitch, use_row) in represented.iter_mut().enumerate() {
-                    *use_row |= !black_key(pitch as u8);
+                    *use_row |= scale.contains(pitch as i32);
                 }
             }
         }
@@ -191,11 +207,16 @@ mod tests {
             pitch: 61.0,
         }];
         let pads = [(36, "Kick".into()), (42, "Hat".into())];
-        let rows = PitchRows::new(true, true, &notes, Some(&pads));
+        let mut scale = Scale::default();
+        scale.enabled = true;
+        let rows = PitchRows::new(true, scale, &notes, Some(&pads));
         assert_eq!(rows.pitches, [61, 42, 36]);
         assert_eq!(rows.step(36, -1), 42);
         assert_eq!(rows.step(61, 1), 42);
         assert_eq!(rows.near(59), 0);
-        assert_eq!(PitchRows::new(true, false, &[], Some(&[])).len(), 128);
+        assert_eq!(
+            PitchRows::new(true, Scale::default(), &[], Some(&[])).len(),
+            128
+        );
     }
 }

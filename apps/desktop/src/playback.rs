@@ -7,8 +7,10 @@ pub(crate) mod cv_monitors;
 mod device_actions;
 mod dsp_monitor;
 mod external_midi;
+mod mapped_session;
 mod mcp;
 pub(crate) mod piano_preview;
+pub(crate) use mapped_session::Source as MappedSource;
 mod recording;
 pub(crate) use recording::{ArrangementCountIn, ArrangementRolling, SlotCountIn};
 mod remote;
@@ -124,9 +126,10 @@ enum GraphDestination {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GraphChange {
     Replace,
+    Tempo,
     SessionGates,
     SessionSlotLength((usize, usize)),
-    DeviceFold,
+    PreserveRender,
     Routing,
 }
 
@@ -367,6 +370,9 @@ pub struct Playback {
     #[cfg(all(windows, target_pointer_width = "64"))]
     asio_recovery: Option<AsioSelection>,
     pending: Option<GraphRequest>,
+    mapped_session: Option<mapped_session::Pending>,
+    mapped_output: Option<mapped_session::ApprovedOutput>,
+    selecting_mapped_output: bool,
     hosted_permissions: Vec<Consent>,
     custom_permissions: custom_devices::Approvals,
     hosted_workers: Vec<HostedWorker>,
@@ -979,6 +985,9 @@ impl Playback {
         session: &ProjectSession,
         route: OutputRoute,
     ) -> Result<(), String> {
+        self.cancel_mapped_session();
+        self.mapped_output = None;
+        self.selecting_mapped_output = false;
         #[cfg(all(windows, target_pointer_width = "64"))]
         {
             self.asio_fallback = None;
@@ -991,7 +1000,12 @@ impl Playback {
                 return self.connect_wasapi_exclusive(ctx, session, route);
             }
         }
-        self.connect_at(ctx, session, route, None, false)
+        self.selecting_mapped_output = true;
+        let result = self.connect_at(ctx, session, route, None, false);
+        if result.is_err() {
+            self.selecting_mapped_output = false;
+        }
+        result
     }
 
     fn connect_at(
@@ -1197,6 +1211,13 @@ impl Playback {
         self.hosted_workers = workers;
         self.click_sounds_dirty = self.click_sounds.iter().any(Option::is_some);
         self.render_extent = None;
+        let selected = std::mem::take(&mut self.selecting_mapped_output);
+        let mapped_output = self.output.as_ref().and_then(|output| {
+            mapped_session::ApprovedOutput::from_connection(output, &route, selected)
+        });
+        if selected || mapped_output.is_some() {
+            self.mapped_output = mapped_output;
+        }
         self.route = route;
         self.graph_target = Some(stamp);
         self.routing_release = None;
@@ -1321,12 +1342,17 @@ impl Playback {
     }
 
     pub fn pause(&mut self, tempo: &TempoMap) {
+        self.cancel_mapped_session();
         self.routing_release = None;
         self.external_midi.playing(false);
         if let Some(output) = &mut self.output {
             let snapshot = output.control().snapshot();
             if snapshot.playing {
-                self.beat = tempo.frame_to_beat(snapshot.position, snapshot.sample_rate);
+                self.beat = if self.graph_target != Some(snapshot.stamp) {
+                    snapshot.session_beat
+                } else {
+                    tempo.frame_to_beat(snapshot.position, snapshot.sample_rate)
+                };
             }
             let frame = tempo.beat_to_frame(self.beat, output.sample_rate());
             output.control().stop();
@@ -1368,11 +1394,13 @@ impl Playback {
     }
 
     pub fn stop(&mut self) {
+        self.cancel_mapped_session();
         self.routing_release = None;
         self.external_midi.playing(false);
         if self.connecting_output() {
             self.pending = None;
             self.preparing = false;
+            self.selecting_mapped_output = false;
         }
         if let Some(output) = &mut self.output {
             output.control().stop();
@@ -1383,6 +1411,7 @@ impl Playback {
     }
 
     pub fn seek(&mut self, beat: f64, tempo: &TempoMap) {
+        self.cancel_mapped_session();
         self.routing_release = None;
         self.beat = beat.clamp(0.0, 1.0e9);
         self.arrangement_play_anchor = self.beat;
@@ -1394,7 +1423,9 @@ impl Playback {
 
     pub fn replace_project(&mut self) {
         self.stop();
+        let mapped_output = self.mapped_output.take();
         self.disconnect_output();
+        self.mapped_output = mapped_output;
         self.hosted_permissions.clear();
         self.custom_permissions.clear();
     }
@@ -1410,6 +1441,9 @@ impl Playback {
     }
 
     fn release_output(&mut self) {
+        self.cancel_mapped_session();
+        self.mapped_output = None;
+        self.selecting_mapped_output = false;
         self.external_midi.playing(false);
         self.output = None;
         self.dsp_monitor.stream_changed();
@@ -1450,7 +1484,7 @@ impl Playback {
         self.output.is_some() || self.playing
     }
 
-    fn advance_fold(&mut self, target: GraphStamp) -> bool {
+    fn advance_revision(&mut self, target: GraphStamp) -> bool {
         let (Some(output), Some(old)) = (&mut self.output, self.graph_target) else {
             return false;
         };
@@ -1458,7 +1492,7 @@ impl Playback {
             || self.unpublished_non_routing_edit
             || old.generation != target.generation
             || old.revision.checked_add(1) != Some(target.revision)
-            || output.control().publish_device_fold(target).is_err()
+            || output.control().publish_applied_revision(target).is_err()
         {
             return false;
         }
@@ -1491,8 +1525,9 @@ impl Playback {
         session: &ProjectSession,
         mut change: GraphChange,
     ) -> bool {
-        if change == GraphChange::DeviceFold {
-            if self.advance_fold(stamp(session)) {
+        self.cancel_mapped_session();
+        if change == GraphChange::PreserveRender {
+            if self.advance_revision(stamp(session)) {
                 return true;
             }
             // An outstanding or rejected edit must be prepared from the latest document.
@@ -1598,6 +1633,8 @@ impl Playback {
     }
 
     fn setup_failed(&mut self, error: String) {
+        self.cancel_mapped_session();
+        self.selecting_mapped_output = false;
         self.preparing = false;
         self.routing_release = None;
         self.error = Some(if self.playing {
@@ -1608,6 +1645,9 @@ impl Playback {
     }
 
     fn poll_graph(&mut self, _ctx: &Context, session: &ProjectSession, tempo: &TempoMap) {
+        if self.external_midi.enabled() {
+            self.cancel_mapped_session();
+        }
         let Some(job) = &self.pending else { return };
         let result = match job.result.try_recv() {
             Ok(result) => result,
@@ -1684,7 +1724,7 @@ impl Playback {
                     let control = output.control();
                     control.reclaim();
                     let result = match change {
-                        GraphChange::Routing | GraphChange::DeviceFold => {
+                        GraphChange::Routing | GraphChange::PreserveRender => {
                             control.publish_routing_edit(target, renderer)
                         }
                         GraphChange::SessionGates => {
@@ -1694,6 +1734,7 @@ impl Playback {
                             control.publish_session_slot_length(target, renderer, slot)
                         }
                         GraphChange::Replace => control.publish(target, renderer),
+                        GraphChange::Tempo => control.publish_preserving_beat(target, renderer),
                     };
                     match result {
                         Ok(()) => {
@@ -1980,7 +2021,7 @@ impl Playback {
             self.peak = [0.0; 2];
         } else if self.playing && playing {
             let session_active = self.session_transport_active(&snapshot);
-            self.beat = if session_active {
+            self.beat = if session_active || self.graph_target != Some(snapshot.stamp) {
                 snapshot.session_beat
             } else {
                 tempo.frame_to_beat(position, sample_rate)
@@ -2009,6 +2050,23 @@ impl Playback {
             400
         };
         ctx.request_repaint_after(Duration::from_millis(refresh_ms));
+    }
+
+    pub(crate) fn tempo_write_available(&self, session: &ProjectSession) -> bool {
+        session.document().manifest()["transport"]["loopOn"] != true
+            && !self.preparing
+            && self
+                .output
+                .as_ref()
+                .is_none_or(|output| output.count_in_remaining() == 0)
+            && self.snapshot.as_ref().is_none_or(|snapshot| {
+                snapshot.playing
+                    && snapshot.stamp == stamp(session)
+                    && !snapshot.closed
+                    && !snapshot.faulted
+                    && !snapshot.render_faulted
+                    && !self.session_transport_active(snapshot)
+            })
     }
 
     fn session_transport_active(&self, snapshot: &Snapshot) -> bool {
@@ -2186,6 +2244,9 @@ impl Playback {
         session: &ProjectSession,
         action: StudioPlayback,
     ) -> Result<(), String> {
+        if self.cancel_mapped_session_action(action) && self.output.is_none() {
+            return Ok(());
+        }
         let expected = stamp(session);
         let map_track = |track| {
             session
@@ -2219,13 +2280,23 @@ impl Playback {
         let mut start_on_submit = matches!(action, StudioPlayback::LaunchScene(_));
         let request = match action {
             StudioPlayback::LaunchScene(scene) => control.queue_scene(expected, scene),
-            StudioPlayback::LaunchSlot { track, scene } => {
+            StudioPlayback::LaunchSlot { track, scene }
+            | StudioPlayback::LaunchSlotWithVelocity { track, scene, .. } => {
                 let index = map_track(track)?;
                 if is_group(index) {
                     control.queue_slot_group(expected, index, scene)
                 } else {
                     start_on_submit = true;
-                    control.queue_slot(expected, index, scene)
+                    if let StudioPlayback::LaunchSlotWithVelocity { velocity, .. } = action {
+                        control.queue_slot_with_velocity(
+                            expected,
+                            index,
+                            scene,
+                            f32::from(velocity) / f32::from(u16::MAX),
+                        )
+                    } else {
+                        control.queue_slot(expected, index, scene)
+                    }
                 }
             }
             StudioPlayback::CancelScene(scene) => control.cancel_scene_if_pending(expected, scene),
@@ -2602,7 +2673,8 @@ fn poll_studio(
                             StudioPlayback::LaunchScene(_),
                             SessionOutcome::Queued { .. }
                         ) | (
-                            StudioPlayback::LaunchSlot { .. },
+                            StudioPlayback::LaunchSlot { .. }
+                                | StudioPlayback::LaunchSlotWithVelocity { .. },
                             SessionOutcome::SlotQueued { .. }
                                 | SessionOutcome::SlotGroupQueued { .. }
                         )
@@ -3423,4 +3495,85 @@ fn missing_linux_output_is_visible_before_playback_and_while_using_the_silent_cl
         Some("Playback is silent. Connect an audio output to hear it.")
     );
     assert_eq!(playback.record_monitor_rate(), None);
+}
+
+#[cfg(test)]
+mod tempo_recording_tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::{Action, Desktop, record::tempo::Gesture};
+
+    fn await_clock(app: &mut Desktop, ctx: &Context, ready: impl Fn(Snapshot) -> bool) -> Snapshot {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let workspace = app.workspace.as_mut().unwrap();
+            app.playback.tick(
+                ctx,
+                &mut workspace.session,
+                &workspace.song.tempo,
+                workspace.song.end_beat,
+                false,
+                |_| {},
+            );
+            assert_eq!(app.playback.error, None);
+            if let Some(snapshot) = app.playback.snapshot.filter(|snapshot| ready(*snapshot)) {
+                return snapshot;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for the software playback clock"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn f0075_released_tempo_write_reaches_the_running_playback_clock() {
+        let ctx = Context::default();
+        let mut app = Desktop::empty(None, Vec::new());
+        app.replace(ProjectDocument::new(), &ctx);
+        let workspace = app.workspace.as_ref().unwrap();
+        let before = workspace.session.stamp();
+        app.playback
+            .connect_recording_test_clock(&workspace.session);
+        app.playback.seek(2.0, &workspace.song.tempo);
+        app.playback.play_recording_test_clock();
+        let initial = await_clock(&mut app, &ctx, |snapshot| {
+            snapshot.playing && snapshot.session_beat >= 2.0
+        });
+        app.dispatch(Action::ToggleTempoRecording, &ctx);
+        app.dispatch(
+            Action::TempoGesture(
+                before,
+                Some(Gesture::Drag {
+                    bpm: 60.0,
+                    changed: true,
+                }),
+            ),
+            &ctx,
+        );
+        let still_playing = await_clock(&mut app, &ctx, |snapshot| {
+            snapshot.session_beat >= initial.session_beat + 0.1
+        });
+        assert_eq!(still_playing.session_bpm, 120.0);
+
+        app.dispatch(
+            Action::TempoGesture(
+                before,
+                Some(Gesture::Release {
+                    bpm: 60.0,
+                    changed: true,
+                }),
+            ),
+            &ctx,
+        );
+        let target = stamp(&app.workspace.as_ref().unwrap().session);
+        assert_eq!(target.revision, before.revision + 1);
+        let committed = await_clock(&mut app, &ctx, |snapshot| snapshot.stamp == target);
+        assert!(committed.playing);
+        assert_eq!(committed.session_bpm, 60.0);
+        assert!(committed.session_beat >= still_playing.session_beat);
+        assert!(committed.position > still_playing.position);
+    }
 }
