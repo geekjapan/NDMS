@@ -66,6 +66,8 @@ pub struct SessionReceipt {
     pub outcome: SessionOutcome,
     pub(crate) seek_version: u64,
     has_stopped_slots: bool,
+    stopped_scene: Option<usize>,
+    start_on_accept: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,8 +205,27 @@ pub enum SessionEventKind {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Command {
+pub enum SessionPlayback {
     QueueScene(usize),
+    QueueSlotWithVelocity {
+        track: usize,
+        scene: usize,
+        velocity: f32,
+    },
+    ReleaseSlot {
+        track: usize,
+        scene: usize,
+    },
+    StopSlot(usize),
+    StopScene(usize),
+    StopAllSession,
+    ReturnToArrangement,
+    ReturnTrackToArrangement(usize),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Command {
+    Playback(SessionPlayback),
     QueueLandingScene {
         scene: usize,
         quantum: Option<f64>,
@@ -220,8 +241,6 @@ pub(crate) enum Command {
     },
     CancelScene,
     CancelSceneIfPending(usize),
-    ReturnToArrangement,
-    ReturnTrackToArrangement(usize),
     QueueSlot {
         track: usize,
         scene: usize,
@@ -229,11 +248,6 @@ pub(crate) enum Command {
     QueueSlotGroup {
         group: usize,
         scene: usize,
-    },
-    QueueSlotWithVelocity {
-        track: usize,
-        scene: usize,
-        velocity: f32,
     },
     ToggleSlot {
         track: usize,
@@ -244,14 +258,7 @@ pub(crate) enum Command {
         track: usize,
         scene: usize,
     },
-    ReleaseSlot {
-        track: usize,
-        scene: usize,
-    },
-    StopSlot(usize),
     StopSlotGroup(usize),
-    StopScene(usize),
-    StopAllSession,
     CaptureActiveSlots,
     StartPass,
     SnapshotActiveScene,
@@ -261,24 +268,18 @@ pub(crate) enum Command {
 
 impl Command {
     pub(crate) fn interrupts_midi_preview(self) -> bool {
-        matches!(
-            self,
-            Self::QueueScene(_)
-                | Self::QueueLandingScene { .. }
-                | Self::QueueSlotImmediate { .. }
-                | Self::QueueRecordingBoundary { .. }
-                | Self::QueueSlot { .. }
-                | Self::QueueSlotGroup { .. }
-                | Self::QueueSlotWithVelocity { .. }
-                | Self::ToggleSlot { .. }
-                | Self::StopSlot(_)
-                | Self::StopSlotGroup(_)
-                | Self::StopScene(_)
-                | Self::StopAllSession
-                | Self::ReturnToArrangement
-                | Self::ReturnTrackToArrangement(_)
-                | Self::StartPass
-        )
+        match self {
+            Self::Playback(action) => !matches!(action, SessionPlayback::ReleaseSlot { .. }),
+            Self::QueueLandingScene { .. }
+            | Self::QueueSlotImmediate { .. }
+            | Self::QueueRecordingBoundary { .. }
+            | Self::QueueSlot { .. }
+            | Self::QueueSlotGroup { .. }
+            | Self::ToggleSlot { .. }
+            | Self::StopSlotGroup(_)
+            | Self::StartPass => true,
+            _ => false,
+        }
     }
 }
 
@@ -288,14 +289,16 @@ pub(crate) struct Request {
     pub stamp: GraphStamp,
     pub seek_version: u64,
     pub command: Command,
+    reviewed: Option<(u64, u64)>,
 }
 
 pub(crate) struct SessionControl {
     requests: Producer<Request>,
     receipts: Consumer<SessionReceipt>,
     outstanding: VecDeque<(SessionRequestId, GraphStamp)>,
-    group_start: Option<(GraphStamp, u64)>,
+    launch_start: Option<(GraphStamp, u64, Option<usize>)>,
     events: Consumer<SessionEvent>,
+    last_transition: u64,
     event_loss: Arc<AtomicU64>,
     closed_through: Arc<AtomicU64>,
     latest_pass: Option<SessionRequestId>,
@@ -305,6 +308,7 @@ pub(crate) struct SessionAudio {
     requests: Consumer<Request>,
     receipts: Producer<SessionReceipt>,
     events: Producer<SessionEvent>,
+    last_transition: u64,
     event_loss: Arc<AtomicU64>,
     closed_through: Arc<AtomicU64>,
     event_sequence: u64,
@@ -323,8 +327,9 @@ pub(crate) fn connect() -> (SessionControl, SessionAudio) {
             requests: request_out,
             receipts: receipt_in,
             outstanding: VecDeque::with_capacity(REQUEST_CAPACITY),
-            group_start: None,
+            launch_start: None,
             events: event_in,
+            last_transition: 0,
             event_loss: Arc::clone(&event_loss),
             closed_through: Arc::clone(&closed_through),
             latest_pass: None,
@@ -333,6 +338,7 @@ pub(crate) fn connect() -> (SessionControl, SessionAudio) {
             requests: request_in,
             receipts: receipt_out,
             events: event_out,
+            last_transition: 0,
             event_loss,
             closed_through,
             event_sequence: 0,
@@ -356,11 +362,16 @@ impl SessionControl {
             .is_some_and(|id| id.0 > self.closed_through.load(Ordering::Acquire))
     }
 
+    pub fn events_current(&self, loss: u64) -> bool {
+        self.events.is_empty() && self.event_loss() == loss
+    }
+
     pub fn submit(
         &mut self,
         stamp: GraphStamp,
         seek_version: u64,
         command: Command,
+        reviewed_loss: Option<u64>,
     ) -> Result<SessionRequestId, SessionSubmitError> {
         if self.outstanding.len() >= REQUEST_CAPACITY {
             return Err(SessionSubmitError::Full);
@@ -372,15 +383,18 @@ impl SessionControl {
                 stamp,
                 seek_version,
                 command,
+                reviewed: reviewed_loss.map(|loss| (self.last_transition, loss)),
             })
             .map_err(|_| SessionSubmitError::Full)?;
         self.outstanding.push_back((id, stamp));
         Ok(id)
     }
 
-    pub fn take_group_start(&mut self) -> Option<(GraphStamp, u64)> {
+    pub fn take_launch_start(&mut self) -> Option<(GraphStamp, u64)> {
         if self.outstanding.is_empty() {
-            self.group_start.take()
+            self.launch_start
+                .take()
+                .map(|(stamp, seek, _)| (stamp, seek))
         } else {
             None
         }
@@ -390,10 +404,21 @@ impl SessionControl {
         if let Ok(receipt) = self.receipts.pop() {
             let key = self.outstanding.pop_front();
             debug_assert_eq!(key, Some((receipt.id, receipt.stamp)));
-            if !receipt.has_stopped_slots {
-                self.group_start = None;
-            } else if matches!(receipt.outcome, SessionOutcome::SlotGroupQueued { .. }) {
-                self.group_start = Some((receipt.stamp, receipt.seek_version));
+            if receipt.start_on_accept {
+                let scene = match receipt.outcome {
+                    SessionOutcome::Queued { scene, .. } => Some(scene),
+                    _ => None,
+                };
+                self.launch_start = Some((receipt.stamp, receipt.seek_version, scene));
+            }
+            if let Some((_, _, scene)) = self.launch_start {
+                let pending = match scene {
+                    Some(scene) => receipt.stopped_scene == Some(scene),
+                    None => receipt.has_stopped_slots,
+                };
+                if !pending {
+                    self.launch_start = None;
+                }
             }
             return Some(receipt);
         }
@@ -408,6 +433,8 @@ impl SessionControl {
                     outcome: SessionOutcome::Closed,
                     seek_version: 0,
                     has_stopped_slots: false,
+                    stopped_scene: None,
+                    start_on_accept: false,
                 })
         } else {
             None
@@ -415,7 +442,11 @@ impl SessionControl {
     }
 
     pub fn event(&mut self) -> Option<SessionEvent> {
-        self.events.pop().ok()
+        let event = self.events.pop().ok()?;
+        if matches!(event.kind, SessionEventKind::Transition(_)) {
+            self.last_transition = event.sequence;
+        }
+        Some(event)
     }
 
     pub fn event_loss(&self) -> u64 {
@@ -473,11 +504,17 @@ impl SessionAudio {
         self.requests.pop().ok()
     }
 
+    pub fn superseded(&self, request: Request) -> bool {
+        request.reviewed.is_some_and(|(transition, loss)| {
+            transition != self.last_transition || loss != self.event_loss.load(Ordering::Acquire)
+        })
+    }
+
     pub fn acknowledge(
         &mut self,
         request: Request,
         outcome: SessionOutcome,
-        has_stopped_slots: bool,
+        stopped: Option<&Renderer>,
     ) {
         self.receipts
             .push(SessionReceipt {
@@ -485,7 +522,14 @@ impl SessionAudio {
                 stamp: request.stamp,
                 outcome,
                 seek_version: request.seek_version,
-                has_stopped_slots,
+                has_stopped_slots: stopped.is_some_and(Renderer::has_active_or_pending_slots),
+                stopped_scene: stopped.and_then(Renderer::pending_scene),
+                start_on_accept: matches!(outcome, SessionOutcome::SlotGroupQueued { .. })
+                    || request.reviewed.is_some()
+                        && matches!(
+                            outcome,
+                            SessionOutcome::Queued { .. } | SessionOutcome::SlotQueued { .. }
+                        ),
             })
             .expect("reserved Session receipt slot");
     }
@@ -516,6 +560,8 @@ impl SessionAudio {
         };
         if self.events.push(event).is_err() {
             self.note_loss();
+        } else if matches!(kind, SessionEventKind::Transition(_)) {
+            self.last_transition = event.sequence;
         }
     }
 
@@ -630,7 +676,7 @@ impl SessionAudio {
             }
             Command::CaptureActiveSlots => self.capture_slots(renderer, request.stamp, None),
             Command::StartPass => self.capture_slots(renderer, request.stamp, Some(request.id)),
-            Command::QueueScene(scene) => {
+            Command::Playback(SessionPlayback::QueueScene(scene)) => {
                 let before = renderer.session_bpm();
                 match renderer.queue_scene_with_arrangement(scene, arrangement_running) {
                     Ok(frame) => {
@@ -698,13 +744,13 @@ impl SessionAudio {
             Command::CancelSceneIfPending(scene) => SessionOutcome::Canceled {
                 was_pending: renderer.pending_scene() == Some(scene) && renderer.cancel_scene(),
             },
-            Command::ReturnToArrangement => {
+            Command::Playback(SessionPlayback::ReturnToArrangement) => {
                 renderer.return_to_arrangement_with_session_changes(|change| {
                     self.transition(stamp, change)
                 });
                 SessionOutcome::ReturnedToArrangement
             }
-            Command::ReturnTrackToArrangement(track) => {
+            Command::Playback(SessionPlayback::ReturnTrackToArrangement(track)) => {
                 match renderer.return_track_to_arrangement_with_session_changes(track, |change| {
                     self.transition(stamp, change)
                 }) {
@@ -740,11 +786,11 @@ impl SessionAudio {
                     Err(error) => SessionOutcome::Rejected(error),
                 }
             }
-            Command::QueueSlotWithVelocity {
+            Command::Playback(SessionPlayback::QueueSlotWithVelocity {
                 track,
                 scene,
                 velocity,
-            } => {
+            }) => {
                 match renderer.queue_slot_with_velocity(track, scene, velocity, arrangement_running)
                 {
                     Ok(frame) => SessionOutcome::SlotQueued {
@@ -765,27 +811,34 @@ impl SessionAudio {
                 track,
                 was_pending: renderer.cancel_slot_if_pending(track, scene),
             },
-            Command::ReleaseSlot { track, scene } => match renderer.release_slot(track, scene) {
-                Ok(frame) => SessionOutcome::SlotReleased {
-                    track,
-                    scene,
-                    frame,
-                },
-                Err(error) => SessionOutcome::Rejected(error),
-            },
-            Command::StopSlot(track) => match renderer.stop_slot(track) {
-                Ok(frame) => SessionOutcome::SlotStopped { track, frame },
-                Err(error) => SessionOutcome::Rejected(error),
-            },
+            Command::Playback(SessionPlayback::ReleaseSlot { track, scene }) => {
+                match renderer.release_slot(track, scene) {
+                    Ok(frame) => SessionOutcome::SlotReleased {
+                        track,
+                        scene,
+                        frame,
+                    },
+                    Err(error) => SessionOutcome::Rejected(error),
+                }
+            }
+            Command::Playback(SessionPlayback::StopSlot(track)) => {
+                match renderer.stop_slot(track) {
+                    Ok(frame) => SessionOutcome::SlotStopped { track, frame },
+                    Err(error) => SessionOutcome::Rejected(error),
+                }
+            }
             Command::StopSlotGroup(group) => match renderer.stop_slot_group(group, playing) {
                 Ok(frame) => SessionOutcome::SlotGroupStopped { frame },
                 Err(error) => SessionOutcome::Rejected(error),
             },
-            Command::StopScene(scene) => match renderer.stop_scene(scene) {
-                Ok(frame) => SessionOutcome::SceneStopped { scene, frame },
-                Err(error) => SessionOutcome::Rejected(error),
-            },
-            Command::StopAllSession => match renderer.stop_all_session() {
+            Command::Playback(SessionPlayback::StopScene(scene)) => {
+                match renderer.stop_scene(scene) {
+                    Ok(frame) => SessionOutcome::SceneStopped { scene, frame },
+                    Err(error) => SessionOutcome::Rejected(error),
+                }
+            }
+            Command::Playback(SessionPlayback::StopAllSession) => match renderer.stop_all_session()
+            {
                 Ok(frame) => SessionOutcome::SessionStopped { frame },
                 Err(error) => SessionOutcome::Rejected(error),
             },

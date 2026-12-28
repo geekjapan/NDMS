@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::{Arc, Mutex};
 
+pub use ndms_session::SessionAction;
 use ndms_session::{Stamp, TrackId};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -43,39 +44,6 @@ impl SessionActionKind {
             _ => return None,
         })
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum SessionAction {
-    LaunchScene {
-        scene: usize,
-    },
-    LaunchSlot {
-        track: TrackId,
-        scene: usize,
-        velocity: f32,
-    },
-    ReleaseSlot {
-        track: TrackId,
-        scene: usize,
-    },
-    StopSlot {
-        track: TrackId,
-    },
-    StopScene {
-        scene: usize,
-    },
-    StopAll,
-    CancelScene {
-        scene: usize,
-    },
-    CancelSlot {
-        track: TrackId,
-        scene: usize,
-    },
-    BackToArrangement {
-        track: Option<TrackId>,
-    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

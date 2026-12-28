@@ -3237,8 +3237,10 @@ impl Desktop {
                         && !self.parameter_recording_pending()
                         && !self.tempo_recording.write_armed()
                         && !self.strata_busy()
-                        && (matches!(request, TransportCommand::Stop)
-                            || (!self.playback.preparing && !self.playback.connecting_output()));
+                        && (matches!(
+                            request,
+                            ndms_scripts::PlaybackAction::Transport(TransportCommand::Stop)
+                        ) || (!self.playback.preparing && !self.playback.connecting_output()));
                     let can_play = self.play_ready();
                     if let Some(workspace) = &mut self.workspace {
                         self.scripts.resolve_transport(

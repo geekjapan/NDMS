@@ -58,12 +58,14 @@ pub use source_reads::{
 };
 mod live;
 pub use live::MAX_SHARED_LIVE_SNAPSHOT_BYTES;
+mod playback;
 mod theme;
 mod track_inputs;
 mod track_instrument;
 mod track_order;
 mod twin;
 mod wire;
+pub use playback::PlaybackAction;
 #[cfg(feature = "worker")]
 pub mod worker;
 #[cfg(feature = "worker")]
@@ -85,7 +87,6 @@ use thiserror::Error;
 
 use arrangement::Arrangement;
 use listeners::EventPermit;
-use ndms_session::TransportCommand;
 use project_view::{DeviceChain, ProjectView, Track, Transport};
 use wire::{MAX_ARGUMENTS, MAX_EDITS, MAX_SOURCE, MAX_TRACKS, Request, RunMode};
 
@@ -1018,9 +1019,11 @@ impl ScriptHost {
         };
         let playback = if let Some(command) = output.transport_action {
             let project = &run.request.project;
-            if matches!(command, TransportCommand::Seek { beat } if !(0.0..=1e8).contains(&beat)) {
-                return Err(ScriptError::Input("invalid seek position"));
-            }
+            command
+                .validate(&run.request.arrangement, project, |id, track| {
+                    run.ids.contains(&(id, track))
+                })
+                .map_err(ScriptError::Input)?;
             Some(PlaybackRequest {
                 command,
                 epoch: project
@@ -1701,7 +1704,7 @@ impl ScriptHost {
         cancel: &Cancellation,
         epoch: u64,
         live: ScriptTransport,
-        apply: &mut impl FnMut(&ProjectSession, TransportCommand) -> Result<(), ScriptError>,
+        apply: &mut impl FnMut(&ProjectSession, PlaybackAction) -> Result<(), ScriptError>,
     ) -> Result<RunResult, ScriptError> {
         self.commit_tool(
             session,
@@ -1941,7 +1944,7 @@ impl ScriptHost {
 }
 
 type TransportOwner<'a> =
-    dyn FnMut(&ProjectSession, TransportCommand) -> Result<(), ScriptError> + 'a;
+    dyn FnMut(&ProjectSession, PlaybackAction) -> Result<(), ScriptError> + 'a;
 
 enum CommitKind<'a> {
     Regular,
@@ -2160,7 +2163,7 @@ impl ScriptRun {
 }
 
 struct PlaybackRequest {
-    command: TransportCommand,
+    command: PlaybackAction,
     epoch: u64,
     playing: bool,
     beat: f64,
@@ -2199,7 +2202,7 @@ impl StagedRun {
         self.declaration.as_ref()
     }
 
-    pub fn transport_action(&self) -> Option<TransportCommand> {
+    pub fn transport_action(&self) -> Option<PlaybackAction> {
         self.playback.as_ref().map(|request| request.command)
     }
 

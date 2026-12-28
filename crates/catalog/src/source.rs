@@ -10,7 +10,7 @@ use std::{
 use sha2::{Digest, Sha256};
 use url::{Host, Url};
 
-use crate::{Cancellation, Error};
+use crate::{Cancellation, Error, Kind};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Source(Location);
@@ -19,6 +19,8 @@ pub struct Source(Location);
 enum Location {
     File { path: PathBuf, selected: PathBuf },
     Http(Url),
+    Nota(Kind),
+    Archive(Url),
 }
 
 impl Source {
@@ -33,6 +35,18 @@ impl Source {
         Ok(Self(Location::Http(loopback(Url::parse(address))?)))
     }
 
+    /// The fixed schema-1 indexes used by Nota. Loading still needs an explicit UI action.
+    pub fn nota(kind: Kind) -> Self {
+        Self(Location::Nota(kind))
+    }
+
+    pub fn registry_kind(&self) -> Option<Kind> {
+        match self.0 {
+            Location::Nota(kind) => Some(kind),
+            _ => None,
+        }
+    }
+
     pub fn is_file(&self) -> bool {
         matches!(self.0, Location::File { .. })
     }
@@ -40,7 +54,8 @@ impl Source {
     pub fn description(&self) -> String {
         match &self.0 {
             Location::File { path, .. } => path.display().to_string(),
-            Location::Http(url) => url.to_string(),
+            Location::Http(url) | Location::Archive(url) => url.to_string(),
+            Location::Nota(kind) => index_url(*kind).to_owned(),
         }
     }
 
@@ -87,6 +102,8 @@ impl Source {
                     path,
                 }))
             }
+            Location::Nota(kind) => Ok(Self(Location::Archive(archive_url(*kind, location)?))),
+            Location::Archive(_) => Err(Error::Unavailable),
             Location::Http(index) => {
                 let url = loopback(index.join(location))?;
                 if index.origin() != url.origin() {
@@ -97,9 +114,11 @@ impl Source {
         }
     }
 
-    pub(crate) fn reader(&self) -> Result<Box<dyn Read>, Error> {
+    pub(crate) fn reader(&self, cancel: &Cancellation) -> Result<Box<dyn Read>, Error> {
         match &self.0 {
             Location::File { path, .. } => Ok(Box::new(regular_file(path)?)),
+            Location::Nota(kind) => read_public(index_url(*kind), false, cancel),
+            Location::Archive(url) => read_public(url.as_str(), true, cancel),
             Location::Http(url) => {
                 let agent: ureq::Agent = ureq::Agent::config_builder()
                     .proxy(None)
@@ -117,6 +136,135 @@ impl Source {
             }
         }
     }
+}
+
+pub(crate) fn index_url(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Skill => "https://nota-daw.github.io/nota-skill-registry/index.json",
+        Kind::SamplePack => "https://nota-daw.github.io/nota-samples-registry/index.json",
+        Kind::Plugin => "https://nota-daw.github.io/nota-plugins-registry/index.json",
+        Kind::Theme => "https://nota-daw.github.io/nota-themes-registry/index.json",
+    }
+}
+
+fn archive_url(kind: Kind, location: &str) -> Result<Url, Error> {
+    const BAD: Error = Error::Invalid("Expected a GitHub ZIP for this Nota registry");
+    let url = Url::parse(location).map_err(|_| BAD)?;
+    let path = location.strip_prefix("https://github.com/").ok_or(BAD)?;
+    if location != url.as_str()
+        || !path.ends_with(".zip")
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(BAD);
+    }
+    let parts: Vec<_> = path.split('/').collect();
+    if parts.iter().any(|s| {
+        s.is_empty()
+            || *s == "."
+            || *s == ".."
+            || !s
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
+    }) {
+        return Err(BAD);
+    }
+    match (kind, parts.as_slice()) {
+        (
+            Kind::Skill,
+            [
+                "nota-daw",
+                "nota-skill-registry",
+                "releases",
+                "download",
+                _,
+                _,
+            ],
+        )
+        | (Kind::SamplePack, [_, _, "releases", "download", _, _] | [_, _, "archive", _]) => {
+            Ok(url)
+        }
+        _ => Err(BAD),
+    }
+}
+
+// GitHub returns a temporary signed download URL. Never persist or report it.
+fn archive_redirect(initial: &str, location: &str) -> Result<Url, Error> {
+    let url = Url::parse(location).map_err(|_| Error::Unavailable)?;
+    let path = initial
+        .strip_prefix("https://github.com/")
+        .ok_or(Error::Unavailable)?;
+    let trusted = match path.split('/').collect::<Vec<_>>().as_slice() {
+        [owner, repo, "archive", _] => {
+            url.host_str() == Some("codeload.github.com")
+                && url.path().starts_with(&format!("/{owner}/{repo}/zip/"))
+        }
+        [_, _, "releases", "download", _, _] => {
+            url.host_str() == Some("release-assets.githubusercontent.com")
+        }
+        _ => false,
+    };
+    if !trusted
+        || url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(Error::Invalid("Unexpected GitHub archive redirect"));
+    }
+    Ok(url)
+}
+
+fn read_public(
+    address: &str,
+    archive: bool,
+    cancel: &Cancellation,
+) -> Result<Box<dyn Read>, Error> {
+    let agent = ureq::Agent::config_builder()
+        .https_only(true)
+        .proxy(None)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .timeout_recv_body(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(if archive { 90 } else { 20 })))
+        .build()
+        .new_agent();
+    public_response(address, archive, cancel, |address| {
+        agent
+            .get(address)
+            .header("User-Agent", "NDMS-catalog")
+            .call()
+            .map_err(|_| Error::Invalid("Could not reach the public catalog or archive"))
+    })
+}
+
+fn public_response(
+    address: &str,
+    archive: bool,
+    cancel: &Cancellation,
+    mut get: impl FnMut(&str) -> Result<ureq::http::Response<ureq::Body>, Error>,
+) -> Result<Box<dyn Read>, Error> {
+    cancel.check()?;
+    let mut response = get(address)?;
+    if archive && matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        let location = response
+            .headers()
+            .get("location")
+            .and_then(|header| header.to_str().ok())
+            .ok_or(Error::Unavailable)?;
+        let redirect = archive_redirect(address, location)?;
+        cancel.check()?;
+        response = get(redirect.as_str())?;
+    }
+    cancel.check()?;
+    if response.status() != 200 {
+        return Err(Error::Invalid(
+            "Public catalog or archive did not return HTTP 200",
+        ));
+    }
+    Ok(Box::new(response.into_body().into_reader()))
 }
 
 fn loopback(url: Result<Url, url::ParseError>) -> Result<Url, Error> {
@@ -186,6 +334,153 @@ pub(crate) fn copy(
     }
 }
 
-pub(crate) fn sha256(bytes: &[u8]) -> String {
+pub fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+#[cfg(test)]
+mod public_tests {
+    use super::*;
+
+    #[test]
+    fn fixed_registries_only_accept_their_own_kinds_of_archive() {
+        let skill = Source::nota(Kind::Skill);
+        let pack = Source::nota(Kind::SamplePack);
+        let file =
+            "https://github.com/nota-daw/nota-skill-registry/releases/download/v1.2/demo.zip";
+        assert_eq!(skill.asset(file).unwrap().description(), file);
+        let foreign = "https://github.com/example/audio/releases/download/v1/demo.zip";
+        assert!(skill.asset(foreign).is_err());
+        assert!(pack.asset(foreign).is_ok());
+        assert!(
+            pack.asset("https://github.com/example/audio/archive/1.2.3.zip")
+                .is_ok()
+        );
+        for kind in [Kind::Theme, Kind::Plugin] {
+            assert!(Source::nota(kind).asset(file).is_err());
+        }
+        for bad in [
+            "file:///tmp/demo.zip",
+            "https://loopback.invalid/audio/demo.zip",
+            "https://github.com:8080/a/b/archive/foo.zip",
+            "https://user@github.com/a/b/archive/bar.zip",
+            "http://127.0.0.1:80/main.zip",
+            "https://github.com/a/b/archive/sub%2Fdemo.zip",
+            "https://github.com/a/b/archive/demo.zip?test=foo.zip",
+            "https://github.com/a/b/archive/demo.zip#foo.zip",
+            "https://github.com/a/b/other/demo.zip",
+            "https://github.com/a/b/archive/skip/../demo.zip",
+            "https://github.com/a/b/archive/other.exe",
+            "https://github.com/a/b/releases/download/v1/",
+        ] {
+            assert!(pack.asset(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            skill.description(),
+            "https://nota-daw.github.io/nota-skill-registry/index.json"
+        );
+        assert!(Source::loopback(&skill.description()).is_err());
+        assert!(skill.asset(file).unwrap().asset(file).is_err());
+    }
+
+    #[test]
+    fn github_redirects_require_a_live_request_and_stop_after_one_hop() {
+        let archive = "https://github.com/example/repo/archive/v1.zip";
+        let target = "https://codeload.github.com/example/repo/zip/v1";
+        for (stop, second_redirect, expected) in
+            [(true, false, 1), (false, false, 2), (false, true, 2)]
+        {
+            let mut count = 0;
+            let cancel = Cancellation::default();
+            let result = public_response(archive, true, &cancel, |url| {
+                count += 1;
+                assert_eq!(url, if count == 1 { archive } else { target });
+                if stop {
+                    cancel.cancel();
+                }
+                let status = if count == 1 || second_redirect {
+                    302
+                } else {
+                    200
+                };
+                Ok(ureq::http::Response::builder()
+                    .status(status)
+                    .header("Location", target)
+                    .body(ureq::Body::builder().data(b"synthetic".to_vec()))
+                    .unwrap())
+            });
+            assert_eq!(count, expected);
+            if stop {
+                assert!(matches!(result, Err(Error::Cancelled)));
+            } else if second_redirect {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(io::read_to_string(result.unwrap()).unwrap(), "synthetic");
+            }
+        }
+    }
+
+    #[test]
+    fn github_archive_destinations_are_scoped_to_the_archive_type() {
+        let release = "https://github.com/example/repo/releases/download/v1/demo.zip";
+        let archive = "https://github.com/example/repo/archive/v1.zip";
+        let asset = "https://release-assets.githubusercontent.com/example/demo.zip?part=1";
+        let snapshot = "https://codeload.github.com/example/repo/zip/v1";
+        assert!(archive_redirect(release, asset).is_ok());
+        assert!(
+            archive_redirect(
+                "https://github.com/example/archive/releases/download/archive/demo.zip",
+                asset
+            )
+            .is_ok()
+        );
+        assert!(
+            archive_redirect(
+                "https://github.com/archive/repo/archive/v1.zip",
+                "https://codeload.github.com/archive/repo/zip/v1"
+            )
+            .is_ok()
+        );
+        assert!(archive_redirect(archive, snapshot).is_ok());
+        assert!(archive_redirect(archive, asset).is_err());
+        assert!(archive_redirect(release, snapshot).is_err());
+        assert!(
+            archive_redirect(archive, "https://codeload.github.com/example/other/zip/v1").is_err()
+        );
+        for bad in [
+            "https://release-assets.githubusercontent.com.invalid/demo",
+            "https://example@release-assets.githubusercontent.com/demo",
+            "http://release-assets.githubusercontent.com/demo",
+            "https://release-assets.githubusercontent.com:8443/demo",
+            "https://release-assets.githubusercontent.com/demo#fragment",
+            "file:///tmp/demo",
+            "//github.com/demo",
+        ] {
+            assert!(archive_redirect(release, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    #[ignore = "contacts the four public Nota indexes, never package URLs"]
+    fn public_nota_indexes_load_without_acquiring_artifacts() {
+        for kind in [Kind::Plugin, Kind::SamplePack, Kind::Skill, Kind::Theme] {
+            let catalog =
+                crate::Catalog::load(Source::nota(kind), &Cancellation::default()).unwrap();
+            let count = catalog.packages().len();
+            let available = catalog
+                .packages()
+                .iter()
+                .filter(|p| catalog.desktop_unavailable_reason(p).is_none())
+                .count();
+            eprintln!(
+                "{kind:?} loaded={count} skipped={} available={available}",
+                catalog.skipped()
+            );
+            assert!(count > 0);
+            assert!(catalog.packages().iter().all(|p| p.key.kind == kind));
+            if kind == Kind::Plugin {
+                assert_eq!(available, 0);
+            }
+        }
+    }
 }

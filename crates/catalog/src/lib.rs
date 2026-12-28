@@ -15,7 +15,7 @@ use std::{
 };
 
 pub use catalog::{Catalog, Key, Kind, Package};
-pub use source::Source;
+pub use source::{Source, sha256};
 pub use store::{Installed, Plan, Progress, Store};
 
 #[derive(Debug, thiserror::Error)]

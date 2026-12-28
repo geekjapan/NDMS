@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
+use ndms_realtime::SessionPlayback as Live;
 
 fn document(extra_member: serde_json::Value) -> ProjectDocument {
     let slots = [0, 1].map(|scene| {
@@ -245,5 +246,161 @@ fn a_fold_between_group_request_and_start_keeps_the_accepted_launch() {
         assert!(control.play_after_group_launch(revision(1)));
         audio.process(&mut [[0.0; 2]; 32]);
         assert!(control.snapshot().playing);
+    }
+}
+
+#[test]
+fn reviewed_scene_and_slot_start_only_after_acceptance() {
+    let doc = document(json!({"type":2,"returnIndex":0}));
+    for action in [
+        Live::QueueScene(1),
+        Live::QueueSlotWithVelocity {
+            track: 2,
+            scene: 1,
+            velocity: 0.375,
+        },
+        Live::QueueSlotWithVelocity {
+            track: 80,
+            scene: 1,
+            velocity: 1.0,
+        },
+    ] {
+        let (mut control, mut audio) = connect(Renderer::prepare(&doc, RATE).unwrap(), FIRST);
+        let id = control
+            .request_session_playback(FIRST, action, Some(0))
+            .unwrap();
+        assert!(!control.play_after_group_launch(FIRST));
+        assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+        let receipt = control.poll_session_receipt().unwrap();
+        assert_eq!(receipt.id, id);
+        let valid = !matches!(action, Live::QueueSlotWithVelocity { track: 80, .. });
+        assert_eq!(
+            matches!(receipt.outcome, SessionOutcome::Rejected(_)),
+            !valid
+        );
+        assert!(!control.snapshot().playing);
+        assert_eq!(control.play_after_group_launch(FIRST), valid);
+        audio.process(&mut [[0.0; 2]; 64]);
+        assert_eq!(control.snapshot().playing, valid);
+        assert!(!control.play_after_group_launch(FIRST));
+    }
+}
+
+#[test]
+fn reviewed_launch_rejects_an_unobserved_slot_transition() {
+    let doc = document(json!({"type":2,"returnIndex":0}));
+    let (mut control, mut audio) = connect(Renderer::prepare(&doc, RATE).unwrap(), FIRST);
+    control.queue_slot_immediate(FIRST, 2, 1).unwrap();
+    control.play();
+    audio.process(&mut [[0.0; 2]; 128]);
+    control.poll_session_receipt().unwrap();
+    assert_eq!(control.snapshot().active_scene, None);
+    let launch = Live::QueueSlotWithVelocity {
+        track: 2,
+        scene: 1,
+        velocity: 1.0,
+    };
+    assert!(
+        control
+            .request_session_playback(FIRST, Live::StopSlot(2), Some(0))
+            .is_err()
+    );
+    assert!(
+        control
+            .request_session_playback(FIRST, launch, Some(0))
+            .is_err()
+    );
+    while control.poll_session_event().is_some() {}
+    assert!(
+        control
+            .request_session_playback(FIRST, Live::QueueScene(1), Some(1))
+            .is_err()
+    );
+    control
+        .request_session_playback(FIRST, launch, Some(0))
+        .unwrap();
+    audio.process(&mut []);
+    assert!(matches!(
+        control.poll_session_receipt().unwrap().outcome,
+        SessionOutcome::SlotQueued { .. }
+    ));
+}
+
+#[test]
+fn rejected_reviewed_scene_does_not_start_looped_arrangement() {
+    let doc = document(json!({"type":2,"returnIndex":0}));
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"] = json!({"bpm":120,"loopOn":true,"loopStart":1,"loopEnd":2});
+    let doc = doc.with_manifest(manifest).unwrap();
+    let (mut control, mut audio) = connect(Renderer::prepare(&doc, RATE).unwrap(), FIRST);
+    control
+        .request_session_playback(FIRST, Live::QueueScene(1), Some(0))
+        .unwrap();
+    audio.process(&mut []);
+    assert!(matches!(
+        control.poll_session_receipt().unwrap().outcome,
+        SessionOutcome::Rejected(_)
+    ));
+    assert!(!control.play_after_group_launch(FIRST));
+    audio.process(&mut [[0.0; 2]; 64]);
+    assert!(!control.snapshot().playing);
+
+    let slot = Live::QueueSlotWithVelocity {
+        track: 2,
+        scene: 1,
+        velocity: 1.0,
+    };
+    control
+        .request_session_playback(FIRST, slot, Some(0))
+        .unwrap();
+    audio.process(&mut []);
+    assert!(matches!(
+        control.poll_session_receipt().unwrap().outcome,
+        SessionOutcome::SlotQueued { .. }
+    ));
+    assert!(control.play_after_group_launch(FIRST));
+}
+
+#[test]
+fn reviewed_empty_scene_advances_the_clock_unless_withdrawn() {
+    let doc = document(json!({"type":2,"returnIndex":0}));
+    let mut manifest = doc.manifest().clone();
+    manifest["session"]["scenes"] = json!([{"index":0,"follow":true,"followBeats":1}]);
+    for track in &mut manifest["tracks"].as_array_mut().unwrap()[2..5] {
+        track["sessionSlots"].as_array_mut().unwrap().remove(0);
+    }
+    let doc = doc.with_manifest(manifest).unwrap();
+    for cancel in [false, true] {
+        let (mut control, mut audio) = connect(Renderer::prepare(&doc, RATE).unwrap(), FIRST);
+        control.seek(1);
+        audio.process(&mut []);
+        while control.poll_session_event().is_some() {}
+        control
+            .request_session_playback(FIRST, Live::QueueScene(0), Some(0))
+            .unwrap();
+        if cancel {
+            control.cancel_scene_if_pending(FIRST, 0).unwrap();
+        }
+        audio.process(&mut []);
+        assert!(matches!(
+            control.poll_session_receipt().unwrap().outcome,
+            SessionOutcome::Queued { .. }
+        ));
+        if cancel {
+            assert!(matches!(
+                control.poll_session_receipt().unwrap().outcome,
+                SessionOutcome::Canceled { was_pending: true }
+            ));
+        }
+        assert_eq!(control.play_after_group_launch(FIRST), !cancel);
+        audio.process(&mut [[0.0; 2]; 128]);
+        assert_eq!(control.snapshot().playing, !cancel);
+        if !cancel {
+            for _ in 0..191 {
+                audio.process(&mut [[0.0; 2]; 256]);
+            }
+            assert_eq!(control.snapshot().active_scene, Some(1));
+            assert!(control.snapshot().session_slots_active);
+        }
     }
 }

@@ -838,6 +838,7 @@ enum StudioRequest {
     RecordingBoundary,
     Local(StudioPlayback),
     Mcp(Box<ndms_mcp::HostRequest>),
+    Script(mpsc::SyncSender<Result<(), String>>),
 }
 
 struct SlotState {
@@ -3101,6 +3102,13 @@ impl Playback {
         output.control().reclaim();
         let status = output.status();
         let snapshot = output.control().snapshot();
+        let unavailable = status.needs_reconnect
+            || snapshot.faulted
+            || snapshot.closed
+            || snapshot.render_faulted;
+        if unavailable {
+            disconnect_script_requests(output.control(), &mut self.studio_requests);
+        }
         if self.click_sounds_dirty
             && !status.needs_reconnect
             && !snapshot.closed
@@ -3160,7 +3168,7 @@ impl Playback {
         if let Some(action) = &self.device_action {
             action.cancel_if_stale(output.control(), session);
         }
-        let (start, launches, superseded_strata) = poll_studio(
+        let (launches, superseded_strata) = poll_studio(
             output.control(),
             session,
             &mut self.studio_requests,
@@ -3173,7 +3181,7 @@ impl Playback {
         for launch in launches {
             on_launch(launch);
         }
-        if start {
+        if !unavailable && output.control().play_after_group_launch(stamp(session)) {
             self.external_midi.playing(true);
             self.playing = true;
         }
@@ -3183,7 +3191,6 @@ impl Playback {
             position,
             sample_rate,
             peak,
-            faulted,
             ..
         } = snapshot;
         if self.playing
@@ -3223,7 +3230,7 @@ impl Playback {
         if self.playing && snapshot.hosted_underruns > 0 && self.error.is_none() {
             self.error = Some("A hosted plug-in missed its audio deadline.".into());
         }
-        if status.needs_reconnect || faulted || snapshot.closed || snapshot.render_faulted {
+        if unavailable {
             if self.playing || self.error.is_none() {
                 if self.playing {
                     output.control().stop();
@@ -3271,7 +3278,7 @@ impl Playback {
                 self.seek(tempo.frame_to_beat(end_frame, sample_rate));
             }
         }
-        let refresh_ms = if self.playing || self.mixer_visible {
+        let refresh_ms = if self.playing || self.mixer_visible || !self.studio_requests.is_empty() {
             32
         } else {
             400
@@ -3990,6 +3997,18 @@ fn prepare_graph_document(
     })
 }
 
+// An invalidated stream can stop invoking its callback without closing the endpoint.
+fn disconnect_script_requests(
+    control: &mut ndms_realtime::Control,
+    requests: &mut HashMap<SessionRequestId, Option<StudioRequest>>,
+) {
+    let count = requests.len();
+    requests.retain(|_, request| !matches!(request, Some(StudioRequest::Script(_))));
+    if requests.len() != count {
+        control.stop();
+    }
+}
+
 fn poll_studio(
     control: &mut ndms_realtime::Control,
     session: &mut ProjectSession,
@@ -3998,7 +4017,7 @@ fn poll_studio(
     scene_snapshot: &mut Option<scene_capture::Pending>,
     slots: &mut BTreeMap<usize, SlotState>,
     error: &mut Option<String>,
-) -> (bool, Vec<StudioPlayback>, Option<SessionRequestId>) {
+) -> (Vec<StudioPlayback>, Option<SessionRequestId>) {
     let mut superseded_strata = None;
     let mut launches = Vec::new();
     while let Some(receipt) = control.poll_session_receipt() {
@@ -4021,6 +4040,19 @@ fn poll_studio(
             }
             Some(StudioRequest::Mcp(request)) => {
                 mcp::acknowledge(*request, session, receipt.outcome)
+            }
+            Some(StudioRequest::Script(reply)) => {
+                let result = match receipt.outcome {
+                    SessionOutcome::Rejected(reason) => Err(reason.to_string()),
+                    SessionOutcome::Superseded | SessionOutcome::Stale | SessionOutcome::Closed => {
+                        Err("Session playback changed before the request could be applied.".into())
+                    }
+                    SessionOutcome::RendererFaulted => {
+                        Err("Session playback is unavailable.".into())
+                    }
+                    _ => Ok(()),
+                };
+                let _ = reply.try_send(result);
             }
             Some(StudioRequest::Local(action))
                 if receipt.stamp == stamp(session)
@@ -4098,11 +4130,7 @@ fn poll_studio(
             _ => {}
         }
     }
-    (
-        control.play_after_group_launch(stamp(session)),
-        launches,
-        superseded_strata,
-    )
+    (launches, superseded_strata)
 }
 
 fn update_transport_snapshot(previous: &mut Option<Snapshot>, snapshot: Snapshot) -> bool {

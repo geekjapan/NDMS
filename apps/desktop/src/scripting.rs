@@ -11,8 +11,8 @@ use ndms_mcp::{McpServer, SamplePublication, ThemeReadPublication};
 use ndms_project::ProjectDocument;
 use ndms_scripts::{
     BundleScript, BundleScriptKind, CallableTool, Cancellation, Fingerprint, ListenerSession,
-    RunResult, ScriptError, ScriptHost, ScriptInspection, ScriptRun, ScriptTransport, StagedRun,
-    ToolAccess, ToolDeclaration, review_session_script,
+    PlaybackAction, RunResult, ScriptError, ScriptHost, ScriptInspection, ScriptRun,
+    ScriptTransport, StagedRun, ToolAccess, ToolDeclaration, review_session_script,
 };
 use ndms_session::{DeviceId, ProjectSession, Stamp};
 use serde_json::Value;
@@ -232,8 +232,8 @@ struct Completion {
     effect: CompletionEffect,
 }
 
-#[derive(Clone, Copy, PartialEq)]
 enum CompletionEffect {
+    AwaitingSession(mpsc::Receiver<Result<(), String>>),
     None,
     ProjectEdit,
     VersionAnnotation,
@@ -730,6 +730,67 @@ impl ScriptPublication {
             .get(bundle.project_index()?)
             .is_some_and(authoring::has_editable_id)
             .then_some(bundle)
+    }
+}
+
+fn playback_prompt(session: &ProjectSession, action: PlaybackAction) -> (String, &'static str) {
+    use PlaybackAction::{Session, Transport};
+    use ndms_session::{SessionAction as S, TransportCommand as T};
+    let label = |track: ndms_session::TrackId| {
+        session.track_index(track).map_or_else(
+            || "a missing track".to_owned(),
+            |i| format!("track {}", i + 1),
+        )
+    };
+    match action {
+        Transport(T::Play) => (
+            "Start playback? This may connect to an audio device.".into(),
+            "Play",
+        ),
+        Transport(T::Stop) => (
+            "Stop playback? A second stop returns to beat 0.".into(),
+            "Stop",
+        ),
+        Transport(T::Seek { beat }) => (format!("Move the playhead to beat {beat}?"), "Seek"),
+        Session(S::LaunchScene { scene }) => (
+            format!("Launch scene {}? This can start playback.", scene + 1),
+            "Launch scene",
+        ),
+        Session(S::LaunchSlot {
+            track,
+            scene,
+            velocity,
+        }) => (
+            format!(
+                "Launch {} in scene {} at velocity {velocity}? This can start playback.",
+                label(track),
+                scene + 1
+            ),
+            "Launch slot",
+        ),
+        Session(S::StopScene { scene }) => (
+            format!("Stop Session clips in scene {}?", scene + 1),
+            "Stop scene",
+        ),
+        Session(S::StopSlot { track }) => (
+            format!("Stop the Session clip on {}?", label(track)),
+            "Stop slot",
+        ),
+        Session(S::ReleaseSlot { track, scene }) => (
+            format!("Release {} in scene {}?", label(track), scene + 1),
+            "Release slot",
+        ),
+        Session(S::StopAll) => ("Stop all Session clips?".into(), "Stop clips"),
+        Session(S::BackToArrangement { track }) => (
+            format!(
+                "Return {} to the Arrangement?",
+                track.map_or_else(|| "all tracks".into(), label)
+            ),
+            "Return",
+        ),
+        Session(S::CancelSlot { .. } | S::CancelScene { .. }) => {
+            unreachable!("not a supported script operation")
+        }
     }
 }
 
@@ -1411,20 +1472,7 @@ impl ScriptPanel {
                 }
             } else if let Some(confirmation) = &self.confirmation {
                 let labels = if let Some(request) = confirmation.staged.transport_action() {
-                    use ndms_session::TransportCommand;
-                    let (message, verb) = match request {
-                        TransportCommand::Play => (
-                            "Start playback? This may connect to an audio device.".into(),
-                            "Play",
-                        ),
-                        TransportCommand::Stop => (
-                            "Stop playback? A second stop returns to beat 0.".into(),
-                            "Stop",
-                        ),
-                        TransportCommand::Seek { beat } => {
-                            (format!("Move the playhead to beat {beat}?"), "Seek")
-                        }
-                    };
+                    let (message, verb) = playback_prompt(session, request);
                     ui.label(message);
                     [verb, "Cancel"]
                 } else if let Some((step, available)) = confirmation.staged.history_action() {
@@ -1640,8 +1688,15 @@ impl ScriptPanel {
             }
             Some(Ok(completion)) => {
                 ui.colored_label(
-                    theme::GREEN,
+                    if matches!(completion.effect, CompletionEffect::AwaitingSession(_)) {
+                        theme::AMBER
+                    } else {
+                        theme::GREEN
+                    },
                     match completion.effect {
+                        CompletionEffect::AwaitingSession(_) => {
+                            "Waiting for Session playback to respond…"
+                        }
                         CompletionEffect::ProjectEdit => {
                             "Edits applied. Undo reverts the entire run."
                         }
@@ -2274,10 +2329,7 @@ impl ScriptPanel {
         Ok(review)
     }
 
-    pub(crate) fn confirming_transport(
-        &self,
-        action: &ScriptAction,
-    ) -> Option<ndms_session::TransportCommand> {
+    pub(crate) fn confirming_transport(&self, action: &ScriptAction) -> Option<PlaybackAction> {
         let Intent::ResolveEdits { id, confirm: true } = action.intent else {
             return None;
         };
@@ -2323,6 +2375,7 @@ impl ScriptPanel {
                 position_beats: playback.beat,
                 ..Default::default()
             };
+            let mut effect = CompletionEffect::Playback;
             host.commit_transport_action(
                 session,
                 staged,
@@ -2331,19 +2384,24 @@ impl ScriptPanel {
                 live,
                 &mut |session, request| {
                     match request {
-                        TransportCommand::Play => playback
+                        PlaybackAction::Session(action) => {
+                            let reply = playback
+                                .script_session_action(session, action)
+                                .map_err(ScriptError::Rejected)?;
+                            effect = CompletionEffect::AwaitingSession(reply);
+                        }
+                        PlaybackAction::Transport(TransportCommand::Play) => playback
                             .request_play(ctx, session, &workspace.song.tempo, end, can_play)
                             .map_err(ScriptError::Rejected)?,
-                        TransportCommand::Stop => playback.stop(),
-                        TransportCommand::Seek { beat } => playback.seek(beat),
+                        PlaybackAction::Transport(TransportCommand::Stop) => playback.stop(),
+                        PlaybackAction::Transport(TransportCommand::Seek { beat }) => {
+                            playback.seek(beat)
+                        }
                     }
                     Ok(())
                 },
             )
-            .map(|outcome| Completion {
-                outcome,
-                effect: CompletionEffect::Playback,
-            })
+            .map(|outcome| Completion { outcome, effect })
             .map_err(|error| error.to_string())
         })());
         ctx.request_repaint();
@@ -2438,6 +2496,22 @@ impl ScriptPanel {
         self.sync_project(session);
         self.poll_approval(session, ctx);
         self.poll_project_approval(session, ctx);
+        if let Some(Ok(completion)) = &mut self.feedback
+            && let CompletionEffect::AwaitingSession(reply) = &completion.effect
+        {
+            match reply.try_recv() {
+                Ok(Ok(())) => completion.effect = CompletionEffect::Playback,
+                Ok(Err(reason)) => self.feedback = Some(Err(reason)),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.feedback = Some(Err(
+                        "Session output disconnected before confirmation.".into()
+                    ))
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(16))
+                }
+            }
+        }
         let stamp = session.stamp();
         let project_changed = self.last_polled.replace(stamp) != Some(stamp);
         if let Some(review) = &mut self.review

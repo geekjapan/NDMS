@@ -15,6 +15,7 @@ pub(super) struct Editor {
     error: Option<&'static str>,
     themes: Option<(PathBuf, theme::user::UserThemes)>,
     refreshed: bool,
+    catalog_reload: bool,
     theme_status: Option<String>,
 }
 
@@ -39,12 +40,21 @@ impl Editor {
         std::mem::take(&mut self.refreshed)
     }
 
+    pub(super) fn take_catalog_reload(&mut self) -> bool {
+        std::mem::take(&mut self.catalog_reload)
+    }
+
     pub(super) fn reset_accent(&mut self) {
         self.hex = None;
         self.error = None;
     }
 
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, draft: &mut Preferences) {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        draft: &mut Preferences,
+        installed: &theme::user::CatalogThemes,
+    ) {
         let translation = draft.translation();
         let tr = |s: &'static str| translation.text(s);
         ui.horizontal_wrapped(|ui| {
@@ -109,7 +119,7 @@ impl Editor {
                 ui.selectable_value(&mut appearance.color_mode, mode, tr(label));
             }
         });
-        self.theme_cards(ui, draft, &translation);
+        self.theme_cards(ui, draft, &translation, installed);
         let appearance = &mut draft.appearance;
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Accent"));
@@ -151,6 +161,7 @@ impl Editor {
         ui: &mut egui::Ui,
         draft: &mut Preferences,
         translation: &Translation,
+        installed: &theme::user::CatalogThemes,
     ) {
         let tr = |s| translation.text(s);
         let mut copy = None;
@@ -200,10 +211,17 @@ impl Editor {
                         copy = Some((mode, data));
                     }
                 }
-                for user in catalog
+                let manual = catalog
                     .into_iter()
                     .flat_map(|catalog| catalog.choices.iter())
-                    .filter(|user| theme::user::is_light(user) == light)
+                    .map(|user| (user.id(), user, None));
+                let downloaded = catalog
+                    .into_iter()
+                    .flat_map(|catalog| installed.visible(catalog))
+                    .map(|theme| (theme.selector.as_str(), &theme.draft, Some(&theme.receipt)));
+                for (id, user, receipt) in manual
+                    .chain(downloaded)
+                    .filter(|(_, user, _)| theme::user::is_light(user) == light)
                 {
                     let data = user.data();
                     let name = theme::user::label(data["name"].as_str().unwrap_or(user.id()));
@@ -212,23 +230,34 @@ impl Editor {
                         .as_array()
                         .map(Vec::as_slice)
                         .unwrap_or_default();
+                    let source = receipt.map_or_else(
+                        || tr("User theme").to_owned(),
+                        |item| {
+                            format!(
+                                "{} · {} · {}",
+                                tr("Installed"),
+                                theme::user::label(&item.author),
+                                item.license
+                            )
+                        },
+                    );
                     let caption = if warnings.is_empty() {
-                        tr("User theme").to_owned()
+                        source
                     } else {
                         let word = if warnings.len() == 1 {
                             tr("warning")
                         } else {
                             tr("warnings")
                         };
-                        format!("{} · {} {word}", tr("User theme"), warnings.len())
+                        format!("{source} · {} {word}", warnings.len())
                     };
-                    let selected = active && slot.as_deref() == Some(user.id());
+                    let selected = active && slot.as_deref() == Some(id);
                     let card = ui
-                        .push_id(user.id(), |ui| {
+                        .push_id(id, |ui| {
                             theme_card(ui, &name, sample, selected, Some(&caption))
                         })
                         .inner;
-                    if !warnings.is_empty() {
+                    if receipt.is_some() || !warnings.is_empty() {
                         let mut tip: Vec<_> = warnings
                             .iter()
                             .take(5)
@@ -238,15 +267,29 @@ impl Editor {
                         if warnings.len() > 5 {
                             tip.push(&more);
                         }
-                        card.clone().on_hover_text(tip.join("\n"));
+                        if let Some(item) = receipt {
+                            let source = theme::user::label(&item.publisher_source);
+                            let attribution = theme::user::label(&item.attribution);
+                            tip.splice(0..0, [caption.as_str(), source.as_str()]);
+                            if !attribution.is_empty() {
+                                tip.insert(2, &attribution);
+                            }
+                            let description = tip.join("\n");
+                            ui.ctx().accesskit_node_builder(card.id, |node| {
+                                node.set_description(description.as_str());
+                            });
+                            card.clone().on_hover_text(description);
+                        } else {
+                            card.clone().on_hover_text(tip.join("\n"));
+                        }
                     }
                     if card.clicked() {
-                        *slot = Some(user.id().to_owned());
+                        *slot = Some(id.to_owned());
                         if appearance.color_mode != ColorMode::System {
                             draft.appearance.color_mode = mode;
                         }
                     }
-                    if duplicate_menu(&card, translation) {
+                    if receipt.is_none() && duplicate_menu(&card, translation) {
                         copy = Some((mode, data));
                     }
                 }
@@ -302,6 +345,7 @@ impl Editor {
                 .map(|error| format!("{} ({error})", tr("Could not open themes folder")));
             }
             if ui.button(tr("Reload themes")).clicked() {
+                self.catalog_reload = true;
                 *catalog = theme::user::UserThemes::scan(path);
                 self.refreshed = true;
                 self.theme_status = None;
@@ -322,6 +366,7 @@ impl Editor {
                 || draft.appearance.color_mode == mode)
                 && let Some(id) = id
                 && catalog.find(id, light).is_none()
+                && installed.find(catalog, id, light).is_none()
             {
                 ui.small(format!(
                     "{} ({})",
@@ -449,7 +494,44 @@ fn theme_card(
             name,
         )
     });
-    let art = response.rect.shrink(4.);
+    if let Some(caption) = caption {
+        ui.ctx()
+            .accesskit_node_builder(response.id, |node| node.set_description(caption));
+    }
+    paint_theme_card(ui, response.rect, name, sample, caption);
+    if selected || response.has_focus() {
+        let color = if response.has_focus() {
+            theme::color(theme::AMBER)
+        } else {
+            ui.visuals().selection.stroke.color
+        };
+        ui.painter().rect_stroke(
+            response.rect,
+            4.,
+            Stroke::new(1., color),
+            StrokeKind::Inside,
+        );
+    }
+    response
+}
+
+pub(crate) fn catalog_theme_card(ui: &mut egui::Ui, draft: &ndms_mcp::ThemeDraft) {
+    let width = ui.max_rect().width().min(142.);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 60.), egui::Sense::hover());
+    let data = draft.data();
+    let name = theme::user::label(data["name"].as_str().expect("validated theme name"));
+    let sample = theme::CardPreview::new(data, Appearance::default(), false);
+    paint_theme_card(ui, rect, &name, sample, None);
+}
+
+fn paint_theme_card(
+    ui: &egui::Ui,
+    rect: Rect,
+    name: &str,
+    sample: theme::CardPreview,
+    caption: Option<&str>,
+) {
+    let art = rect.shrink(4.);
     let painter = ui.painter().with_clip_rect(art);
     let width = art.width();
     let at = |x: f32, y: f32, w: f32, h: f32| {
@@ -491,25 +573,8 @@ fn theme_card(
     text(name, 45., 11.);
 
     if let Some(caption) = caption {
-        response
-            .ctx
-            .accesskit_node_builder(response.id, |node| node.set_description(caption));
         text(caption, 59., 10.);
     }
-    if selected || response.has_focus() {
-        let color = if response.has_focus() {
-            theme::color(theme::AMBER)
-        } else {
-            ui.visuals().selection.stroke.color
-        };
-        ui.painter().rect_stroke(
-            response.rect,
-            4.,
-            Stroke::new(1., color),
-            StrokeKind::Inside,
-        );
-    }
-    response
 }
 
 #[cfg(test)]
@@ -536,7 +601,9 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| editor.show(ui, &mut draft));
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        editor.show(ui, &mut draft, &theme::user::CatalogThemes::default())
+                    });
                 },
             )
         };

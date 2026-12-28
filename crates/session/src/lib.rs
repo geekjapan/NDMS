@@ -139,6 +139,41 @@ pub enum TransportCommand {
     Seek { beat: f64 },
 }
 
+/// A live Session request to the playback owner.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum SessionAction {
+    LaunchScene {
+        scene: usize,
+    },
+    LaunchSlot {
+        track: TrackId,
+        scene: usize,
+        velocity: f32,
+    },
+    ReleaseSlot {
+        track: TrackId,
+        scene: usize,
+    },
+    StopSlot {
+        track: TrackId,
+    },
+    StopScene {
+        scene: usize,
+    },
+    StopAll,
+    CancelScene {
+        scene: usize,
+    },
+    CancelSlot {
+        track: TrackId,
+        scene: usize,
+    },
+    BackToArrangement {
+        track: Option<TrackId>,
+    },
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AudioImportOptions<'a> {
     pub name: Option<&'a str>,

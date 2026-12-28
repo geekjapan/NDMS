@@ -348,6 +348,7 @@ impl Desktop {
             );
             if let Some(roots) = self.downloads.take_sample_roots() {
                 self.browser.set_pack_roots(ctx, roots);
+                self.settings.refresh_catalog_themes(ctx);
             }
             self.mcp_window(ctx, actions);
             if let Err(error) = self.sync_mcp_grants() {

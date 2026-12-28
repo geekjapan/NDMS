@@ -13,6 +13,7 @@ use serde::Deserialize;
 
 use crate::arrangement::Arrangement;
 use crate::listeners::MAX_LISTENERS;
+use crate::playback::{SESSION_OPERATIONS, session_action};
 use crate::process::read_bounded;
 use crate::project_view::ProjectView;
 use crate::sample_info::{library as project_samples, publication as sample_publication};
@@ -23,7 +24,7 @@ use crate::wire::{
     MAX_EDITS, MAX_REQUEST, MAX_RESPONSE, MAX_TRACKS, Outcome, Output, READ_OPERATIONS, Request,
     RunMode,
 };
-use crate::{Fingerprint, ListenerSpec, StopMode, ToolAccess, ToolDeclaration};
+use crate::{Fingerprint, ListenerSpec, PlaybackAction, StopMode, ToolAccess, ToolDeclaration};
 
 use crate::worker_heap::LimitedHeap;
 
@@ -239,7 +240,7 @@ struct Staging {
     edits: Vec<Edit>,
     annotation: Option<crate::VersionAnnotation>,
     history: Option<crate::HistoryAction>,
-    transport_action: Option<ndms_session::TransportCommand>,
+    transport_action: Option<PlaybackAction>,
     draft: Option<crate::tool_draft::Proposal>,
     granted_edits: Vec<GrantedEdit>,
     arrangement: Arrangement,
@@ -1081,6 +1082,10 @@ fn install_bridge<'js>(
                     .borrow_mut()
                     .reject(&ctx, "expected an arguments object"));
             }
+            let session_control = SESSION_OPERATIONS
+                .iter()
+                .any(|(name, _)| *name == operation);
+            let transport_control = matches!(operation.as_str(), "play" | "stop" | "seek");
             let mosaic = crate::mosaic::is_edit(&operation);
             if operation == "set_mosaic_zone" {
                 let sample: Value = value
@@ -1100,7 +1105,8 @@ fn install_bridge<'js>(
                 .iter()
                 .any(|(name, _)| *name == operation);
             let arguments = if mosaic
-                || matches!(operation.as_str(), "seek" | "play" | "stop")
+                || transport_control
+                || session_control
                 || is_draft
                 || operation == annotation.0
                 || crate::plugin_edits::OPERATIONS
@@ -1142,10 +1148,8 @@ fn install_bridge<'js>(
             })?;
             // Argument getters can stage edits before this bridge call finishes serialization.
             let mut state = state.borrow_mut();
-            if matches!(
-                operation.as_str(),
-                "undo" | "redo" | "play" | "stop" | "seek"
-            ) {
+            if session_control || transport_control || matches!(operation.as_str(), "undo" | "redo")
+            {
                 if !state.allow_edits
                     || state.accepting_declarations
                     || !matches!(
@@ -1154,37 +1158,54 @@ fn install_bridge<'js>(
                     )
                     || state.history.is_some()
                     || state.transport_action.is_some()
-                    || (operation != "seek" && arguments != "{}")
+                    || (!session_control && operation != "seek" && arguments != "{}")
                 {
                     return Err(
                         state.reject(&ctx, "expected a single direct history or playback request")
                     );
                 }
-                if matches!(operation.as_str(), "play" | "stop" | "seek") {
+                if session_control || transport_control {
                     use ndms_session::TransportCommand;
                     if !can_control {
                         return Err(state.reject(&ctx, "playback controls are unavailable"));
                     }
-                    state.transport_action = Some(match operation.as_str() {
-                        "play" => TransportCommand::Play,
-                        "stop" => TransportCommand::Stop,
-                        _ => {
-                            #[derive(serde::Deserialize)]
-                            #[serde(deny_unknown_fields)]
-                            struct Seek {
-                                beat: f64,
-                            }
-                            let Ok(Seek { beat }) = serde_json::from_str(&arguments) else {
-                                return Err(state.reject(&ctx, "expected a numeric seek beat"));
-                            };
-                            if !beat.is_finite() || beat > 1e8 {
-                                return Err(state.reject(&ctx, "invalid seek position"));
-                            }
-                            TransportCommand::Seek {
-                                beat: beat.max(0.0),
-                            }
+                    let action = if session_control {
+                        if arguments.len() > MAX_OPERATION_BYTES {
+                            return Err(state.reject(
+                                &ctx,
+                                "Session playback arguments exceed their size limit",
+                            ));
                         }
-                    });
+                        PlaybackAction::Session(
+                            session_action(&operation, &arguments)
+                                .map_err(|error| state.reject(&ctx, error))?,
+                        )
+                    } else {
+                        PlaybackAction::Transport(match operation.as_str() {
+                            "play" => TransportCommand::Play,
+                            "stop" => TransportCommand::Stop,
+                            _ => {
+                                #[derive(serde::Deserialize)]
+                                #[serde(deny_unknown_fields)]
+                                struct Seek {
+                                    beat: f64,
+                                }
+                                let Ok(Seek { beat }) = serde_json::from_str(&arguments) else {
+                                    return Err(state.reject(&ctx, "expected a numeric seek beat"));
+                                };
+                                if !beat.is_finite() || beat > 1e8 {
+                                    return Err(state.reject(&ctx, "invalid seek position"));
+                                }
+                                TransportCommand::Seek {
+                                    beat: beat.max(0.0),
+                                }
+                            }
+                        })
+                    };
+                    action
+                        .validate(&state.arrangement, &state.project, |_, _| true)
+                        .map_err(|error| state.reject(&ctx, error))?;
+                    state.transport_action = Some(action);
                     // Reads describe the snapshot until the owner confirms the request.
                     return Ok(Value::new_null(ctx));
                 }
@@ -1444,7 +1465,9 @@ fn install_bridge<'js>(
     let available = move |name: &str| {
         (midi_output_edit || !matches!(name, "set_external_midi" | "rebind_midi_output_role"))
             && (can_history || !matches!(name, "undo" | "redo"))
-            && (can_control || !matches!(name, "play" | "stop" | "seek"))
+            && (can_control
+                || !(matches!(name, "play" | "stop" | "seek")
+                    || is_session_playback_operation(name)))
     };
     let plugin_edits: Vec<_> = crate::plugin_edits::OPERATIONS
         .iter()
@@ -1455,6 +1478,7 @@ fn install_bridge<'js>(
     let edits: Vec<_> = EDIT_OPERATIONS
         .iter()
         .filter(|(name, _)| available(name))
+        .chain(SESSION_OPERATIONS.iter().filter(|_| can_control))
         .chain(local_kits)
         .chain(local_run.then_some(&crate::mosaic::LOAD_OPERATION))
         .chain(imports)
@@ -2137,6 +2161,12 @@ fn install_bridge<'js>(
     ))
 }
 
+fn is_session_playback_operation(name: &str) -> bool {
+    SESSION_OPERATIONS
+        .iter()
+        .any(|(operation, _)| *operation == name)
+}
+
 fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_json::Value> {
     if crate::tool_draft::OPERATIONS
         .iter()
@@ -2200,6 +2230,21 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
         tool["description"] = "Load a bundled Mosaic factory preset by name in an approved local change tool. A missing or non-Mosaic top-level target creates a Mosaic track. A chain must already contain Mosaic. Returns the track ID, or -1 if the name or chain does not match.".into();
         tool["inputSchema"]["properties"]["folder"]["description"] =
             "Factory names are matched without using this argument.".into();
+        return Some(tool);
+    }
+    if is_session_playback_operation(name) {
+        let mut tool = catalog.definition(name)?;
+        let description = match name {
+            "launch_slot" => "Stage a Session slot launch with a velocity clamped to 0–1.",
+            "back_to_arrangement" => {
+                "Stage a return to Arrangement playback for one playable track or for all tracks when trackId is omitted or null."
+            }
+            _ => tool["description"].as_str().unwrap_or_default(),
+        };
+        tool["description"] = format!(
+            "{description} Requires a direct change tool and owner confirmation. Returns null."
+        )
+        .into();
         return Some(tool);
     }
     crate::wire::operation_fields(name)?;
@@ -2457,6 +2502,7 @@ fn registered_argument_names_match_their_published_contracts() {
     let catalog = ndms_mcp::Toolsets::default();
     for &(name, fields) in EDIT_OPERATIONS
         .iter()
+        .chain(SESSION_OPERATIONS)
         .chain(READ_OPERATIONS)
         .chain(project_samples::READ_OPERATIONS)
         .chain(crate::theme::READ_OPERATIONS)

@@ -60,6 +60,8 @@ pub struct Package {
     pub tags: Vec<String>,
     pub platforms: Vec<String>,
     pub detail: String,
+    /// Registry category, using the inline declaration for themes that have one.
+    pub entry_kind: String,
     pub(crate) asset: Option<Asset>,
 }
 
@@ -74,6 +76,20 @@ impl Package {
 
     pub fn asset_location(&self) -> Option<&str> {
         self.asset.as_ref().map(|asset| asset.location.as_str())
+    }
+
+    /// Validate and borrow the inline theme from the loaded catalog without staging it.
+    pub fn inline_theme_text(&self) -> Result<&str, Error> {
+        if self.key.kind != Kind::Theme {
+            return Err(Error::Unavailable);
+        }
+        // Nota's public themes have no installation metadata. Only inspect colors already in the index.
+        let bytes = self
+            .asset
+            .as_ref()
+            .and_then(|asset| asset.inline.as_deref())
+            .ok_or(Error::Unavailable)?;
+        crate::payload::check_theme(self, bytes)
     }
 
     pub fn unavailable_reason(&self) -> Option<&'static str> {
@@ -174,13 +190,17 @@ impl Catalog {
         cancel.check()?;
         let mut bytes = Vec::new();
         source::copy(
-            &mut *source.reader()?,
+            &mut *source.reader(cancel)?,
             &mut bytes,
             MAX_CATALOG_BYTES,
             cancel,
             |_| {},
         )?;
-        let index: Index = serde_json::from_slice(&bytes)?;
+        Self::from_bytes(source, &bytes, cancel)
+    }
+
+    fn from_bytes(source: Source, bytes: &[u8], cancel: &Cancellation) -> Result<Self, Error> {
+        let index: Index = serde_json::from_slice(bytes)?;
         if index.schema != 1 {
             return Err(Error::Invalid("Unsupported catalog schema"));
         }
@@ -198,9 +218,16 @@ impl Catalog {
         let mut found = Vec::new();
         let mut keys = BTreeSet::new();
         for (kind, list) in packages {
+            if !list.is_empty()
+                && source
+                    .registry_kind()
+                    .is_some_and(|expected| expected != kind)
+            {
+                return Err(Error::Invalid("Unexpected package type in public catalog"));
+            }
             for entry in list {
                 cancel.check()?;
-                if let Ok(package) = parse_package(kind, entry)
+                if let Ok(package) = parse_package(&source, kind, entry)
                     && keys.insert(package.key.clone())
                 {
                     found.push(package);
@@ -210,9 +237,37 @@ impl Catalog {
         let skipped = count - found.len();
         Ok(Self {
             source,
-            sha256: source::sha256(&bytes),
+            sha256: source::sha256(bytes),
             packages: found,
             skipped,
+        })
+    }
+
+    pub fn can_update(&self, package: &Package, previous: &crate::Installed) -> bool {
+        if package.key != previous.key {
+            return false;
+        }
+        // Public packs use short Git revisions, including all-digit IDs. Local numeric releases remain ordered.
+        if package.key.kind == Kind::SamplePack
+            && ((self.source.registry_kind() == Some(Kind::SamplePack)
+                && sample_revision(&package.version))
+                || (previous.catalog_source == source::index_url(Kind::SamplePack)
+                    && sample_revision(&previous.version)))
+        {
+            return false;
+        }
+        package.is_newer_than(&previous.version, &previous.sha256)
+    }
+
+    pub fn desktop_unavailable_reason(&self, package: &Package) -> Option<&'static str> {
+        if package.key.kind == Kind::Plugin && !self.source.is_file() {
+            return Some("Choose a local catalog for VST3 packages");
+        }
+        package.desktop_unavailable_reason().or_else(|| {
+            (self.source.registry_kind().is_some()
+                && package.key.kind != Kind::Theme
+                && self.source.asset(package.asset_location()?).is_err())
+            .then_some("This archive is unavailable through the public catalog")
         })
     }
 
@@ -299,6 +354,17 @@ pub(crate) fn valid_license(license: &str) -> bool {
             | "Unlicense"
             | "Zlib"
     )
+}
+
+fn sample_revision(input: &str) -> bool {
+    input.len() == 7
+        && input
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub(crate) fn valid_version(kind: Kind, version: &str) -> bool {
+    parse_version(version).is_some() || (kind == Kind::SamplePack && sample_revision(version))
 }
 
 pub(crate) fn parse_version(input: &str) -> Option<semver::Version> {
@@ -452,11 +518,19 @@ impl RawAsset {
     }
 }
 
-fn parse_package(kind: Kind, entry: Value) -> Result<Package, Error> {
+fn parse_package(source: &Source, kind: Kind, entry: Value) -> Result<Package, Error> {
     let mut entry: Entry = serde_json::from_value(entry)?;
     if !valid_id(&entry.id) {
         return Err(Error::Invalid("Invalid catalog ID"));
     }
+    let entry_kind = entry
+        .theme
+        .as_ref()
+        .filter(|_| kind == Kind::Theme)
+        .and_then(|theme| theme["kind"].as_str())
+        .filter(|kind| matches!(*kind, "dark" | "light"))
+        .unwrap_or(&entry.kind)
+        .to_owned();
     let mut platforms = Vec::new();
     let version;
     let asset = match kind {
@@ -512,7 +586,15 @@ fn parse_package(kind: Kind, entry: Value) -> Result<Package, Error> {
             })
         }
     };
-    if parse_version(&version).is_none() {
+    // Several public plug-ins use four-part build numbers. They are never staged.
+    let reference_build = source.registry_kind() == Some(Kind::Plugin)
+        && kind == Kind::Plugin
+        && (1..=64).contains(&version.len())
+        && version.starts_with(|c: char| c.is_ascii_digit())
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b".-".contains(&b));
+    if !reference_build && !valid_version(kind, &version) {
         return Err(Error::Invalid("Invalid catalog version"));
     }
     if entry.author.is_empty() {
@@ -529,6 +611,17 @@ fn parse_package(kind: Kind, entry: Value) -> Result<Package, Error> {
         } else {
             String::new()
         };
+    }
+    // Only the official schema-1 theme registry publishes its submissions under CC0 as a group.
+    if source.registry_kind() == Some(Kind::Theme)
+        && kind == Kind::Theme
+        && entry.license.is_empty()
+        && entry.author.is_empty()
+        && entry.source.is_empty()
+    {
+        entry.author = "Nota theme registry".into();
+        entry.source = "https://github.com/nota-daw/nota-themes-registry".into();
+        entry.license = "CC0-1.0".into();
     }
     if entry.name.is_empty() {
         entry.name = entry.title;
@@ -581,6 +674,7 @@ fn parse_package(kind: Kind, entry: Value) -> Result<Package, Error> {
         tags: entry.tags,
         platforms,
         detail,
+        entry_kind,
         asset,
     })
 }
@@ -602,4 +696,56 @@ fn cleaned_location(location: String) -> String {
         }
     }
     location
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_terms_only_fill_missing_official_inline_theme_metadata() {
+        let data = br##"{"schema":1,"themes":[{"id":"sunset","name":"Sunset","kind":"dark",
+            "theme":{"formatVersion":1,"id":"sunset","name":"Sunset","kind":"dark","colors":{"BgApp":"#010203"}}}]}"##;
+        let parse = |source, bytes: &[u8]| {
+            Catalog::from_bytes(source, bytes, &Cancellation::default()).unwrap()
+        };
+        let official = parse(Source::nota(Kind::Theme), data);
+        let package = &official.packages()[0];
+        assert_eq!(package.license, "CC0-1.0");
+        assert_eq!(package.author, "Nota theme registry");
+        assert!(official.desktop_unavailable_reason(package).is_none());
+        let local = parse(
+            Source::loopback("http://127.0.0.1/index.json").unwrap(),
+            data,
+        );
+        assert!(
+            local
+                .desktop_unavailable_reason(&local.packages()[0])
+                .is_some()
+        );
+
+        let mut declared: Value = serde_json::from_slice(data).unwrap();
+        declared["themes"][0]["license"] = "unknown".into();
+        let catalog = parse(
+            Source::nota(Kind::Theme),
+            &serde_json::to_vec(&declared).unwrap(),
+        );
+        assert!(
+            catalog
+                .desktop_unavailable_reason(&catalog.packages()[0])
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn public_catalog_kinds_are_fixed_and_plugin_builds_are_for_display_only() {
+        let data = br#"{"schema":1,"plugins":[{"id":"reference","name":"Reference",
+            "versions":[{"version":"2.0.0.1"}]}]}"#;
+        let parse = |kind| Catalog::from_bytes(Source::nota(kind), data, &Cancellation::default());
+        let catalog = parse(Kind::Plugin).unwrap();
+        let plugin = &catalog.packages()[0];
+        assert_eq!(plugin.version, "2.0.0.1");
+        assert!(catalog.desktop_unavailable_reason(plugin).is_some());
+        assert!(parse(Kind::Skill).is_err());
+    }
 }

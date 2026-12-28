@@ -13,7 +13,9 @@ use std::{
 use ndms_mcp::ThemeDraft;
 
 mod actions;
+mod catalog;
 pub(crate) use actions::{duplicate, open_folder};
+pub(crate) use catalog::CatalogThemes;
 
 const MAX_ENTRIES: usize = 128;
 const MAX_FILE_BYTES: u64 = 256 * 1024;

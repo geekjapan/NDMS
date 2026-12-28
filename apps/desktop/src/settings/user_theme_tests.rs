@@ -426,3 +426,215 @@ fn f2090_folder_command_is_local_and_linked_theme_paths_refuse_actions() {
     }
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
 }
+
+#[test]
+fn f2080_catalog_themes_can_be_selected_and_removed_without_copying_to_themes() {
+    use ndms_catalog::{Cancellation, Catalog, Source, Store as CatalogStore};
+    use std::time::{Duration, Instant};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let themes = root.join("Themes");
+    fs::create_dir(&themes).unwrap();
+    let local_file = themes.join("manual.json");
+    write_theme(&local_file, "local-id", "Local Theme", "dark", "#263738");
+    let local_content = fs::read(&local_file).unwrap();
+
+    let ctx = egui::Context::default();
+    theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    let mut settings = Settings::with_state_root(Some(&root));
+    settings.current.language = super::Language::English;
+    settings.apply_stored_appearance(&ctx);
+    let builtin = ctx.style().visuals.window_fill;
+    settings.open();
+    let frame = |settings: &mut Settings, events| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1100., 900.),
+                )),
+                events,
+                ..RawInput::default()
+            },
+            |ctx| {
+                settings.sync_os_appearance(ctx);
+                settings.show(ctx, true, &[], &[], None, |_, _, _| {});
+            },
+        )
+    };
+    let button = |output: &FullOutput, name: &str| {
+        let update = output.platform_output.accesskit_update.as_ref()?;
+        update.nodes.iter().find_map(|(id, node)| {
+            (node.label() == Some(name)).then(|| (*id, node.description().map(str::to_owned)))
+        })
+    };
+    let click = |settings: &mut Settings, output: &FullOutput, label: &str| {
+        let (target, _) = button(output, label).unwrap_or_else(|| panic!("missing {label}"));
+        frame(
+            settings,
+            vec![egui::Event::AccessKitActionRequest(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target,
+                    data: None,
+                },
+            )],
+        )
+    };
+    let wait_for = |settings: &mut Settings, ready: &dyn Fn(&FullOutput) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let output = frame(settings, vec![]);
+            if ready(&output) {
+                break output;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Appearance catalog did not refresh"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    let page = frame(&mut settings, vec![]);
+    assert!(button(&page, "Catalog Night").is_none());
+    let index = root.join("fixture-catalog.json");
+    let entry = |id: &str, name: &str| {
+        let mut draft = theme::templates().studio.data().clone();
+        draft["id"] = json!(id);
+        draft["name"] = json!(name);
+        draft["colors"]["Panel"] = json!("#285067");
+        json!({
+            "id": id, "name": name, "kind": "dark", "theme": draft,
+            "license": "CC-BY-4.0", "source": "https://example.invalid/themes",
+            "author": "Example Designer", "attribution": "Synthetic attribution"
+        })
+    };
+    fs::write(
+        &index,
+        json!({"schema": 1, "themes": [
+            entry("catalog-night", "Catalog Night"),
+            entry("studio-dark", "Reserved Catalog Name"),
+            entry("local-id", "Conflicting Catalog Name"),
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let cancel = Cancellation::default();
+    let catalog = Catalog::load(Source::file(&index).unwrap(), &cancel).unwrap();
+    let store = CatalogStore::new(root.join("catalog"));
+    let keys = catalog
+        .packages()
+        .iter()
+        .map(|package| package.key.clone())
+        .collect::<Vec<_>>();
+    let installed = store
+        .apply(
+            store.plan_install(&catalog, &keys).unwrap(),
+            "INSTALL",
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+    // An in-flight download holds this lock until it publishes or rolls back.
+    let writer = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join("catalog/.lock"))
+        .unwrap();
+    writer.try_lock().unwrap();
+    assert!(matches!(store.installed(), Err(ndms_catalog::Error::Busy)));
+    settings.refresh_catalog_themes(&ctx);
+    let page = wait_for(&mut settings, &|out| button(out, "Catalog Night").is_some());
+    assert_eq!(ctx.style().visuals.window_fill, builtin);
+    assert!(button(&page, "Local Theme").is_some());
+    assert!(button(&page, "Conflicting Catalog Name").is_none());
+    assert!(button(&page, "Reserved Catalog Name").is_none());
+    let description = button(&page, "Catalog Night").unwrap().1.unwrap();
+    for field in [
+        "Example Designer",
+        "CC-BY-4.0",
+        "https://example.invalid/themes",
+        "Synthetic attribution",
+    ] {
+        assert!(description.contains(field), "missing attribution {field}");
+    }
+
+    let page = click(&mut settings, &page, "Catalog Night");
+    let catalog_color = Color32::from_rgb(0x28, 0x50, 0x67);
+    assert_eq!(ctx.style().visuals.window_fill, catalog_color);
+    click(&mut settings, &page, "Cancel");
+    assert_eq!(ctx.style().visuals.window_fill, builtin);
+
+    settings.open();
+    let page = frame(&mut settings, vec![]);
+    let page = click(&mut settings, &page, "Catalog Night");
+    click(&mut settings, &page, "Apply");
+    let mut storage = Store::default();
+    eframe::set_value(&mut storage, "preferences", &settings.current);
+    drop(settings);
+
+    let mut reopened = Settings::with_state_root(Some(&root));
+    reopened.current = Preferences::load(Some(&storage));
+    reopened.apply_stored_appearance(&ctx);
+    wait_for(&mut reopened, &|_| {
+        ctx.style().visuals.window_fill == catalog_color
+    });
+    drop(writer);
+    assert!(
+        reopened
+            .mcp_user_theme_view()
+            .themes
+            .iter()
+            .all(|draft| draft.id() != "catalog-night")
+    );
+
+    let receipt = installed
+        .iter()
+        .find(|item| item.key.id == "catalog-night")
+        .unwrap();
+    let theme_file = store.data_path(receipt).join("theme.json");
+    let valid = fs::read(&theme_file).unwrap();
+    let mut tampered: serde_json::Value = serde_json::from_slice(&valid).unwrap();
+    tampered["colors"]["Panel"] = json!("#173455");
+    fs::write(&theme_file, tampered.to_string()).unwrap();
+    reopened.open();
+    let page = frame(&mut reopened, vec![]);
+    click(&mut reopened, &page, "Reload themes");
+    let fallback = wait_for(&mut reopened, &|_| {
+        ctx.style().visuals.window_fill == builtin
+    });
+    assert!(button(&fallback, "Catalog Night").is_none());
+
+    fs::write(&theme_file, valid).unwrap();
+    let page = click(&mut reopened, &fallback, "Reload themes");
+    assert_ne!(
+        ctx.style().visuals.window_fill,
+        Color32::from_rgb(0x17, 0x34, 0x55)
+    );
+    assert!(button(&page, "Local Theme").is_some());
+    wait_for(&mut reopened, &|_| {
+        ctx.style().visuals.window_fill == catalog_color
+    });
+    store
+        .apply(
+            store
+                .plan_remove(std::slice::from_ref(&receipt.key))
+                .unwrap(),
+            "REMOVE",
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+    reopened.refresh_catalog_themes(&ctx);
+    let page = wait_for(&mut reopened, &|_| {
+        ctx.style().visuals.window_fill == builtin
+    });
+    assert!(button(&page, "Catalog Night").is_none());
+    click(&mut reopened, &page, "Cancel");
+    assert_eq!(ctx.style().visuals.window_fill, builtin);
+    assert_eq!(fs::read(&local_file).unwrap(), local_content);
+    assert_eq!(fs::read_dir(themes).unwrap().count(), 1);
+}

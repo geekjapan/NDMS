@@ -1028,7 +1028,7 @@ fn script_history_can_discover_other_tools_but_not_invoke_them() {
 
 #[test]
 fn script_transport_is_a_single_confirmed_owner_request() {
-    use ndms_scripts::ScriptTransport;
+    use ndms_scripts::{PlaybackAction, ScriptTransport};
     use ndms_session::TransportCommand::{Play, Seek, Stop};
     for (call, expected) in [
         ("play()", Play),
@@ -1058,7 +1058,10 @@ fn script_transport_is_a_single_confirmed_owner_request() {
         let plain = host.prepare_bundle(&session, &tool, json!({})).unwrap();
         assert!(host.execute(plain, &token).is_err());
         let staged = stage(&session);
-        assert_eq!(staged.transport_action(), Some(expected));
+        assert_eq!(
+            staged.transport_action(),
+            Some(PlaybackAction::Transport(expected))
+        );
         assert!(host.commit(&mut session, staged, &token).is_err());
         let mut applied = Vec::new();
         let mut apply = |session: &ProjectSession, command| {
@@ -1102,7 +1105,7 @@ fn script_transport_is_a_single_confirmed_owner_request() {
             host.commit_transport_action(&mut session, revoked, &token, 7, live, &mut apply),
             Err(ScriptError::Revoked(_))
         ));
-        assert_eq!(applied, [expected]);
+        assert_eq!(applied, [PlaybackAction::Transport(expected)]);
     }
 }
 
@@ -1140,6 +1143,311 @@ fn script_transport_rejects_mixed_or_invalid_actions_even_if_caught() {
             .unwrap();
         assert!(
             host.execute(run, &Cancellation::default()).is_err(),
+            "{body}"
+        );
+    }
+}
+
+fn session_playback_project() -> ProjectSession {
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["sceneCount"] = json!(2);
+    manifest["tracks"] = json!([
+        {"type":3,"name":"Group"},
+        {"type":1,"name":"Instrument","groupId":0,"instrument":{"kind":0}},
+        {"type":0,"name":"Audio"},
+        {"type":2,"name":"Return","returnIndex":0}
+    ]);
+    ProjectSession::new(document.with_manifest(manifest).unwrap())
+}
+
+#[test]
+fn script_session_playback_stages_one_confirmed_action() {
+    use ndms_scripts::{PlaybackAction, ScriptTransport};
+    use ndms_session::SessionAction::*;
+
+    let mut session = session_playback_project();
+    let instrument = session.track_id(1).unwrap();
+    let audio = session.track_id(2).unwrap();
+    let host = host();
+    let token = Cancellation::default();
+    for (call, expected) in [
+        ("launch_scene({scene:1})", LaunchScene { scene: 1 }),
+        (
+            "launch_slot({trackId:nota.get_overview().tracks[1].id,scene:1})",
+            LaunchSlot {
+                track: instrument,
+                scene: 1,
+                velocity: 1.0,
+            },
+        ),
+        (
+            "launch_slot({trackId:nota.get_overview().tracks[2].id,scene:0,velocity:0.25})",
+            LaunchSlot {
+                track: audio,
+                scene: 0,
+                velocity: 0.25,
+            },
+        ),
+        (
+            "launch_slot({trackId:nota.get_overview().tracks[2].id,scene:0,velocity:-5})",
+            LaunchSlot {
+                track: audio,
+                scene: 0,
+                velocity: 0.0,
+            },
+        ),
+        (
+            "launch_slot({trackId:nota.get_overview().tracks[2].id,scene:0,velocity:1e100})",
+            LaunchSlot {
+                track: audio,
+                scene: 0,
+                velocity: 1.0,
+            },
+        ),
+        (
+            "release_slot({trackId:nota.get_overview().tracks[1].id,scene:1})",
+            ReleaseSlot {
+                track: instrument,
+                scene: 1,
+            },
+        ),
+        ("stop_scene({scene:0})", StopScene { scene: 0 }),
+        (
+            "stop_slot({trackId:nota.get_overview().tracks[2].id})",
+            StopSlot { track: audio },
+        ),
+        ("stop_all_session()", StopAll),
+        ("back_to_arrangement()", BackToArrangement { track: None }),
+        ("back_to_arrangement({})", BackToArrangement { track: None }),
+        (
+            "back_to_arrangement({trackId:null})",
+            BackToArrangement { track: None },
+        ),
+        (
+            "back_to_arrangement({trackId:nota.get_overview().tracks[1].id})",
+            BackToArrangement {
+                track: Some(instrument),
+            },
+        ),
+    ] {
+        let operation = call.split_once('(').unwrap().0;
+        let tool = put(
+            &mut session,
+            1,
+            ScriptAssetKind::Tool,
+            &format!(
+                "tool({{name:'Session',can:'change',run(){{
+                    if (!nota.list().some(op => op.name === '{operation}' && op.safety === 'change')
+                        || nota.cancel_scene_launch || nota.cancel_slot_launch)
+                        throw new Error('invalid playback catalogue');
+                    nota.describe('{operation}');
+                    return nota.{call};
+                }}}});"
+            ),
+        );
+        host.approve(tool.fingerprint());
+        let stamp = session.stamp();
+        let run = host.prepare_bundle(&session, &tool, json!({})).unwrap();
+        let staged = host
+            .execute(run.with_playback_controls(&session, 7).unwrap(), &token)
+            .unwrap();
+        let expected = PlaybackAction::Session(expected);
+        assert_eq!(staged.transport_action(), Some(expected), "{call}");
+        let mut applied = Vec::new();
+        let result = host
+            .commit_transport_action(
+                &mut session,
+                staged,
+                &token,
+                7,
+                ScriptTransport::default(),
+                &mut |_, action| {
+                    applied.push(action);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(applied, [expected], "{call}");
+        assert!(result.result.is_null(), "{call}");
+        assert_eq!(session.stamp(), stamp, "{call}");
+    }
+}
+
+#[test]
+fn script_session_playback_rejects_invalid_or_mixed_actions() {
+    let mut session = session_playback_project();
+    let host = host();
+    let token = Cancellation::default();
+    for (access, body) in [
+        ("read", "nota.launch_scene({scene:0})"),
+        ("change", "nota.launch_scene({scene:2})"),
+        ("change", "nota.launch_scene({scene:-1})"),
+        ("change", "nota.launch_scene({scene:0.5})"),
+        ("change", "nota.launch_scene([{scene:0}])"),
+        ("change", "nota.launch_scene({scene:0,extra:true})"),
+        ("change", "nota.stop_all_session({scene:0})"),
+        (
+            "change",
+            "nota.launch_slot({trackId:tracks[1].id,scene:1,velocity:Infinity})",
+        ),
+        (
+            "change",
+            "nota.launch_slot({trackId:tracks[1].id,scene:1,velocity:null})",
+        ),
+        (
+            "change",
+            "nota.release_slot({trackId:tracks[1].id,scene:2})",
+        ),
+        ("change", "nota.stop_slot({trackId:tracks[0].id})"),
+        ("change", "nota.stop_slot({trackId:tracks[3].id})"),
+        ("change", "nota.stop_slot({trackId:0})"),
+        ("change", "nota.stop_slot({trackId:4294967296})"),
+        ("change", "nota.stop_slot({trackId:String(tracks[1].id)})"),
+        ("change", "nota.back_to_arrangement({trackId:tracks[0].id})"),
+        ("change", "nota.back_to_arrangement({trackId:NaN})"),
+        (
+            "change",
+            "nota.stop_all_session(); nota.launch_scene({scene:0})",
+        ),
+        ("change", "nota.stop_all_session(); nota.play()"),
+        ("change", "nota.undo(); nota.stop_all_session()"),
+        (
+            "destroy",
+            "nota.set_tempo({bpm:133}); nota.stop_all_session()",
+        ),
+        (
+            "destroy",
+            "nota.launch_scene({get scene(){nota.stop_all_session();return 0;}})",
+        ),
+    ] {
+        let tool = put(
+            &mut session,
+            1,
+            ScriptAssetKind::Tool,
+            &format!(
+                "tool({{name:'Invalid',can:'{access}',run(){{
+                    const tracks=nota.get_overview().tracks;
+                    try {{{body}}} catch(e) {{}}
+                }}}});"
+            ),
+        );
+        host.approve(tool.fingerprint());
+        let run = host.prepare_bundle(&session, &tool, json!({})).unwrap();
+        assert!(
+            host.execute(
+                run.with_history_actions(&session)
+                    .unwrap()
+                    .with_playback_controls(&session, 3)
+                    .unwrap(),
+                &token,
+            )
+            .is_err(),
+            "{body}"
+        );
+    }
+
+    let probe = put(
+        &mut session,
+        1,
+        ScriptAssetKind::Tool,
+        r#"tool({name:'Probe',can:'change',run(){
+            try { nota.describe('launch_scene'); } catch (e) {
+                return typeof nota.launch_scene;
+            }
+            throw new Error('playback is discoverable without its grant');
+        }});"#,
+    );
+    host.approve(probe.fingerprint());
+    let run = host.prepare_bundle(&session, &probe, json!({})).unwrap();
+    let staged = host.execute(run, &token).unwrap();
+    let reply = host.commit(&mut session, staged, &token).unwrap();
+    assert_eq!(reply.result, json!("undefined"));
+}
+
+#[test]
+fn script_session_playback_grant_stays_with_the_direct_tool() {
+    let mut session = session_playback_project();
+    let nested = put(
+        &mut session,
+        1,
+        ScriptAssetKind::Tool,
+        "tool({name:'Nested',can:'change',run(){return typeof nota.launch_scene;}});",
+    );
+    let direct = put(
+        &mut session,
+        2,
+        ScriptAssetKind::Tool,
+        "tool({name:'Direct',can:'change',run(){return [typeof nota.launch_scene,nota.user_nested()];}});",
+    );
+    let caller = host();
+    let target = host();
+    caller.approve(direct.fingerprint());
+    let grants = [grant(&target, &session, &nested)];
+    let token = Cancellation::default();
+    let run = caller
+        .prepare_bundle_with_tools(&session, &direct, json!({}), &grants)
+        .unwrap()
+        .with_playback_controls(&session, 7)
+        .unwrap();
+    let result = caller.execute(run, &token).unwrap();
+    let result = caller.commit(&mut session, result, &token).unwrap();
+    assert_eq!(result.result, json!(["function", "undefined"]));
+}
+
+#[test]
+fn script_session_playback_can_discover_granted_tools_but_cannot_invoke_them() {
+    use ndms_scripts::PlaybackAction;
+    use ndms_session::SessionAction;
+
+    let mut session = session_playback_project();
+    let reader = put(
+        &mut session,
+        1,
+        ScriptAssetKind::Tool,
+        "tool({name:'Readout',can:'read',run(){return 42;}});",
+    );
+    let caller = host();
+    let target = host();
+    let grants = [grant(&target, &session, &reader)];
+    let token = Cancellation::default();
+    let mut stage = |body| {
+        let direct = put(
+            &mut session,
+            2,
+            ScriptAssetKind::Tool,
+            &format!("tool({{name:'Direct',can:'change',run(){{{body}}}}});"),
+        );
+        caller.approve(direct.fingerprint());
+        let run = caller
+            .prepare_bundle_with_tools(&session, &direct, json!({}), &grants)
+            .unwrap()
+            .with_playback_controls(&session, 7)
+            .unwrap();
+        caller.execute(run, &token)
+    };
+    for body in [
+        "nota.describe('user_readout'); return nota.stop_all_session();",
+        "if (!nota.list().some(op => op.name === 'user_readout')) throw new Error('missing readout'); return nota.stop_all_session();",
+    ] {
+        assert_eq!(
+            stage(body).unwrap().transport_action(),
+            Some(PlaybackAction::Session(SessionAction::StopAll)),
+            "{body}"
+        );
+    }
+    for body in [
+        "nota.user_readout(); return nota.stop_all_session();",
+        "nota.stop_all_session(); return nota.user_readout();",
+        "nota.user_readout(); nota.list(); return nota.stop_all_session();",
+        "nota.stop_all_session(); nota.list(); return nota.user_readout();",
+    ] {
+        assert!(
+            matches!(
+                stage(body),
+                Err(ScriptError::Rejected(message))
+                    if message == "history or playback must be the only action in a run"
+            ),
             "{body}"
         );
     }

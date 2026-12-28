@@ -120,6 +120,56 @@ fn keys() -> Vec<Key> {
 }
 
 #[test]
+fn sample_revisions_reopen_without_guessing_update_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("catalog");
+    let store = Store::new(state.clone());
+    let mut index = local(dir.path(), "1.0", None);
+    let sample = &keys()[..1];
+    index["packs"][0]["versions"][0]["version"] = json!("4ac9d89");
+    let original = catalog(dir.path(), &index);
+    let pick = store.plan_install(&original, sample).unwrap();
+    store
+        .apply(pick, "INSTALL", &Cancellation::default(), |_| {})
+        .unwrap();
+    let reopened = Store::new(state);
+    assert_eq!(reopened.installed().unwrap()[0].version, "4ac9d89");
+    for version in ["f123abc", "2345678", "2.0.0"] {
+        index["packs"][0]["versions"][0]["version"] = json!(version);
+        let next = catalog(dir.path(), &index);
+        let pack = next.search("", Some(Kind::SamplePack)).next().unwrap();
+        assert!(!pack.is_newer_than("4ac9d89", ""));
+        let mut prior = reopened.installed().unwrap().remove(0);
+        prior.version = "1234567".into();
+        assert_eq!(next.can_update(pack, &prior), version == "2345678");
+        prior.catalog_source = Source::nota(Kind::SamplePack).description();
+        assert!(!next.can_update(pack, &prior));
+        assert!(reopened.plan_install(&next, sample).is_err());
+    }
+    let numeric = Store::new(dir.path().join("numeric"));
+    index["packs"][0]["versions"][0]["version"] = json!("1234567");
+    let old = catalog(dir.path(), &index);
+    numeric
+        .apply(
+            numeric.plan_install(&old, sample).unwrap(),
+            "INSTALL",
+            &Cancellation::default(),
+            |_| {},
+        )
+        .unwrap();
+    index["packs"][0]["versions"][0]["version"] = json!("1234568");
+    assert!(
+        numeric
+            .plan_install(&catalog(dir.path(), &index), sample)
+            .is_ok()
+    );
+    index["packs"][0]["versions"][0]["version"] = json!("zzzzzzz");
+    index["plugins"][0]["versions"][0]["version"] = json!("1.2.3.4444");
+    index["skills"][0]["version"] = json!("4ac9d89");
+    assert_eq!(catalog(dir.path(), &index).packages().len(), 1);
+}
+
+#[test]
 fn local_batch_rolls_back_and_reopens_with_bundled_fallback() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("catalog");
@@ -499,4 +549,66 @@ fn loopback_batch_can_cancel_and_commit_and_refuses_redirects() {
     );
     cancel_server.cancel();
     server.join().unwrap();
+}
+
+// Explicit opt-in only. The two indexes and a small workflow guide are public files.
+#[test]
+#[ignore = "uses public Nota theme and skill indexes and the gain-staging guide ZIP"]
+fn public_registry_installs_verified_data_and_reopens_without_a_signed_url() {
+    let root = tempfile::tempdir().unwrap();
+    let cancel = Cancellation::default();
+    for kind in [Kind::Theme, Kind::Skill] {
+        let source = Source::nota(kind);
+        let index = Catalog::load(source.clone(), &cancel).unwrap();
+        let store = Store::new(root.path().to_owned());
+        let entry = index
+            .packages()
+            .iter()
+            .find(|package| {
+                index.desktop_unavailable_reason(package).is_none()
+                    && if kind == Kind::Skill {
+                        package.key.id == "gain-staging"
+                            && package.size().is_some_and(|size| size <= 32 * 1024)
+                    } else {
+                        package.inline_theme_text().is_ok()
+                    }
+            })
+            .unwrap();
+        let key = std::slice::from_ref(&entry.key);
+        let plan = store.plan_desktop_install(&index, key).unwrap();
+        let saved = store.apply(plan, "INSTALL", &cancel, |_| {}).unwrap();
+        assert_eq!(saved.len(), 1);
+        let receipt = &saved[0];
+        assert_eq!(receipt.key, entry.key);
+        assert_eq!(receipt.catalog_source, source.description());
+        assert_eq!(receipt.sha256, entry.sha256().unwrap());
+        assert!(!receipt.asset_source.contains('?'));
+        let reopened = Store::new(root.path().to_owned());
+        assert_eq!(reopened.installed().unwrap(), saved);
+        if kind == Kind::Skill {
+            assert_eq!(Some(receipt.asset_source.as_str()), entry.asset_location());
+            assert!(
+                reopened
+                    .skill_text(&entry.key.id, None)
+                    .unwrap()
+                    .is_some_and(|text| !text.is_empty())
+            );
+        } else {
+            assert_eq!(
+                reopened.theme_text(&entry.key.id).unwrap().as_deref(),
+                Some(entry.inline_theme_text().unwrap())
+            );
+        }
+        let remove = reopened.plan_desktop_remove(key).unwrap();
+        assert!(
+            reopened
+                .apply(remove, "REMOVE", &cancel, |_| {})
+                .unwrap()
+                .is_empty()
+        );
+        eprintln!(
+            "{kind:?} verified {} bytes, reopened and removed",
+            receipt.size
+        );
+    }
 }

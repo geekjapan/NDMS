@@ -247,7 +247,7 @@ fn script_cancel_click_reaps_worker_and_preserves_history() {
     );
     wait_for_run_button(&mut panel, &mut session, &ctx, Instant::now());
     assert!(matches!(panel.feedback.as_ref(), Some(Ok(completion))
-        if completion.effect == CompletionEffect::ProjectEdit && completion.outcome.result == 42));
+        if matches!(completion.effect, CompletionEffect::ProjectEdit) && completion.outcome.result == 42));
     assert_eq!(tempo(&session), 180.0);
     session.undo(session.stamp()).unwrap();
     assert_eq!(tempo(&session), 184.0);

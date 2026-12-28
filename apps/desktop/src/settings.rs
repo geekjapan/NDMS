@@ -8,6 +8,7 @@ use std::{
 };
 
 mod appearance;
+pub(crate) use appearance::catalog_theme_card;
 pub(crate) mod graphics;
 pub(crate) mod input_setup;
 pub(crate) mod plugin_scan;
@@ -610,6 +611,29 @@ impl Language {
             "Load file…" => "ファイルを読み込む…",
             "Load translation file" => "翻訳ファイルを読み込む",
             "Remove translation" => "翻訳を削除",
+            "Show available languages" => "利用できる言語を表示",
+            "Refresh languages" => "言語一覧を更新",
+            "Install" => "インストール",
+            "Update translation" => "翻訳を更新",
+            "Local translation file" => "ローカル翻訳ファイル",
+            "Fetching available languages…" => "言語一覧を取得しています…",
+            "Downloading translation…" => "翻訳をダウンロードしています…",
+            "Finishing previous translation request…" => "前の翻訳リクエストを終了しています…",
+            "No downloadable languages were found." => "ダウンロードできる言語が見つかりません。",
+            "Could not reach the public translation catalog." => {
+                "公開翻訳カタログに接続できませんでした。"
+            }
+            "The public translation catalog is invalid." => "公開翻訳カタログが無効です。",
+            "This translation catalog format is unsupported." => {
+                "この翻訳カタログの形式には対応していません。"
+            }
+            "The downloaded translation failed verification." => {
+                "ダウンロードした翻訳を検証できませんでした。"
+            }
+            "Could not read the translation response within its size and time limits." => {
+                "サイズまたは時間の上限内に翻訳を読み込めませんでした。"
+            }
+            "Could not start the translation request." => "翻訳の取得を開始できませんでした。",
             "Undo language changes" => "言語の変更を取り消す",
             "Apply and restart" => "適用して再起動",
             "Could not load translation." => "翻訳を読み込めませんでした。",
@@ -1968,7 +1992,7 @@ impl Page {
         self,
         ui: &mut egui::Ui,
         draft: &mut Preferences,
-        appearance_editor: &mut appearance::Editor,
+        (appearance_editor, catalog_themes): (&mut appearance::Editor, &theme::user::CatalogThemes),
         (shortcut_editor, tools): (&mut shortcuts::Editor, &[PaletteTool]),
         can_change_storage: bool,
         connection_panel: impl FnOnce(ConnectionPage, &mut egui::Ui, &mut Preferences),
@@ -1976,7 +2000,7 @@ impl Page {
         let translation = draft.translation();
         let tr = |s: &'static str| translation.text(s);
         match self {
-            Page::Appearance => appearance_editor.show(ui, draft),
+            Page::Appearance => appearance_editor.show(ui, draft, catalog_themes),
             Page::Midi => {
                 let mpe = &mut draft.midi_mpe;
                 ui.checkbox(&mut mpe.enabled, tr("Enable MPE input"));
@@ -2151,6 +2175,7 @@ pub struct Settings {
     draft: Option<Preferences>,
     startup_translation: Translation,
     translation_error: Option<String>,
+    translation_catalog: translations::Catalog,
     restart_for_settings: Option<Restart>,
     page: Page,
     reveal_settings_page: bool,
@@ -2167,6 +2192,7 @@ pub struct Settings {
     system_theme: Option<egui::Theme>,
     themes_root: Option<PathBuf>,
     themes: theme::user::UserThemes,
+    catalog_themes: theme::user::CatalogThemes,
 }
 
 pub(crate) enum PerformanceMidiConnection {
@@ -2337,11 +2363,11 @@ impl Settings {
     }
 
     pub(crate) fn with_state_root(root: Option<&Path>) -> Self {
+        let root = root.and_then(|root| std::path::absolute(root).ok());
         Self {
-            plugin_scan_root: root.and_then(|root| std::path::absolute(root).ok()),
-            themes_root: root
-                .and_then(|root| std::path::absolute(root).ok())
-                .map(|root| root.join("Themes")),
+            plugin_scan_root: root.clone(),
+            themes_root: root.as_ref().map(|root| root.join("Themes")),
+            catalog_themes: theme::user::CatalogThemes::new(root.as_deref()),
             ..Self::default()
         }
     }
@@ -2350,7 +2376,12 @@ impl Settings {
         if let Some(path) = &self.themes_root {
             self.themes = theme::user::UserThemes::scan(path);
         }
+        self.refresh_catalog_themes(ctx);
         self.render_appearance(ctx);
+    }
+
+    pub(crate) fn refresh_catalog_themes(&mut self, ctx: &Context) {
+        self.catalog_themes.refresh(ctx);
     }
 
     fn render_appearance(&mut self, ctx: &Context) {
@@ -2374,7 +2405,10 @@ impl Settings {
 
     pub(crate) fn user_theme(&self, light: bool) -> Option<&ndms_mcp::ThemeDraft> {
         let id = self.preview().user_theme_id(light)?;
-        self.loaded_themes().find(id, light)
+        let manual = self.loaded_themes();
+        manual
+            .find(id, light)
+            .or_else(|| self.catalog_themes.find(manual, id, light))
     }
 
     fn loaded_themes(&self) -> &theme::user::UserThemes {
@@ -2386,15 +2420,24 @@ impl Settings {
 
     pub(crate) fn mcp_user_theme_view(&self) -> ndms_mcp::UserThemeView {
         let catalog = self.loaded_themes();
-        let worn = self.user_skin.as_ref().map(theme::SkinPreview::id);
+        let light = self
+            .preview()
+            .appearance
+            .active(self.system_theme)
+            .is_some_and(theme::Palette::is_light);
+        let worn = self
+            .user_skin
+            .as_ref()
+            .and_then(|_| self.preview().user_theme_id(light));
         let try_on = self.draft.as_ref().is_some_and(|draft| {
             let stored_palette = self.current.appearance.active(self.system_theme);
             let light = stored_palette.is_some_and(theme::Palette::is_light);
-            let stored_skin = self
-                .current
-                .user_theme_id(light)
-                .and_then(|id| self.themes.find(id, light))
-                .map(ndms_mcp::ThemeDraft::id);
+            let stored_skin = self.current.user_theme_id(light).filter(|id| {
+                self.themes
+                    .find(id, light)
+                    .or_else(|| self.catalog_themes.find(&self.themes, id, light))
+                    .is_some()
+            });
             worn != stored_skin
                 || (worn.is_none() && draft.appearance.active(self.system_theme) != stored_palette)
         });
@@ -2403,7 +2446,9 @@ impl Settings {
             problems: catalog.shared_problems.clone(),
             stored_dark: self.current.user_dark_theme.clone(),
             stored_light: self.current.user_light_theme.clone(),
-            worn: worn.map(str::to_owned),
+            worn: worn
+                .filter(|id| catalog.find(id, light).is_some())
+                .map(str::to_owned),
             follow_system: self.current.appearance.color_mode == theme::ColorMode::System,
             light_mode: self.current.appearance.color_mode == theme::ColorMode::Light,
             try_on,
@@ -2463,6 +2508,7 @@ impl Settings {
         self.graphics.save_error = None;
         self.draft = Some(self.current.clone());
         self.translation_error = None;
+        self.translation_catalog.discard();
         self.appearance_editor = appearance::Editor::new(self.themes_root.as_deref());
         self.shortcut_editor = shortcuts::Editor::default();
         self.plugin_visibility_editor = plugin_visibility::Editor::default();
@@ -2565,6 +2611,9 @@ impl Settings {
 
     pub(crate) fn sync_os_appearance(&mut self, ctx: &Context) {
         self.system_theme = ctx.system_theme();
+        if self.mcp_preview.is_none() && self.catalog_themes.poll(ctx) {
+            self.render_appearance(ctx);
+        }
         let prefs = self.preview();
         if self.mcp_preview.is_none() && prefs.appearance.color_mode == theme::ColorMode::System {
             let light = prefs
@@ -2599,6 +2648,7 @@ impl Settings {
         let Some(draft) = self.draft.as_mut() else {
             return;
         };
+        self.translation_catalog.poll(ctx, &mut draft.translations);
         let before = (
             draft.classic,
             draft.appearance,
@@ -2708,7 +2758,8 @@ impl Settings {
                                     (&self.current.translations, self.current.language),
                                     &translation,
                                     &mut self.translation_error,
-                );
+                                    &mut self.translation_catalog,
+                                );
                             } else if self.page == Page::Graphics {
                                 self.graphics.show(
                                     ui,
@@ -2720,7 +2771,7 @@ impl Settings {
                                 self.page.show(
                                     ui,
                                     draft,
-                                    &mut self.appearance_editor,
+                                    (&mut self.appearance_editor, &self.catalog_themes),
                                     (&mut self.shortcut_editor, tools),
                                     can_change_storage,
                                     &mut connection_panel,
@@ -2757,15 +2808,17 @@ impl Settings {
                     draft.startup_language_override = startup_language_override;
                     draft.translations.use_builtin();
                     self.translation_error = None;
+                    self.translation_catalog.discard();
                     self.appearance_editor.reset_accent();
                     self.shortcut_editor = shortcuts::Editor::default();
                     self.plugin_visibility_editor = plugin_visibility::Editor::default();
                     self.plugin_scan_editor = plugin_scan::Editor::default();
                 }
                 cancel = ui.button(tr("Cancel")).clicked();
+                let can_commit = !self.translation_catalog.editing_locked();
                 apply = ui
                     .add_enabled(
-                        !self.shortcut_editor.editing(),
+                        can_commit && !self.shortcut_editor.editing(),
                         theme::primary_button(tr("Apply")),
                     )
                     .clicked();
@@ -2779,7 +2832,9 @@ impl Settings {
                     _ => None,
                 };
                 if let Some(kind) = restart_kind
-                    && ui.button(tr("Apply and restart")).clicked()
+                    && ui
+                        .add_enabled(can_commit, egui::Button::new(tr("Apply and restart")))
+                        .clicked()
                 {
                     apply = true;
                     restart = Some(kind);
@@ -2791,6 +2846,9 @@ impl Settings {
             || before.2 != draft.user_dark_theme
             || before.3 != draft.user_light_theme;
         let refreshed = self.appearance_editor.take_refreshed();
+        if self.appearance_editor.take_catalog_reload() {
+            self.catalog_themes.refresh(ctx);
+        }
         if !can_change_storage {
             draft.stream_wav = self.current.stream_wav;
             draft.lookahead = self.current.lookahead;
@@ -2806,6 +2864,7 @@ impl Settings {
         }
         let close = apply || cancel || modal.should_close();
         if close {
+            self.translation_catalog.discard();
             self.plugin_scan_editor = plugin_scan::Editor::default();
             if let Some((editor, _)) = plugin_target {
                 editor.cancel_plugin_inventory();

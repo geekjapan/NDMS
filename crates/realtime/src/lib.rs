@@ -29,7 +29,7 @@ use session::{Command as SessionCommand, SessionAudio, SessionControl};
 
 pub use session::{
     SESSION_EVENT_CAPACITY, SessionEvent, SessionEventKind, SessionOutcome, SessionPass,
-    SessionReceipt, SessionRequestId, SessionSubmitError, SessionTempo,
+    SessionPlayback, SessionReceipt, SessionRequestId, SessionSubmitError, SessionTempo,
 };
 
 const GRAPH_QUEUE_CAPACITY: usize = 4;
@@ -1420,7 +1420,7 @@ impl Control {
         stamp: GraphStamp,
         scene: usize,
     ) -> Result<SessionRequestId, SessionSubmitError> {
-        self.submit_session(stamp, SessionCommand::QueueScene(scene))
+        self.request_session_playback(stamp, SessionPlayback::QueueScene(scene), None)
     }
 
     pub fn queue_landing_scene(
@@ -1487,7 +1487,7 @@ impl Control {
         &mut self,
         stamp: GraphStamp,
     ) -> Result<SessionRequestId, SessionSubmitError> {
-        self.submit_session(stamp, SessionCommand::ReturnToArrangement)
+        self.request_session_playback(stamp, SessionPlayback::ReturnToArrangement, None)
     }
 
     /// Return one track at the callback boundary while preserving the global playback mode.
@@ -1496,7 +1496,11 @@ impl Control {
         stamp: GraphStamp,
         track: usize,
     ) -> Result<SessionRequestId, SessionSubmitError> {
-        self.submit_session(stamp, SessionCommand::ReturnTrackToArrangement(track))
+        self.request_session_playback(
+            stamp,
+            SessionPlayback::ReturnTrackToArrangement(track),
+            None,
+        )
     }
 
     pub fn queue_slot(
@@ -1526,9 +1530,24 @@ impl Control {
         self.submit_session(stamp, SessionCommand::QueueSlotGroup { group, scene })
     }
 
+    /// A confirmed script must still match the observed Session at the callback boundary.
+    pub fn request_session_playback(
+        &mut self,
+        stamp: GraphStamp,
+        action: SessionPlayback,
+        reviewed_loss: Option<u64>,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        if let Some(loss) = reviewed_loss
+            && (!self.session.events_current(loss) || self.count_in_pending())
+        {
+            return Err(SessionSubmitError::Stale);
+        }
+        self.submit_session_request(stamp, SessionCommand::Playback(action), reviewed_loss)
+    }
+
     /// Drain all receipts first. A later stop or cancellation can withdraw the last launch.
     pub fn play_after_group_launch(&mut self, stamp: GraphStamp) -> bool {
-        let Some((accepted, seek)) = self.session.take_group_start() else {
+        let Some((accepted, seek)) = self.session.take_launch_start() else {
             return false;
         };
         if self.intent.playing
@@ -1550,13 +1569,14 @@ impl Control {
         scene: usize,
         velocity: f32,
     ) -> Result<SessionRequestId, SessionSubmitError> {
-        self.submit_session(
+        self.request_session_playback(
             stamp,
-            SessionCommand::QueueSlotWithVelocity {
+            SessionPlayback::QueueSlotWithVelocity {
                 track,
                 scene,
                 velocity,
             },
+            None,
         )
     }
 
@@ -1585,7 +1605,7 @@ impl Control {
         track: usize,
         scene: usize,
     ) -> Result<SessionRequestId, SessionSubmitError> {
-        self.submit_session(stamp, SessionCommand::ReleaseSlot { track, scene })
+        self.request_session_playback(stamp, SessionPlayback::ReleaseSlot { track, scene }, None)
     }
 
     pub fn stop_slot(
@@ -1593,7 +1613,7 @@ impl Control {
         stamp: GraphStamp,
         track: usize,
     ) -> Result<SessionRequestId, SessionSubmitError> {
-        self.submit_session(stamp, SessionCommand::StopSlot(track))
+        self.request_session_playback(stamp, SessionPlayback::StopSlot(track), None)
     }
 
     pub fn stop_slot_group(
@@ -1609,14 +1629,14 @@ impl Control {
         stamp: GraphStamp,
         scene: usize,
     ) -> Result<SessionRequestId, SessionSubmitError> {
-        self.submit_session(stamp, SessionCommand::StopScene(scene))
+        self.request_session_playback(stamp, SessionPlayback::StopScene(scene), None)
     }
 
     pub fn stop_all_session(
         &mut self,
         stamp: GraphStamp,
     ) -> Result<SessionRequestId, SessionSubmitError> {
-        self.submit_session(stamp, SessionCommand::StopAllSession)
+        self.request_session_playback(stamp, SessionPlayback::StopAllSession, None)
     }
 
     /// The callback publishes one pass boundary before its active slots and any later changes.
@@ -1680,6 +1700,15 @@ impl Control {
         stamp: GraphStamp,
         command: SessionCommand,
     ) -> Result<SessionRequestId, SessionSubmitError> {
+        self.submit_session_request(stamp, command, None)
+    }
+
+    fn submit_session_request(
+        &mut self,
+        stamp: GraphStamp,
+        command: SessionCommand,
+        reviewed_loss: Option<u64>,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
         if !self.shared.accepting_graphs.load(Acquire) {
             return Err(SessionSubmitError::Closed);
         }
@@ -1690,7 +1719,7 @@ impl Control {
             self.midi_preview.cancel();
         }
         self.session
-            .submit(stamp, self.intent.seek_version, command)
+            .submit(stamp, self.intent.seek_version, command, reviewed_loss)
     }
 
     /// Every accepted request produces one receipt. Drain receipts to make room for new requests.
@@ -2404,7 +2433,9 @@ impl AudioEndpoint {
             };
             let outcome = if active != intent.stamp || !intent.renders(request.stamp) {
                 SessionOutcome::Stale
-            } else if request.seek_version != intent.seek_version {
+            } else if request.seek_version != intent.seek_version
+                || self.session.superseded(request)
+            {
                 SessionOutcome::Superseded
             } else if self
                 .active
@@ -2436,13 +2467,12 @@ impl AudioEndpoint {
                 });
                 outcome
             };
-            let has_stopped_slots = !self.playing
-                && !self.faulted
-                && self.active.as_ref().is_some_and(|graph| {
-                    !graph.renderer.faulted() && graph.renderer.has_active_or_pending_slots()
-                });
-            self.session
-                .acknowledge(request, outcome, has_stopped_slots);
+            let stopped = self
+                .active
+                .as_ref()
+                .map(|graph| &graph.renderer)
+                .filter(|renderer| !self.playing && !self.faulted && !renderer.faulted());
+            self.session.acknowledge(request, outcome, stopped);
             if self.faulted {
                 break;
             }
@@ -2834,6 +2864,40 @@ impl Drop for AudioEndpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reviewed_stop_is_superseded_when_a_slot_changes_before_the_callback() {
+        let stamp = GraphStamp {
+            generation: 9,
+            revision: 5,
+        };
+        let renderer = Renderer::prepare(&ndms_project::ProjectDocument::new(), 48_000).unwrap();
+        let (mut control, mut audio) = connect(renderer, stamp);
+        for lost in [false, true] {
+            let id = control
+                .request_session_playback(stamp, SessionPlayback::StopSlot(0), Some(0))
+                .unwrap();
+            if lost {
+                audio.session.note_loss();
+            } else {
+                audio.session.transition(
+                    stamp,
+                    ndms_engine::SessionTransition {
+                        track: 0,
+                        scene: 1,
+                        frame: 1,
+                        started: true,
+                        capture: None,
+                    },
+                );
+            }
+            audio.process(&mut []);
+            let receipt = control.poll_session_receipt().unwrap();
+            assert_eq!(receipt.id, id);
+            assert_eq!(receipt.outcome, SessionOutcome::Superseded);
+            while control.poll_session_event().is_some() {}
+        }
+    }
 
     #[test]
     fn replaces_nonfinite_samples_before_metering_and_output() {

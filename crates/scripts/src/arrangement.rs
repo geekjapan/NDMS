@@ -814,7 +814,7 @@ impl Arrangement {
         })
     }
 
-    fn validate_scene(&self, scene: usize) -> Result<(), &'static str> {
+    pub(crate) fn validate_scene(&self, scene: usize) -> Result<(), &'static str> {
         if self.scene_count.is_some_and(|count| scene < count) {
             Ok(())
         } else {

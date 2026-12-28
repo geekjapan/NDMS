@@ -118,7 +118,7 @@ pub(crate) struct Output {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<crate::HistoryAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transport_action: Option<ndms_session::TransportCommand>,
+    pub transport_action: Option<crate::PlaybackAction>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub granted_edits: Vec<GrantedEdit>,
     // An absent list requires retaining the entire original catalogue.

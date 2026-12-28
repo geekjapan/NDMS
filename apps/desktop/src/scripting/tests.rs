@@ -2592,7 +2592,10 @@ fn local_transport_waits_for_consent_and_uses_the_current_output() {
             panic!("{error}");
         }
         let confirmation = app.scripts.confirmation.as_ref().unwrap();
-        assert_eq!(confirmation.staged.transport_action(), Some(expected));
+        assert_eq!(
+            confirmation.staged.transport_action(),
+            Some(PlaybackAction::Transport(expected))
+        );
         confirmation.id
     };
     let confirm = |app: &mut crate::Desktop, id| {
@@ -2680,5 +2683,137 @@ fn local_transport_waits_for_consent_and_uses_the_current_output() {
     assert!(!app.playback.connecting_output());
     assert!(!app.playback.playing);
     assert_eq!(app.playback.beat, 2.);
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn confirmed_script_launches_and_returns_a_single_session_slot() {
+    use ndms_session::SessionAction::{BackToArrangement, LaunchSlot};
+
+    let (_root, _, original) = fixture(
+        br#"tool({can:"change",run(){
+        const trackId = nota.get_overview().tracks[1].id;
+        if (nota.get_transport().playing) return nota.back_to_arrangement({trackId});
+        return nota.launch_slot({trackId, scene:1, velocity:0.375});
+    }});"#,
+    );
+    let mut manifest = original.document().manifest().clone();
+    manifest["sceneCount"] = json!(2);
+    manifest["session"] = json!({"launchQuant":0.0});
+    let track = json!({"type":1, "volume":1.0, "instrument":{"kind":0},
+        "sessionSlots":[{"scene":1,"lengthBeats":8.0,"launchMode":0,"notes":[]}]});
+    manifest["tracks"] = json!([track, track]);
+    let ctx = Context::default();
+    let mut app = crate::Desktop::empty(None, Vec::new());
+    app.show_welcome = false;
+    app.scripts_visible = true;
+    let document = original.document().with_manifest(manifest).unwrap();
+    let mut ws = crate::Workspace::new(document, &ctx, false);
+    ws.assets.validation = Some(Ok(0));
+    let stamp = ws.session.stamp();
+    let track = ws.session.track_id(1).unwrap();
+    app.workspace = Some(ws);
+    let dispatch = |app: &mut crate::Desktop, intent| {
+        app.dispatch(crate::Action::Script(ScriptAction { stamp, intent }), &ctx);
+    };
+    dispatch(&mut app, Intent::Review(0));
+    dispatch(&mut app, Intent::Approve);
+    wait_for_approval(
+        &mut app.scripts,
+        &mut app.workspace.as_mut().unwrap().session,
+        &ctx,
+    );
+    let review = |app: &mut crate::Desktop, expected, confirm| {
+        dispatch(app, Intent::Run);
+        let limit = Instant::now() + Duration::from_secs(5);
+        while app.scripts.pending.is_some() {
+            assert!(Instant::now() < limit);
+            app.scripts
+                .poll(&mut app.workspace.as_mut().unwrap().session, &ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if let Some(Err(error)) = &app.scripts.feedback {
+            panic!("{error}");
+        }
+        let request = app.scripts.confirmation.as_ref().unwrap();
+        let action = PlaybackAction::Session(expected);
+        assert_eq!(request.staged.transport_action(), Some(action));
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert!(playback_prompt(session, action).0.contains("track 2"));
+        let id = request.id;
+        dispatch(app, Intent::ResolveEdits { id, confirm });
+        assert!(app.scripts.confirmation.is_none());
+    };
+    let wait = |app: &mut crate::Desktop, active| {
+        let ws = app.workspace.as_mut().unwrap();
+        let limit = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.playback.tick(
+                &ctx,
+                &mut ws.session,
+                &ws.song.tempo,
+                64.,
+                Default::default(),
+                |_| panic!("script playback must not retrigger local launch listeners"),
+            );
+            assert!(app.playback.error.is_none(), "{:?}", app.playback.error);
+            if app.playback.studio_ready(&ws.session)
+                && !app.playback.preparing
+                && let Some(state) = app.playback.session_view(&ws.session)
+                && state.active_slots.len() == usize::from(active)
+                && state.active_slots.iter().all(|slot| {
+                    slot.track == track
+                        && slot.scene == 1
+                        && slot.state == ndms_mcp::SessionSlotState::Playing
+                })
+            {
+                break;
+            }
+            assert!(Instant::now() < limit, "waiting for active={active}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let launch = LaunchSlot {
+        track,
+        scene: 1,
+        velocity: 0.375,
+    };
+    review(&mut app, launch, true);
+    assert!(matches!(app.scripts.feedback, Some(Err(_))));
+    assert!(!app.playback.playing && !app.playback.connecting_output());
+    app.playback
+        .prepare_test_output(&ctx, &app.workspace.as_ref().unwrap().session, None)
+        .unwrap();
+    wait(&mut app, false);
+    review(&mut app, launch, false);
+    assert!(!app.playback.playing);
+    review(&mut app, launch, true);
+    assert!(
+        matches!(app.scripts.feedback.as_ref(), Some(Ok(done)) if matches!(done.effect, CompletionEffect::AwaitingSession(_)))
+    );
+    wait(&mut app, true);
+    app.scripts
+        .poll(&mut app.workspace.as_mut().unwrap().session, &ctx);
+    assert!(
+        matches!(app.scripts.feedback.as_ref(), Some(Ok(done)) if matches!(done.effect, CompletionEffect::Playback))
+    );
+    // The audio thread activated the slot between owner polls.
+    review(&mut app, BackToArrangement { track: Some(track) }, true);
+    assert!(
+        matches!(app.scripts.feedback, Some(Err(ref error)) if error.contains("Session playback changed"))
+    );
+    while let Some(event) = app.playback.recording_session_event() {
+        app.playback.accept_scene_snapshot_event(event);
+    }
+    review(&mut app, BackToArrangement { track: Some(track) }, true);
+    app.scripts.feedback.as_ref().unwrap().as_ref().unwrap();
+    wait(&mut app, false);
+    assert!(app.playback.playing);
     assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
 }

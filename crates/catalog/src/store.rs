@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Cancellation, Catalog, Error, Key, Kind, Package, Source,
-    catalog::{MAX_SKILL_BYTES, parse_version, valid_hash, valid_id, valid_license},
+    catalog::{MAX_SKILL_BYTES, parse_version, valid_hash, valid_id, valid_license, valid_version},
     payload, source,
 };
 
@@ -180,6 +180,37 @@ impl Store {
         Ok(bundled.map(|(_, text)| Cow::Borrowed(text)))
     }
 
+    /// Read the published themes without locking out an install or collecting its staged files.
+    pub fn theme_snapshot(&self) -> Result<Vec<(Installed, String)>, Error> {
+        match fs::symlink_metadata(&self.root) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+            Ok(meta) if !meta.is_dir() => {
+                return Err(Error::Invalid("Catalog storage must be a directory"));
+            }
+            _ => (),
+        }
+        self.read_themes(&self.receipts()?)
+    }
+
+    fn read_themes(&self, before: &Snapshot) -> Result<Vec<(Installed, String)>, Error> {
+        // A publisher can retire the previous directories while we read their files.
+        let themes = before
+            .installed
+            .iter()
+            .filter(|item| item.key.kind == Kind::Theme && self.has_directory(item))
+            .filter_map(|item| {
+                self.read_data(item, "theme.json", crate::catalog::MAX_THEME_BYTES)
+                    .ok()
+                    .map(|text| (item.clone(), text))
+            })
+            .collect();
+        if &self.receipts()? != before {
+            return Err(Error::Busy);
+        }
+        Ok(themes)
+    }
+
     pub fn theme_text(&self, id: &str) -> Result<Option<String>, Error> {
         let _lock = self.lock()?;
         let snapshot = self.snapshot()?;
@@ -257,7 +288,7 @@ impl Store {
                 catalog.source.asset(&asset.location)?;
             }
             if let Some(installed) = previous.installed.iter().find(|item| &item.key == key) {
-                if !package.is_newer_than(&installed.version, &installed.sha256) {
+                if !catalog.can_update(package, installed) {
                     return Err(Error::Invalid("Select a newer package version to update"));
                 }
             } else {
@@ -458,7 +489,23 @@ impl Store {
         }
     }
 
+    fn has_directory(&self, item: &Installed) -> bool {
+        fs::symlink_metadata(self.data_path(item)).is_ok_and(|meta| meta.is_dir())
+    }
+
     fn snapshot(&self) -> Result<Snapshot, Error> {
+        let snapshot = self.receipts()?;
+        if !snapshot
+            .installed
+            .iter()
+            .all(|item| self.has_directory(item))
+        {
+            return Err(Error::Invalid("Invalid installed catalog record"));
+        }
+        Ok(snapshot)
+    }
+
+    fn receipts(&self) -> Result<Snapshot, Error> {
         let file = source::regular_file(&self.root.join(REGISTRY));
         let mut file = match file {
             Ok(file) => file,
@@ -484,7 +531,7 @@ impl Store {
                     || !valid_hash(&item.sha256)
                     || !valid_hash(&item.catalog_sha256)
                     || !valid_license(&item.license)
-                    || parse_version(&item.version).is_none()
+                    || !valid_version(item.key.kind, &item.version)
                     || match item.key.kind {
                         Kind::Skill | Kind::Theme => item
                             .primary_sha256
@@ -503,7 +550,6 @@ impl Store {
                     || !valid_directory(&item.directory)
                     || !directories.insert(&item.directory)
                     || !keys.insert(&item.key)
-                    || !fs::symlink_metadata(self.data_path(item)).is_ok_and(|meta| meta.is_dir())
             })
         {
             return Err(Error::Invalid("Invalid installed catalog record"));
@@ -549,4 +595,36 @@ fn valid_directory(name: &str) -> bool {
     name.strip_prefix(DIRECTORY_PREFIX).is_some_and(|suffix| {
         suffix.len() == 12 && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
     })
+}
+
+#[test]
+fn retired_theme_directories_require_a_new_snapshot() {
+    let root = tempfile::tempdir().unwrap();
+    let index = root.path().canonicalize().unwrap().join("catalog.json");
+    let theme = serde_json::json!({
+        "formatVersion": 1, "id": "night", "name": "Night", "kind": "dark",
+        "colors": {"BgApp": "#112233"}
+    });
+    let entry = serde_json::json!({
+        "id": "night", "name": "Night", "kind": "dark", "theme": theme,
+        "license": "MIT", "source": "synthetic", "author": "Catalog Test"
+    });
+    fs::write(
+        &index,
+        serde_json::json!({"schema":1, "themes":[entry]}).to_string(),
+    )
+    .unwrap();
+    let store = Store::new(root.path().join("store"));
+    let cancel = Cancellation::default();
+    let catalog = Catalog::load(Source::file(&index).unwrap(), &cancel).unwrap();
+    let keys = [catalog.packages()[0].key.clone()];
+    let install = store.plan_install(&catalog, &keys).unwrap();
+    store.apply(install, "INSTALL", &cancel, |_| {}).unwrap();
+    let before = store.receipts().unwrap();
+    assert_eq!(store.read_themes(&before).unwrap().len(), 1);
+    let remove = store.plan_remove(&keys).unwrap();
+    store.apply(remove, "REMOVE", &cancel, |_| {}).unwrap();
+    assert!(!store.has_directory(&before.installed[0]));
+    assert!(matches!(store.read_themes(&before), Err(Error::Busy)));
+    assert!(store.theme_snapshot().unwrap().is_empty());
 }

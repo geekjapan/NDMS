@@ -19,7 +19,7 @@ class InventoryTest(unittest.TestCase):
         self.source = self.root / "crates/scripts/src"
         self.source.mkdir(parents=True)
         (self.source / "sample_info").mkdir()
-        for file in ("prelude.js", "wire.rs", "worker.rs", "theme.rs", "live.rs", "source_reads.rs", "factory_kits.rs", "mosaic.rs",
+        for file in ("prelude.js", "wire.rs", "worker.rs", "playback.rs", "theme.rs", "live.rs", "source_reads.rs", "factory_kits.rs", "mosaic.rs",
                      "plugin_edits.rs", "factory_presets.rs", "project_history.rs", "tool_draft.rs",
                      "sample_info/library.rs", "sample_info/import.rs"):
             shutil.copyfile(ROOT / "crates/scripts/src" / file, self.source / file)
@@ -33,6 +33,10 @@ class InventoryTest(unittest.TestCase):
             self.assertEqual(inventory[name]["kind"], "read")
             self.assertIn("requires", inventory[name])
             self.assertNotIn(name, advertised)
+        for name in ("play", "stop", "seek", "undo", "redo", "launch_scene", "launch_slot", "stop_scene",
+                     "stop_slot", "stop_all_session", "release_slot", "back_to_arrangement"):
+            self.assertEqual(inventory[name]["kind"], "change")
+            self.assertIn("owner confirmation", inventory[name]["requires"])
         for name in ("set_external_midi", "rebind_midi_output_role"):
             self.assertEqual(inventory[name]["kind"], "change")
             self.assertIn("owner-selected MIDI output", inventory[name]["requires"])
@@ -97,6 +101,8 @@ class InventoryTest(unittest.TestCase):
             ("prelude.js", "nota.get_theme_catalogue =", "nota.get_theme ="),
             ("worker.rs", "let local_run = state.borrow().local_run", "let local_run = true"),
             ("worker.rs", "let local_kits = if local_run", "let local_kits = if true"),
+            ("worker.rs", "SESSION_OPERATIONS.iter().filter(|_| can_control)", "SESSION_OPERATIONS.iter()"),
+            ("worker.rs", "let can_control = direct &&", "let can_control ="),
             ("worker.rs", "local_run.then_some(&crate::mosaic::LOAD_OPERATION)", "Some(&crate::mosaic::LOAD_OPERATION)"),
             ("worker.rs", "!local_run && name == crate::mosaic::LOAD_OPERATION.0", "false"),
             ("worker.rs", ".chain(plugin_edits.iter().copied())", ""),

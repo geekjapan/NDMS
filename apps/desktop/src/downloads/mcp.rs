@@ -160,9 +160,7 @@ impl Downloads {
                         installed_version: prior.map(|prior| prior.version.clone()),
                         available: local
                             && package.unavailable_reason().is_none()
-                            && prior.is_none_or(|prior| {
-                                package.is_newer_than(&prior.version, &prior.sha256)
-                            }),
+                            && prior.is_none_or(|prior| catalog.can_update(package, prior)),
                     });
                 }
             }
@@ -288,16 +286,15 @@ impl Downloads {
                 let installed = self.installed.iter().find(|row| row.key == key).cloned();
                 let package = match action.operation {
                     DownloadOperation::Install { update } => {
-                        let package = self
-                            .catalog
-                            .as_ref()?
+                        let catalog = self.catalog.as_ref()?;
+                        let package = catalog
                             .packages()
                             .iter()
                             .find(|package| package.key == key)?;
                         if package.unavailable_reason().is_some()
                             || installed.as_ref().is_some_and(|prior| {
                                 (!update && kind == Kind::Skill)
-                                    || !package.is_newer_than(&prior.version, &prior.sha256)
+                                    || !catalog.can_update(package, prior)
                             })
                         {
                             return None;

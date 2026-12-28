@@ -7,7 +7,7 @@ use ndms_mcp::{
 };
 use ndms_realtime::{Control, SessionOutcome, SessionRequestId};
 use ndms_session::{ProjectSession, TrackId};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::mpsc};
 
 impl Playback {
     pub(crate) fn observe_mcp_meters(&mut self, enabled: bool) {
@@ -162,6 +162,37 @@ impl Playback {
         }
     }
 
+    pub(crate) fn script_session_action(
+        &mut self,
+        session: &ProjectSession,
+        action: SessionAction,
+    ) -> Result<mpsc::Receiver<Result<(), String>>, String> {
+        let output = self
+            .output
+            .as_mut()
+            .filter(|output| !output.status().needs_reconnect)
+            .ok_or("Connect audio before sending a Session request.")?;
+        let control = output.control();
+        let current = control.snapshot();
+        if self.external_midi.graph_dirty
+            || self.playing != current.playing
+            || self.snapshot.is_none_or(|last| {
+                last.active_scene != current.active_scene
+                    || last.session_event_loss != current.session_event_loss
+            })
+        {
+            return Err("Session playback changed. Review the request again.".into());
+        }
+        let id = enqueue_current(control, session, action, current, true)
+            .map_err(|_| "Session playback changed or is unavailable. Review the request again.")?;
+        let (result, reply) = mpsc::sync_channel(1);
+        self.studio_requests
+            .insert(id, Some(super::StudioRequest::Script(result)));
+        self.transport_changed();
+        self.error = None;
+        Ok(reply)
+    }
+
     pub(crate) fn withdraw_session_requests(&mut self) {
         self.studio_requests
             .retain(|_, request| !matches!(request, Some(super::StudioRequest::Mcp(_))));
@@ -202,10 +233,22 @@ fn enqueue(
     session: &ProjectSession,
     action: SessionAction,
 ) -> Result<SessionRequestId, HostRequestError> {
-    let target = stamp(session);
     let current = control.snapshot();
-    if !current.playing
-        || !current.session_available
+    if !current.playing {
+        return Err(HostRequestError::Unavailable);
+    }
+    enqueue_current(control, session, action, current, false)
+}
+
+fn enqueue_current(
+    control: &mut Control,
+    session: &ProjectSession,
+    action: SessionAction,
+    current: ndms_realtime::Snapshot,
+    reviewed: bool,
+) -> Result<SessionRequestId, HostRequestError> {
+    let target = stamp(session);
+    if !current.session_available
         || current.stamp != target
         || current.closed
         || current.render_faulted
@@ -218,29 +261,52 @@ fn enqueue(
             .track_index(track)
             .ok_or(HostRequestError::Disconnected)
     };
-    match action {
-        SessionAction::LaunchScene { scene } => control.queue_scene(target, scene),
+    use ndms_realtime::SessionPlayback as Live;
+    let playback = match action {
+        SessionAction::LaunchScene { scene } => {
+            if reviewed && current.scene_readiness.is_err() {
+                return Err(HostRequestError::Unavailable);
+            }
+            Live::QueueScene(scene)
+        }
         SessionAction::LaunchSlot {
             track,
             scene,
             velocity,
-        } => control.queue_slot_with_velocity(target, index(track)?, scene, velocity),
-        SessionAction::ReleaseSlot { track, scene } => {
-            control.release_slot(target, index(track)?, scene)
-        }
-        SessionAction::StopSlot { track } => control.stop_slot(target, index(track)?),
-        SessionAction::StopScene { scene } => control.stop_scene(target, scene),
-        SessionAction::StopAll => control.stop_all_session(target),
-        SessionAction::CancelScene { scene } => control.cancel_scene_if_pending(target, scene),
-        SessionAction::CancelSlot { track, scene } => {
-            control.cancel_slot_if_pending(target, index(track)?, scene)
-        }
+        } => Live::QueueSlotWithVelocity {
+            track: index(track)?,
+            scene,
+            velocity,
+        },
+        SessionAction::ReleaseSlot { track, scene } => Live::ReleaseSlot {
+            track: index(track)?,
+            scene,
+        },
+        SessionAction::StopSlot { track } => Live::StopSlot(index(track)?),
+        SessionAction::StopScene { scene } => Live::StopScene(scene),
+        SessionAction::StopAll => Live::StopAllSession,
         SessionAction::BackToArrangement { track: Some(track) } => {
-            control.return_track_to_arrangement(target, index(track)?)
+            Live::ReturnTrackToArrangement(index(track)?)
         }
-        SessionAction::BackToArrangement { track: None } => control.return_to_arrangement(target),
-    }
-    .map_err(|_| HostRequestError::Unavailable)
+        SessionAction::BackToArrangement { track: None } => Live::ReturnToArrangement,
+        SessionAction::CancelScene { scene } => {
+            return control
+                .cancel_scene_if_pending(target, scene)
+                .map_err(|_| HostRequestError::Unavailable);
+        }
+        SessionAction::CancelSlot { track, scene } => {
+            return control
+                .cancel_slot_if_pending(target, index(track)?, scene)
+                .map_err(|_| HostRequestError::Unavailable);
+        }
+    };
+    control
+        .request_session_playback(
+            target,
+            playback,
+            reviewed.then_some(current.session_event_loss),
+        )
+        .map_err(|_| HostRequestError::Unavailable)
 }
 
 pub(super) fn acknowledge(request: HostRequest, session: &ProjectSession, outcome: SessionOutcome) {
@@ -313,7 +379,7 @@ mod tests {
         let mut requests =
             std::collections::HashMap::from([(request, Some(StudioRequest::Strata))]);
         let mut error = None;
-        let (_, _, superseded) = poll_studio(
+        let (_, superseded) = poll_studio(
             &mut control,
             &mut session,
             &mut requests,
@@ -325,6 +391,105 @@ mod tests {
         assert_eq!(superseded, Some(request));
         assert_eq!(error, None);
         assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn reviewed_slot_can_play_in_an_arrangement_loop_and_reports_its_own_rejection() {
+        use super::super::{StudioRequest, poll_studio};
+        let doc=ProjectDocument::new().with_manifest(serde_json::json!({
+            "formatVersion":39,"sceneCount":1,
+            "transport":{"bpm":120,"loopOn":true,"loopStart":1,"loopEnd":2},
+            "tracks":[{"type":1,"instrument":{"kind":0},"sessionSlots":[{"scene":0,"lengthBeats":1,"notes":[]}]}]
+        })).unwrap();
+        let mut session = ProjectSession::new(doc);
+        let track = session.track_id(0).unwrap();
+        let (mut control, mut audio) = ndms_realtime::connect(
+            Renderer::prepare(session.document(), 48000).unwrap(),
+            stamp(&session),
+        );
+        audio.process(&mut []);
+        let current = control.snapshot();
+        assert!(
+            enqueue_current(
+                &mut control,
+                &session,
+                SessionAction::LaunchScene { scene: 0 },
+                current,
+                true
+            )
+            .is_err()
+        );
+        let mut requests = std::collections::HashMap::new();
+        let mut replies = Vec::new();
+        for scene in [0, 99] {
+            let action = SessionAction::LaunchSlot {
+                track,
+                scene,
+                velocity: 1.0,
+            };
+            let id = enqueue_current(&mut control, &session, action, current, true).unwrap();
+            let (sender, reply) = mpsc::sync_channel(1);
+            requests.insert(id, Some(StudioRequest::Script(sender)));
+            replies.push(reply);
+        }
+        audio.process(&mut []);
+        let mut error = None;
+        let (launches, _) = poll_studio(
+            &mut control,
+            &mut session,
+            &mut requests,
+            &mut None,
+            &mut None,
+            &mut Default::default(),
+            &mut error,
+        );
+        assert!(control.play_after_group_launch(stamp(&session)) && launches.is_empty());
+        assert_eq!(replies[0].try_recv().unwrap(), Ok(()));
+        assert!(replies[1].try_recv().unwrap().is_err());
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn output_failure_finishes_script_receipts_before_or_after_callback_without_starting() {
+        use super::super::{StudioRequest, disconnect_script_requests, poll_studio};
+        let doc=ProjectDocument::new().with_manifest(serde_json::json!({
+            "formatVersion":39,"sceneCount":1,"transport":{"bpm":120},
+            "tracks":[{"type":1,"instrument":{"kind":0},"sessionSlots":[{"scene":0,"lengthBeats":1,"notes":[]}]}]
+        })).unwrap();
+        let mut session = ProjectSession::new(doc);
+        for replied in [false, true] {
+            let target = stamp(&session);
+            let (mut control, mut audio) = ndms_realtime::connect(
+                Renderer::prepare(session.document(), 48000).unwrap(),
+                target,
+            );
+            let action = ndms_realtime::SessionPlayback::QueueScene(0);
+            let id = control
+                .request_session_playback(target, action, Some(0))
+                .unwrap();
+            let (reply, result) = mpsc::sync_channel(1);
+            let mut requests =
+                std::collections::HashMap::from([(id, Some(StudioRequest::Script(reply)))]);
+            if replied {
+                audio.process(&mut []);
+            }
+            disconnect_script_requests(&mut control, &mut requests);
+            assert_eq!(result.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+            assert!(requests.is_empty());
+            audio.process(&mut []);
+            let (launches, _) = poll_studio(
+                &mut control,
+                &mut session,
+                &mut requests,
+                &mut None,
+                &mut None,
+                &mut Default::default(),
+                &mut None,
+            );
+            assert!(launches.is_empty());
+            assert!(!control.play_after_group_launch(target));
+            assert!(!control.snapshot().playing);
+        }
     }
 
     #[test]
@@ -354,7 +519,7 @@ mod tests {
                 &mut BTreeMap::new(),
                 &mut error,
             )
-            .1
+            .0
         };
         let first = control.queue_slot(target, 0, 0).unwrap();
         requests.insert(first, Some(StudioRequest::Local(action)));

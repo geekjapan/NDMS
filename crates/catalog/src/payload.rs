@@ -15,7 +15,7 @@ use unicode_normalization::UnicodeNormalization as _;
 
 use crate::{
     Cancellation, Error, Kind, Package, Source,
-    catalog::{Asset, MAX_PACK_EXPANDED_BYTES, MAX_SKILL_BYTES, parse_version},
+    catalog::{Asset, MAX_PACK_EXPANDED_BYTES, MAX_SKILL_BYTES, MAX_THEME_BYTES, parse_version},
     source,
 };
 
@@ -53,7 +53,7 @@ pub(crate) fn stage(
     let mut archive = tempfile::tempfile_in(dir)?;
     let mut sha = Sha256::new();
     let size = source::copy(
-        &mut *source.reader()?,
+        &mut *source.reader(cancel)?,
         &mut archive,
         asset.size,
         cancel,
@@ -479,8 +479,13 @@ fn check_skill(package: &Package, text: &str) -> Result<(), Error> {
     Err(invalid)
 }
 
-fn check_theme(package: &Package, bytes: &[u8]) -> Result<(), Error> {
-    let value: Value = serde_json::from_slice(bytes)?;
+pub(crate) fn check_theme<'a>(package: &Package, bytes: &'a [u8]) -> Result<&'a str, Error> {
+    if bytes.len() as u64 > MAX_THEME_BYTES {
+        return Err(Error::Invalid("Inline theme exceeds its size limit"));
+    }
+    let text =
+        std::str::from_utf8(bytes).map_err(|_| Error::Invalid("Inline theme is not UTF-8"))?;
+    let value: Value = serde_json::from_str(text)?;
     let colors = value["colors"].as_object();
     let okay = matches!(value["formatVersion"].as_u64(), Some(1..=3))
         && value["id"].as_str() == Some(package.key.id.as_str())
@@ -503,7 +508,7 @@ fn check_theme(package: &Package, bytes: &[u8]) -> Result<(), Error> {
     if !okay {
         return Err(Error::Invalid("Invalid inline theme data"));
     }
-    Ok(())
+    Ok(text)
 }
 
 #[cfg(unix)]

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Language format adapted from Nota ea4778c2, Copyright (c) 2026 Nota DAW Team and contributors.
 
+mod catalog;
+pub(super) use catalog::Catalog;
+
 use super::Language;
 use eframe::egui;
 use serde::{
@@ -26,6 +29,8 @@ struct PackData {
     name: String,
     labels: BTreeMap<String, String>,
     problems: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repository: Option<catalog::RepositoryVersion>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,6 +211,7 @@ impl Packs {
         committed: (&Packs, Language),
         translation: &Translation,
         error: &mut Option<String>,
+        catalog: &mut Catalog,
     ) {
         let tr = |label: &'static str| translation.text(label);
         let label = ui.label(tr("Language"));
@@ -216,38 +222,46 @@ impl Packs {
                 Language::Japanese => "日本語".to_owned(),
             },
         };
-        egui::ComboBox::from_id_salt("interface-language")
-            .selected_text(selected)
-            .truncate()
-            .show_ui(ui, |ui| {
-                for (language, title) in [
-                    (Language::English, "English"),
-                    (Language::Japanese, "日本語"),
-                ] {
-                    if ui
-                        .selectable_label(self.selected.is_none() && *builtin == language, title)
-                        .clicked()
-                    {
-                        self.selected = None;
-                        *builtin = language;
-                        *error = None;
+        let editable = !catalog.editing_locked();
+        ui.add_enabled_ui(editable, |ui| {
+            egui::ComboBox::from_id_salt("interface-language")
+                .selected_text(selected)
+                .truncate()
+                .show_ui(ui, |ui| {
+                    for (language, title) in [
+                        (Language::English, "English"),
+                        (Language::Japanese, "日本語"),
+                    ] {
+                        if ui
+                            .selectable_label(
+                                self.selected.is_none() && *builtin == language,
+                                title,
+                            )
+                            .clicked()
+                        {
+                            self.selected = None;
+                            *builtin = language;
+                            *error = None;
+                        }
                     }
-                }
-                for (code, pack) in &self.installed {
-                    let title = format!("{} ({code})", pack.0.name);
-                    if ui
-                        .selectable_label(self.selected.as_ref() == Some(code), title)
-                        .clicked()
-                    {
-                        self.selected = Some(code.clone());
-                        *error = None;
+                    for (code, pack) in &self.installed {
+                        let title = format!("{} ({code})", pack.0.name);
+                        if ui
+                            .selectable_label(self.selected.as_ref() == Some(code), title)
+                            .clicked()
+                        {
+                            self.selected = Some(code.clone());
+                            *error = None;
+                        }
                     }
-                }
-            })
-            .response
-            .labelled_by(label.id);
+                })
+                .response
+                .labelled_by(label.id)
+        });
         ui.horizontal_wrapped(|ui| {
-            if ui.button(tr("Load file…")).clicked()
+            if ui
+                .add_enabled(editable, egui::Button::new(tr("Load file…")))
+                .clicked()
                 && let Some(path) = crate::chooser::FileDialog::new()
                     .set_title(tr("Load translation file"))
                     .add_filter("JSON", &["json"])
@@ -255,13 +269,17 @@ impl Packs {
             {
                 *error = self.import(&path).err();
             }
-            if self.selected.is_some() && ui.button(tr("Remove translation")).clicked() {
+            if self.selected.is_some()
+                && ui
+                    .add_enabled(editable, egui::Button::new(tr("Remove translation")))
+                    .clicked()
+            {
                 self.remove_selected();
                 *error = None;
             }
             if ui
                 .add_enabled(
-                    self != committed.0 || *builtin != committed.1,
+                    !editable || self != committed.0 || *builtin != committed.1,
                     egui::Button::new(tr("Undo language changes")),
                 )
                 .clicked()
@@ -269,6 +287,7 @@ impl Packs {
                 *self = committed.0.clone();
                 *builtin = committed.1;
                 *error = None;
+                catalog.discard();
             }
         });
         if let Some(error) = error {
@@ -312,6 +331,8 @@ impl Packs {
                 );
             }
         }
+        ui.separator();
+        catalog.show(ui, self, translation);
     }
 }
 
@@ -359,6 +380,19 @@ fn unique_strings<'de, D: Deserializer<'de>>(
     }
 
     deserializer.deserialize_map(Entries)
+}
+
+fn valid_code(code: &str) -> bool {
+    let mut segments = code.split('-');
+    let first = segments.next().unwrap_or_default();
+    (2..=3).contains(&first.len())
+        && first.bytes().all(|byte| byte.is_ascii_lowercase())
+        && segments.all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        })
 }
 
 fn valid_key(key: &str) -> bool {
@@ -441,17 +475,7 @@ impl Pack {
         if format_version != 2 {
             return Err("Choose a version 2 translation file.".into());
         }
-        let mut segments = code.split('-');
-        let first = segments.next().unwrap_or_default();
-        if !(2..=3).contains(&first.len())
-            || !first.bytes().all(|byte| byte.is_ascii_lowercase())
-            || !segments.all(|part| {
-                !part.is_empty()
-                    && part
-                        .bytes()
-                        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-            })
-        {
+        if !valid_code(&code) {
             return Err("Invalid translation language code.".into());
         }
         if name.trim().is_empty() || name.encode_utf16().count() > 40 {
@@ -495,6 +519,7 @@ impl Pack {
             name,
             labels,
             problems,
+            repository: None,
         })))
     }
 }

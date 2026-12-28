@@ -98,7 +98,13 @@ def ndms_api(root):
             "let local_run = state.borrow().local_run;", "let local_kits = if local_run", "crate::factory_kits::OPERATIONS",
             "let imports = if samples_shared && state.borrow().project.sample_import.is_some()",
             "crate::sample_info::import::OPERATIONS",
-            "let edits: Vec<_> = EDIT_OPERATIONS .iter() .filter(|(name, _)| available(name)) .chain(local_kits) "
+            "let direct = tool_id.is_none() && state.borrow().local_run && !can_annotate;",
+            "let can_control = direct && state.borrow().project.playback_epoch.is_some();",
+            "let can_history = direct && state.borrow().project.history_actions.is_some();",
+            'can_history || !matches!(name, "undo" | "redo")',
+            'can_control || !(matches!(name, "play" | "stop" | "seek") || is_session_playback_operation(name))',
+            "let edits: Vec<_> = EDIT_OPERATIONS .iter() .filter(|(name, _)| available(name)) "
+            ".chain(SESSION_OPERATIONS.iter().filter(|_| can_control)) .chain(local_kits) "
             ".chain(local_run.then_some(&crate::mosaic::LOAD_OPERATION)) .chain(imports) "
             ".chain(plugin_edits.iter().copied()) .chain(user_preset_edits.then_some(&crate::factory_presets::APPLY_USER)) "
             ".chain(can_annotate.then_some(&annotation)) .chain(drafts) .collect()",
@@ -188,7 +194,8 @@ def ndms_api(root):
     require(" ".join(versions.split()), 'const ANNOTATE_OPERATION: (&str, &[&str]) = ( "annotate_version", '
             '&["versionId", "label", "note", "starred"], );')
     drafts = rust_entries((source / "tool_draft.rs").read_text(encoding="utf-8"), "OPERATIONS")
-    edits = unique([*changes, *destroys, *kits, *imports, *plugins, *drafts, "load_mosaic_preset", "apply_user_preset",
+    session = rust_entries((source / "playback.rs").read_text(encoding="utf-8"), "SESSION_OPERATIONS")
+    edits = unique([*changes, *destroys, *kits, *imports, *plugins, *drafts, *session, "load_mosaic_preset", "apply_user_preset",
                     "annotate_version"])
     direct = list(DIRECT.finditer(prelude))
     registrations = unique([*(match[1] for match in direct), *computed])
@@ -209,6 +216,12 @@ def ndms_api(root):
         raise ValueError("Unrecognized list_versions permission guard")
     entries["list_versions"]["requires"] = "local run with shared version history"
     entries["get_session_selection"]["requires"] = "local run with session selection"
+    for name in ("play", "stop", "seek", *session):
+        entries[name]["requires"] = "direct local run with owner confirmation of one playback request"
+    for name in session:
+        entries[name]["source"] = "crates/scripts/src/playback.rs"
+    for name in ("undo", "redo"):
+        entries[name]["requires"] = "direct local run with owner confirmation of one history step"
     for name in live:
         if name in catalogs:
             requirement = "local run with script catalog permission and a current owner-shared listing"

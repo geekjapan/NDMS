@@ -27,6 +27,61 @@ pub(crate) mod plugin;
 
 const MAX_SKILL_PREVIEW_BYTES: usize = 32 * 1024;
 
+const PUBLIC_CATALOGS: [(Kind, &str); 4] = [
+    (Kind::Plugin, "Plug-ins"),
+    (Kind::SamplePack, "Sample packs"),
+    (Kind::Theme, "Themes"),
+    (Kind::Skill, "Skills"),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Category {
+    All,
+    EntryKinds(&'static [&'static str]),
+    Installed,
+}
+
+impl Category {
+    fn for_registry(kind: Kind) -> &'static [(&'static str, Self)] {
+        use Category::{All, EntryKinds, Installed};
+        match kind {
+            Kind::Plugin => &[
+                ("All", All),
+                ("Instruments", EntryKinds(&["instrument"])),
+                ("Effects", EntryKinds(&["effect", "midi", "bundle"])),
+                ("Installed", Installed),
+            ],
+            Kind::SamplePack => &[
+                ("All", All),
+                ("One-shots", EntryKinds(&["one-shots", "loops", "mixed"])),
+                ("Instruments", EntryKinds(&["multisample"])),
+                ("Installed", Installed),
+            ],
+            Kind::Theme => &[
+                ("All", All),
+                ("Dark", EntryKinds(&["dark"])),
+                ("Light", EntryKinds(&["light"])),
+            ],
+            Kind::Skill => &[
+                ("All", All),
+                ("Device", EntryKinds(&["device"])),
+                ("Plug-in", EntryKinds(&["plugin"])),
+                ("Genre", EntryKinds(&["genre"])),
+                ("Workflow", EntryKinds(&["workflow"])),
+                ("Installed", Installed),
+            ],
+        }
+    }
+
+    fn matches(self, package: &Package, installed: &[Installed]) -> bool {
+        match self {
+            Self::All => true,
+            Self::EntryKinds(kinds) => kinds.contains(&package.entry_kind.as_str()),
+            Self::Installed => installed.iter().any(|item| item.key == package.key),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum View {
     #[default]
@@ -46,8 +101,10 @@ pub(crate) struct Downloads {
     query: String,
     skill_query: String,
     kind: Option<Kind>,
+    category: Category,
     focus_package: Option<Key>,
     selected_catalog: BTreeSet<Key>,
+    incompatible_themes: BTreeSet<Key>,
     selected_installed: BTreeSet<Key>,
     confirmation: Option<Plan>,
     typed: String,
@@ -64,16 +121,50 @@ struct Worker {
 }
 
 enum Outcome {
-    Catalog(Catalog),
+    Catalog(Catalog, BTreeSet<Key>),
     Installed(Vec<Installed>, &'static str),
     Review(Plan),
     Preview(Preview),
 }
 
+fn load_catalog(source: Source, cancel: &Cancellation) -> Result<Outcome, Error> {
+    let catalog = Catalog::load(source, cancel)?;
+    let mut incompatible = BTreeSet::new();
+    if catalog.source().registry_kind() == Some(Kind::Theme) {
+        for package in catalog.packages() {
+            cancel.check()?;
+            if !appearance_compatible(package) {
+                incompatible.insert(package.key.clone());
+            }
+        }
+    }
+    Ok(Outcome::Catalog(catalog, incompatible))
+}
+
+fn appearance_compatible(package: &Package) -> bool {
+    package
+        .inline_theme_text()
+        .is_ok_and(|data| ndms_mcp::ThemeDraft::parse(data).is_ok())
+}
+
 enum Preview {
-    Theme { title: String, data: String },
-    InstalledSkill { title: String, data: String },
+    Theme {
+        title: String,
+        data: String,
+        draft: Option<Box<ndms_mcp::ThemeDraft>>,
+    },
+    InstalledSkill {
+        title: String,
+        data: String,
+    },
     BundledSkill(BundledSkill),
+}
+
+impl Preview {
+    fn theme(title: String, data: String) -> Self {
+        let draft = ndms_mcp::ThemeDraft::parse(&data).ok().map(Box::new);
+        Self::Theme { title, data, draft }
+    }
 }
 
 impl Downloads {
@@ -93,8 +184,10 @@ impl Downloads {
             query: String::new(),
             skill_query: String::new(),
             kind: None,
+            category: Category::All,
             focus_package: None,
             selected_catalog: BTreeSet::new(),
+            incompatible_themes: BTreeSet::new(),
             selected_installed: BTreeSet::new(),
             confirmation: None,
             typed: String::new(),
@@ -181,7 +274,11 @@ impl Downloads {
                 } else if let Some(store) = self.store.clone() {
                     ui.add_enabled_ui(self.active.is_none(), |ui| {
                         if self.view == View::Catalog {
-                            self.show_catalog(ui, ctx, store);
+                            let public_kind = self
+                                .catalog
+                                .as_ref()
+                                .and_then(|catalog| catalog.source().registry_kind());
+                            self.show_catalog(ui, ctx, store, public_kind);
                         } else {
                             self.show_installed(ui, ctx, store, language);
                         }
@@ -194,7 +291,13 @@ impl Downloads {
         self.show_preview(ctx, language);
     }
 
-    fn show_catalog(&mut self, ui: &mut Ui, ctx: &Context, store: Store) {
+    fn show_catalog(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &Context,
+        store: Store,
+        public_kind: Option<Kind>,
+    ) {
         ui.horizontal(|ui| {
             if ui.button("Open local index…").clicked()
                 && let Some(path) = crate::chooser::FileDialog::new()
@@ -202,7 +305,7 @@ impl Downloads {
                     .pick_file()
             {
                 self.start(ctx, move |cancel, _| {
-                    Catalog::load(Source::file(&path)?, cancel).map(Outcome::Catalog)
+                    load_catalog(Source::file(&path)?, cancel)
                 });
             }
             crate::theme::text_edit(
@@ -222,12 +325,25 @@ impl Downloads {
             {
                 let input = self.source_input.trim().to_owned();
                 self.start(ctx, move |cancel, _| {
-                    Catalog::load(Source::loopback(&input)?, cancel).map(Outcome::Catalog)
+                    load_catalog(Source::loopback(&input)?, cancel)
                 });
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Fetch an index from nota-daw.github.io");
+            for (kind, label) in PUBLIC_CATALOGS {
+                let source = Source::nota(kind);
+                if ui
+                    .button(label)
+                    .on_hover_text(source.description())
+                    .clicked()
+                {
+                    self.start(ctx, move |cancel, _| load_catalog(source, cancel));
+                }
+            }
+        });
         let Some(catalog) = &self.catalog else {
-            ui.label("Select a local catalog or a loopback test server.");
+            ui.label("Choose a local or public catalog, or a loopback test server.");
             return;
         };
         ui.label(catalog.source().description());
@@ -244,37 +360,51 @@ impl Downloads {
                     .hint_text("Search packages")
                     .char_limit(256),
             );
-            egui::ComboBox::from_id_salt("catalog-package-kind")
-                .selected_text(self.kind.map_or("All types", Kind::label))
-                .show_ui(ui, |ui| {
-                    let matches: Vec<_> = catalog.search(&self.query, None).collect();
-                    ui.selectable_value(
-                        &mut self.kind,
-                        None,
-                        format!("All types ({})", matches.len()),
-                    );
-                    for kind in [Kind::Plugin, Kind::SamplePack, Kind::Theme, Kind::Skill] {
-                        let count = matches
-                            .iter()
-                            .filter(|package| package.key.kind == kind)
-                            .count();
+            if public_kind.is_none() {
+                egui::ComboBox::from_id_salt("catalog-package-kind")
+                    .selected_text(self.kind.map_or("All types", Kind::label))
+                    .show_ui(ui, |ui| {
+                        let matches: Vec<_> = catalog.search(&self.query, None).collect();
                         ui.selectable_value(
                             &mut self.kind,
-                            Some(kind),
-                            format!("{} ({count})", kind.label()),
+                            None,
+                            format!("All types ({})", matches.len()),
                         );
-                    }
-                });
+                        for kind in [Kind::Plugin, Kind::SamplePack, Kind::Theme, Kind::Skill] {
+                            let count = matches
+                                .iter()
+                                .filter(|package| package.key.kind == kind)
+                                .count();
+                            ui.selectable_value(
+                                &mut self.kind,
+                                Some(kind),
+                                format!("{} ({count})", kind.label()),
+                            );
+                        }
+                    });
+            }
         });
+        if let Some(kind) = public_kind {
+            ui.horizontal_wrapped(|ui| {
+                for &(label, category) in Category::for_registry(kind) {
+                    ui.selectable_value(&mut self.category, category, label);
+                }
+            });
+        }
         let unavailable = |package: &Package| {
-            if package.key.kind == Kind::Plugin && !catalog.source().is_file() {
-                Some("Choose a local catalog for VST3 packages")
+            if self.incompatible_themes.contains(&package.key) {
+                Some("Preview only. Incompatible with Appearance")
             } else {
-                package.desktop_unavailable_reason()
+                catalog.desktop_unavailable_reason(package)
             }
         };
-        let mut found: Vec<_> = catalog.search(&self.query, self.kind).collect();
-        found.sort_by_key(|package| unavailable(package).is_some());
+        let mut found: Vec<_> = catalog
+            .search(&self.query, public_kind.or(self.kind))
+            .filter(|package| {
+                public_kind.is_none() || self.category.matches(package, &self.installed)
+            })
+            .collect();
+        found.sort_by_cached_key(|package| unavailable(package).is_some());
         let count = found.len();
         if count == 0 {
             ui.label("No matching packages.");
@@ -286,18 +416,19 @@ impl Downloads {
                 for package in &found[range] {
                     let installed = self.installed.iter().find(|item| item.key == package.key);
                     let unavailable = unavailable(package);
-                    let status = if let Some(reason) = unavailable {
-                        reason
+                    let (status, selectable) = if let Some(reason) = unavailable {
+                        (reason, false)
                     } else if let Some(previous) = installed {
-                        if package.is_newer_than(&previous.version, &previous.sha256) {
-                            "Update available"
+                        if catalog.can_update(package, previous) {
+                            ("Update available", true)
+                        } else if package.version != previous.version {
+                            ("Different version installed", false)
                         } else {
-                            "Installed"
+                            ("Installed", false)
                         }
                     } else {
-                        "Available"
+                        ("Available", true)
                     };
-                    let selectable = unavailable.is_none() && status != "Installed";
                     ui.push_id((package.key.kind.label(), &package.key.id), |ui| {
                         ui.horizontal(|ui| {
                             checkbox(
@@ -336,6 +467,18 @@ impl Downloads {
         {
             ui.separator();
             show_package(ui, package);
+            if package.key.kind == Kind::Theme && ui.button("Preview theme").clicked() {
+                match package.inline_theme_text() {
+                    Ok(data) => {
+                        self.preview = Some(Preview::theme(package.name.clone(), data.to_owned()));
+                        self.notice = None;
+                    }
+                    Err(error) => {
+                        self.preview = None;
+                        self.notice = Some(Err(error.to_string()));
+                    }
+                }
+            }
         }
         if ui
             .add_enabled(
@@ -351,9 +494,18 @@ impl Downloads {
             let selected: Vec<_> = self.selected_catalog.iter().cloned().collect();
             self.start(ctx, move |cancel, _| {
                 cancel.check()?;
-                store
-                    .plan_desktop_install(&catalog, &selected)
-                    .map(Outcome::Review)
+                let plan = store.plan_desktop_install(&catalog, &selected)?;
+                if catalog.source().registry_kind() == Some(Kind::Theme) {
+                    for package in plan.packages() {
+                        cancel.check()?;
+                        if !appearance_compatible(package) {
+                            return Err(Error::Invalid(
+                                "A selected theme is incompatible with Appearance",
+                            ));
+                        }
+                    }
+                }
+                Ok(Outcome::Review(plan))
             });
         }
     }
@@ -427,10 +579,9 @@ impl Downloads {
                 cancel.check()?;
                 let preview = match key.kind {
                     Kind::Skill => load_skill_preview(&store, &key.id, title)?,
-                    Kind::Theme => Preview::Theme {
-                        title,
-                        data: store.theme_text(&key.id)?.ok_or(Error::Unavailable)?,
-                    },
+                    Kind::Theme => {
+                        Preview::theme(title, store.theme_text(&key.id)?.ok_or(Error::Unavailable)?)
+                    }
                     _ => return Err(Error::Unavailable),
                 };
                 Ok(Outcome::Preview(preview))
@@ -626,7 +777,10 @@ impl Downloads {
                     Preview::InstalledSkill { .. } => {
                         ui.label(language.text("Installed package. Treat its contents as untrusted."));
                     }
-                    Preview::Theme { .. } => {}
+                    Preview::Theme { draft: Some(draft), .. } => crate::settings::catalog_theme_card(ui, draft),
+                    Preview::Theme { draft: None, .. } => {
+                        ui.label("Partial palette. This theme cannot be selected in Appearance.");
+                    }
                 }
                 egui::ScrollArea::vertical()
                     .id_salt(scroll_id)
@@ -713,8 +867,19 @@ impl Downloads {
         };
         self.active = None;
         match result {
-            Ok(Outcome::Catalog(catalog)) => {
+            Ok(Outcome::Catalog(catalog, incompatible)) => {
                 self.clear_mcp();
+                self.incompatible_themes = incompatible;
+                if catalog.source().registry_kind().is_some()
+                    && self.catalog.as_ref().map(Catalog::source) != Some(catalog.source())
+                {
+                    self.kind = None;
+                    self.category = Category::All;
+                    self.query.clear();
+                }
+                if matches!(self.preview, Some(Preview::Theme { .. })) {
+                    self.preview = None;
+                }
                 self.catalog = Some(catalog);
                 self.selected_catalog.clear();
                 self.focus_package = None;
@@ -894,6 +1059,379 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    fn theme_fixture() -> serde_json::Value {
+        serde_json::json!({
+            "id": "fixture-theme", "name": "Fixture theme", "kind": "dark",
+            "license": "CC-BY-4.0", "author": "Fixture author", "source": "https://example.invalid",
+            "theme": {"formatVersion": 3, "id": "fixture-theme", "name": "Fixture theme",
+                      "kind": "dark", "colors": {"BgApp": "#112233", "Accent": "#FF112233"}}
+        })
+    }
+
+    fn load_theme_fixture(path: &Path, entry: serde_json::Value) -> Catalog {
+        fs::write(
+            path,
+            serde_json::json!({"schema": 1, "themes": [entry]}).to_string(),
+        )
+        .unwrap();
+        Catalog::load(Source::file(path).unwrap(), &Cancellation::default()).unwrap()
+    }
+
+    fn click_catalog(downloads: &mut Downloads, labels: &[&str]) -> egui::FullOutput {
+        let mut open = true;
+        click_labels(labels, |ctx| {
+            downloads.show(ctx, &mut open, Language::English)
+        })
+    }
+
+    fn click_labels(labels: &[&str], mut show: impl FnMut(&Context)) -> egui::FullOutput {
+        use egui::{Event, PointerButton, Pos2, RawInput, Rect, epaint::Shape};
+        let ctx = Context::default();
+        let mut frame = |events| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+                    events,
+                    ..Default::default()
+                },
+                &mut show,
+            )
+        };
+        frame(vec![]);
+        for &label in labels {
+            let output = frame(vec![]);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.galley.rect.translate(text.pos.to_vec2()).center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Missing button: {label}"));
+            let click = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(vec![Event::PointerMoved(pos), click(true)]);
+            frame(vec![click(false)]);
+        }
+        frame(vec![]);
+        frame(vec![])
+    }
+
+    #[test]
+    fn catalog_category_filters_follow_registry_metadata_and_search() {
+        use egui::epaint::Shape;
+        use serde_json::json;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("index.json");
+        let fixture = |id, name, kind| {
+            json!({
+                "id": id, "name": name, "kind": kind,
+                "version": "1.0.0", "versions": [{"version": "1.0.0"}]
+            })
+        };
+        let mut dark = theme_fixture();
+        dark["name"] = json!("Fixture dark");
+        let light = json!({
+            "id": "fixture-light", "name": "Fixture light",
+            "theme": {"kind": "light"}
+        });
+        fs::write(
+            &path,
+            json!({
+                "schema": 1,
+                "plugins": [
+                    fixture("fixture-synth", "Fixture synth", "instrument"),
+                    fixture("fixture-delay", "Fixture delay", "effect"),
+                    fixture("fixture-midi", "Fixture MIDI", "midi"),
+                    fixture("fixture-bundle", "Fixture bundle", "bundle"),
+                    fixture("fixture-unknown", "Fixture unknown", "other")
+                ],
+                "packs": [
+                    fixture("fixture-hits", "Fixture hits", "one-shots"),
+                    fixture("fixture-loops", "Fixture loops", "loops"),
+                    fixture("fixture-mixed", "Fixture mixed", "mixed"),
+                    fixture("fixture-keys", "Fixture keys", "multisample")
+                ],
+                "themes": [dark, light],
+                "skills": [
+                    fixture("fixture-delay", "Fixture device guide", "device"),
+                    fixture("fixture-plugin-guide", "Fixture plug-in guide", "plugin"),
+                    fixture("fixture-genre", "Fixture genre guide", "genre"),
+                    fixture("fixture-workflow", "Fixture workflow guide", "workflow")
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut downloads = Downloads::new(Some(root.path()));
+        let store = downloads.store.clone().unwrap();
+        downloads.catalog =
+            Some(Catalog::load(Source::file(&path).unwrap(), &Cancellation::default()).unwrap());
+        let installed = |kind, id| {
+            serde_json::from_value(json!({
+                "key": {"kind": kind, "id": id}, "name": "Installed fixture",
+                "version": "1.0.0", "license": "", "author": "", "attribution": "",
+                "publisherSource": "", "catalogSource": "", "catalogSha256": "",
+                "assetSource": "", "sha256": "", "size": 0, "installedAt": 0, "directory": ""
+            }))
+            .unwrap()
+        };
+        downloads.installed = vec![
+            installed("plugin", "fixture-delay"),
+            installed("sample_pack", "fixture-loops"),
+            installed("skill", "fixture-workflow"),
+        ];
+
+        let mut check = |kind, label, query: &str, expected: &[&str]| {
+            downloads.query = query.into();
+            downloads.category = Category::All;
+            let output = click_labels(&[label], |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_max_width(405.0);
+                    downloads.show_catalog(ui, ctx, store.clone(), Some(kind));
+                });
+            });
+            let rows: BTreeSet<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    Shape::Text(text) if text.galley.text().starts_with("Fixture ") => {
+                        Some(text.galley.text())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(rows, expected.iter().copied().collect(), "{kind:?} {label}");
+        };
+        check(Kind::Plugin, "Instruments", "", &["Fixture synth"]);
+        check(
+            Kind::Plugin,
+            "Effects",
+            "",
+            &["Fixture delay", "Fixture MIDI", "Fixture bundle"],
+        );
+        check(Kind::Plugin, "Effects", "midi", &["Fixture MIDI"]);
+        check(Kind::Plugin, "All", "unknown", &["Fixture unknown"]);
+        check(Kind::Plugin, "Installed", "", &["Fixture delay"]);
+        check(
+            Kind::SamplePack,
+            "One-shots",
+            "",
+            &["Fixture hits", "Fixture loops", "Fixture mixed"],
+        );
+        check(Kind::SamplePack, "Instruments", "", &["Fixture keys"]);
+        check(Kind::SamplePack, "Installed", "", &["Fixture loops"]);
+        check(Kind::Theme, "Dark", "", &["Fixture dark"]);
+        check(Kind::Theme, "Light", "", &["Fixture light"]);
+        check(Kind::Skill, "Device", "", &["Fixture device guide"]);
+        check(Kind::Skill, "Plug-in", "", &["Fixture plug-in guide"]);
+        check(Kind::Skill, "Genre", "", &["Fixture genre guide"]);
+        check(Kind::Skill, "Workflow", "", &["Fixture workflow guide"]);
+        check(Kind::Skill, "Installed", "", &["Fixture workflow guide"]);
+
+        downloads.initializing = false;
+        downloads.query = "fixture delay".into();
+        downloads.category = Category::Installed;
+        let output = click_catalog(&mut downloads, &[]);
+        let labels: BTreeSet<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Text(text) => Some(text.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert!(labels.contains("All types"));
+        assert!(labels.contains("Fixture delay") && labels.contains("Fixture device guide"));
+        assert!(!labels.contains("Effects"));
+    }
+
+    #[test]
+    #[ignore = "loads the public Nota theme index only"]
+    fn public_catalog_request_replaces_filters_without_installing_or_sharing() {
+        let root = tempfile::tempdir().unwrap();
+        let mut downloads = Downloads::new(Some(root.path()));
+        downloads.initializing = false;
+        downloads.kind = Some(Kind::Plugin);
+        downloads.query = "old search".into();
+        downloads.category = Category::Installed;
+        click_catalog(&mut downloads, &[]);
+        assert!(downloads.active.is_none() && downloads.catalog.is_none());
+        click_catalog(&mut downloads, &["Themes"]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+        while downloads.active.is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            downloads.poll();
+        }
+        let catalog = downloads.catalog.as_ref().expect("public theme list");
+        assert_eq!(catalog.source(), &Source::nota(Kind::Theme));
+        assert!(!catalog.packages().is_empty());
+        assert!(downloads.kind.is_none() && downloads.query.is_empty());
+        assert!(downloads.installed.is_empty() && downloads.confirmation.is_none());
+        assert!(downloads.selected_catalog.is_empty());
+        assert!(!catalog.source().is_file());
+        let compatible = catalog
+            .packages()
+            .iter()
+            .filter(|item| {
+                catalog.desktop_unavailable_reason(item).is_none()
+                    && !downloads.incompatible_themes.contains(&item.key)
+            })
+            .count();
+        eprintln!(
+            "Appearance accepts {compatible} of {} public themes",
+            catalog.packages().len()
+        );
+        assert!(compatible > 0);
+        assert!(matches!(downloads.category, Category::All));
+        let theme = catalog
+            .packages()
+            .iter()
+            .find(|item| {
+                item.inline_theme_text()
+                    .is_ok_and(|text| ndms_mcp::ThemeDraft::parse(text).is_ok())
+            })
+            .expect("previewable theme");
+        downloads.focus_package = Some(theme.key.clone());
+        click_catalog(&mut downloads, &["Preview theme"]);
+        assert!(matches!(
+            downloads.preview,
+            Some(Preview::Theme { draft: Some(_), .. })
+        ));
+        assert!(downloads.installed.is_empty() && downloads.confirmation.is_none());
+    }
+
+    #[test]
+    fn catalog_theme_preview_click_displays_loaded_theme_before_installation() {
+        use egui::epaint::Shape;
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let index = root.path().join("index.json");
+        let catalog = load_theme_fixture(&index, theme_fixture());
+        fs::remove_file(index).unwrap();
+        let mut downloads = Downloads::new(Some(&state));
+        let partial = &catalog.packages()[0];
+        assert!(!appearance_compatible(partial));
+        downloads.incompatible_themes.insert(partial.key.clone());
+        downloads.catalog = Some(catalog);
+        downloads.initializing = false;
+        let status = click_catalog(&mut downloads, &[]);
+        assert!(status.shapes.iter().any(|shape| matches!(&shape.shape,
+            Shape::Text(text) if text.galley.text().contains("Incompatible with Appearance"))));
+        let output = click_catalog(&mut downloads, &["Fixture theme", "Preview theme"]);
+        assert!(output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, Shape::Text(text) if text.galley.text() == "BgApp")
+        }));
+        let Some(Preview::Theme { title, data, .. }) = downloads.preview.as_ref() else {
+            panic!("Theme preview did not open");
+        };
+        assert_eq!(title, "Fixture theme");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(data).unwrap(),
+            theme_fixture()["theme"]
+        );
+        assert!(downloads.selected_catalog.is_empty());
+        assert!(downloads.confirmation.is_none());
+        assert!(!state.exists());
+        let (sender, result) = mpsc::channel();
+        let refreshed = downloads.catalog.clone().unwrap();
+        downloads.query = "Fixture".into();
+        downloads.kind = Some(Kind::Theme);
+        sender
+            .send(Ok(Outcome::Catalog(refreshed, BTreeSet::new())))
+            .unwrap();
+        downloads.active = Some(Worker {
+            result,
+            cancel: Cancellation::default(),
+            progress: Arc::default(),
+        });
+        downloads.poll();
+        assert!(downloads.preview.is_none());
+        assert!(downloads.incompatible_themes.is_empty());
+        assert_eq!(downloads.kind, Some(Kind::Theme));
+        assert_eq!(downloads.query, "Fixture");
+    }
+
+    #[test]
+    fn catalog_theme_preview_checks_colors_and_install_also_requires_publisher_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let index = root.path().join("index.json");
+        let store = Store::new(root.path().join("store"));
+        let fixture = theme_fixture();
+        let mut missing_payload = fixture.clone();
+        missing_payload.as_object_mut().unwrap().remove("theme");
+        assert!(
+            load_theme_fixture(&index, missing_payload)
+                .packages()
+                .is_empty()
+        );
+
+        for field in ["author", "license", "source"] {
+            let mut entry = fixture.clone();
+            entry.as_object_mut().unwrap().remove(field);
+            let catalog = load_theme_fixture(&index, entry);
+            let package = &catalog.packages()[0];
+            assert!(package.inline_theme_text().is_ok(), "Missing {field}");
+            assert!(catalog.desktop_unavailable_reason(package).is_some());
+            assert!(matches!(
+                store.plan_desktop_install(&catalog, std::slice::from_ref(&package.key)),
+                Err(Error::Unavailable)
+            ));
+        }
+
+        let mut oversized = fixture.clone();
+        oversized["theme"]["unused"] = "x".repeat(256 * 1024).into();
+        let catalog = load_theme_fixture(&index, oversized);
+        let package = &catalog.packages()[0];
+        assert!(package.inline_theme_text().is_err());
+        assert!(matches!(
+            store.plan_desktop_install(&catalog, std::slice::from_ref(&package.key)),
+            Err(Error::Unavailable)
+        ));
+
+        let cancel = Cancellation::default();
+        let mut broken = fixture.clone();
+        broken["theme"]["colors"]["BgApp"] = "not a color".into();
+        let catalog = load_theme_fixture(&index, broken);
+        let package = &catalog.packages()[0];
+        assert!(matches!(
+            package.inline_theme_text(),
+            Err(Error::Invalid("Invalid inline theme data"))
+        ));
+        let plan = store
+            .plan_desktop_install(&catalog, std::slice::from_ref(&package.key))
+            .unwrap();
+        assert!(matches!(
+            store.apply(plan, "INSTALL", &cancel, |_| {}),
+            Err(Error::Invalid("Invalid inline theme data"))
+        ));
+        assert!(store.installed().unwrap().is_empty());
+
+        let catalog = load_theme_fixture(&index, fixture);
+        let package = &catalog.packages()[0];
+        let preview = package.inline_theme_text().unwrap();
+        let plan = store
+            .plan_desktop_install(&catalog, std::slice::from_ref(&package.key))
+            .unwrap();
+        let installed = store.apply(plan, "INSTALL", &cancel, |_| {}).unwrap();
+        assert_eq!(installed[0].author, package.author);
+        assert_eq!(installed[0].license, package.license);
+        assert_eq!(installed[0].publisher_source, package.publisher_source);
+        assert_eq!(
+            store.theme_text(&package.key.id).unwrap().as_deref(),
+            Some(preview)
+        );
+    }
 
     #[test]
     fn bundled_search_and_preview_need_no_installed_store() {
