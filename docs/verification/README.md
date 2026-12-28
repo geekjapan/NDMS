@@ -1,6 +1,6 @@
 # Rust 版の検証記録
 
-[元版の機能別の検証記録](features.md)では、[4b405bf](https://github.com/geekjapan/NDMS/commit/4b405bffa2a327d06c688af1371cdc91a8ea41f0) と元版の 293 項目を照合した。48 項目で一致を確認し、87 項目に差があった。143 項目は確認不足、15 項目は機材や実モデルなどの前提がそろっていない。表には重複を除いて 847 件の試験へのリンクがある。
+[元版の機能別の検証記録](features.md)では、[cd7989f](https://github.com/geekjapan/NDMS/commit/cd7989fb1e32781c5c30f666d122a152c82388c6) と元版の 293 項目を照合した。52 項目で一致を確認し、71 項目に差があった。151 項目は確認不足、19 項目は機材や実モデルなどの前提がそろっていない。表には重複を除いて 974 件の試験へのリンクがある。
 
 [ロードマップ](../roadmap.md) の実操作は [300 件の試験一覧](operations.md) で確認できる。以下に計測条件と詳しい結果を示す。合成データだけを使った。比較先は [Nota の固定版](https://github.com/geekjapan/nota/tree/ea4778c2d0b1048340542d955fdaec28642636e7)。特記のない実測は macOS arm64、Apple M4 Pro、Rust 1.95.0 の Release ビルドで行った。
 
