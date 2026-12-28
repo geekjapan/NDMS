@@ -15,7 +15,7 @@ pub(crate) use builtin::{
     Accent, Appearance, ClipStyle, ColorMode, Palette, SCALES, TEXT_STEPS, WaveformStyle,
     contrast_ink, invalid_custom_accent, solid_clips, waveform_style,
 };
-pub(crate) use preview::{SkinPreview, templates};
+pub(crate) use preview::{CardPreview, SkinPreview, templates};
 
 pub const BASE: Color32 = Color32::from_rgb(20, 22, 25);
 pub const CANVAS: Color32 = Color32::from_rgb(24, 26, 29);

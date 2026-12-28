@@ -61,7 +61,7 @@ pub(super) enum Operation {
 pub(super) struct Definition {
     pub key: String,
     pub operation: Operation,
-    title: &'static str,
+    pub(super) title: &'static str,
     group: String,
     description: &'static str,
     pub inputs: Vec<Port>,

@@ -140,6 +140,28 @@ impl ClipWarpMode {
     ];
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClipEnvelopeLane {
+    Volume,
+    Pan,
+}
+
+impl ClipEnvelopeLane {
+    pub fn field(self) -> &'static str {
+        match self {
+            Self::Volume => "volumeEnvelope",
+            Self::Pan => "panEnvelope",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct ClipEnvelopePoint {
+    pub beat: f64,
+    pub value: f64,
+    pub curve: f64,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClipWarp {
@@ -855,6 +877,18 @@ pub enum Command {
         split_frame: u64,
         fade_at_cut: bool,
     },
+    #[serde(skip)]
+    SplitAudioClipAtBeat {
+        clip: ClipId,
+        beat: f64,
+        fade_at_cut: bool,
+    },
+    #[serde(skip)]
+    SetClipEnvelope {
+        clip: ClipId,
+        lane: ClipEnvelopeLane,
+        points: Vec<ClipEnvelopePoint>,
+    },
     SetAudioClipAdsr {
         clip: ClipId,
         adsr: ClipAdsr,
@@ -870,6 +904,18 @@ pub enum Command {
     SelectAudioTake {
         track: TrackId,
         take_id: i32,
+    },
+    CompAudioTake {
+        track: TrackId,
+        take_id: i32,
+        beats: Option<[f64; 2]>,
+    },
+    DeleteAudioTake {
+        track: TrackId,
+        take_id: i32,
+    },
+    FlattenAudioTakes {
+        track: TrackId,
     },
     SetTrackOutput {
         track: TrackId,

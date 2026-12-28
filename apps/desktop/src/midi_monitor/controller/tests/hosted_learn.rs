@@ -94,7 +94,7 @@ fn simulate(
         .get_or_insert_with(TestPort::default)
         .queued
         .extend(packets);
-    let (commands, edits, _) = controller.poll_with_hosted(
+    let (commands, edits, _, _) = controller.poll_with_hosted(
         &Context::default(),
         (Some(session), session.track_id(1)),
         true,

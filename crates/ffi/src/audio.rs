@@ -8,10 +8,10 @@
 )]
 mod asio;
 mod config;
+pub(crate) mod input_midi;
 mod midi;
-mod mpe;
 mod parser;
-pub(crate) mod test_midi;
+pub(crate) use midi::poll_input as poll_midi_input;
 
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char};
@@ -121,7 +121,7 @@ impl AudioState {
         first: i32,
         second: i32,
     ) -> Result<(), NotaResult> {
-        crate::audio::test_midi::submit(engine, source, status, channel, first, second)
+        input_midi::submit(engine, source, status, channel, first, second)
     }
 
     pub(crate) fn output_error_empty(&self) -> bool {

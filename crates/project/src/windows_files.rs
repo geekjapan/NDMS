@@ -9,7 +9,7 @@ use std::os::windows::{
     io::{AsRawHandle, FromRawHandle},
 };
 use std::path::Prefix;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::ptr::null_mut;
 
 use windows_sys::Wdk::{
@@ -39,12 +39,26 @@ fn invalid() -> io::Error {
     io::ErrorKind::InvalidInput.into()
 }
 
-fn check_handle(file: &File, directory: bool) -> io::Result<()> {
+fn handle_information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the live handle and writable BY_HANDLE_FILE_INFORMATION match the API.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(info)
+}
+
+/// A local file's volume serial and file index, from the opened object.
+pub fn file_identity(file: &File) -> io::Result<(u64, u64)> {
+    let info = handle_information(file)?;
+    Ok((
+        u64::from(info.dwVolumeSerialNumber),
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    ))
+}
+
+fn check_handle(file: &File, directory: bool) -> io::Result<()> {
+    let info = handle_information(file)?;
     if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
         || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory
         || (!directory && info.nNumberOfLinks != 1)
@@ -54,7 +68,7 @@ fn check_handle(file: &File, directory: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn child(parent: &File, name: &OsStr, directory: bool) -> io::Result<File> {
+fn validate_name(name: &OsStr) -> io::Result<&str> {
     let name = name.to_str().ok_or_else(invalid)?;
     if name.is_empty()
         || name.ends_with(['.', ' '])
@@ -64,7 +78,11 @@ fn child(parent: &File, name: &OsStr, directory: bool) -> io::Result<File> {
     {
         return Err(invalid());
     }
-    let mut wide: Vec<_> = name.encode_utf16().collect();
+    Ok(name)
+}
+
+fn child(parent: &File, name: &OsStr, directory: bool) -> io::Result<File> {
+    let mut wide: Vec<_> = validate_name(name)?.encode_utf16().collect();
     let length = u16::try_from(wide.len() * size_of::<u16>()).map_err(|_| invalid())?;
     let name = UNICODE_STRING {
         Length: length,
@@ -111,10 +129,8 @@ fn child(parent: &File, name: &OsStr, directory: bool) -> io::Result<File> {
     Ok(file)
 }
 
-/// Opens an absolute local file and retains the directory for relative dependencies.
-pub fn open_source(path: &Path) -> io::Result<(File, File)> {
-    let parent = path.parent().ok_or_else(invalid)?;
-    let mut parts = parent.components();
+fn open_drive(path: &Path) -> io::Result<(PathBuf, File, std::path::Components<'_>)> {
+    let mut parts = path.components();
     let Some(Component::Prefix(prefix)) = parts.next() else {
         return Err(invalid());
     };
@@ -133,12 +149,50 @@ pub fn open_source(path: &Path) -> io::Result<(File, File)> {
     ) {
         return Err(invalid());
     }
-    let mut root = File::options()
+    let root = File::options()
         .access_mode(DIRECTORY_ACCESS)
         .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(drive)?;
+        .open(&drive)?;
     check_handle(&root, true)?;
+    Ok((drive.into(), root, parts))
+}
+
+/// Retain the local drive and every checked ancestor without delete or write sharing.
+pub fn lock_directory(path: &Path, create: bool) -> io::Result<Vec<File>> {
+    let (mut absolute, drive, parts) = open_drive(path)?;
+    for part in parts.clone() {
+        let Component::Normal(name) = part else {
+            return Err(invalid());
+        };
+        validate_name(name)?;
+    }
+    let mut handles = vec![drive];
+    for part in parts {
+        let name = part.as_os_str();
+        let parent = handles.last().expect("drive handle");
+        absolute.push(name);
+        let file = match child(parent, name, true) {
+            Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
+                // Every path component above this one is held without delete or write sharing.
+                match std::fs::create_dir(&absolute) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error),
+                }
+                child(parent, name, true)?
+            }
+            result => result?,
+        };
+        handles.push(file);
+    }
+    Ok(handles)
+}
+
+/// Opens an absolute local file and retains the directory for relative dependencies.
+pub fn open_source(path: &Path) -> io::Result<(File, File)> {
+    let parent = path.parent().ok_or_else(invalid)?;
+    let (_, mut root, parts) = open_drive(parent)?;
     for part in parts {
         let Component::Normal(name) = part else {
             return Err(invalid());

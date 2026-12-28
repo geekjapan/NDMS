@@ -151,6 +151,8 @@ impl Desktop {
             return;
         };
         if capture.stopping()
+            || !self.recording.joined_slots.is_empty()
+            || self.recording.joining_slot.is_some()
             || self
                 .recording
                 .active_slot
@@ -264,7 +266,7 @@ impl Desktop {
                 }
             }
             Err(error) => {
-                self.recording.mcp_active = false;
+                self.recording.mcp_slots.clear();
                 self.recording.message = Some(format!("Take could not restart. {error} {status}"));
                 let stamp = stamp.unwrap_or(retry.stamp);
                 retry.finish(TakeRetryResult::Failed, stamp);
@@ -322,7 +324,7 @@ impl Desktop {
     ) {
         self.recording.phase = Phase::Idle;
         self.recording.active_slot = None;
-        let was_mcp_active = std::mem::take(&mut self.recording.mcp_active);
+        let mcp_slots = std::mem::take(&mut self.recording.mcp_slots);
         let stamp = self
             .workspace
             .as_ref()
@@ -345,7 +347,9 @@ impl Desktop {
         };
         let result = match outcome {
             Ok(result) => {
-                self.recording.mcp_active = was_mcp_active && result == TakeRetryResult::Session;
+                if result == TakeRetryResult::Session {
+                    self.recording.mcp_slots = mcp_slots;
+                }
                 self.recording.message = Some(format!("Take restarted. {status}"));
                 result
             }
@@ -441,6 +445,7 @@ mod tests {
             }
 
             let (sender, receiver) = mpsc::channel();
+            let mut receiver = Some(receiver);
             let mut old_finalizer = None;
             let open_slot = if mode == "no input" {
                 Capture::start
@@ -449,7 +454,7 @@ mod tests {
             };
             app.recording_tick_with(&ctx, open_slot, |finalize, _| {
                 old_finalizer = Some(finalize);
-                receiver
+                receiver.take().expect("one retired Session slot")
             });
             let old_finalizer = old_finalizer.expect("the old capture should begin finalization");
             assert!(!old_journal.join("stop.json").exists());

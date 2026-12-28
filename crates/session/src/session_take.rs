@@ -59,7 +59,7 @@ impl SessionTakePlan {
         rate: u32,
         capture_frame: u64,
     ) -> Result<Self, SessionError> {
-        Self::at(session, track, scene, rate, capture_frame, None)
+        Self::at(session, track, scene, rate, capture_frame, None, false)
     }
 
     pub fn from_stop(
@@ -70,7 +70,25 @@ impl SessionTakePlan {
         frame: u64,
         count_in_frames: u64,
     ) -> Result<Self, SessionError> {
-        Self::at(session, track, scene, rate, frame, Some(count_in_frames))
+        Self::at(
+            session,
+            track,
+            scene,
+            rate,
+            frame,
+            Some(count_in_frames),
+            false,
+        )
+    }
+
+    pub fn joining(
+        session: &ProjectSession,
+        track: TrackId,
+        scene: usize,
+        rate: u32,
+        capture_frame: u64,
+    ) -> Result<Self, SessionError> {
+        Self::at(session, track, scene, rate, capture_frame, None, true)
     }
 
     fn at(
@@ -80,6 +98,7 @@ impl SessionTakePlan {
         rate: u32,
         capture_frame: u64,
         count_in_frames: Option<u64>,
+        joining: bool,
     ) -> Result<Self, SessionError> {
         if rate == 0 {
             return Err(SessionError::InvalidEdit("invalid recording rate"));
@@ -95,7 +114,10 @@ impl SessionTakePlan {
         let beat = tempo.frame_to_beat(capture_frame, rate);
         let transport = &project["session"];
         let quant = transport["launchQuant"].as_f64().unwrap_or(4.0);
-        let start_beat = if quant > 0.0 && count_in_frames.is_none() {
+        let start_beat = if quant > 0.0
+            && count_in_frames.is_none()
+            && !(joining && kind == SessionTakeKind::Audio)
+        {
             let nearest = (beat / quant).round() * quant;
             if tempo.beat_to_frame(nearest, rate) == capture_frame {
                 nearest
@@ -194,14 +216,28 @@ impl ProjectSession {
         length: f64,
         material: SessionTakeMaterial<'_>,
     ) -> Result<Stamp, SessionError> {
+        self.commit_session_take_lane(plan, length, material, None)
+    }
+
+    /// Land another slot in the same undo step when its previous landing is still current.
+    pub fn commit_session_take_lane(
+        &mut self,
+        plan: &SessionTakePlan,
+        length: f64,
+        material: SessionTakeMaterial<'_>,
+        previous_landing: Option<Stamp>,
+    ) -> Result<Stamp, SessionError> {
         self.check_stamp(plan.stamp)?;
+        if previous_landing.is_some_and(|stamp| stamp != self.stamp() || !self.can_undo()) {
+            return Err(SessionError::InvalidEdit("Session take history changed"));
+        }
         let (track, kind) = empty_armed_slot(self, plan.track, plan.scene)?;
         if track != plan.track_index || kind != plan.kind || !length.is_finite() || length <= 0.0 {
             return Err(SessionError::InvalidEdit(
                 "recording target or length changed",
             ));
         }
-        let preview = self.build_preview(
+        let mut preview = self.build_preview(
             plan.stamp,
             |candidate| {
                 let mut slot = json!({"scene":plan.scene,"lengthBeats":length,"loop":true});
@@ -252,6 +288,7 @@ impl ProjectSession {
             },
             false,
         )?;
+        preview.record_history = previous_landing.is_none();
         self.commit_preview(preview)
     }
 }

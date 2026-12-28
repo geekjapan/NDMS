@@ -5,6 +5,7 @@
 mod articulation;
 mod clip;
 mod manifest;
+pub mod mpe;
 mod pedal;
 mod player;
 

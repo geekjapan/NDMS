@@ -47,6 +47,7 @@ pub(super) struct Files {
     pub(super) forward: VecDeque<Location>,
     pub(super) expanded: BTreeSet<PathBuf>,
     pub(super) roots: Vec<PathBuf>,
+    pub(super) project_source: Option<Entry>,
     directories: BTreeMap<PathBuf, Vec<PathBuf>>,
     files: BTreeMap<PathBuf, Vec<usize>>,
 }
@@ -116,11 +117,7 @@ impl Files {
         self.forward
             .retain(|p| p.as_ref().is_none_or(|p| self.directories.contains_key(p)));
         self.expanded.retain(|p| self.directories.contains_key(p));
-        if self
-            .location
-            .as_ref()
-            .is_some_and(|p| !self.directories.contains_key(p))
-        {
+        if self.location.as_ref().is_some_and(|p| !self.can_browse(p)) {
             self.set_location(None);
         }
     }
@@ -176,12 +173,31 @@ impl Files {
         segments
     }
 
-    pub(super) fn go(&mut self, location: Location) {
-        if self.location == location
-            || location
+    fn can_browse(&self, path: &Path) -> bool {
+        self.directories.contains_key(path)
+            || self
+                .project_source
                 .as_ref()
-                .is_some_and(|p| !self.directories.contains_key(p))
-        {
+                .and_then(|entry| entry.path.parent())
+                == Some(path)
+    }
+
+    pub(super) fn clear_project_source(&mut self) {
+        let Some(entry) = self.project_source.take() else {
+            return;
+        };
+        let folder = entry.path.parent();
+        if folder.is_some_and(|path| !self.directories.contains_key(path)) {
+            self.back.retain(|path| path.as_deref() != folder);
+            self.forward.retain(|path| path.as_deref() != folder);
+            if self.location.as_deref() == folder {
+                self.set_location(None);
+            }
+        }
+    }
+
+    pub(super) fn go(&mut self, location: Location) {
+        if self.location == location || location.as_ref().is_some_and(|p| !self.can_browse(p)) {
             return;
         }
         self.forward.clear();
@@ -333,6 +349,12 @@ impl Files {
                     .filter(|entry| sample_matches(entry))
                     .map(|entry| Row::file(entry, 0)),
             );
+        }
+        if let Some(entry) = &self.project_source
+            && entry.path.parent() == self.location.as_deref()
+            && sample_matches(entry)
+        {
+            rows.push(Row::file(entry, 0));
         }
         rows
     }

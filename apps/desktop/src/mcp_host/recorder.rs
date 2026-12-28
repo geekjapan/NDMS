@@ -111,7 +111,7 @@ impl Review {
             ui.heading(if capture { "Review local MCP scene capture" } else { "Review local MCP recording request" });
             ui.label(prompt);
             if starting {
-                ui.small("Recording uses the audio or MIDI input selected in the Recorder. The client receives only an operation result.");
+                ui.small("Recording uses the track’s configured input and the Recorder’s device selection. The client receives only an operation result.");
             }
             ui.horizontal(|ui| {
                 if ui.button("Decline").clicked() {

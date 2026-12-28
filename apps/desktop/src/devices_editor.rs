@@ -61,6 +61,16 @@ use racks::{RackInspector, rack_kind};
 
 const EXTERNAL_MIDI_KIND: i32 = 19;
 
+pub(crate) struct HostedFocus {
+    pub(crate) stamp: Stamp,
+    pub(crate) track: TrackId,
+    pub(crate) device: DeviceId,
+    pub(crate) plugin: ndms_session::PluginId,
+    pub(crate) parameter: u32,
+    pub(crate) name: String,
+    pub(crate) normalized: f64,
+}
+
 #[derive(Clone)]
 pub(crate) struct HostedApproval {
     pub(crate) stamp: Stamp,
@@ -87,6 +97,7 @@ pub(crate) struct BinarySelection {
     pub(crate) track: TrackId,
     pub(crate) format: ndms_plugins::BinaryFormat,
     pub(crate) expected: Option<ndms_plugins::PluginId>,
+    pub(crate) from_settings: bool,
 }
 
 pub(crate) struct EffectTarget {
@@ -129,6 +140,26 @@ pub(crate) struct DeviceEditor {
 }
 
 impl DeviceEditor {
+    pub(crate) fn take_hosted_focus(&mut self) -> Option<HostedFocus> {
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        return self.plugins.focus.take();
+
+        #[cfg(not(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )))]
+        None
+    }
+
     pub(crate) fn browser_plugin_catalog(
         &self,
         generation: u64,
@@ -284,13 +315,26 @@ impl DeviceEditor {
         session: &ProjectSession,
         track: TrackId,
         device: Option<DeviceId>,
+        open_native: bool,
     ) -> bool {
         let Some(index) = session.track_index(track) else {
             return false;
         };
         let node = &session.document().manifest()["tracks"][index];
-        if device.is_some_and(|id| find_card(session, track, node, id).is_none()) {
-            return false;
+        if let Some(id) = device {
+            let Some(_card) = find_card(session, track, node, id) else {
+                return false;
+            };
+            if open_native {
+                #[cfg(any(
+                    target_os = "macos",
+                    all(
+                        target_os = "windows",
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    )
+                ))]
+                self.plugins.open_from_mixer(session, track, _card);
+            }
         }
         self.close_window();
         self.track_selection(Some((session.stamp().generation, track)));
@@ -414,8 +458,73 @@ impl DeviceEditor {
             any(target_arch = "x86_64", target_arch = "aarch64")
         )
     ))]
-    pub(crate) fn take_binary_selection_request(&mut self) -> Option<BinarySelection> {
+    pub(crate) fn take_binary_selection_request(
+        &mut self,
+    ) -> Option<(BinarySelection, Option<std::path::PathBuf>)> {
         self.plugins.take_binary_selection_request()
+    }
+
+    pub(crate) fn open_inserted_plugin(
+        &mut self,
+        session: &ProjectSession,
+        track: TrackId,
+        device: DeviceId,
+        plugin: ndms_plugins::PluginId,
+    ) -> bool {
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        return self.plugins.open_inserted(session, track, device, plugin);
+        #[allow(unreachable_code)]
+        false
+    }
+
+    pub(crate) fn can_review_discovered_plugins(&self, session: &ProjectSession) -> bool {
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        return session.track_id(0).is_some() && self.plugins.can_review_discovered_plugins();
+        #[allow(unreachable_code)]
+        false
+    }
+
+    pub(crate) fn select_discovered_plugin(
+        &mut self,
+        session: &ProjectSession,
+        format: ndms_plugins::BinaryFormat,
+        path: std::path::PathBuf,
+    ) {
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        self.plugins.select_discovered_plugin(session, format, path);
+    }
+
+    pub(crate) fn review_discovered_plugins(
+        &mut self,
+        ui: &mut egui::Ui,
+        session: &ProjectSession,
+    ) {
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        self.plugins.review_discovered_plugins(ui, session);
     }
 
     #[cfg(any(

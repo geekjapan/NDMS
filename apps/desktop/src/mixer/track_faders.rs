@@ -21,6 +21,24 @@ impl Target {
         format!("{} {control}", track.title)
     }
 
+    pub(super) fn automated(self, routing: &Value) -> bool {
+        use ndms_session::AutomationLaneKey;
+        let key = AutomationLaneKey(
+            match self {
+                Self::Gain => 0,
+                Self::Pan => 1,
+            },
+            -1,
+            -1,
+        );
+        let mut lanes = array(&routing["automation"])
+            .iter()
+            .filter(|lane| AutomationLaneKey::from_lane(lane) == Some(key));
+        lanes.next().is_some_and(|lane| {
+            !array(&lane["points"]).is_empty() && !AutomationLaneKey::concealed(lane)
+        }) && lanes.next().is_none()
+    }
+
     fn command(self, track: TrackId, value: f64) -> Command {
         match self {
             Self::Gain => Command::SetVolume { track, value },
@@ -29,12 +47,21 @@ impl Target {
     }
 }
 
+pub(super) fn automation_mark(ui: &Ui, response: &egui::Response) {
+    ui.painter()
+        .circle_filled(response.rect.right_top() + vec2(-3., 3.), 2.5, AMBER);
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_description("Automated"));
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn slider(
     ui: &mut Ui,
     layout: StripLayout,
     track: &Track,
     stamp: Stamp,
     target: Target,
+    automated: bool,
     input: &mut MixerInput,
 ) {
     let (original, default, range, suffix) = match target {
@@ -53,6 +80,11 @@ pub(super) fn slider(
         &target.name(track),
         true,
     );
+    if automated {
+        automation_mark(ui, &rail);
+        ui.ctx()
+            .accesskit_node_builder(field.id, |node| node.set_description("Automated"));
+    }
     let reset = double_click_reset(ui, &rail, stamp);
     let pointer_edit = rail.interact_pointer_pos().is_some();
     let rail = project_focus(ui, rail);
@@ -133,6 +165,7 @@ pub(super) fn compact_gain(
     stamp: Stamp,
     reading: Option<MixerLevel>,
     playing: bool,
+    automated: bool,
     input: &mut MixerInput,
 ) {
     let target = Target::Gain;
@@ -244,6 +277,9 @@ pub(super) fn compact_gain(
             node.add_action(Action::Decrement);
         }
     });
+    if automated {
+        automation_mark(ui, &response);
+    }
     let response = response.on_hover_text(format!(
         "Drag to set gain. Double-click to reset.\n{readings}"
     ));

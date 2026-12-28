@@ -57,6 +57,11 @@ pub fn device_name(source: &str) -> Result<Option<String>, Diagnostic> {
     Ok(lower::module_name(&syntax::parse(source)?)?.map(str::to_owned))
 }
 
+/// Reads literal layout metadata from DSP text without granting executable access.
+pub fn card_metadata(source: &str) -> Result<Option<String>, Diagnostic> {
+    lower::module_card(&syntax::parse(source)?)
+}
+
 /// Compiles a bounded subset of Nota's DSP source into verified NCDP v1 bytes.
 pub fn compile(source: &str) -> Result<Vec<u8>, Diagnostic> {
     compile_with_slots(source, &[])

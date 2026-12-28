@@ -19,14 +19,16 @@ class InventoryTest(unittest.TestCase):
         self.source = self.root / "crates/scripts/src"
         self.source.mkdir(parents=True)
         (self.source / "sample_info").mkdir()
-        for file in ("prelude.js", "wire.rs", "worker.rs", "theme.rs", "source_reads.rs", "factory_kits.rs", "mosaic.rs",
+        for file in ("prelude.js", "wire.rs", "worker.rs", "theme.rs", "live.rs", "source_reads.rs", "factory_kits.rs", "mosaic.rs",
                      "sample_info/library.rs", "sample_info/import.rs"):
             shutil.copyfile(ROOT / "crates/scripts/src" / file, self.source / file)
 
     def test_current_conditional_registrations(self):
         inventory, _, advertised, _ = ndms_api(self.root)
         for name in ("search_samples", "get_sample_info", "get_session_selection", "find_similar_samples",
-                     "get_theme", "list_themes"):
+                     "get_theme", "list_themes", "get_track_meter", "get_master_meter",
+                     "get_engine_info", "get_cpu_load", "list_audio_inputs",
+                     "list_user_presets", "list_ai_models", "list_system_fonts", "list_plugins", "find_plugin", "list_downloads"):
             self.assertEqual(inventory[name]["kind"], "read")
             self.assertIn("requires", inventory[name])
             self.assertNotIn(name, advertised)
@@ -78,6 +80,9 @@ class InventoryTest(unittest.TestCase):
             ("worker.rs", "samples_shared && state.borrow().project.sample_import.is_some()", "samples_shared"),
             ("worker.rs", '"get_theme" => theme_file_available', '"get_theme" => true'),
             ("worker.rs", "view.provides(name)", "true"),
+            ("wire.rs", ".chain(crate::live::READ_OPERATIONS)", ""),
+            ("worker.rs", "live_names.contains(&name.as_str())", "true"),
+            ("live.rs", '"get_master_meter"', '"other_meter"'),
             ("source_reads.rs", "self.tool.is_some()", "true"),
         ):
             with self.subTest(before=before):

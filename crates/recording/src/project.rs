@@ -31,6 +31,15 @@ impl Recording {
         session: &mut ProjectSession,
         plan: &SessionTakePlan,
     ) -> Result<(Stamp, Option<SessionTakeFollow>), RecordingError> {
+        self.commit_session_slot_lane(session, plan, None)
+    }
+
+    pub fn commit_session_slot_lane(
+        &self,
+        session: &mut ProjectSession,
+        plan: &SessionTakePlan,
+        previous_landing: Option<Stamp>,
+    ) -> Result<(Stamp, Option<SessionTakeFollow>), RecordingError> {
         let selected = self.takes.get(self.selected).ok_or(RecordingError::Empty)?;
         if self.config.generation != plan.stamp.generation
             || self.config.sample_rate != plan.rate
@@ -101,7 +110,7 @@ impl Recording {
                 (SessionTakeMaterial::Midi { clip }, audible)
             }
         };
-        let stamp = session.commit_session_take(plan, length, material)?;
+        let stamp = session.commit_session_take_lane(plan, length, material, previous_landing)?;
         Ok((stamp, if audible { plan.follow } else { None }))
     }
 

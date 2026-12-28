@@ -9,6 +9,8 @@ mod dsp_monitor;
 mod external_midi;
 mod mapped_session;
 mod mcp;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+mod midi_input;
 pub(crate) mod piano_preview;
 pub(crate) use mapped_session::Source as MappedSource;
 mod recording;
@@ -643,6 +645,8 @@ fn instrument_card_reads_only_the_current_track_and_graph() {
 #[derive(Default)]
 pub struct Playback {
     typing: typing::Typing,
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    midi_input: midi_input::Inputs,
     piano_preview: piano_preview::PianoPreview,
     remote_input: remote::Input,
     output: Option<Output>,
@@ -663,11 +667,12 @@ pub struct Playback {
     cv_monitors: Option<cv_monitors::CvMonitors>,
     mixer_reader: Option<(GraphStamp, MixerMeterReader)>,
     mixer_visible: bool,
+    mcp_meters: bool,
     stereo_gate: StereoMeasureGate,
     stereo_master: Option<StereoMaster>,
     stereo: Option<(GraphStamp, Arc<StereoReadback>)>,
     mixer_levels: Vec<Option<MixerLevel>>,
-    mixer_master_level: Option<MixerLevel>,
+    mixer_master_level: Option<(GraphStamp, MixerLevel)>,
     unpublished_non_routing_edit: bool,
     routing_release: Option<RoutingRelease>,
     route: OutputRoute,
@@ -703,6 +708,7 @@ pub struct Playback {
 
 enum StudioRequest {
     Strata,
+    RecordingBoundary,
     Local(StudioPlayback),
     Mcp(Box<ndms_mcp::HostRequest>),
 }
@@ -1134,6 +1140,13 @@ impl Playback {
         Ok(())
     }
 
+    pub(crate) fn unapproved_custom_devices(
+        &mut self,
+        session: &ProjectSession,
+    ) -> Vec<&custom_devices::ReviewTarget> {
+        self.custom_permissions.unapproved(session)
+    }
+
     pub(crate) fn reviewed_custom_source<'a>(
         &'a self,
         session: &'a ProjectSession,
@@ -1516,6 +1529,10 @@ impl Playback {
         self.dropout_baseline = 0;
         self.dsp_monitor.stream_changed();
         self.piano_preview = Default::default();
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        {
+            self.midi_input = Default::default();
+        }
         self.hosted_workers = workers;
         self.click_sounds_dirty = self.click_sounds.iter().any(Option::is_some);
         self.render_extent = None;
@@ -1754,6 +1771,10 @@ impl Playback {
         self.selecting_mapped_output = false;
         self.external_midi.playing(false);
         self.output = None;
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        {
+            self.midi_input = Default::default();
+        }
         self.dsp_monitor.stream_changed();
         self.remote_input = remote::Input::default();
         self.route.mode = OutputMode::Default;
@@ -1806,6 +1827,8 @@ impl Playback {
         }
         self.graph_target = Some(target);
         self.typing.advance_fold(old, target);
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        self.midi_input.advance_fold(old, target);
         for stamp in [
             self.snapshot.as_mut().map(|v| &mut v.stamp),
             self.cv_monitors.as_mut().map(|v| &mut v.graph),
@@ -1855,7 +1878,17 @@ impl Playback {
                 }
             )
         });
-        if self.unpublished_non_routing_edit
+        let only_session_gates_pending = change == GraphChange::SessionGates
+            && self.pending.as_ref().is_some_and(|job| {
+                matches!(
+                    job.destination,
+                    GraphDestination::Publish {
+                        change: GraphChange::SessionGates,
+                        ..
+                    }
+                )
+            });
+        if self.unpublished_non_routing_edit && !only_session_gates_pending
             || routing_pending
                 && matches!(
                     change,
@@ -1957,6 +1990,20 @@ impl Playback {
             self.cancel_mapped_session();
         }
         let Some(job) = &self.pending else { return };
+        // Apply queued recording stops and cancellations before inheriting pending launches.
+        if matches!(
+            job.destination,
+            GraphDestination::Publish {
+                change: GraphChange::SessionGates,
+                ..
+            }
+        ) && self
+            .studio_requests
+            .values()
+            .any(|r| matches!(r, Some(StudioRequest::RecordingBoundary)))
+        {
+            return;
+        }
         let result = match job.result.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return,
@@ -2242,9 +2289,12 @@ impl Playback {
                 && !snapshot.faulted
                 && !snapshot.closed
                 && !snapshot.render_faulted;
-            meters.set_visible(self.mixer_visible && current);
-            if current && self.mixer_visible {
-                self.mixer_master_level = meters.poll(&mut self.mixer_levels);
+            let observing = current && (self.mixer_visible || self.mcp_meters);
+            meters.set_visible(observing);
+            if observing {
+                self.mixer_master_level = meters
+                    .poll(&mut self.mixer_levels)
+                    .map(|level| (*graph, level));
             } else {
                 self.mixer_levels.clear();
             }
@@ -2450,7 +2500,8 @@ impl Playback {
                 bpm: snapshot.session_bpm,
                 meter_numerator: snapshot.session_meter.map(|meter| meter.numerator),
                 playing: snapshot.playing,
-                recording_slot: None,
+                recording_slots: Vec::new(),
+                joinable_tracks: Vec::new(),
                 audio_slots: snapshot.session_audio_available,
             }),
         };
@@ -2466,7 +2517,10 @@ impl Playback {
         session: &ProjectSession,
     ) -> (&[Option<MixerLevel>], Option<MixerLevel>) {
         if self.studio_ready(session) {
-            (&self.mixer_levels, self.mixer_master_level)
+            (
+                &self.mixer_levels,
+                self.mixer_master_level.map(|(_, level)| level),
+            )
         } else {
             (&[], None)
         }
@@ -2475,14 +2529,18 @@ impl Playback {
     pub(crate) fn show_mixer_meters(&mut self, visible: bool) {
         let hiding = self.mixer_visible && !visible;
         self.mixer_visible = visible;
-        if hiding {
-            if let Some((_, meters)) = self.mixer_reader.as_mut() {
-                meters.set_visible(false);
-                meters.poll(&mut self.mixer_levels);
-            }
-            self.mixer_levels.clear();
-            self.mixer_master_level = None;
+        if hiding && !self.mcp_meters {
+            self.clear_mixer_meters();
         }
+    }
+
+    fn clear_mixer_meters(&mut self) {
+        if let Some((_, meters)) = self.mixer_reader.as_mut() {
+            meters.set_visible(false);
+            meters.poll(&mut self.mixer_levels);
+        }
+        self.mixer_levels.clear();
+        self.mixer_master_level = None;
     }
 
     pub(crate) fn show_stereo_meter(&self, enabled: bool) {

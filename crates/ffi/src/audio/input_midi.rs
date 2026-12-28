@@ -4,7 +4,9 @@ use ndms_engine::LiveMidiEvent;
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 use serde_json::Value;
 
-use super::{mpe::Performance, parser::ChannelMessage};
+use ndms_midi::mpe::Performance;
+
+use super::parser::ChannelMessage;
 use crate::{NotaResult, state::Engine};
 
 pub(crate) fn matches(

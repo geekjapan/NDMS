@@ -39,6 +39,7 @@ pub(super) struct PluginInspector {
     catalog: Option<Result<Vec<PluginDescriptor>, String>>,
     editor: Option<ActiveEditor>,
     pending_open: Option<(Target, bool)>,
+    pub(super) focus: Option<super::HostedFocus>,
     approval: Option<HostedApproval>,
     allowed: HashMap<(u64, DeviceId), Option<ApprovedBinary>>,
     binaries: BinaryInspector,
@@ -219,8 +220,82 @@ impl PluginInspector {
         }
     }
 
-    pub(super) fn take_binary_selection_request(&mut self) -> Option<BinarySelection> {
+    pub(super) fn take_binary_selection_request(
+        &mut self,
+    ) -> Option<(BinarySelection, Option<std::path::PathBuf>)> {
         self.binaries.take_request()
+    }
+
+    pub(super) fn open_inserted(
+        &mut self,
+        session: &ProjectSession,
+        track: TrackId,
+        device: DeviceId,
+        plugin: PluginId,
+    ) -> bool {
+        supports_native_editor(plugin)
+            && self
+                .browser_catalog(session.stamp().generation)
+                .iter()
+                .any(|item| item.id == plugin)
+            && self.queue_editor(session, track, device, plugin, true)
+    }
+
+    fn queue_editor(
+        &mut self,
+        session: &ProjectSession,
+        track: TrackId,
+        device: DeviceId,
+        plugin: PluginId,
+        native: bool,
+    ) -> bool {
+        if self.editor.is_some() || self.pending_open.is_some() {
+            return false;
+        }
+        let Some((index, value)) = session.hosted_device(track, device, plugin) else {
+            return false;
+        };
+        let card = Card {
+            id: device,
+            stage: if index.is_some() {
+                DeviceKind::Audio
+            } else {
+                DeviceKind::Instrument
+            },
+            slot: index.unwrap_or_default(),
+            value,
+        };
+        let binary = self.binaries.approved(plugin).cloned();
+        match Target::from_card(session, track, card, plugin, binary) {
+            Ok(target) if target.matches(session, &self.binaries) => {
+                self.pending_open = Some((target, native));
+                true
+            }
+            Ok(_) => false,
+            Err(error) => {
+                self.notice = Some((device, error));
+                false
+            }
+        }
+    }
+
+    pub(super) fn can_review_discovered_plugins(&self) -> bool {
+        self.binaries.can_choose()
+    }
+
+    pub(super) fn select_discovered_plugin(
+        &mut self,
+        session: &ProjectSession,
+        format: ndms_plugins::BinaryFormat,
+        path: std::path::PathBuf,
+    ) {
+        self.binaries.select_discovered(session, format, path);
+    }
+
+    pub(super) fn review_discovered_plugins(&mut self, ui: &mut Ui, session: &ProjectSession) {
+        if let Some(track) = session.track_id(0) {
+            self.binaries.review(ui, track, None, true);
+        }
     }
 
     pub(super) fn set_binary_candidate(
@@ -664,12 +739,22 @@ impl PluginInspector {
                     if view.full {
                         let learn =
                             editor.midi_enabled() && editor.target.matches(session, &self.binaries);
-                        editor.parameters.show(
+                        if let Some((parameter, name, normalized)) = editor.parameters.show(
                             ui,
                             &mut view,
                             &editor.request,
                             learn.then(|| editor.target.midi_device()),
-                        );
+                        ) {
+                            self.focus = Some(super::HostedFocus {
+                                stamp: session.stamp(),
+                                track,
+                                device: card.id,
+                                plugin,
+                                parameter,
+                                name,
+                                normalized,
+                            });
+                        }
                         view.store(ui);
                     }
                 }
@@ -693,13 +778,29 @@ impl PluginInspector {
             if !parameters && !native {
                 return;
             }
-            match Target::from_card(session, track, card, plugin, binary) {
-                Ok(target) => {
-                    self.pending_open = Some((target, native));
-                    ui.ctx().request_repaint();
-                }
-                Err(error) => self.notice = Some((card.id, error)),
+            if self.queue_editor(session, track, card.id, plugin, native) {
+                ui.ctx().request_repaint();
             }
+        }
+    }
+
+    // Linux keeps the card's explicit Open editor action for X11 access.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(super) fn open_from_mixer(
+        &mut self,
+        session: &ProjectSession,
+        track: TrackId,
+        card: Card<'_>,
+    ) {
+        if let Some(plugin) = plugin_id(card)
+            && supports_native_editor(plugin)
+            && self.processing_allowed(session, card)
+            && self
+                .binaries
+                .instrument(plugin)
+                .is_none_or(|instrument| instrument == (card.stage == DeviceKind::Instrument))
+        {
+            self.queue_editor(session, track, card.id, plugin, true);
         }
     }
 }
@@ -1097,6 +1198,48 @@ fn open_cancelled(commands: &Receiver<HostCommand>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mixer_editor_request_uses_the_existing_device_approval() {
+        let mut session = ProjectSession::new(crate::project_template::new());
+        let track = session.track_id(1).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[Command::InsertHostedPlugin {
+                    track,
+                    index: 0,
+                    plugin_id: APPROVED,
+                }],
+            )
+            .unwrap();
+        let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let (_, value) = session.hosted_device(track, device, APPROVED).unwrap();
+        let card = Card {
+            id: device,
+            stage: DeviceKind::Audio,
+            slot: 0,
+            value,
+        };
+        let mut plugins = PluginInspector::default();
+        plugins.open_from_mixer(&session, track, card);
+        assert!(plugins.pending_open.is_none());
+        assert!(plugins.take_approval().is_none());
+
+        plugins.confirm_processing(&HostedApproval {
+            stamp: session.stamp(),
+            track,
+            device,
+            plugin_id: APPROVED,
+            binary: None,
+        });
+        plugins.open_from_mixer(&session, track, card);
+        let (target, native) = plugins.pending_open.take().unwrap();
+        assert!(native);
+        assert_eq!(target.device, device);
+        assert!(target.matches(&session, &plugins.binaries));
+    }
 
     #[test]
     fn cancelled_open_does_not_need_a_worker() {

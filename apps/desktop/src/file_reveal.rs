@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Locate behavior adapted from Nota, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use eframe::egui::{Button, Ui};
@@ -23,6 +23,24 @@ pub(crate) fn manager_name() -> &'static str {
     }
 }
 
+pub(crate) fn source<'a>(
+    document: &ProjectDocument,
+    clip: &'a Value,
+    locate: impl FnOnce(&str) -> Option<PathBuf>,
+) -> Option<(&'a str, PathBuf)> {
+    let original = clip["source"].as_str();
+    let reference = original.or_else(|| clip["sample"].as_str())?;
+    let path = document
+        .resolve_sample(reference)
+        .ok()
+        .or_else(|| original.and_then(locate))?;
+    let root = document.root();
+    // Legacy external references have no source field. Private staged audio is not provenance.
+    let legacy = (root.as_os_str().is_empty() || !path.starts_with(root))
+        && document.asset_roots().any(|root| path.starts_with(root));
+    (original.is_some() || legacy).then_some((reference, path))
+}
+
 pub(crate) fn clip_menu(
     ui: &mut Ui,
     document: &ProjectDocument,
@@ -30,22 +48,19 @@ pub(crate) fn clip_menu(
     location: &mut Option<ClipLocation>,
 ) {
     ui.menu_button("Locate", |ui| {
-        let sample = clip["sample"].as_str().and_then(|reference| {
-            document
-                .resolve_sample(reference)
-                .ok()
-                .map(|path| (reference, path))
+        let original = source(document, clip, |reference| {
+            crate::browser::OriginPaths::menu_source(ui.ctx(), reference)
+        })
+        .map(|(reference, _)| reference);
+        let reveal = original.or_else(|| {
+            let root = document.root();
+            let reference = clip["sample"].as_str()?;
+            (!root.as_os_str().is_empty()
+                && document
+                    .resolve_sample(reference)
+                    .is_ok_and(|path| path.starts_with(root)))
+            .then_some(reference)
         });
-        let original = clip["source"]
-            .as_str()
-            .filter(|reference| document.resolve_sample(reference).is_ok())
-            .or_else(|| {
-                sample.as_ref().and_then(|(reference, path)| {
-                    (document.root().as_os_str().is_empty() || !path.starts_with(document.root()))
-                        .then_some(*reference)
-                })
-            });
-        let reveal = original.or(sample.map(|(reference, _)| reference));
         if ui
             .add_enabled(original.is_some(), Button::new("In browser"))
             .clicked()

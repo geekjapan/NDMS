@@ -40,9 +40,13 @@ pub(crate) struct RecordingState {
     message: Option<String>,
     recovery_root: Option<PathBuf>,
     active_slot: Option<slot::Active>,
-    slot_landing: Option<slot::Landing>,
+    joined_slots: Vec<slot::Joined>,
+    joining_slot: Option<slot::Authorization>,
+    slot_take_start: Option<Stamp>,
+    previous_slot_landing: Option<Stamp>,
+    slot_landings: Vec<slot::Landing>,
     mcp_authorization: Option<mcp::Authorization>,
-    mcp_active: bool,
+    mcp_slots: Vec<TrackId>,
     retry: Option<retry::Retry>,
     retired_slot_takes: Vec<retry::RetiredSlotTake>,
 }
@@ -122,6 +126,7 @@ pub(crate) enum RecordingAction {
     Refresh,
     Start,
     Stop,
+    StopSlot(TrackId),
     Toggle,
     RetryTake,
     SetLoopMode { replace: bool },
@@ -171,12 +176,18 @@ impl RecordingState {
     }
 
     pub(crate) fn gamepad_take(&self) -> Option<(&Path, u64)> {
-        match &self.phase {
-            Phase::Capturing(capture) => capture
-                .gamepad_start()
-                .map(|start| (capture.directory(), start)),
+        let primary = match &self.phase {
+            Phase::Capturing(capture) => Some(capture.as_ref()),
             _ => None,
-        }
+        };
+        primary
+            .into_iter()
+            .chain(self.joined_slots.iter().filter_map(slot::Joined::capture))
+            .find_map(|capture| {
+                capture
+                    .gamepad_start()
+                    .map(|start| (capture.directory(), start))
+            })
     }
 
     pub(crate) fn record_gamepad_notes(
@@ -185,16 +196,70 @@ impl RecordingState {
         notes: Vec<(u64, ndms_midi::MidiEventKind)>,
         overrun: bool,
     ) {
-        if let Phase::Capturing(capture) = &mut self.phase {
-            capture.gamepad_notes(sampled_at, notes, overrun);
+        let primary = match &mut self.phase {
+            Phase::Capturing(capture) => Some(capture.as_mut()),
+            _ => None,
+        };
+        for capture in primary.into_iter().chain(
+            self.joined_slots
+                .iter_mut()
+                .filter_map(slot::Joined::capture_mut),
+        ) {
+            capture.gamepad_notes(sampled_at, &notes, overrun);
         }
     }
 
     fn input_settings(&self, preferences: &Preferences) -> Settings {
         Settings {
             gamepad: preferences.gamepad_input_enabled(),
+            midi_mpe: preferences.midi_mpe,
             ..self.settings.clone()
         }
+    }
+
+    pub(crate) fn mcp_audio_inputs(&self, playback: &Playback) -> Option<(&str, Vec<String>)> {
+        let selected = self.settings.audio_device.as_deref()?;
+        if selected.starts_with("asio:") {
+            return Some((selected, playback.mcp_asio_input_labels(selected)?.to_vec()));
+        }
+        let mut matches = self
+            .devices
+            .as_ref()?
+            .audio
+            .iter()
+            .filter(|device| device.id == selected);
+        let channels = matches.next()?.input_channels?;
+        if matches.next().is_some() || !(1..=64).contains(&channels) {
+            return None;
+        }
+        // The system inventory reports a channel count, with no per-channel names.
+        Some((selected, vec![String::new(); usize::from(channels)]))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_audio_inputs(&mut self, selected: Option<&str>, layout: &[(&str, u16)]) {
+        self.settings.audio_device = selected.map(str::to_owned);
+        self.devices = Some(DeviceInventory {
+            audio: layout
+                .iter()
+                .map(|(id, channels)| ndms_io::AudioDeviceInfo {
+                    id: (*id).to_owned(),
+                    name: "Synthetic device name".into(),
+                    is_default_output: false,
+                    is_default_input: false,
+                    input_channels: Some(*channels),
+                    output_channels: None,
+                    sample_rate: Some(48_000),
+                    buffer_frames: None,
+                })
+                .collect(),
+            midi: ndms_io::MidiInventory {
+                backend: None,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                error: None,
+            },
+        });
     }
 
     pub(crate) fn selected_midi_source(&self) -> Option<(i32, bool)> {
@@ -213,17 +278,25 @@ impl RecordingState {
 
     pub(crate) fn busy(&self) -> bool {
         !matches!(self.phase, Phase::Idle)
+            || !self.joined_slots.is_empty()
+            || self.joining_slot.is_some()
     }
 
     pub(crate) fn capturing(&self) -> bool {
-        matches!(
-            self.phase,
-            Phase::Authorizing(..) | Phase::Capturing(_) | Phase::Finishing(..) | Phase::Saving(..)
-        )
+        !self.joined_slots.is_empty()
+            || matches!(
+                self.phase,
+                Phase::Authorizing(..)
+                    | Phase::Capturing(_)
+                    | Phase::Finishing(..)
+                    | Phase::Saving(..)
+            )
     }
 
     pub(crate) fn can_retry_take(&self) -> bool {
-        matches!(&self.phase, Phase::Capturing(capture) if !capture.stopping()
+        self.joined_slots.is_empty()
+            && self.joining_slot.is_none()
+            && matches!(&self.phase, Phase::Capturing(capture) if !capture.stopping()
             && (self.active_slot.as_ref().is_some_and(|active| active.retry_boundary.is_none())
                 || capture.arrangement_beat().is_some()))
     }
@@ -251,7 +324,8 @@ impl RecordingState {
         preferences: &Preferences,
         actions: &mut Vec<Action>,
     ) {
-        let live = matches!(&self.phase, Phase::Capturing(capture) if !capture.stopping());
+        let live = self.slot_indicator().is_some()
+            || matches!(&self.phase, Phase::Capturing(capture) if !capture.stopping());
         let caption = if live {
             "Stop recording"
         } else {
@@ -341,6 +415,7 @@ impl Desktop {
             RecordingAction::Toggle => {
                 self.recording.reveal();
                 match self.recording.phase {
+                    _ if !self.recording.joined_slots.is_empty() => RecordingAction::Stop,
                     Phase::Idle => RecordingAction::Start,
                     Phase::Authorizing(..) | Phase::Capturing(_) => RecordingAction::Stop,
                     _ => return,
@@ -375,20 +450,26 @@ impl Desktop {
                     self.recording.devices = Some(devices);
                     self.recording.message = None;
                 }
-                Err(error) => self.recording.message = Some(error.to_string()),
+                Err(error) => {
+                    self.recording.devices = None;
+                    self.recording.message = Some(error.to_string());
+                }
             },
-            RecordingAction::RecordSlot { track, scene } if !self.recording.busy() => {
+            RecordingAction::RecordSlot { track, scene } => {
                 self.recording.open = true;
-                self.recording.message = self
-                    .authorize_recording(ctx, Intent::Slot { track, scene })
-                    .err();
+                self.recording.message = self.authorize_slot(ctx, track, scene).err();
                 ctx.request_repaint();
             }
             RecordingAction::Start if !self.recording.busy() => {
                 self.recording.message = self.authorize_recording(ctx, Intent::Existing).err();
                 ctx.request_repaint();
             }
+            RecordingAction::StopSlot(track) => {
+                self.end_slot_captures(Some(track), false);
+                ctx.request_repaint();
+            }
             RecordingAction::Stop => {
+                self.end_slot_captures(None, false);
                 self.cancel_retry();
                 if matches!(self.recording.phase, Phase::Authorizing(..)) {
                     self.finish_mcp_authorization(Err(ndms_mcp::HostRequestError::Denied));
@@ -396,11 +477,6 @@ impl Desktop {
                     self.recording.message = Some("Recording canceled.".into());
                 }
                 self.poll_session_capture();
-                if let Some(active) = &mut self.recording.active_slot
-                    && let Phase::Capturing(capture) = &self.recording.phase
-                {
-                    active.cancel_waiting(&mut self.playback, capture);
-                }
                 if let Phase::Capturing(capture) = &mut self.recording.phase {
                     capture.poll_arrangement_count_in(&mut self.playback);
                     capture.cancel_arrangement_count_in(&mut self.playback);
@@ -484,6 +560,15 @@ impl Desktop {
         if !hardware {
             return self.start_intent(stamp, intent);
         }
+        let receive = self.request_recording_permission(ctx)?;
+        self.recording.phase = Phase::Authorizing(receive, stamp, intent);
+        Ok(())
+    }
+
+    fn request_recording_permission(
+        &self,
+        ctx: &Context,
+    ) -> Result<mpsc::Receiver<Result<(), ndms_io::IoError>>, String> {
         let id = self
             .recording
             .settings
@@ -497,8 +582,7 @@ impl Desktop {
             let _ = send.send(result);
             ctx.request_repaint();
         });
-        self.recording.phase = Phase::Authorizing(receive, stamp, intent);
-        Ok(())
+        Ok(receive)
     }
 
     fn start_intent(&mut self, expected: Stamp, intent: Intent) -> Result<(), String> {
@@ -668,11 +752,13 @@ impl Desktop {
         &mut self,
         ctx: &Context,
         open_slot: slot::OpenSlotCapture,
-        finalize: impl FnOnce(capture::Finalize, &Context) -> mpsc::Receiver<Finished>,
+        mut finalize: impl FnMut(capture::Finalize, &Context) -> mpsc::Receiver<Finished>,
     ) {
         self.recording.poll_retired_slot_takes();
         self.tick_slot_landing();
         self.check_mcp_recording_authorization();
+        self.poll_slot_join_authorization();
+        self.tick_joined_slots(ctx, &mut finalize);
         if let Phase::Authorizing(receiver, expected, intent) = &self.recording.phase {
             let (expected, intent) = (*expected, *intent);
             match receiver.try_recv() {
@@ -767,10 +853,10 @@ impl Desktop {
                         return;
                     }
                     if let Some(active) = self.recording.active_slot.take() {
-                        self.recording.mcp_active = false;
                         let journal = journal.clone();
                         self.recording.phase = Phase::Idle;
                         self.finish_slot_recording(ctx, active, finished, &journal);
+                        self.recording.clear_finished_slot_take();
                         return;
                     }
                     self.recording.phase = match finished.recording {
@@ -819,11 +905,11 @@ impl Desktop {
                         retry.finish_failed();
                     }
                     self.recording.active_slot = None;
-                    self.recording.mcp_active = false;
                     self.recording.message = Some(format!(
                         "The recording worker stopped. Recovery journal: {}",
                         journal.display()
                     ));
+                    self.recording.clear_finished_slot_take();
                     self.recording.phase = Phase::Idle;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -929,6 +1015,15 @@ impl RecordingState {
             ui.separator();
         }
         match &self.phase {
+            Phase::Idle | Phase::Finishing(..) if !self.joined_slots.is_empty() => {
+                if self.slot_indicator().is_some() {
+                    if ui.add(primary_button("Stop recording")).clicked() {
+                        actions.push(Action::Recording(RecordingAction::Stop));
+                    }
+                } else {
+                    ui.label("Finalizing recorded takes…");
+                }
+            }
             Phase::Idle => {
                 if let Some(workspace) = workspace {
                     self.draw_setup(ui, workspace, playback, gamepad, actions);

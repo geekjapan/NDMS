@@ -350,7 +350,10 @@ fn desktop_routes_patch_shortcuts_by_focus() {
             .unwrap()
             .nodes
             .into_iter()
-            .find(|(_, node)| node.label().or(node.value()) == Some(label))
+            .find(|(_, node)| {
+                node.role() != egui::accesskit::Role::TextRun
+                    && node.label().or(node.value()) == Some(label)
+            })
             .unwrap_or_else(|| panic!("missing control {label:?}"))
     }
 
@@ -436,6 +439,8 @@ fn desktop_routes_patch_shortcuts_by_focus() {
     shortcut(&ctx, &mut desktop, Key::Y, Modifiers::CTRL);
     assert_eq!(desktop.workspace.as_ref().unwrap().session.stamp(), before);
 
+    let (name_id, name_node) = control(&ctx, &mut desktop, "Original");
+    assert_eq!(name_node.role(), egui::accesskit::Role::TextInput);
     press(&ctx, &mut desktop, "Original", Action::Focus);
     frame(&ctx, &mut desktop, Some(Event::Text(" edited".into())));
     let field = |desktop: &mut Desktop| {
@@ -445,8 +450,8 @@ fn desktop_routes_patch_shortcuts_by_focus() {
             .unwrap()
             .nodes
             .into_iter()
-            .find_map(|(_, node)| {
-                (node.role() == egui::accesskit::Role::TextInput)
+            .find_map(|(id, node)| {
+                (id == name_id && node.role() == egui::accesskit::Role::TextInput)
                     .then(|| node.value().unwrap_or_default().to_owned())
             })
             .expect("patch name editor")

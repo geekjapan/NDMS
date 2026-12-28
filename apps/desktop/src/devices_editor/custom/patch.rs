@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Patch board conventions adapted from Nota DAW Team and contributors (2026).
+// Navigation follows Nota DevicePatchView.cs, PatchBoard.cs, and PatchMap.cs at ea4778c2.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -12,6 +13,10 @@ use serde_json::{Value, json};
 
 use crate::{theme, workspace_ui::project_focus};
 
+const MIN_ZOOM: f32 = 0.3;
+const MAX_ZOOM: f32 = 2.0;
+const ZOOM_STEP: f32 = 1.25;
+
 const HISTORY_LIMIT: usize = 32;
 const BOX_WIDTH: f32 = 144.0;
 const PORT_HEIGHT: f32 = 20.0;
@@ -23,6 +28,32 @@ pub(super) struct Editor {
     undo: VecDeque<String>,
     redo: VecDeque<String>,
     error: Option<String>,
+    view: Option<View>,
+    query: String,
+    search_index: usize,
+    selected: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct View {
+    center: Pos2,
+    zoom: f32,
+}
+
+impl View {
+    fn position(self, canvas: Rect, world: Pos2) -> Pos2 {
+        canvas.center() + (world - self.center) * self.zoom
+    }
+
+    fn world(self, canvas: Rect, position: Pos2) -> Pos2 {
+        self.center + (position - canvas.center()) / self.zoom
+    }
+
+    fn zoom_at(&mut self, factor: f32, canvas: Rect, anchor: Pos2) {
+        let world = self.world(canvas, anchor);
+        self.zoom = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.center += world - self.world(canvas, anchor);
+    }
 }
 
 struct PendingWire {
@@ -164,17 +195,122 @@ impl Editor {
         true
     }
 
+    fn find_node(
+        &mut self,
+        ui: &mut Ui,
+        patch: &DevicePatch,
+        ports: &[BlockPorts<'_>],
+    ) -> Option<usize> {
+        use egui::{Key, Modifiers};
+
+        let search_id = ui.make_persistent_id("device-patch-node-search");
+        if ui.input_mut(|input| {
+            input.consume_key(Modifiers::COMMAND, Key::F)
+                || input.consume_key(Modifiers::CTRL, Key::F)
+        }) {
+            ui.memory_mut(|memory| memory.request_focus(search_id));
+        }
+        let had_focus = ui.memory(|memory| memory.had_focus_last_frame(search_id));
+        let focused = ui.memory(|memory| memory.has_focus(search_id));
+        let (step, enter, clear) = ui.input_mut(|input| {
+            let step = i32::from(focused && input.consume_key(Modifiers::NONE, Key::ArrowDown))
+                - i32::from(focused && input.consume_key(Modifiers::NONE, Key::ArrowUp));
+            (
+                step,
+                focused && input.consume_key(Modifiers::NONE, Key::Enter),
+                (focused || had_focus)
+                    && !self.query.is_empty()
+                    && input.consume_key(Modifiers::NONE, Key::Escape),
+            )
+        });
+        if clear {
+            self.query.clear();
+            ui.memory_mut(|memory| memory.request_focus(search_id));
+        }
+        let response = theme::text_edit(
+            ui,
+            egui::TextEdit::singleline(&mut self.query)
+                .id(search_id)
+                .hint_text("Find patch nodes")
+                .desired_width(f32::INFINITY)
+                .return_key(None),
+        );
+        response.widget_info(|| {
+            let mut info = egui::WidgetInfo::text_edit(true, &self.query, &self.query, "");
+            info.label = Some("Find patch nodes".into());
+            info
+        });
+        let query = self.query.trim().to_lowercase();
+        if query.is_empty() {
+            self.search_index = 0;
+            return None;
+        }
+        let matches: Vec<_> = patch
+            .blocks
+            .iter()
+            .zip(ports)
+            .enumerate()
+            .filter_map(|(index, (block, ports))| {
+                [
+                    block.id.as_str(),
+                    &block.block_type,
+                    ports.title,
+                    block.formula(),
+                ]
+                .iter()
+                .any(|text| text.to_lowercase().contains(&query))
+                .then_some(index)
+            })
+            .collect();
+        if matches.is_empty() {
+            self.search_index = 0;
+            ui.label("No matching patch nodes.");
+            return None;
+        }
+        let query_changed = response.changed();
+        if query_changed {
+            self.search_index = 0;
+        }
+        self.search_index = self
+            .search_index
+            .saturating_add_signed(step as isize)
+            .min(matches.len() - 1);
+        let mut reveal = enter.then_some(matches[self.search_index]);
+        egui::ScrollArea::vertical()
+            .id_salt("device-patch-node-results")
+            .max_height(88.0)
+            .show(ui, |ui| {
+                for (index, &node) in matches.iter().enumerate() {
+                    let block = &patch.blocks[node];
+                    let button = egui::Button::new(format!("{} · {}", block.id, ports[node].title))
+                        .truncate()
+                        .selected(index == self.search_index);
+                    let response = ui.add(button);
+                    let response = project_focus(ui, response);
+                    if response.clicked() {
+                        self.search_index = index;
+                        reveal = Some(node);
+                    }
+                    if index == self.search_index && (step != 0 || enter || query_changed) {
+                        response.scroll_to_me(None);
+                    }
+                }
+            });
+        reveal
+    }
+
     fn board(
         &mut self,
         ui: &mut Ui,
         patch: &DevicePatch,
         ports: &[BlockPorts<'_>],
     ) -> Option<WireEdit> {
+        let reveal = self.find_node(ui, patch, ports);
         if self.pending.is_some() {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Choose a destination input.");
                 if ui.button("Cancel wiring").clicked()
-                    || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
                 {
                     self.pending = None;
                     self.error = None;
@@ -191,9 +327,7 @@ impl Editor {
             })
             .collect();
         let row_height = heights.iter().copied().fold(0.0_f32, f32::max) + 12.0;
-        let mut minimum = Vec2::ZERO;
-        let mut maximum = Vec2::ZERO;
-        let corners: Vec<_> = patch
+        let rects: Vec<_> = patch
             .blocks
             .iter()
             .enumerate()
@@ -217,204 +351,370 @@ impl Editor {
                         )
                     },
                 );
-                minimum = minimum.min(corner);
-                maximum = maximum.max(corner + Vec2::new(BOX_WIDTH, heights[index]));
-                corner
+                Rect::from_min_size(corner.to_pos2(), Vec2::new(BOX_WIDTH, heights[index]))
             })
             .collect();
 
-        egui::ScrollArea::both()
-            .id_salt("device-patch-board")
-            .max_height(236.0)
-            .show(ui, |ui| {
-                let (canvas, _) =
-                    ui.allocate_exact_size(maximum - minimum + Vec2::splat(20.0), Sense::hover());
-                let pointer = ui.input(|i| i.pointer.interact_pos());
-                let release = ui.input(|i| {
-                    i.events.iter().find_map(|event| match event {
-                        egui::Event::PointerButton {
-                            pos,
-                            button: egui::PointerButton::Primary,
-                            pressed: false,
-                            ..
-                        } => Some(*pos),
-                        _ => None,
-                    })
-                });
-                let painter = ui.painter().clone();
-                let wires_layer = painter.add(egui::Shape::Noop);
-                let mut wires = Vec::new();
-                let mut inputs = HashMap::new();
-                let mut outputs = HashMap::new();
-                let incoming: HashMap<_, _> = patch
-                    .wires
-                    .iter()
-                    .enumerate()
-                    .map(|(index, wire)| (wire.to.as_str(), index))
-                    .collect();
-                let mut target = None;
-                let mut clicked_input = false;
-                for (index, block) in patch.blocks.iter().enumerate() {
-                    let rect = Rect::from_min_size(
-                        canvas.min + corners[index] - minimum + Vec2::splat(10.0),
-                        Vec2::new(BOX_WIDTH, heights[index]),
+        let extents = rects.iter().copied().fold(Rect::NOTHING, Rect::union);
+        let width = ui.available_width();
+        let map_below = width < 390.0;
+        let side = if map_below { 0.0 } else { 126.0 };
+        let board_size = Vec2::new(width - side, 236.0);
+        let padded = extents.expand(20.0);
+        let fit = View {
+            center: extents.center(),
+            zoom: (board_size.x / padded.width())
+                .min(board_size.y / padded.height())
+                .clamp(MIN_ZOOM, 1.0),
+        };
+        let view = self.view.unwrap_or(fit);
+        let mut zoom = 1.0;
+        ui.horizontal_wrapped(|ui| {
+            let out = ui.add_enabled(view.zoom > MIN_ZOOM, egui::Button::new("Zoom out"));
+            if project_focus(ui, out).clicked() {
+                zoom = 1.0 / ZOOM_STEP;
+            }
+            ui.label(format!("{:.0}%", view.zoom * 100.0));
+            let in_ = ui.add_enabled(view.zoom < MAX_ZOOM, egui::Button::new("Zoom in"));
+            if project_focus(ui, in_).clicked() {
+                zoom = ZOOM_STEP;
+            }
+            let fit = ui.button("Fit patch");
+            if project_focus(ui, fit).clicked() {
+                self.view = None;
+            }
+        });
+        let (_, area) = ui.allocate_space(Vec2::new(width, if map_below { 316.0 } else { 236.0 }));
+        let canvas = Rect::from_min_size(area.min, board_size);
+        let (map_top, map_left) = if map_below {
+            (canvas.bottom() + 8.0, canvas.right() - width.min(118.0))
+        } else {
+            (canvas.top(), canvas.right() + 8.0)
+        };
+        let map = Rect::from_min_size(
+            Pos2::new(map_left, map_top),
+            Vec2::new(width.min(118.0), 72.0),
+        );
+        let board = ui.interact(
+            canvas,
+            ui.make_persistent_id("device-patch-board"),
+            Sense::click_and_drag(),
+        );
+        board.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Panel, true, "Patch board")
+        });
+        let board = project_focus(ui, board)
+            .on_hover_text("Drag or scroll to pan · Ctrl/Command + scroll to zoom");
+        let mut view = self.view.unwrap_or(fit);
+        if let Some(node) = reveal {
+            view.center = rects[node].center();
+            self.selected = Some(patch.blocks[node].id.clone());
+            self.view = Some(view);
+        }
+        if zoom != 1.0 {
+            view.zoom_at(zoom, canvas, canvas.center());
+            self.view = Some(view);
+        }
+        if board.has_focus() {
+            use egui::{Key, Modifiers};
+            ui.memory_mut(|memory| {
+                memory.set_focus_lock_filter(
+                    board.id,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                );
+            });
+            let step = ui.input_mut(|input| {
+                let mut pressed = |key| i32::from(input.consume_key(Modifiers::NONE, key)) as f32;
+                Vec2::new(
+                    pressed(Key::ArrowLeft) - pressed(Key::ArrowRight),
+                    pressed(Key::ArrowUp) - pressed(Key::ArrowDown),
+                )
+            });
+            if step != Vec2::ZERO {
+                view.center -= step * 40.0 / view.zoom;
+                self.view = Some(view);
+            }
+        }
+        let drag = if board.drag_started() {
+            board.total_drag_delta().unwrap_or_default()
+        } else {
+            board.drag_delta()
+        };
+        if drag != Vec2::ZERO {
+            view.center -= drag / view.zoom;
+            self.view = Some(view);
+        }
+        if ui.rect_contains_pointer(canvas)
+            && let Some(pointer) = ui.input(|input| input.pointer.hover_pos())
+        {
+            let (factor, scroll) = ui.input_mut(|input| {
+                (
+                    input.zoom_delta(),
+                    std::mem::take(&mut input.smooth_scroll_delta),
+                )
+            });
+            if factor != 1.0 {
+                view.zoom_at(factor, canvas, pointer);
+                self.view = Some(view);
+            } else if scroll != Vec2::ZERO {
+                view.center -= scroll / view.zoom;
+                self.view = Some(view);
+            }
+        }
+        let map_view = View {
+            center: extents.center(),
+            zoom: ((map.width() - 8.0).max(1.0) / extents.width())
+                .min((map.height() - 8.0) / extents.height()),
+        };
+        let overview = ui.interact(
+            map,
+            ui.make_persistent_id("device-patch-overview"),
+            Sense::click_and_drag(),
+        );
+        if overview.clicked() || overview.dragged() {
+            let point = overview
+                .interact_pointer_pos()
+                .unwrap_or_else(|| map.center());
+            view.center = map_view.world(map, point.clamp(map.min, map.max));
+            self.view = Some(view);
+        }
+        let overview = project_focus(ui, overview);
+        overview.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Patch overview")
+        });
+        overview.on_hover_text("Patch overview · click or drag to pan");
+        let painter = ui.painter().with_clip_rect(map);
+        painter.rect_filled(map, 4.0, ui.visuals().extreme_bg_color);
+        for (index, rect) in rects.iter().enumerate() {
+            painter.rect_filled(
+                Rect::from_min_max(
+                    map_view.position(map, rect.min),
+                    map_view.position(map, rect.max),
+                ),
+                1.0,
+                if self.selected.as_deref() == Some(&patch.blocks[index].id) {
+                    ui.visuals().selection.stroke.color
+                } else {
+                    ui.visuals().widgets.noninteractive.fg_stroke.color
+                },
+            );
+        }
+        let visible = Rect::from_min_max(
+            map_view.position(map, view.world(canvas, canvas.min)),
+            map_view.position(map, view.world(canvas, canvas.max)),
+        );
+        painter.rect_stroke(
+            visible,
+            0.0,
+            ui.visuals().selection.stroke,
+            StrokeKind::Inside,
+        );
+        ui.push_id("device-patch-ports", |ui| {
+            let mut board_ui = ui.new_child(egui::UiBuilder::new().max_rect(canvas));
+            board_ui.set_clip_rect(ui.clip_rect().intersect(canvas));
+            let ui = &mut board_ui;
+            let zoom = view.zoom;
+            ui.spacing_mut().interact_size.y = PORT_HEIGHT * zoom;
+            ui.spacing_mut().button_padding *= zoom;
+            let pointer = ui.input(|i| i.pointer.interact_pos());
+            let release = ui.input(|i| {
+                i.events.iter().find_map(|event| match event {
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        ..
+                    } => Some(*pos),
+                    _ => None,
+                })
+            });
+            let painter = ui.painter().clone();
+            let wires_layer = painter.add(egui::Shape::Noop);
+            let mut wires = Vec::new();
+            let mut inputs = HashMap::new();
+            let mut outputs = HashMap::new();
+            let incoming: HashMap<_, _> = patch
+                .wires
+                .iter()
+                .enumerate()
+                .map(|(index, wire)| (wire.to.as_str(), index))
+                .collect();
+            let mut target = None;
+            let mut clicked_input = false;
+            for (index, block) in patch.blocks.iter().enumerate() {
+                let rect = Rect::from_min_size(
+                    view.position(canvas, rects[index].min),
+                    rects[index].size() * zoom,
+                );
+                painter.rect(
+                    rect,
+                    4.0 * zoom,
+                    ui.visuals().faint_bg_color,
+                    if self.selected.as_deref() == Some(&block.id) {
+                        ui.visuals().selection.stroke
+                    } else {
+                        ui.visuals().widgets.noninteractive.bg_stroke
+                    },
+                    StrokeKind::Inside,
+                );
+                for (row, label) in [&block.block_type, &block.id].into_iter().enumerate() {
+                    painter.with_clip_rect(rect.shrink(4.0 * zoom)).text(
+                        rect.left_top() + Vec2::new(6.0, 4.0 + 14.0 * row as f32) * zoom,
+                        Align2::LEFT_TOP,
+                        label,
+                        FontId::monospace(11.0 * zoom),
+                        ui.visuals().text_color(),
                     );
-                    painter.rect(
-                        rect,
-                        4.0,
-                        ui.visuals().faint_bg_color,
-                        ui.visuals().widgets.noninteractive.bg_stroke,
-                        StrokeKind::Inside,
-                    );
-                    for (row, label) in [&block.block_type, &block.id].into_iter().enumerate() {
-                        painter.with_clip_rect(rect.shrink(4.0)).text(
-                            rect.left_top() + Vec2::new(6.0, 4.0 + 14.0 * row as f32),
-                            Align2::LEFT_TOP,
-                            label,
-                            FontId::monospace(11.0),
-                            ui.visuals().text_color(),
+                }
+                let block_ports = &ports[index];
+                for (output, ports) in [(false, &block_ports.inputs), (true, &block_ports.outputs)]
+                {
+                    for (row, &(name, signal)) in ports.iter().enumerate() {
+                        let endpoint = format!("{}.{name}", block.id);
+                        let top = rect.top() + (HEADER_HEIGHT + row as f32 * PORT_HEIGHT) * zoom;
+                        let left = if output { rect.center().x } else { rect.left() };
+                        let cell = Rect::from_min_size(
+                            Pos2::new(left, top),
+                            Vec2::new(BOX_WIDTH / 2.0, PORT_HEIGHT) * zoom,
                         );
-                    }
-                    let block_ports = &ports[index];
-                    for (output, ports) in
-                        [(false, &block_ports.inputs), (true, &block_ports.outputs)]
-                    {
-                        for (row, &(name, signal)) in ports.iter().enumerate() {
-                            let endpoint = format!("{}.{name}", block.id);
-                            let top = rect.top() + HEADER_HEIGHT + row as f32 * PORT_HEIGHT;
-                            let left = if output { rect.center().x } else { rect.left() };
-                            let cell = Rect::from_min_size(
-                                Pos2::new(left, top),
-                                Vec2::new(BOX_WIDTH / 2.0, PORT_HEIGHT),
-                            );
-                            let anchor = if output {
-                                cell.right_center()
-                            } else {
-                                cell.left_center()
-                            };
-                            let connected = if output {
-                                None
-                            } else {
-                                incoming.get(endpoint.as_str()).copied()
-                            };
-                            let selected = self.pending.as_ref().is_some_and(|pending| {
-                                if output {
-                                    pending.from == endpoint
-                                } else {
-                                    pending.moving.is_some() && pending.moving == connected
-                                }
-                            });
-                            let button =
-                                egui::Button::new(egui::RichText::new(name).color(ink(signal)))
-                                    .truncate()
-                                    .selected(selected)
-                                    .sense(Sense::click_and_drag());
-                            let response = ui
-                                .push_id((index, output, row), |ui| ui.put(cell, button))
-                                .inner
-                                .on_hover_text(format!(
-                                    "{endpoint} · {} {}",
-                                    signal.name(),
-                                    if output { "output" } else { "input" }
-                                ));
-                            let response = project_focus(ui, response);
-                            response.widget_info(|| {
-                                egui::WidgetInfo::labeled(
-                                    egui::WidgetType::Button,
-                                    true,
-                                    format!(
-                                        "{endpoint} {}",
-                                        if output { "output" } else { "input" }
-                                    ),
-                                )
-                            });
-                            painter.circle_filled(anchor, 3.0, ink(signal));
+                        let anchor = if output {
+                            cell.right_center()
+                        } else {
+                            cell.left_center()
+                        };
+                        if output {
+                            outputs.insert(endpoint.clone(), (anchor, signal));
+                        } else {
+                            inputs.insert(endpoint.clone(), anchor);
+                        }
+                        if !cell.intersects(ui.clip_rect()) {
+                            continue;
+                        }
+                        let connected = if output {
+                            None
+                        } else {
+                            incoming.get(endpoint.as_str()).copied()
+                        };
+                        let selected = self.pending.as_ref().is_some_and(|pending| {
                             if output {
-                                if response.clicked() || response.drag_started() {
+                                pending.from == endpoint
+                            } else {
+                                pending.moving.is_some() && pending.moving == connected
+                            }
+                        });
+                        let button = egui::Button::new(
+                            egui::RichText::new(name)
+                                .size(12.0 * zoom)
+                                .color(ink(signal)),
+                        )
+                        .truncate()
+                        .selected(selected)
+                        .sense(Sense::click_and_drag());
+                        let response = ui
+                            .push_id((index, output, row), |ui| ui.put(cell, button))
+                            .inner
+                            .on_hover_text(format!(
+                                "{endpoint} · {} {}",
+                                signal.name(),
+                                if output { "output" } else { "input" }
+                            ));
+                        let response = project_focus(ui, response);
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                true,
+                                format!("{endpoint} {}", if output { "output" } else { "input" }),
+                            )
+                        });
+                        painter.circle_filled(anchor, 3.0 * zoom, ink(signal));
+                        if output {
+                            if response.clicked() || response.drag_started() {
+                                self.pending = Some(PendingWire {
+                                    from: endpoint.clone(),
+                                    moving: None,
+                                    dragging: response.drag_started(),
+                                });
+                                self.error = None;
+                            }
+                        } else {
+                            let destination =
+                                (endpoint.clone(), signal, block.block_type == "formula");
+                            if response.drag_started()
+                                || (response.clicked() && self.pending.is_none())
+                            {
+                                if let Some(index) = connected {
                                     self.pending = Some(PendingWire {
-                                        from: endpoint.clone(),
-                                        moving: None,
+                                        from: patch.wires[index].from.clone(),
+                                        moving: Some(index),
                                         dragging: response.drag_started(),
                                     });
                                     self.error = None;
                                 }
-                                outputs.insert(endpoint, (anchor, signal));
-                            } else {
-                                let destination =
-                                    (endpoint.clone(), signal, block.block_type == "formula");
-                                if response.drag_started()
-                                    || (response.clicked() && self.pending.is_none())
-                                {
-                                    if let Some(index) = connected {
-                                        self.pending = Some(PendingWire {
-                                            from: patch.wires[index].from.clone(),
-                                            moving: Some(index),
-                                            dragging: response.drag_started(),
-                                        });
-                                        self.error = None;
-                                    }
-                                } else if response.clicked() {
-                                    target = Some(destination.clone());
-                                    clicked_input = true;
-                                }
-                                if release.is_some_and(|point| {
-                                    cell.intersect(ui.clip_rect()).contains(point)
-                                }) && self
+                            } else if response.clicked() {
+                                target = Some(destination.clone());
+                                clicked_input = true;
+                            }
+                            if release
+                                .is_some_and(|point| cell.intersect(ui.clip_rect()).contains(point))
+                                && self
                                     .pending
                                     .as_ref()
                                     .is_some_and(|pending| pending.dragging)
-                                {
-                                    target = Some(destination);
-                                }
-                                inputs.insert(endpoint, anchor);
+                            {
+                                target = Some(destination);
                             }
                         }
                     }
                 }
+            }
 
-                let moving = self.pending.as_ref().and_then(|wire| wire.moving);
-                for (index, wire) in patch.wires.iter().enumerate() {
-                    if moving != Some(index)
-                        && let (Some(&(from, signal)), Some(&to)) =
-                            (outputs.get(&wire.from), inputs.get(&wire.to))
+            let moving = self.pending.as_ref().and_then(|wire| wire.moving);
+            for (index, wire) in patch.wires.iter().enumerate() {
+                if moving != Some(index)
+                    && let (Some(&(from, signal)), Some(&to)) =
+                        (outputs.get(&wire.from), inputs.get(&wire.to))
+                {
+                    wires.push(curve(from, to, ink(signal), zoom));
+                }
+            }
+            if let Some(pending) = &self.pending
+                && let (Some(&(from, signal)), Some(to)) = (outputs.get(&pending.from), pointer)
+            {
+                wires.push(curve(from, to, ink(signal), zoom));
+            }
+            painter.set(wires_layer, egui::Shape::Vec(wires));
+
+            if let Some(pending) = self.pending.as_ref()
+                && (clicked_input || pending.dragging && release.is_some())
+            {
+                let pending = self.pending.take().expect("pending wire");
+                if let Some((to, input_signal, formula)) = target {
+                    let compatible = outputs.get(&pending.from).is_some_and(|&(_, source)| {
+                        source == input_signal
+                            || source == Signal::Control && input_signal == Signal::Audio
+                            || formula && source == Signal::Audio
+                    });
+                    if !compatible {
+                        self.error = Some(format!("{} cannot connect to {to}.", pending.from));
+                    } else if patch
+                        .wires
+                        .iter()
+                        .enumerate()
+                        .any(|(index, wire)| Some(index) != pending.moving && wire.to == to)
                     {
-                        wires.push(curve(from, to, ink(signal)));
+                        self.error = Some(format!("{to} already has a wire."));
+                    } else {
+                        return Some(WireEdit::Connect { pending, to });
                     }
                 }
-                if let Some(pending) = &self.pending
-                    && let (Some(&(from, signal)), Some(to)) = (outputs.get(&pending.from), pointer)
-                {
-                    wires.push(curve(from, to, ink(signal)));
-                }
-                painter.set(wires_layer, egui::Shape::Vec(wires));
-
-                if let Some(pending) = self.pending.as_ref()
-                    && (clicked_input || pending.dragging && release.is_some())
-                {
-                    let pending = self.pending.take().expect("pending wire");
-                    if let Some((to, input_signal, formula)) = target {
-                        let compatible = outputs.get(&pending.from).is_some_and(|&(_, source)| {
-                            source == input_signal
-                                || source == Signal::Control && input_signal == Signal::Audio
-                                || formula && source == Signal::Audio
-                        });
-                        if !compatible {
-                            self.error = Some(format!("{} cannot connect to {to}.", pending.from));
-                        } else if patch
-                            .wires
-                            .iter()
-                            .enumerate()
-                            .any(|(index, wire)| Some(index) != pending.moving && wire.to == to)
-                        {
-                            self.error = Some(format!("{to} already has a wire."));
-                        } else {
-                            return Some(WireEdit::Connect { pending, to });
-                        }
-                    }
-                }
-                None
-            })
-            .inner
+            }
+            None
+        })
+        .inner
     }
 }
 
@@ -426,8 +726,8 @@ fn ink(signal: Signal) -> Color32 {
     }
 }
 
-fn curve(from: Pos2, to: Pos2, color: Color32) -> egui::Shape {
-    let bend = ((to.x - from.x).abs() * 0.45).clamp(20.0, 100.0);
+fn curve(from: Pos2, to: Pos2, color: Color32, zoom: f32) -> egui::Shape {
+    let bend = ((to.x - from.x).abs() * 0.45).clamp(20.0 * zoom, 100.0 * zoom);
     CubicBezierShape::from_points_stroke(
         [
             from,
@@ -437,7 +737,7 @@ fn curve(from: Pos2, to: Pos2, color: Color32) -> egui::Shape {
         ],
         false,
         Color32::TRANSPARENT,
-        Stroke::new(1.5, color),
+        Stroke::new(1.5 * zoom, color),
     )
     .into()
 }
@@ -471,6 +771,7 @@ mod tests {
         ctx: egui::Context,
         selection: Selection,
         app: crate::Desktop,
+        width: f32,
     }
 
     impl Headless {
@@ -493,6 +794,7 @@ mod tests {
             Self {
                 ctx,
                 app,
+                width: 900.0,
                 selection: Selection {
                     stamp,
                     device: Device {
@@ -521,7 +823,10 @@ mod tests {
             let mut commands = Vec::new();
             let output = self.ctx.run(
                 egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 800.0))),
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(self.width, 800.0),
+                    )),
                     events,
                     ..Default::default()
                 },
@@ -542,6 +847,11 @@ mod tests {
         }
 
         fn control(&mut self, label: &str) -> (accesskit::NodeId, accesskit::Node) {
+            self.find(label)
+                .unwrap_or_else(|| panic!("missing control {label:?}"))
+        }
+
+        fn find(&mut self, label: &str) -> Option<(accesskit::NodeId, accesskit::Node)> {
             self.frame(Vec::new())
                 .platform_output
                 .accesskit_update
@@ -549,7 +859,28 @@ mod tests {
                 .nodes
                 .into_iter()
                 .find(|(_, node)| node.label() == Some(label))
-                .unwrap_or_else(|| panic!("missing control {label:?}"))
+        }
+
+        fn bounds(&mut self, label: &str) -> Rect {
+            let bounds = self.control(label).1.bounds().unwrap();
+            Rect::from_min_max(
+                Pos2::new(bounds.x0 as f32, bounds.y0 as f32),
+                Pos2::new(bounds.x1 as f32, bounds.y1 as f32),
+            )
+        }
+
+        fn key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+            self.frame(
+                [true, false]
+                    .map(|pressed| egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    })
+                    .into(),
+            );
         }
 
         fn click(&mut self, label: &str) {
@@ -563,7 +894,7 @@ mod tests {
             )]);
         }
 
-        fn space(&mut self, label: &str) {
+        fn focus(&mut self, label: &str) {
             let (target, _) = self.control(label);
             self.frame(vec![egui::Event::AccessKitActionRequest(
                 accesskit::ActionRequest {
@@ -572,29 +903,20 @@ mod tests {
                     data: None,
                 },
             )]);
-            self.frame(
-                [true, false]
-                    .map(|pressed| egui::Event::Key {
-                        key: egui::Key::Space,
-                        physical_key: None,
-                        pressed,
-                        repeat: false,
-                        modifiers: egui::Modifiers::NONE,
-                    })
-                    .into(),
-            );
+        }
+
+        fn space(&mut self, label: &str) {
+            self.focus(label);
+            self.key(egui::Key::Space, egui::Modifiers::NONE);
         }
 
         fn drag(&mut self, from: &str, to: &str) {
-            let center = |node: accesskit::Node| {
-                let bounds = node.bounds().unwrap();
-                Pos2::new(
-                    ((bounds.x0 + bounds.x1) / 2.0) as f32,
-                    ((bounds.y0 + bounds.y1) / 2.0) as f32,
-                )
-            };
-            let start = center(self.control(from).1);
-            let end = center(self.control(to).1);
+            let start = self.bounds(from).center();
+            let end = self.bounds(to).center();
+            self.pointer_drag(start, end);
+        }
+
+        fn pointer_drag(&mut self, start: Pos2, end: Pos2) {
             let button = |pos, pressed| egui::Event::PointerButton {
                 pos,
                 pressed,
@@ -614,6 +936,119 @@ mod tests {
         fn graph(&self) -> serde_json::Value {
             serde_json::from_str(&self.draft().source).unwrap()
         }
+    }
+
+    #[test]
+    fn graphical_patch_zoom_and_pan_keep_ports_interactive_and_the_draft_valid() {
+        let mut ui = Headless::new(SOURCE);
+        ui.click("Validate draft");
+        let original = ui.bounds("gain.in input");
+        ui.frame(vec![
+            egui::Event::PointerMoved(original.center()),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 6.0),
+                modifiers: egui::Modifiers::CTRL,
+            },
+        ]);
+        let zoomed = ui.bounds("gain.in input");
+        assert!(zoomed.width() > original.width());
+        assert!(zoomed.center().distance(original.center()) < 1.0);
+        ui.space("Zoom in");
+        let zoomed = ui.bounds("gain.in input");
+        ui.space("Zoom out");
+        assert!(ui.bounds("gain.in input").width() < zoomed.width());
+
+        let before_pan = ui.bounds("gain.in input").center();
+        let board = ui.bounds("Patch board");
+        let background = board.left_top() + egui::vec2(25.0, 25.0);
+        let delta = egui::vec2(53.0, 19.0);
+        ui.pointer_drag(background, background + delta);
+        assert!(
+            ui.bounds("gain.in input")
+                .center()
+                .distance(before_pan + delta)
+                < 1.0
+        );
+        ui.focus("Patch board");
+        let before_arrow = ui.bounds("gain.in input").center();
+        ui.key(egui::Key::ArrowRight, egui::Modifiers::NONE);
+        let after_arrow = ui.bounds("gain.in input").center();
+        assert!(after_arrow.distance(before_arrow - egui::vec2(40.0, 0.0)) < 1.0);
+        ui.frame(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 5.0),
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(
+            ui.bounds("gain.in input")
+                .center()
+                .distance(after_arrow + egui::vec2(0.0, 5.0))
+                < 1.0
+        );
+        assert_eq!(ui.draft().source, SOURCE);
+        assert!(matches!(ui.draft().validation, Some(Ok(()))));
+        assert!(ui.control("Undo wire edit").1.is_disabled());
+        ui.drag("audio.source.out output", "gain.in input");
+        assert_eq!(ui.graph()["wires"][1]["to"], "gain.in");
+        assert!(ui.draft().validation.is_none());
+        ui.space("Undo wire edit");
+
+        ui.space("Fit patch");
+        assert!(
+            ui.bounds("gain.in input")
+                .center()
+                .distance(original.center())
+                < 1.0
+        );
+    }
+
+    #[test]
+    fn graphical_patch_search_reveals_offscreen_nodes_by_keyboard_and_click() {
+        let source = SOURCE
+            .replace(r#""sink":[440,0]"#, r#""sink":[3800,0]"#)
+            .replace(r#""gain":[220,0]"#, r#""gain":[3750,100]"#);
+        let mut ui = Headless::new(&source);
+        assert!(ui.find("sink.in input").is_none());
+
+        ui.key(egui::Key::F, egui::Modifiers::COMMAND);
+        ui.frame(vec![egui::Event::Text("  AUDIO.  ".into())]);
+        ui.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        ui.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        ui.key(egui::Key::Enter, egui::Modifiers::NONE);
+        let board = ui.bounds("Patch board");
+        assert!((ui.bounds("sink.in input").right() - board.center().x).abs() < 1.0);
+
+        ui.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(ui.find("sink · Audio out").is_none());
+        ui.frame(vec![egui::Event::Text("AUDIO IN".into())]);
+        ui.click("audio.source · Audio in");
+        let board = ui.bounds("Patch board");
+        assert!((ui.bounds("audio.source.out output").left() - board.center().x).abs() < 1.0);
+        assert!(ui.find("sink.in input").is_none());
+        assert_eq!(ui.draft().source, source);
+    }
+
+    #[test]
+    fn graphical_patch_overview_pans_to_offscreen_nodes_at_narrow_width() {
+        let source = SOURCE.replace(r#""sink":[440,0]"#, r#""sink":[3800,0]"#);
+        let mut ui = Headless::new(&source);
+        assert!(ui.find("sink.in input").is_none());
+        ui.width = 320.0;
+        let map = ui.bounds("Patch overview");
+        assert!(map.top() >= ui.bounds("Patch board").bottom());
+        let target = map.right_center() - egui::vec2(5.0, 0.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: target,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        ui.frame(vec![egui::Event::PointerMoved(target), button(true)]);
+        ui.frame(vec![button(false)]);
+        let board = ui.bounds("Patch board");
+        assert!(board.contains(ui.bounds("sink.in input").center()));
+        assert_eq!(ui.draft().source, source);
     }
 
     #[test]
@@ -727,6 +1162,12 @@ mod tests {
             json!({"from":"formula.scaled","to":"gain.in"})
         );
         ui.click("Validate draft");
+        assert!(matches!(ui.draft().validation, Some(Ok(()))));
+        ui.key(egui::Key::F, egui::Modifiers::CTRL);
+        ui.frame(vec![egui::Event::Text("wave * LEVEL".into())]);
+        ui.click("formula · Formula");
+        let board = ui.bounds("Patch board");
+        assert!((ui.bounds("formula.scaled output").left() - board.center().x).abs() < 1.0);
         assert!(matches!(ui.draft().validation, Some(Ok(()))));
     }
 

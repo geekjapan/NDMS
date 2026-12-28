@@ -11,11 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::external_midi::synthetic::OutputLog;
-use crate::{NotaEngine, NotaResult, access, change, guarded};
+use crate::{NotaEngine, NotaResult, access, change, guarded, state::Engine};
 
-use super::mpe::{self, Mpe, Performance};
 use super::parser::{ChannelMessage, Message, Parser, output_messages};
 use super::utf8;
+use ndms_midi::mpe::{self, Mpe, Performance};
 
 const SOURCES: usize = 16;
 const EVENT_CAP: usize = 1024;
@@ -138,6 +138,7 @@ pub(super) struct MidiState {
     surface: VecDeque<[i32; 5]>,
     controls: VecDeque<[i32; 4]>,
     instrument: VecDeque<(i32, u8, Performance)>,
+    input_releases: [bool; SOURCES],
     sysex: VecDeque<(i32, Vec<u8>)>,
     identity: [Option<Instant>; SOURCES],
     surface_dropped: u32,
@@ -155,14 +156,15 @@ impl Default for MidiState {
     fn default() -> Self {
         Self {
             disabled: HashSet::new(),
-            mpe: false,
+            mpe: true,
             bend_range: 48,
-            decoder: std::array::from_fn(|_| Mpe::new(false, 48)),
+            decoder: std::array::from_fn(|_| Mpe::new(true, 48)),
             claims: Default::default(),
             learn_listening: false,
             surface: VecDeque::with_capacity(EVENT_CAP),
             controls: VecDeque::with_capacity(EVENT_CAP),
             instrument: VecDeque::with_capacity(EVENT_CAP),
+            input_releases: [false; SOURCES],
             sysex: VecDeque::with_capacity(SYSEX_CAP),
             identity: Default::default(),
             surface_dropped: 0,
@@ -236,13 +238,18 @@ impl MidiState {
                     } else {
                         self.surface_dropped = self.surface_dropped.wrapping_add(1);
                     }
-                } else {
+                } else if !self.input_releases[index] {
+                    let mut overflowed = false;
                     self.decoder[index].message(channel, |event| {
-                        if self.instrument.len() == EVENT_CAP {
-                            self.instrument.pop_front();
+                        if self.instrument.len() < EVENT_CAP {
+                            self.instrument.push_back((source, ch, event));
+                        } else {
+                            overflowed = true;
                         }
-                        self.instrument.push_back((source, ch, event));
                     });
+                    if overflowed {
+                        self.invalidate_input(source);
+                    }
                 }
                 if (!claimed || self.learn_listening)
                     && self.controls.len() < EVENT_CAP
@@ -447,9 +454,27 @@ impl MidiState {
         Err(NotaResult::Unknown)
     }
 
+    fn invalidate_input(&mut self, source: i32) {
+        let index = source as usize;
+        self.input_releases[index] = true;
+        self.decoder[index] = Mpe::new(self.mpe, self.bend_range);
+        self.instrument.retain(|(origin, _, _)| *origin != source);
+    }
+
     fn apply(&mut self) -> Result<(), NotaResult> {
+        let mut previous = [false; SOURCES];
+        for port in &self.live_rows {
+            if port.source >= 0 {
+                previous[port.source as usize] = true;
+            }
+        }
         self.reopen()?;
         self.decoder = std::array::from_fn(|_| Mpe::new(self.mpe, self.bend_range));
+        for (source, connected) in previous.into_iter().enumerate() {
+            if connected {
+                self.invalidate_input(source as i32);
+            }
+        }
         Ok(())
     }
 
@@ -505,13 +530,17 @@ impl MidiState {
         Ok(())
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn pump(&mut self) {
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        use ndms_io::MidiInputPoll;
+
+        let mut disconnected = [false; SOURCES];
+        let packet_limit = EVENT_CAP / self.live.len().max(1);
         for index in 0..self.live.len() {
             let source = self.live[index].source;
-            for _ in 0..EVENT_CAP {
+            for _ in 0..packet_limit {
                 match self.live[index].device.poll() {
-                    ndms_io::MidiInputPoll::Event(event) => {
+                    MidiInputPoll::Event(event) => {
                         let (bytes, len) = wire_from_ump(event.words());
                         for byte in bytes.into_iter().take(len) {
                             if let Some(message) = self.live[index].parser.push(byte) {
@@ -519,17 +548,70 @@ impl MidiState {
                             }
                         }
                     }
-                    ndms_io::MidiInputPoll::Empty => break,
-                    ndms_io::MidiInputPoll::Overrun | ndms_io::MidiInputPoll::Disconnected => {
+                    MidiInputPoll::Empty => break,
+                    loss @ (MidiInputPoll::Overrun | MidiInputPoll::Disconnected) => {
                         self.live[index].parser = Parser::default();
-                        self.decoder[source as usize] = Mpe::new(self.mpe, self.bend_range);
-                        self.instrument.retain(|(origin, _, _)| *origin != source);
+                        disconnected[source as usize] = loss == MidiInputPoll::Disconnected;
+                        self.invalidate_input(source);
                         break;
                     }
                 }
             }
         }
+        if disconnected.into_iter().any(|lost| lost) {
+            self.live
+                .retain(|input| !disconnected[input.source as usize]);
+            self.live_rows
+                .retain(|port| port.source < 0 || !disconnected[port.source as usize]);
+            GENERATION.fetch_add(1, Relaxed);
+        }
     }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    fn pump(&mut self) {}
+}
+
+pub(crate) fn poll_input(engine: &mut Engine) -> Result<(), NotaResult> {
+    engine.audio.midi.pump();
+    drain_input_releases(engine)?;
+    // A controller can target every instrument, so cap fan-out per submission.
+    let batch_limit =
+        (ndms_engine::LIVE_MIDI_CAPACITY / (engine.track_count() as usize).max(1)).max(1);
+    while let Some((source, _, _)) = engine.audio.midi.instrument.front().copied() {
+        let midi = &mut engine.audio.midi;
+        let uid = midi
+            .live_rows
+            .iter()
+            .find(|port| port.source == source)
+            .map(|port| port.uid.clone());
+        let count = midi
+            .instrument
+            .iter()
+            .take(batch_limit)
+            .take_while(|(port, _, _)| *port == source)
+            .count();
+        let messages = midi.instrument.drain(..count).collect();
+        if let Err(error) = super::input_midi::dispatch(
+            engine,
+            source,
+            uid.as_ref().and_then(|uid| uid.to_str().ok()),
+            messages,
+        ) {
+            engine.audio.midi.invalidate_input(source);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn drain_input_releases(engine: &mut Engine) -> Result<(), NotaResult> {
+    for (source, release) in engine.audio.midi.input_releases.into_iter().enumerate() {
+        if release {
+            release_input(engine, source as i32)?;
+            engine.audio.midi.input_releases[source] = false;
+        }
+    }
+    Ok(())
 }
 
 fn identity_request(message: &[u8]) -> bool {
@@ -692,7 +774,7 @@ pub unsafe extern "C" fn nota_midi_set_input_enabled(
                 .find(|port| port.uid.as_bytes() == uid.as_bytes() && !port.removed)
                 .map(|port| port.source)
             {
-                release_test_input(engine, source)?;
+                release_input(engine, source)?;
             }
         }
         Ok(())
@@ -745,7 +827,10 @@ pub extern "C" fn nota_mpe_selftest() -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_midi_apply(handle: *mut NotaEngine) -> NotaResult {
-    change(handle, |engine| engine.audio.midi.apply())
+    change(handle, |engine| {
+        engine.audio.midi.apply()?;
+        drain_input_releases(engine)
+    })
 }
 
 fn write_events<const WIDTH: usize>(
@@ -1078,7 +1163,7 @@ pub unsafe extern "C" fn nota_midi_test_inject(
         if !fed {
             return Err(NotaResult::InvalidArg);
         }
-        super::test_midi::dispatch(engine, source, uid.to_str().ok(), messages)
+        super::input_midi::dispatch(engine, source, uid.to_str().ok(), messages)
     })
 }
 
@@ -1116,7 +1201,7 @@ pub unsafe extern "C" fn nota_midi_test_take_sent(
     })
 }
 
-fn release_test_input(engine: &mut crate::state::Engine, source: i32) -> Result<(), NotaResult> {
+fn release_input(engine: &mut crate::state::Engine, source: i32) -> Result<(), NotaResult> {
     for index in 0..engine.track_count() as usize {
         if let Some(track) = engine.track_info(index).filter(|info| info.r#type == 1) {
             crate::live_midi::release_filtered_input(engine, track.id, Some(source))?;
@@ -1142,7 +1227,7 @@ pub unsafe extern "C" fn nota_midi_test_port_remove(
             .find(|port| port.name.as_bytes() == name.as_bytes() && !port.removed)
             .map(|port| port.source)
             .ok_or(NotaResult::InvalidArg)?;
-        release_test_input(engine, source)?;
+        release_input(engine, source)?;
         if !engine.audio.midi.remove_test_port(name) {
             return Err(NotaResult::InvalidArg);
         }
@@ -1227,6 +1312,7 @@ pub extern "C" fn nota_midi_surface_selftest() -> i32 {
     guarded(1, || {
         let mut midi = MidiState::default();
         let source = midi.add_test_port("synthetic", false);
+        midi.decoder[source as usize] = Mpe::new(false, midi.bend_range);
         let cc = NotaMidiClaim {
             source,
             whole_port: 0,
@@ -1294,4 +1380,97 @@ pub extern "C" fn nota_midi_surface_selftest() -> i32 {
         }
         0
     })
+}
+
+#[test]
+fn midi_mpe_decoder_and_surface_selftests() {
+    assert_eq!(nota_mpe_selftest(), 0);
+    assert_eq!(nota_midi_surface_selftest(), 0);
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn midi_native_poll_routes_performance_and_releases_only_the_lost_port() {
+    use crate::{nota_engine_create, nota_engine_destroy, nota_engine_poll};
+    use serde_json::json;
+
+    let handle = nota_engine_create();
+    let tracks = access(handle, None, None, |engine| {
+        let mut tracks = [0; 2];
+        for (index, (uid, name)) in [(c"mpe-1", c"First"), (c"mpe-2", c"Second")]
+            .into_iter()
+            .enumerate()
+        {
+            engine.audio.midi.live_rows.push(PortRow {
+                source: index as i32,
+                uid: uid.to_owned(),
+                name: name.to_owned(),
+                output_uid: CString::default(),
+            });
+            tracks[index] = engine
+                .add_track_row(json!({
+                    "type": 1, "armed": true, "instrument": {"kind": 0},
+                    "midiInputUid": uid.to_str().unwrap(),
+                }))
+                .unwrap();
+        }
+        Some(tracks)
+    })
+    .unwrap();
+    let feed = |port, packet| {
+        access(handle, (), (), |engine| {
+            let mut parser = Parser::default();
+            let (bytes, len) = wire_from_ump(&[packet]);
+            for byte in bytes.into_iter().take(len) {
+                if let Some(message) = parser.push(byte) {
+                    engine.audio.midi.route(port, message);
+                }
+            }
+        });
+    };
+    let held = || {
+        access(handle, [false; 2], [false; 2], |engine| {
+            [
+                engine.live_midi.holds_key((tracks[0], 1, 60, -3)),
+                engine.live_midi.holds_key((tracks[1], 1, 62, -19)),
+            ]
+        })
+    };
+
+    assert_eq!(nota_midi_mpe_enabled(handle), 1);
+    assert_eq!(nota_midi_mpe_bend_range(handle), 48);
+    feed(0, 0x2091_3c7f);
+    feed(1, 0x2091_3e7f);
+    assert_eq!(held(), [false, false]);
+    assert_eq!(nota_engine_poll(handle), NotaResult::Ok);
+    assert_eq!(held(), [true, true]);
+
+    let sounding = access(handle, None, None, |engine| {
+        engine.render(&mut [[0.0; 2]; 256], None, None).unwrap();
+        let instruments = engine.instrument_readback()?;
+        Some([
+            instruments.sounding_notes(0)?[0],
+            instruments.sounding_notes(1)?[0],
+        ])
+    })
+    .unwrap();
+    assert_eq!(sounding, [1 << 60, 1 << 62]);
+
+    // Exhaust the performance queue for port 0 without allowing a lost off to hang its note.
+    for _ in 0..=EVENT_CAP {
+        feed(0, 0x20e1_7f7f);
+    }
+    assert_eq!(nota_engine_poll(handle), NotaResult::Ok);
+    assert_eq!(held(), [false, true]);
+    assert_eq!(nota_engine_poll(handle), NotaResult::Ok);
+    assert_eq!(held(), [false, true]);
+
+    feed(0, 0x2091_3c7f);
+    feed(1, 0x2081_3e00);
+    assert_eq!(nota_engine_poll(handle), NotaResult::Ok);
+    assert_eq!(held(), [true, false]);
+    nota_engine_destroy(handle);
 }

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::HashSet;
-use std::path::Path;
 
 use eframe::egui::{self, ScrollArea, Ui};
 use ndms_scripts::{
@@ -11,7 +10,7 @@ use ndms_scripts::{
 use ndms_session::{Command, ProjectSession, ScriptAsset, ScriptAssetKind, Stamp};
 use serde_json::Value;
 
-use super::{Intent, ScriptPanel, entries};
+use super::{Intent, ScriptPanel, entries, library};
 use crate::theme;
 
 mod line_diff;
@@ -36,16 +35,21 @@ pub(super) struct Draft {
     original: Option<BundleScript>,
     patch_graph: patch_graph::Editor,
     confirming_removal: bool,
+    library_twin: Option<(library::Entry, ImportedTool)>,
+    copied_from_library: bool,
+    updating_project_from_library: bool,
 }
 
 pub(super) fn has_editable_id(entry: &Value) -> bool {
-    entry["id"].as_str().is_some_and(|id| {
-        id.len() == 36
-            && id.bytes().enumerate().all(|(index, byte)| match index {
-                8 | 13 | 18 | 23 => byte == b'-',
-                _ => byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte),
-            })
-    })
+    entry["id"].as_str().is_some_and(valid_script_id)
+}
+
+pub(crate) fn valid_script_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte),
+        })
 }
 
 fn kind_label(kind: &ScriptAssetKind) -> &'static str {
@@ -73,6 +77,9 @@ impl Draft {
             original: None,
             patch_graph: patch_graph::Editor::default(),
             confirming_removal: false,
+            library_twin: None,
+            copied_from_library: false,
+            updating_project_from_library: false,
         }
     }
 
@@ -105,11 +112,17 @@ impl Draft {
             original: Some(original),
             patch_graph: patch_graph::Editor::default(),
             confirming_removal: false,
+            library_twin: None,
+            copied_from_library: false,
+            updating_project_from_library: false,
         })
     }
 
-    fn import(session: &ProjectSession, path: &Path) -> Result<Self, String> {
-        let tool = ImportedTool::open(path).map_err(|error| error.to_string())?;
+    fn imported(
+        session: &ProjectSession,
+        tool: &ImportedTool,
+        library: Option<&library::Library>,
+    ) -> Self {
         let items = entries(session.document());
         let mut draft = Self::new();
         let asset = &mut draft.asset;
@@ -118,7 +131,9 @@ impl Draft {
             BundleScriptKind::ToolPatch => ScriptAssetKind::ToolPatch,
         };
         let id = tool.id().to_ascii_lowercase();
-        if !script_slot_occupied(session.document(), &id, &asset.kind) {
+        if !script_slot_occupied(session.document(), &id, &asset.kind, tool.source(), None)
+            && !library.is_some_and(|items| items.contains_id(&id))
+        {
             asset.id = id;
         }
         let mut base = tool.name().trim_end().to_owned();
@@ -126,6 +141,11 @@ impl Draft {
         let names: HashSet<_> = items
             .iter()
             .filter_map(|entry| entry["name"].as_str())
+            .chain(
+                library
+                    .into_iter()
+                    .flat_map(|items| items.listed().map(|(_, name)| name)),
+            )
             .map(str::to_lowercase)
             .collect();
         for number in 2..=names.len() + 1 {
@@ -142,10 +162,10 @@ impl Draft {
         asset.version = tool.version();
         asset.author = Some(tool.author().to_owned());
         asset.description = Some(tool.description().to_owned());
-        Ok(draft)
+        draft
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui) -> Option<Intent> {
+    pub(super) fn show(&mut self, ui: &mut Ui, library_available: bool) -> Option<Intent> {
         let mut intent = None;
         let is_existing = self.original.is_some();
         let mcp_review = self.mcp_review.as_ref();
@@ -243,6 +263,9 @@ impl Draft {
                 self.confirming_removal = true;
             }
         });
+        if mcp_review.is_none() && !self.updating_project_from_library {
+            self.show_sharing(ui, library_available, &mut intent);
+        }
         if self.confirming_removal {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Remove this script from the project?");
@@ -257,6 +280,103 @@ impl Draft {
         intent
     }
 
+    fn show_sharing(&self, ui: &mut Ui, library_available: bool, intent: &mut Option<Intent>) {
+        ui.horizontal_wrapped(|ui| {
+            if library_available {
+                let (label, action) = if self.library_twin.is_some() || self.copied_from_library {
+                    ("Save copy to library", Intent::SaveLibraryCopy)
+                } else {
+                    ("Save to library", Intent::SaveLibrary)
+                };
+                if ui.add(theme::quiet_button(label)).clicked() {
+                    *intent = Some(action);
+                }
+            }
+            if ui.add(theme::quiet_button("Export .notatool…")).clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_title("Export a Nota tool")
+                    .set_file_name(format!("{}.notatool", self.asset.id))
+                    .add_filter("Nota tool", &["notatool"])
+                    .save_file()
+            {
+                *intent = Some(Intent::ExportTool(path));
+            }
+        });
+        if let Some((_, tool)) = &self.library_twin
+            && self.asset.source != tool.source()
+        {
+            ui.collapsing("Changes between library and editor", |ui| {
+                line_diff::show(ui, tool.source(), &self.asset.source);
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(theme::quiet_button("Update library")).clicked() {
+                    *intent = Some(Intent::UpdateLibrary);
+                }
+                if self.original.is_some()
+                    && ui
+                        .add(theme::quiet_button("Review library version for project"))
+                        .clicked()
+                {
+                    *intent = Some(Intent::UseLibraryVersion);
+                }
+            });
+        }
+    }
+
+    fn copy_library_into_project(
+        &mut self,
+        session: &ProjectSession,
+        library: &library::Library,
+    ) -> Result<(), String> {
+        let original = self
+            .original
+            .as_ref()
+            .ok_or("Open a project script first.")?;
+        if self.asset
+            != Self::open(
+                session,
+                original
+                    .project_index()
+                    .ok_or("Open a project script first.")?,
+            )?
+            .asset
+        {
+            return Err(
+                "Save or discard editor changes before choosing the library version.".into(),
+            );
+        }
+        let (entry, _) = self
+            .library_twin
+            .as_ref()
+            .ok_or("There is no library version.")?;
+        let tool = library.recheck(entry)?;
+        let asset = &mut self.asset;
+        let version = next_version(asset.version, tool.version())?;
+        let kind = match tool.kind() {
+            BundleScriptKind::JavaScript if asset.kind == ScriptAssetKind::Tool => {
+                ScriptAssetKind::Tool
+            }
+            BundleScriptKind::JavaScript => ScriptAssetKind::Script,
+            BundleScriptKind::ToolPatch => ScriptAssetKind::ToolPatch,
+        };
+        if script_slot_occupied(
+            session.document(),
+            &asset.id,
+            &kind,
+            tool.source(),
+            Some(original),
+        ) {
+            return Err("Another source already occupies the destination script file.".into());
+        }
+        asset.kind = kind;
+        asset.version = version;
+        asset.source = tool.source().to_owned();
+        self.patch_graph = patch_graph::Editor::default();
+        self.confirming_removal = false;
+        self.updating_project_from_library = true;
+        Ok(())
+    }
+
     fn command(&self, session: &ProjectSession, remove: bool) -> Result<Command, String> {
         if let Some(review) = &self.mcp_review {
             if remove {
@@ -267,7 +387,12 @@ impl Draft {
             }
         }
         if let Some(original) = &self.original {
-            let current = review_session_script(session, original.index());
+            let current = review_session_script(
+                session,
+                original
+                    .project_index()
+                    .ok_or("Open a project script first.")?,
+            );
             if !current.is_ok_and(|bundle| bundle == *original) {
                 return Err(
                     "The original script changed. Reopen it before replacing or removing it."
@@ -283,9 +408,13 @@ impl Draft {
                 id: self.asset.id.clone(),
             });
         }
-        if self.original.is_none()
-            && script_slot_occupied(session.document(), &self.asset.id, &self.asset.kind)
-        {
+        if script_slot_occupied(
+            session.document(),
+            &self.asset.id,
+            &self.asset.kind,
+            &self.asset.source,
+            self.original.as_ref(),
+        ) {
             return Err("This script ID is already in use. Close and reopen this draft.".into());
         }
         if self.asset.kind == ScriptAssetKind::ToolPatch
@@ -300,26 +429,62 @@ impl Draft {
     }
 }
 
+fn next_version(first: u32, second: u32) -> Result<u32, String> {
+    first
+        .max(second)
+        .checked_add(1)
+        .filter(|version| *version <= i32::MAX as u32)
+        .ok_or_else(|| "The script version cannot be increased.".into())
+}
+
 fn script_slot_occupied(
     document: &ndms_project::ProjectDocument,
     id: &str,
     kind: &ScriptAssetKind,
+    source: &str,
+    original: Option<&BundleScript>,
 ) -> bool {
     let extension = match kind {
         ScriptAssetKind::Script | ScriptAssetKind::Tool => "js",
         ScriptAssetKind::ToolPatch => "patch.json",
     };
     let reference = format!("scripting/{id}.{extension}");
-    entries(document).iter().any(|entry| {
-        entry["id"]
-            .as_str()
-            .is_some_and(|value| value.eq_ignore_ascii_case(id))
+    if original.is_some_and(|existing| existing.reference() == reference) {
+        return false;
+    }
+    if entries(document).iter().any(|entry| {
+        original.is_none()
+            && entry["id"]
+                .as_str()
+                .is_some_and(|value| value.eq_ignore_ascii_case(id))
             || entry["file"]
                 .as_str()
                 .is_some_and(|value| value.eq_ignore_ascii_case(&reference))
     }) || document.staged_script_sidecar(&reference).is_some()
-        || (document.root().is_absolute()
-            && document.root().join(reference).symlink_metadata().is_ok())
+    {
+        return true;
+    }
+    if !document.root().is_absolute() {
+        return false;
+    }
+    match document.root().join(reference).symlink_metadata() {
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        Ok(_) if original.is_some() => {
+            let kind = if *kind == ScriptAssetKind::ToolPatch {
+                BundleScriptKind::ToolPatch
+            } else {
+                BundleScriptKind::JavaScript
+            };
+            !ImportedTool::matches_library_source(
+                &document.root().join("scripting"),
+                id,
+                kind,
+                source,
+            )
+            .unwrap_or(false)
+        }
+        Ok(_) => true,
+    }
 }
 
 fn optional_text(ui: &mut Ui, label: &str, value: &mut Option<String>) {
@@ -517,20 +682,99 @@ impl ScriptPanel {
         }
         match intent {
             Intent::New | Intent::Edit(_) => {
-                let draft = match intent {
+                let mut draft = match intent {
                     Intent::Edit(index) => Draft::open(session, index)?,
                     _ => Draft::new(),
                 };
+                if draft.original.is_some() && self.library.available() {
+                    match self.library.find(&draft.asset.id) {
+                        Ok(twin) => draft.library_twin = twin,
+                        Err(error) => self.feedback = Some(Err(error)),
+                    }
+                }
                 self.open_draft(draft, false);
             }
             Intent::Import(path) => {
                 if self.draft.is_some() {
                     return Err("Close the active editor before importing a tool.".into());
                 }
-                let draft = Draft::import(session, &path)?;
+                let tool = ImportedTool::open(&path).map_err(|error| error.to_string())?;
+                if self.library.available() {
+                    self.library.refresh()?;
+                    let draft = Draft::imported(session, &tool, Some(&self.library));
+                    self.library.write(&draft.asset, None)?;
+                    self.library.refresh()?;
+                    self.authoring_notice =
+                        Some("Imported into the library. Review and approve before running.");
+                } else {
+                    self.revoke_review();
+                    self.review = None;
+                    self.open_draft(Draft::imported(session, &tool, None), false);
+                }
+            }
+            Intent::RefreshLibrary => self.library.refresh()?,
+            Intent::CloseLibrary => self.library.close(),
+            Intent::OpenLibrary(entry) => {
+                if self.draft.is_some() {
+                    return Err("Close the active editor before opening a library copy.".into());
+                }
+                let tool = self.library.recheck(&entry)?;
+                let mut draft = Draft::imported(session, &tool, None);
+                draft.copied_from_library = true;
+                if draft.asset.id.eq_ignore_ascii_case(tool.id()) {
+                    draft.library_twin = Some((entry, tool));
+                }
                 self.revoke_review();
                 self.review = None;
                 self.open_draft(draft, false);
+            }
+            Intent::SaveLibrary
+            | Intent::SaveLibraryCopy
+            | Intent::UpdateLibrary
+            | Intent::ExportTool(_) => {
+                let draft = self.draft.as_mut().ok_or("Open a script editor first.")?;
+                if draft.mcp_review.is_some() || draft.updating_project_from_library {
+                    return Err("Finish reviewing this draft before sharing it.".into());
+                }
+                let Command::PutScript { mut asset } = draft.command(session, false)? else {
+                    unreachable!("sharing uses a saved script asset")
+                };
+                match intent {
+                    Intent::ExportTool(path) => {
+                        library::export(&path, &asset)?;
+                        self.authoring_notice = Some("Exported .notatool.");
+                    }
+                    Intent::SaveLibraryCopy => {
+                        asset.id = new_script_id();
+                        self.library.write(&asset, None)?;
+                        self.authoring_notice =
+                            Some("Saved a separate copy to the script library.");
+                    }
+                    Intent::SaveLibrary | Intent::UpdateLibrary => {
+                        let expected = if matches!(intent, Intent::UpdateLibrary) {
+                            let (entry, tool) = draft
+                                .library_twin
+                                .as_ref()
+                                .ok_or("There is no library version.")?;
+                            asset.version = next_version(asset.version, tool.version())?;
+                            Some(entry)
+                        } else {
+                            None
+                        };
+                        self.library.write(&asset, expected)?;
+                        draft.library_twin = self.library.find(&asset.id)?;
+                        self.authoring_notice = Some("Saved to the script library.");
+                    }
+                    _ => unreachable!(),
+                }
+                self.library.close();
+            }
+            Intent::UseLibraryVersion => {
+                let draft = self.draft.as_mut().ok_or("Open a script editor first.")?;
+                draft.command(session, false)?;
+                draft.copy_library_into_project(session, &self.library)?;
+                self.authoring_notice =
+                    Some("Review this library version, then save it to the project.");
             }
             Intent::ReviewMcpDraft => {
                 if self.draft.is_some() {
@@ -549,11 +793,15 @@ impl ScriptPanel {
             Intent::DiscardDraft => self.draft = None,
             Intent::SaveDraft | Intent::RemoveDraft => {
                 let remove = matches!(intent, Intent::RemoveDraft);
-                let command = self
-                    .draft
-                    .as_ref()
-                    .ok_or("Open a script editor first.")?
-                    .command(session, remove)?;
+                let draft = self.draft.as_ref().ok_or("Open a script editor first.")?;
+                if draft.updating_project_from_library {
+                    let (entry, _) = draft
+                        .library_twin
+                        .as_ref()
+                        .ok_or("There is no library version.")?;
+                    self.library.recheck(entry)?;
+                }
+                let command = draft.command(session, remove)?;
                 session
                     .apply(session.stamp(), &[command])
                     .map_err(|error| error.to_string())?;
@@ -968,11 +1216,11 @@ mod tests {
         assert!(dispatch(&mut panel, &mut session, Intent::RemoveDraft));
         scripts.sync(&mut server, &mut panel, &session).unwrap();
         assert_eq!(names(), ["user_write_tempo"]);
-        assert_eq!(panel.kept[0].bundle.index(), 0);
+        assert_eq!(panel.kept[0].bundle.project_index(), Some(0));
         session.undo(session.stamp()).unwrap();
         scripts.sync(&mut server, &mut panel, &session).unwrap();
         let writer = panel.kept[0].clone();
-        assert_eq!(writer.bundle.index(), 1);
+        assert_eq!(writer.bundle.project_index(), Some(1));
         // An owner edit can arrive after a remote Redo and before the next catalogue sync.
         session.redo(session.stamp()).unwrap();
         dispatch(&mut panel, &mut session, Intent::Edit(0));

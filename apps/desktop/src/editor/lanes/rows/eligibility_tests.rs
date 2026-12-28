@@ -277,3 +277,100 @@ fn unrecognized_effect_state_keeps_automation_editing_unavailable() {
         );
     }
 }
+
+#[test]
+fn automation_picker_moves_marked_parameters_first_and_keeps_target_identity() {
+    use egui::{Context, Event, RawInput, accesskit};
+
+    let mut session = session(json!({
+        "type":0, "devices":[{"builtinKind":19},{"builtinKind":19}],
+        "automation":[
+            {"target":2,"deviceIndex":0,"paramIndex":16,"points":[{"beat":1,"value":0.5}]},
+            {"target":0,"points":[{"beat":1,"value":0.4}]},
+            {"target":1,"points":[]}
+        ],
+    }));
+    let song = song(&session);
+    let track = song.tracks.first();
+    let owner = Owner::new(&session, track);
+    let mut lanes = ArrangementLanes::default();
+    lanes.begin(&session);
+    lanes
+        .rows
+        .entry(owner.id())
+        .or_default()
+        .select(&owner, VOLUME);
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut frame = |events| {
+        ctx.run(
+            RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500., 360.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    lanes.picker(ui, &session, track, 96., LaneKind::Parameter);
+                });
+            },
+        )
+        .platform_output
+        .accesskit_update
+        .unwrap()
+    };
+    let click = |target| {
+        Event::AccessKitActionRequest(accesskit::ActionRequest {
+            action: accesskit::Action::Click,
+            target,
+            data: None,
+        })
+    };
+    let first = frame(vec![]);
+    let button = first
+        .nodes
+        .iter()
+        .find(|(_, node)| node.role() == accesskit::Role::ComboBox)
+        .unwrap()
+        .0;
+    let pop = frame(vec![click(button)]);
+    let option = |label| {
+        pop.nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label))
+            .unwrap()
+    };
+    let (automated, row) = option("Audio FX 1 · Pattern Target, automated");
+    let volume_items: Vec<_> = pop
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.label() == Some("Volume, automated"))
+        .collect();
+    assert_eq!(volume_items.len(), 2);
+    assert_ne!(volume_items[0].0, volume_items[1].0);
+    let (_, pan) = option("Pan");
+    assert!(row.bounds().unwrap().y0 < pan.bounds().unwrap().y0);
+
+    let _ = frame(vec![click(*automated)]);
+    let row = lanes.rows.get_mut(&owner.id()).unwrap();
+    let selected = row.parameter(&owner);
+    let resolved = row.resolve(&owner, selected).unwrap();
+    let track_id = owner.id().unwrap();
+    let device = session.device_id(track_id, DeviceKind::Audio, 0).unwrap();
+    assert_eq!(
+        resolved.lane.target,
+        AutomationTarget::Device { device, param: 16 }
+    );
+    session
+        .apply(session.stamp(), &[Command::MoveDevice { device, index: 1 }])
+        .unwrap();
+    lanes.begin(&session);
+    let owner = Owner::new(&session, track);
+    let row = lanes.rows.get_mut(&owner.id()).unwrap();
+    let selected = row.parameter(&owner);
+    assert_eq!(selected, Address(2, 1, 16));
+    assert_eq!(
+        row.resolve(&owner, selected).unwrap().lane.target,
+        AutomationTarget::Device { device, param: 16 }
+    );
+}

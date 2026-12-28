@@ -134,6 +134,12 @@ impl Draft {
     }
 }
 
+impl MeterTrack {
+    pub(super) fn height(&self) -> f32 {
+        if self.visible { HEIGHT } else { 0.0 }
+    }
+}
+
 impl Arrangement {
     pub(crate) fn show_meter_track(&mut self, visible: bool, language: Language) {
         self.meter_track.visible = visible;

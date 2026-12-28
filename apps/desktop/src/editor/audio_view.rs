@@ -3,14 +3,14 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use eframe::egui::{
-    Color32, Context, CursorIcon, Event, Id, Key, Mesh, Modifiers, Painter, PointerButton, Pos2,
-    Rect, Response, Shape, Stroke, Vec2, ViewportId, pos2, vec2,
+    Color32, Context, CursorIcon, Event, FontId, Id, Key, Mesh, Modifiers, Painter, PointerButton,
+    Pos2, Rect, Response, Shape, Stroke, Vec2, ViewportId, pos2, vec2,
 };
 use ndms_session::{ClipAdsr, ClipId, Stamp};
 use serde_json::Value;
 
 use crate::song::Waveform;
-use crate::theme::{AMBER, WaveformStyle, color};
+use crate::theme::{AMBER, WELL, WaveformStyle, color};
 
 pub(crate) fn waveform(
     painter: &Painter,
@@ -117,6 +117,29 @@ pub(crate) fn waveform(
     if !rms_mesh.is_empty() {
         painter.add(rms_mesh);
     }
+}
+
+pub(crate) fn waveform_with_envelope(
+    painter: &Painter,
+    area: Rect,
+    wave: &Waveform,
+    (style, ink): (WaveformStyle, Color32),
+    shaped: bool,
+    source_at: impl Fn(f32) -> f64,
+    level_at: impl Fn(f32) -> f32,
+) {
+    if shaped {
+        waveform(
+            painter,
+            area,
+            wave,
+            style,
+            ink.linear_multiply(0.22),
+            &source_at,
+            |_| 1.0,
+        );
+    }
+    waveform(painter, area, wave, style, ink, source_at, level_at);
 }
 
 fn append_strip(mesh: &mut Mesh, x: f32, [top, bottom]: [f32; 2], ink: Color32, pitch: f32) {
@@ -397,6 +420,7 @@ impl AdsrFrame {
         edit: &AdsrInteraction,
         handles: bool,
         ink: Color32,
+        bpm: f64,
     ) {
         let a = self.fit(edit.preview);
         if self.length <= 0.0 || self.rect.width() < 12.0 || self.rect.height() <= 0.0 {
@@ -426,17 +450,22 @@ impl AdsrFrame {
                     )
                 })
                 .collect();
-            if let Some(Handle::Bend(stage)) = edit.hot {
+            let accent = if let Some(Handle::Bend(stage)) = edit.hot {
                 let (from, to) = stage.span(a, self.length);
                 let stage_points = beats
                     .iter()
                     .zip(&points)
                     .filter_map(|(beat, point)| (from..=to).contains(beat).then_some(*point))
                     .collect();
-                painter.add(Shape::line(stage_points, Stroke::new(2.6, color(AMBER))));
-            }
+                Some(stage_points)
+            } else {
+                None
+            };
             points.push(pos2(self.x(self.length), self.rect.bottom()));
             painter.add(Shape::line(points, Stroke::new(1.2, ink)));
+            if let Some(points) = accent {
+                painter.add(Shape::line(points, Stroke::new(2.6, color(AMBER))));
+            }
         }
         if handles || edit.owns_pointer {
             let [attack, decay, release] = self.points(a);
@@ -460,6 +489,37 @@ impl AdsrFrame {
                 0.0,
                 ink_for(Handle::Attack),
             );
+        }
+        if let Some(handle) = edit.held {
+            let text = handle.readout(a, bpm);
+            let clip = painter.clip_rect().intersect(self.rect);
+            let label = painter.layout_no_wrap(text, FontId::monospace(10.0), color(AMBER));
+            let size = label.size() + vec2(8.0, 4.0);
+            if size.x <= clip.width() && size.y <= clip.height() {
+                let origin = pos2(clip.left() + 2.0, clip.top() + 2.0).min(clip.max - size);
+                painter.rect_filled(Rect::from_min_size(origin, size), 3.0, color(WELL));
+                painter.galley(origin + vec2(4.0, 2.0), label, color(AMBER));
+            }
+        }
+    }
+}
+
+impl Handle {
+    fn readout(self, mut adsr: ClipAdsr, bpm: f64) -> String {
+        let ms = |beats: f64| beats * 60_000.0 / bpm.max(1.0);
+        match self {
+            Self::Attack => format!("Attack {:.1} ms", ms(adsr.attack)),
+            Self::DecaySustain => {
+                let sustain = if adsr.sustain <= 0.0011 {
+                    "−∞ dB".to_owned()
+                } else {
+                    format!("{:.1} dB", 20.0 * adsr.sustain.log10())
+                };
+                format!("Decay {:.1} ms · Sustain {sustain}", ms(adsr.decay))
+            }
+            Self::Release => format!("Release {:.1} ms", ms(adsr.release)),
+            Self::Bend(stage) => format!("{stage:?} curve {:+.2}", stage.curve(&mut adsr)),
+            Self::Shared => String::new(),
         }
     }
 }
@@ -550,11 +610,16 @@ pub(crate) struct AdsrInteraction {
     pub(crate) commit: Option<ClipAdsr>,
     pub(crate) owns_pointer: bool,
     hot: Option<Handle>,
+    held: Option<Handle>,
 }
 
 impl AdsrInteraction {
-    pub(crate) fn hovered(&self) -> bool {
-        self.hot.is_some()
+    pub(crate) fn cursor(&self) -> Option<CursorIcon> {
+        Some(match self.hot? {
+            Handle::Bend(_) => CursorIcon::ResizeVertical,
+            _ if self.held.is_some() => CursorIcon::Grabbing,
+            _ => CursorIcon::Grab,
+        })
     }
 
     pub(crate) fn idle(adsr: ClipAdsr) -> Self {
@@ -563,6 +628,7 @@ impl AdsrInteraction {
             commit: None,
             owns_pointer: false,
             hot: None,
+            held: None,
         }
     }
 }
@@ -668,6 +734,9 @@ pub(crate) fn adsr_interaction(
                 };
             }
             result.hot = Some(held.handle);
+            if !released && held.handle != Handle::Shared {
+                result.held = Some(held.handle);
+            }
             if delta != Vec2::ZERO && (!matches!(held.handle, Handle::Bend(_)) || delta.y != 0.0) {
                 result.preview = frame.move_handle(held.handle, a, delta);
             }
@@ -678,8 +747,12 @@ pub(crate) fn adsr_interaction(
             *drag = None;
         }
     }
-    if result.hot.is_some() {
-        response.clone().on_hover_cursor(CursorIcon::Grab);
+    if let Some(cursor) = result.cursor() {
+        if result.held.is_some() {
+            response.ctx.set_cursor_icon(cursor);
+        } else {
+            response.clone().on_hover_cursor(cursor);
+        }
         result.owns_pointer |= response.clicked_by(PointerButton::Primary);
     }
     result

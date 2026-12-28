@@ -8,7 +8,7 @@ use ndms_session::{Command, DeviceId, LaunchSource, ProjectSession, TrackId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{gamepad::PadControl, hosted};
+use super::{gamepad::PadControl, hosted, tool_learn};
 
 pub(super) mod device;
 
@@ -141,6 +141,7 @@ pub(super) enum Parameter {
     Device,
     Cue,
     CueLevel,
+    Tool,
 }
 
 impl Parameter {
@@ -155,6 +156,7 @@ impl Parameter {
             Self::Device => "Device parameter",
             Self::Cue => "Cue",
             Self::CueLevel => "Cue level",
+            Self::Tool => "Run tool",
         }
     }
 
@@ -169,7 +171,7 @@ impl Parameter {
             Self::Mute => u8::from(track["mute"].as_bool().unwrap_or(false)).into(),
             Self::Solo => u8::from(track["solo"].as_bool().unwrap_or(false)).into(),
             Self::Cue => u8::from(track["cue"] == true).into(),
-            Self::Device | Self::CueLevel => return None,
+            Self::Device | Self::CueLevel | Self::Tool => return None,
         };
         Some(value.clamp(0.0, 1.0))
     }
@@ -196,7 +198,7 @@ impl Parameter {
                 track,
                 value: value >= 0.5,
             },
-            Self::Device | Self::CueLevel => return None,
+            Self::Device | Self::CueLevel | Self::Tool => return None,
         })
     }
 }
@@ -209,6 +211,7 @@ pub(super) enum LearnTarget {
     Hosted(device::Target, String),
     CueLevel,
     Session(super::session_launch::Learn),
+    Tool(tool_learn::Pick),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -273,6 +276,12 @@ impl TrackLocation {
 enum Scope {
     Selected,
     CueLevel {
+        project: Option<String>,
+        #[serde(skip)]
+        generation: Option<u64>,
+    },
+    Tool {
+        id: String,
         project: Option<String>,
         #[serde(skip)]
         generation: Option<u64>,
@@ -455,6 +464,11 @@ impl Binding {
             Scope::CueLevel {
                 project,
                 generation,
+            }
+            | Scope::Tool {
+                project,
+                generation,
+                ..
             } => session.is_some_and(|session| {
                 *generation == Some(session.stamp().generation)
                     || project_path(session).is_some_and(|path| project.as_deref() == Some(path))
@@ -478,6 +492,7 @@ impl Binding {
                 persistence: DevicePersistence::NeedsSave | DevicePersistence::Unresolved,
                 ..
             } | Scope::CueLevel { project: None, .. }
+                | Scope::Tool { project: None, .. }
         )
     }
 
@@ -485,7 +500,7 @@ impl Binding {
         match self.scope {
             Scope::Selected => selected,
             Scope::Fixed { id, .. } => id,
-            Scope::Device { .. } | Scope::CueLevel { .. } => None,
+            Scope::Device { .. } | Scope::CueLevel { .. } | Scope::Tool { .. } => None,
         }
     }
 
@@ -493,6 +508,11 @@ impl Binding {
         let track = match &self.scope {
             Scope::Selected => "Selected track".into(),
             Scope::CueLevel { .. } => return self.parameter.label().into(),
+            Scope::Tool { id, .. } => {
+                return session
+                    .and_then(|session| crate::scripting::midi_tool_label(session, id))
+                    .map_or_else(|| "Missing tool".into(), |name| format!("Run {name}"));
+            }
             Scope::Fixed { id, location } => id
                 .and_then(|id| session.and_then(|session| track_name(session, id)))
                 .map(str::to_owned)
@@ -607,6 +627,7 @@ impl Preferences {
                 && match binding.parameter {
                     Parameter::Device => matches!(binding.scope, Scope::Device { .. }),
                     Parameter::CueLevel => matches!(binding.scope, Scope::CueLevel { .. }),
+                    Parameter::Tool => matches!(&binding.scope, Scope::Tool { id, .. } if crate::scripting::valid_script_id(id)),
                     Parameter::Cue => matches!(binding.scope, Scope::Fixed { .. }),
                     _ => matches!(binding.scope, Scope::Selected | Scope::Fixed { .. }),
                 }
@@ -640,6 +661,11 @@ impl Preferences {
                 Scope::CueLevel {
                     project,
                     generation,
+                }
+                | Scope::Tool {
+                    project,
+                    generation,
+                    ..
                 } => {
                     if changed_project {
                         *generation = session
@@ -752,6 +778,21 @@ impl Preferences {
         let (parameter, scope) = match target {
             LearnTarget::Session(_) => return Err("Select a launch button in the Session grid."),
             LearnTarget::Selected(parameter) => (parameter, Scope::Selected),
+            LearnTarget::Tool(pick) => {
+                if pick.stamp != session.stamp()
+                    || crate::scripting::midi_tool_label(session, &pick.id).is_none()
+                {
+                    return Err("The tool is no longer available for MIDI Learn.");
+                }
+                (
+                    Parameter::Tool,
+                    Scope::Tool {
+                        id: pick.id,
+                        project: project_path(session).map(str::to_owned),
+                        generation: Some(session.stamp().generation),
+                    },
+                )
+            }
             LearnTarget::CueLevel => (
                 Parameter::CueLevel,
                 Scope::CueLevel {
@@ -808,6 +849,7 @@ impl Preferences {
                             (Scope::Selected, Scope::Selected)
                             | (Scope::CueLevel { .. }, Scope::CueLevel { .. }) => true,
                             (Scope::Fixed { id: a, .. }, Scope::Fixed { id: b, .. }) => a == b,
+                            (Scope::Tool { id: a, .. }, Scope::Tool { id: b, .. }) => a == b,
                             (Scope::Device { target: a, .. }, Scope::Device { target: b, .. }) => {
                                 a == b
                             }
@@ -887,7 +929,7 @@ impl Preferences {
     }
 
     fn route<'a>(
-        &self,
+        &'a self,
         port: &Port,
         control: Control,
         session: &ProjectSession,
@@ -951,6 +993,7 @@ impl Preferences {
                     Destination::CueLevel => cue_level(session),
                     Destination::Hosted(_, parameter) => hosted?.normalized(parameter)?,
                     Destination::Device(target) => target.parameter(session)?.normalized(),
+                    Destination::Tool(_) => return None,
                 };
                 let value = range.unapply(normalized);
                 Some((control, Signal { control, value }.feedback_value()))
@@ -981,6 +1024,7 @@ impl Preferences {
             session,
             ValueChange {
                 normalized: signal.value,
+                source: signal.control.launch_source(),
                 edges: Some((was_pressed, signal.pressed())),
                 write_continuous: signal.learnable(),
             },
@@ -992,6 +1036,7 @@ impl Preferences {
 #[derive(Clone, Copy)]
 pub(super) struct ValueChange {
     pub normalized: f64,
+    pub source: LaunchSource,
     pub edges: Option<(bool, bool)>,
     pub write_continuous: bool,
 }
@@ -1010,7 +1055,7 @@ impl Binding {
     }
 
     fn destination<'a>(
-        &self,
+        &'a self,
         session: &ProjectSession,
         selected: Option<TrackId>,
         hosted: Option<&hosted::Surface<'a>>,
@@ -1029,6 +1074,7 @@ impl Binding {
                 }
             }
             Scope::CueLevel { .. } => Some(Destination::CueLevel),
+            Scope::Tool { id, .. } => Some(Destination::Tool(id)),
             _ => Some(Destination::Track(self.track(selected)?, self.parameter)),
         }
     }
@@ -1065,6 +1111,23 @@ fn apply(
                 );
             }
         }
+        Destination::Tool(id) => {
+            let button = match change.source {
+                LaunchSource::Note { .. } => true,
+                LaunchSource::Gamepad(id) => ndms_io::gamepad::BUTTON_IDS.contains(&id),
+                _ => false,
+            };
+            if (button && change.edges == Some((false, true)))
+                || (!button && change.write_continuous)
+            {
+                edits.tools.push(tool_learn::Trigger {
+                    stamp: session.stamp(),
+                    id: id.to_owned(),
+                    source: change.source,
+                    value: (!button).then_some(value),
+                });
+            }
+        }
         Destination::CueLevel => {
             if change.write_continuous {
                 edits.cue_level = Some((cue_level(session), value));
@@ -1098,6 +1161,7 @@ enum Destination<'a> {
     CueLevel,
     Device(device::Target),
     Hosted(hosted::Address, &'a ndms_plugins::ParameterInfo),
+    Tool(&'a str),
 }
 
 pub(super) fn current(
@@ -1126,6 +1190,7 @@ pub(super) struct Edits {
     devices: BTreeMap<(DeviceId, usize), (f64, f64)>,
     pub hosted: BTreeMap<(DeviceId, u32), hosted::Edit>,
     pub launches: Vec<super::session_launch::Edge>,
+    pub tools: Vec<tool_learn::Trigger>,
     pub launch_mappings: Vec<Command>,
 }
 

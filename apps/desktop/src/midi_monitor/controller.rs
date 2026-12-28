@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use eframe::egui::{self, Context, RichText, Ui};
 use ndms_io::{
-    MidiEvent, MidiInput, MidiInputPoll, MidiInventory, MidiOutput, MidiPortInfo,
-    midi_host_delta_frames, midi_host_time,
+    MidiEvent, MidiInputPoll, MidiInventory, MidiOutput, MidiPortInfo, midi_host_delta_frames,
+    midi_host_time,
 };
 use ndms_session::{Command, LaunchMapping, LaunchTarget, ProjectSession, Stamp, TrackId};
 
@@ -15,7 +15,8 @@ use super::mapping::{
     Control, Edits, Kind, LearnTarget, Parameter, Port, Preferences, Signal, device, track_name,
 };
 use super::profiles::{Catalog, Runtime};
-use super::{GamepadActivity, gamepad, hosted, session_launch};
+use super::{GamepadActivity, gamepad, hosted, session_launch, tool_learn};
+use crate::midi_inputs::Subscription;
 use crate::theme::*;
 
 const STORAGE_KEY: &str = "midi-controller-mappings";
@@ -28,7 +29,7 @@ pub(super) struct Controller {
     pub(super) listening_paused: bool,
     pub(super) learn_armed: bool,
     pub(super) activity: BTreeMap<Control, (u8, i32, u64)>,
-    input: Option<MidiInput>,
+    input: Option<Subscription>,
     feedback: Option<Feedback>,
     recent_feedback: SentFeedback,
     project_stamp: Option<Stamp>,
@@ -147,7 +148,7 @@ impl Controller {
                 .clicked()
                 && let Some(port) = &self.preferences.source
             {
-                match MidiInput::open(port.id) {
+                match Subscription::open(port.id) {
                     Ok(input) => {
                         self.input = Some(input);
                         self.cutoff = midi_host_time();
@@ -498,7 +499,7 @@ impl Controller {
         &mut self,
         poll: &ndms_io::gamepad::Poll,
         routing: gamepad::Routing<'_>,
-        recording: Option<LaunchTarget>,
+        recording: &[LaunchTarget],
     ) -> (GamepadActivity, Edits) {
         self.sync_project(routing.session);
         let mut activity = GamepadActivity::default();
@@ -520,6 +521,14 @@ impl Controller {
             &mut activity,
         );
         (activity, edits)
+    }
+
+    pub(super) fn drop_stale_tool_learn(&mut self, ctx: &Context) {
+        if let Some(LearnTarget::Tool(pick)) = &self.pending
+            && tool_learn::active(ctx).as_ref() != Some(pick)
+        {
+            self.pending = None;
+        }
     }
 
     fn disconnect(&mut self) {
@@ -613,15 +622,29 @@ impl Controller {
         enabled: bool,
         (surface, intent): (Option<&hosted::Surface<'_>>, Option<hosted::Intent>),
         incoming: &mut impl FnMut(bool, u8, u8, u8),
-        launch_input: Option<Option<LaunchTarget>>,
-    ) -> (Vec<Command>, Vec<hosted::Edit>, Vec<session_launch::Edge>) {
+        launch_input: Option<&[LaunchTarget]>,
+    ) -> (
+        Vec<Command>,
+        Vec<hosted::Edit>,
+        Vec<session_launch::Edge>,
+        Vec<tool_learn::Trigger>,
+    ) {
         self.sync_project(session);
+        let tool_pick = launch_input.and_then(|_| tool_learn::take_pick(ctx));
+        self.drop_stale_tool_learn(ctx);
         let launch_pick = launch_input.and_then(|_| session_launch::take_pick(ctx));
         let cue_pick = super::cue_learn::take_pick(ctx);
         let learn_enabled = enabled && (!self.listening_paused || self.gamepads.connected());
         if !learn_enabled {
             self.pending = None;
         } else if let Some(session) = session {
+            if self.learn_input_available()
+                && let Some(pick) = tool_pick
+                && pick.stamp == session.stamp()
+                && tool_learn::active(ctx).as_ref() == Some(&pick)
+            {
+                self.learn_target(LearnTarget::Tool(pick));
+            }
             if let Some(surface) = surface {
                 self.preferences.observe_hosted(session, surface);
             }
@@ -677,10 +700,14 @@ impl Controller {
                     mappings: &self.launch_mappings,
                     stamp: session.stamp(),
                     editing: enabled,
-                    recording: recording.filter(|_| !self.listening_paused),
+                    recording: if self.listening_paused {
+                        &[]
+                    } else {
+                        recording
+                    },
                 });
         let session = session
-            .filter(|_| enabled || launch_routing.is_some_and(|route| route.recording.is_some()));
+            .filter(|_| enabled || launch_routing.is_some_and(|route| !route.recording.is_empty()));
         let input_available = self.input.is_some() || self.test.is_some();
         let listening = session.is_some() && !self.listening_paused && input_available;
         if !listening || !self.was_enabled {
@@ -881,8 +908,13 @@ impl Controller {
         }
         let hosted: Vec<_> = std::mem::take(&mut edits.hosted).into_values().collect();
         let launches = std::mem::take(&mut edits.launches);
+        let tools = std::mem::take(&mut edits.tools);
         let commands = edits.commands();
-        let idle = !disconnected && commands.is_empty() && hosted.is_empty() && launches.is_empty();
+        let idle = !disconnected
+            && commands.is_empty()
+            && hosted.is_empty()
+            && launches.is_empty()
+            && tools.is_empty();
         if idle
             && enabled
             && let (Some(feedback), Some(source)) = (&mut self.feedback, &self.preferences.source)
@@ -931,7 +963,7 @@ impl Controller {
         if self.input.is_some() {
             ctx.request_repaint_after(Duration::from_millis(40));
         }
-        (commands, hosted, launches)
+        (commands, hosted, launches, tools)
     }
 }
 
@@ -1025,6 +1057,7 @@ mod tests {
     mod device_learn;
     mod gamepad_learn;
     mod hosted_learn;
+    mod tool_learn;
 
     #[derive(Default)]
     struct Storage(BTreeMap<String, String>);

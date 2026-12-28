@@ -1,0 +1,543 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Live MIDI routing follows Nota ea4778c2. Copyright (c) 2026 Nota DAW Team and contributors.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+
+use eframe::egui::Context;
+use ndms_engine::LiveMidiEvent;
+use ndms_io::{MidiEvent as Packet, MidiInputPoll};
+use ndms_midi::mpe::{ChannelMessage, Mpe, Performance};
+use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind, normalized_velocity};
+use ndms_realtime::{Control, GraphStamp, LiveMidiSubmitError};
+use ndms_session::{MidiInputRouting, ProjectSession};
+
+use crate::Desktop;
+use crate::midi_inputs::Subscription;
+use crate::settings::{MAX_PERFORMANCE_MIDI_INPUTS, MpeInputPreferences};
+
+use super::{array, stamp};
+
+const PEDALS: [u8; 3] = [64, 66, 67];
+
+#[derive(Default)]
+pub(super) struct Inputs {
+    ports: BTreeMap<i32, (Subscription, Port)>,
+    retry_at: Option<Instant>,
+}
+
+#[derive(PartialEq, Eq)]
+struct Binding {
+    graph: GraphStamp,
+    tracks: Vec<(usize, u16)>,
+    preferences: MpeInputPreferences,
+}
+
+struct Port {
+    id: i32,
+    binding: Binding,
+    mpe: Mpe,
+    pedals: [u16; PEDALS.len()],
+}
+
+impl Inputs {
+    pub(super) fn advance_fold(&mut self, old: GraphStamp, next: GraphStamp) {
+        for (_, port) in self.ports.values_mut() {
+            if port.binding.graph == old {
+                port.binding.graph = next;
+            }
+        }
+    }
+
+    fn poll(
+        &mut self,
+        ctx: &Context,
+        control: Option<&mut Control>,
+        ready: Option<&ProjectSession>,
+        enabled: &BTreeSet<i32>,
+        preferences: MpeInputPreferences,
+    ) -> Option<String> {
+        let Some(control) = control else {
+            self.ports.clear();
+            return None;
+        };
+        let mut desired = ready
+            .filter(|_| !enabled.is_empty())
+            .map_or_else(BTreeMap::new, |session| {
+                bindings(session, enabled, preferences)
+            });
+        let mut error = None;
+        self.ports.retain(|id, (_, port)| {
+            if desired.get(id) == Some(&port.binding) {
+                desired.remove(id);
+                true
+            } else {
+                if let Err(cause) = port.release(control) {
+                    error = Some(cause.to_string());
+                }
+                false
+            }
+        });
+
+        if desired.is_empty() {
+            self.retry_at = None;
+        } else {
+            let now = Instant::now();
+            if self.retry_at.is_none_or(|next| now >= next) {
+                self.retry_at = Some(now + Duration::from_secs(1));
+                for (id, binding) in desired {
+                    if let Ok(subscription) = Subscription::open(id) {
+                        self.ports
+                            .insert(id, (subscription, Port::new(id, binding)));
+                    }
+                }
+            }
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+
+        let packets_per_port = 1024 / self.ports.len().max(1);
+        self.ports.retain(|_, (source, port)| {
+            for _ in 0..packets_per_port {
+                match source.poll() {
+                    MidiInputPoll::Event(packet) => {
+                        if let Err(cause) = port.packet(control, packet) {
+                            error = Some(format!("MIDI input event was dropped. {cause}"));
+                        }
+                    }
+                    MidiInputPoll::Empty => break,
+                    MidiInputPoll::Overrun | MidiInputPoll::Disconnected => {
+                        let _ = port.release(control);
+                        error =
+                            Some("MIDI input was interrupted. Held notes were released.".into());
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+        if !self.ports.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(8));
+        }
+        error
+    }
+}
+
+fn bindings(
+    session: &ProjectSession,
+    enabled: &BTreeSet<i32>,
+    preferences: MpeInputPreferences,
+) -> BTreeMap<i32, Binding> {
+    let tracks: Vec<_> = array(&session.document().manifest()["tracks"])
+        .iter()
+        .enumerate()
+        .filter(|(_, track)| track["type"] == 1 && track["armed"] == true)
+        .map(|(index, track)| (index, MidiInputRouting::from_track(track)))
+        .collect();
+    enabled
+        .iter()
+        .take(MAX_PERFORMANCE_MIDI_INPUTS)
+        .filter_map(|&id| {
+            let uid = crate::record::midi_source_uid(id);
+            let tracks: Vec<_> = tracks
+                .iter()
+                .filter_map(|(index, route)| {
+                    let mask = route.channels_for(Some(&uid));
+                    (mask != 0).then_some((*index, mask))
+                })
+                .collect();
+            (!tracks.is_empty()).then_some((
+                id,
+                Binding {
+                    graph: stamp(session),
+                    tracks,
+                    preferences,
+                },
+            ))
+        })
+        .collect()
+}
+
+impl Port {
+    fn new(id: i32, binding: Binding) -> Self {
+        let preferences = binding.preferences;
+        Self {
+            id,
+            binding,
+            mpe: Mpe::new(preferences.enabled, preferences.bend_range.semitones()),
+            pedals: [0; PEDALS.len()],
+        }
+    }
+
+    fn packet(&mut self, control: &mut Control, packet: Packet) -> Result<(), LiveMidiSubmitError> {
+        let [header, command, first, second] = packet.words()[0].to_be_bytes();
+        if header >> 4 != 2 || first >= 128 || second >= 128 {
+            return Ok(());
+        }
+        let status = command & 0xf0;
+        let channel = command & 15;
+        let address = u64::from(self.id as u32);
+        let note_off = status == 0x80 || (status == 0x90 && second == 0);
+        let kind = |event| performance_kind(address, channel, (status, first, second), event);
+        if status == 0xb0 && matches!(first, 120 | 123) {
+            let notes = self.mpe.clear_notes(channel);
+            return Self::send(
+                control,
+                self.binding.graph,
+                note_releases(address, channel, notes)
+                    .flat_map(|kind| self.binding.events(channel, kind))
+                    .collect(),
+                true,
+            );
+        }
+        let mut events = Vec::new();
+        if status == 0xc0 {
+            events.extend(
+                self.binding
+                    .events(channel, MidiEventKind::ProgramChange { program: first }),
+            );
+        } else if (!note_off && status != 0xa0) || self.mpe.holds_note(channel, first) {
+            let binding = &self.binding;
+            self.mpe.message(
+                ChannelMessage {
+                    status,
+                    channel,
+                    first,
+                    second,
+                },
+                |event| {
+                    if let Some(kind) = kind(event) {
+                        events.extend(binding.events(channel, kind));
+                    }
+                },
+            );
+        }
+        if !events.is_empty() {
+            let pedal = (status == 0xb0)
+                .then(|| PEDALS.iter().position(|&pedal| pedal == first))
+                .flatten();
+            let release = note_off || (pedal.is_some() && second < 64);
+            Self::send(control, self.binding.graph, events, release)?;
+            if let Some(pedal) = pedal {
+                if second < 64 {
+                    self.pedals[pedal] &= !(1 << channel);
+                } else {
+                    self.pedals[pedal] |= 1 << channel;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn release(&mut self, control: &mut Control) -> Result<(), LiveMidiSubmitError> {
+        let mut notes = Vec::new();
+        let mut pedals = Vec::new();
+        for channel in 0..16 {
+            notes.extend(
+                note_releases(
+                    u64::from(self.id as u32),
+                    channel,
+                    self.mpe.clear_notes(channel),
+                )
+                .flat_map(|kind| self.binding.events(channel, kind)),
+            );
+            for (held, controller) in self.pedals.iter().zip(PEDALS) {
+                if held & (1 << channel) != 0 {
+                    pedals.extend(self.binding.events(
+                        channel,
+                        MidiEventKind::ControlChange {
+                            controller,
+                            value: 0,
+                        },
+                    ));
+                }
+            }
+        }
+        self.pedals = [0; PEDALS.len()];
+        let graph = self.binding.graph;
+        if graph.generation != control.requested_stamp().generation {
+            return Ok(());
+        }
+        let notes = Self::send(control, graph, notes, true);
+        let pedals = Self::send(control, graph, pedals, true);
+        if pedals == Err(LiveMidiSubmitError::Stale) {
+            control.seek(control.snapshot().position);
+        }
+        notes.and(pedals)
+    }
+
+    fn send(
+        control: &mut Control,
+        graph: GraphStamp,
+        events: Vec<LiveMidiEvent>,
+        release: bool,
+    ) -> Result<(), LiveMidiSubmitError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let result = control.enqueue_live_midi(graph, &events);
+        if release && result == Err(LiveMidiSubmitError::Full) {
+            control.seek(control.snapshot().position);
+        }
+        result
+    }
+}
+
+impl Binding {
+    fn events(&self, channel: u8, kind: MidiEventKind) -> impl Iterator<Item = LiveMidiEvent> + '_ {
+        self.tracks.iter().filter_map(move |&(track, channels)| {
+            if channels & (1 << channel) == 0 {
+                return None;
+            }
+            let event = MidiEvent {
+                frame_offset: 0,
+                track,
+                role: 0,
+                channel,
+                kind,
+            };
+            Some(if matches!(kind, MidiEventKind::ControlChange { .. }) {
+                LiveMidiEvent::addressed_controller(event)
+            } else {
+                LiveMidiEvent::new(event)
+            })
+        })
+    }
+}
+
+fn note_id(address: u64, channel: u8, pitch: u8) -> u64 {
+    0x8000_0000_0000_0000 | (address << 11) | (u64::from(channel) << 7) | u64::from(pitch)
+}
+
+fn note_releases(
+    address: u64,
+    channel: u8,
+    mut pitches: u128,
+) -> impl Iterator<Item = MidiEventKind> {
+    std::iter::from_fn(move || {
+        if pitches == 0 {
+            return None;
+        }
+        let pitch = pitches.trailing_zeros() as u8;
+        pitches &= pitches - 1;
+        Some(MidiEventKind::NoteOff {
+            note_id: note_id(address, channel, pitch),
+            pitch,
+            velocity: 0,
+        })
+    })
+}
+
+fn performance_kind(
+    address: u64,
+    channel: u8,
+    (status, first, second): (u8, u8, u8),
+    event: Performance,
+) -> Option<MidiEventKind> {
+    Some(match event {
+        Performance::On { pitch, velocity } => MidiEventKind::NoteOn {
+            note_id: note_id(address, channel, pitch),
+            pitch,
+            velocity: normalized_velocity(velocity),
+        },
+        Performance::Off { pitch, velocity } => MidiEventKind::NoteOff {
+            note_id: note_id(address, channel, pitch),
+            pitch,
+            velocity,
+        },
+        Performance::Expression {
+            pitch,
+            dimension,
+            value,
+        } => MidiEventKind::Expression {
+            note_id: note_id(address, channel, pitch),
+            pitch,
+            dimension: match dimension {
+                0 => ExpressionDimension::Pitch,
+                1 => ExpressionDimension::Pressure,
+                2 => ExpressionDimension::Timbre,
+                _ => return None,
+            },
+            value,
+        },
+        Performance::Controller { .. } => match status {
+            0xb0 => MidiEventKind::ControlChange {
+                controller: first,
+                value: second,
+            },
+            0xd0 => MidiEventKind::ChannelPressure { value: first },
+            0xe0 => MidiEventKind::PitchBend {
+                value: u16::from(first) | (u16::from(second) << 7),
+            },
+            _ => return None,
+        },
+    })
+}
+
+impl Desktop {
+    pub(crate) fn performance_midi_input(&mut self, ctx: &Context) {
+        let settings = &self.settings.current;
+        let ready = self
+            .workspace
+            .as_ref()
+            .map(|w| &w.session)
+            .filter(|session| {
+                !settings.performance_midi_inputs.is_empty()
+                    && !self.exit_approved
+                    && !self.show_welcome
+                    && !self.recording.capturing()
+                    && self.playback.studio_ready(session)
+                    && self
+                        .playback
+                        .output
+                        .as_ref()
+                        .is_some_and(|output| output.is_available())
+            });
+        let control = self.playback.output.as_mut().map(|output| output.control());
+        if let Some(error) = self.playback.midi_input.poll(
+            ctx,
+            control,
+            ready,
+            &settings.performance_midi_inputs,
+            settings.midi_mpe,
+        ) {
+            self.playback.error = Some(error);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndms_engine::Renderer;
+    use ndms_project::ProjectDocument;
+    use ndms_realtime::{AudioEndpoint, connect};
+    use serde_json::json;
+
+    fn setup() -> (ProjectSession, Control, AudioEndpoint) {
+        let session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion":39, "tracks":[
+                        {"type":1,"armed":true,"instrument":{"kind":0}},
+                        {"type":1,"armed":true,"midiInputs":[{"uid":crate::record::midi_source_uid(-35),"channels":2}],"instrument":{"kind":0}},
+                        {"type":1,"instrument":{"kind":0}}
+                    ],
+                }))
+                .unwrap(),
+        );
+        let (control, output) = connect(
+            Renderer::prepare(session.document(), 48_000).unwrap(),
+            stamp(&session),
+        );
+        (session, control, output)
+    }
+
+    fn packet(command: u8, first: u8, second: u8) -> Packet {
+        Packet::new(1000, &[u32::from_be_bytes([0x20, command, first, second])]).unwrap()
+    }
+
+    #[test]
+    fn performance_midi_at_rest_uses_selected_ports_armed_tracks_and_channel_masks() {
+        let (session, mut control, mut audio) = setup();
+        let graph = stamp(&session);
+        let enabled = BTreeSet::from([-35, 71]);
+        let mut config = bindings(&session, &enabled, MpeInputPreferences::default());
+        let mut first = Port::new(-35, config.remove(&-35).unwrap());
+        let mut other = Port::new(71, config.remove(&71).unwrap());
+        assert!(config.is_empty());
+
+        first.packet(&mut control, packet(0x91, 60, 96)).unwrap();
+        first.packet(&mut control, packet(0x92, 62, 96)).unwrap();
+        other.packet(&mut control, packet(0x91, 60, 80)).unwrap();
+
+        let mut samples = [[0.; 2]; 256];
+        audio.process(&mut samples);
+        assert!(samples.iter().any(|frame| frame[0].abs() > 1e-3));
+        assert!(!control.snapshot().playing);
+        assert_eq!(control.snapshot().position, 0);
+        assert_eq!(control.pressed_pitches(graph, 0), (1 << 60) | (1 << 62));
+        assert_eq!(control.pressed_pitches(graph, 1), 1 << 60);
+        assert_eq!(control.pressed_pitches(graph, 2), 0);
+
+        first.packet(&mut control, packet(0xb1, 123, 0)).unwrap();
+        audio.process(&mut samples);
+        assert_eq!(control.pressed_pitches(graph, 0), (1 << 60) | (1 << 62));
+        assert_eq!(control.pressed_pitches(graph, 1), 0);
+        first.release(&mut control).unwrap();
+        audio.process(&mut samples);
+        assert_eq!(control.pressed_pitches(graph, 0), 1 << 60);
+        other.packet(&mut control, packet(0x91, 60, 0)).unwrap();
+        audio.process(&mut samples);
+        assert_eq!(control.pressed_pitches(graph, 0), 0);
+    }
+
+    #[test]
+    fn performance_midi_releases_on_disconnect_and_when_disabled() {
+        let (session, mut control, mut audio) = setup();
+        let graph = stamp(&session);
+        let ctx = Context::default();
+        let configured = BTreeSet::from([-35]);
+        let disabled = BTreeSet::new();
+        let preferences = MpeInputPreferences::default();
+        for (enabled, disconnected) in [(&configured, true), (&disabled, false)] {
+            let mut port = Port::new(
+                -35,
+                bindings(&session, &configured, preferences)
+                    .remove(&-35)
+                    .unwrap(),
+            );
+            port.packet(&mut control, packet(0x91, 65, 96)).unwrap();
+            audio.process(&mut [[0.; 2]; 128]);
+            assert_eq!(control.pressed_pitches(graph, 1), 1 << 65);
+            let mut input = Inputs {
+                ports: BTreeMap::from([(-35, (Subscription::disconnected_for_test(), port))]),
+                ..Inputs::default()
+            };
+            let error = input.poll(
+                &ctx,
+                Some(&mut control),
+                Some(&session),
+                enabled,
+                preferences,
+            );
+            assert_eq!(error.is_some(), disconnected);
+            audio.process(&mut [[0.; 2]; 128]);
+            assert_eq!(control.pressed_pitches(graph, 1), 0);
+        }
+    }
+
+    #[test]
+    fn performance_midi_member_wheel_reaches_the_instrument_while_stopped() {
+        let (session, mut control, mut audio) = setup();
+        let (comparison, mut dry_control, mut dry_audio) = setup();
+        let enabled = BTreeSet::from([-35]);
+        let make_port = |session: &ProjectSession| {
+            let config = MpeInputPreferences::default();
+            Port::new(
+                -35,
+                bindings(session, &enabled, config).remove(&-35).unwrap(),
+            )
+        };
+        let mut bent = make_port(&session);
+        let mut dry = make_port(&comparison);
+        let note = packet(0x91, 60, 100);
+        bent.packet(&mut control, note).unwrap();
+        dry.packet(&mut dry_control, note).unwrap();
+        let mut samples = [[0.; 2]; 512];
+        let mut comparison_samples = [[0.; 2]; 512];
+        audio.process(&mut samples);
+        dry_audio.process(&mut comparison_samples);
+        assert_eq!(samples, comparison_samples);
+        bent.packet(&mut control, packet(0xe1, 0, 80)).unwrap();
+        audio.process(&mut samples);
+        dry_audio.process(&mut comparison_samples);
+        assert!(
+            samples
+                .iter()
+                .zip(comparison_samples)
+                .any(|(a, b)| (a[0] - b[0]).abs() > 0.01)
+        );
+        assert_eq!(control.pressed_pitches(stamp(&session), 1), 1 << 60);
+        assert!(!control.snapshot().playing);
+    }
+}

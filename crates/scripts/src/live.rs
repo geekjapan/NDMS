@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use crate::{ScriptError, ScriptRun, wire::RunMode};
+
+pub(crate) const MAX_BYTES: usize = crate::wire::MAX_REQUEST / 4;
+
+pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
+    ("get_track_meter", &["trackId"]),
+    ("get_master_meter", &[]),
+    ("get_engine_info", &[]),
+    ("get_cpu_load", &[]),
+    ("list_audio_inputs", &[]),
+    ("list_system_fonts", &[]),
+    ("list_user_presets", &[]),
+    ("list_ai_models", &[]),
+    ("list_plugins", &[]),
+    ("find_plugin", &["identifier"]),
+    ("list_downloads", &["source", "filter", "refresh"]),
+];
+
+pub(crate) fn check(current: Option<&(dyn Fn() -> bool + Send)>) -> Result<(), ScriptError> {
+    if current.is_some_and(|check| !check()) {
+        return Err(ScriptError::Input("live engine data is no longer shared"));
+    }
+    Ok(())
+}
+
+impl ScriptRun {
+    /// Attach the owner's live mixer and engine snapshot for this approved local run only.
+    pub fn with_shared_live(
+        mut self,
+        snapshot: String,
+        is_current: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Self, ScriptError> {
+        if !matches!(self.request.mode, RunMode::Run) || snapshot.len() > MAX_BYTES {
+            return Err(ScriptError::Input(
+                "live engine data is unavailable for this run",
+            ));
+        }
+        check(Some(&is_current))?;
+        self.request.project.shared_live = Some(snapshot);
+        self.live_publication = Some(Box::new(is_current));
+        Ok(self)
+    }
+}
+
+#[cfg(all(test, feature = "worker"))]
+mod tests {
+    use super::*;
+    use crate::{
+        arrangement::Arrangement,
+        project_view::ProjectView,
+        wire::{Outcome, Request},
+    };
+    use serde_json::json;
+
+    fn run(mode: RunMode, snapshot: Option<String>) -> Outcome {
+        let source = r#"tool({ can: "read", run() {
+            const names = ["get_master_meter", "get_track_meter", "get_engine_info", "get_cpu_load", "list_audio_inputs",
+                "list_system_fonts", "list_user_presets", "list_plugins", "find_plugin", "list_downloads", "list_ai_models"];
+            return names.map(name => {
+                let described = false;
+                try { nota.describe(name); described = true; } catch {}
+                return [typeof nota[name], nota.list().some(t => t.name === name), described];
+            });
+        }});"#;
+        let request = Request {
+            mode,
+            source: source.into(),
+            arguments: json!({}),
+            project: ProjectView {
+                shared_live: snapshot,
+                ..Default::default()
+            },
+            new_track_ids: None,
+            arrangement: Arrangement::default(),
+        };
+        let mut output = Vec::new();
+        crate::worker::serve(
+            serde_json::to_vec(&request).unwrap().as_slice(),
+            &mut output,
+        )
+        .unwrap();
+        serde_json::from_slice(&output).unwrap()
+    }
+
+    #[test]
+    fn live_reads_are_hidden_unless_the_view_is_shared_for_a_local_run() {
+        let view = || Some(json!({"engine":{"sampleRate":48000}}).to_string());
+        let closed = json!(["undefined", false, false]);
+        let all_closed = vec![closed.clone(); READ_OPERATIONS.len()];
+        assert_eq!(run(RunMode::Run, None).unwrap().result, json!(all_closed));
+        let mut only_engine = all_closed;
+        only_engine[2] = json!(["function", true, true]);
+        assert_eq!(
+            run(RunMode::Run, view()).unwrap().result,
+            json!(only_engine)
+        );
+        for mode in [
+            RunMode::Inspect,
+            RunMode::Published {
+                expected: serde_json::from_value(json!({"can":"read"})).unwrap(),
+            },
+            RunMode::Event {
+                event: "stop".into(),
+                target: None,
+            },
+        ] {
+            assert!(matches!(run(mode, view()), Err(e) if e == "invalid worker request"));
+        }
+        assert!(
+            matches!(run(RunMode::Run, Some(" ".repeat(MAX_BYTES + 1))), Err(e) if e == "invalid worker request")
+        );
+    }
+}

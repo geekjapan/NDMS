@@ -9,7 +9,7 @@ fn document(tracks: Value) -> ProjectDocument {
     project.with_manifest(manifest).unwrap()
 }
 
-fn point(frame: &egui::FullOutput, name: &str) -> egui::Pos2 {
+pub(super) fn point(frame: &egui::FullOutput, name: &str) -> egui::Pos2 {
     let rect = control(frame, name).1.bounds().unwrap();
     pos2(
         ((rect.x0 + rect.x1) * 0.5) as f32,
@@ -30,7 +30,7 @@ fn press(dock: &mut Dock, pos: egui::Pos2) {
     dock.frame(vec![egui::Event::PointerMoved(pos), pointer(pos, true)]);
 }
 
-fn pointer_click(dock: &mut Dock, pos: egui::Pos2) -> egui::FullOutput {
+pub(super) fn pointer_click(dock: &mut Dock, pos: egui::Pos2) -> egui::FullOutput {
     press(dock, pos);
     dock.frame(vec![pointer(pos, false)]);
     dock.frame(vec![])
@@ -158,9 +158,9 @@ fn device_switch_targets_the_current_row_and_is_undoable() {
             "devices",
         ),
     ] {
-        let mut dock = Dock::new(project.clone(), vec2(940.0, 680.0));
+        let mut dock = Dock::new(project.clone(), vec2(940.0, 900.0));
         dock.app.settings.current.dock_sizes =
-            serde_json::from_value(json!({"mixer": 310})).unwrap();
+            serde_json::from_value(json!({"mixer": 350})).unwrap();
         let frame = dock.frame(vec![]);
         if compact {
             dock.frame(vec![click(&frame, "Compact")]);
@@ -319,4 +319,166 @@ fn midi_overview_selects_and_filters_tracks_without_editing_routes() {
     );
     assert_eq!(dock.session().stamp(), stamp);
     assert!(!dock.session().can_undo());
+}
+
+#[test]
+fn midi_overview_filters_direct_and_role_routes_by_the_same_port() {
+    let base = document(json!([
+        {"type":1,"name":"Rack","instrument":{"kind":19,"externalMidi":{"roleId":"rack","channel":6}}},
+        {"type":1,"name":"Direct","instrument":{"kind":19,"externalMidi":{"outputUid":"17","outputName":"DIN","channel":4}}},
+        {"type":1,"name":"Other","instrument":{"kind":19,"externalMidi":{"outputUid":"22","outputName":"Elsewhere","channel":4}}},
+    ]));
+    let mut manifest = base.manifest().clone();
+    manifest["midiOutputRoles"] =
+        json!([{"id":"rack","name":"Rack synth","outputUid":"17","outputName":"DIN"}]);
+    let mut dock = Dock::new(base.with_manifest(manifest).unwrap(), vec2(520.0, 720.0));
+    let stamp = dock.session().stamp();
+    let frame = dock.frame(vec![]);
+    dock.frame(vec![click(&frame, "MIDI routes")]);
+    let frame = dock.frame(vec![]);
+    control(&frame, "MIDI route for Other");
+    dock.frame(vec![click(&frame, "MIDI route destination")]);
+    let menu = dock.frame(vec![]);
+    dock.frame(vec![click(
+        &menu,
+        "Out · DIN · Ch 4 · Availability unknown",
+    )]);
+    let filtered = dock.frame(vec![]);
+    control(&filtered, "MIDI route for Direct");
+    assert!(
+        control(&filtered, "MIDI route for Rack")
+            .1
+            .bounds()
+            .unwrap()
+            .x1
+            <= 520.0
+    );
+    assert!(
+        !filtered
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("MIDI route for Other"))
+    );
+    assert_eq!(dock.session().stamp(), stamp);
+}
+
+#[test]
+fn automation_focus_follows_mixer_edits_only_on_open_owner_lanes() {
+    let mut dock = Dock::new(
+        document(json!([
+            {"type":0,"name":"First","pan":0.1,
+                "automation":[{"target":0,"points":[{"beat":1,"value":0.7}]}]},
+            {"type":0,"name":"Second","pan":-0.1,
+                "automation":[{"target":0,"points":[{"beat":1,"value":0.8}]}]}
+        ])),
+        vec2(1400.0, 850.0),
+    );
+    let label = "First pan, left to right";
+    let frame = dock.frame(vec![]);
+    assert_eq!(
+        control(&frame, "First gain, linear multiplier")
+            .1
+            .description(),
+        Some("Automated")
+    );
+    let (id, pan) = control(&frame, label);
+    assert_eq!(pan.description(), None);
+    dock.frame(vec![action(id, Action::Increment, None)]);
+    assert_ne!(
+        dock.session().document().manifest()["tracks"][0]["pan"],
+        0.1
+    );
+
+    dock.app
+        .dispatch(crate::Action::ToggleAutomationMode, &dock.ctx);
+    let frame = dock.frame(vec![]);
+    control(&frame, "First automation · Volume");
+    control(&frame, "Second automation · Volume");
+    let (id, _) = control(&frame, label);
+    dock.frame(vec![action(id, Action::Increment, None)]);
+    let changed = dock.frame(vec![]);
+    control(&changed, "First automation · Pan");
+    control(&changed, "Second automation · Volume");
+}
+
+#[test]
+fn automation_focus_follows_builtin_and_hosted_controls_without_writing_a_curve() {
+    use ndms_session::{DeviceKind, PluginId};
+
+    let plugin = PluginId::AppleLowPass;
+    let mut dock = Dock::new(
+        document(json!([{
+            "type":0,"name":"First","devices":[
+                {"builtinKind":19},
+                {"builtinKind":-1,"pluginId":plugin,"bypassed":true}
+            ], "automation":[{
+                "target":3,"deviceIndex":1,"pluginParamId":plugin.automation_parameter_id(3),
+                "points":[{"beat":1,"value":0.3}]
+            }]
+        }])),
+        vec2(1400.0, 850.0),
+    );
+    let track = dock.session().track_id(0).unwrap();
+    let effect = dock
+        .session()
+        .device_id(track, DeviceKind::Audio, 0)
+        .unwrap();
+    let hosted = dock
+        .session()
+        .device_id(track, DeviceKind::Audio, 1)
+        .unwrap();
+    dock.app
+        .dispatch(crate::Action::ToggleAutomationMode, &dock.ctx);
+    control(&dock.frame(vec![]), "First automation · Volume");
+
+    let stale = dock.session().stamp();
+    dock.app.dispatch(
+        crate::Action::PanelCommands(
+            stale,
+            vec![Command::SetDeviceParameter {
+                device: effect,
+                index: 16,
+                value: 0.73,
+            }],
+        ),
+        &dock.ctx,
+    );
+    control(&dock.frame(vec![]), "First automation · Pattern Target");
+    assert_ne!(dock.session().stamp(), stale);
+
+    let focus = |stamp| crate::devices_editor::HostedFocus {
+        stamp,
+        track,
+        device: hosted,
+        plugin,
+        parameter: 3,
+        name: "Plugin cutoff".into(),
+        normalized: 0.45,
+    };
+    let workspace = dock.app.workspace.as_mut().unwrap();
+    assert!(
+        !workspace
+            .arrangement
+            .follow_hosted_control(&workspace.session, focus(stale))
+    );
+    let stamp = workspace.session.stamp();
+    assert!(
+        workspace
+            .arrangement
+            .follow_hosted_control(&workspace.session, focus(stamp))
+    );
+
+    let frame = dock.frame(vec![]);
+    let lane = point(&frame, "First automation · Plugin cutoff");
+    pointer_click(&mut dock, lane);
+    pointer_click(&mut dock, lane);
+    assert_eq!(dock.session().stamp(), stamp);
+    assert_eq!(
+        dock.session().document().manifest()["tracks"][0]["automation"][0]["points"],
+        json!([{"beat":1,"value":0.3}])
+    );
 }

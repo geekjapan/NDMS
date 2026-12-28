@@ -15,6 +15,9 @@ struct Samples {
 impl Samples {
     fn add(&mut self, samples: &[[f32; 2]]) {
         self.frames += samples.len();
+        if ndms_media::is_silent(samples) {
+            return;
+        }
         for &[left, right] in samples {
             self.observe([finite(left), finite(right)]);
         }
@@ -22,6 +25,9 @@ impl Samples {
 
     fn clamp_and_add(&mut self, samples: &mut [[f32; 2]]) {
         self.frames += samples.len();
+        if ndms_media::is_silent(samples) {
+            return;
+        }
         for frame in samples {
             *frame = [
                 finite(frame[0]).clamp(-1.0, 1.0),
@@ -214,6 +220,32 @@ mod tests {
     use ndms_media::Audio;
     use ndms_project::ProjectDocument;
     use serde_json::json;
+
+    #[test]
+    fn signed_zero_blocks_count_toward_rms_without_masking_other_frames() {
+        let mut samples = Samples::default();
+        samples.add(&[[0.5, -1.0]]);
+        let mut quiet = [[-0.0, 0.0]; 127];
+        samples.clamp_and_add(&mut quiet);
+        assert_eq!(quiet[0][0].to_bits(), (-0.0_f32).to_bits());
+        assert_eq!(samples.meter().rms_l, (0.25_f64 / 128.0).sqrt() as f32);
+        samples.add(&[[0.0; 2]; 128]);
+        assert_eq!(samples.meter().rms_r, 0.0625);
+        for value in [1.25, f32::from_bits(1), f32::NEG_INFINITY, f32::NAN] {
+            let mut frames = quiet;
+            frames[126][1] = value;
+            assert!(!ndms_media::is_silent(&frames));
+            samples.clamp_and_add(&mut frames);
+            let expected = if value.is_finite() {
+                value.min(1.0)
+            } else {
+                0.0
+            };
+            assert_eq!(frames[126][1].to_bits(), expected.to_bits());
+        }
+        assert!(ndms_media::is_silent(&quiet));
+        assert!(ndms_media::is_silent(&[]));
+    }
 
     #[test]
     fn cue_meter_reports_routed_audio_with_or_without_caller_buffers() {

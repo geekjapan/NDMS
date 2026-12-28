@@ -264,6 +264,24 @@ fn arrangement_waveform_modes_and_shared_adsr_handles_update_the_same_clip() {
         "Bars are symmetric even for asymmetric peaks"
     );
 
+    let body = handle + vec2(80.0, 15.0);
+    let moved = body + vec2(80.0, 0.0);
+    assert!(
+        draw(
+            WaveformStyle::Smooth,
+            vec![Event::PointerMoved(body), button(body, true)],
+        )
+        .1
+        .is_empty()
+    );
+    assert!(
+        draw(WaveformStyle::Smooth, vec![Event::PointerMoved(moved)])
+            .1
+            .is_empty()
+    );
+    let (_, commands) = draw(WaveformStyle::Smooth, vec![button(moved, false)]);
+    assert!(matches!(&commands[..], [Command::MoveClip { clip, .. }] if *clip == id));
+
     let destination = handle + vec2(74.0, 0.0);
     assert!(
         draw(
@@ -273,14 +291,18 @@ fn arrangement_waveform_modes_and_shared_adsr_handles_update_the_same_clip() {
         .1
         .is_empty()
     );
-    assert!(
-        draw(
-            WaveformStyle::Smooth,
-            vec![Event::PointerMoved(destination)]
-        )
-        .1
-        .is_empty()
+    let (held, commands) = draw(
+        WaveformStyle::Smooth,
+        vec![Event::PointerMoved(destination)],
     );
+    assert!(commands.is_empty());
+    assert!(held.shapes.iter().any(|shape| matches!(&shape.shape,
+        Shape::Text(text) if text.galley.text().starts_with("Attack ") && text.galley.text().ends_with(" ms")
+    )));
+    let ghost = tone.linear_multiply(0.22).gamma_multiply(140.0 / 255.0);
+    assert!(held.shapes.iter().any(|shape| matches!(&shape.shape,
+        Shape::Mesh(mesh) if mesh.vertices.iter().any(|v| v.color == ghost)
+    )));
     let (_, commands) = draw(WaveformStyle::Smooth, vec![button(destination, false)]);
     let [Command::SetAudioClipAdsr { clip, adsr }] = commands.as_slice() else {
         panic!("{commands:?}");
@@ -361,17 +383,42 @@ fn arrangement_waveform_modes_and_shared_adsr_handles_update_the_same_clip() {
                 .flatten()
         })
         .unwrap();
+    let attack = opened
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            Shape::Rect(shape)
+                if shape.fill == color(SUBTLE) && shape.rect.size() == vec2(7.0, 7.0) =>
+            {
+                Some(shape.rect.center())
+            }
+            _ => None,
+        })
+        .min_by(|a, b| a.x.total_cmp(&b.x))
+        .expect("clip editor's attack handle");
+    draw_editor(vec![Event::PointerMoved(attack), button(attack, true)]);
+    assert!(draw_editor(vec![button(attack, false)]).1.is_empty());
+    draw_editor(vec![button(attack, true)]);
+    let (_, reset) = draw_editor(vec![button(attack, false)]);
+    assert_eq!(
+        reset,
+        vec![Command::SetAudioClipAdsr {
+            clip: id,
+            adsr: ClipAdsr::default()
+        }]
+    );
+
     let destination = release - vec2((waveform.width() as f32 - 10.0) * 0.1, 0.0);
     assert!(
         draw_editor(vec![Event::PointerMoved(release), button(release, true)])
             .1
             .is_empty()
     );
-    assert!(
-        draw_editor(vec![Event::PointerMoved(destination)])
-            .1
-            .is_empty()
-    );
+    let (held, commands) = draw_editor(vec![Event::PointerMoved(destination)]);
+    assert!(commands.is_empty());
+    assert!(held.shapes.iter().any(|shape| matches!(&shape.shape,
+        Shape::Text(text) if text.galley.text().starts_with("Release ") && text.galley.text().ends_with(" ms")
+    )));
     let (_, commands) = draw_editor(vec![button(destination, false)]);
     let [Command::SetAudioClipAdsr { clip, adsr: both }] = commands.as_slice() else {
         panic!("{commands:?}");
@@ -812,13 +859,13 @@ fn alt_drag_grabs_the_visible_steep_adsr_stage_across_its_stroke() {
         length: 4.0,
     };
     let mut drag = None;
-    let mut draw = |events| {
+    let mut draw = |events, modifiers| {
         let mut preview = shape;
         let mut command = None;
         let output = ctx.run(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 200.0))),
-                modifiers: Modifiers::ALT,
+                modifiers,
                 events,
                 ..Default::default()
             },
@@ -833,7 +880,7 @@ fn alt_drag_grabs_the_visible_steep_adsr_stage_across_its_stroke() {
                         geometry,
                         shape,
                     );
-                    geometry.paint(ui.painter(), &edit, true, Color32::WHITE);
+                    geometry.paint(ui.painter(), &edit, true, Color32::WHITE, 120.0);
                     preview = edit.preview;
                     command = edit.commit;
                 });
@@ -841,7 +888,7 @@ fn alt_drag_grabs_the_visible_steep_adsr_stage_across_its_stroke() {
         );
         (output, preview, command)
     };
-    let (plain, _, _) = draw(vec![]);
+    let (plain, _, _) = draw(vec![], Modifiers::NONE);
     let drawn = plain
         .shapes
         .iter()
@@ -856,24 +903,319 @@ fn alt_drag_grabs_the_visible_steep_adsr_stage_across_its_stroke() {
         })
         .expect("the steep attack is drawn at an eighth of its length");
     let grab = drawn + vec2(5.0, 0.0);
-    let (hover, _, _) = draw(vec![Event::PointerMoved(grab)]);
+    let (hover, _, _) = draw(vec![Event::PointerMoved(grab)], Modifiers::ALT);
     assert!(hover.shapes.iter().any(|shape| {
         matches!(&shape.shape, Shape::Path(path)
             if path.stroke.color == egui::epaint::ColorMode::Solid(color(AMBER)))
     }));
-    let button = |pos, pressed| Event::PointerButton {
+    assert_eq!(
+        hover.platform_output.cursor_icon,
+        egui::CursorIcon::ResizeVertical
+    );
+    let alt_button = |pos, pressed| Event::PointerButton {
         pos,
         pressed,
         button: PointerButton::Primary,
         modifiers: Modifiers::ALT,
     };
-    assert!(draw(vec![button(grab, true)]).2.is_none());
+    assert!(
+        draw(vec![alt_button(grab, true)], Modifiers::ALT)
+            .2
+            .is_none()
+    );
     let destination = grab + vec2(0.0, 35.0);
-    let (_, bent, command) = draw(vec![Event::PointerMoved(destination)]);
+    let (_, bent, command) = draw(vec![Event::PointerMoved(destination)], Modifiers::ALT);
     assert!(command.is_none());
     assert!(
         bent.attack_curve > 0.0 && bent.attack_curve < 0.5,
         "{bent:?}"
     );
-    assert_eq!(draw(vec![button(destination, false)]).2, Some(bent));
+    assert_eq!(
+        draw(vec![alt_button(destination, false)], Modifiers::ALT).2,
+        Some(bent)
+    );
+    draw(
+        vec![Event::PointerMoved(grab), button(grab, true)],
+        Modifiers::NONE,
+    );
+    assert!(draw(vec![button(grab, false)], Modifiers::NONE).2.is_none());
+    draw(vec![button(grab, true)], Modifiers::NONE);
+    let (_, _, reset) = draw(vec![button(grab, false)], Modifiers::NONE);
+    assert_eq!(
+        reset,
+        Some(ClipAdsr {
+            attack_curve: 0.0,
+            ..shape
+        })
+    );
+}
+
+fn click_tool(output: &FullOutput, label: &str) -> Vec<Event> {
+    let pos = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            Shape::Text(text) if text.galley.text() == label => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing tool control {label}"));
+    vec![
+        Event::PointerMoved(pos),
+        button(pos, true),
+        button(pos, false),
+    ]
+}
+
+#[test]
+fn envelope_draw_and_line_are_staged_until_release_and_cancel_on_revision_change() {
+    let mut session = session(json!({"sample":SAMPLE, "startBeat":0, "lengthFrames":96_000}));
+    let assets = assets(vec![[0.2, 0.15]; 96_000]);
+    let ctx = Context::default();
+    crate::theme::install(&ctx);
+    let mut editor = Editor::default();
+    editor.grid_settings.snap = false;
+    let mut draw = |session: &ProjectSession, events| {
+        let song = Song::read(session, &assets);
+        let selection = Some(Selection {
+            track: song.tracks[0].id,
+            clip: Some(0),
+        });
+        let (output, commands) = frame(&ctx, events, |ui| {
+            editor.show(ui, session, &song, &assets, selection, 0.0)
+        });
+        let preview = editor
+            .clip_envelope_preview(session.stamp())
+            .map(|(_, _, cmd)| cmd.clone());
+        (output, commands, preview)
+    };
+
+    let (output, _, _) = draw(&session, vec![]);
+    let (output, _, _) = draw(&session, click_tool(&output, "Envelope"));
+    let (output, _, _) = draw(&session, click_tool(&output, "Line"));
+    let [left, right] = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            Shape::Path(path)
+                if path.stroke.color == egui::epaint::ColorMode::Solid(AMBER)
+                    && path.points.len() == 2 =>
+            {
+                Some([path.points[0], path.points[1]])
+            }
+            _ => None,
+        })
+        .expect("empty volume envelope is a flat line");
+    let from = left + vec2(3.0, 65.0);
+    let to = left.lerp(right, 0.6) + vec2(0.0, 36.0);
+    assert!(
+        draw(
+            &session,
+            vec![Event::PointerMoved(from), button(from, true)]
+        )
+        .1
+        .is_empty()
+    );
+    let (_, pending, preview) = draw(&session, vec![Event::PointerMoved(to)]);
+    assert!(pending.is_empty());
+    let Some(Command::SetClipEnvelope {
+        clip,
+        lane: ndms_session::ClipEnvelopeLane::Volume,
+        points,
+    }) = preview
+    else {
+        panic!("a held fade must stage a volume edit");
+    };
+    assert_eq!(points.len(), 2);
+    assert_eq!((points[0].beat, points[0].value), (0.0, 0.0));
+    assert!((points[1].beat - 2.4).abs() < 0.02);
+    assert!((0.0..1.0).contains(&points[1].value));
+    assert!(!session.can_undo());
+
+    let (_, commands, preview) = draw(&session, vec![button(to, false)]);
+    assert_eq!(
+        commands,
+        vec![Command::SetClipEnvelope {
+            clip,
+            lane: ndms_session::ClipEnvelopeLane::Volume,
+            points
+        }]
+    );
+    assert!(preview.is_none());
+    session.apply(session.stamp(), &commands).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["audioClips"][0]["volumeEnvelope"][0]["value"],
+        0.0
+    );
+    session.undo(session.stamp()).unwrap();
+    assert!(
+        session.document().manifest()["tracks"][0]["audioClips"][0]["volumeEnvelope"].is_null()
+    );
+
+    let (output, _, _) = draw(&session, vec![]);
+    draw(&session, click_tool(&output, "Draw"));
+    let (_, _, preview) = draw(&session, vec![Event::PointerMoved(to), button(to, true)]);
+    assert!(preview.is_some());
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetClipGain { clip, gain: 0.75 }],
+        )
+        .unwrap();
+    let (_, commands, preview) = draw(&session, vec![button(to, false)]);
+    assert!(commands.is_empty() && preview.is_none());
+    assert!(
+        session.document().manifest()["tracks"][0]["audioClips"][0]["volumeEnvelope"].is_null()
+    );
+}
+
+#[test]
+fn audio_sample_draw_and_erase_sweep_warp_markers_as_single_edits() {
+    let session = session(json!({
+        "sample":SAMPLE, "startBeat":0, "lengthFrames":9600,
+        "warpEnabled":1, "warpMode":5, "warpBeats":4,
+        "warpMarkers":[{"src":0,"beat":0},{"src":2400,"beat":1},{"src":4800,"beat":2},{"src":9600,"beat":4}]
+    }));
+    let assets = assets(vec![[0.1, 0.2]; 9600]);
+    let song = Song::read(&session, &assets);
+    let ctx = Context::default();
+    crate::theme::install(&ctx);
+    let mut editor = Editor::default();
+    editor.grid_settings.snap = false;
+    let mut draw = |events| {
+        frame(&ctx, events, |ui| {
+            editor.show(
+                ui,
+                &session,
+                &song,
+                &assets,
+                Some(Selection {
+                    track: song.tracks[0].id,
+                    clip: Some(0),
+                }),
+                0.0,
+            )
+        })
+    };
+    let (output, _) = draw(vec![]);
+    let marks = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match shape.shape {
+            Shape::LineSegment {
+                points: [a, b],
+                stroke,
+            } if stroke.color == AMBER && a.x == b.x => Some(a.lerp(b, 0.5)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [left, one, two, right] = marks.as_slice() else {
+        panic!("{marks:?}")
+    };
+    draw(click_tool(&output, "Draw"));
+    let at = two.lerp(*right, 0.5);
+    let (output, cmds) = draw(vec![
+        Event::PointerMoved(at),
+        button(at, true),
+        button(at, false),
+    ]);
+    let [
+        Command::SetAudioClipWarp {
+            warp: Some(warp), ..
+        },
+    ] = cmds.as_slice()
+    else {
+        panic!("{cmds:?}")
+    };
+    assert_eq!(warp.markers.len(), 5);
+    assert!((warp.markers[3].beat - 3.0).abs() < 1e-5);
+    assert!((warp.markers[3].source_frame - 7200.0).abs() < 1e-3);
+
+    draw(click_tool(&output, "Erase"));
+    let from = left.lerp(*one, 0.2);
+    let end = two.lerp(*right, 0.75);
+    assert!(
+        draw(vec![Event::PointerMoved(from), button(from, true)])
+            .1
+            .is_empty()
+    );
+    assert!(draw(vec![Event::PointerMoved(end)]).1.is_empty());
+    let (_, cmds) = draw(vec![button(end, false)]);
+    let [
+        Command::SetAudioClipWarp {
+            warp: Some(warp), ..
+        },
+    ] = cmds.as_slice()
+    else {
+        panic!("{cmds:?}")
+    };
+    assert_eq!(
+        warp.markers
+            .iter()
+            .map(|point| point.beat)
+            .collect::<Vec<_>>(),
+        [0.0, 4.0]
+    );
+}
+
+#[test]
+fn audio_clip_split_at_beat_keeps_reversed_warp_trim_and_envelope() {
+    let dir = tempfile::tempdir().unwrap();
+    let audio = ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.1, -0.2]; 9600],
+    };
+    audio
+        .write_wav_with_channels(&dir.path().join("clip.wav"), 2)
+        .unwrap();
+    let original = json!({
+        "sample":"clip.wav", "startBeat":3.0, "lengthFrames":9600, "active":true,
+        "warpEnabled":1, "warpMode":5, "warpBeats":4.0,
+        "reversed":true, "warpPlayStart":0.5, "warpPlayEnd":3.5,
+        "warpMarkers":[{"src":0,"beat":0},{"src":2400,"beat":1},{"src":9600,"beat":4}],
+        "volumeEnvelope":[{"beat":0,"value":1},{"beat":3,"value":0}]
+    });
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["tracks"] = json!([{"type":0,"audioClips":[original]}]);
+    std::fs::write(dir.path().join("project.json"), manifest.to_string()).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::open(dir.path()).unwrap());
+    let track = session.track_id(0).unwrap();
+    let clip = session
+        .clip_id(track, ndms_session::ClipKind::Audio, 0)
+        .unwrap();
+    let before = session.stamp();
+    session
+        .apply(
+            before,
+            &[Command::SplitAudioClipAtBeat {
+                clip,
+                beat: 4.25,
+                fade_at_cut: false,
+            }],
+        )
+        .unwrap();
+    let clips = session.document().manifest()["tracks"][0]["audioClips"]
+        .as_array()
+        .unwrap();
+    assert_eq!(clips.len(), 2);
+    assert_eq!(clips[0]["warpPlayStart"], 2.25);
+    assert_eq!(clips[0]["warpPlayEnd"], 3.5);
+    assert_eq!(clips[1]["startBeat"], 4.25);
+    assert_eq!(clips[1]["warpPlayStart"], 0.5);
+    assert_eq!(clips[1]["warpPlayEnd"], 2.25);
+    assert_eq!(clips[1]["warpMarkers"], original["warpMarkers"]);
+    assert!(
+        (clips[1]["volumeEnvelope"][0]["value"].as_f64().unwrap() - (1.0 - 1.25 / 3.0)).abs()
+            < 1e-6
+    );
+    assert_eq!(
+        session.clip_id(track, ndms_session::ClipKind::Audio, 0),
+        Some(clip)
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["audioClips"],
+        json!([original])
+    );
 }

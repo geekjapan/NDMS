@@ -4,13 +4,7 @@
 
 pub(super) const MAX_SYSEX: usize = 512;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct ChannelMessage {
-    pub status: u8,
-    pub channel: u8,
-    pub first: u8,
-    pub second: u8,
-}
+pub(super) use ndms_midi::mpe::ChannelMessage;
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Message {

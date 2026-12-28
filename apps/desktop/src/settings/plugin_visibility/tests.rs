@@ -78,7 +78,7 @@ fn frame(
             events: event.into_iter().collect(),
             ..Default::default()
         },
-        |ctx| settings.show(ctx, true, catalog, |_, _, _| {}),
+        |ctx| settings.show(ctx, true, catalog, &[], None, |_, _, _| {}),
     )
 }
 

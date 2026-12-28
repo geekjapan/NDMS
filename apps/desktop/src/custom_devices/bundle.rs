@@ -27,7 +27,14 @@ pub(super) fn read(document: &ProjectDocument, row: &Value) -> Result<Stored, St
         .as_str()
         .ok_or("This device has no saved custom program.")?;
     let state_bytes = asset(document, state, STATE_LIMIT)?;
-    let state = SavedState::from_bytes(&state_bytes).map_err(|error| error.to_string())?;
+    read_saved(document, &state_bytes)
+}
+
+pub(super) fn read_saved(document: &ProjectDocument, bytes: &[u8]) -> Result<Stored, String> {
+    if bytes.len() > STATE_LIMIT {
+        return Err("Saved custom program state exceeds the size limit.".into());
+    }
+    let state = SavedState::from_bytes(bytes).map_err(|error| error.to_string())?;
     let fingerprint = ProgramDigest::from_bytes(*state.source_fingerprint()).to_string();
     let expected = format!("custom/{fingerprint}.js");
     let reference = reference(document, "devices", &fingerprint, &expected)?;

@@ -104,6 +104,7 @@ pub fn tool_patch_block_kinds() -> impl Iterator<Item = String> {
                 .chain(DESTROY_OPERATIONS)
                 .chain(READ_OPERATIONS)
                 .chain(crate::theme::READ_OPERATIONS)
+                .chain(crate::live::READ_OPERATIONS)
                 .map(|(operation, _)| format!("op.{operation}")),
         )
 }
@@ -170,22 +171,29 @@ struct Graph<'a> {
 }
 
 pub(crate) fn compile(source: &str) -> Result<String, ScriptError> {
-    lower(source).map(|(script, _)| script)
+    let (script, _) = lower(source, false)?;
+    script.ok_or(ScriptError::Input("patch requires unsupported user tools"))
 }
 
 /// Check and name an inert tool patch without loading or evaluating JavaScript.
 pub fn validate_tool_patch(source: &str) -> Result<String, ScriptError> {
-    check(source).map(|(_, name)| name)
+    check(source, false).map(|(_, name)| name)
+}
+
+/// Check a saved patch for inert review, including unresolved Nota user tool blocks.
+pub fn validate_reviewable_tool_patch(source: &str) -> Result<(), ScriptError> {
+    check(source, true).map(|_| ())
 }
 
 /// Lower a validated tool patch to JavaScript for display without running it.
 pub fn preview_tool_patch(source: &str) -> Result<String, ScriptError> {
-    check(source).map(|(script, _)| script)
+    let (script, _) = check(source, false)?;
+    script.ok_or(ScriptError::Input("patch requires unsupported user tools"))
 }
 
-fn check(source: &str) -> Result<(String, String), ScriptError> {
+fn check(source: &str, review: bool) -> Result<(Option<String>, String), ScriptError> {
     crate::Fingerprint::of(source)?;
-    let (script, meta) = lower(source)?;
+    let (script, meta) = lower(source, review)?;
     let name = meta.name.trim();
     if name.encode_utf16().count() > 48
         || name.chars().any(char::is_control)
@@ -199,7 +207,7 @@ fn check(source: &str) -> Result<(String, String), ScriptError> {
     ))
 }
 
-fn lower(source: &str) -> Result<(String, Meta), ScriptError> {
+fn lower(source: &str, review: bool) -> Result<(Option<String>, Meta), ScriptError> {
     let patch: Patch = serde_json::from_str(source)?;
     if patch.format != "nota.patch" || patch.format_version != 1 || patch.kind != "tool" {
         return Err(ScriptError::Input("expected a Nota v1 tool patch"));
@@ -217,6 +225,7 @@ fn lower(source: &str) -> Result<(String, Meta), ScriptError> {
     let mut events = Vec::new();
     let mut parameters = Map::new();
     let mut run = None;
+    let mut unresolved = false;
     for block in &patch.blocks {
         if block.id.is_empty()
             || block.id.len() > 128
@@ -242,6 +251,7 @@ fn lower(source: &str) -> Result<(String, Meta), ScriptError> {
                 }
             }
             other if tool_patch_ports(other).is_some() => (),
+            other if review && user_tool_block(other) => unresolved = true,
             _ => return Err(invalid(&block.id, "unsupported block type")),
         }
     }
@@ -257,19 +267,28 @@ fn lower(source: &str) -> Result<(String, Meta), ScriptError> {
         if source.0 == target.0 || !seen.insert((source, target)) {
             return Err(invalid(target.0, "duplicate or self-referencing wire"));
         }
-        let outputs = tool_patch_ports(&from.kind).expect("validated block");
-        let inputs = tool_patch_ports(&to.kind).expect("validated block");
-        if outputs.event_outputs.contains(&source.1) && target.1 == "run" && inputs.event_input {
-            graph.flow.entry(source).or_default().push(target.0);
-        } else if outputs.value_outputs.contains(&source.1)
-            && inputs.value_inputs.contains(&target.1)
+        let outputs = tool_patch_ports(&from.kind);
+        let inputs = tool_patch_ports(&to.kind);
+        if outputs.map_or(source.1 == "done", |ports| {
+            ports.event_outputs.contains(&source.1)
+        }) && target.1 == "run"
+            && inputs.is_none_or(|ports| ports.event_input)
         {
+            graph.flow.entry(source).or_default().push(target.0);
+        } else if outputs.map_or(source.1 == "result", |ports| {
+            ports.value_outputs.contains(&source.1)
+        }) && inputs.map_or(target.1 != "run", |ports| {
+            ports.value_inputs.contains(&target.1)
+        }) {
             if graph.values.insert(target, source).is_some() {
                 return Err(invalid(target.0, "a value input has more than one wire"));
             }
         } else {
             return Err(invalid(target.0, "unsupported or incompatible wire ports"));
         }
+    }
+    if unresolved {
+        return Ok((None, patch.meta));
     }
     let mut output = String::new();
     if let Some(run) = run {
@@ -310,7 +329,7 @@ fn lower(source: &str) -> Result<(String, Meta), ScriptError> {
     if output.len() > MAX_SOURCE {
         return Err(ScriptError::Input("compiled source exceeds its size limit"));
     }
-    Ok((output, patch.meta))
+    Ok((Some(output), patch.meta))
 }
 
 impl<'a> Graph<'a> {
@@ -750,6 +769,15 @@ fn compare(block: &Block, a: &str, b: &str) -> Result<String, ScriptError> {
         _ => return Err(invalid(&block.id, "unsupported comparison")),
     };
     Ok(format!("(({a}){operator}({b}))"))
+}
+
+fn user_tool_block(kind: &str) -> bool {
+    kind.strip_prefix("user.").is_some_and(|slug| {
+        !slug.is_empty()
+            && slug
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    })
 }
 
 fn endpoint(endpoint: &str) -> Result<Endpoint<'_>, ScriptError> {

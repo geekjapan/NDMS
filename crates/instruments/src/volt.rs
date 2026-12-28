@@ -267,6 +267,7 @@ pub(crate) struct Volt {
     lfos: [Lfo; 2],
     lfo_states: [Phase; 2],
     locked_lfo: [bool; 2],
+    lfo_routed: bool,
     amp_pan: [[f32; 2]; 2],
     amp_level: [f32; 2],
     out_pan: [f32; 2],
@@ -498,6 +499,10 @@ impl Volt {
             ],
             lfo_states: [Phase::default(); 2],
             locked_lfo: [macro_patch[4] == 0.0, macro_patch[5] == 0.0],
+            lfo_routed: bipolar(Fil1LfoAmt) != 0.0
+                || bipolar(Fil2LfoAmt) != 0.0
+                || get(WheelLfo) != 0.0
+                || modulation.iter().any(|entry| matches!(entry.source, 2 | 3)),
             amp_pan: [pan(get(Amp1Pan)), pan(get(Amp2Pan))],
             amp_level: [get(Amp1Level), get(Amp2Level)],
             out_pan: pan(get(OutPan)),
@@ -803,12 +808,22 @@ impl VoiceEngine for Volt {
             .iter()
             .all(|voice| voice.amp.stage == Stage::Off)
         {
-            // These clocks and the noise filter also shape the first note after silence.
-            for _ in 0..output.len() {
-                self.lfo_states[0].advance(lfo_steps[0]);
-                self.lfo_states[1].advance(lfo_steps[1]);
-                self.vibrato_phase = phase_wrap(self.vibrato_phase + self.vibrato_step);
-                self.advance_noise(color_coefficient);
+            // Routing, vibrato depth and noise level change only when a new Volt is prepared.
+            if self.lfo_routed {
+                for _ in 0..output.len() {
+                    self.lfo_states[0].advance(lfo_steps[0]);
+                    self.lfo_states[1].advance(lfo_steps[1]);
+                }
+            }
+            if self.vibrato_depth > 0.0 {
+                for _ in 0..output.len() {
+                    self.vibrato_phase = phase_wrap(self.vibrato_phase + self.vibrato_step);
+                }
+            }
+            if self.noise_level > 0.0 {
+                for _ in 0..output.len() {
+                    self.advance_noise(color_coefficient);
+                }
             }
             return;
         }

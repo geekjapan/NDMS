@@ -266,6 +266,7 @@ pub extern "C" fn nota_engine_reset(handle: *mut NotaEngine) {
 pub extern "C" fn nota_engine_poll(handle: *mut NotaEngine) -> NotaResult {
     change(handle, |engine| {
         recording::drain_input(engine)?;
+        audio::poll_midi_input(engine)?;
         engine.runtime.external_midi.synthetic.pump();
         automation::write::sample(engine)
     })

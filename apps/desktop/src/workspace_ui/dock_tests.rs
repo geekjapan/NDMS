@@ -471,3 +471,59 @@ fn f2112_track_header_draft_moves_both_views_and_only_apply_persists() {
     reopened.app.view = crate::View::Session;
     assert!(reopened.edge(slot).right() <= reopened.edge("Keys").left());
 }
+
+#[test]
+fn f0170_view_menu_changes_the_same_preference_as_layout_settings() {
+    let mut app = Harness::new(Preferences::default());
+    app.app.settings.current.show_menu_bar = true;
+    app.app.settings.current.session_grid = crate::settings::SessionGridOrientation::Across;
+    app.size = vec2(940.0, 620.0);
+    let lane = "Keys arrangement lane";
+    let toggle = "Track headers on the right";
+    assert!(app.edge("Keys").right() <= app.edge(lane).left());
+
+    app.activate("View");
+    app.activate(toggle);
+    assert!(app.edge(lane).right() <= app.edge("Keys").left());
+
+    let mut storage = Storage::default();
+    eframe::App::save(&mut app.app, &mut storage);
+    let mut reopened = Harness::new(Preferences::load(Some(&storage)));
+    reopened.app.view = crate::View::Session;
+    let slot = "Edit slot on Keys in scene 1";
+    assert!(reopened.edge(slot).right() <= reopened.edge("Keys").left());
+
+    reopened.app.settings.open();
+    reopened.activate("Layout");
+    let tree = reopened
+        .frame(Vec::new())
+        .platform_output
+        .accesskit_update
+        .unwrap();
+    let (label, _) = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.value() == Some("Track headers"))
+        .unwrap();
+    assert!(tree.nodes.iter().any(|(_, node)| {
+        node.label() == Some("Right")
+            && node.labelled_by().contains(label)
+            && node.toggled() == Some(accesskit::Toggled::True)
+    }));
+
+    choose_track_header_side(&mut reopened, "Left");
+    reopened.activate("Apply");
+    assert!(reopened.edge("Keys").right() <= reopened.edge(slot).left());
+    reopened.activate("View");
+    let tree = reopened
+        .frame(Vec::new())
+        .platform_output
+        .accesskit_update
+        .unwrap();
+    let (_, checkbox) = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some(toggle))
+        .unwrap();
+    assert_eq!(checkbox.toggled(), Some(accesskit::Toggled::False));
+}

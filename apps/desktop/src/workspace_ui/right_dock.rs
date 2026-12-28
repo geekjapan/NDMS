@@ -1,0 +1,329 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Scripts and Assistant dock adapted from Nota ea4778c2, Copyright (c) 2026 Nota DAW Team and contributors.
+
+use super::*;
+use crate::custom_devices::{ReviewLocation, ReviewTarget};
+use crate::scripting::ScriptPanel;
+use ndms_session::{ProjectSession, Stamp};
+use std::sync::Arc;
+
+const SCRIPTS: &str = "scripts-dock-pane";
+const ASSISTANT: &str = "assistant-dock-pane";
+const DEFAULT_SPLIT: f32 = 0.55;
+const SPLITTER_HEIGHT: f32 = 8.0;
+const SAVED_REVIEW: &str = "scripts-dock-saved-custom-review";
+
+struct SavedReview {
+    stamp: Stamp,
+    target: ReviewTarget,
+    source: Result<String, String>,
+}
+
+pub(crate) fn review_custom_source(ctx: &Context, session: &ProjectSession, target: &ReviewTarget) {
+    let id = egui::Id::new(SAVED_REVIEW);
+    if matches!(target.location, ReviewLocation::Track(_)) {
+        ctx.data_mut(|data| data.remove::<Arc<SavedReview>>(id));
+        return;
+    }
+    let review = Arc::new(SavedReview {
+        stamp: session.stamp(),
+        target: target.clone(),
+        source: target.location.saved_source(session),
+    });
+    ctx.memory_mut(|memory| memory.request_focus(id.with(target.location)));
+    ctx.data_mut(|data| data.insert_temp(id, review));
+    ctx.request_repaint();
+}
+
+fn show_saved_review(ui: &mut egui::Ui, stamp: Stamp) {
+    let id = egui::Id::new(SAVED_REVIEW);
+    let Some(review) = ui.ctx().data(|data| data.get_temp::<Arc<SavedReview>>(id)) else {
+        return;
+    };
+    if review.stamp != stamp || ui.button("Close custom device review").clicked() {
+        ui.ctx()
+            .data_mut(|data| data.remove::<Arc<SavedReview>>(id));
+        return;
+    }
+    let title = ui
+        .label(egui::RichText::new(&review.target.label).strong())
+        .on_hover_text(&review.target.label);
+    ui.label("Playback approval is unavailable for this device location.");
+    match &review.source {
+        Ok(source) => {
+            egui::ScrollArea::vertical()
+                .id_salt(id)
+                .max_height(128.0)
+                .show(ui, |ui| {
+                    let mut text = source.as_str();
+                    let response = crate::theme::text_edit(
+                        ui,
+                        egui::TextEdit::multiline(&mut text)
+                            .id(id.with(review.target.location))
+                            .font(egui::TextStyle::Monospace)
+                            .desired_rows(4)
+                            .desired_width(ui.available_width()),
+                    )
+                    .labelled_by(title.id);
+                    ui.ctx()
+                        .accesskit_node_builder(response.id, |node| node.set_read_only());
+                    if response.gained_focus() {
+                        response.scroll_to_me(None);
+                    }
+                });
+        }
+        Err(error) => {
+            ui.label(error);
+        }
+    }
+    ui.separator();
+}
+
+impl Desktop {
+    pub(super) fn toggle_scripts_dock(&mut self, ctx: &Context) {
+        if self.scripts_visible {
+            self.close_scripts_dock(ctx);
+        } else {
+            self.scripts_visible = true;
+        }
+        ctx.request_repaint();
+    }
+
+    fn close_scripts_dock(&mut self, ctx: &Context) {
+        self.scripts_visible = false;
+        ctx.data_mut(|data| data.remove::<Arc<SavedReview>>(egui::Id::new(SAVED_REVIEW)));
+        self.scripts.suspend_interaction();
+        surrender_pane_focus(ctx, SCRIPTS);
+    }
+
+    pub(super) fn right_dock(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let workspace = self.workspace.as_ref().filter(|_| !self.show_welcome);
+        let scripts = self.scripts_visible && workspace.is_some();
+        let assistant = self.assistant_visible;
+        let area = ctx.available_rect();
+        if self.clip_maximized
+            || self.modal.is_some()
+            || self.operation_modal_active()
+            || self.exit_approved
+            || area.height() <= SPLITTER_HEIGHT
+            || area.width() <= SPLITTER_HEIGHT
+        {
+            if scripts {
+                self.scripts.suspend_interaction();
+                surrender_pane_focus(ctx, SCRIPTS);
+            }
+            if assistant {
+                surrender_pane_focus(ctx, ASSISTANT);
+            }
+            return;
+        }
+        if self.scripts_visible && !scripts {
+            self.scripts.suspend_interaction();
+            surrender_pane_focus(ctx, SCRIPTS);
+        }
+        if !scripts && !assistant {
+            return;
+        }
+
+        let language = self.settings.preview().language;
+        let tr = |label| language.text(label);
+        let (close_scripts, close_assistant) = egui::SidePanel::right("scripts-assistant-dock")
+            .exact_width(360.0_f32.min(area.width() * 0.48))
+            .resizable(false)
+            .frame(panel(
+                worn_surface(PANEL, self.settings.preview().classic),
+                0,
+                0,
+            ))
+            .show(ctx, |ui| {
+                let mut scripts_rect = ui.max_rect();
+                let mut assistant_rect = scripts_rect;
+                if scripts && assistant {
+                    let split = dock_split(
+                        ui,
+                        &mut self.settings.current.dock_sizes.scripts_split,
+                        tr("Reset Scripts and Assistant split"),
+                    );
+                    scripts_rect.max.y = split.top();
+                    assistant_rect.min.y = split.bottom();
+                }
+                let close_scripts = if let Some(workspace) = workspace.filter(|_| scripts) {
+                    pane(
+                        ui,
+                        scripts_rect,
+                        SCRIPTS,
+                        tr("Scripts"),
+                        tr("Close Scripts"),
+                        |ui| {
+                            show_saved_review(ui, workspace.session.stamp());
+                            if let Some(target) = ScriptPanel::show_custom_trust(
+                                ui,
+                                &self.playback.unapproved_custom_devices(&workspace.session),
+                            ) {
+                                actions.push(Action::ReviewCustomDevice(
+                                    workspace.session.stamp(),
+                                    target,
+                                ));
+                            }
+                            let selected_effect = self
+                                .device_editor
+                                .selected_for_script(workspace)
+                                .filter(|&device| {
+                                    !self.recording.busy()
+                                        && self
+                                            .playback
+                                            .reviewed_custom_source(&workspace.session, device)
+                                            .is_some()
+                                });
+                            let mcp_scripting = self.mcp.server.is_some()
+                                && self.mcp.toolsets.split(',').any(|group| {
+                                    let group = group.trim();
+                                    group.eq_ignore_ascii_case("all")
+                                        || group.eq_ignore_ascii_case("scripting")
+                                });
+                            if let Some(action) = self.scripts.show(
+                                ui,
+                                &workspace.session,
+                                mcp_scripting,
+                                self.mcp.server.as_ref(),
+                                &self.analysis,
+                                selected_effect,
+                            ) {
+                                actions.push(Action::Script(action));
+                            }
+                        },
+                    )
+                } else {
+                    false
+                };
+                let close_assistant = assistant
+                    && pane(
+                        ui,
+                        assistant_rect,
+                        ASSISTANT,
+                        tr("Assistant"),
+                        tr("Close Assistant"),
+                        |ui| {
+                            if let Some(action) = self.assistant.show(
+                                ui,
+                                workspace.map(|workspace| &workspace.session),
+                                self.recording.capturing(),
+                            ) {
+                                actions.push(Action::Assistant(action));
+                            }
+                        },
+                    );
+                (close_scripts, close_assistant)
+            })
+            .inner;
+        if close_scripts {
+            self.close_scripts_dock(ctx);
+            ctx.request_repaint();
+        }
+        if close_assistant {
+            self.assistant_visible = false;
+            self.assistant.close_model();
+            surrender_pane_focus(ctx, ASSISTANT);
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn dock_split(ui: &Ui, preferred: &mut Option<f32>, label: &str) -> Rect {
+    let id = egui::Id::new("scripts-assistant-splitter");
+    let area = ui.max_rect();
+    let height = area.height() - SPLITTER_HEIGHT;
+    let min_ratio = (160.0 / height).clamp(0.2, 0.5);
+    if let Some(response) = ui.ctx().read_response(id) {
+        if pointer_double_click(&response)
+            || (response.clicked() && !response.clicked_by(egui::PointerButton::Primary))
+        {
+            *preferred = None;
+        } else if response.dragged_by(egui::PointerButton::Primary)
+            && let Some(pointer) = response.interact_pointer_pos()
+        {
+            *preferred = Some(
+                ((pointer.y - area.top() - SPLITTER_HEIGHT / 2.0) / height)
+                    .clamp(min_ratio, 1.0 - min_ratio),
+            );
+        }
+    }
+    let top = area.top()
+        + height
+            * preferred
+                .filter(|ratio| ratio.is_finite())
+                .unwrap_or(DEFAULT_SPLIT)
+                .clamp(min_ratio, 1.0 - min_ratio);
+    let rect = Rect::from_min_size(pos2(area.left(), top), vec2(area.width(), SPLITTER_HEIGHT));
+    let response = ui
+        .interact(rect, id, Sense::click_and_drag())
+        .on_hover_cursor(egui::CursorIcon::ResizeVertical)
+        .on_hover_text(label);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label)
+    });
+    let stroke = if response.hovered() || response.dragged() || response.has_focus() {
+        ui.visuals().widgets.active.fg_stroke
+    } else {
+        Stroke::new(1.0, LINE)
+    };
+    ui.painter().hline(rect.x_range(), rect.center().y, stroke);
+    rect
+}
+
+fn pane(
+    ui: &mut Ui,
+    rect: Rect,
+    id: &str,
+    title: &str,
+    close: &str,
+    contents: impl FnOnce(&mut Ui),
+) -> bool {
+    let id = egui::Id::new(id);
+    ui.interact(rect, id, Sense::hover());
+    let padding = 6.0_f32.min(rect.width().min(rect.height()) / 4.0);
+    let mut pane = ui.new_child(egui::UiBuilder::new().id(id).max_rect(rect.shrink(padding)));
+    pane.set_clip_rect(ui.clip_rect().intersect(rect));
+    if pane
+        .horizontal(|ui| {
+            ui.label(strong(title, 15.0));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let response = ui.add(quiet_button("×")).on_hover_text(close);
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), close)
+                });
+                response.clicked()
+            })
+            .inner
+        })
+        .inner
+    {
+        return true;
+    }
+    pane.separator();
+    if pane.available_height() > 0.0 {
+        egui::ScrollArea::both()
+            .auto_shrink([false, false])
+            .min_scrolled_width(0.0)
+            .min_scrolled_height(0.0)
+            .show(&mut pane, contents);
+    }
+    false
+}
+
+fn surrender_pane_focus(ctx: &Context, pane: &str) {
+    if let Some(focused) = ctx.memory(|memory| memory.focused())
+        && let Some(response) = ctx.read_response(focused)
+        && response.layer_id == egui::LayerId::background()
+        && response.interact_rect.is_positive()
+        && ctx
+            .read_response(egui::Id::new(pane))
+            .is_some_and(|bounds| bounds.rect.contains(response.interact_rect.center()))
+    {
+        ctx.memory_mut(|memory| memory.surrender_focus(focused));
+    }
+}
+
+#[cfg(test)]
+#[path = "right_dock_tests.rs"]
+mod tests;

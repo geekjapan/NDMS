@@ -225,6 +225,7 @@ impl Arrangement {
         tempo_response: Option<&egui::Response>,
         mapping: &super::tempo_mapping::MappingState,
         playing: bool,
+        language: crate::settings::Language,
         output: &mut ArrangementInput,
     ) {
         let manifest = session.document().manifest();
@@ -258,9 +259,9 @@ impl Arrangement {
                     ui.set_clip_rect(ui.clip_rect().intersect(header));
                     let selected = ui
                         .horizontal(|ui| {
-                            let selected = ui
-                                .selectable_label(self.master_selected, "Master")
-                                .clicked();
+                            let master = ui.selectable_label(self.master_selected, "Master");
+                            master.context_menu(|ui| self.track_height_presets(ui, None, language));
+                            let selected = master.clicked();
                             let (_, toggle) = ui.allocate_space(vec2(21., 20.));
                             self.lane_switch(ui, None, toggle, session, "Master");
                             if let Some(choice) = self.lanes.picker(ui, session, None, 80., target)
@@ -277,7 +278,7 @@ impl Arrangement {
                             selected
                         })
                         .inner;
-                    if let Some([mut low, mut high]) = ranges {
+                    if let Some([mut low, mut high]) = ranges.filter(|_| header.height() >= 54.0) {
                         ui.horizontal(|ui| {
                             let low_edit = ui
                                 .add(
@@ -557,6 +558,14 @@ impl Arrangement {
 }
 
 impl TempoLane {
+    pub(super) fn select_parameter(&mut self) {
+        if self.target != Some(LaneKind::Parameter) {
+            self.target = Some(LaneKind::Parameter);
+            self.drag = None;
+            self.selection = None;
+        }
+    }
+
     pub(super) fn showing_tempo(&self, session: &ProjectSession) -> bool {
         self.target.map_or_else(
             || lane_index(session.document().manifest()).is_some(),

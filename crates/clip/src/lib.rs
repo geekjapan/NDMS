@@ -16,6 +16,7 @@ mod warp;
 
 use std::{ops::Range, sync::Arc};
 
+pub use envelope::Envelopes as ClipEnvelopes;
 use envelope::Envelopes;
 use looping::{LoopPlayback, Source};
 use ndms_media::{Audio, DiskAudio};
@@ -420,8 +421,8 @@ impl Clip {
         }
 
         let shape = if active {
-            Envelopes::prepare(clip)?.map(|envelopes| Shape {
-                envelopes,
+            Some(Shape {
+                envelopes: Envelopes::prepare(clip)?,
                 tempo: shape_clock.clone(),
                 sample_rate: rate,
                 start_beat: envelope_start_beat,
@@ -439,6 +440,15 @@ impl Clip {
             shape,
             active,
         })
+    }
+
+    /// Swap staged curves in place. The caller keeps the old storage for rollback.
+    pub fn swap_envelopes(&mut self, replacement: &mut ClipEnvelopes) -> bool {
+        let Some(shape) = &mut self.shape else {
+            return false;
+        };
+        std::mem::swap(&mut shape.envelopes, replacement);
+        true
     }
 
     pub fn end_frame(&self) -> u64 {
@@ -745,7 +755,10 @@ impl Clip {
         let elapsed = first - start;
         if ratio == 1.0
             && reverse_from.is_none()
-            && self.shape.is_none()
+            && self
+                .shape
+                .as_ref()
+                .is_none_or(|shape| shape.envelopes.is_empty())
             && first.fract() == 0.0
             && start.fract() == 0.0
             && source_offset.fract() == 0.0
@@ -781,7 +794,9 @@ impl Clip {
 
     #[inline]
     fn apply_shape(&self, mut sample: [f32; 2], frame: f64) -> [f32; 2] {
-        if let Some(shape) = &self.shape {
+        if let Some(shape) = &self.shape
+            && !shape.envelopes.is_empty()
+        {
             let beat = shape
                 .tempo
                 .beat_at(frame / shape.sample_rate - shape.offset_seconds)

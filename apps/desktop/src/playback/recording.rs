@@ -373,6 +373,30 @@ impl Playback {
         (snapshot.stamp == super::stamp(session) && snapshot.session_available).then_some(snapshot)
     }
 
+    pub(crate) fn live_slot_take_clock(
+        &mut self,
+        session: &ndms_session::ProjectSession,
+        first: ndms_session::Stamp,
+    ) -> Option<ndms_realtime::Snapshot> {
+        let expected = super::stamp(session);
+        let output = self.output.as_mut()?;
+        let clock = output.control().snapshot();
+        // A sibling's landing changes only Session gates. Its graph may still be preparing.
+        (self.graph_target == Some(expected)
+            && clock.stamp.generation == expected.generation
+            && (first.revision..=expected.revision).contains(&clock.stamp.revision)
+            && !clock.closed
+            && !clock.faulted
+            && !clock.render_faulted
+            && !output.status().needs_reconnect
+            && clock.session_available)
+            .then_some(clock)
+    }
+
+    pub(crate) fn hold_slot_recording_transport(&mut self) {
+        self.slot_recording_started_transport = true;
+    }
+
     pub(crate) fn slot_count_pending(&mut self) -> bool {
         self.output
             .as_mut()
@@ -432,6 +456,7 @@ impl Playback {
         &mut self,
         session: &ndms_session::ProjectSession,
         plan: ndms_session::SessionTakePlan,
+        immediate: bool,
     ) -> Result<bool, String> {
         let Some(snapshot) = self.slot_recording_clock(session) else {
             return Err("Playback changed before the Session recording started.".into());
@@ -448,16 +473,16 @@ impl Playback {
                 "The Session boundary passed while the input opened. Record the slot again.".into(),
             );
         }
-        // An empty slot request schedules a track stop at the Session launch boundary.
-        let control = self.output.as_mut().expect("clock has output").control();
-        let request = control
-            .queue_slot(snapshot.stamp, plan.track_index, plan.scene)
-            .map_err(|error| error.to_string())?;
-        self.studio_requests.insert(request, None);
+        // Ordinary empty-slot launches are not cancellable recording boundaries.
+        self.reserve_recording_boundary(
+            session,
+            plan,
+            !immediate && plan.start_frame > plan.capture_frame,
+        )?;
         Ok(true)
     }
 
-    pub(crate) fn queue_retry_recording_boundary(
+    pub(crate) fn reserve_recording_boundary(
         &mut self,
         session: &ndms_session::ProjectSession,
         plan: ndms_session::SessionTakePlan,
@@ -466,7 +491,7 @@ impl Playback {
         let snapshot = self
             .slot_recording_clock(session)
             .filter(|snapshot| snapshot.device_rate() == Some(plan.rate))
-            .ok_or("Playback changed before the Session recording restarted.")?;
+            .ok_or("Playback changed before the Session recording boundary.")?;
         if quantized && snapshot.position > plan.start_frame {
             return Err("The Session recording boundary passed while opening the input.".into());
         }
@@ -482,7 +507,8 @@ impl Playback {
                 quantized.then_some(plan.start_frame),
             )
             .map_err(|error| error.to_string())?;
-        self.studio_requests.insert(request, None);
+        self.studio_requests
+            .insert(request, Some(super::StudioRequest::RecordingBoundary));
         Ok(request)
     }
 
@@ -496,17 +522,26 @@ impl Playback {
             .recording_boundary_outcome(request)
     }
 
-    pub(crate) fn cancel_recording_boundary(&mut self, plan: ndms_session::SessionTakePlan) {
+    pub(crate) fn cancel_recording_boundary(
+        &mut self,
+        plan: ndms_session::SessionTakePlan,
+        queued: ndms_session::Stamp,
+    ) {
         if let Some(output) = &mut self.output {
             let control = output.control();
             let snapshot = control.snapshot();
+            // Sibling commits keep the same track order while the replacement graph is in flight.
+            let target = control.requested_stamp();
             if snapshot.position <= plan.start_frame
                 && snapshot.stamp.generation == plan.stamp.generation
-                && snapshot.stamp.revision == plan.stamp.revision
+                && queued.generation == plan.stamp.generation
+                && target.generation == plan.stamp.generation
+                && (queued.revision..=plan.stamp.revision).contains(&target.revision)
                 && let Ok(request) =
-                    control.cancel_slot_if_pending(snapshot.stamp, plan.track_index, plan.scene)
+                    control.cancel_slot_if_pending(target, plan.track_index, plan.scene)
             {
-                self.studio_requests.insert(request, None);
+                self.studio_requests
+                    .insert(request, Some(super::StudioRequest::RecordingBoundary));
             }
         }
     }
@@ -562,6 +597,80 @@ mod tests {
     use ndms_session::{ProjectSession, SessionTakePlan};
     use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn f0885_cancel_after_sibling_commit_reaches_the_graph_running_the_track() {
+        let session=ProjectSession::new(ProjectDocument::new().with_manifest(json!({
+            "formatVersion":39,"transport":{"bpm":120},"sceneCount":2,"session":{"launchQuant":4},
+            "tracks":[{"type":1,"armed":true,"instrument":{"kind":0},
+                "sessionSlots":[{"scene":0,"lengthBeats":1,"notes":[{"pitch":60,"length":0.5}]}]}]
+        })).unwrap());
+        let mut p = Playback::default();
+        p.connect_recording_test_clock(&session);
+        p.play_recording_test_clock();
+        let graph = super::super::stamp(&session);
+        let control = p.output.as_mut().unwrap().control();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while control.snapshot().position < 128 {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        control.queue_slot_immediate(graph, 0, 0).unwrap();
+        while !control.snapshot().session_slots_active {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let clock = control.snapshot();
+        let mut plan = SessionTakePlan::new(
+            &session,
+            session.track_id(0).unwrap(),
+            1,
+            clock.device_rate().unwrap(),
+            clock.position,
+        )
+        .unwrap();
+        p.slots.insert(
+            0,
+            super::super::SlotState {
+                active: Some(0),
+                pending: None,
+                position_millibeats: None,
+            },
+        );
+        assert!(p.queue_recording_boundary(&session, plan, false).unwrap());
+        let boundary = *p.studio_requests.keys().next().unwrap();
+        let queued = plan.stamp;
+        plan.stamp.revision += 1;
+        p.cancel_recording_boundary(plan, plan.stamp);
+        assert_eq!(
+            p.studio_requests.len(),
+            1,
+            "an older graph must not cancel a new track"
+        );
+        p.cancel_recording_boundary(plan, queued);
+        let request = *p
+            .studio_requests
+            .keys()
+            .find(|id| **id != boundary)
+            .expect("cancel must reach running graph");
+        let control = p.output.as_mut().unwrap().control();
+        loop {
+            assert!(std::time::Instant::now() < until);
+            if let Some(receipt) = control.poll_session_receipt()
+                && receipt.id == request
+            {
+                assert!(matches!(
+                    receipt.outcome,
+                    ndms_realtime::SessionOutcome::SlotCanceled {
+                        track: 0,
+                        was_pending: true
+                    }
+                ));
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
 
     #[test]
     fn arrangement_count_in_routes_click_to_cue_and_keeps_it_out_of_the_bus_take() {

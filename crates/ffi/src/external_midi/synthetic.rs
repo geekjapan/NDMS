@@ -373,6 +373,12 @@ mod tests {
             fx_count: i32,
         ) -> i32;
         fn nota_midi_test_port_add(handle: *mut NotaEngine, name: *const c_char) -> i32;
+        fn nota_midi_set_mpe(
+            handle: *mut NotaEngine,
+            enabled: i32,
+            range: i32,
+        ) -> crate::NotaResult;
+        fn nota_midi_apply(handle: *mut NotaEngine) -> crate::NotaResult;
         fn nota_midi_roles_set(
             handle: *mut NotaEngine,
             ids: *const *const c_char,
@@ -757,7 +763,16 @@ mod tests {
 
     #[test]
     fn synthetic_input_filters_release_the_last_owner_and_keep_other_keys_sounding() {
+        input_filter_ownership(false);
+        input_filter_ownership(true);
+    }
+
+    fn input_filter_ownership(mpe: bool) {
         let engine = Engine::new();
+        if !mpe {
+            assert_eq!(unsafe { nota_midi_set_mpe(engine.0, 0, 48) }, Ok);
+            assert_eq!(unsafe { nota_midi_apply(engine.0) }, Ok);
+        }
         engine.add();
         let a = unsafe { nota_midi_test_port_add(engine.0, c"a".as_ptr()) };
         let b = unsafe { nota_midi_test_port_add(engine.0, c"b".as_ptr()) };
@@ -802,11 +817,32 @@ mod tests {
                 .map(|(_, bytes)| bytes)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(wires(engine.read()), [[0x90, 60, 100], [0x90, 62, 100]]);
+        if mpe {
+            // Each member note initializes its own pressure, even the unison note.
+            assert_eq!(
+                wires(engine.read()),
+                [
+                    [0x90, 60, 100],
+                    [0xa0, 60, 0],
+                    [0xa0, 60, 0],
+                    [0x90, 62, 100],
+                    [0xa0, 62, 0],
+                ]
+            );
+        } else {
+            assert_eq!(wires(engine.read()), [[0x90, 60, 100], [0x90, 62, 100]]);
+        }
 
         set_inputs(&inputs[1..]);
         engine.render();
-        assert_eq!(wires(engine.read()), [[0x80, 62, 0]]);
+        if mpe {
+            assert_eq!(
+                wires(engine.read()),
+                [[0xa0, 60, 0], [0xa0, 62, 0], [0x80, 62, 0]]
+            );
+        } else {
+            assert_eq!(wires(engine.read()), [[0x80, 62, 0]]);
+        }
 
         inject(a, [0x83, 60, 0]);
         inject(b, [0x85, 60, 0]);

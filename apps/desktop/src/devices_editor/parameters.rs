@@ -411,12 +411,31 @@ impl AutomationEditor {
                 .width(ui.available_width().min(180.0))
                 .height(210.0)
                 .show_ui(ui, |ui| {
-                    for choice in std::iter::once(first).chain(eligible) {
-                        if ui
-                            .selectable_label(choice.index == parameter.index, choice.name.as_ref())
-                            .clicked()
-                        {
+                    let mut choices: Vec<_> = std::iter::once(first).chain(eligible).collect();
+                    choices.sort_by_key(|choice| {
+                        automation_points(lanes, card.slot, choice.index).is_empty()
+                    });
+                    for choice in choices {
+                        let automated =
+                            !automation_points(lanes, card.slot, choice.index).is_empty();
+                        let name = if automated {
+                            format!("• {}", choice.name)
+                        } else {
+                            choice.name.to_string()
+                        };
+                        let response = ui
+                            .push_id(choice.index, |ui| {
+                                ui.selectable_label(choice.index == parameter.index, name)
+                            })
+                            .inner;
+                        if automated {
+                            ui.ctx().accesskit_node_builder(response.id, |node| {
+                                node.set_label(format!("{}, automated", choice.name));
+                            });
+                        }
+                        if response.clicked() {
                             self.select(card.id, choice);
+                            ui.close();
                         }
                     }
                 });

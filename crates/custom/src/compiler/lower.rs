@@ -2,7 +2,7 @@
 
 mod expression;
 mod metadata;
-pub(super) use metadata::module_name;
+pub(super) use metadata::{module_card, module_name};
 
 use std::collections::{HashMap, HashSet};
 

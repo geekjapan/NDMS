@@ -69,6 +69,13 @@ fn evaluate(request: Request) -> Outcome {
             })
         || request
             .project
+            .shared_live
+            .as_ref()
+            .is_some_and(|snapshot| {
+                !matches!(request.mode, RunMode::Run) || snapshot.len() > crate::live::MAX_BYTES
+            })
+        || request
+            .project
             .shared_appearance
             .as_ref()
             .is_some_and(|snapshot| {
@@ -862,7 +869,7 @@ fn install_bridge<'js>(
     let declare = Function::new(ctx.clone(), {
         let state = state.clone();
         move |ctx: Ctx<'js>, value: Value<'js>| {
-            let encoded = encoded_json(&ctx, value)?;
+            let encoded = encoded_json(&ctx, value.clone())?;
             let mut state = state.borrow_mut();
             if !state.accepting_declarations || state.declaration.is_some() {
                 return Err(state.reject(&ctx, "only one top-level tool declaration is allowed"));
@@ -870,7 +877,7 @@ fn install_bridge<'js>(
             if encoded.len() > MAX_METADATA_BYTES {
                 return Err(state.reject(&ctx, "tool declaration exceeds its size limit"));
             }
-            let Ok(declaration) = serde_json::from_str::<ToolDeclaration>(&encoded) else {
+            let Ok(mut declaration) = serde_json::from_str::<ToolDeclaration>(&encoded) else {
                 return Err(state.reject(&ctx, "invalid tool declaration"));
             };
             if let Err(reason) = declaration.validate(false) {
@@ -882,6 +889,21 @@ fn install_bridge<'js>(
                 }
                 state.allow_edits = false;
             }
+            let params = value
+                .into_object()
+                .and_then(|item| item.get::<_, rquickjs::Object>("params").ok());
+            declaration.first_numeric = params
+                .into_iter()
+                .flat_map(|params| params.keys::<String>())
+                .filter_map(Result::ok)
+                .find(|name| {
+                    declaration.params.get(name).is_some_and(|param| {
+                        matches!(
+                            param.kind,
+                            crate::ParameterKind::Number | crate::ParameterKind::Int
+                        )
+                    })
+                });
             state.declaration = Some(declaration);
             Ok(())
         }
@@ -952,6 +974,19 @@ fn install_bridge<'js>(
             sample_catalog,
         )
     };
+    let live_snapshot = state
+        .borrow_mut()
+        .project
+        .shared_live
+        .take()
+        .map(|snapshot| serde_json::from_str::<ndms_mcp::LiveReadSnapshot>(&snapshot))
+        .transpose()
+        .map_err(|_| Exception::throw_type(ctx, "Invalid live engine snapshot"))?;
+    let live_reads = crate::live::READ_OPERATIONS.iter().filter(|(name, _)| {
+        live_snapshot
+            .as_ref()
+            .is_some_and(|view| view.provides(name))
+    });
     let theme_snapshot = state
         .borrow_mut()
         .project
@@ -999,6 +1034,7 @@ fn install_bridge<'js>(
                     _ => false,
                 }),
         )
+        .chain(live_reads.clone())
         .chain(source_operations.clone())
         .chain(sample_operations)
         .chain(samples_shared.then_some(&project_samples::SIMILAR))
@@ -1448,11 +1484,16 @@ fn install_bridge<'js>(
             ctx.json_parse(serialize(&result)?)
         }
     })?;
+    let live_names: Vec<_> = live_reads.map(|(name, _)| *name).collect();
     let source_tool_names: Vec<_> = source_operations.map(|(name, _)| *name).collect();
     let definition = Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: String| {
         if (!local_run && name == crate::mosaic::LOAD_OPERATION.0)
             || (!history_shared && name == "list_versions")
             || (selection.is_none() && name == "get_session_selection")
+            || (crate::live::READ_OPERATIONS
+                .iter()
+                .any(|(id, _)| *id == name)
+                && !live_names.contains(&name.as_str()))
             || (!theme_list_available && name == "list_themes")
             || (!theme_file_available && name == "get_theme")
             || (crate::source_reads::READ_OPERATIONS
@@ -1504,6 +1545,14 @@ fn install_bridge<'js>(
             }
             let args = serde_json::from_str(&encoded)
                 .map_err(|_| Exception::throw_type(&ctx, "invalid reference arguments"))?;
+            if let Some(view) = live_snapshot.as_ref().filter(|v| v.provides(&name)) {
+                let result = view
+                    .query(&name, args, |id| {
+                        state.borrow().project.tracks.iter().any(|t| t.id == id)
+                    })
+                    .map_err(|reason| Exception::throw_type(&ctx, &reason))?;
+                return ctx.json_parse(serialize(&result)?);
+            }
             if matches!(name.as_str(), "list_themes" | "get_theme") {
                 let snapshot = theme_snapshot.as_ref().ok_or(Error::Unknown)?;
                 let result = snapshot
@@ -1910,6 +1959,7 @@ fn registered_argument_names_match_their_published_contracts() {
         .chain(READ_OPERATIONS)
         .chain(project_samples::READ_OPERATIONS)
         .chain(crate::theme::READ_OPERATIONS)
+        .chain(crate::live::READ_OPERATIONS)
         .chain(crate::source_reads::READ_OPERATIONS)
         .chain(crate::factory_kits::OPERATIONS)
         .chain(crate::sample_info::import::OPERATIONS)

@@ -126,10 +126,9 @@ impl ParameterCard {
         view: &mut ViewState,
         request: &SyncSender<HostCommand>,
         learn: Option<hosted::Device>,
-    ) {
-        let Some(info) = &self.info else {
-            return;
-        };
+    ) -> Option<(u32, String, f64)> {
+        let info = self.info.as_ref()?;
+        let mut touched = None;
         if learn.is_some() {
             ui.label(theme::secondary("MIDI Learn changes the loaded editor. Save plug-in settings to apply them to the project."));
             hosted::card_status(ui);
@@ -185,7 +184,7 @@ impl ParameterCard {
                 "No matching parameters."
             };
             ui.label(theme::secondary(message));
-            return;
+            return None;
         }
         let body = ui.scope(|ui| {
             for row in visible.chunks(columns) {
@@ -206,6 +205,16 @@ impl ParameterCard {
                                     .is_ok()
                                 {
                                     self.held_midi.remove(&parameter.id);
+                                    let low = f64::from(parameter.min);
+                                    let high = f64::from(parameter.max);
+                                    let normalized = (f64::from(value) - low) / (high - low);
+                                    if normalized.is_finite() {
+                                        touched = Some((
+                                            parameter.id,
+                                            parameter.name.clone(),
+                                            normalized.clamp(0.0, 1.0),
+                                        ));
+                                    }
                                 } else {
                                     ui.label(theme::secondary("Plug-in is busy. Try again."));
                                 }
@@ -246,6 +255,7 @@ impl ParameterCard {
             self.watched = ids;
             self.last_read = Some(now);
         }
+        touched
     }
 }
 

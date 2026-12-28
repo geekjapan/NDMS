@@ -120,6 +120,7 @@ impl AxisState {
             deliberate,
             change: ValueChange {
                 normalized: f64::from(value) / 127.0,
+                source: PadControl::Axis(axis as u8).launch_source(),
                 edges: Some((pressed(before), pressed(value))),
                 write_continuous: true,
             },
@@ -148,6 +149,7 @@ pub(super) fn source_label(source: LaunchSource) -> String {
 }
 
 struct Hold {
+    control: PadControl,
     pads: BTreeSet<PadId>,
     binding: Binding,
     selected: Option<TrackId>,
@@ -208,7 +210,7 @@ impl State {
         let receiving = receiving && was_receiving;
         let launch_enabled = routing.receiving
             && !poll.overrun
-            && launch.is_some_and(|launch| launch.editing || launch.recording.is_some());
+            && launch.is_some_and(|launch| launch.editing || !launch.recording.is_empty());
         let launch_receiving =
             std::mem::replace(&mut self.launch_receiving, launch_enabled) && launch_enabled;
         let attached = |id| poll.devices.iter().any(|pad| pad.id == id);
@@ -405,6 +407,7 @@ impl State {
             let hold = Hold {
                 pads: BTreeSet::from([edge.pad]),
                 binding: binding.clone(),
+                control,
                 selected: routing.selected,
             };
             if routing.write_button(&hold, true, true, edits) {
@@ -438,6 +441,7 @@ impl Routing<'_> {
                 self.surface,
                 ValueChange {
                     normalized: if pressed { 1.0 } else { 0.0 },
+                    source: hold.control.launch_source(),
                     edges: physical_edge.then_some((!pressed, pressed)),
                     write_continuous: true,
                 },

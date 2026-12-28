@@ -239,6 +239,40 @@ impl InputDevice {
         monitor: Option<InputMonitor>,
         output_clock: Option<RecordingClock>,
     ) -> Result<Input, IoError> {
+        self.start_recording_inner(
+            generation,
+            start_frame,
+            routes,
+            monitor,
+            output_clock,
+            false,
+        )
+    }
+
+    /// A Session slot can share its ASIO output's already-running input callback.
+    pub fn start_session_recording(
+        self,
+        generation: u64,
+        start_frame: u64,
+        routes: Vec<InputRoute>,
+        monitor: Option<InputMonitor>,
+        output_clock: Option<RecordingClock>,
+    ) -> Result<Input, IoError> {
+        if routes.len() != 1 {
+            return Err(IoError::InvalidInputRoutes);
+        }
+        self.start_recording_inner(generation, start_frame, routes, monitor, output_clock, true)
+    }
+
+    fn start_recording_inner(
+        self,
+        generation: u64,
+        start_frame: u64,
+        routes: Vec<InputRoute>,
+        monitor: Option<InputMonitor>,
+        output_clock: Option<RecordingClock>,
+        share_session: bool,
+    ) -> Result<Input, IoError> {
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
         {
             #[cfg(any(target_os = "windows", test))]
@@ -262,11 +296,18 @@ impl InputDevice {
                 crate::midi_host_delta_frames(0, 0, self.config.sample_rate)?;
                 capture.sync_to_output(clock, self.config.sample_rate);
             }
-            self.start_capture(capture)
+            self.start_capture(capture, share_session)
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)))]
         {
-            let _ = (generation, start_frame, routes, monitor, output_clock);
+            let _ = (
+                generation,
+                start_frame,
+                routes,
+                monitor,
+                output_clock,
+                share_session,
+            );
             Err(IoError::InputUnsupported)
         }
     }
@@ -278,7 +319,8 @@ impl InputDevice {
         {
             let channels = self.config.channels;
             let (producer, blocks) = blocks::channel(channels, capacity_frames)?;
-            let input = self.start_capture(capture::Capture::with_blocks(channels, producer))?;
+            let input =
+                self.start_capture(capture::Capture::with_blocks(channels, producer), false)?;
             Ok((input, blocks))
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)))]
@@ -289,12 +331,16 @@ impl InputDevice {
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
-    fn start_capture(self, capture: capture::Capture) -> Result<Input, IoError> {
+    fn start_capture(
+        self,
+        capture: capture::Capture,
+        _share_session: bool,
+    ) -> Result<Input, IoError> {
         let stream = match self.device {
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             Device::Native(device) => Stream::Native(backend::start(device, self.config, capture)?),
             #[cfg(any(target_os = "windows", test))]
-            Device::Asio(device) => Stream::Asio(device.start(capture)?),
+            Device::Asio(device) => Stream::Asio(device.start(capture, _share_session)?),
         };
         Ok(Input { stream })
     }

@@ -186,6 +186,16 @@ impl PluginPublication {
             .ok_or_else(|| "The hosted device has no published approval".into())
     }
 
+    pub(crate) fn listing(&self) -> Value {
+        Value::Array(
+            self.plugins
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| entry.row(self.first_index + index as i32))
+                .collect(),
+        )
+    }
+
     pub(crate) fn run(
         &self,
         name: &str,
@@ -196,13 +206,7 @@ impl PluginPublication {
             return Err("The owner has not shared this plug-in operation".into());
         }
         match name {
-            "list_plugins" => Ok(json!(
-                self.plugins
-                    .iter()
-                    .enumerate()
-                    .map(|(index, entry)| entry.row(self.first_index + index as i32))
-                    .collect::<Vec<_>>()
-            )),
+            "list_plugins" => Ok(self.listing()),
             "find_plugin" => {
                 let id = args["identifier"]
                     .as_str()

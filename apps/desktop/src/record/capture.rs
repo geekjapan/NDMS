@@ -7,6 +7,32 @@ pub(crate) fn midi_source_uid(id: i32) -> String {
     format!("ndms-midi-port:{id}")
 }
 
+fn slot_midi_ports(track: &serde_json::Value, settings: &Settings) -> Vec<(i32, u16)> {
+    use ndms_session::MidiInputRouting;
+    match MidiInputRouting::from_track(track) {
+        MidiInputRouting::All(_) => settings
+            .midi_device
+            .into_iter()
+            .filter_map(|id| {
+                let channels =
+                    capture_midi_channels(track, Some(&midi_source_uid(id)), settings.midi_channel);
+                (channels != 0).then_some((id, channels))
+            })
+            .collect(),
+        MidiInputRouting::Ports(ports) => ports
+            .into_iter()
+            .filter_map(|port| {
+                #[cfg(target_os = "macos")]
+                let uid = port.uid.as_str();
+                #[cfg(not(target_os = "macos"))]
+                let uid = port.uid.strip_prefix("ndms-midi-port:")?;
+                let id = uid.parse().ok()?;
+                (port.channels != 0).then_some((id, port.channels))
+            })
+            .collect(),
+    }
+}
+
 fn capture_midi_channels(track: &serde_json::Value, uid: Option<&str>, channel: u8) -> u16 {
     let selected_channel = match channel {
         0 => u16::MAX,
@@ -44,6 +70,7 @@ use crate::playback::{ArrangementCountIn, ArrangementRolling, Playback};
 pub(super) struct Settings {
     pub(super) audio_device: Option<String>,
     pub(super) midi_device: Option<i32>,
+    pub(super) midi_mpe: crate::settings::MpeInputPreferences,
     pub(super) gamepad: bool,
     pub(super) midi_channel: u8,
     pub(super) midi_replace: bool,
@@ -63,6 +90,7 @@ impl Default for Settings {
         Self {
             audio_device: None,
             midi_device: None,
+            midi_mpe: Default::default(),
             gamepad: false,
             midi_channel: 0,
             midi_replace: false,
@@ -472,7 +500,7 @@ impl Capture {
         let mut selected_audio = Vec::new();
         let mut bus_tracks = Vec::new();
         let mut midi_routes = Vec::new();
-        let mut midi_masks = Vec::new();
+        let mut midi_masks = std::collections::BTreeMap::<i32, Vec<(usize, u16)>>::new();
         let mut pad_masks = Vec::new();
         let mut armed_midi = false;
         let midi_uid = settings.midi_device.map(midi_source_uid);
@@ -492,23 +520,37 @@ impl Capture {
                 },
                 1 => {
                     armed_midi = true;
-                    let mask = if settings.gamepad && midi_uid.is_none() {
-                        0
-                    } else {
-                        capture_midi_channels(track, midi_uid.as_deref(), settings.midi_channel)
-                    };
+                    let mut physical = false;
+                    if slot.is_some() {
+                        for (id, mask) in slot_midi_ports(track, settings) {
+                            let routes = midi_masks.entry(id).or_default();
+                            if let Some((_, channels)) = routes.first_mut() {
+                                *channels |= mask;
+                            } else {
+                                routes.push((index, mask));
+                            }
+                            physical = true;
+                        }
+                    } else if let Some(id) = settings.midi_device {
+                        let mask = capture_midi_channels(
+                            track,
+                            midi_uid.as_deref(),
+                            settings.midi_channel,
+                        );
+                        if mask != 0 {
+                            midi_masks.entry(id).or_default().push((index, mask));
+                            physical = true;
+                        }
+                    }
                     let gamepad_mask = if settings.gamepad {
                         capture_midi_channels(track, None, 1)
                     } else {
                         0
                     };
-                    if mask != 0 {
-                        midi_masks.push((index, mask));
-                    }
                     if gamepad_mask != 0 {
                         pad_masks.push((index, gamepad_mask));
                     }
-                    if mask != 0 || gamepad_mask != 0 {
+                    if physical || gamepad_mask != 0 {
                         midi_routes.push(MidiRoute {
                             track: index,
                             mode: if settings.midi_replace {
@@ -527,7 +569,7 @@ impl Capture {
         }
         if selected_audio.is_empty() && bus_tracks.is_empty() && midi_routes.is_empty() {
             return Err(if armed_midi {
-                "No armed MIDI track matches the selected source and channel.".into()
+                "No armed MIDI track matches the selected MIDI source and channel.".into()
             } else {
                 "Arm at least one audio or MIDI track.".into()
             });
@@ -670,12 +712,8 @@ impl Capture {
             None
         } else {
             Some(midi::Plan {
-                device: if midi_masks.is_empty() {
-                    None
-                } else {
-                    Some(settings.midi_device.ok_or("Select a MIDI source.")?)
-                },
-                tracks: midi_masks,
+                ports: midi_masks.into_iter().collect(),
+                mpe: settings.midi_mpe,
                 gamepad_tracks: pad_masks,
             })
         };
@@ -769,7 +807,23 @@ impl Capture {
         };
         let input = device
             .map(|device| {
-                device.start_recording(generation, span.start, routes, input_monitor, audio_clock)
+                if slot.is_some() {
+                    device.start_session_recording(
+                        generation,
+                        span.start,
+                        routes,
+                        input_monitor,
+                        audio_clock,
+                    )
+                } else {
+                    device.start_recording(
+                        generation,
+                        span.start,
+                        routes,
+                        input_monitor,
+                        audio_clock,
+                    )
+                }
             })
             .transpose()
             .map_err(|error| {
@@ -875,8 +929,8 @@ impl Capture {
     pub(super) fn synthetic_slot(
         root: &Path,
         origin: Origin,
-        _: &ProjectSession,
-        _: &Settings,
+        session: &ProjectSession,
+        settings: &Settings,
         _: Option<u32>,
         target: Target,
     ) -> Result<(Self, Option<OutputMonitor>), String> {
@@ -890,6 +944,12 @@ impl Capture {
             loop_frames: None,
             project_loop: None,
         };
+        let audio = plan.kind == ndms_session::SessionTakeKind::Audio;
+        let source = audio
+            .then(|| hardware_channels(&session.document().manifest()["tracks"][plan.track_index]))
+            .transpose()?;
+        let frame_count = if audio { 2_048 } else { 1_024 };
+        let end = plan.start_frame + frame_count;
         let (mut stream, recorder) = open(
             root,
             RecordingConfig {
@@ -900,35 +960,52 @@ impl Capture {
                 punch_out: span.punch_out,
                 loop_frames: None,
                 project_loop: None,
-                audio_queue_frames: 0,
+                audio_queue_frames: if audio { 4_096 } else { 0 },
                 event_queue_capacity: 8,
-                audio: vec![],
-                midi: vec![MidiRoute {
-                    track: plan.track_index,
-                    mode: MidiMode::Overdub,
-                }],
+                audio: source
+                    .map(|(first, width)| {
+                        AudioSource::Physical(first, width).route(plan.track_index, settings)
+                    })
+                    .into_iter()
+                    .collect(),
+                midi: (!audio)
+                    .then_some(MidiRoute {
+                        track: plan.track_index,
+                        mode: MidiMode::Overdub,
+                    })
+                    .into_iter()
+                    .collect(),
                 session_slots: false,
             },
             origin.manual_bpm,
         )?;
-        let pitch = if plan.start_frame == 0 { 61 } else { 73 };
-        let event = ndms_midi::MidiEvent {
-            track: plan.track_index,
-            role: 0,
-            channel: 0,
-            frame_offset: 0,
-            kind: ndms_midi::MidiEventKind::NoteOn {
-                note_id: 1,
-                pitch,
-                velocity: ndms_midi::normalized_velocity(90),
-            },
-        };
-        assert_eq!(
-            stream
-                .midi
-                .push(origin.stamp.generation, plan.start_frame + 120, &[event]),
-            1
-        );
+        if let Some((first, _)) = source {
+            let sample = if first == 0 { 0.25 } else { -0.5 };
+            let frames = vec![[sample; 2]; frame_count as usize];
+            assert_eq!(
+                stream.audio[0].push(origin.stamp.generation, plan.start_frame, &frames),
+                frames.len()
+            );
+        } else {
+            let pitch = if plan.start_frame == 0 { 61 } else { 73 };
+            let event = ndms_midi::MidiEvent {
+                track: plan.track_index,
+                role: 0,
+                channel: 0,
+                frame_offset: 0,
+                kind: ndms_midi::MidiEventKind::NoteOn {
+                    note_id: 1,
+                    pitch,
+                    velocity: ndms_midi::normalized_velocity(90),
+                },
+            };
+            assert_eq!(
+                stream
+                    .midi
+                    .push(origin.stamp.generation, plan.start_frame + 120, &[event]),
+                1
+            );
+        }
         Ok((
             Self {
                 origin,
@@ -938,7 +1015,7 @@ impl Capture {
                 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
                 midi: None,
                 rate: plan.rate,
-                now: plan.start_frame + 1_024,
+                now: end,
                 span,
                 arrangement_beat: None,
                 count_in: None,
@@ -1141,7 +1218,7 @@ impl Capture {
     pub(super) fn gamepad_notes(
         &mut self,
         _sampled_at: u64,
-        _notes: Vec<(u64, ndms_midi::MidiEventKind)>,
+        _notes: &[(u64, ndms_midi::MidiEventKind)],
         overrun: bool,
     ) {
         if overrun && self.gamepad_start().is_some() {

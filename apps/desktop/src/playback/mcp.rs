@@ -3,13 +3,78 @@
 use super::{Playback, SlotState, stamp};
 use ndms_mcp::{
     CpuLoad, EngineDiagnosticsView, HostAction, HostOutcome, HostRequest, HostRequestError,
-    SessionAction, SessionRuntimeView, SessionSlotState, SessionSlotView,
+    MeterLevels, MeterView, SessionAction, SessionRuntimeView, SessionSlotState, SessionSlotView,
 };
 use ndms_realtime::{Control, SessionOutcome, SessionRequestId};
 use ndms_session::{ProjectSession, TrackId};
 use std::collections::BTreeMap;
 
 impl Playback {
+    pub(crate) fn observe_mcp_meters(&mut self, enabled: bool) {
+        if self.mcp_meters && !enabled && !self.mixer_visible {
+            self.clear_mixer_meters();
+        }
+        self.mcp_meters = enabled;
+    }
+
+    pub(crate) fn mcp_mixer_levels(&self, session: &ProjectSession) -> Option<MeterView> {
+        let expected = stamp(session);
+        let output = self.output.as_ref()?;
+        if output.status().needs_reconnect {
+            return None;
+        }
+        let snapshot = output.snapshot();
+        let (measured, master) = self.mixer_master_level?;
+        if measured != expected
+            || snapshot.stamp != expected
+            || snapshot.closed
+            || snapshot.faulted
+            || snapshot.render_faulted
+            || self.mixer_reader.as_ref()?.0 != expected
+        {
+            return None;
+        }
+        let levels = |level: ndms_engine::MixerLevel| MeterLevels {
+            peak_l: level.peak[0],
+            peak_r: level.peak[1],
+            rms_l: level.rms[0],
+            rms_r: level.rms[1],
+        };
+        Some(MeterView {
+            stamp: session.stamp(),
+            master: levels(master),
+            tracks: self
+                .mixer_levels
+                .iter()
+                .enumerate()
+                .filter_map(|(index, level)| Some((session.track_id(index)?, levels((*level)?))))
+                .collect(),
+        })
+    }
+
+    pub(crate) fn mcp_asio_input_labels(&self, _selected: &str) -> Option<&[String]> {
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        {
+            let active = self.active_asio()?;
+            if active.input()?.device_id != _selected {
+                return None;
+            }
+            let config = active.config();
+            let count = config
+                .active_inputs
+                .iter()
+                .take_while(|&&active| active)
+                .count();
+            // The MCP view uses dense one-based indices, so it cannot describe gaps.
+            if count == 0 || config.active_inputs[count..].contains(&true) {
+                return None;
+            }
+            config.input_channels.get(..count)
+        }
+        #[cfg(not(all(windows, target_pointer_width = "64")))]
+        None
+    }
+
     pub(crate) fn can_mcp_audition(&self) -> bool {
         !self.preparing
             && self

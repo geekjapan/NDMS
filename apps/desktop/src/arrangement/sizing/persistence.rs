@@ -21,6 +21,8 @@ struct SavedLayout {
     header_width: f32,
     track_heights: Vec<SavedHeight>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    master_height: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     automation_shown: Option<Vec<i64>>,
 }
 
@@ -41,6 +43,9 @@ impl Arrangement {
             Ok(Some(bytes)) => {
                 if let Ok(layout) = parse(&bytes) {
                     self.sizing.header = layout.header_width.round().clamp(MIN_HEADER, MAX_HEADER);
+                    if let Some(height) = layout.master_height {
+                        self.sizing.master = height.clamp(MIN_ROW, MAX_ROW);
+                    }
                     for row in layout.track_heights {
                         if let Some(track) = song.tracks.get(row.index)
                             && row.kind == track.kind
@@ -64,6 +69,9 @@ impl Arrangement {
                     if let Some(width) = legacy["headerWidth"].as_f64() {
                         self.sizing.header =
                             width.round().clamp(MIN_HEADER.into(), MAX_HEADER.into()) as f32;
+                    }
+                    if let Some(height) = legacy["masterHeight"].as_f64() {
+                        self.sizing.master = height.clamp(MIN_ROW.into(), MAX_ROW.into()) as f32;
                     }
                     for row in crate::song::array(&legacy["trackHeights"]) {
                         if let (Some(index), Some(height)) =
@@ -95,6 +103,7 @@ impl Arrangement {
         let layout = SavedLayout {
             version: 1,
             header_width: self.sizing.header,
+            master_height: (self.sizing.master != ROW).then_some(self.sizing.master),
             automation_shown: self.saved_lanes(song),
             track_heights: song
                 .tracks

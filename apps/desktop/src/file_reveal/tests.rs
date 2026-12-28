@@ -100,9 +100,13 @@ fn arrangement_menu_reverses_only_selected_audio_in_one_undo_step() {
     let document = ProjectDocument::new().with_manifest(json!({
         "formatVersion": 39,
         "tracks": [
-            {"type":0,"name":"A","audioClips":[
+            {"type":3,"name":"Group","editLink":true},
+            {"type":0,"name":"A","groupId":0,"audioClips":[
                 {"name":"Forward","sample":"first.wav","lengthFrames":48000,"startBeat":1},
                 {"name":"Reversed","sample":"second.wav","lengthFrames":48000,"startBeat":4,"reversed":true}
+            ]},
+            {"type":0,"name":"B","groupId":0,"audioClips":[
+                {"name":"Peer","sample":"peer.wav","lengthFrames":48000,"startBeat":1}
             ]},
             {"type":1,"name":"M","midiClips":[
                 {"name":"Phrase","startBeat":1,"lengthBeats":2}
@@ -151,6 +155,7 @@ fn arrangement_menu_reverses_only_selected_audio_in_one_undo_step() {
     }
     click(&mut run, reversed, PointerButton::Secondary);
     let (_, menu) = run(vec![]);
+    assert!(control(&menu, "Locate ⏵").is_none());
     click(
         &mut run,
         center(&menu, "Un-reverse"),
@@ -169,17 +174,16 @@ fn arrangement_menu_reverses_only_selected_audio_in_one_undo_step() {
         PointerButton::Primary,
     );
 
-    let clips = &session.document().manifest()["tracks"][0]["audioClips"];
-    assert_eq!(clips[0]["reversed"], false);
-    assert_eq!(clips[1]["reversed"], false);
-    assert_eq!(
-        session.document().manifest()["tracks"][1],
-        original["tracks"][1]
-    );
+    let tracks = &session.document().manifest()["tracks"];
+    assert_eq!(tracks[1]["audioClips"][0]["reversed"], false);
+    assert_eq!(tracks[1]["audioClips"][1]["reversed"], false);
+    assert_eq!(tracks[2]["audioClips"][0]["reversed"], false);
+    assert_eq!(tracks[3], original["tracks"][3]);
     session.undo(session.stamp()).unwrap();
-    let clips = &session.document().manifest()["tracks"][0]["audioClips"];
-    assert_eq!(clips[0]["reversed"], true);
-    assert_eq!(clips[1]["reversed"], true);
+    let tracks = &session.document().manifest()["tracks"];
+    assert_eq!(tracks[1]["audioClips"][0]["reversed"], true);
+    assert_eq!(tracks[1]["audioClips"][1]["reversed"], true);
+    assert_eq!(tracks[2]["audioClips"][0]["reversed"], true);
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &original);
 
@@ -252,6 +256,19 @@ fn arrangement_and_session_menu_reveal_original_then_bundle_without_launching() 
     };
     let (_, initial) = run(vec![]);
     click(&mut run, center(&initial, "Cut"), PointerButton::Secondary);
+    let (_, menu) = run(vec![]);
+    click(&mut run, center(&menu, "Locate ⏵"), PointerButton::Primary);
+    let (_, choices) = run(vec![]);
+    let (location, _) = click(
+        &mut run,
+        center(&choices, "In browser"),
+        PointerButton::Primary,
+    );
+    assert!(matches!(location, Some(ClipLocation::Browser(reference))
+        if session.document().resolve_sample(&reference).unwrap() == original));
+
+    let (_, timeline) = run(vec![]);
+    click(&mut run, center(&timeline, "Cut"), PointerButton::Secondary);
     let reference = choose_file_manager(&mut run, true).unwrap();
     assert_eq!(
         session.document().resolve_sample(&reference).unwrap(),
@@ -290,6 +307,13 @@ fn arrangement_and_session_menu_reveal_original_then_bundle_without_launching() 
     assert_eq!(
         session.document().resolve_sample(&reference).unwrap(),
         bundle
+    );
+    assert_eq!(
+        studio.session_selection(&session),
+        Some(crate::studio::SessionSelection::Slot {
+            track: session.track_id(0).unwrap(),
+            scene: 0,
+        })
     );
 }
 
@@ -346,7 +370,7 @@ fn file_manager_command_reveals_only_canonical_existing_files_with_literal_argum
 
 #[test]
 #[cfg(unix)]
-fn clip_menu_does_not_offer_missing_or_escaping_files_in_an_unsaved_project() {
+fn clip_menu_does_not_offer_missing_escaping_or_staged_files_in_an_unsaved_project() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().canonicalize().unwrap();
     let root = dir.join("approved");
@@ -354,22 +378,32 @@ fn clip_menu_does_not_offer_missing_or_escaping_files_in_an_unsaved_project() {
     let outside = dir.join("outside.wav");
     fs::write(&outside, b"synthetic").unwrap();
     std::os::unix::fs::symlink(&outside, root.join("escape.wav")).unwrap();
-    let document = ProjectDocument::new().with_asset_roots(&[root]).unwrap();
-    let ctx = context();
-    let clip = json!({"source": outside, "sample": "escape.wav"});
-    let mut run = |events| {
-        frame(&ctx, events, |ui| {
-            let mut location = None;
-            clip_menu(ui, &document, &clip, &mut location);
-            location
-        })
-    };
-    let (_, initial) = run(vec![]);
-    click(&mut run, center(&initial, "Locate"), PointerButton::Primary);
-    let (_, choices) = run(vec![]);
-    assert!(control(&choices, "In browser").unwrap().is_disabled());
-    let label = format!("In {}", manager_name());
-    assert!(control(&choices, &label).unwrap().is_disabled());
-    let (action, _) = click(&mut run, center(&choices, &label), PointerButton::Primary);
-    assert!(action.is_none());
+    let staged = dir.join("staged.wav");
+    fs::write(&staged, b"synthetic").unwrap();
+    let document = ProjectDocument::new()
+        .with_asset_roots(&[root])
+        .unwrap()
+        .with_sample_file(&dir, &staged)
+        .unwrap();
+    for clip in [
+        json!({"source": outside, "sample": "escape.wav"}),
+        json!({"sample": staged}),
+    ] {
+        let ctx = context();
+        let mut run = |events| {
+            frame(&ctx, events, |ui| {
+                let mut location = None;
+                clip_menu(ui, &document, &clip, &mut location);
+                location
+            })
+        };
+        let (_, initial) = run(vec![]);
+        click(&mut run, center(&initial, "Locate"), PointerButton::Primary);
+        let (_, choices) = run(vec![]);
+        assert!(control(&choices, "In browser").unwrap().is_disabled());
+        let label = format!("In {}", manager_name());
+        assert!(control(&choices, &label).unwrap().is_disabled());
+        let (action, _) = click(&mut run, center(&choices, &label), PointerButton::Primary);
+        assert!(action.is_none());
+    }
 }

@@ -8,6 +8,7 @@ mod eligibility_tests;
 use super::*;
 use crate::{
     arrangement::{ClipClipboardAction, Scale, clipboard_shortcut, delete_pressed},
+    devices_editor::HostedFocus,
     edit_grid::EditGrid,
     editor::AutomationPreview,
     song::Track,
@@ -39,7 +40,8 @@ pub(crate) struct ArrangementLanes {
 
 #[derive(Default)]
 struct Row {
-    key: Option<Address>,
+    parameter: Option<AutomationTarget>,
+    hosted: Option<HostedFocus>,
     edit: Lanes,
     drag: Option<Drag>,
     visible: bool,
@@ -106,6 +108,46 @@ impl<'a> Owner<'a> {
             return None;
         }
         Some(array(&lane["points"]))
+    }
+
+    fn automated(&self, key: Address) -> bool {
+        self.points(key).is_some_and(|points| !points.is_empty())
+    }
+
+    fn address(&self, target: AutomationTarget) -> Option<Address> {
+        match target {
+            AutomationTarget::Volume { track } if self.id() == Some(track) => Some(VOLUME),
+            AutomationTarget::Pan { track } if self.id() == Some(track) => Some(PAN),
+            AutomationTarget::MasterVolume if self.id().is_none() => Some(VOLUME),
+            AutomationTarget::MasterPan if self.id().is_none() => Some(PAN),
+            AutomationTarget::MidiController { track, controller } if self.id() == Some(track) => {
+                Some(Address(7, -1, i64::from(controller)))
+            }
+            AutomationTarget::MasterDevice { index, param } if self.id().is_none() => {
+                Some(Address(2, index as i64, param as i64))
+            }
+            AutomationTarget::Device { device, param } => {
+                let track = self.id()?;
+                for (kind, slots) in [
+                    (DeviceKind::Instrument, 1),
+                    (DeviceKind::Audio, array(&self.node["devices"]).len()),
+                    (DeviceKind::Midi, array(&self.node["midiEffects"]).len()),
+                ] {
+                    if let Some(slot) = (0..slots)
+                        .find(|&slot| self.session.device_id(track, kind, slot) == Some(device))
+                    {
+                        let (kind, slot) = match kind {
+                            DeviceKind::Instrument => (2, -1),
+                            DeviceKind::Audio => (2, slot as i64),
+                            DeviceKind::Midi => (4, slot as i64),
+                        };
+                        return Some(Address(kind, slot, param as i64));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
     }
 
     fn base(&self, key: Address) -> Option<Control> {
@@ -205,16 +247,27 @@ impl<'a> Owner<'a> {
         include_tempo: bool,
     ) -> Option<Address> {
         let mut picked = None;
-        let mut option = |ui: &mut Ui, id: Address, label: String| {
+        let mut option = |ui: &mut Ui, id: Address, label: String, quick_access: bool| {
             let Some(points) = self.points(id) else {
                 return;
             };
-            let label = if points.is_empty() {
-                label
-            } else {
+            let automated = !points.is_empty();
+            let text = if automated {
                 format!("• {label}")
+            } else {
+                label.clone()
             };
-            if ui.selectable_label(key == Some(id), label).clicked() {
+            let response = ui
+                .push_id((quick_access, id.0, id.1, id.2), |ui| {
+                    ui.selectable_label(key == Some(id), text)
+                })
+                .inner;
+            if automated {
+                ui.ctx().accesskit_node_builder(response.id, |node| {
+                    node.set_label(format!("{label}, automated"));
+                });
+            }
+            if response.clicked() {
                 picked = Some(id);
                 ui.close();
             }
@@ -226,7 +279,7 @@ impl<'a> Owner<'a> {
                 .filter(|&id| self.id().is_some() || id != VOLUME),
         );
         let mut pinned = false;
-        for id in automated.filter(|&id| self.points(id).is_some_and(|points| !points.is_empty())) {
+        for id in automated.filter(|&id| self.automated(id)) {
             let label = if id == TEMPO && include_tempo {
                 Some("Tempo".into())
             } else {
@@ -241,26 +294,37 @@ impl<'a> Owner<'a> {
             };
             if let Some(label) = label {
                 pinned = true;
-                option(ui, id, label);
+                option(ui, id, label, true);
             }
         }
         if pinned {
             ui.separator();
         }
-        option(ui, VOLUME, "Volume".into());
+        option(ui, VOLUME, "Volume".into(), false);
         if include_tempo {
-            option(ui, TEMPO, "Tempo".into());
+            option(ui, TEMPO, "Tempo".into(), false);
         }
-        option(ui, PAN, "Pan".into());
+        option(ui, PAN, "Pan".into(), false);
         if self.node["type"] == 1 && self.id().is_some() {
             ui.menu_button("MIDI controllers", |ui| {
                 egui::ScrollArea::vertical()
                     .max_height(260.)
                     .show(ui, |ui| {
-                        for cc in controller::COMMON.into_iter().chain((0..128).filter(|cc| {
-                            controller::valid(*cc) && !controller::COMMON.contains(cc)
-                        })) {
-                            option(ui, Address(7, -1, i64::from(cc)), controller::label(cc));
+                        let mut controllers: Vec<_> = controller::COMMON
+                            .into_iter()
+                            .chain((0..128).filter(|cc| {
+                                controller::valid(*cc) && !controller::COMMON.contains(cc)
+                            }))
+                            .collect();
+                        controllers
+                            .sort_by_key(|&cc| !self.automated(Address(7, -1, i64::from(cc))));
+                        for cc in controllers {
+                            option(
+                                ui,
+                                Address(7, -1, i64::from(cc)),
+                                controller::label(cc),
+                                false,
+                            );
                         }
                     });
             });
@@ -283,7 +347,7 @@ impl<'a> Owner<'a> {
                                 ui.weak("No editable parameters");
                             }
                             for (id, control) in controls {
-                                option(ui, *id, control.name.clone());
+                                option(ui, *id, control.name.clone(), false);
                             }
                         });
                 });
@@ -303,24 +367,42 @@ fn device_title(kind: DeviceKind, index: usize) -> String {
 
 impl Row {
     fn parameter(&mut self, owner: &Owner<'_>) -> Address {
-        if let Some(key) = self.key {
-            return key;
+        if let Some(target) = self.parameter {
+            return owner.address(target).unwrap_or(VOLUME);
         }
-        if owner.id().is_none() && owner.points(VOLUME).is_some_and(|curve| !curve.is_empty()) {
+        if owner.id().is_none() && owner.automated(VOLUME) {
             return VOLUME;
         }
-        self.key = array(&owner.node["automation"])
+        let key = array(&owner.node["automation"])
             .iter()
             .filter(|lane| !array(&lane["points"]).is_empty())
             .filter_map(Address::from_lane)
-            .find(|&id| owner.points(id).is_some() && self.resolve(owner, id).is_some());
-        self.key.unwrap_or(VOLUME)
+            .find_map(|key| {
+                owner.points(key)?;
+                let control = self.resolve(owner, key)?;
+                Some((key, control.lane.target))
+            });
+        if let Some((key, target)) = key {
+            self.parameter = Some(target);
+            key
+        } else {
+            VOLUME
+        }
     }
 
-    fn select(&mut self, key: Address) {
+    fn select(&mut self, owner: &Owner<'_>, key: Address) {
         self.clear_drag();
         self.edit.automation_range = None;
-        self.key = Some(key);
+        self.hosted = None;
+        self.parameter = self.resolve(owner, key).map(|control| control.lane.target);
+    }
+
+    fn hosted(&self, owner: &Owner<'_>) -> Option<(&HostedFocus, i64)> {
+        let focus = self.hosted.as_ref()?;
+        let (slot, _) = owner
+            .session
+            .hosted_device(owner.id()?, focus.device, focus.plugin)?;
+        Some((focus, slot.map_or(-1, |slot| slot as i64)))
     }
 
     fn resolve(&mut self, owner: &Owner<'_>, key: Address) -> Option<Control> {
@@ -346,12 +428,14 @@ impl Row {
         {
             return &self.devices[index].choices;
         }
+        let mut choices: Vec<_> = owner.controls(kind, slot).collect();
+        choices.sort_by_cached_key(|(key, _)| !owner.automated(*key));
         &self
             .devices
             .push_mut(DeviceControls {
                 kind,
                 slot,
-                choices: owner.controls(kind, slot).collect(),
+                choices,
             })
             .choices
     }
@@ -364,6 +448,13 @@ impl Row {
 
 impl ArrangementLanes {
     pub(crate) fn begin(&mut self, session: &ProjectSession) {
+        self.sync(session);
+        for row in self.rows.values_mut() {
+            row.visible = false;
+        }
+    }
+
+    fn sync(&mut self, session: &ProjectSession) {
         let stamp = session.stamp();
         if self
             .stamp
@@ -381,9 +472,49 @@ impl ArrangementLanes {
             }
             self.stamp = Some(stamp);
         }
-        for row in self.rows.values_mut() {
-            row.visible = false;
+    }
+
+    pub(crate) fn follow(
+        &mut self,
+        session: &ProjectSession,
+        track: Option<&Track>,
+        target: AutomationTarget,
+    ) -> bool {
+        let owner = Owner::new(session, track);
+        let Some(key) = owner
+            .address(target)
+            .filter(|&key| owner.points(key).is_some())
+        else {
+            return false;
+        };
+        self.sync(session);
+        let row = self.rows.entry(owner.id()).or_default();
+        if !row
+            .resolve(&owner, key)
+            .is_some_and(|control| control.lane.target == target)
+        {
+            return false;
         }
+        if row.hosted.is_some() || row.parameter(&owner) != key {
+            row.select(&owner, key);
+        }
+        true
+    }
+
+    pub(crate) fn follow_hosted(&mut self, session: &ProjectSession, focus: HostedFocus) -> bool {
+        if session.stamp() != focus.stamp
+            || session
+                .hosted_device(focus.track, focus.device, focus.plugin)
+                .is_none()
+        {
+            return false;
+        }
+        self.sync(session);
+        let row = self.rows.entry(Some(focus.track)).or_default();
+        row.clear_drag();
+        row.edit.automation_range = None;
+        row.hosted = Some(focus);
+        true
     }
 
     pub(crate) fn cancel(&mut self) {
@@ -417,9 +548,14 @@ impl ArrangementLanes {
         let key = row.parameter(&owner);
         let name = match active {
             LaneKind::Tempo => "Tempo".to_owned(),
-            LaneKind::Parameter => row
-                .resolve(&owner, key)
-                .map_or_else(|| "Unavailable".into(), |c| c.name),
+            LaneKind::Parameter => {
+                if let Some((focus, _)) = row.hosted(&owner) {
+                    focus.name.clone()
+                } else {
+                    row.resolve(&owner, key)
+                        .map_or_else(|| "Unavailable".into(), |c| c.name)
+                }
+            }
         };
         let mut selected = None;
         egui::ComboBox::from_id_salt(("automation-target", owner.id()))
@@ -431,13 +567,14 @@ impl ArrangementLanes {
                     LaneKind::Tempo => TEMPO,
                     LaneKind::Parameter => key,
                 };
-                if let Some(id) = owner.choose(ui, row, Some(value), track.is_none()) {
+                let selected_key = row.hosted(&owner).is_none().then_some(value);
+                if let Some(id) = owner.choose(ui, row, selected_key, track.is_none()) {
                     if id == TEMPO {
                         row.clear_drag();
                         row.edit.automation_range = None;
                         selected = Some(LaneKind::Tempo);
                     } else {
-                        row.select(id);
+                        row.select(&owner, id);
                         selected = Some(LaneKind::Parameter);
                     }
                 }
@@ -480,6 +617,65 @@ impl ArrangementLanes {
         let row = self.rows.entry(owner.id()).or_default();
         row.visible = true;
         let key = row.parameter(&owner);
+        if let Some((focus, slot)) = row.hosted(&owner) {
+            let mut matching = array(&owner.node["automation"]).iter().filter(|lane| {
+                Address::from_lane(lane)
+                    .is_some_and(|Address(target, device, _)| target == 3 && device == slot)
+                    && lane["pluginParamId"]
+                        .as_str()
+                        .and_then(|id| focus.plugin.automation_parameter_number(id))
+                        == Some(focus.parameter)
+            });
+            let points = matching
+                .next()
+                .filter(|lane| matching.next().is_none() && lane["suppressRead"] != true)
+                .and_then(|lane| read_points(array(&lane["points"])))
+                .filter(|points| {
+                    points
+                        .iter()
+                        .all(|point| (0.0..=1.0).contains(&point.value))
+                })
+                .unwrap_or_default();
+            let response = ui
+                .interact(
+                    rect,
+                    ui.id().with(("automation-row", owner.id())),
+                    Sense::click(),
+                )
+                .on_hover_text("Plug-in automation is read-only here");
+            response.widget_info(|| {
+                WidgetInfo::labeled(
+                    WidgetType::Other,
+                    true,
+                    format!(
+                        "{} automation · {}",
+                        track.map_or("Master", |t| t.title.as_str()),
+                        focus.name
+                    ),
+                )
+            });
+            let graph = rect.shrink2(vec2(0., 4.));
+            draw_curve(
+                &ui.painter().with_clip_rect(rect),
+                &points,
+                |point| {
+                    pos2(
+                        scale.x(point.time),
+                        graph.bottom() - graph.height() * point.value as f32,
+                    )
+                },
+                [scale.beat(graph.left()), scale.beat(graph.right())],
+                Some(focus.normalized),
+                false,
+                color(AMBER),
+            );
+            response.context_menu(|ui| {
+                if let Some(selected) = owner.choose(ui, row, None, false) {
+                    row.select(&owner, selected);
+                }
+            });
+            return;
+        }
         let name = row
             .resolve(&owner, key)
             .map_or_else(|| "Unavailable".into(), |control| control.name);
@@ -533,29 +729,15 @@ impl ArrangementLanes {
                 ui.separator();
             }
             if let Some(selected) = owner.choose(ui, row, Some(key), false) {
-                row.select(selected);
+                row.select(&owner, selected);
             }
         });
         let Some((control, raw)) = data else {
             return;
         };
-        let Some(mut points) = raw
-            .iter()
-            .map(|p| {
-                let value = p["value"].as_f64().filter(|v| (*v as f32).is_finite())?;
-                let curve = p.get("curve").map_or(Some(0.), Value::as_f64)?;
-                if !(-1.0..=1.0).contains(&curve) {
-                    return None;
-                }
-                point(p["beat"].as_f64()?, value, curve)
-            })
-            .collect::<Option<Vec<_>>>()
-        else {
+        let Some(mut points) = read_points(raw) else {
             return;
         };
-        if points.windows(2).any(|w| w[0].time > w[1].time) {
-            return;
-        }
         if row.drag.is_none() && row.edit.range_gesture.is_none() {
             let action = context_action
                 .map(|action| {
@@ -613,6 +795,24 @@ impl ArrangementLanes {
             out,
         );
     }
+}
+
+fn read_points(raw: &[Value]) -> Option<Vec<Point>> {
+    let points: Vec<_> = raw
+        .iter()
+        .map(|p| {
+            let value = p["value"].as_f64().filter(|v| (*v as f32).is_finite())?;
+            let curve = p.get("curve").map_or(Some(0.), Value::as_f64)?;
+            if !(-1.0..=1.0).contains(&curve) {
+                return None;
+            }
+            point(p["beat"].as_f64()?, value, curve)
+        })
+        .collect::<Option<_>>()?;
+    points
+        .windows(2)
+        .all(|w| w[0].time <= w[1].time)
+        .then_some(points)
 }
 
 impl Row {

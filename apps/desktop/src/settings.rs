@@ -8,13 +8,16 @@ use std::{
 };
 
 mod appearance;
+mod plugin_scan;
 pub(crate) mod plugin_visibility;
 mod shortcuts;
 #[cfg(test)]
 mod user_theme_tests;
 use shortcuts::Slot;
 
-use crate::theme;
+use crate::{scripting::PaletteTool, theme};
+
+pub(crate) const MAX_PERFORMANCE_MIDI_INPUTS: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum Shortcut {
@@ -77,6 +80,7 @@ pub enum Shortcut {
     OctaveUp,
     VelocityDown,
     VelocityUp,
+    UserTool([u8; 16]),
 }
 
 use Shortcut::*;
@@ -381,6 +385,7 @@ impl Language {
                 "デバイスは下部の詳細パネルに表示されています。"
             }
             "Track headers" => "トラックヘッダー",
+            "Track headers on the right" => "トラックヘッダーを右側に表示",
             "Clip editor panel" => "クリップエディターパネル",
             "Left" => "左",
             "Right" => "右",
@@ -400,6 +405,15 @@ impl Language {
             "Bars" => "バー",
             "Colour theme" => "配色テーマ",
             "User themes" => "ユーザーテーマ",
+            "User theme" => "ユーザーテーマ",
+            "Duplicate" => "複製",
+            "warning" | "warnings" => "件の警告",
+            "Open themes folder" => "テーマフォルダーを開く",
+            "Could not open themes folder" => "テーマフォルダーを開けませんでした",
+            "Could not duplicate theme" => "テーマを複製できませんでした",
+            "The theme copy was saved but could not be loaded" => {
+                "複製したテーマを読み込めませんでした"
+            }
             "Reload themes" => "テーマを再読み込み",
             "Theme files go in the Themes folder in NDMS’s data directory." => {
                 "テーマファイルは NDMS のデータディレクトリ内の Themes フォルダーに置きます。"
@@ -447,6 +461,7 @@ impl Language {
             "Browser: Forward" => "ブラウザーで進む",
             "Browser: Up" => "ブラウザーで上へ",
             "Browser: Edit path" => "ブラウザーでパスを編集",
+            "Your tools" => "自分のツール",
             "Keyboard shortcuts" => "キーボードショートカット",
             "Restore defaults" => "初期設定に戻す",
             "Apply" => "適用",
@@ -533,10 +548,27 @@ impl Language {
             "Installed" => "インストール済み",
             "Built-in skills" => "同梱スキル資料",
             "Gamepads" => "ゲームパッド",
+            "Performance MIDI inputs" => "演奏用 MIDI 入力",
+            "Refresh MIDI inputs" => "MIDI 入力を更新",
+            "Unavailable MIDI input" => "利用できない MIDI 入力",
+            "Selected MIDI input" => "選択済みの MIDI 入力",
+            "No MIDI inputs found." => "MIDI 入力が見つかりません。",
+            "Connect audio output to play armed instrument tracks." => {
+                "録音待機中のインストゥルメントトラックを演奏するには、オーディオ出力を接続します。"
+            }
+            "Enable MPE input" => "MPE 入力を有効にする",
+            "Per-note bend range" => "ノートごとのベンド範囲",
+            "semitones" => "半音",
             "Gamepad input is available on macOS." => "ゲームパッド入力は macOS で利用できます。",
             "Enable gamepad input" => "ゲームパッド入力を有効にする",
-            "Apply to enable gamepad monitoring." => {
-                "適用すると接続中のゲームパッドを確認できます。"
+            "Gamepad input is off." => "ゲームパッド入力は無効です。",
+            "Controller" => "コントローラー",
+            "Last input" => "最後の入力",
+            "Notes play on armed instrument tracks." => {
+                "ノートは録音待機中の楽器トラックで発音します。"
+            }
+            "Use MIDI Learn to map buttons, sticks, or trigger travel. A mapped button drives its assigned control." => {
+                "MIDI Learn でボタン、スティック、トリガーの移動量を割り当てられます。割り当て済みのボタンは対象のコントロールを操作します。"
             }
             "No gamepad connected." => "ゲームパッドが接続されていません。",
             "Face buttons" => "フェイスボタン",
@@ -560,7 +592,12 @@ impl Language {
             }
             "Preview shortened." => "プレビューの一部を省略しました。",
             "Assistant…" => "アシスタント…",
-            "Scripts…" => "スクリプト…",
+            "Scripts" => "スクリプト",
+            "Show scripts" => "スクリプトを表示",
+            "Assistant" => "アシスタント",
+            "Close Scripts" => "スクリプトを閉じる",
+            "Close Assistant" => "アシスタントを閉じる",
+            "Reset Scripts and Assistant split" => "スクリプトとアシスタントの分割位置をリセット",
             "Devices" => "デバイス",
             "Mixer" => "ミキサー",
             "Inspector" => "詳細",
@@ -705,6 +742,28 @@ impl Language {
             "+ Return" => "+ リターン",
             "Instrument" => "楽器",
             "Plug-ins" => "プラグイン",
+            "Plug-in scan folders" => "プラグインの検索フォルダー",
+            "Open plug-in editor on insert" => "挿入時にプラグインのエディターを開く",
+            "Allow approved plug-ins to access your X11 display when inserted." => {
+                "挿入時に承認済みのプラグインが X11 ディスプレイへアクセスすることを許可します。"
+            }
+            "Add folder…" => "フォルダーを追加…",
+            "Remove scan folder" => "検索フォルダーを削除",
+            "Choose a plug-in scan folder" => "プラグインの検索フォルダーを選択",
+            "Restore scan defaults" => "既定の検索フォルダーを復元",
+            "Rescan plug-ins" => "プラグインを再検索",
+            "The folder scan stopped." => "フォルダーの検索が停止しました。",
+            "Some folders could not be searched within the scan limits." => {
+                "一部のフォルダーを検索できませんでした。"
+            }
+            "No plug-in candidates found." => "プラグインの候補が見つかりませんでした。",
+            "Review each binary before scanning it." => {
+                "スキャン前に各バイナリーを確認してください。"
+            }
+            "Review binary" => "バイナリーを確認",
+            "Open a project or wait for the current binary scan to finish." => {
+                "プロジェクトを開くか、実行中のバイナリーのスキャンが完了するまでお待ちください。"
+            }
             "Hidden plug-ins cannot be added. Saved projects can still use them." => {
                 "非表示のプラグインは新規追加できません。保存済みのプロジェクトでは引き続き使えます。"
             }
@@ -1042,6 +1101,36 @@ impl SessionGridOrientation {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum MpeBendRange {
+    Semitones12 = 12,
+    Semitones24 = 24,
+    #[default]
+    Semitones48 = 48,
+    Semitones96 = 96,
+}
+
+impl MpeBendRange {
+    pub(crate) fn semitones(self) -> u8 {
+        self as u8
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MpeInputPreferences {
+    pub(crate) enabled: bool,
+    pub(crate) bend_range: MpeBendRange,
+}
+
+impl Default for MpeInputPreferences {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            bend_range: MpeBendRange::default(),
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -1065,6 +1154,9 @@ pub struct Preferences {
     pub arrangement_show_meter_track: bool,
     pub transport_show_time: bool,
     pub(crate) arm_on_select: bool,
+    pub(crate) midi_mpe: MpeInputPreferences,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) performance_midi_inputs: BTreeSet<i32>,
     pub(crate) gamepad_enabled: bool,
     pub(crate) gamepad_octave: i8,
     pub(crate) session_grid: SessionGridOrientation,
@@ -1081,6 +1173,8 @@ pub struct Preferences {
     pub(crate) controller_lanes: crate::editor::ControllerLanePreferences,
     pub(crate) phrase_bars: crate::edit_grid::PhraseBars,
     pub(crate) plugin_visibility: plugin_visibility::Visibility,
+    plugin_scan_paths: plugin_scan::Paths,
+    pub(crate) open_plugin_editor_on_insert: bool,
     pub(crate) recent_instruments: Vec<crate::arrangement::add_track::Instrument>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     shortcuts: BTreeMap<Shortcut, KeyboardShortcut>,
@@ -1111,6 +1205,8 @@ impl Default for Preferences {
             arrangement_show_meter_track: false,
             transport_show_time: false,
             arm_on_select: false,
+            midi_mpe: Default::default(),
+            performance_midi_inputs: BTreeSet::new(),
             gamepad_enabled: false,
             gamepad_octave: 0,
             session_grid: SessionGridOrientation::default(),
@@ -1126,6 +1222,8 @@ impl Default for Preferences {
             controller_lanes: Default::default(),
             phrase_bars: crate::edit_grid::PhraseBars::Off,
             plugin_visibility: Default::default(),
+            plugin_scan_paths: Default::default(),
+            open_plugin_editor_on_insert: false,
             recent_instruments: Vec::new(),
             shortcuts: BTreeMap::new(),
             alternate_shortcuts: BTreeMap::new(),
@@ -1158,7 +1256,7 @@ impl Preferences {
         prefs.appearance.normalize();
         // Profiles from before Fullscreen was registered may have used F11 elsewhere.
         let displaced = prefs.shortcuts.iter().find_map(|(&id, &binding)| {
-            (id != Fullscreen
+            (!matches!(id, Fullscreen | UserTool(_))
                 && binding == FULLSCREEN_BINDING
                 && prefs.slot_binding(Fullscreen, Slot::Primary) == Some(FULLSCREEN_BINDING))
             .then_some(id)
@@ -1422,6 +1520,7 @@ enum Page {
     Library,
     Shortcuts,
     AudioEngine,
+    Midi,
     Plugins,
     Connection(ConnectionPage),
 }
@@ -1436,6 +1535,7 @@ impl Page {
             Self::Library => "Library",
             Self::Shortcuts => "Shortcuts",
             Self::AudioEngine => "Audio engine",
+            Self::Midi => "MIDI",
             Self::Connection(ConnectionPage::Gamepads) => "Gamepads",
             Self::Plugins => "Plug-ins",
             Self::Connection(ConnectionPage::Remote) => "Remote",
@@ -1447,7 +1547,7 @@ impl Page {
         ui: &mut egui::Ui,
         draft: &mut Preferences,
         appearance_editor: &mut appearance::Editor,
-        shortcut_editor: &mut shortcuts::Editor,
+        (shortcut_editor, tools): (&mut shortcuts::Editor, &[PaletteTool]),
         can_change_storage: bool,
         connection_panel: impl FnOnce(ConnectionPage, &mut egui::Ui, Language),
     ) {
@@ -1455,6 +1555,29 @@ impl Page {
         let tr = |s: &'static str| lang.text(s);
         match self {
             Page::Appearance => appearance_editor.show(ui, draft),
+            Page::Midi => {
+                let mpe = &mut draft.midi_mpe;
+                ui.checkbox(&mut mpe.enabled, tr("Enable MPE input"));
+                ui.add_enabled_ui(mpe.enabled, |ui| {
+                    let range_label = ui.label(tr("Per-note bend range"));
+                    let label =
+                        |range: MpeBendRange| format!("±{} {}", range.semitones(), tr("semitones"));
+                    egui::ComboBox::from_id_salt("mpe-bend-range")
+                        .selected_text(label(mpe.bend_range))
+                        .show_ui(ui, |ui| {
+                            for range in [
+                                MpeBendRange::Semitones12,
+                                MpeBendRange::Semitones24,
+                                MpeBendRange::Semitones48,
+                                MpeBendRange::Semitones96,
+                            ] {
+                                ui.selectable_value(&mut mpe.bend_range, range, label(range));
+                            }
+                        })
+                        .response
+                        .labelled_by(range_label.id);
+                });
+            }
             Page::Connection(ConnectionPage::Gamepads) if !cfg!(target_os = "macos") => {
                 ui.label(tr("Gamepad input is available on macOS."));
             }
@@ -1542,7 +1665,7 @@ impl Page {
                 );
                 ui.small(tr("Turning this off keeps existing versions."));
             }
-            Page::Shortcuts => shortcut_editor.show(ui, draft),
+            Page::Shortcuts => shortcut_editor.show(ui, draft, tools),
             Page::Plugins => unreachable!("Plug-ins use the live catalog"),
         }
     }
@@ -1556,10 +1679,80 @@ pub struct Settings {
     appearance_editor: appearance::Editor,
     shortcut_editor: shortcuts::Editor,
     plugin_visibility_editor: plugin_visibility::Editor,
+    plugin_scan_editor: plugin_scan::Editor,
+    midi_inventory: Option<Result<ndms_io::MidiInventory, String>>,
     mcp_preview: Option<theme::SkinPreview>,
     user_skin: Option<theme::SkinPreview>,
     themes_root: Option<PathBuf>,
     themes: theme::user::UserThemes,
+}
+
+fn midi_input_choices(
+    ui: &mut egui::Ui,
+    draft: &mut Preferences,
+    inventory: &mut Option<Result<ndms_io::MidiInventory, String>>,
+) {
+    let language = draft.language;
+    let tr = |s| language.text(s);
+    ui.separator();
+    ui.strong(tr("Performance MIDI inputs"));
+    ui.small(tr("Connect audio output to play armed instrument tracks."));
+    if ui.button(tr("Refresh MIDI inputs")).clicked() {
+        *inventory = Some(ndms_io::inventory().map_err(|error| error.to_string()));
+    }
+    let missing_label = tr(if matches!(inventory, Some(Ok(_))) {
+        "Unavailable MIDI input"
+    } else {
+        "Selected MIDI input"
+    });
+    let ports = match inventory {
+        Some(Ok(inventory)) => {
+            if let Some(error) = &inventory.error {
+                ui.label(error);
+            } else if inventory.inputs.is_empty() {
+                ui.label(tr("No MIDI inputs found."));
+            }
+            inventory.inputs.as_slice()
+        }
+        Some(Err(error)) => {
+            ui.label(error.as_str());
+            &[]
+        }
+        None => &[],
+    };
+    let missing: Vec<_> = draft
+        .performance_midi_inputs
+        .iter()
+        .copied()
+        .filter(|id| ports.iter().filter(|port| port.id == *id).count() != 1)
+        .collect();
+    let mut choose = |ui: &mut egui::Ui, id, label: &str, available| {
+        let mut selected = draft.performance_midi_inputs.contains(&id);
+        if ui
+            .add_enabled(
+                selected
+                    || (available
+                        && draft.performance_midi_inputs.len() < MAX_PERFORMANCE_MIDI_INPUTS),
+                egui::Checkbox::new(&mut selected, label),
+            )
+            .changed()
+        {
+            if selected {
+                draft.performance_midi_inputs.insert(id);
+            } else {
+                draft.performance_midi_inputs.remove(&id);
+            }
+        }
+    };
+    for id in missing {
+        let label = format!("{missing_label} ({id})");
+        ui.push_id(id, |ui| choose(ui, id, &label, false));
+    }
+    for port in ports {
+        if ports.iter().filter(|other| other.id == port.id).count() == 1 {
+            ui.push_id(port.id, |ui| choose(ui, port.id, &port.name, true));
+        }
+    }
 }
 
 impl Settings {
@@ -1615,6 +1808,7 @@ impl Settings {
         self.appearance_editor = appearance::Editor::new(self.themes_root.as_deref());
         self.shortcut_editor = shortcuts::Editor::default();
         self.plugin_visibility_editor = plugin_visibility::Editor::default();
+        self.plugin_scan_editor = plugin_scan::Editor::default();
     }
 
     pub fn preview(&self) -> &Preferences {
@@ -1623,6 +1817,16 @@ impl Settings {
 
     pub fn is_open(&self) -> bool {
         self.draft.is_some()
+    }
+
+    pub(crate) fn showing_shortcuts(&self) -> bool {
+        self.is_open() && self.page == Page::Shortcuts
+    }
+
+    pub(crate) fn showing_gamepads(&self) -> bool {
+        cfg!(target_os = "macos")
+            && self.is_open()
+            && self.page == Page::Connection(ConnectionPage::Gamepads)
     }
 
     pub(crate) fn mcp_appearance_view(&self) -> ndms_mcp::AppearanceView {
@@ -1677,8 +1881,9 @@ impl Settings {
         }
     }
 
-    pub fn capture(&mut self, ctx: &Context) {
+    pub fn capture(&mut self, ctx: &Context, tools: &[PaletteTool]) {
         if let Some(draft) = self.draft.as_mut() {
+            self.shortcut_editor.drop_unavailable_tool(tools);
             self.shortcut_editor.capture(ctx, draft);
         }
     }
@@ -1688,6 +1893,11 @@ impl Settings {
         ctx: &Context,
         can_change_storage: bool,
         catalog: &[ndms_plugins::PluginDescriptor],
+        tools: &[PaletteTool],
+        mut plugin_target: Option<(
+            &mut crate::devices_editor::DeviceEditor,
+            &ndms_session::ProjectSession,
+        )>,
         mut connection_panel: impl FnMut(ConnectionPage, &mut egui::Ui, Language),
     ) {
         let Some(draft) = self.draft.as_mut() else {
@@ -1715,6 +1925,7 @@ impl Settings {
                             "Devices",
                             &[
                                 Page::AudioEngine,
+                                Page::Midi,
                                 Page::Plugins,
                                 Page::Connection(ConnectionPage::Gamepads),
                             ][..],
@@ -1762,15 +1973,40 @@ impl Settings {
                                     catalog,
                                     &mut draft.plugin_visibility,
                                 );
+                                ui.separator();
+                                let setting = ui.checkbox(
+                                    &mut draft.open_plugin_editor_on_insert,
+                                    tr("Open plug-in editor on insert"),
+                                );
+                                if cfg!(target_os = "linux") {
+                                    setting.on_hover_text(tr("Allow approved plug-ins to access your X11 display when inserted."));
+                                }
+                                ui.separator();
+                                let selected = self.plugin_scan_editor.show(
+                                    ui,
+                                    lang,
+                                    &mut draft.plugin_scan_paths,
+                                    plugin_target.as_ref().is_some_and(|(editor, session)| editor.can_review_discovered_plugins(session)),
+                                );
+                                if let Some((editor, session)) = plugin_target.as_mut() {
+                                    if let Some((format, path)) = selected {
+                                        editor.select_discovered_plugin(session, format, path);
+                                        ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+                                    }
+                                    editor.review_discovered_plugins(ui, session);
+                                }
                             } else {
                                 self.page.show(
                                     ui,
                                     draft,
                                     &mut self.appearance_editor,
-                                    &mut self.shortcut_editor,
+                                    (&mut self.shortcut_editor, tools),
                                     can_change_storage,
                                     &mut connection_panel,
                                 );
+                                if self.page == Page::Midi {
+                                    midi_input_choices(ui, draft, &mut self.midi_inventory);
+                                }
                             }
                         });
                 });
@@ -1789,6 +2025,7 @@ impl Settings {
                     self.appearance_editor.reset_accent();
                     self.shortcut_editor = shortcuts::Editor::default();
                     self.plugin_visibility_editor = plugin_visibility::Editor::default();
+                    self.plugin_scan_editor = plugin_scan::Editor::default();
                 }
                 cancel = ui.button(tr("Cancel")).clicked();
                 apply = ui
@@ -1860,6 +2097,111 @@ mod tests {
         let reopened = Preferences::load(Some(&storage));
         assert!(reopened.transport_show_time);
         assert!(reopened.classic);
+    }
+
+    #[test]
+    fn midi_mpe_settings_apply_and_persist_the_selected_range_and_toggle() {
+        use egui::{Event, RawInput, accesskit};
+
+        let mut storage = Store("(classic:true)".into());
+        let current = Preferences::load(Some(&storage));
+        assert!(current.performance_midi_inputs.is_empty());
+        assert_eq!(
+            current.midi_mpe,
+            MpeInputPreferences {
+                enabled: true,
+                bend_range: MpeBendRange::Semitones48
+            }
+        );
+
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        theme::install_offscreen(&ctx, current.classic);
+        let mut settings = Settings {
+            current,
+            midi_inventory: Some(Ok(ndms_io::MidiInventory {
+                backend: Some("synthetic"),
+                inputs: vec![ndms_io::MidiPortInfo {
+                    id: -35,
+                    name: "Test keyboard".into(),
+                }],
+                outputs: Vec::new(),
+                error: None,
+            })),
+            ..Settings::default()
+        };
+        settings.open();
+        let frame = |settings: &mut Settings, events| {
+            ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    settings.show(ctx, true, &[], &[], None, |_, _, _| ());
+                },
+            )
+        };
+        let click = |settings: &mut Settings, prior: &egui::FullOutput, text| {
+            let target = prior
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(text) || node.value() == Some(text))
+                .map(|(id, _)| *id)
+                .unwrap_or_else(|| panic!("missing Settings control {text}"));
+            frame(
+                settings,
+                vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target,
+                    data: None,
+                })],
+            )
+        };
+
+        let first = frame(&mut settings, vec![]);
+        let midi = click(&mut settings, &first, "MIDI");
+        let ranges = click(&mut settings, &midi, "±48 semitones");
+        let selected = click(&mut settings, &ranges, "±96 semitones");
+        assert_eq!(
+            settings.preview().midi_mpe.bend_range,
+            MpeBendRange::Semitones96
+        );
+        let disabled = click(&mut settings, &selected, "Enable MPE input");
+        assert!(
+            disabled
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.value() == Some("±96 semitones") && node.is_disabled())
+        );
+        assert_eq!(settings.current.midi_mpe, MpeInputPreferences::default());
+
+        let chosen = click(&mut settings, &disabled, "Test keyboard");
+        assert!(settings.current.performance_midi_inputs.is_empty());
+        assert_eq!(
+            settings.preview().performance_midi_inputs,
+            BTreeSet::from([-35])
+        );
+        click(&mut settings, &chosen, "Apply");
+        eframe::set_value(&mut storage, "preferences", &settings.current);
+        let reopened = Preferences::load(Some(&storage));
+        assert_eq!(
+            reopened.midi_mpe,
+            MpeInputPreferences {
+                enabled: false,
+                bend_range: MpeBendRange::Semitones96
+            }
+        );
+        assert!(reopened.classic);
+        assert_eq!(reopened.performance_midi_inputs, BTreeSet::from([-35]));
     }
 
     #[test]
@@ -2080,7 +2422,7 @@ mod tests {
                     events: vec![event],
                     ..Default::default()
                 },
-                |ctx| settings.capture(ctx),
+                |ctx| settings.capture(ctx, &[]),
             );
             if key == Key::K {
                 settings
@@ -2136,7 +2478,7 @@ mod tests {
                 }],
                 ..Default::default()
             },
-            |ctx| settings.capture(ctx),
+            |ctx| settings.capture(ctx, &[]),
         );
         assert!(settings.shortcut_editor.editing());
         assert_eq!(settings.preview().binding(Rename), migrated_rename);
@@ -2163,7 +2505,7 @@ mod tests {
                     }],
                     ..Default::default()
                 },
-                |ctx| settings.capture(ctx),
+                |ctx| settings.capture(ctx, &[]),
             );
             settings
                 .shortcut_editor

@@ -279,6 +279,24 @@ impl Desktop {
                 Action::ToggleFullscreen,
                 actions,
             );
+            use super::dock::TrackHeadersSide;
+            let mut headers_right =
+                self.settings.current.dock_placement.track_headers == TrackHeadersSide::Right;
+            if ui
+                .add_enabled(
+                    !self.settings.is_open(),
+                    egui::Checkbox::new(&mut headers_right, tr("Track headers on the right")),
+                )
+                .changed()
+            {
+                self.settings.current.dock_placement.track_headers = if headers_right {
+                    TrackHeadersSide::Right
+                } else {
+                    TrackHeadersSide::Left
+                };
+                ctx.request_repaint();
+                ui.close();
+            }
             let mut maximized = self.clip_maximized;
             if ui
                 .add_enabled(
@@ -319,6 +337,17 @@ impl Desktop {
                     ui.close();
                 }
             });
+            let mut scripts = self.scripts_visible;
+            if ui
+                .add_enabled(
+                    self.workspace.is_some() && !self.show_welcome,
+                    egui::Checkbox::new(&mut scripts, tr("Scripts")),
+                )
+                .changed()
+            {
+                self.toggle_scripts_dock(ctx);
+                ui.close();
+            }
             if !self.show_welcome
                 && let Some(workspace) = &self.workspace
                 && ui.button(tr("Articulation maps…")).clicked()
@@ -359,14 +388,6 @@ impl Desktop {
                 self.downloads_visible = true;
                 ui.close();
             }
-            menu(
-                ui,
-                tr("Scripts…"),
-                "",
-                self.workspace.is_some() && !self.show_welcome,
-                Action::OpenScripts,
-                actions,
-            );
             if ui
                 .add_enabled(
                     self.playback.has_remembered_custom_approvals(),

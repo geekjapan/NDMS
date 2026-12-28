@@ -74,23 +74,20 @@ impl Activity {
     }
 }
 
-pub(super) struct LiveRoute {
-    pub graph: GraphStamp,
-    pub tracks: Vec<usize>,
-}
-
 pub(super) struct Route {
     pub project: GraphStamp,
-    pub live: Option<LiveRoute>,
-    pub take: Option<PathBuf>,
+    pub live: Option<GraphStamp>,
+    pub tracks: Vec<usize>,
+    pub take: Option<(PathBuf, u64)>,
 }
 
 impl Route {
     fn accepts(&self, other: &Self) -> bool {
-        self.project == other.project
+        self.project.generation == other.project.generation
+            && self.tracks == other.tracks
             && self.take == other.take
-            && self.live.as_ref().map(|live| &live.tracks)
-                == other.live.as_ref().map(|live| &live.tracks)
+            && (self.take.is_some()
+                || (self.project == other.project && self.live.is_some() == other.live.is_some()))
     }
 }
 
@@ -98,6 +95,7 @@ impl Route {
 pub(super) struct Gamepads {
     input: Gamepad,
     enabled: bool,
+    monitoring: bool,
     devices: Vec<Device>,
     activity: BTreeMap<PadId, (Activity, Instant)>,
     pub(super) held: BTreeMap<(PadId, i32), u8>,
@@ -115,10 +113,10 @@ pub(super) fn host_time() -> u64 {
 impl Gamepads {
     pub(super) fn advance_fold(&mut self, previous: GraphStamp, next: GraphStamp) {
         self.continue_route(previous, next);
-        if let Some(live) = self.route.as_mut().and_then(|route| route.live.as_mut())
-            && live.graph == previous
+        if let Some(route) = &mut self.route
+            && route.live == Some(previous)
         {
-            live.graph = next;
+            route.live = Some(next);
         }
     }
 
@@ -130,66 +128,103 @@ impl Gamepads {
         }
     }
 
-    pub(super) fn poll(&mut self, ctx: &Context, enabled: bool) -> Poll {
-        if self.enabled != enabled {
-            self.enabled = enabled;
-            if enabled {
+    pub(super) fn poll(&mut self, ctx: &Context, enabled: bool, inspect_devices: bool) -> Poll {
+        let monitoring = enabled || inspect_devices;
+        let was_monitoring = std::mem::replace(&mut self.monitoring, monitoring);
+        let was_enabled = std::mem::replace(&mut self.enabled, enabled);
+        if monitoring != was_monitoring {
+            if monitoring {
                 #[cfg(not(test))]
                 self.input.start();
             } else {
                 self.input.stop();
             }
         }
-        if enabled {
-            ctx.request_repaint_after(Duration::from_millis(16));
-            self.input.poll()
-        } else {
-            Poll::default()
+        if !enabled {
+            self.activity.clear();
         }
+        if !monitoring {
+            return Poll::default();
+        }
+        ctx.request_repaint_after(Duration::from_millis(if enabled { 16 } else { 100 }));
+        let mut poll = self.input.poll();
+        // Drop gestures queued during discovery, including the frame that applies opt-in.
+        if !enabled || (was_monitoring && !was_enabled) {
+            poll.events.clear();
+            poll.overrun = false;
+        }
+        if !enabled {
+            poll.sampled_at = None;
+        }
+        poll
     }
 
     fn show(&self, ui: &mut Ui, language: Language) {
         let text = |label| language.text(label);
         if !self.enabled {
-            ui.label(text("Apply to enable gamepad monitoring."));
-        } else if self.devices.is_empty() {
+            ui.label(text("Gamepad input is off."));
+        }
+        let column_width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+        if self.devices.is_empty() {
             ui.label(text("No gamepad connected."));
         } else {
-            Grid::new("gamepad-devices").show(ui, |ui| {
-                for pad in &self.devices {
-                    ui.label(pad.name.to_string_lossy());
-                    if let Some((action, at)) = self.activity.get(&pad.id) {
-                        let label = action.label(language);
-                        if at.elapsed() < Duration::from_millis(450) {
-                            ui.colored_label(crate::theme::AMBER, label);
+            Grid::new("gamepad-devices")
+                .max_col_width(column_width)
+                .show(ui, |ui| {
+                    ui.strong(text("Controller"));
+                    ui.strong(text("Last input"));
+                    ui.end_row();
+                    for pad in &self.devices {
+                        ui.label(pad.name.to_string_lossy());
+                        if let Some((action, at)) = self.activity.get(&pad.id) {
+                            let label = action.label(language);
+                            if at.elapsed() < Duration::from_millis(450) {
+                                ui.colored_label(crate::theme::AMBER, label);
+                            } else {
+                                ui.label(label);
+                            }
                         } else {
-                            ui.label(label);
+                            ui.label("—");
                         }
-                    } else {
-                        ui.label("—");
+                        ui.end_row();
                     }
+                });
+        }
+        ui.separator();
+        Grid::new("gamepad-layout")
+            .max_col_width(column_width)
+            .show(ui, |ui| {
+                for (label, action) in [
+                    ("Face buttons", "C4  D4  E4  F4"),
+                    ("Bumpers and triggers", "G4  A4  B4  C5"),
+                    ("D-pad ↑ / ↓", "Octave ±1"),
+                    ("D-pad ← / →", "Velocity ±10"),
+                ] {
+                    ui.label(text(label));
+                    ui.label(text(action));
                     ui.end_row();
                 }
             });
-        }
-        ui.separator();
-        Grid::new("gamepad-layout").show(ui, |ui| {
-            for (label, action) in [
-                ("Face buttons", "C4  D4  E4  F4"),
-                ("Bumpers and triggers", "G4  A4  B4  C5"),
-                ("D-pad ↑ / ↓", "Octave ±1"),
-                ("D-pad ← / →", "Velocity ±10"),
-            ] {
-                ui.label(text(label));
-                ui.label(text(action));
-                ui.end_row();
-            }
-        });
+        ui.small(text("Notes play on armed instrument tracks."));
+        ui.small(text("Use MIDI Learn to map buttons, sticks, or trigger travel. A mapped button drives its assigned control."));
+    }
+
+    fn held_pitches(&self) -> impl Iterator<Item = u8> {
+        let held = self
+            .held
+            .values()
+            .fold(0u128, |mask, pitch| mask | (1 << pitch));
+        (0..128).filter(move |pitch| held & (1 << pitch) != 0)
     }
 
     fn route_records(&self, take: Option<(&Path, u64)>) -> bool {
-        let take = take.map(|(path, _)| path);
-        take.is_some() && self.route.as_ref().and_then(|route| route.take.as_deref()) == take
+        take.is_some()
+            && self
+                .route
+                .as_ref()
+                .and_then(|route| route.take.as_ref())
+                .map(|(path, start)| (path.as_path(), *start))
+                == take
     }
 }
 
@@ -217,15 +252,15 @@ impl Output<'_> {
         if live
             && let Some(control) = self.control.as_deref_mut()
             && let Some(route) = &typing.gamepads.route
-            && let Some(live) = &route.live
+            && let Some(graph) = route.live
             && let Err(error) = Typing::send_note(
                 control,
-                live.graph,
-                &live.tracks,
+                graph,
+                &route.tracks,
                 typing.note_kind(None, pitch, down),
             )
         {
-            if down && live.graph != route.project && error == LiveMidiSubmitError::Stale {
+            if down && graph != route.project && error == LiveMidiSubmitError::Stale {
                 return true;
             }
             self.error = Some(error);
@@ -255,10 +290,18 @@ impl Typing {
         };
         if same_route && !rebind_keys && !poll.overrun {
             if let (Some(before), Some(after)) = (&self.gamepads.route, &route)
-                && let (Some(old), Some(new)) = (&before.live, &after.live)
-                && old.graph != new.graph
+                && before.live != after.live
             {
-                self.restore_gamepad_notes(output, new);
+                if let Some(graph) = after.live {
+                    self.restore_gamepad_notes(output, graph, &after.tracks);
+                } else {
+                    // The held buttons still belong to the recording while its monitor is unavailable.
+                    for pitch in self.gamepads.held_pitches() {
+                        if !self.keyboard_pitch_held(pitch) {
+                            output.note(self, pitch, false, true, false, host_time);
+                        }
+                    }
+                }
             }
             self.gamepads.route = route;
             return since;
@@ -273,36 +316,26 @@ impl Typing {
         since.filter(|_| new_take && start.is_some() && !poll.overrun)
     }
 
-    fn restore_gamepad_notes(&self, output: &mut Output<'_>, route: &LiveRoute) {
+    fn restore_gamepad_notes(&self, output: &mut Output<'_>, graph: GraphStamp, tracks: &[usize]) {
         let Some(control) = output.control.as_deref_mut() else {
             return;
         };
         // A graph can install before a queued press reaches the old renderer.
-        let held = self
-            .gamepads
-            .held
-            .values()
-            .fold(0u128, |mask, pitch| mask | (1 << pitch));
-        if held == 0 {
+        if self.gamepads.held.is_empty() {
             return;
         }
-        let pressed: Vec<_> = route
-            .tracks
+        let pressed: Vec<_> = tracks
             .iter()
-            .map(|&track| (track, control.pressed_pitches(route.graph, track)))
+            .map(|&track| (track, control.pressed_pitches(graph, track)))
             .collect();
-        for pitch in (0..128).filter(|pitch| held & (1 << pitch) != 0) {
+        for pitch in self.gamepads.held_pitches() {
             let missing: Vec<_> = pressed
                 .iter()
                 .filter_map(|&(track, pressed)| (pressed & (1 << pitch) == 0).then_some(track))
                 .collect();
             if !missing.is_empty()
-                && let Err(error) = Typing::send_note(
-                    control,
-                    route.graph,
-                    &missing,
-                    self.note_kind(None, pitch, true),
-                )
+                && let Err(error) =
+                    Typing::send_note(control, graph, &missing, self.note_kind(None, pitch, true))
             {
                 output.error = Some(error);
             }

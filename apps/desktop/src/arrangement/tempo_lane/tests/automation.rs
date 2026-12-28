@@ -412,7 +412,7 @@ fn f1018_picker_pins_only_the_automated_device_parameter_for_each_channel() {
 
     open_picker(&mut ui, "Echo automation · Gain");
     let frame = ui.frame(vec![], Modifiers::NONE);
-    let pin = rect(&frame, "• Audio FX 2 · Gain");
+    let pin = rect(&frame, "Audio FX 2 · Gain, automated");
     assert!(pin.bottom() <= rect(&frame, "Volume").top());
     ui.click(pin.center(), PointerButton::Primary);
 
@@ -425,7 +425,7 @@ fn f1018_picker_pins_only_the_automated_device_parameter_for_each_channel() {
             .unwrap()
             .nodes
             .iter()
-            .any(|(_, node)| node.label() == Some("• Audio FX 2 · Gain"))
+            .any(|(_, node)| node.label() == Some("Audio FX 2 · Gain, automated"))
     );
     ui.frame(
         vec![key(egui::Key::Escape, Modifiers::NONE)],
@@ -434,8 +434,20 @@ fn f1018_picker_pins_only_the_automated_device_parameter_for_each_channel() {
 
     open_picker(&mut ui, "Master automation · Volume");
     let frame = ui.frame(vec![], Modifiers::NONE);
-    let pin = rect(&frame, "• Audio FX 1 · Gain");
-    assert!(rect(&frame, "• Volume").bottom() <= pin.top());
+    let pin = rect(&frame, "Audio FX 1 · Gain, automated");
+    let volume: Vec<_> = frame
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.label() == Some("Volume, automated"))
+        .filter_map(|(_, node)| node.bounds())
+        .collect();
+    assert_eq!(volume.len(), 2);
+    assert!(volume[0].y1 <= f64::from(pin.top()));
+    assert!(f64::from(pin.bottom()) <= volume[1].y0);
     assert!(pin.bottom() <= rect(&frame, "Pan").top());
     ui.click(pin.center(), PointerButton::Primary);
     let lane = rect(

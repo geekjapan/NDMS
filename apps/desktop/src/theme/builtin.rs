@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::OnceLock};
 
 use eframe::egui::{self, Color32};
 use serde::{Deserialize, Serialize};
@@ -58,9 +58,35 @@ impl Palette {
         }
     }
 
-    pub(crate) fn sample(self, classic: bool) -> [Color32; 7] {
-        let tokens = self.tokens(classic);
-        [0, 1, 3, 8, 12, 17, 18].map(|index| rgb(tokens[index]))
+    pub(crate) fn data(self, classic: bool) -> &'static serde_json::Value {
+        static PALETTES: OnceLock<[[serde_json::Value; 2]; 4]> = OnceLock::new();
+        &PALETTES.get_or_init(|| {
+            [
+                Self::StudioDark,
+                Self::EmberGraphite,
+                Self::StudioLight,
+                Self::EmberPaper,
+            ]
+            .map(|palette| {
+                [false, true].map(|classic| {
+                    serde_json::from_str(palette.document(classic)).expect("bundled Nota theme")
+                })
+            })
+        })[self as usize][usize::from(classic)]
+    }
+
+    // Nota DAW theme files at ea4778c2. Copyright (c) 2026 Nota DAW Team and contributors.
+    fn document(self, classic: bool) -> &'static str {
+        match (self, classic) {
+            (Self::StudioDark, false) => include_str!("appearance-base.json"),
+            (Self::StudioLight, false) => include_str!("palettes/studio-light.json"),
+            (Self::EmberGraphite, false) => include_str!("palettes/ember-graphite.json"),
+            (Self::EmberPaper, false) => include_str!("palettes/ember-paper.json"),
+            (Self::StudioDark, true) => include_str!("palettes/classic/studio-dark.json"),
+            (Self::StudioLight, true) => include_str!("palettes/classic/studio-light.json"),
+            (Self::EmberGraphite, true) => include_str!("palettes/classic/ember-graphite.json"),
+            (Self::EmberPaper, true) => include_str!("palettes/classic/ember-paper.json"),
+        }
     }
 }
 
@@ -89,7 +115,7 @@ impl Accent {
         (Self::Custom, "Custom colour"),
     ];
 
-    fn override_color(self, custom: [u8; 3]) -> Option<Color32> {
+    pub(super) fn override_color(self, custom: [u8; 3]) -> Option<Color32> {
         Some(match self {
             Self::Orange => return None,
             Self::Lime => rgb(0x9EC052),
@@ -264,7 +290,7 @@ pub(crate) fn contrast_ink(background: Color32) -> Color32 {
     }
 }
 
-fn readable_accent(accent: Color32, panel: Color32) -> Color32 {
+pub(super) fn readable_accent(accent: Color32, panel: Color32) -> Color32 {
     let panel = luminance(panel);
     let toward = if panel > 0.179 {
         Color32::BLACK

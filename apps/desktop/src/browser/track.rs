@@ -136,9 +136,11 @@ impl State {
                 if let Some(controls) = controls {
                     if kind != 2 {
                         ui.add_enabled_ui(controls.can_edit, |ui| {
-                            controls
-                                .arrangement
-                                .track_height_presets(ui, track, controls.language);
+                            controls.arrangement.track_height_presets(
+                                ui,
+                                Some(track),
+                                controls.language,
+                            );
                         });
                     }
                     if let Some(edit) = freeze::Edit::of(node) {

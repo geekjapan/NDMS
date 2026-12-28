@@ -256,19 +256,7 @@ fn palette_patch(look: AppearanceLook, theme: &ThemeDraft) -> Option<PalettePatc
     };
     let mut colors = BTreeMap::new();
     for (name, stock) in supported_names() {
-        let hex = data["colors"][&name].as_str()?.strip_prefix('#')?;
-        let shade = u32::from_str_radix(hex, 16).ok()?;
-        let alpha = if hex.len() == 8 {
-            (shade >> 24) as u8
-        } else {
-            255
-        };
-        let shade = Color32::from_rgba_unmultiplied(
-            (shade >> 16) as u8,
-            (shade >> 8) as u8,
-            shade as u8,
-            alpha,
-        );
+        let shade = file_color(&data["colors"], &name)?;
         colors.insert(stock.to_array(), shade);
         colors.insert(super::surface(stock, classic).to_array(), shade);
     }
@@ -277,4 +265,63 @@ fn palette_patch(look: AppearanceLook, theme: &ThemeDraft) -> Option<PalettePatc
         card: channel("card", base_card),
         field: channel("field", base_field),
     })
+}
+
+fn file_color(colors: &Value, role: &str) -> Option<Color32> {
+    let hex = colors[role].as_str()?.strip_prefix('#')?;
+    let shade = u32::from_str_radix(hex, 16).ok()?;
+    let alpha = if hex.len() == 8 {
+        (shade >> 24) as u8
+    } else {
+        255
+    };
+    Some(Color32::from_rgba_unmultiplied(
+        (shade >> 16) as u8,
+        (shade >> 8) as u8,
+        shade as u8,
+        alpha,
+    ))
+}
+
+pub(crate) struct CardPreview {
+    pub(crate) background: Color32,
+    pub(crate) canvas: Color32,
+    pub(crate) panel: Color32,
+    pub(crate) control: Color32,
+    pub(crate) card: Color32,
+    pub(crate) text: Color32,
+    pub(crate) muted: Color32,
+    pub(crate) accent: Color32,
+    pub(crate) tracks: [Color32; 4],
+    pub(crate) field_radius: u8,
+}
+
+impl CardPreview {
+    pub(crate) fn new(data: &Value, appearance: super::Appearance, classic: bool) -> Self {
+        let shade = |role| file_color(&data["colors"], role).expect("validated theme color");
+        let panel = shade("Panel");
+        let (_, field) = super::corner_radii(classic);
+        let radius_scale = data["radius"]["scale"].as_f64().unwrap_or(1.0);
+        Self {
+            background: shade("BgApp"),
+            canvas: shade("CanvasBg"),
+            panel,
+            control: shade("SurfaceRaised"),
+            card: shade("SurfaceCard"),
+            text: shade("TextPrimary"),
+            muted: shade("TextMuted"),
+            accent: appearance
+                .accent
+                .override_color(appearance.custom_accent)
+                .map_or_else(
+                    || shade("Accent"),
+                    |accent| super::builtin::readable_accent(accent, panel),
+                ),
+            tracks: ["Track1", "Track2", "Track3", "Track4"].map(shade),
+            field_radius: data["radius"]["steps"]["field"]
+                .as_f64()
+                .unwrap_or(f64::from(field) * radius_scale)
+                .round() as u8,
+        }
+    }
 }

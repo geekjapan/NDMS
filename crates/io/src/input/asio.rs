@@ -6,9 +6,21 @@ use super::{
 };
 use crate::IoError;
 use std::{
-    sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::Ordering::Relaxed},
+    cell::UnsafeCell,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{
+            AtomicU8,
+            Ordering::{AcqRel, Acquire, Relaxed, Release},
+        },
+    },
+    thread,
     time::{Duration, Instant},
 };
+
+const MAX_CAPTURES: usize = 16;
+const OPEN: u8 = 1;
+const IN_CALLBACK: u8 = 2;
 
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
     serial: 0,
@@ -32,14 +44,20 @@ impl Drop for Lease {
     fn drop(&mut self) {
         let mut registry = lock(&REGISTRY);
         let mut session = lock(&self.0.session);
-        let mut check_problem = lock(&self.0.check_problem);
         session.alive = false;
-        if let Some(capture) = session.capture.take() {
+        let closing = self.0.captures.each_ref().map(CaptureSlot::close);
+        let mut check_problem = lock(&self.0.check_problem);
+        if closing.contains(&true) {
             let problem = check_problem
                 .as_ref()
                 .and_then(|check| check())
                 .unwrap_or(InputProblem::DeviceUnavailable);
-            capture.state.fail(problem);
+            for (slot, was_open) in self.0.captures.iter().zip(closing) {
+                // SAFETY: we hold the session guard and have closed all slots.
+                if was_open && let Some(capture) = unsafe { slot.reclaim() } {
+                    capture.state.fail(problem);
+                }
+            }
         }
         *check_problem = None;
         registry.active = None;
@@ -51,27 +69,32 @@ pub(crate) struct Writer(Arc<Active>);
 impl Writer {
     /// Publish the next buffer from the serial ASIO audio callback.
     pub(crate) fn process(&mut self, position: Option<i64>, samples: &[f32]) {
-        // The control thread owns every attach/detach and the associated destruction.
-        if let Ok(mut session) = self.0.session.try_lock()
-            && let Some(capture) = &mut session.capture
-        {
-            let channels = usize::from(self.0.config.channels);
-            if !samples.len().is_multiple_of(channels) {
-                capture.state.fail(InputProblem::StreamInvalidated);
-                return;
+        let active = &self.0;
+        if !active.captures.iter().any(CaptureSlot::is_open) {
+            return;
+        }
+        let channels = usize::from(active.config.channels);
+        if !samples.len().is_multiple_of(channels) {
+            for slot in &active.captures {
+                slot.process(|capture| capture.state.fail(InputProblem::StreamInvalidated));
             }
-            #[cfg(target_os = "windows")]
-            let host_time = {
-                let config = &self.0.config;
-                let latency_ns = u64::from(config.latency_frames.unwrap_or(0)) * 1_000_000_000
-                    / u64::from(config.sample_rate);
-                Some(crate::midi_host_time().saturating_sub(latency_ns))
-            };
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            let host_time = Some(crate::midi_host_time());
-            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-            let host_time = None;
-            capture.process(position, host_time, samples.len() / channels, Ok(samples));
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        let host_time = {
+            let config = &active.config;
+            let latency_ns = u64::from(config.latency_frames.unwrap_or(0)) * 1_000_000_000
+                / u64::from(config.sample_rate);
+            Some(crate::midi_host_time().saturating_sub(latency_ns))
+        };
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let host_time = Some(crate::midi_host_time());
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        let host_time = None;
+        for slot in &active.captures {
+            slot.process(|capture| {
+                capture.process(position, host_time, samples.len() / channels, Ok(samples));
+            });
         }
     }
 }
@@ -116,8 +139,9 @@ pub(crate) fn register(
         check_problem: Mutex::new(Some(Box::new(problem))),
         session: Mutex::new(Session {
             alive: true,
-            capture: None,
+            shared: false,
         }),
+        captures: std::array::from_fn(|_| CaptureSlot::default()),
     });
     registry.active = Some(Arc::clone(&active));
     Ok((Lease(Arc::clone(&active)), Writer(active)))
@@ -141,14 +165,74 @@ type CheckProblem = Box<dyn Fn() -> Option<InputProblem> + Send + Sync>;
 pub(super) struct Active {
     config: InputConfig,
     channels: Vec<bool>,
-    // Keep status polling off the mutex used to admit capture callbacks.
     check_problem: Mutex<Option<CheckProblem>>,
     session: Mutex<Session>,
+    captures: [CaptureSlot; MAX_CAPTURES],
 }
 
 struct Session {
     alive: bool,
-    capture: Option<Capture>,
+    shared: bool,
+}
+
+#[derive(Default)]
+struct CaptureSlot {
+    gate: AtomicU8,
+    capture: UnsafeCell<Option<Capture>>,
+}
+
+// SAFETY: session control serializes publication and reclamation with its mutex.
+// The callback has exclusive access between setting and clearing IN_CALLBACK.
+// Control publishes before opening admission and waits for that callback to
+// finish after closing admission before reclaiming.
+unsafe impl Sync for CaptureSlot {}
+
+impl CaptureSlot {
+    fn is_open(&self) -> bool {
+        self.gate.load(Relaxed) & OPEN != 0
+    }
+
+    // SAFETY: the caller holds the session guard and the slot is closed and empty.
+    unsafe fn publish(&self, capture: Capture) {
+        unsafe { *self.capture.get() = Some(capture) };
+        self.gate.store(OPEN, Release);
+    }
+
+    fn process(&self, process: impl FnOnce(&mut Capture)) {
+        if !self.is_open()
+            || self
+                .gate
+                .compare_exchange(OPEN, OPEN | IN_CALLBACK, Acquire, Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        let _admission = CallbackAdmission(&self.gate);
+        // SAFETY: IN_CALLBACK keeps the capture alive and exclusively accessible.
+        if let Some(capture) = unsafe { &mut *self.capture.get() } {
+            process(capture);
+        }
+    }
+
+    fn close(&self) -> bool {
+        self.gate.fetch_and(!OPEN, AcqRel) & OPEN != 0
+    }
+
+    // SAFETY: the caller holds the session guard and has closed this slot.
+    unsafe fn reclaim(&self) -> Option<Capture> {
+        while self.gate.load(Acquire) & IN_CALLBACK != 0 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        unsafe { (*self.capture.get()).take() }
+    }
+}
+
+struct CallbackAdmission<'a>(&'a AtomicU8);
+
+impl Drop for CallbackAdmission<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_and(!IN_CALLBACK, Release);
+    }
 }
 
 impl Active {
@@ -171,22 +255,36 @@ impl Active {
         }
     }
 
-    pub(super) fn start(self: Arc<Self>, capture: Capture) -> Result<Stream, IoError> {
+    pub(super) fn start(
+        self: Arc<Self>,
+        capture: Capture,
+        share_session: bool,
+    ) -> Result<Stream, IoError> {
         let state = Arc::clone(&capture.state);
         if let Some(latency) = self.config.latency_frames {
             state.latency_frames.store(latency, Relaxed);
         }
         let mut session = lock(&self.session);
-        if !session.alive || session.capture.is_some() || self.problem().is_some() {
-            return Err(IoError::AudioDeviceUnavailable(
-                self.config.device_id.clone(),
-            ));
+        let unavailable = || IoError::AudioDeviceUnavailable(self.config.device_id.clone());
+        let slot = self
+            .captures
+            .iter()
+            .position(|slot| !slot.is_open())
+            .ok_or_else(unavailable)?;
+        if !session.alive
+            || !(session.shared && share_session) && self.captures.iter().any(CaptureSlot::is_open)
+            || self.problem().is_some()
+        {
+            return Err(unavailable());
         }
-        session.capture = Some(capture);
+        session.shared = share_session;
+        // SAFETY: the session guard protects the empty, closed slot.
+        unsafe { self.captures[slot].publish(capture) };
         drop(session);
         Ok(Stream {
             active: self,
             state,
+            slot,
             started: Instant::now(),
         })
     }
@@ -195,6 +293,7 @@ impl Active {
 pub(super) struct Stream {
     active: Arc<Active>,
     state: Arc<State>,
+    slot: usize,
     started: Instant,
 }
 
@@ -220,7 +319,13 @@ impl Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        lock(&self.active.session).capture = None;
+        let session = lock(&self.active.session);
+        let slot = &self.active.captures[self.slot];
+        slot.close();
+        // SAFETY: the session guard keeps the slot closed until it is reclaimed.
+        let capture = unsafe { slot.reclaim() };
+        drop(session);
+        drop(capture);
     }
 }
 
@@ -231,7 +336,35 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Barrier;
+    use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+
+    static REGISTRY_TEST: Mutex<()> = Mutex::new(());
+    const TEST_WAIT: Duration = Duration::from_secs(5);
+
+    struct Hold {
+        entered: SyncSender<()>,
+        resume: Receiver<()>,
+    }
+
+    impl Hold {
+        fn until_released(self) -> bool {
+            self.entered.send(()).is_ok() && self.resume.recv_timeout(TEST_WAIT).is_ok()
+        }
+    }
+
+    fn while_held<T: Send>(hold: impl FnOnce(Hold) -> T + Send, observe: impl FnOnce()) -> T {
+        thread::scope(|scope| {
+            let (entered, wait_for_entry) = sync_channel(1);
+            let (release, resume) = sync_channel(1);
+            let holder = scope.spawn(move || hold(Hold { entered, resume }));
+            wait_for_entry
+                .recv_timeout(TEST_WAIT)
+                .expect("holder did not enter");
+            observe();
+            release.send(()).expect("holder stopped waiting");
+            holder.join().unwrap()
+        })
+    }
 
     fn config() -> InputConfig {
         InputConfig {
@@ -245,11 +378,154 @@ mod tests {
     }
 
     #[test]
+    fn f0885_session_routes_share_one_callback_and_detach_independently() {
+        use super::super::{InputChannels, InputRoute, capture::heap_ops_during};
+        use ndms_recording::{AudioRoute, RecordingConfig, Source};
+
+        let _registry = lock(&REGISTRY_TEST);
+        let root = tempfile::tempdir().unwrap();
+        let start_gate = Arc::new(Mutex::new(None::<Hold>));
+        let gate = Arc::clone(&start_gate);
+        let (lease, mut writer) = register(config(), &[true, true], move || {
+            let hold = lock(&gate).take();
+            hold.is_some_and(|hold| !hold.until_released())
+                .then_some(InputProblem::StartupTimeout)
+        })
+        .unwrap();
+        let device = &lease.config().device_id;
+        let start = |track, frame, channel| {
+            let (mut stream, recorder) = ndms_recording::open(
+                root.path(),
+                RecordingConfig {
+                    generation: 1,
+                    sample_rate: 48_000,
+                    start_frame: frame,
+                    punch_in: None,
+                    punch_out: None,
+                    loop_frames: None,
+                    project_loop: None,
+                    audio_queue_frames: 32,
+                    event_queue_capacity: 8,
+                    audio: vec![AudioRoute {
+                        track,
+                        channels: 1,
+                        source: Source::Internal,
+                    }],
+                    midi: vec![],
+                    session_slots: false,
+                },
+            )
+            .unwrap();
+            let input = InputDevice::select(device)
+                .unwrap()
+                .start_session_recording(
+                    1,
+                    frame,
+                    vec![InputRoute {
+                        channels: InputChannels::Mono(channel),
+                        sink: stream.audio.remove(0),
+                    }],
+                    None,
+                    None,
+                )
+                .unwrap();
+            (input, recorder)
+        };
+        let (one, recorder_one) = start(0, 100, 0);
+        writer.process(Some(1_000), &[0.1, -0.1, 0.2, -0.2]);
+        let (two, recorder_two) = while_held(
+            |hold| {
+                *lock(&start_gate) = Some(hold);
+                start(1, 104, 1)
+            },
+            || {
+                assert_eq!(
+                    heap_ops_during(|| writer.process(Some(1_002), &[0.25, -0.25, 0.275, -0.275])),
+                    0
+                );
+            },
+        );
+        assert!(
+            InputDevice::select(device)
+                .unwrap()
+                .start_blocks(1)
+                .is_err()
+        );
+        assert_eq!(
+            heap_ops_during(|| writer.process(Some(1_004), &[0.3, -0.3, 0.4, -0.4])),
+            0
+        );
+        let stop_one = one.stop().unwrap();
+        assert_eq!(stop_one.next_frame, 106);
+        assert_eq!(stop_one.device_lost_frames, 0);
+        while_held(
+            |hold| {
+                let _control = lock(&lease.0.session);
+                assert!(hold.until_released());
+            },
+            || {
+                assert_eq!(
+                    heap_ops_during(|| writer.process(Some(1_006), &[0.5, -0.5])),
+                    0
+                );
+            },
+        );
+        let stop_two = two.stop().unwrap();
+        assert_eq!(stop_two.next_frame, 107);
+        assert_eq!(stop_two.device_lost_frames, 0);
+        for (recording, start, expected) in [
+            (
+                recorder_one.finish(stop_one.next_frame).unwrap(),
+                100,
+                vec![0.1, 0.2, 0.25, 0.275, 0.3, 0.4],
+            ),
+            (
+                recorder_two.finish(stop_two.next_frame).unwrap(),
+                104,
+                vec![-0.3, -0.4, -0.5],
+            ),
+        ] {
+            let take = &recording.takes()[0];
+            assert_eq!(take.start_frame, start);
+            assert_eq!(take.frame_count, expected.len() as u64);
+            let wav = ndms_media::Audio::read(&take.audio[0].path).unwrap();
+            assert_eq!(
+                wav.frames,
+                expected
+                    .into_iter()
+                    .map(|sample| [sample; 2])
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        let lanes = [0, 1].map(|_| {
+            let (producer, blocks) = super::super::blocks::channel(2, 2).unwrap();
+            let capture = Capture::with_blocks(2, producer);
+            let state = Arc::downgrade(&capture.state);
+            let input = Arc::clone(&lease.0).start(capture, true).unwrap();
+            (input, blocks, state)
+        });
+        writer.process(Some(1_007), &[0.75, -0.75]);
+        drop(lease);
+        writer.process(Some(1_008), &[0.875, -0.875]);
+        for (input, mut blocks, state) in lanes {
+            assert_eq!(state.strong_count(), 1);
+            let status = input.stop();
+            assert_eq!(status.problem, Some(InputProblem::DeviceUnavailable));
+            assert_eq!(status.next_frame, 1);
+            let mut captured = [0.0; 4];
+            assert_eq!(blocks.read(&mut captured), 1);
+            assert_eq!(captured[..2], [0.75, -0.75]);
+        }
+    }
+
+    #[test]
     fn selected_input_is_exclusive_and_scoped_to_its_running_output() {
         fn send<T: Send>() {}
         send::<super::super::Input>();
         send::<super::super::InputBlocks>();
 
+        let _registry = lock(&REGISTRY_TEST);
         assert!(InputDevice::select("asio:synthetic").is_err());
         let (lease, mut writer) = register(config(), &[true, true], || None).unwrap();
         let id = lease.config().device_id.clone();
@@ -265,17 +541,18 @@ mod tests {
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         assert_eq!(input.status().clock.unwrap().frame, 0);
 
-        let barrier = Barrier::new(2);
-        writer = std::thread::scope(|scope| {
-            let barrier = &barrier;
+        writer = thread::scope(|scope| {
+            let (writing_started, wait_for_writer) = sync_channel(1);
             let writing = scope.spawn(move || {
-                barrier.wait();
+                writing_started.send(()).unwrap();
                 for frame in 102..1000 {
                     writer.process(Some(frame), &[7.0, 8.0]);
                 }
                 writer
             });
-            barrier.wait();
+            wait_for_writer
+                .recv_timeout(TEST_WAIT)
+                .expect("writer did not start");
             let stopped = input.stop().unwrap();
             let buffered = blocks.available_frames();
             let writer = writing.join().unwrap();
@@ -339,13 +616,21 @@ mod tests {
         );
         assert_ne!(lease.config().device_id, id);
         assert!(InputDevice::select(&id).is_err());
-        let (input, mut blocks) = InputDevice::select(&lease.config().device_id)
-            .unwrap()
-            .start_blocks(1)
-            .unwrap();
+        let select_replacement = || InputDevice::select(&lease.config().device_id).unwrap();
+        let (cancelled, cancelled_blocks) = select_replacement().start_blocks(1).unwrap();
+        assert_eq!(cancelled.stop().unwrap().callbacks, 0);
+        let (invalid, invalid_blocks) = select_replacement().start_blocks(1).unwrap();
+        replacement.process(Some(1999), &[13.0]);
+        assert_eq!(
+            invalid.stop().unwrap().problem,
+            Some(InputProblem::StreamInvalidated)
+        );
+        assert_eq!(invalid_blocks.available_frames(), 0);
+        let (input, mut blocks) = select_replacement().start_blocks(1).unwrap();
         writer.process(Some(1001), &[11.0, 12.0]);
         assert_eq!(blocks.available_frames(), 0);
         replacement.process(Some(2000), &[13.0, 14.0]);
+        assert_eq!(cancelled_blocks.available_frames(), 0);
         drop(input);
         replacement.process(Some(2001), &[15.0, 16.0]);
         assert_eq!(blocks.read(&mut captured), 1);

@@ -1,0 +1,457 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Approved, read-only snapshots for a single local script invocation.
+
+use std::borrow::Cow;
+use std::sync::{Arc, Mutex, Weak};
+
+use ndms_session::ProjectSession;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{AudioInputView, EngineDiagnosticsView, MeterView, scene_count};
+use crate::{Toolsets, local_catalog::LocalCatalogs, tools};
+
+pub struct LiveReadPublication {
+    owner: Weak<Mutex<LocalCatalogs>>,
+    lease: Weak<()>,
+    meters: Option<Arc<MeterView>>,
+    inputs: Option<Arc<AudioInputView>>,
+    diagnostics: Option<EngineDiagnosticsView>,
+    scenes: Option<usize>,
+    fonts: Option<Arc<[String]>>,
+    presets: Option<Arc<crate::presets::UserPresets>>,
+    plugins: Option<Arc<crate::plugin_tools::PluginPublication>>,
+    downloads: Option<(Arc<crate::DownloadCatalog>, Toolsets)>,
+    models: Option<Value>,
+}
+
+impl LiveReadPublication {
+    pub(crate) fn capture(
+        owner: &Arc<Mutex<LocalCatalogs>>,
+        session: &ProjectSession,
+        tools: Toolsets,
+    ) -> Option<Self> {
+        let state = owner.lock().expect("MCP catalog lock");
+        let stamp = session.stamp();
+        let mixer = tools.includes("mixer");
+        let settings = tools.includes("settings");
+        let host = &state.host;
+        let shared = host.script_catalogs == Some(stamp.generation);
+        let fonts = host
+            .system_fonts
+            .as_ref()
+            .filter(|_| shared && settings)
+            .cloned();
+        let presets = host
+            .user_presets
+            .as_ref()
+            .filter(|_| shared && tools.includes("library"))
+            .cloned();
+        let plugins = host
+            .plugins
+            .as_ref()
+            .filter(|p| shared && tools.includes("plugins") && p.generation == stamp.generation)
+            .cloned();
+        let downloads = host
+            .catalog
+            .as_ref()
+            .filter(|_| {
+                shared
+                    && ["library", "skills", "plugins"]
+                        .iter()
+                        .any(|s| tools.includes(s))
+            })
+            .map(|catalog| (Arc::clone(catalog), tools));
+        let models = (shared && tools.includes("ai") && state.models_visible())
+            .then(|| state.query("list_ai_models", &Value::Null).ok())
+            .flatten();
+        let meters = state
+            .meters
+            .as_ref()
+            .filter(|v| mixer && v.stamp == stamp)
+            .cloned();
+        let inputs = state
+            .audio_inputs
+            .as_ref()
+            .filter(|v| mixer && v.stamp == stamp)
+            .cloned();
+        let diagnostics = state.diagnostics.filter(|v| settings && v.stamp == stamp);
+        if meters.is_none()
+            && inputs.is_none()
+            && diagnostics.is_none()
+            && fonts.is_none()
+            && presets.is_none()
+            && plugins.is_none()
+            && downloads.is_none()
+            && models.is_none()
+        {
+            return None;
+        }
+        Some(Self {
+            owner: Arc::downgrade(owner),
+            lease: Arc::downgrade(&state.host.live_lease),
+            fonts,
+            presets,
+            plugins,
+            downloads,
+            models,
+            meters,
+            inputs,
+            diagnostics,
+            scenes: diagnostics.and_then(|_| scene_count(session.document().manifest()).ok()),
+        })
+    }
+
+    pub fn is_current(&self) -> bool {
+        self.owner.upgrade().is_some_and(|owner| {
+            let state = owner.lock().expect("MCP catalog lock");
+            std::ptr::eq(self.lease.as_ptr(), Arc::as_ptr(&state.host.live_lease))
+        })
+    }
+
+    pub fn snapshot(&self) -> Result<String, String> {
+        if !self.is_current() {
+            return Err("Live engine data is no longer shared".into());
+        }
+        serde_json::to_string(&LiveReadSnapshot {
+            fonts: self.fonts.as_deref().map(|names| json!(names)),
+            presets: self.presets.as_ref().map(|p| p.listing()),
+            plugins: self.plugins.as_ref().map(|p| p.listing()),
+            downloads: self
+                .downloads
+                .as_ref()
+                .and_then(|(v, tools)| v.for_scripts(tools)),
+            models: self.models.clone(),
+            master: self.meters.as_ref().map(|v| json!(v.master)),
+            tracks: self.meters.as_ref().map(|v| json!(v.tracks)),
+            inputs: self.inputs.as_ref().map(|v| v.listing()),
+            engine: self
+                .diagnostics
+                .zip(self.scenes)
+                .map(|(view, count)| view.info(count)),
+            cpu: self
+                .diagnostics
+                .and_then(|v| v.cpu_load)
+                .map(|cpu| json!(cpu)),
+        })
+        .map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveReadSnapshot {
+    master: Option<Value>,
+    tracks: Option<Value>,
+    inputs: Option<Value>,
+    engine: Option<Value>,
+    cpu: Option<Value>,
+    fonts: Option<Value>,
+    presets: Option<Value>,
+    plugins: Option<Value>,
+    models: Option<Value>,
+    downloads: Option<crate::host_request::ScriptDownloads>,
+}
+
+impl LiveReadSnapshot {
+    fn view(&self, name: &str) -> Option<&Value> {
+        match name {
+            "get_master_meter" => self.master.as_ref(),
+            "get_track_meter" => self.tracks.as_ref(),
+            "list_audio_inputs" => self.inputs.as_ref(),
+            "get_engine_info" => self.engine.as_ref(),
+            "get_cpu_load" => self.cpu.as_ref(),
+            "list_system_fonts" => self.fonts.as_ref(),
+            "list_ai_models" => self.models.as_ref(),
+            "list_user_presets" => self.presets.as_ref(),
+            "list_plugins" | "find_plugin" => self.plugins.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn provides(&self, name: &str) -> bool {
+        self.view(name).is_some() || (name == "list_downloads" && self.downloads.is_some())
+    }
+
+    pub fn query(
+        &self,
+        name: &str,
+        mut args: Value,
+        has_track: impl FnOnce(u32) -> bool,
+    ) -> Result<Cow<'_, Value>, String> {
+        tools::catalog(&Toolsets::default())
+            .find(|tool| tool.name == name)
+            .ok_or("Unknown live read operation")?
+            .bind(&mut args)?;
+        if name == "list_downloads" {
+            return self
+                .downloads
+                .as_ref()
+                .ok_or("Download catalog is not shared")?
+                .query(&args)
+                .map(Cow::Owned);
+        }
+        let view = self.view(name).ok_or("Unknown live read operation")?;
+        if name == "find_plugin" {
+            let id = args["identifier"]
+                .as_str()
+                .and_then(|v| v.parse::<ndms_session::PluginId>().ok());
+            let index = id.and_then(|id| {
+                let id = id.to_string();
+                view.as_array()?.iter().find(|row| row["id"] == id)?["index"].as_i64()
+            });
+            return Ok(Cow::Owned(json!(index.unwrap_or(-1))));
+        }
+        if name == "get_track_meter" {
+            let id = u32::try_from(u64::from(tools::track_id(&args)?))
+                .map_err(|_| "Unknown track id")?;
+            if !has_track(id) {
+                return Err("Unknown track id".into());
+            }
+            return view
+                .get(id.to_string())
+                .map(Cow::Borrowed)
+                .ok_or_else(|| "No live meter for this track".into());
+        }
+        Ok(Cow::Borrowed(view))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CpuLoad, McpServer, MeterLevels};
+    use ndms_project::ProjectDocument;
+
+    #[test]
+    fn live_script_catalogs_require_project_and_source_grants_and_expire() {
+        use crate::{ApprovedPlugin, DownloadCatalog, DownloadEntry, DownloadSource, UserPreset};
+        use ndms_session::{DeviceKind, PluginId};
+
+        let session = ProjectSession::new(ProjectDocument::new());
+        let generation = session.stamp().generation;
+        let mut server = McpServer::start(0).unwrap();
+        let fonts: Arc<[String]> = vec!["Fixture Family".into()].into();
+        server.set_system_fonts(Some(fonts.clone())).unwrap();
+        let params: Vec<_> = ndms_effects::builtin_parameters(4)
+            .unwrap()
+            .iter()
+            .map(|parameter| f64::from(parameter.default))
+            .collect();
+        let presets =
+            [UserPreset::new("Fixture Utility".into(), DeviceKind::Audio, 4, &params).unwrap()];
+        server.set_user_presets(Some(&presets));
+        let plugin =
+            ApprovedPlugin::new(PluginId::Vst2(11), "Fixture Delay".into(), false, 42).unwrap();
+        server.set_plugin_catalog(generation, Some(vec![plugin.clone()]), Default::default());
+        let catalog = DownloadCatalog::new(
+            vec![
+                DownloadEntry {
+                    source: DownloadSource::Packs,
+                    id: "fixture".into(),
+                    name: "Shared Kit".into(),
+                    version: "1".into(),
+                    installed_version: None,
+                    available: true,
+                },
+                DownloadEntry {
+                    source: DownloadSource::Plugins,
+                    id: "other".into(),
+                    name: "Unshared Plug-in".into(),
+                    version: "2".into(),
+                    installed_version: None,
+                    available: true,
+                },
+            ],
+            true,
+        )
+        .unwrap();
+        server.set_download_catalog(Some(catalog.clone()));
+        assert!(server.script_live_publication(&session).is_none());
+        server.share_catalogs_with_scripts(Some(generation + 1));
+        assert!(server.script_live_publication(&session).is_none());
+        server.share_catalogs_with_scripts(Some(generation));
+        let grant = server.script_live_publication(&session).unwrap();
+        // Owner sync repeats every frame and must not cancel pending edits.
+        server.set_system_fonts(Some(fonts.clone())).unwrap();
+        server.set_user_presets(Some(&presets));
+        server.set_plugin_catalog(generation, Some(vec![plugin.clone()]), Default::default());
+        server.set_download_catalog(Some(catalog.clone()));
+        let data: LiveReadSnapshot = serde_json::from_str(&grant.snapshot().unwrap()).unwrap();
+        let read = |name, args| data.query(name, args, |_| false).map(Cow::into_owned);
+        assert_eq!(
+            read("list_system_fonts", json!({})).unwrap(),
+            json!(["Fixture Family"])
+        );
+        let users = read("list_user_presets", json!({})).unwrap();
+        assert_eq!(users[0]["displayName"], "Fixture Utility");
+        assert!(users[0]["path"].as_str().unwrap().starts_with("preset-"));
+        assert_eq!(users[0].as_object().unwrap().len(), 3);
+        let plugins = read("list_plugins", json!({})).unwrap();
+        assert_eq!(plugins[0]["id"], "vst2:0000000b");
+        assert_eq!(
+            read("find_plugin", json!({"identifier":plugins[0]["id"]})).unwrap(),
+            plugins[0]["index"]
+        );
+        assert_eq!(
+            read("find_plugin", json!({"identifier":"missing"})).unwrap(),
+            -1
+        );
+        assert!(read("find_plugin", json!({})).is_err());
+        assert!(read("get_plugin_state", json!({})).is_err());
+        assert!(read("list_downloads", json!({"source":"packs","refresh":true})).is_err());
+        assert_eq!(
+            read("list_downloads", json!({"source":"packs","filter":"KIT"})).unwrap()["items"][0]["id"],
+            "fixture"
+        );
+        server.set_system_fonts(None).unwrap();
+        server.set_system_fonts(Some(fonts)).unwrap();
+        assert!(!grant.is_current());
+        let grant = server.script_live_publication(&session).unwrap();
+        server.set_user_presets(None);
+        server.set_user_presets(Some(&presets));
+        assert!(!grant.is_current());
+        let grant = server.script_live_publication(&session).unwrap();
+        server.set_plugin_catalog(generation, None, Default::default());
+        server.set_plugin_catalog(generation, Some(vec![plugin]), Default::default());
+        assert!(!grant.is_current());
+        let grant = server.script_live_publication(&session).unwrap();
+        server.share_catalogs_with_scripts(None);
+        server.share_catalogs_with_scripts(Some(generation));
+        assert!(grant.snapshot().is_err());
+        let mut limited =
+            McpServer::start_with_toolsets(0, Toolsets::parse("library,scripting").unwrap())
+                .unwrap();
+        limited.set_download_catalog(Some(catalog));
+        limited.share_catalogs_with_scripts(Some(generation));
+        let saved = limited.script_live_publication(&session).unwrap();
+        let encoded = saved.snapshot().unwrap();
+        assert!(!encoded.contains("Unshared Plug-in"));
+        let data: LiveReadSnapshot = serde_json::from_str(&encoded).unwrap();
+        assert!(
+            data.query("list_downloads", json!({"source":"plugins"}), |_| false)
+                .is_err()
+        );
+        assert_eq!(
+            data.query("list_downloads", json!({"source":"packs"}), |_| false)
+                .unwrap()["total"],
+            1
+        );
+        limited.set_download_catalog(None);
+        assert!(!saved.is_current());
+        let mut disabled =
+            McpServer::start_with_toolsets(0, Toolsets::parse("library").unwrap()).unwrap();
+        disabled.set_user_presets(Some(&presets));
+        disabled.share_catalogs_with_scripts(Some(generation));
+        assert!(disabled.script_live_publication(&session).is_none());
+    }
+
+    #[cfg(feature = "local-models")]
+    #[test]
+    fn live_script_model_status_expires_when_unpublished() {
+        use crate::{ApprovedModelInventory, AssetStatus};
+        let mut server = McpServer::start(0).unwrap();
+        let session = ProjectSession::new(ProjectDocument::new());
+        server.share_catalogs_with_scripts(Some(session.stamp().generation));
+        assert!(server.script_live_publication(&session).is_none());
+        let inventory = ApprovedModelInventory {
+            runtime: AssetStatus::Missing,
+            basic_pitch: AssetStatus::Missing,
+            ht_demucs: AssetStatus::Missing,
+        };
+        server.set_model_inventory(Some(inventory)).unwrap();
+        let saved = server.script_live_publication(&session).unwrap();
+        let data: LiveReadSnapshot = serde_json::from_str(&saved.snapshot().unwrap()).unwrap();
+        let models = data.query("list_ai_models", json!({}), |_| false).unwrap();
+        assert_eq!(models[0]["id"], "htdemucs");
+        assert_eq!(models[1]["installed"], false);
+        server.set_model_inventory(None).unwrap();
+        server.set_model_inventory(Some(inventory)).unwrap();
+        assert!(saved.snapshot().is_err());
+    }
+
+    #[test]
+    fn live_script_snapshot_honors_toolsets_and_revokes_old_readings() {
+        let mut server = McpServer::start(0).unwrap();
+        let session = ProjectSession::new(ProjectDocument::new());
+        let stamp = session.stamp();
+        let other = ProjectSession::new(ProjectDocument::new());
+        assert!(server.script_live_publication(&session).is_none());
+        let view = |peak_l| MeterView {
+            stamp,
+            master: MeterLevels {
+                peak_l,
+                peak_r: 0.1,
+                rms_l: 0.05,
+                rms_r: 0.02,
+            },
+            tracks: Default::default(),
+        };
+        let inputs = |label: &str| AudioInputView {
+            stamp,
+            channels: vec![label.into()],
+        };
+        let load = CpuLoad {
+            dsp_load: 0.125,
+            process_cpu: None,
+            logical_cpus: 4,
+        };
+        let diagnostics = |cpu_load| EngineDiagnosticsView {
+            stamp,
+            sample_rate: 48000,
+            xruns: 1,
+            cpu_load,
+        };
+        server.set_meter_view(Some(view(0.25))).unwrap();
+        server.set_audio_input_view(Some(inputs("Mic"))).unwrap();
+        server
+            .set_engine_diagnostics(Some(diagnostics(Some(load))))
+            .unwrap();
+        assert!(server.script_live_publication(&other).is_none());
+        let saved = server.script_live_publication(&session).unwrap();
+        server.set_meter_view(Some(view(0.5))).unwrap();
+        let data: LiveReadSnapshot = serde_json::from_str(&saved.snapshot().unwrap()).unwrap();
+        let read = |name| data.query(name, json!({}), |_| false).unwrap();
+        assert_eq!(read("get_master_meter")["peakL"], 0.25);
+        assert_eq!(
+            read("list_audio_inputs")[0],
+            json!({"index":1, "name":"Mic"})
+        );
+        assert_eq!(read("get_engine_info")["xruns"], 1);
+        assert_eq!(read("get_cpu_load")["dspLoad"], 0.125);
+        assert!(
+            data.query("get_master_meter", json!({"x":true}), |_| false)
+                .is_err()
+        );
+        assert!(data.query("get_track_meter", json!({}), |_| true).is_err());
+        server.set_meter_view(None).unwrap();
+        server.set_meter_view(Some(view(0.25))).unwrap();
+        assert!(!saved.is_current());
+        assert!(saved.snapshot().is_err());
+        let old = server.script_live_publication(&session).unwrap();
+        server.set_audio_input_view(Some(inputs("Line"))).unwrap();
+        assert!(!old.is_current());
+        let old = server.script_live_publication(&session).unwrap();
+        server
+            .set_engine_diagnostics(Some(diagnostics(None)))
+            .unwrap();
+        assert!(!old.is_current());
+        let mut limited =
+            McpServer::start_with_toolsets(0, Toolsets::parse("settings").unwrap()).unwrap();
+        limited.set_meter_view(Some(view(0.5))).unwrap();
+        limited.set_audio_input_view(Some(inputs("Mic"))).unwrap();
+        limited
+            .set_engine_diagnostics(Some(diagnostics(None)))
+            .unwrap();
+        let settings = limited.script_live_publication(&session).unwrap();
+        let data: LiveReadSnapshot = serde_json::from_str(&settings.snapshot().unwrap()).unwrap();
+        assert!(data.provides("get_engine_info"));
+        assert!(!data.provides("get_cpu_load"));
+        assert!(!data.provides("get_master_meter"));
+        assert!(!data.provides("list_audio_inputs"));
+        let retained_catalog = settings.owner.upgrade().unwrap();
+        drop(limited);
+        assert!(!settings.is_current());
+        drop(retained_catalog);
+    }
+}

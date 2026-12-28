@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use ndms_project::ProjectDocument;
 use ndms_session::ProjectSession;
 
-use crate::{Fingerprint, ScriptError};
+use crate::{Fingerprint, LibraryDirectory, LibraryDirectoryIdentity, ScriptError};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BundleScriptKind {
@@ -23,8 +23,18 @@ impl BundleScriptKind {
 }
 
 #[derive(Clone, PartialEq)]
+enum Location {
+    Project(usize),
+    Library {
+        directory: PathBuf,
+        identity: LibraryDirectoryIdentity,
+        digest: [u8; 32],
+    },
+}
+
+#[derive(Clone, PartialEq)]
 pub struct BundleScript {
-    index: usize,
+    location: Location,
     root: PathBuf,
     generation: Option<u64>,
     entry: serde_json::Value,
@@ -37,8 +47,11 @@ pub struct BundleScript {
 }
 
 impl BundleScript {
-    pub fn index(&self) -> usize {
-        self.index
+    pub fn project_index(&self) -> Option<usize> {
+        match self.location {
+            Location::Project(index) => Some(index),
+            Location::Library { .. } => None,
+        }
     }
 
     /// Identify the target of an edit or revocation even if an earlier item was removed.
@@ -46,10 +59,45 @@ impl BundleScript {
     pub fn same_item(&self, other: &Self) -> bool {
         self.generation == other.generation
             && self.root == other.root
+            && match (&self.location, &other.location) {
+                (Location::Project(_), Location::Project(_)) => true,
+                (
+                    Location::Library { directory, .. },
+                    Location::Library {
+                        directory: other, ..
+                    },
+                ) => directory == other,
+                _ => false,
+            }
             && match (self.entry["id"].as_str(), other.entry["id"].as_str()) {
                 (Some(id), Some(other_id)) if !id.is_empty() => id == other_id,
                 _ => self.reference == other.reference,
             }
+    }
+
+    pub fn stable_id(&self) -> Option<[u8; 16]> {
+        Some(
+            *uuid::Uuid::try_parse(self.entry["id"].as_str()?)
+                .ok()?
+                .as_bytes(),
+        )
+    }
+
+    pub fn unambiguous_id(&self, session: &ProjectSession) -> Option<[u8; 16]> {
+        let id = self.stable_id()?;
+        let project_matches = session.document().manifest()["scripting"]["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| {
+                item["id"]
+                    .as_str()
+                    .and_then(|id| uuid::Uuid::try_parse(id).ok())
+                    .is_some_and(|candidate| candidate.as_bytes() == &id)
+            })
+            .take(2)
+            .count();
+        (project_matches == usize::from(self.project_index().is_some())).then_some(id)
     }
 
     pub fn reference(&self) -> &str {
@@ -97,6 +145,10 @@ impl BundleScript {
         &self,
         session: &ProjectSession,
     ) -> Result<Option<Self>, ScriptError> {
+        let Some(current) = self.project_index() else {
+            self.verify_session(session)?;
+            return Ok(None);
+        };
         if let Some(id) = self.entry["id"]
             .as_str()
             .filter(|id| uuid::Uuid::try_parse(id).is_ok())
@@ -113,9 +165,9 @@ impl BundleScript {
             if matches.next().is_some() {
                 return Err(ScriptError::Input("duplicate bundle script ID"));
             }
-            if index != self.index {
+            if index != current {
                 let moved = Self {
-                    index,
+                    location: Location::Project(index),
                     ..self.clone()
                 };
                 moved.verify_session(session)?;
@@ -139,11 +191,30 @@ impl BundleScript {
         if document.root() != self.root {
             return Err(ScriptError::Input("review belongs to another bundle"));
         }
-        let current = read_bundle_script(document, self.index, self.generation)?;
-        if current != *self {
-            return Err(ScriptError::Input("bundle script changed after review"));
+        match &self.location {
+            Location::Project(index) => {
+                if read_bundle_script(document, *index, self.generation)? != *self {
+                    return Err(ScriptError::Input("bundle script changed after review"));
+                }
+            }
+            Location::Library {
+                directory,
+                identity,
+                digest,
+            } => {
+                let id = self.entry["id"]
+                    .as_str()
+                    .ok_or(ScriptError::Input("missing library tool ID"))?;
+                let directory = LibraryDirectory::open(directory, false)?;
+                if directory.identity() != *identity
+                    || crate::ImportedTool::open_library_with_metadata_in(&directory, id)?.1
+                        != *digest
+                {
+                    return Err(ScriptError::Input("library script changed after review"));
+                }
+            }
         }
-        if !current.enabled {
+        if !self.enabled {
             return Err(ScriptError::Input("bundle script is disabled"));
         }
         Ok(())
@@ -166,6 +237,55 @@ pub fn review_session_script(
     index: usize,
 ) -> Result<BundleScript, ScriptError> {
     read_bundle_script(session.document(), index, Some(session.stamp().generation))
+}
+
+/// Open the exact local library snapshot selected for this project session.
+pub fn review_library_script(
+    session: &ProjectSession,
+    directory: &Path,
+    id: &str,
+    expected: [u8; 32],
+) -> Result<BundleScript, ScriptError> {
+    review_library_script_in(
+        session,
+        &LibraryDirectory::open(directory, false)?,
+        id,
+        expected,
+    )
+}
+
+/// Review a split tool relative to the same checked directory used for its selection.
+pub fn review_library_script_in(
+    session: &ProjectSession,
+    directory: &LibraryDirectory,
+    id: &str,
+    expected: [u8; 32],
+) -> Result<BundleScript, ScriptError> {
+    let (tool, digest, metadata) =
+        crate::ImportedTool::open_library_with_metadata_in(directory, id)?;
+    if digest != expected {
+        return Err(ScriptError::Input("library script changed since selection"));
+    }
+    let metadata: serde_json::Value =
+        serde_json::from_str(metadata.strip_prefix('\u{feff}').unwrap_or(&metadata))?;
+    Ok(BundleScript {
+        location: Location::Library {
+            directory: directory.path().into(),
+            identity: directory.identity(),
+            digest,
+        },
+        root: session.document().root().into(),
+        generation: Some(session.stamp().generation),
+        entry: serde_json::json!({"id": id}),
+        reference: format!("library/{id}.tool.json"),
+        enabled: metadata
+            .get("enabled")
+            .is_none_or(|enabled| enabled == true),
+        name: tool.name().into(),
+        kind: tool.kind(),
+        source: tool.source().into(),
+        fingerprint: tool.fingerprint(),
+    })
 }
 
 /// Allocate a canonical Nota identifier for a newly authored script.
@@ -220,7 +340,7 @@ fn read_bundle_script(
         read_source(&root.join(reference))?
     };
     Ok(BundleScript {
-        index,
+        location: Location::Project(index),
         root: root.to_owned(),
         generation,
         entry: serde_json::Value::Object(entry.clone()),
@@ -265,18 +385,25 @@ fn open_source(path: &Path) -> Result<std::fs::File, ScriptError> {
     Ok(file)
 }
 
-#[cfg(any(unix, windows))]
 fn read_source(path: &Path) -> Result<String, ScriptError> {
+    read_local_source(path, crate::wire::MAX_SOURCE)
+}
+
+#[cfg(any(unix, windows))]
+pub(crate) fn read_local_source(path: &Path, limit: usize) -> Result<String, ScriptError> {
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(ScriptError::Input("expected an absolute local source path"));
+    }
     #[cfg(unix)]
     let file = open_source(path)?;
     #[cfg(windows)]
     let (file, _parent) = ndms_project::windows_files::open_source(path)?;
-    let raw = crate::process::read_bounded(file, crate::wire::MAX_SOURCE)?;
+    let raw = crate::process::read_bounded(file, limit)?;
     String::from_utf8(raw).map_err(|_| ScriptError::Input("bundle script is not UTF-8"))
 }
 
 #[cfg(not(any(unix, windows)))]
-fn read_source(_: &Path) -> Result<String, ScriptError> {
+pub(crate) fn read_local_source(_: &Path, _: usize) -> Result<String, ScriptError> {
     Err(ScriptError::Input(
         "safe bundle script reads are unavailable on this platform",
     ))

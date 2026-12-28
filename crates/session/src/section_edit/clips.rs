@@ -205,6 +205,32 @@ impl Media<'_> {
         start_beat: f64,
         end_beat: f64,
     ) -> Result<Option<Vec<Value>>, SessionError> {
+        self.overwrite_clip(clip, kind, start_beat, end_beat, AudioSlice::Overwrite)
+    }
+
+    pub(crate) fn overwrite_comp_remainders(
+        &mut self,
+        clip: &Value,
+        start_beat: f64,
+        end_beat: f64,
+    ) -> Result<Option<Vec<Value>>, SessionError> {
+        self.overwrite_clip(
+            clip,
+            ClipKind::Audio,
+            start_beat,
+            end_beat,
+            AudioSlice::Comp,
+        )
+    }
+
+    fn overwrite_clip(
+        &mut self,
+        clip: &Value,
+        kind: ClipKind,
+        start_beat: f64,
+        end_beat: f64,
+        mode: AudioSlice,
+    ) -> Result<Option<Vec<Value>>, SessionError> {
         checked_span(start_beat, end_beat - start_beat, None)?;
         let start = number(clip, "startBeat", Some(0.))?;
         validate_position(start)?;
@@ -230,14 +256,7 @@ impl Media<'_> {
             }
             let mut piece = clip.clone();
             if let Some(placement) = &audio {
-                if !slice_audio(
-                    &mut piece,
-                    placement,
-                    &self.tempo,
-                    from,
-                    to,
-                    AudioSlice::Overwrite,
-                )? {
+                if !slice_audio(&mut piece, placement, &self.tempo, from, to, mode)? {
                     continue;
                 }
             } else {
@@ -799,6 +818,7 @@ fn warp_window(clip: &Value) -> Result<Option<(f64, f64)>, SessionError> {
 enum AudioSlice {
     Section,
     Overwrite,
+    Comp,
 }
 
 fn slice_audio(
@@ -832,7 +852,7 @@ fn slice_audio(
     let mut source_start = tempo.seconds_at(span.start);
     let from_seconds = tempo.seconds_at(from);
     let to_seconds = tempo.seconds_at(to);
-    if mode == AudioSlice::Overwrite && audio.retained {
+    if mode != AudioSlice::Section && audio.retained {
         source_start = number(&clip["retainedTiming"], "startSeconds", None)?;
         let original_warp = audio.warp.filter(|_| clip["warpSourceWindow"].is_null());
         (begin, finish) = slice_retained_timing(
@@ -849,7 +869,7 @@ fn slice_audio(
         } else {
             (warp_begin + begin, warp_begin + finish)
         };
-        if mode == AudioSlice::Overwrite {
+        if mode != AudioSlice::Section {
             let (trim_head, trim_tail) = if reverse {
                 (cut_tail, cut_head)
             } else {
@@ -873,7 +893,7 @@ fn slice_audio(
         let source = &audio.source;
         let frame_at = |seconds: f64| {
             let frames = (seconds - source_start) * source.rate;
-            if mode == AudioSlice::Section && (frames - frames.round()).abs() < 1e-7 {
+            if mode != AudioSlice::Overwrite && (frames - frames.round()).abs() < 1e-7 {
                 frames.round() as u64
             } else {
                 frames as u64
@@ -885,7 +905,7 @@ fn slice_audio(
         } else {
             source.frames
         };
-        if mode == AudioSlice::Overwrite && head == tail {
+        if mode != AudioSlice::Section && head == tail {
             return Ok(false);
         }
         if head >= tail || tail > source.frames {

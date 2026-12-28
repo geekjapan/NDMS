@@ -8,10 +8,6 @@ fn position_id() -> Id {
     Id::new("native-file-drop-position")
 }
 
-pub(super) fn position(ctx: &Context) -> Option<Pos2> {
-    native_drop_position(ctx).flatten()
-}
-
 pub(crate) fn native_drop_position(ctx: &Context) -> Option<Option<Pos2>> {
     ctx.data(|data| data.get_temp(position_id()))
 }
@@ -134,9 +130,9 @@ mod tests {
         };
         assert!(!record_position(&ctx, &mut input, Some(pos2(46.0, 93.0))));
         assert_eq!(input.dropped_files.len(), 2);
-        assert_eq!(position(&ctx), Some(pos2(46.0, 93.0)));
+        assert_eq!(native_drop_position(&ctx), Some(Some(pos2(46.0, 93.0))));
         assert!(record_position(&ctx, &mut input, None));
-        assert_eq!(position(&ctx), None);
+        assert_eq!(native_drop_position(&ctx), Some(None));
         assert_eq!(input.events, [egui::Event::PointerMoved(pos2(30.0, 80.0))]);
         assert_eq!(
             input.dropped_files[0].path,

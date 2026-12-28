@@ -6,6 +6,31 @@ use ndms_session::{DeviceId, DeviceKind};
 
 use super::*;
 use crate::devices_editor::chain_rows;
+use crate::workspace_ui::pointer_double_click;
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub(super) enum Visibility {
+    #[default]
+    Auto,
+    Hidden,
+    Pinned,
+}
+
+impl Visibility {
+    pub(super) fn shown(self, layout: StripLayout, height: f32) -> bool {
+        match self {
+            Self::Auto => {
+                height
+                    >= match layout {
+                        StripLayout::Full => 289.0,
+                        StripLayout::Compact => 195.0,
+                    }
+            }
+            Self::Hidden => false,
+            Self::Pinned => true,
+        }
+    }
+}
 
 pub(super) fn show(
     ui: &mut Ui,
@@ -16,17 +41,33 @@ pub(super) fn show(
     input: &mut MixerInput,
 ) {
     let compact = layout == StripLayout::Compact;
-    let width = layout.content_width() + if compact { 8.0 } else { 18.0 };
+    let width = layout.content_width();
     let height = if compact { 16.0 } else { 18.0 };
+    ui.spacing_mut().interact_size.y = height;
     let add = |ui: &mut Ui, input: &mut MixerInput| {
         let label = format!("Add device to {}", track.title);
-        let caption = if compact { "+ Device" } else { "+ Add device" };
+        let caption = if compact { "" } else { "+ Add device" };
         let response = ui
             .add_sized(
                 [width, height],
-                egui::Button::new(secondary(caption)).truncate(),
+                egui::Button::new(secondary(caption))
+                    .frame(false)
+                    .truncate(),
             )
             .on_hover_text(&label);
+        let rect = response.rect.shrink(0.5);
+        ui.painter().extend(egui::Shape::dashed_line(
+            &[
+                rect.left_top(),
+                rect.right_top(),
+                rect.right_bottom(),
+                rect.left_bottom(),
+                rect.left_top(),
+            ],
+            Stroke::new(1.0, if response.hovered() { SUBTLE } else { LINE }),
+            3.0,
+            2.5,
+        ));
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), &label)
         });
@@ -79,11 +120,14 @@ pub(super) fn show(
                 let text = secondary(caption).color(if bypassed { MUTED } else { INK });
                 let response = ui
                     .add_sized([name_width, height], egui::Button::new(text).truncate())
-                    .on_hover_text(&help);
+                    .on_hover_text(format!("{help}\nDouble-click to open"));
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), &help)
                 });
-                if project_focus(ui, response).clicked() {
+                let response = project_focus(ui, response);
+                if pointer_double_click(&response)
+                    || (response.clicked() && !response.clicked_by(egui::PointerButton::Primary))
+                {
                     input.device = Some((track.id, Some(id)));
                 }
             });
@@ -101,22 +145,21 @@ pub(super) fn show(
         } else {
             &[DeviceKind::Audio]
         };
-        let mut rows = stages
-            .iter()
-            .flat_map(|&stage| {
-                chain_rows(session, track.id, route, stage).map(move |row| (stage, row))
-            })
-            .peekable();
-        if rows.peek().is_some() {
-            egui::ScrollArea::vertical()
-                .max_height(3.0 * height + 2.0 * ui.spacing().item_spacing.y)
-                .id_salt("device-rows")
-                .show(ui, |ui| {
-                    for (stage, device) in rows {
-                        row(ui, stage, device);
-                    }
-                });
-        }
+        let rows = stages.iter().flat_map(|&stage| {
+            chain_rows(session, track.id, route, stage).map(move |row| (stage, row))
+        });
+        let row_spacing = ui.spacing().item_spacing.y.min(2.0);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .max_height(3.0 * height + 2.0 * row_spacing)
+            .id_salt("device-rows")
+            .show(ui, |ui| {
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing.y = row_spacing;
+                for (stage, device) in rows {
+                    row(ui, stage, device);
+                }
+            });
         add(ui, input);
     }
 }

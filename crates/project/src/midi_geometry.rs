@@ -8,8 +8,9 @@ use crate::ProjectDocument;
 
 #[derive(Clone, Debug, Default)]
 struct Grid {
-    geometry: OnceLock<Arc<[MidiNoteGeometry]>>,
-    performance: OnceLock<Arc<[NotePerformance]>>,
+    // Sharing the filled vectors keeps the first read from copying both note arrays.
+    geometry: OnceLock<Arc<Vec<MidiNoteGeometry>>>,
+    performance: OnceLock<Arc<Vec<NotePerformance>>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -77,7 +78,7 @@ impl MidiGeometry {
         clip: usize,
     ) -> Option<&mut [MidiNoteGeometry]> {
         let grid = self.0.get_mut()?.get_mut(track)?.get_mut(clip)?;
-        Some(Arc::make_mut(grid.geometry.get_mut()?))
+        Some(Arc::make_mut(grid.geometry.get_mut()?).as_mut_slice())
     }
 }
 
@@ -299,7 +300,7 @@ impl ProjectDocument {
         let grid = self.midi_geometry.grid(self.manifest(), track, clip)?;
         Some(
             grid.geometry
-                .get_or_init(|| notes.iter().map(MidiNoteGeometry::new).collect()),
+                .get_or_init(|| Arc::new(notes.iter().map(MidiNoteGeometry::new).collect())),
         )
     }
 
@@ -325,8 +326,8 @@ impl ProjectDocument {
                             row
                         })
                         .collect();
-                    grid.performance.get_or_init(|| performance.into());
-                    geometry
+                    grid.performance.get_or_init(|| Arc::new(performance));
+                    Arc::new(geometry)
                 });
                 grid
             }
@@ -334,12 +335,14 @@ impl ProjectDocument {
         let geometry = grid.geometry.get()?;
         let performance = grid.performance.get_or_init(|| {
             self.manifest.with_structure(|raw| {
-                raw["tracks"][track]["midiClips"][clip]["notes"]
-                    .as_array()
-                    .expect("the geometry cache has the same clip shape as the manifest")
-                    .iter()
-                    .map(NotePerformance::new)
-                    .collect()
+                Arc::new(
+                    raw["tracks"][track]["midiClips"][clip]["notes"]
+                        .as_array()
+                        .expect("the geometry cache has the same clip shape as the manifest")
+                        .iter()
+                        .map(NotePerformance::new)
+                        .collect(),
+                )
             })
         });
         Some(

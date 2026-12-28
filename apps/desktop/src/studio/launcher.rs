@@ -1113,23 +1113,17 @@ impl GridControls<'_> {
                     );
                     &fallback
                 };
+                if menu.secondary_clicked() {
+                    self.input.selection = Some(target);
+                }
                 let meter = grid.slot_meter(self.launch);
                 menu.context_menu(|ui| {
                     if slot.audio {
-                        let document = self.session.document();
-                        let track_index =
-                            self.session.track_index(track.id).expect("visible track");
-                        let slots =
-                            array(&document.manifest()["tracks"][track_index]["sessionSlots"]);
-                        if let Some(authored) = slots
-                            .iter()
-                            .rev()
-                            .find(|row| index(&row["scene"]).unwrap_or(0) == scene)
-                        {
+                        if let Some(audio) = super::slot_audio(self.session, track.id, scene) {
                             crate::file_reveal::clip_menu(
                                 ui,
-                                document,
-                                &authored["audio"],
+                                self.session.document(),
+                                audio,
                                 &mut self.input.clip_location,
                             );
                         }
@@ -1158,6 +1152,13 @@ impl GridControls<'_> {
                         }
                     }
                 });
+            }
+            if track.kind == TrackKind::Audio
+                && !track.slots.contains_key(&scene)
+                && !self.runtime.session_recording
+                && let Some((drop, _)) = crate::browser::take_audio_drop(ui, launch.rect)
+            {
+                self.input.audio_drop = Some((drop, track.id, scene));
             }
             if let Some((drop, _)) = crate::midi_drop::take(ui, launch.rect) {
                 self.input.midi_drop = Some((drop, track.id, scene));
@@ -1456,21 +1457,28 @@ fn show_slot(
     let another_recording = runtime.session_recording;
     let slot = track.slots.get(&scene);
     if slot.is_none() && track.armed && track.kind.editable() {
-        let recording = launch
-            .and_then(|launch| launch.recording_slot)
-            .filter(|&(target, row, _)| target == track.id && row == scene);
+        let recording = launch.and_then(|launch| {
+            launch
+                .recording_slots
+                .iter()
+                .copied()
+                .find(|&(target, row, _)| target == track.id && row == scene)
+        });
         let (label, button_state) = match recording {
             Some((_, _, true)) => ("Cancel recording · Queued", LaunchState::Queued),
             Some(_) => ("Stop recording", LaunchState::Active),
             None => ("Record slot", LaunchState::Ready),
         };
-        let able = launch.is_some_and(|launch| launch.slots.is_some());
+        let able = launch.is_some_and(|launch| {
+            launch.slots.is_some()
+                && (!another_recording || launch.joinable_tracks.contains(&track.id))
+        });
         let (response, learning) = launch_button(
             ui,
             width,
             label.to_owned(),
             button_state,
-            recording.is_some() || (able && !another_recording),
+            recording.is_some() || able,
             "Record into this armed slot at the Session launch boundary.",
             (
                 stamp,
@@ -1488,7 +1496,7 @@ fn show_slot(
                 scene,
             });
             if recording.is_some() {
-                input.stop_slot_recording = true;
+                input.stop_slot_recording = Some(track.id);
             } else {
                 input.record_slot = Some((track.id, scene));
             }

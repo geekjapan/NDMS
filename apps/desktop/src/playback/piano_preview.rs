@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use eframe::egui::Context;
 use ndms_engine::{MidiPreview, MixTarget, NodeId};
 use ndms_realtime::{Control, GraphStamp, PublishError};
-use ndms_session::{AutomationTarget, Command, ProjectSession};
+use ndms_session::{AutomationTarget, ClipId, ClipKind, Command, ProjectSession};
 use ndms_transport::TempoMap;
 
 use crate::editor::AutomationPreview;
@@ -22,6 +22,11 @@ struct Key {
 #[derive(Clone, Copy, PartialEq)]
 enum Edit {
     Piano(u64),
+    Clip {
+        track: usize,
+        ordinal: usize,
+        edit: u64,
+    },
     Automation {
         gesture: (eframe::egui::Id, u64),
         shift: f64,
@@ -33,9 +38,24 @@ impl Key {
     fn same_automation_drag(self, other: Self) -> bool {
         self.graph == other.graph
             && self.rate == other.rate
-            && matches!((self.edit, other.edit),
-                (Edit::Automation { gesture: a, .. }, Edit::Automation { gesture: b, .. })
-                    if a == b)
+            && match (self.edit, other.edit) {
+                (Edit::Automation { gesture: a, .. }, Edit::Automation { gesture: b, .. }) => {
+                    a == b
+                }
+                (
+                    Edit::Clip {
+                        track: a,
+                        ordinal: b,
+                        ..
+                    },
+                    Edit::Clip {
+                        track: c,
+                        ordinal: d,
+                        ..
+                    },
+                ) => a == c && b == d,
+                _ => false,
+            }
     }
 }
 
@@ -52,6 +72,38 @@ impl<'a> Request<'a> {
             edit: Edit::Piano(edit),
             commands,
         }
+    }
+
+    pub(super) fn clip(
+        session: &'a ProjectSession,
+        clip: ClipId,
+        edit: u64,
+        command: &'a Command,
+    ) -> Option<Self> {
+        for (track, data) in session.document().manifest()["tracks"]
+            .as_array()?
+            .iter()
+            .enumerate()
+        {
+            let Some(clips) = data["audioClips"].as_array() else {
+                continue;
+            };
+            for (ordinal, item) in clips.iter().enumerate() {
+                if session.clip_id(session.track_id(track)?, ClipKind::Audio, ordinal) == Some(clip)
+                {
+                    return (item["active"].as_bool() != Some(false)).then_some(Self {
+                        session,
+                        edit: Edit::Clip {
+                            track,
+                            ordinal,
+                            edit,
+                        },
+                        commands: std::slice::from_ref(command),
+                    });
+                }
+            }
+        }
+        None
     }
 
     pub(crate) fn automation(
@@ -163,7 +215,9 @@ impl PianoPreview {
         }
         if self.submitted.is_some() && control.midi_preview_rejected() {
             control.cancel_midi_preview();
-            return Err("Playback preview unavailable while live MIDI or Session is active, or when the edit exceeds the graph's MIDI capacity.".into());
+            return Err(
+                "Playback preview is unavailable for the current graph or transport state.".into(),
+            );
         }
         if let Some(request) = request
             && let Some(key) = wanted
@@ -182,6 +236,14 @@ impl PianoPreview {
                         .map_err(|error| error.to_string())
                         .and_then(|candidate| {
                             match key.edit {
+                                Edit::Clip { track, ordinal, .. } => {
+                                    MidiPreview::prepare_clip_envelopes(
+                                        candidate.document(),
+                                        key.rate,
+                                        track,
+                                        ordinal,
+                                    )
+                                }
                                 Edit::Automation {
                                     mixer: Some(target),
                                     ..
@@ -300,6 +362,73 @@ mod tests {
         piano.update(&ctx, Some(&mut control), None).unwrap();
         audio.process(&mut samples);
         assert!(samples.iter().flatten().all(|sample| sample.abs() < 1e-6));
+        assert!(!session.can_undo());
+    }
+    #[test]
+    fn audio_clip_envelope_preview_changes_rolling_pcm_then_restores_it() {
+        let dir = tempfile::tempdir().unwrap();
+        ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.25, -0.25]; 480_000],
+        }
+        .write_wav_with_channels(&dir.path().join("synthetic.wav"), 2)
+        .unwrap();
+        let mut manifest = ProjectDocument::new().manifest().clone();
+        manifest["tracks"] = json!([{"type":0,"audioClips":[
+            {"sample":"synthetic.wav","startBeat":0,"lengthFrames":480000,"active":false},
+            {"sample":"synthetic.wav","startBeat":0,"lengthFrames":480000}
+        ]}]);
+        std::fs::write(dir.path().join("project.json"), manifest.to_string()).unwrap();
+        let session = ProjectSession::new(ProjectDocument::open(dir.path()).unwrap());
+        let track = session.track_id(0).unwrap();
+        let clip = session.clip_id(track, ClipKind::Audio, 1).unwrap();
+        let command = Command::SetClipEnvelope {
+            clip,
+            lane: ndms_session::ClipEnvelopeLane::Volume,
+            points: vec![ndms_session::ClipEnvelopePoint {
+                beat: 0.0,
+                value: 0.25,
+                curve: 0.0,
+            }],
+        };
+        let renderer = Renderer::prepare(session.document(), 48_000).unwrap();
+        let (mut control, mut audio) = connect(renderer, stamp(&session));
+        control.play();
+        let ctx = Context::default();
+        let mut preview = PianoPreview::default();
+        let mut samples = [[0.0; 2]; 128];
+        for _ in 0..3 {
+            audio.process(&mut samples);
+        }
+        let before = samples[0];
+        let expected = 0.25 * std::f32::consts::FRAC_1_SQRT_2;
+        assert!(
+            (before[0] - expected).abs() < 1e-6 && (before[1] + expected).abs() < 1e-6,
+            "{before:?}"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            preview
+                .update(
+                    &ctx,
+                    Some(&mut control),
+                    Request::clip(&session, clip, 1, &command),
+                )
+                .unwrap();
+            audio.process(&mut samples);
+            if (samples[0][0] - before[0] * 0.25).abs() < 1e-6 {
+                assert!((samples[0][1] - before[1] * 0.25).abs() < 1e-6);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "clip preview never reached playback"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        preview.update(&ctx, Some(&mut control), None).unwrap();
+        audio.process(&mut samples);
+        assert_eq!(samples[0], before);
         assert!(!session.can_undo());
     }
 }

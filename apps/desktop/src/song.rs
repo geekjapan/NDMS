@@ -255,7 +255,7 @@ fn name(value: &Value) -> Option<&str> {
     value.as_str().filter(|name| !name.trim().is_empty())
 }
 
-fn number(value: &Value, fallback: f64) -> f64 {
+pub(super) fn number(value: &Value, fallback: f64) -> f64 {
     value
         .as_f64()
         .filter(|value| value.is_finite())
@@ -445,9 +445,15 @@ impl Assets {
             .iter()
             .flat_map(|track| array(&track["sessionSlots"]))
             .filter_map(|slot| slot["audio"]["sample"].as_str());
+        let takes = array(&document.manifest()["tracks"])
+            .iter()
+            .filter(|track| track["type"].as_u64().unwrap_or(0) == 0)
+            .flat_map(|track| array(&track["takes"]))
+            .filter_map(|take| take["sample"].as_str());
         let references: BTreeSet<_> = document
             .arrangement_sample_references()
             .chain(session_samples)
+            .chain(takes)
             .filter(|reference| !reference.is_empty())
             .collect();
         self.waveforms

@@ -12,6 +12,8 @@ mod factory_kits;
 mod factory_presets;
 mod insert_macros;
 mod instrument_macros;
+mod library_directory;
+pub use library_directory::{LibraryDirectory, LibraryDirectoryIdentity};
 mod listeners;
 mod midi_rack;
 mod midi_roles;
@@ -20,7 +22,7 @@ mod mosaic;
 mod patch;
 pub use patch::{
     MAX_TOOL_PATCH_BLOCKS, MAX_TOOL_PATCH_WIRES, ToolPatchPorts, preview_tool_patch,
-    tool_patch_block_kinds, tool_patch_ports, validate_tool_patch,
+    tool_patch_block_kinds, tool_patch_ports, validate_reviewable_tool_patch, validate_tool_patch,
 };
 mod process;
 #[cfg(all(windows, feature = "worker"))]
@@ -39,7 +41,8 @@ pub use sections::listener_sections;
 mod sidechains;
 mod source_reads;
 pub use bundle::{
-    BundleScript, BundleScriptKind, new_script_id, review_bundle_script, review_session_script,
+    BundleScript, BundleScriptKind, new_script_id, review_bundle_script, review_library_script,
+    review_library_script_in, review_session_script,
 };
 pub use declaration::{ParameterKind, ToolAccess, ToolDeclaration, ToolParameter};
 pub use exchange::{ImportedTool, read_nota_tool};
@@ -48,6 +51,7 @@ pub use source_reads::{
     SharedCustomDeviceSource, SharedCustomDeviceState, SharedUserToolDeclaration,
     SharedUserToolSource,
 };
+mod live;
 mod theme;
 mod track_inputs;
 mod track_instrument;
@@ -152,6 +156,16 @@ impl Approval {
     }
 }
 
+/// Identity of one already granted approval, invalidated when it is revoked.
+#[derive(Clone)]
+pub struct ApprovalLease(std::sync::Weak<Approval>);
+
+impl ApprovalLease {
+    pub fn is_current(&self) -> bool {
+        self.0.upgrade().is_some_and(|approval| !approval.revoked())
+    }
+}
+
 /// Local, in-memory approvals. Construct with the trusted installed worker path.
 #[derive(Clone)]
 pub struct ScriptHost {
@@ -227,6 +241,11 @@ impl ScriptHost {
 
     pub fn is_approved(&self, fingerprint: Fingerprint) -> bool {
         self.approvals.lock().unwrap().contains_key(&fingerprint)
+    }
+
+    pub fn approval_lease(&self, fingerprint: Fingerprint) -> Option<ApprovalLease> {
+        let approval = self.require_approval(fingerprint).ok()?;
+        Some(ApprovalLease(Arc::downgrade(&approval)))
     }
 
     pub fn revoke(&self, fingerprint: Fingerprint) {
@@ -618,6 +637,7 @@ impl ScriptHost {
                     sample_infos,
                     shared_versions: None,
                     shared_appearance: None,
+                    shared_live: None,
                     shared_samples: None,
                     shared_sources: None,
                     sample_import: None,
@@ -639,6 +659,7 @@ impl ScriptHost {
             event_permit: None,
             version_publication: None,
             appearance_publication: None,
+            live_publication: None,
             sample_publication: None,
             source_publication: None,
         })
@@ -656,6 +677,7 @@ impl ScriptHost {
             }
             project_history::check(run.version_publication.as_deref())?;
             theme::check(run.appearance_publication.as_deref())?;
+            live::check(run.live_publication.as_deref())?;
             source_reads::check(run.source_publication.as_deref())?;
             sample_info::publication::check(run.sample_publication.as_deref())?;
             check_approval(
@@ -1155,6 +1177,7 @@ impl ScriptHost {
             event_permit: run.event_permit,
             version_publication: run.version_publication,
             appearance_publication: run.appearance_publication,
+            live_publication: run.live_publication,
             sample_publication: run.sample_publication,
             source_publication: run.source_publication,
             mode: run.request.mode,
@@ -1175,7 +1198,7 @@ impl ScriptHost {
         staged: StagedRun,
         cancel: &Cancellation,
     ) -> Result<RunResult, ScriptError> {
-        self.commit_tool(session, staged, cancel, None, false)
+        self.commit_tool(session, staged, cancel, None, CommitKind::Regular)
     }
 
     /// Apply a successful run with the transport state at commit time.
@@ -1186,7 +1209,13 @@ impl ScriptHost {
         cancel: &Cancellation,
         transport: ScriptTransport,
     ) -> Result<RunResult, ScriptError> {
-        self.commit_tool(session, staged, cancel, Some(transport), false)
+        self.commit_tool(
+            session,
+            staged,
+            cancel,
+            Some(transport),
+            CommitKind::Regular,
+        )
     }
 
     /// Apply this exact local batch once after confirming its destructive edits.
@@ -1197,7 +1226,7 @@ impl ScriptHost {
         staged: StagedRun,
         cancel: &Cancellation,
     ) -> Result<RunResult, ScriptError> {
-        self.commit_tool(session, staged, cancel, None, true)
+        self.commit_tool(session, staged, cancel, None, CommitKind::Confirmed)
     }
 
     /// Apply this exact confirmed local batch with the transport state at commit time.
@@ -1208,7 +1237,31 @@ impl ScriptHost {
         cancel: &Cancellation,
         transport: ScriptTransport,
     ) -> Result<RunResult, ScriptError> {
-        self.commit_tool(session, staged, cancel, Some(transport), true)
+        self.commit_tool(
+            session,
+            staged,
+            cancel,
+            Some(transport),
+            CommitKind::Confirmed,
+        )
+    }
+
+    /// Apply a validated, non-destructive controller run in its current movement's undo step.
+    pub fn commit_controller_with_transport(
+        &self,
+        session: &mut ProjectSession,
+        staged: StagedRun,
+        cancel: &Cancellation,
+        transport: ScriptTransport,
+        previous: Option<Stamp>,
+    ) -> Result<RunResult, ScriptError> {
+        self.commit_tool(
+            session,
+            staged,
+            cancel,
+            Some(transport),
+            CommitKind::Controller(previous),
+        )
     }
 
     fn commit_tool(
@@ -1217,9 +1270,9 @@ impl ScriptHost {
         staged: StagedRun,
         cancel: &Cancellation,
         transport: Option<ScriptTransport>,
-        destroy_confirmed: bool,
+        kind: CommitKind,
     ) -> Result<RunResult, ScriptError> {
-        if destroy_confirmed {
+        if matches!(kind, CommitKind::Confirmed) {
             if !matches!(staged.mode, RunMode::Run) || staged.destructive_operations.is_empty() {
                 return Err(ScriptError::Input("expected a destructive local tool run"));
             }
@@ -1235,7 +1288,7 @@ impl ScriptHost {
                 ));
             }
         }
-        self.commit_run(session, staged, cancel, transport)
+        self.commit_run_with_kind(session, staged, cancel, transport, kind)
     }
 
     fn commit_run(
@@ -1244,6 +1297,17 @@ impl ScriptHost {
         staged: StagedRun,
         cancel: &Cancellation,
         transport: Option<ScriptTransport>,
+    ) -> Result<RunResult, ScriptError> {
+        self.commit_run_with_kind(session, staged, cancel, transport, CommitKind::Regular)
+    }
+
+    fn commit_run_with_kind(
+        &self,
+        session: &mut ProjectSession,
+        staged: StagedRun,
+        cancel: &Cancellation,
+        transport: Option<ScriptTransport>,
+        kind: CommitKind,
     ) -> Result<RunResult, ScriptError> {
         self.verify_staged(&staged, cancel)?;
         let mut staged = staged;
@@ -1272,13 +1336,16 @@ impl ScriptHost {
         let approvals = self.approvals.lock().unwrap();
         check_approval(&approvals, staged.fingerprint, &staged.approval)?;
         theme::check(staged.appearance_publication.as_deref())?;
+        live::check(staged.live_publication.as_deref())?;
         source_reads::check(staged.source_publication.as_deref())?;
         sample_info::publication::check(staged.sample_publication.as_deref())?;
-        let stamp = if staged
+        let tempo = staged
             .commands
             .iter()
-            .any(|op| matches!(op, Command::SetTempo { .. }))
-        {
+            .any(|op| matches!(op, Command::SetTempo { .. }));
+        let stamp = if let CommitKind::Controller(previous) = kind {
+            session.commit_controller_preview(preview, previous, tempo)?
+        } else if tempo {
             session.commit_tempo_preview(preview)?
         } else {
             session.commit_preview(preview)?
@@ -1302,6 +1369,12 @@ impl ScriptHost {
             &staged.approval,
         )
     }
+}
+
+enum CommitKind {
+    Regular,
+    Confirmed,
+    Controller(Option<Stamp>),
 }
 
 fn script_track_id(id: TrackId) -> Option<u32> {
@@ -1359,6 +1432,7 @@ pub struct ScriptRun {
     event_permit: Option<EventPermit>,
     version_publication: Option<project_history::PublicationCheck>,
     appearance_publication: Option<theme::PublicationCheck>,
+    live_publication: Option<Box<dyn Fn() -> bool + Send>>,
     sample_publication: Option<sample_info::publication::PublicationCheck>,
     source_publication: Option<source_reads::PublicationCheck>,
 }
@@ -1416,6 +1490,7 @@ pub struct StagedRun {
     event_permit: Option<EventPermit>,
     version_publication: Option<project_history::PublicationCheck>,
     appearance_publication: Option<theme::PublicationCheck>,
+    live_publication: Option<Box<dyn Fn() -> bool + Send>>,
     sample_publication: Option<sample_info::publication::PublicationCheck>,
     source_publication: Option<source_reads::PublicationCheck>,
     review: Option<BundleScript>,

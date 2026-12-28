@@ -32,7 +32,7 @@ use eframe::egui::{self, Context, Sense, Stroke, Ui, vec2};
 #[cfg(test)]
 use eframe::egui::{Rect, pos2};
 use ndms_import::ImportJob;
-use ndms_session::{Command, DeviceKind, ProjectSession, Stamp, TrackId};
+use ndms_session::{AudioImportTarget, Command, DeviceKind, ProjectSession, Stamp, TrackId};
 
 use crate::midi_drop::{BrowserMidi, is_midi};
 use crate::theme;
@@ -44,6 +44,40 @@ use presets::PresetState;
 const AUDIO_EXTENSIONS: &[&str] = &["wav", "aif", "aiff", "flac", "mp3"];
 
 pub(crate) struct BrowserAudio(pub PathBuf);
+
+pub(crate) enum AudioDrop {
+    Library(PathBuf),
+    File(PathBuf),
+}
+
+pub(crate) fn take_audio_drop(ui: &Ui, rect: egui::Rect) -> Option<(AudioDrop, egui::Pos2)> {
+    if !ui.is_enabled() {
+        return None;
+    }
+    if ui.rect_contains_pointer(rect)
+        && ui.input(|input| input.pointer.button_released(egui::PointerButton::Primary))
+        && let Some(path) = egui::DragAndDrop::payload::<BrowserAudio>(ui.ctx())
+        && let Some(point) = ui.input(|input| input.pointer.latest_pos())
+    {
+        egui::DragAndDrop::clear_payload(ui.ctx());
+        return Some((AudioDrop::Library(path.0.clone()), point));
+    }
+    let has_audio = ui.input(|input| match input.raw.dropped_files.as_slice() {
+        [file] => file.path.as_deref().is_some_and(supported),
+        _ => false,
+    });
+    if !has_audio {
+        return None;
+    }
+    let point = crate::midi_drop::external_drop_position(ui)?;
+    if !ui.clip_rect().intersect(rect).contains(point)
+        || ui.ctx().layer_id_at(point) != Some(ui.layer_id())
+    {
+        return None;
+    }
+    let path = ui.input_mut(|input| input.raw.dropped_files.pop()?.path)?;
+    Some((AudioDrop::File(path), point))
+}
 
 pub(crate) struct BrowserTarget<'a> {
     pub(crate) session: &'a ProjectSession,
@@ -57,8 +91,7 @@ pub(crate) struct BrowserTarget<'a> {
 #[derive(Clone, Copy)]
 struct Destination {
     stamp: Stamp,
-    track: TrackId,
-    beat: f64,
+    target: AudioImportTarget,
 }
 
 enum Intent {
@@ -86,6 +119,7 @@ enum Request {
 struct Pending {
     job: ImportJob,
     source: PathBuf,
+    original_source: Option<PathBuf>,
     root: PathBuf,
     destination: Destination,
 }
@@ -105,6 +139,49 @@ enum Tab {
     AudioEffects,
     MidiEffects,
     TrackInspector,
+}
+
+#[derive(Clone)]
+pub(crate) struct OriginPaths {
+    recent: Vec<PathBuf>,
+    roots: Vec<PathBuf>,
+    state: Option<PathBuf>,
+}
+
+impl OriginPaths {
+    pub(crate) fn resolve(&self, reference: &str) -> Option<PathBuf> {
+        let path = Path::new(reference);
+        if !path.is_absolute()
+            || !supported(path)
+            || path
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+            || !(self
+                .recent
+                .iter()
+                .any(|file| file.as_os_str() == path.as_os_str())
+                || self
+                    .roots
+                    .iter()
+                    .any(|root| root.is_absolute() && path.starts_with(root)))
+        {
+            return None;
+        }
+        let canonical = path.canonicalize().ok()?;
+        (canonical.as_os_str() == path.as_os_str()
+            && canonical.is_file()
+            && is_original_source(&canonical, None, self.state.as_deref()))
+        .then_some(canonical)
+    }
+
+    fn key() -> egui::Id {
+        egui::Id::new("clip-locate-sources")
+    }
+
+    pub(crate) fn menu_source(ctx: &Context, reference: &str) -> Option<PathBuf> {
+        let paths = ctx.data(|data| data.get_temp::<Self>(Self::key()))?;
+        paths.resolve(reference)
+    }
 }
 
 #[derive(Default)]
@@ -127,6 +204,8 @@ pub(crate) struct BrowserState {
     scans: Vec<(PathBuf, mpsc::Receiver<ScanResult>)>,
     query: String,
     selected: Option<PathBuf>,
+    clip_source: Option<PathBuf>,
+    pending_clip_location: Option<PathBuf>,
     tag_input: String,
     requests: Vec<Request>,
     midi_open: Option<PathBuf>,
@@ -277,15 +356,67 @@ impl BrowserState {
         self.roots().any(|root| path.starts_with(root))
     }
 
+    pub(crate) fn origin_paths(&self) -> OriginPaths {
+        OriginPaths {
+            recent: self.preferences.recent.clone(),
+            roots: self.roots().cloned().collect(),
+            state: self.state_root.clone(),
+        }
+    }
+
+    // Menus may use a snapshot for display. Dispatch always rechecks current permissions.
+    pub(crate) fn prepare_locate_menu(&self, ctx: &Context) {
+        let paths = egui::Popup::is_any_open(ctx).then(|| self.origin_paths());
+        ctx.data_mut(|data| {
+            if let Some(paths) = paths {
+                data.insert_temp(OriginPaths::key(), paths);
+            } else {
+                data.remove::<OriginPaths>(OriginPaths::key());
+            }
+        });
+    }
+
+    pub(crate) fn mark_clip_source(&mut self, path: Option<PathBuf>) {
+        self.clip_source = path;
+    }
+
     pub(crate) fn locate_clip_file(&mut self, path: PathBuf) -> Result<(), String> {
-        if !self.in_approved_folder(&path) || !self.library.iter().any(|entry| entry.path == path) {
-            return Err("The source file is not indexed in an approved Browser folder.".into());
+        self.pending_clip_location = None;
+        let in_tree = self.in_approved_folder(&path);
+        if in_tree && !self.library.iter().any(|entry| entry.path == path) {
+            if self.scans.iter().any(|(root, _)| path.starts_with(root))
+                || self
+                    .requests
+                    .iter()
+                    .any(|request| matches!(request, Request::Refresh))
+            {
+                self.pending_clip_location = Some(path);
+                self.select_tab(Tab::Files);
+                return Ok(());
+            }
+            return Err("The source file is not indexed in its Browser folder.".into());
         }
         self.select_tab(Tab::Files);
         self.index.clear_filters();
         self.query.clear();
-        self.files.change_mode(Mode::Browse, None);
-        self.files.go(path.parent().map(Path::to_owned));
+        self.preferences.favorites_only = false;
+        self.files.clear_project_source();
+        if in_tree {
+            self.files.change_mode(Mode::Tree, None);
+            self.files.expanded.extend(
+                path.ancestors()
+                    .skip(1)
+                    .take_while(|folder| {
+                        self.files.roots.iter().any(|root| folder.starts_with(root))
+                    })
+                    .map(Path::to_owned),
+            );
+        } else {
+            // Locate can show this project-granted file without exposing its neighbors.
+            self.files.project_source = Some(Entry::new(path.clone(), String::new()));
+            self.files.change_mode(Mode::Browse, None);
+            self.files.go(path.parent().map(Path::to_owned));
+        }
         self.files.cursor = Some(path.clone());
         self.files.scroll_to_cursor = true;
         self.files.scroll_to_top = false;
@@ -379,21 +510,20 @@ impl BrowserState {
         }
     }
 
-    pub(crate) fn request_insert(
+    pub(crate) fn request_drop(
         &mut self,
-        source: PathBuf,
-        expected: Stamp,
-        track: TrackId,
-        start_beat: f64,
+        drop: AudioDrop,
+        stamp: Stamp,
+        target: AudioImportTarget,
     ) {
+        let (source, from_library) = match drop {
+            AudioDrop::Library(path) => (path, true),
+            AudioDrop::File(path) => (path, false),
+        };
         self.requests.push(Request::Prepare {
             source,
-            from_library: true,
-            intent: Intent::Insert(Destination {
-                stamp: expected,
-                track,
-                beat: start_beat,
-            }),
+            from_library,
+            intent: Intent::Insert(Destination { stamp, target }),
         });
     }
 
@@ -412,6 +542,13 @@ impl BrowserState {
             )
         });
         self.pending = None;
+        self.pending_clip_location = None;
+        self.clip_source = None;
+        let project_source = self.files.project_source.as_ref().map(|entry| &entry.path);
+        if project_source.is_some() && self.selected.as_ref() == project_source {
+            self.selected = None;
+        }
+        self.files.clear_project_source();
         self.midi_open = None;
         self.relink = None;
         self.stop_audition();
@@ -853,7 +990,15 @@ impl BrowserState {
             .cursor
             .as_deref()
             .and_then(|path| entries.iter().position(|row| row.path == path));
-        let details_height = if current.is_some() && self.selected.is_some() {
+        let project_file = self
+            .files
+            .project_source
+            .as_ref()
+            .map(|entry| entry.path.as_path());
+        let details_height = if current.is_some()
+            && self.selected.is_some()
+            && self.selected.as_deref() != project_file
+        {
             (available - 64.0).clamp(0.0, 166.0)
         } else {
             0.0
@@ -896,10 +1041,14 @@ impl BrowserState {
                 {
                     toggle = Some(row.path.to_owned());
                 }
-                Some(KeyAction::Enter) if is_midi(row.path) => {
+                Some(KeyAction::Enter) if Some(row.path) != project_file && is_midi(row.path) => {
                     insert = Some(row.path.to_owned());
                 }
-                Some(KeyAction::Audition) if row.file.is_some() && !is_midi(row.path) => {
+                Some(KeyAction::Audition)
+                    if row.file.is_some()
+                        && Some(row.path) != project_file
+                        && !is_midi(row.path) =>
+                {
                     audition = Some(row.path.to_owned())
                 }
                 _ => {}
@@ -989,6 +1138,16 @@ impl BrowserState {
                             [(width - badge).max(1.), row_height],
                             button.selected(Some(index) == selected).truncate(),
                         );
+                        if row.file.is_some() && self.clip_source.as_deref() == Some(row.path) {
+                            ui.painter().vline(
+                                response.rect.left() + 2.0,
+                                response.rect.shrink(4.0).y_range(),
+                                Stroke::new(2.0, theme::AMBER),
+                            );
+                            ui.ctx().accesskit_node_builder(response.id, |node| {
+                                node.set_description("Source of the selected audio clip");
+                            });
+                        }
                         if badge > 0. {
                             ui.add(egui::Label::new(theme::secondary(caption)).truncate());
                         }
@@ -1019,6 +1178,7 @@ impl BrowserState {
                                 ui.close();
                             }
                             if row.file.is_some()
+                                && Some(row.path) != project_file
                                 && ui
                                     .button(format!(
                                         "Show in {}",
@@ -1037,13 +1197,15 @@ impl BrowserState {
                             }
                         });
                         if let Some(entry) = row.file {
-                            if is_midi(&entry.path) {
-                                response.dnd_set_drag_payload(BrowserMidi(entry.path.clone()));
-                            } else {
-                                response.dnd_set_drag_payload(BrowserAudio(entry.path.clone()));
-                            }
-                            if response.double_clicked() {
-                                insert = Some(entry.path.clone());
+                            if Some(row.path) != project_file {
+                                if is_midi(&entry.path) {
+                                    response.dnd_set_drag_payload(BrowserMidi(entry.path.clone()));
+                                } else {
+                                    response.dnd_set_drag_payload(BrowserAudio(entry.path.clone()));
+                                }
+                                if response.double_clicked() {
+                                    insert = Some(entry.path.clone());
+                                }
                             }
                             response.on_hover_text(format!(
                                 "{}\n{}",
@@ -1138,7 +1300,11 @@ impl BrowserState {
                 self.midi_open = Some(path);
             } else if let Some(destination) = self.destination(session, selected_track, start_beat)
             {
-                self.request_insert(path, destination.stamp, destination.track, destination.beat);
+                self.request_drop(
+                    AudioDrop::Library(path),
+                    destination.stamp,
+                    destination.target,
+                );
             }
         }
 
@@ -1404,11 +1570,10 @@ impl BrowserState {
                 if ui.add(theme::primary_button("Add to track")).clicked()
                     && let Some(destination) = self.destination(session, selected_track, start_beat)
                 {
-                    self.request_insert(
-                        path.clone(),
+                    self.request_drop(
+                        AudioDrop::Library(path.clone()),
                         destination.stamp,
-                        destination.track,
-                        destination.beat,
+                        destination.target,
                     );
                 }
             }
@@ -1536,8 +1701,7 @@ impl BrowserState {
         };
         Some(Destination {
             stamp: session.stamp(),
-            track,
-            beat,
+            target: AudioImportTarget::Arrangement { track, beat },
         })
     }
 
@@ -1775,6 +1939,16 @@ impl BrowserState {
         if index_changed {
             self.rebuild_files();
         }
+        if let Some(path) = &self.pending_clip_location
+            && !self.scans.iter().any(|(root, _)| path.starts_with(root))
+        {
+            let path = self.pending_clip_location.take().expect("pending Locate");
+            if self.in_approved_folder(&path)
+                && let Err(error) = self.locate_clip_file(path)
+            {
+                self.notice = Some(Err(error));
+            }
+        }
         if self.scans.is_empty() {
             self.index
                 .pump(ctx, &self.library, self.state_root.as_deref());
@@ -1806,12 +1980,12 @@ impl BrowserState {
                         .facts
                         .adjustments(self.preferences.warp_loops != Some(false), project_key);
                     session
-                        .import_selected_audio(
+                        .import_local_audio(
                             target.stamp,
-                            target.track,
-                            target.beat,
+                            target.target,
                             &pending.root,
                             &staged.wav_path,
+                            pending.original_source.as_deref(),
                             ndms_session::AudioImportOptions {
                                 name: Some(&name),
                                 warp_bpm: (tempo > 0.).then_some(tempo),
@@ -1820,11 +1994,10 @@ impl BrowserState {
                         )
                         .map_err(|error| format!("Could not insert audio: {error}"))?;
                     changed = true;
-                    if pending.source.to_str().is_some() {
-                        self.preferences
-                            .recent
-                            .retain(|path| *path != pending.source);
-                        self.preferences.recent.insert(0, pending.source.clone());
+                    let recent = pending.original_source.as_ref().unwrap_or(&pending.source);
+                    if recent.to_str().is_some() {
+                        self.preferences.recent.retain(|path| path != recent);
+                        self.preferences.recent.insert(0, recent.clone());
                         self.preferences.recent.truncate(20);
                         self.dirty = true;
                     }
@@ -1913,12 +2086,13 @@ impl BrowserState {
         if !supported(&source) {
             return Err("Choose a WAV, AIFF, FLAC or MP3 file.".into());
         }
-        if from_library {
-            let canonical = fs::canonicalize(&source)
-                .map_err(|error| format!("Could not read the selected sample: {error}"))?;
-            if canonical != source || !self.roots().any(|root| source.starts_with(root)) {
-                return Err("The sample is outside its approved folder.".into());
-            }
+        let canonical = source
+            .canonicalize()
+            .map_err(|error| format!("Could not read the selected sample: {error}"))?;
+        if from_library
+            && (canonical != source || !self.roots().any(|root| source.starts_with(root)))
+        {
+            return Err("The sample is outside its approved folder.".into());
         }
         let Intent::Insert(destination) = intent else {
             if self.tab == Tab::Files && self.selected.as_ref() == Some(&source) {
@@ -1929,18 +2103,22 @@ impl BrowserState {
         if destination.stamp != session.stamp() {
             return Err("The project changed before import. Choose the destination again.".into());
         }
-        if !audio_track(session, destination.track)
-            || !destination.beat.is_finite()
-            || destination.beat < 0.0
-        {
+        let (track, beat) = match destination.target {
+            AudioImportTarget::Arrangement { track, beat }
+            | AudioImportTarget::Session { track, beat, .. } => (track, beat),
+        };
+        if !audio_track(session, track) || !beat.is_finite() || beat < 0.0 {
             return Err("Choose an audio track and a valid position.".into());
         }
         if self.pending.is_some() {
             return Err("An audio file is already being prepared.".into());
         }
         let root = self.staging_root()?;
-        let job = ImportJob::start(&source, &root)
+        let job = ImportJob::start(&canonical, &root)
             .map_err(|error| format!("Could not prepare audio: {error}"))?;
+        let original_source =
+            is_original_source(&canonical, Some(&root), self.state_root.as_deref())
+                .then_some(canonical);
         self.notice = Some(Ok(format!(
             "Preparing {}…",
             source.file_name().unwrap_or_default().to_string_lossy(),
@@ -1948,11 +2126,33 @@ impl BrowserState {
         self.pending = Some(Pending {
             job,
             source,
+            original_source,
             root,
             destination,
         });
         Ok(())
     }
+}
+
+fn is_original_source(path: &Path, staging: Option<&Path>, state: Option<&Path>) -> bool {
+    if path.to_str().is_none() {
+        return false;
+    }
+    let is_private = [staging, state, Some(std::env::temp_dir().as_path())]
+        .into_iter()
+        .flatten()
+        .filter_map(|root| root.canonicalize().ok())
+        .any(|root| path.starts_with(root));
+    let is_bundle_sample = path.parent().is_some_and(|parent| {
+        parent
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("samples"))
+            && parent
+                .parent()
+                .and_then(Path::extension)
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("nota"))
+    });
+    !is_private && !is_bundle_sample
 }
 
 fn files_focus() -> egui::Id {
@@ -2407,10 +2607,170 @@ mod tests {
     }
 
     #[test]
+    fn f0932_clip_source_mark_tracks_active_selection_without_selecting_or_auditioning() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let arrangement = root.join("A.wav");
+        let slot = root.join("B.wav");
+        for path in [&arrangement, &slot] {
+            fs::write(path, []).unwrap();
+        }
+        let document = ProjectDocument::new()
+            .with_asset_roots(std::slice::from_ref(&root))
+            .unwrap()
+            .with_manifest(serde_json::json!({
+                "formatVersion": 39, "sceneCount": 1,
+                "tracks": [
+                    {"type":0,"name":"Audio","audioClips":[
+                        {"name":"Cut","sample":arrangement,"lengthFrames":48000}
+                    ],"sessionSlots":[
+                        {"scene":0,"name":"Take","audio":{"sample":slot,"lengthFrames":48000}}
+                    ]},
+                    {"type":1,"name":"MIDI","midiClips":[
+                        {"name":"Phrase","startBeat":1,"lengthBeats":2}
+                    ]}
+                ]
+            }))
+            .unwrap();
+        let ctx = Context::default();
+        theme::install_offscreen(&ctx, false);
+        ctx.enable_accesskit();
+        let mut desktop = crate::Desktop::empty(None, Vec::new());
+        desktop.workspace = Some(crate::Workspace::new(document, &ctx, false));
+        desktop.browser_visible = true;
+        desktop.browser.files.expanded.insert(root.clone());
+        desktop.browser.preferences.roots.push(root);
+        desktop.browser.preferences.sample_player.auto = true;
+        desktop.browser.library.extend([
+            Entry::new(arrangement, String::new()),
+            Entry::new(slot, String::new()),
+        ]);
+        desktop.browser.rebuild_files();
+        let marked = |desktop: &mut crate::Desktop| {
+            desktop_frame(&ctx, desktop, vec![])
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .into_iter()
+                .filter_map(|(_, node)| {
+                    (node.description() == Some("Source of the selected audio clip"))
+                        .then(|| node.label().or(node.value()).unwrap().to_owned())
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(marked(&mut desktop).is_empty());
+
+        click_label(&ctx, &mut desktop, "Cut");
+        assert_eq!(marked(&mut desktop), ["A.wav"]);
+        click_label(&ctx, &mut desktop, "Phrase");
+        assert!(marked(&mut desktop).is_empty());
+
+        desktop.view = crate::View::Session;
+        let session = &desktop.workspace.as_ref().unwrap().session;
+        desktop
+            .studio
+            .select_slot(session.stamp(), session.track_id(0).unwrap(), 0);
+        assert_eq!(marked(&mut desktop), ["B.wav"]);
+        assert!(desktop.browser.selected.is_none());
+        assert!(desktop.browser.requests.is_empty());
+        assert!(!desktop.playback.playing);
+    }
+
+    #[test]
+    fn f0932_locate_dispatch_uses_a_granted_project_file_outside_sample_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let path = root.join("Known.wav");
+        fs::write(&path, []).unwrap();
+        fs::write(root.join("Neighbor.wav"), []).unwrap();
+        let document = ProjectDocument::new()
+            .with_sample_file(&root, &path)
+            .unwrap();
+        let ctx = Context::default();
+        theme::install_offscreen(&ctx, false);
+        let mut desktop = crate::Desktop::empty(None, Vec::new());
+        desktop.workspace = Some(crate::Workspace::new(document, &ctx, false));
+        let stamp = desktop.workspace.as_ref().unwrap().session.stamp();
+        let locate = |stamp| {
+            crate::Action::LocateClip(
+                stamp,
+                crate::file_reveal::ClipLocation::Browser(path.to_str().unwrap().to_owned()),
+            )
+        };
+        desktop.dispatch(
+            locate(Stamp {
+                revision: stamp.revision + 1,
+                ..stamp
+            }),
+            &ctx,
+        );
+        assert!(!desktop.browser_visible);
+        desktop.dispatch(locate(stamp), &ctx);
+        assert!(desktop.browser_visible);
+        let files = desktop_frame(&ctx, &mut desktop, vec![]);
+        assert!(label_position(&files, "Known.wav").is_some());
+        assert!(label_position(&files, "Neighbor.wav").is_none());
+        assert!(desktop.browser.scans.is_empty());
+        assert!(!desktop.browser.in_approved_folder(&path));
+
+        desktop.browser.cancel_or_reset();
+        let files = desktop_frame(&ctx, &mut desktop, vec![]);
+        assert!(label_position(&files, "Known.wav").is_none());
+    }
+
+    #[test]
+    fn f0932_locate_waits_for_the_latest_source_in_a_scanning_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let folder = root.join("Samples");
+        fs::create_dir(&folder).unwrap();
+        let first = folder.join("First.wav");
+        let latest = folder.join("Latest.wav");
+        for path in [&first, &latest] {
+            fs::write(path, []).unwrap();
+        }
+
+        let mut browser = BrowserState::default();
+        browser.preferences.roots.push(root.clone());
+        browser.rebuild_files();
+        let (sender, receiver) = mpsc::channel();
+        browser.scans.push((root.clone(), receiver));
+        browser.locate_clip_file(first.clone()).unwrap();
+        browser.locate_clip_file(latest.clone()).unwrap();
+        assert!(browser.selected.is_none());
+        sender
+            .send(Ok(Scan {
+                files: Vec::from([
+                    Entry::new(first, String::new()),
+                    Entry::new(latest.clone(), String::new()),
+                ]),
+                directories: vec![folder, root],
+                unreadable: 0,
+            }))
+            .unwrap();
+
+        let ctx = Context::default();
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        browser.pump(&ctx, &mut session, None, 0.).unwrap();
+        assert_eq!(browser.selected.as_ref(), Some(&latest));
+        assert!(browser.files.mode == Mode::Tree);
+        assert!(
+            browser
+                .files
+                .tree_rows(&browser.library, &[], "", |_| false)
+                .iter()
+                .any(|row| row.path == latest)
+        );
+    }
+
+    #[test]
     fn f1839_files_menu_requests_reveal_for_the_selected_literal_file() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        let path = root.join("Drum - (take).wav");
+        let drums = root.join("Drums");
+        fs::create_dir(&drums).unwrap();
+        let path = drums.join("Drum - (take).wav");
         fs::write(&path, []).unwrap();
         let ctx = Context::default();
         theme::install_offscreen(&ctx, false);
@@ -2419,6 +2779,10 @@ mod tests {
             .unwrap();
         let mut desktop = crate::Desktop::empty(None, Vec::new());
         desktop.workspace = Some(crate::Workspace::new(document, &ctx, false));
+        desktop
+            .browser
+            .scanned_directories
+            .insert(root.clone(), vec![drums]);
         desktop.browser.preferences.roots.push(root);
         desktop
             .browser
@@ -2437,6 +2801,7 @@ mod tests {
             &ctx,
         );
         assert!(desktop.browser_visible);
+        assert!(desktop.browser.files.mode == Mode::Tree);
         assert_eq!(desktop.browser.selected.as_ref(), Some(&path));
         let session = &desktop.workspace.as_ref().unwrap().session;
         let browser = &mut desktop.browser;
@@ -2623,6 +2988,115 @@ mod tests {
     }
 
     #[test]
+    fn f0932_reopened_drop_can_locate_only_the_authorized_original() {
+        const CHILD: &str = "NDMS_LOCATE_TEST_ROOT";
+        // Give the subprocess its own cache directory, separate from the synthetic user file.
+        let Some(parent) = std::env::var_os(CHILD) else {
+            let parent = tempfile::tempdir().unwrap();
+            let temp = tempfile::tempdir_in(parent.path()).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "browser::tests::f0932_reopened_drop_can_locate_only_the_authorized_original",
+                ])
+                .env(CHILD, parent.path())
+                .env("TMPDIR", temp.path())
+                .env("TEMP", temp.path())
+                .env("TMP", temp.path())
+                .output()
+                .unwrap();
+            let output = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && output.contains("1 passed"),
+                "{output} {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        };
+        let dir = tempfile::tempdir_in(parent).unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let source = root.join("Original.wav");
+        let other = root.join("Neighbor.wav");
+        let state = root.join("State");
+        Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.125, -0.125]; 512],
+        }
+        .write_wav(&source)
+        .unwrap();
+        fs::copy(&source, &other).unwrap();
+        let ctx = Context::default();
+        theme::install_offscreen(&ctx, false);
+        let mut browser = BrowserState::default();
+        browser.configure(Some(state.clone()));
+        let mut doc = ProjectDocument::new().manifest().clone();
+        doc["tracks"] = serde_json::json!([{"type":0}]);
+        let mut session = ProjectSession::new(ProjectDocument::new().with_manifest(doc).unwrap());
+        let track = session.track_id(0).unwrap();
+        browser.request_drop(
+            AudioDrop::File(source.clone()),
+            session.stamp(),
+            AudioImportTarget::Arrangement { track, beat: 0. },
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !browser.pump(&ctx, &mut session, Some(track), 0.).unwrap() {
+            assert!(Instant::now() < deadline, "sample import timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let project = root.join("Song.nota");
+        ndms_storage::save_as(session.document(), &project).unwrap();
+        let reopened = ProjectDocument::open(&project).unwrap();
+        let clip = &reopened.manifest()["tracks"][0]["audioClips"][0];
+        assert_eq!(clip["source"].as_str(), source.to_str());
+        assert!(reopened.resolve_sample(source.to_str().unwrap()).is_err());
+        assert!(
+            reopened
+                .resolve_sample(clip["sample"].as_str().unwrap())
+                .unwrap()
+                .starts_with(&project)
+        );
+
+        let mut app = crate::Desktop::empty(None, Vec::new());
+        app.browser.configure(Some(state));
+        let origins = app.browser.origin_paths();
+        let mut forged = clip.clone();
+        forged["source"] = serde_json::json!(other);
+        assert!(
+            crate::file_reveal::source(&reopened, &forged, |reference| origins.resolve(reference))
+                .is_none()
+        );
+        let (reference, file) =
+            crate::file_reveal::source(&reopened, clip, |reference| origins.resolve(reference))
+                .unwrap();
+        assert_eq!(file, source);
+        let reference = reference.to_owned();
+        app.workspace = Some(crate::Workspace::new(reopened, &ctx, false));
+        let stamp = app.workspace.as_ref().unwrap().session.stamp();
+        let locate = || {
+            crate::Action::LocateClip(
+                stamp,
+                crate::file_reveal::ClipLocation::Browser(reference.clone()),
+            )
+        };
+        app.dispatch(locate(), &ctx);
+        assert_eq!(app.browser.files.cursor.as_ref(), Some(&source));
+        assert!(!app.browser.in_approved_folder(&source));
+        app.browser.preferences.recent.clear();
+        app.browser_visible = false;
+        app.dispatch(locate(), &ctx);
+        assert!(!app.browser_visible);
+        app.browser.preferences.roots.push(root.clone());
+        assert_eq!(
+            app.browser.origin_paths().resolve(&reference),
+            Some(source.clone())
+        );
+        fs::remove_file(&source).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&other, &source).unwrap();
+        assert!(app.browser.origin_paths().resolve(&reference).is_none());
+    }
+
+    #[test]
     fn sample_drop_matches_the_project_key_and_warps_loops_in_one_undo() {
         let temp = tempfile::tempdir().unwrap();
         let ctx = Context::default();
@@ -2653,7 +3127,11 @@ mod tests {
             browser.preferences.warp_loops = warp;
             browser.preferences.match_key = match_key;
             let before = session.stamp();
-            browser.request_insert(source, before, track, 0.);
+            browser.request_drop(
+                AudioDrop::Library(source),
+                before,
+                AudioImportTarget::Arrangement { track, beat: 0. },
+            );
             let deadline = Instant::now() + Duration::from_secs(10);
             while !browser.pump(&ctx, &mut session, Some(track), 0.).unwrap() {
                 assert!(Instant::now() < deadline, "sample import timed out");
@@ -2665,6 +3143,10 @@ mod tests {
             let reopened = ProjectDocument::open(&path).unwrap();
             let clip = &reopened.manifest()["tracks"][0]["audioClips"][0];
             assert_eq!(clip["name"], name);
+            assert!(
+                clip.get("source").is_none(),
+                "temporary sources stay private"
+            );
             assert_eq!(
                 clip["pitchSemitones"].as_i64().unwrap_or_default(),
                 semitones,
@@ -2693,8 +3175,8 @@ mod tests {
     #[test]
     fn a_local_drop_uses_the_arrangement_lane_and_beat_under_the_pointer() {
         let temp = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(temp.path()).unwrap().join("library");
-        fs::create_dir(&root).unwrap();
+        let library = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let root = library.path().canonicalize().unwrap();
         fs::write(root.join("Other.wav"), []).unwrap();
         let source = root.join("パルス.wav");
         let audio = Audio {
@@ -2805,14 +3287,19 @@ mod tests {
         let clip = &clips[0];
         assert_eq!(clip["startBeat"], 4.0);
         assert_eq!(clip["name"], "パルス");
-        let sample = reopened
-            .resolve_sample(clip["sample"].as_str().unwrap())
-            .unwrap();
-        let saved = Audio::read(&sample).unwrap();
-        assert_eq!(saved.sample_rate, audio.sample_rate);
-        assert_eq!(saved.frames, audio.frames);
-
-        desktop.browser.request_insert(source, expected, track, 7.0);
+        assert_eq!(clip["source"], source.to_str().unwrap());
+        assert!(
+            session
+                .document()
+                .resolve_sample(source.to_str().unwrap())
+                .is_err()
+        );
+        assert!(reopened.resolve_sample(source.to_str().unwrap()).is_err());
+        desktop.browser.request_drop(
+            AudioDrop::Library(source.clone()),
+            expected,
+            AudioImportTarget::Arrangement { track, beat: 7.0 },
+        );
         assert!(
             desktop
                 .browser
@@ -2821,6 +3308,13 @@ mod tests {
                 .contains("changed before import")
         );
         assert_eq!(session.stamp(), current);
+        fs::remove_file(&source).unwrap();
+        let sample = reopened
+            .resolve_sample(clip["sample"].as_str().unwrap())
+            .unwrap();
+        let saved = Audio::read(&sample).unwrap();
+        assert_eq!(saved.sample_rate, audio.sample_rate);
+        assert_eq!(saved.frames, audio.frames);
         let mut restarted = BrowserState::default();
         restarted.configure(Some(temp.path().join("ndms")));
         assert_eq!(

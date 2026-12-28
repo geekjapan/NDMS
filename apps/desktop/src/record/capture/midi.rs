@@ -2,20 +2,25 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use ndms_io::{InputClock, InputStatus, IoError, MidiInput, MidiInputPoll};
-use ndms_midi::{MidiEvent, MidiEventKind};
+use ndms_io::{InputClock, InputStatus, IoError, MidiInputPoll};
+use ndms_midi::{
+    ExpressionDimension, MidiEvent, MidiEventKind,
+    mpe::{ChannelMessage, Mpe, Performance},
+};
 use ndms_recording::MidiInput as RecordingMidiInput;
 
+use crate::midi_inputs::Subscription;
+use crate::settings::MpeInputPreferences;
+
 pub(super) struct Plan {
-    pub device: Option<i32>,
-    pub tracks: Vec<(usize, u16)>,
+    pub mpe: MpeInputPreferences,
+    pub ports: Vec<(i32, Vec<(usize, u16)>)>,
     pub gamepad_tracks: Vec<(usize, u16)>,
 }
 
 pub(super) struct Source {
-    input: Option<MidiInput>,
     sink: RecordingMidiInput,
-    hardware: Routes,
+    hardware: Vec<(Subscription, Routes)>,
     gamepad: Routes,
     gamepad_events: VecDeque<(u64, MidiEventKind)>,
     gamepad_through: Option<u64>,
@@ -29,6 +34,132 @@ pub(super) struct Source {
 struct Routes {
     tracks: Vec<(usize, u16)>,
     gate: Option<StartGate>,
+    physical: Option<PhysicalNotes>,
+}
+
+impl Routes {
+    fn new(
+        tracks: Vec<(usize, u16)>,
+        quantized_start: Option<u64>,
+        port: Option<(i32, MpeInputPreferences)>,
+    ) -> Self {
+        Self {
+            tracks,
+            gate: quantized_start.map(|frame| StartGate {
+                frame,
+                held: BTreeMap::new(),
+            }),
+            physical: port.map(|(port, mpe)| PhysicalNotes {
+                // The recorder keys by channel, pitch and ID. Typing and gamepad IDs use 0xc….
+                note_id: 0x8000_0000_0000_0000 | u64::from(port as u32),
+                mpe: Mpe::new(mpe.enabled, mpe.bend_range.semitones()),
+            }),
+        }
+    }
+}
+
+struct PhysicalNotes {
+    note_id: u64,
+    mpe: Mpe,
+}
+
+impl PhysicalNotes {
+    fn route(&mut self, channel: u8, kind: MidiEventKind, mut push: impl FnMut(MidiEventKind)) {
+        let note_id = self.note_id;
+        let (status, first, second) = match kind {
+            MidiEventKind::NoteOn {
+                pitch, velocity, ..
+            } => (0x90, pitch, ndms_midi::velocity_byte(velocity)),
+            MidiEventKind::NoteOff {
+                pitch, velocity, ..
+            } => (0x80, pitch, velocity),
+            MidiEventKind::PolyPressure { pitch, value } => {
+                if !self.mpe.holds_note(channel, pitch) {
+                    return;
+                }
+                (0xa0, pitch, value)
+            }
+            MidiEventKind::AllNotesOff
+            | MidiEventKind::ControlChange {
+                controller: 120, ..
+            } => {
+                // The wire reset applies to this port's channel, not the merged track.
+                let mut pitches = self.mpe.clear_notes(channel);
+                while pitches != 0 {
+                    let pitch = pitches.trailing_zeros() as u8;
+                    pitches &= pitches - 1;
+                    push(MidiEventKind::NoteOff {
+                        note_id,
+                        pitch,
+                        velocity: 0,
+                    });
+                }
+                return;
+            }
+            MidiEventKind::PitchBend { value } => (0xe0, (value & 127) as u8, (value >> 7) as u8),
+            MidiEventKind::ChannelPressure { value } => (0xd0, value, 0),
+            MidiEventKind::ControlChange {
+                controller: controller @ (6 | 74 | 100 | 101),
+                value,
+            } => (0xb0, controller, value),
+            _ => {
+                push(kind);
+                return;
+            }
+        };
+        self.mpe.message(
+            ChannelMessage {
+                status,
+                channel,
+                first,
+                second,
+            },
+            |event| {
+                push(match event {
+                    Performance::On { pitch, velocity } => MidiEventKind::NoteOn {
+                        note_id,
+                        pitch,
+                        velocity: ndms_midi::normalized_velocity(velocity),
+                    },
+                    Performance::Off { pitch, velocity } => MidiEventKind::NoteOff {
+                        note_id,
+                        pitch,
+                        velocity,
+                    },
+                    Performance::Expression {
+                        pitch,
+                        dimension,
+                        value,
+                    } => MidiEventKind::Expression {
+                        note_id,
+                        pitch,
+                        dimension: match dimension {
+                            0 => ExpressionDimension::Pitch,
+                            1 => ExpressionDimension::Pressure,
+                            _ => ExpressionDimension::Timbre,
+                        },
+                        value,
+                    },
+                    // Keep the exact original wheel and controller bytes on ordinary channels.
+                    Performance::Controller { .. } => kind,
+                });
+            },
+        );
+    }
+
+    fn prime(&mut self, channel: u8, kind: MidiEventKind) {
+        if matches!(
+            kind,
+            MidiEventKind::PitchBend { .. }
+                | MidiEventKind::ChannelPressure { .. }
+                | MidiEventKind::ControlChange {
+                    controller: 6 | 74 | 100 | 101,
+                    ..
+                }
+        ) {
+            self.route(channel, kind, |_| {});
+        }
+    }
 }
 
 struct StartGate {
@@ -67,23 +198,33 @@ impl Source {
         output_clock: Option<ndms_io::RecordingClock>,
         arrangement_lead_in: Option<i64>,
     ) -> Result<Self, IoError> {
-        let input = plan.device.map(MidiInput::open).transpose()?;
         let started = InputClock {
             frame: start_frame,
             host_time: ndms_io::midi_host_time(),
         };
-        let routes = |tracks| Routes {
-            tracks,
-            gate: quantized_start.map(|frame| StartGate {
-                frame,
-                held: BTreeMap::new(),
-            }),
-        };
+        let mut hardware = Vec::new();
+        let mut unavailable = None;
+        for (device, tracks) in plan.ports {
+            match Subscription::open(device) {
+                Ok(input) => hardware.push((
+                    input,
+                    Routes::new(tracks, quantized_start, Some((device, plan.mpe))),
+                )),
+                Err(error) => {
+                    unavailable = Some(error);
+                }
+            }
+        }
+        if hardware.is_empty()
+            && plan.gamepad_tracks.is_empty()
+            && let Some(error) = unavailable
+        {
+            return Err(error);
+        }
         Ok(Self {
-            input,
             sink,
-            hardware: routes(plan.tracks),
-            gamepad: routes(plan.gamepad_tracks),
+            hardware,
+            gamepad: Routes::new(plan.gamepad_tracks, quantized_start, None),
             gamepad_events: VecDeque::new(),
             gamepad_through: None,
             gamepad_drained_at_stop: false,
@@ -102,7 +243,7 @@ impl Source {
     pub(super) fn gamepad_notes(
         &mut self,
         sampled_at: u64,
-        notes: Vec<(u64, MidiEventKind)>,
+        notes: &[(u64, MidiEventKind)],
     ) -> Result<(), String> {
         if self.gamepad_start().is_none() {
             return Ok(());
@@ -204,8 +345,12 @@ impl Source {
                 self.gamepad_drained_at_stop = stop.is_some_and(|end| frame >= end);
             }
         }
-        if let Some(input) = &mut self.input {
-            for _ in 0..4096 {
+        let now = status
+            .map_or_else(|| self.now(rate), |input| Ok(input.next_frame))
+            .map_err(|error| error.to_string())?;
+        let per_port_limit = 4096 / self.hardware.len().max(1);
+        for (input, routes) in &mut self.hardware {
+            for _ in 0..per_port_limit {
                 let packet = match input.poll() {
                     MidiInputPoll::Event(packet) => packet,
                     MidiInputPoll::Empty => break,
@@ -221,20 +366,11 @@ impl Source {
                     }
                 };
                 if let Some((channel, kind)) = decode(packet.words()[0]) {
-                    capture.event(
-                        &mut self.sink,
-                        &mut self.hardware,
-                        packet.host_time,
-                        channel,
-                        kind,
-                    )?;
+                    capture.event(&mut self.sink, routes, packet.host_time, channel, kind)?;
                 }
             }
+            capture.forward(&mut self.sink, routes, now, None);
         }
-        let now = status
-            .map_or_else(|| self.now(rate), |input| Ok(input.next_frame))
-            .map_err(|error| error.to_string())?;
-        capture.forward(&mut self.sink, &mut self.hardware, now, None);
         Ok(())
     }
 }
@@ -274,8 +410,8 @@ impl CaptureTime {
                     self.generation,
                     frame,
                     pickup,
-                    channel,
-                    kind,
+                    (channel, kind),
+                    routes.physical.as_mut(),
                 );
             }
             return Ok(());
@@ -283,6 +419,9 @@ impl CaptureTime {
         if offset < 0 && self.follows_output {
             if let Some(gate) = &mut routes.gate {
                 gate.observe(channel, kind);
+                if let Some(physical) = &mut routes.physical {
+                    physical.prime(channel, kind);
+                }
             }
             return Ok(());
         }
@@ -301,6 +440,13 @@ impl CaptureTime {
         frame: u64,
         event: Option<(u8, MidiEventKind)>,
     ) {
+        if let Some(gate) = &routes.gate
+            && frame < gate.frame
+            && let Some((channel, kind)) = event
+            && let Some(physical) = &mut routes.physical
+        {
+            physical.prime(channel, kind);
+        }
         forward(
             &mut routes.gate,
             frame,
@@ -313,8 +459,8 @@ impl CaptureTime {
                     self.generation,
                     frame,
                     None,
-                    channel,
-                    kind,
+                    (channel, kind),
+                    routes.physical.as_mut(),
                 );
             },
         );
@@ -354,25 +500,32 @@ fn route_midi(
     generation: u64,
     frame: u64,
     pickup: Option<u64>,
-    channel: u8,
-    kind: MidiEventKind,
+    (channel, kind): (u8, MidiEventKind),
+    physical: Option<&mut PhysicalNotes>,
 ) {
-    for &(track, channels) in tracks {
-        if channels & (1 << channel) == 0 {
-            continue;
+    let mut push = |kind| {
+        for &(track, channels) in tracks {
+            if channels & (1 << channel) == 0 {
+                continue;
+            }
+            let events = [MidiEvent {
+                track,
+                frame_offset: 0,
+                role: 0,
+                channel,
+                kind,
+            }];
+            if let Some(before) = pickup {
+                sink.push_pickup(generation, before, &events);
+            } else {
+                sink.push(generation, frame, &events);
+            }
         }
-        let events = [MidiEvent {
-            track,
-            frame_offset: 0,
-            role: 0,
-            channel,
-            kind,
-        }];
-        if let Some(before) = pickup {
-            sink.push_pickup(generation, before, &events);
-        } else {
-            sink.push(generation, frame, &events);
-        }
+    };
+    if let Some(physical) = physical {
+        physical.route(channel, kind, push);
+    } else {
+        push(kind);
     }
 }
 
@@ -631,8 +784,8 @@ mod tests {
                         stamp.generation,
                         frame,
                         pickup,
-                        0,
-                        kind,
+                        (0, kind),
+                        None,
                     );
                 }
             }
@@ -679,6 +832,309 @@ mod tests {
                 session.document().manifest()["tracks"][0]["midiClips"],
                 before
             );
+        }
+    }
+
+    #[test]
+    fn concurrent_midi_sources_keep_independent_notes_and_expression() {
+        use ndms_project::ProjectDocument;
+        use ndms_recording::{CaptureStats, MidiMode, MidiRoute, RecordingConfig};
+        use ndms_session::ProjectSession;
+        use serde_json::json;
+
+        let session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion": 39, "transport": {"bpm": 120},
+                    "tracks": [{"type": 1, "armed": true, "instrument": {"kind": 0}}]
+                }))
+                .unwrap(),
+        );
+        let stamp = session.stamp();
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut stream, recorder) = ndms_recording::open(
+            scratch.path(),
+            RecordingConfig {
+                generation: stamp.generation,
+                sample_rate: 48_000,
+                start_frame: 0,
+                punch_in: None,
+                punch_out: None,
+                loop_frames: None,
+                project_loop: None,
+                audio: vec![],
+                midi: vec![MidiRoute {
+                    track: 0,
+                    mode: MidiMode::Overdub,
+                }],
+                session_slots: false,
+                audio_queue_frames: 16,
+                event_queue_capacity: 64,
+            },
+        )
+        .unwrap();
+        let capture = CaptureTime {
+            clock: InputClock {
+                frame: 0,
+                host_time: 0,
+            },
+            rate: 48_000,
+            generation: stamp.generation,
+            stop: None,
+            rolling: false,
+            follows_output: false,
+            arrangement_lead_in: None,
+        };
+        let mut routes = [None, Some(10), Some(-10)].map(|port| {
+            Routes::new(
+                vec![(0, 1)],
+                None,
+                port.map(|id| (id, MpeInputPreferences::default())),
+            )
+        });
+        let pad_id = 0xc000_0000_0000_003c;
+        let pad = [
+            (
+                3_000,
+                MidiEventKind::NoteOn {
+                    note_id: pad_id,
+                    pitch: 60,
+                    velocity: ndms_midi::normalized_velocity(75),
+                },
+            ),
+            (
+                7_500,
+                MidiEventKind::Expression {
+                    note_id: pad_id,
+                    pitch: 60,
+                    dimension: ExpressionDimension::Pressure,
+                    value: 0.25,
+                },
+            ),
+            (
+                27_000,
+                MidiEventKind::NoteOff {
+                    note_id: pad_id,
+                    pitch: 60,
+                    velocity: 50,
+                },
+            ),
+        ];
+        for (frame, event) in pad {
+            capture.forward(&mut stream.midi, &mut routes[0], frame, Some((0, event)));
+        }
+        // Poll each input separately, as CaptureTime does for connected ports.
+        for (frame, word) in [
+            (0, 0x2090_3c50),
+            (9_000, 0x20a0_3c40),
+            (12_000, 0x2090_3c5b),
+            (15_000, 0x2090_3e51),
+            (18_000, 0x20b0_7b00),
+            (21_000, 0x2080_3c20),
+        ] {
+            capture.forward(&mut stream.midi, &mut routes[1], frame, decode(word));
+        }
+        for (frame, word) in [
+            (6_000, 0x2090_3c46),
+            (10_500, 0x20a0_3c20),
+            (24_000, 0x2080_3c20),
+        ] {
+            capture.forward(&mut stream.midi, &mut routes[2], frame, decode(word));
+        }
+        let recording = recorder.finish(30_000).unwrap();
+        assert_eq!(recording.stats(), CaptureStats::default());
+        let saved = recording
+            .commit(
+                &session,
+                stamp,
+                &scratch.path().join("concurrent-midi.nota"),
+            )
+            .unwrap();
+        let notes = saved.manifest()["tracks"][0]["midiClips"][0]["notes"]
+            .as_array()
+            .unwrap();
+        let expected = [
+            (60, 0.0, 0.5, 80, 0),
+            (60, 0.125, 1.0, 75, 50),
+            (60, 0.25, 0.75, 70, 32),
+            (60, 0.5, 0.25, 91, 0),
+            (62, 0.625, 0.125, 81, 0),
+        ];
+        assert_eq!(notes.len(), expected.len(), "{notes:?}");
+        for (note, (pitch, start, length, velocity, release)) in notes.iter().zip(expected) {
+            assert_eq!(note["pitch"], pitch);
+            assert_eq!(note["start"], start, "{note}");
+            assert_eq!(note["length"], length, "{note}");
+            assert_eq!(note["velocity"], f64::from(velocity) / 127.0);
+            assert_eq!(note["releaseVelocity"], f64::from(release) / 127.0);
+        }
+        for (note, local, value) in [
+            (&notes[0], 0.375, ndms_midi::normalized_velocity(64)),
+            (&notes[1], 0.1875, 0.25),
+            (&notes[2], 0.1875, ndms_midi::normalized_velocity(32)),
+        ] {
+            assert_eq!(note["mpe"]["pressure"], json!([local, f64::from(value)]));
+        }
+        assert!(notes[3]["mpe"]["pressure"].is_null());
+        assert!(notes[4]["mpe"]["pressure"].is_null());
+    }
+
+    #[test]
+    fn midi_mpe_input_records_semitones_and_keeps_ordinary_controllers() {
+        use crate::settings::MpeBendRange;
+        use ndms_project::ProjectDocument;
+        use ndms_recording::{MidiMode, MidiRoute, RecordingConfig, open};
+        use ndms_session::ProjectSession;
+        use serde_json::json;
+
+        for (range, semitones, enabled) in [
+            (MpeBendRange::Semitones12, 12, true),
+            (MpeBendRange::Semitones24, 24, true),
+            (MpeBendRange::Semitones48, 48, true),
+            (MpeBendRange::Semitones96, 96, true),
+            (MpeBendRange::Semitones96, 96, false),
+        ] {
+            let scratch = tempfile::tempdir().unwrap();
+            let session = ProjectSession::new(
+                ProjectDocument::new()
+                    .with_manifest(json!({
+                        "formatVersion": 39, "transport": {"bpm": 120},
+                        "tracks": [{"type": 1, "armed": true, "instrument": {"kind": 0}}]
+                    }))
+                    .unwrap(),
+            );
+            let stamp = session.stamp();
+            let (mut stream, recorder) = open(
+                scratch.path(),
+                RecordingConfig {
+                    generation: stamp.generation,
+                    sample_rate: 48_000,
+                    start_frame: 0,
+                    punch_in: None,
+                    punch_out: None,
+                    loop_frames: None,
+                    project_loop: None,
+                    audio: vec![],
+                    midi: vec![MidiRoute {
+                        track: 0,
+                        mode: MidiMode::Overdub,
+                    }],
+                    session_slots: false,
+                    audio_queue_frames: 16,
+                    event_queue_capacity: 64,
+                },
+            )
+            .unwrap();
+            let capture = CaptureTime {
+                clock: InputClock {
+                    frame: 0,
+                    host_time: 0,
+                },
+                rate: 48_000,
+                generation: stamp.generation,
+                stop: None,
+                rolling: false,
+                follows_output: false,
+                arrangement_lead_in: None,
+            };
+            let mpe = MpeInputPreferences {
+                enabled,
+                bend_range: range,
+            };
+            let mut routes = Routes::new(vec![(0, 0b111)], Some(100), Some((8, mpe)));
+            for (frame, word) in [
+                (0, 0x20e1_0000),   // Member bend before the quantized start.
+                (20, 0x2091_3c64),  // Member note 60, held through the start.
+                (200, 0x2092_4050), // Another member holds note 64.
+                (300, 0x20e1_7f7f), // Bend only the first member.
+                (350, 0x20d1_7f00), // Member channel pressure.
+                (400, 0x20b1_4a7f), // Member CC74.
+                (450, 0x20e0_0000), // Ordinary channel 1 wheel.
+                (460, 0x20b1_6500), // RPN 0, bend range in semitones.
+                (461, 0x20b1_6400),
+                (462, 0x20b1_0607),
+                (470, 0x20e1_0000), // Source overrides the selected range.
+                (500, 0x2081_3c20),
+                (600, 0x2082_4020),
+            ] {
+                capture.forward(&mut stream.midi, &mut routes, frame, decode(word));
+            }
+            let saved = recorder
+                .finish(900)
+                .unwrap()
+                .commit(&session, stamp, &scratch.path().join("mpe-input.nota"))
+                .unwrap();
+            let clip = &saved.manifest()["tracks"][0]["midiClips"][0];
+            let a = &clip["notes"][0];
+            let b = &clip["notes"][1];
+            assert_eq!(a["pitch"], 60);
+            assert_eq!(b["pitch"], 64);
+            let curves = clip["controllers"].as_array().unwrap();
+            let wheel = |channel| {
+                curves
+                    .iter()
+                    .find(|curve| curve["ctl"] == 128 && curve["channel"] == channel)
+            };
+            assert!(
+                wheel(1).unwrap()["values"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(-1.0))
+            );
+            if enabled {
+                let bend: Vec<_> = a["mpe"]["bend"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .skip(1)
+                    .step_by(2)
+                    .map(|v| v.as_f64().unwrap())
+                    .collect();
+                assert_eq!(bend, [-f64::from(semitones), f64::from(semitones), -7.0]);
+                assert_eq!(b["mpe"]["bend"], json!([0.0, 0.0]));
+                assert_eq!(a["mpe"]["pressure"][3], 1.0);
+                assert_eq!(a["mpe"]["slide"][3], 1.0);
+                assert_eq!(b["mpe"]["pressure"], json!([0.0, 0.0]));
+                assert_eq!(b["mpe"]["slide"], json!([0.0, 0.5]));
+                assert_eq!(curves.len(), 1);
+                let tempo = session.playback_tempo().unwrap();
+                let timeline = ndms_midi::MidiTimeline::prepare(&saved, &tempo, 48_000).unwrap();
+                let mut played = false;
+                timeline.arrangement_events(0, 900, |event| {
+                    if let MidiEventKind::Expression {
+                        pitch: 60,
+                        dimension: ExpressionDimension::Pitch,
+                        value,
+                        ..
+                    } = event.kind
+                    {
+                        played |= event.frame_offset == 100
+                            && event.channel == 1
+                            && value == -(semitones as f32);
+                    }
+                });
+                assert!(
+                    played,
+                    "playback did not preserve the recorded bend in semitones"
+                );
+            } else {
+                assert!(a["mpe"]["bend"].is_null());
+                assert!(a["mpe"]["pressure"].is_null());
+                assert!(a["mpe"]["slide"].is_null());
+                let values = wheel(2).unwrap()["values"].as_array().unwrap();
+                assert!(values.contains(&json!(-1.0)));
+                assert!(values.contains(&json!(8191.0 / 8192.0)));
+                assert!(
+                    curves
+                        .iter()
+                        .any(|curve| curve["ctl"] == 129 && curve["channel"] == 2)
+                );
+                assert!(
+                    curves
+                        .iter()
+                        .any(|curve| curve["ctl"] == 74 && curve["channel"] == 2)
+                );
+            }
         }
     }
 

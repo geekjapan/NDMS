@@ -11,6 +11,9 @@ use std::{
 
 use ndms_mcp::ThemeDraft;
 
+mod actions;
+pub(crate) use actions::{duplicate, open_folder};
+
 const MAX_ENTRIES: usize = 128;
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 const BUILT_IN_IDS: [&str; 4] = [
@@ -130,26 +133,43 @@ fn bounded(entries: impl Iterator<Item = io::Result<OsString>>) -> io::Result<Ve
 }
 
 #[cfg(unix)]
-fn directory(path: &Path) -> io::Result<(Vec<OsString>, impl Fn(&OsStr) -> io::Result<File>)> {
-    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, statat};
-    use std::{os::unix::ffi::OsStrExt, path::Component};
+fn open_directory(path: &Path, create: bool) -> io::Result<rustix::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
+    use std::path::Component;
 
-    let mut parts = path.components();
+    let mut parts = path.components().peekable();
     if parts.next() != Some(Component::RootDir) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-    let dirs = flags | OFlags::DIRECTORY;
+    let dirs = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY;
     let mut parent = open("/", dirs, Mode::empty())?;
-    for (depth, part) in parts.enumerate() {
+    let mut depth = 0;
+    while let Some(part) = parts.next() {
         let Component::Normal(name) = part else {
             return Err(io::ErrorKind::InvalidInput.into());
         };
         if depth >= 64 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        if create && parts.peek().is_none() {
+            match mkdirat(&parent, name, Mode::RUSR | Mode::WUSR | Mode::XUSR) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         parent = openat(&parent, name, dirs, Mode::empty())?;
+        depth += 1;
     }
+    Ok(parent)
+}
+
+#[cfg(unix)]
+fn directory(path: &Path) -> io::Result<(Vec<OsString>, impl Fn(&OsStr) -> io::Result<File>)> {
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat};
+    use std::os::unix::ffi::OsStrExt;
+
+    let parent = open_directory(path, false)?;
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
     let names = bounded(Dir::read_from(&parent)?.filter_map(|entry| match entry {
         Ok(entry) => {
             let name = entry.file_name().to_bytes();

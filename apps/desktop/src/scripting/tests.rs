@@ -362,7 +362,10 @@ fn stale_results_cannot_approve_a_review() {
                         ScriptTransport::default(),
                     )
                     .unwrap();
-                assert_eq!(panel.review.as_ref().unwrap().bundle.index(), 1);
+                assert_eq!(
+                    panel.review.as_ref().unwrap().bundle.project_index(),
+                    Some(1)
+                );
             }
             "reload" => panel
                 .handle(
@@ -710,7 +713,7 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires sibling ndms-script-host and macOS sandbox"]
-fn collapsing_scripts_window_stops_watch_and_reopening_leaves_it_stopped() {
+fn closing_scripts_dock_stops_watch_and_reopening_leaves_it_stopped() {
     use std::time::{Duration, Instant};
 
     use crate::{Action, Desktop, Workspace};
@@ -754,13 +757,7 @@ fn collapsing_scripts_window_stops_watch_and_reopening_leaves_it_stopped() {
         }
         output.platform_output.accesskit_update.unwrap().nodes
     };
-    let collapse: NodeId = egui::Id::new("Scripts").with("collapsing").value().into();
-    let initial = frame(&mut desktop, None);
-    assert!(
-        initial
-            .iter()
-            .any(|(id, node)| *id == collapse && node.label() == Some("Hide"))
-    );
+    frame(&mut desktop, None);
 
     let session = &mut desktop.workspace.as_mut().unwrap().session;
     for intent in [Intent::Review(0), Intent::Approve, Intent::Inspect] {
@@ -795,22 +792,16 @@ fn collapsing_scripts_window_stops_watch_and_reopening_leaves_it_stopped() {
     assert!(desktop.scripts.watch.is_some());
 
     frame(&mut desktop, None);
-    frame(&mut desktop, Some(collapse));
-    let collapsed = frame(&mut desktop, None);
-    assert!(
-        collapsed
-            .iter()
-            .any(|(id, node)| *id == collapse && node.label() == Some("Show"))
-    );
-    assert!(desktop.scripts_visible);
+    let close = frame(&mut desktop, None)
+        .into_iter()
+        .find_map(|(id, node)| (node.label() == Some("Close Scripts")).then_some(id))
+        .expect("Scripts dock close control");
+    frame(&mut desktop, Some(close));
+    assert!(!desktop.scripts_visible);
     assert!(desktop.scripts.watch.is_none());
-    frame(&mut desktop, Some(collapse));
+
+    desktop.dispatch(Action::OpenScripts, &ctx);
     let reopened = frame(&mut desktop, None);
-    assert!(
-        reopened
-            .iter()
-            .any(|(id, node)| *id == collapse && node.label() == Some("Hide"))
-    );
     assert!(
         reopened
             .iter()
@@ -903,6 +894,7 @@ fn midi_route_batch_rechecks_playback_at_poll_and_confirmation() {
 }
 
 mod import_and_reopen;
+mod library_workflow;
 
 #[cfg(target_os = "macos")]
 #[test]
@@ -1140,4 +1132,321 @@ fn plain_script_reads_only_its_own_source_in_an_explicit_reviewed_run() {
 
     fs::write(path, "// changed after review").unwrap();
     assert!(run(&mut panel, &mut session, Intent::RunWithSources(None)).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2327_midi_runs_use_defaults_declaration_order_and_one_undo_per_movement() {
+    use crate::midi_monitor::tool_learn::Trigger;
+    use ndms_session::LaunchSource;
+
+    let (_directory, _, mut session) = fixture(
+        br#"
+        tool({ name: "Set tempo", params: {
+            enabled: yesNo(true), z_first: int(80, 160, 111), a_later: number(80, 160, 99)
+        }, run({enabled, z_first, a_later}) {
+            if (!enabled || a_later !== 99) throw Error("changed the wrong parameter");
+            nota.set_tempo({bpm: z_first});
+        }});
+    "#,
+    );
+    let mut panel = ScriptPanel::default();
+    let ctx = Context::default();
+    let transport = ScriptTransport::default();
+    panel.sync_project(&session);
+    for intent in [Intent::Review(0), Intent::Approve] {
+        panel.handle(intent, &mut session, &ctx, transport).unwrap();
+    }
+    wait_for_approval(&mut panel, &mut session, &ctx);
+    let wait = |panel: &mut ScriptPanel, session: &mut ProjectSession| {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            panel.poll_with_transport(session, &ctx, transport, None);
+            if panel.pending.is_none() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "controller run did not finish");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if let Some(Err(error)) = &panel.feedback {
+            panic!("{error}");
+        }
+    };
+    panel
+        .handle(Intent::Inspect, &mut session, &ctx, transport)
+        .unwrap();
+    wait(&mut panel, &mut session);
+
+    let id = panel.midi_learn_target(&session).unwrap().id;
+    let queue = |panel: &mut ScriptPanel, session: &ProjectSession, values: &[Option<f64>]| {
+        panel.queue_midi_tools(
+            session,
+            &ctx,
+            values
+                .iter()
+                .map(|&value| Trigger {
+                    stamp: session.stamp(),
+                    id: id.clone(),
+                    source: if value.is_some() {
+                        LaunchSource::Cc {
+                            channel: 0,
+                            number: 12,
+                        }
+                    } else {
+                        LaunchSource::Note {
+                            channel: 0,
+                            number: 60,
+                        }
+                    },
+                    value,
+                })
+                .collect(),
+        );
+    };
+    let tempo =
+        |session: &ProjectSession| session.document().manifest()["transport"]["bpm"].as_f64();
+    let initial = tempo(&session);
+    queue(&mut panel, &session, &[None]);
+    wait(&mut panel, &mut session);
+    assert_eq!(tempo(&session), Some(111.0));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(tempo(&session), initial);
+
+    queue(&mut panel, &session, &[Some(0.0), Some(0.5)]);
+    wait(&mut panel, &mut session);
+    assert_eq!(tempo(&session), Some(120.0));
+    queue(&mut panel, &session, &[Some(1.0)]);
+    wait(&mut panel, &mut session);
+    assert_eq!(tempo(&session), Some(160.0));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(tempo(&session), initial);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(tempo(&session), Some(160.0));
+
+    queue(&mut panel, &session, &[Some(0.25)]);
+    wait(&mut panel, &mut session);
+    assert_eq!(tempo(&session), Some(100.0));
+    session
+        .apply(session.stamp(), &[Command::SetMasterVolume { volume: 0.5 }])
+        .unwrap();
+    queue(&mut panel, &session, &[Some(0.75)]);
+    wait(&mut panel, &mut session);
+    assert_eq!(tempo(&session), Some(140.0));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(tempo(&session), Some(100.0));
+    assert_eq!(
+        session.document().manifest()["transport"]["masterVolume"],
+        0.5
+    );
+
+    queue(&mut panel, &session, &[Some(0.125)]);
+    wait(&mut panel, &mut session);
+    assert_eq!(tempo(&session), Some(90.0));
+    queue(&mut panel, &session, &[Some(1.0)]);
+    let review = panel.review.as_ref().unwrap();
+    let host = review.approval.as_ref().unwrap();
+    host.revoke(review.bundle.fingerprint());
+    host.approve(review.bundle.fingerprint());
+    wait(&mut panel, &mut session);
+    assert_eq!(tempo(&session), Some(90.0));
+    queue(&mut panel, &session, &[Some(0.875)]);
+    wait(&mut panel, &mut session);
+    assert_eq!(tempo(&session), Some(150.0));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(tempo(&session), Some(90.0));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+fn script_live_reads_require_current_desktop_grants_through_commit() {
+    use ndms_mcp::{AudioInputView, CpuLoad, EngineDiagnosticsView, MeterLevels, MeterView};
+
+    let (_dir, _, mut session) = fixture(
+        br#"
+        tool({can:"change", run() {
+            const trackId = nota.get_overview().tracks[0].id;
+            if (!nota.get_master_meter) return nota.list_plugins ? "unexpected" : "hidden";
+            let rejected = false;
+            try { nota.get_track_meter({trackId: 0}); } catch { rejected = true; }
+            const plugin = nota.list_plugins()[0];
+            const index = nota.find_plugin({identifier:plugin.id});
+            const downloads = nota.list_downloads({source:"packs",filter:"kit"});
+            nota.set_tempo({bpm:151});
+            return {rejected, track: nota.get_track_meter({trackId}).rmsL,
+                master: nota.get_master_meter().peakR, inputs: nota.list_audio_inputs(),
+                fonts: nota.list_system_fonts(), preset: nota.list_user_presets()[0].displayName,
+                plugin: index === plugin.index && plugin.id, kit: downloads.items[0].id,
+                rate: nota.get_engine_info().sampleRate, load: nota.get_cpu_load().dspLoad};
+        }});
+    "#,
+    );
+    let mut manifest = session.document().manifest().clone();
+    manifest["tracks"] = json!([{"type":0,"name":"Local"}]);
+    session.replace(session.document().with_manifest(manifest).unwrap());
+    let ctx = Context::default();
+    let mut panel = ScriptPanel::default();
+    panel.sync_project(&session);
+    for intent in [Intent::Review(0), Intent::Approve] {
+        panel
+            .handle(intent, &mut session, &ctx, ScriptTransport::default())
+            .unwrap();
+    }
+    wait_for_approval(&mut panel, &mut session, &ctx);
+    let stamp = session.stamp();
+    let mut server = McpServer::start(0).unwrap();
+    server
+        .set_system_fonts(Some(vec!["Fixture Family".into()].into()))
+        .unwrap();
+    let params: Vec<_> = ndms_effects::builtin_parameters(4)
+        .unwrap()
+        .iter()
+        .map(|parameter| f64::from(parameter.default))
+        .collect();
+    let preset = ndms_mcp::UserPreset::new(
+        "Fixture Utility".into(),
+        ndms_session::DeviceKind::Audio,
+        4,
+        &params,
+    )
+    .unwrap();
+    server.set_user_presets(Some(&[preset]));
+    let plugin = ndms_mcp::ApprovedPlugin::new(
+        ndms_session::PluginId::Vst2(11),
+        "Fixture Delay".into(),
+        false,
+        1,
+    )
+    .unwrap();
+    server.set_plugin_catalog(stamp.generation, Some(vec![plugin]), Default::default());
+    server.set_download_catalog(Some(
+        ndms_mcp::DownloadCatalog::new(
+            vec![ndms_mcp::DownloadEntry {
+                source: ndms_mcp::DownloadSource::Packs,
+                id: "kit".into(),
+                name: "Fixture Kit".into(),
+                version: "1".into(),
+                installed_version: None,
+                available: true,
+            }],
+            false,
+        )
+        .unwrap(),
+    ));
+    let run = |panel: &mut ScriptPanel, session: &mut ProjectSession, server: &McpServer| {
+        panel.dispatch_local(
+            ScriptAction {
+                stamp,
+                intent: Intent::Run,
+            },
+            session,
+            &ctx,
+            ScriptTransport::default(),
+            None,
+            Some(server),
+        );
+        // Hold the delivered worker result until the test drives the normal desktop poll.
+        let pending = panel.pending.as_mut().expect("started");
+        let staged = pending
+            .result
+            .recv_timeout(Duration::from_secs(6))
+            .unwrap()
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        pending.result = rx;
+        assert!(tx.send(Ok(staged)).is_ok());
+    };
+    run(&mut panel, &mut session, &server);
+    assert!(!panel.poll(&mut session, &ctx));
+    assert_eq!(
+        panel
+            .feedback
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .outcome
+            .result,
+        "hidden"
+    );
+    let meter = MeterLevels {
+        peak_l: 0.75,
+        peak_r: 0.5,
+        rms_l: 0.25,
+        rms_r: 0.125,
+    };
+    let levels = MeterView {
+        stamp,
+        tracks: [(session.track_id(0).unwrap(), meter)].into(),
+        master: meter,
+    };
+    server
+        .set_audio_input_view(Some(AudioInputView {
+            stamp,
+            channels: vec!["L".into()],
+        }))
+        .unwrap();
+    server
+        .set_engine_diagnostics(Some(EngineDiagnosticsView {
+            stamp,
+            sample_rate: 48000,
+            xruns: 0,
+            cpu_load: Some(CpuLoad {
+                dsp_load: 0.125,
+                process_cpu: None,
+                logical_cpus: 4,
+            }),
+        }))
+        .unwrap();
+    server.share_catalogs_with_scripts(Some(stamp.generation));
+    server.set_meter_view(Some(levels.clone())).unwrap();
+    run(&mut panel, &mut session, &server);
+    server.share_catalogs_with_scripts(None);
+    server.share_catalogs_with_scripts(Some(stamp.generation));
+    assert!(!panel.poll(&mut session, &ctx));
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
+    run(&mut panel, &mut session, &server);
+    server.set_meter_view(None).unwrap();
+    server.set_meter_view(Some(levels)).unwrap();
+    assert!(!panel.poll(&mut session, &ctx));
+    assert!(
+        panel
+            .feedback
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .err()
+            .unwrap()
+            .contains("no longer shared")
+    );
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
+
+    run(&mut panel, &mut session, &server);
+    assert!(panel.poll(&mut session, &ctx));
+    assert_eq!(
+        panel
+            .feedback
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .outcome
+            .result,
+        json!({
+            "rejected":true,"track":0.25,"master":0.5,"inputs":[{"index":1,"name":"L"}],
+            "rate":48000,"load":0.125,"fonts":["Fixture Family"],"preset":"Fixture Utility",
+            "plugin":"vst2:0000000b","kit":"kit"
+        })
+    );
+    assert_eq!(
+        session.document().manifest()["transport"]["bpm"].as_f64(),
+        Some(151.)
+    );
+    session.undo(session.stamp()).unwrap();
+    assert!(!session.can_undo());
+    server.share_catalogs_with_scripts(None);
+    assert!(server.script_live_publication(&session).is_none());
 }

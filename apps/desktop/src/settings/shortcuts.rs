@@ -40,7 +40,15 @@ impl Slot {
 impl Preferences {
     pub(super) fn slot_binding(&self, id: Shortcut, slot: Slot) -> Option<KeyboardShortcut> {
         match slot {
-            Slot::Primary => (!self.cleared_shortcuts.contains(&id)).then(|| self.binding(id)),
+            Slot::Primary => {
+                if self.cleared_shortcuts.contains(&id) {
+                    return None;
+                }
+                self.shortcuts
+                    .get(&id)
+                    .copied()
+                    .or_else(|| slot.default_binding(id))
+            }
             Slot::Alternative => self
                 .alternate_shortcuts
                 .get(&id)
@@ -72,7 +80,7 @@ impl Preferences {
                     if Some(binding) != slot.default_binding(id) {
                         self.shortcuts.insert(id, binding);
                     }
-                } else {
+                } else if slot.default_binding(id).is_some() {
                     self.cleared_shortcuts.insert(id);
                 }
                 self.set_slot(id, Slot::Alternative, alternative);
@@ -86,6 +94,11 @@ impl Preferences {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_tool_shortcut(&mut self, id: [u8; 16], binding: KeyboardShortcut) {
+        self.set_slot(UserTool(id), Slot::Primary, Some(binding));
+    }
+
     fn reset_shortcut(&mut self, id: Shortcut) {
         self.shortcuts.remove(&id);
         self.cleared_shortcuts.remove(&id);
@@ -96,6 +109,74 @@ impl Preferences {
         for (id, ..) in commands() {
             self.reset_shortcut(id);
         }
+        self.shortcuts.retain(|id, _| !matches!(id, UserTool(_)));
+        self.alternate_shortcuts
+            .retain(|id, _| !matches!(id, UserTool(_)));
+        self.cleared_shortcuts
+            .retain(|id| !matches!(id, UserTool(_)));
+    }
+
+    fn tool_ids(&self) -> impl Iterator<Item = Shortcut> + '_ {
+        self.shortcuts
+            .keys()
+            .chain(self.alternate_shortcuts.keys())
+            .copied()
+            .filter(|id| matches!(id, UserTool(_)))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+    }
+
+    pub(crate) fn has_tool_shortcuts(&self) -> bool {
+        self.shortcuts
+            .keys()
+            .chain(self.alternate_shortcuts.keys())
+            .any(|id| matches!(id, UserTool(_)))
+    }
+
+    pub(crate) fn consume_tool_shortcut(
+        &self,
+        input: &mut InputState,
+        tools: &[PaletteTool],
+    ) -> Option<usize> {
+        if !input.focused
+            || input.viewport().minimized == Some(true)
+            || input.events.contains(&Event::WindowFocused(false))
+        {
+            return None;
+        }
+        let (event_index, tool_index) =
+            input.events.iter().enumerate().find_map(|(index, event)| {
+                if !matches!(
+                    event,
+                    Event::Key {
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                ) {
+                    return None;
+                }
+                tools
+                    .iter()
+                    .position(|tool| self.keyboard_match(event, tool))
+                    .map(|tool| (index, tool))
+            })?;
+        input.events.remove(event_index);
+        Some(tool_index)
+    }
+
+    fn keyboard_match(&self, event: &Event, tool: &PaletteTool) -> bool {
+        let Some(id) = tool.stable_id.map(UserTool) else {
+            return false;
+        };
+        Slot::ALL.into_iter().any(|slot| {
+            self.slot_binding(id, slot).is_some_and(|binding| {
+                matches!(event, Event::Key { key, modifiers, .. }
+                    if *key == binding.logical_key && modifiers.matches_exact(binding.modifiers))
+                    && valid_capture(id, slot, binding)
+                    && self.conflicts_for(id, slot, binding).is_empty()
+            })
+        })
     }
 
     fn conflicts_for(
@@ -105,7 +186,9 @@ impl Preferences {
         binding: KeyboardShortcut,
     ) -> Vec<(Shortcut, Slot)> {
         commands()
-            .flat_map(|(other, ..)| Slot::ALL.map(|other_slot| (other, other_slot)))
+            .map(|(other, ..)| other)
+            .chain(self.tool_ids())
+            .flat_map(|other| Slot::ALL.map(|other_slot| (other, other_slot)))
             .filter(|&(other, other_slot)| {
                 (id, slot) != (other, other_slot)
                     && self.slot_binding(other, other_slot) == Some(binding)
@@ -229,6 +312,14 @@ impl Editor {
         self.edit.is_some()
     }
 
+    pub(super) fn drop_unavailable_tool(&mut self, tools: &[PaletteTool]) {
+        if let Some(Edit::Capture(UserTool(id), ..) | Edit::Reset(UserTool(id))) = self.edit
+            && !tools.iter().any(|tool| tool.stable_id == Some(id))
+        {
+            self.edit = None;
+        }
+    }
+
     pub(super) fn capture(&mut self, ctx: &Context, prefs: &mut Preferences) {
         let Some(edit) = self.edit else {
             return;
@@ -326,7 +417,7 @@ impl Editor {
                 let conflicts = prefs.conflicts_for(id, slot, binding);
                 if conflicts
                     .iter()
-                    .any(|&(other, _)| other.is_fixed() || other == id)
+                    .any(|&(other, _)| other.is_fixed() || other == id || matches!(id, UserTool(_)))
                 {
                     return;
                 }
@@ -364,7 +455,12 @@ impl Editor {
         ctx.memory(|memory| memory.has_focus(egui::Id::new("ndms.shortcut-filter")))
     }
 
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, prefs: &mut Preferences) {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        prefs: &mut Preferences,
+        tools: &[PaletteTool],
+    ) {
         let language = prefs.language;
         let tr = |s| language.text(s);
         ui.strong(tr("Keyboard shortcuts"));
@@ -383,7 +479,7 @@ impl Editor {
             ui.checkbox(&mut self.edited_only, tr("Edited only"));
             if ui
                 .add_enabled(
-                    commands().any(|(id, ..)| prefs.is_edited(id)),
+                    commands().any(|(id, ..)| prefs.is_edited(id)) || prefs.has_tool_shortcuts(),
                     egui::Button::new(tr("Reset all shortcuts…")),
                 )
                 .clicked()
@@ -406,16 +502,25 @@ impl Editor {
         self.capture_row = None;
         egui::ScrollArea::vertical().max_height(275.0).show(ui, |ui| {
             let mut shown = false;
-            for (id, name, _) in commands() {
+            let mut shown_tools = false;
+            for (id, name) in commands().map(|(id, name, _)| (id, name)).chain(
+                tools.iter().filter_map(|tool| Some((UserTool(tool.stable_id?), tool.title.as_str()))),
+            ) {
                 let editing = matches!(self.edit, Some(Edit::Capture(current, ..) | Edit::Reset(current)) if current == id);
                 let edited = prefs.is_edited(id);
                 if !editing && ((self.edited_only && !edited) || !prefs.matches_search(ui.ctx(), id, name, &self.filter)) {
                     continue;
                 }
+                let is_tool = matches!(id, UserTool(_));
+                if is_tool && !shown_tools {
+                    ui.strong(tr("Your tools"));
+                    shown_tools = true;
+                }
+                let name = if is_tool { name } else { tr(name) };
                 shown = true;
                 let top = ui.cursor().top();
                 ui.horizontal_wrapped(|ui| {
-                    let label = ui.label(tr(name));
+                    let label = ui.label(name);
                     for slot in Slot::ALL {
                         let caption = prefs.slot_binding(id, slot)
                             .map_or_else(|| "—".to_owned(), |binding| ui.ctx().format_shortcut(&binding));
@@ -425,7 +530,7 @@ impl Editor {
                             }
                             continue;
                         }
-                        let accessible = format!("{} · {} · {caption}", tr(name), tr(slot.name()));
+                        let accessible = format!("{name} · {} · {caption}", tr(slot.name()));
                         let button = ui.button(caption)
                             .labelled_by(label.id)
                             .on_hover_text(tr(slot.name()));
@@ -442,7 +547,9 @@ impl Editor {
                     if edited {
                         let defaults = Slot::ALL.into_iter().filter_map(|slot| slot.default_binding(id))
                             .map(|binding| ui.ctx().format_shortcut(&binding)).collect::<Vec<_>>().join(" / ");
-                        ui.colored_label(theme::WARNING, format!("• {} {defaults}", tr("Default")));
+                        if !is_tool {
+                            ui.colored_label(theme::WARNING, format!("• {} {defaults}", tr("Default")));
+                        }
                         if !id.is_fixed() && ui.button(tr("Reset")).clicked() {
                             self.edit = Some(Edit::Reset(id));
                             if prefs.reset_conflicts(id).is_empty() {
@@ -452,7 +559,7 @@ impl Editor {
                         }
                     }
                 });
-                self.show_edit(ui, prefs, id);
+                self.show_edit(ui, prefs, id, tools);
                 if matches!(self.edit, Some(Edit::Capture(current, ..)) if current == id) {
                     let mut row = ui.clip_rect();
                     row.min.y = row.min.y.max(top);
@@ -481,7 +588,13 @@ impl Editor {
         });
     }
 
-    fn show_edit(&mut self, ui: &mut egui::Ui, prefs: &mut Preferences, id: Shortcut) {
+    fn show_edit(
+        &mut self,
+        ui: &mut egui::Ui,
+        prefs: &mut Preferences,
+        id: Shortcut,
+        tools: &[PaletteTool],
+    ) {
         let language = prefs.language;
         let tr = |s| language.text(s);
         let (conflicts, button, allowed, clear) = match self.edit {
@@ -503,15 +616,17 @@ impl Editor {
                 } else if self_conflict {
                     ui.colored_label(theme::WARNING, tr("The same action already uses this key"));
                 }
-                let button = if conflicts.is_empty() {
+                let button = if conflicts.is_empty() || matches!(id, UserTool(_)) {
                     "Confirm"
                 } else {
                     "Replace"
                 };
+                let allowed =
+                    valid && !self_conflict && (!matches!(id, UserTool(_)) || conflicts.is_empty());
                 (
                     conflicts,
                     button,
-                    valid && !self_conflict,
+                    allowed,
                     prefs.slot_binding(id, slot).is_some(),
                 )
             }
@@ -527,13 +642,24 @@ impl Editor {
             _ => return,
         };
         for &(other, slot) in &conflicts {
-            if let Some((_, name, _)) = commands().find(|(command, ..)| *command == other) {
+            let name = match other {
+                UserTool(id) => Some(
+                    tools
+                        .iter()
+                        .find(|tool| tool.stable_id == Some(id))
+                        .map_or_else(|| tr("Your tools"), |tool| tool.title.as_str()),
+                ),
+                _ => commands()
+                    .find(|(command, ..)| *command == other)
+                    .map(|(_, name, _)| tr(name)),
+            };
+            if let Some(name) = name {
                 let key = prefs
                     .slot_binding(other, slot)
                     .map_or_else(String::new, |binding| ui.ctx().format_shortcut(&binding));
                 ui.colored_label(
                     theme::WARNING,
-                    format!("{} · {} ({key})", tr("Already assigned to"), tr(name)),
+                    format!("{} · {name} ({key})", tr("Already assigned to")),
                 );
             }
         }
@@ -560,6 +686,19 @@ impl Editor {
 }
 
 pub(super) fn valid_capture(id: Shortcut, slot: Slot, binding: KeyboardShortcut) -> bool {
+    let key = binding.logical_key;
+    let modifiers = binding.modifiers;
+    if matches!(id, UserTool(_))
+        && (binding == KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::P)
+            || (modifiers == Modifiers::COMMAND
+                && matches!(
+                    key,
+                    Key::D | Key::F | Key::Num1 | Key::Num2 | Key::Num3 | Key::Num4 | Key::Num5
+                ))
+            || (modifiers == Modifiers::NONE && key == Key::F2))
+    {
+        return false;
+    }
     !id.is_fixed() && (slot.default_binding(id) == Some(binding) || valid_replacement(id, binding))
 }
 

@@ -4,12 +4,19 @@
 
 use std::ops::Range;
 
-use eframe::egui::{self, Key, Rect, Sense, Stroke, Ui, pos2, vec2};
+use eframe::egui::{
+    self, Key, PointerButton, Rect, Sense, Stroke, Ui, WidgetInfo, WidgetType, pos2, vec2,
+};
 use ndms_session::{
     ClipAdsr, ClipId, ClipWarp, ClipWarpMode, Command, Stamp, WarpMarker, audio_warp_editable,
 };
 
-use super::{SelectedClip, audio_view, edit_waveform_adsr, number, paint_audio_ruler};
+use super::{
+    SelectedClip,
+    audio_tools::{self, AudioTools},
+    audio_view, edit_waveform_adsr, number, paint_audio_ruler,
+    tools::Tool,
+};
 use crate::edit_grid::{EditGrid, GridSettings, PhraseBars};
 use crate::song::{ClipContent, Waveform, array};
 use crate::theme::{AMBER, GRID, SUBTLE, WELL, WaveformStyle, color, secondary, track_color};
@@ -27,7 +34,15 @@ const MODE_LABELS: [&str; 6] = [
 pub(super) struct MarkerDrag {
     clip: ClipId,
     stamp: Stamp,
-    index: usize,
+    edit: MarkerEdit,
+}
+
+enum MarkerEdit {
+    Move(usize),
+    Erase {
+        last: f32,
+        indices: std::collections::BTreeSet<usize>,
+    },
 }
 
 pub(super) fn controls(
@@ -141,6 +156,7 @@ pub(super) fn waveform(
     settings: &mut GridSettings,
     show_time: bool,
     drag: &mut Option<MarkerDrag>,
+    tools: &mut AudioTools,
     adsr: (&mut Option<audio_view::AdsrDrag>, bool, Option<ClipAdsr>),
     out: &mut Vec<Command>,
 ) {
@@ -163,6 +179,19 @@ pub(super) fn waveform(
         Sense::click_and_drag(),
     );
     let response = response.on_hover_text("Drag a marker to change its beat. Double-click to add or remove a marker. Hold Alt to turn off snap.");
+    let tool = tools.tool(ui, &response);
+    let envelope = tools.envelope();
+    response.widget_info(|| {
+        WidgetInfo::labeled(
+            WidgetType::Button,
+            true,
+            if envelope {
+                "Audio clip envelope"
+            } else {
+                "Warp waveform"
+            },
+        )
+    });
     let stamp = target.session.stamp();
     let editable = audio_warp_editable(target.data);
     let ClipContent::Audio { reverse, gain, .. } = target.clip.content else {
@@ -202,37 +231,89 @@ pub(super) fn waveform(
         settings: *settings,
         zoom: f64::from(rect.width()) / mapping.beats,
     };
-    let mut changed = false;
+    let mut moved = None;
     let mut commit = false;
-    if edit.owns_pointer || !editable || ui.input(|input| input.key_pressed(Key::Escape)) {
+    let (focused, escape, down, pressed, alt) = ui.input(|input| {
+        (
+            input.focused,
+            input.key_pressed(Key::Escape),
+            input.pointer.primary_down(),
+            input.pointer.primary_pressed(),
+            input.modifiers.alt,
+        )
+    });
+    let played_at = |px: f32| f64::from((px - rect.left()) / rect.width()) * total;
+    let snap = |beat| {
+        if alt {
+            beat
+        } else {
+            grid.snap(target.clip.start + beat) - target.clip.start
+        }
+    };
+    let hit = |px: f32| {
+        mapping.markers[1..mapping.markers.len() - 1]
+            .iter()
+            .enumerate()
+            .map(|(i, mark)| (i + 1, (x(mark.beat) - px).abs()))
+            .filter(|(_, distance)| *distance <= 7.0)
+            .min_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(index, _)| index)
+    };
+    let release = audio_view::primary_release(&response);
+    if edit.owns_pointer
+        || !focused
+        || escape
+        || envelope
+        || drag
+            .as_ref()
+            .is_some_and(|active| active.clip != target.id || active.stamp != stamp)
+    {
         *drag = None;
-    } else {
-        let at = |px: f32| {
-            let played = f64::from((px - rect.left()) / rect.width()).clamp(0.0, 1.0) * total;
-            if ui.input(|input| input.modifiers.alt) {
-                mirror(played)
-            } else {
-                grid.snap(target.clip.start + mirror(played)) - target.clip.start
-            }
+    } else if tool == Tool::Split
+        && response.clicked()
+        && let Some(pointer) = response.interact_pointer_pos()
+        && pointer.y >= rect.top() + super::TIME_HEADER
+    {
+        response.request_focus();
+        let at = snap(played_at(pointer.x) - played_start);
+        audio_tools::split(target, target.clip.start + at, out);
+    } else if editable {
+        if response.clicked_by(PointerButton::Primary) {
+            response.request_focus();
+        }
+        if pressed
+            && response.is_pointer_button_down_on()
+            && tool == Tool::Erase
+            && let Some(pointer) = response.interact_pointer_pos()
+            && pointer.y >= rect.top() + super::TIME_HEADER
+        {
+            response.request_focus();
+            *drag = Some(MarkerDrag {
+                clip: target.id,
+                stamp,
+                edit: MarkerEdit::Erase {
+                    last: pointer.x,
+                    indices: Default::default(),
+                },
+            });
+        }
+        let clicked = if tool == Tool::Select {
+            response.double_clicked()
+        } else {
+            response.clicked()
         };
-        let hit = |px: f32| {
-            mapping.markers[1..mapping.markers.len() - 1]
-                .iter()
-                .enumerate()
-                .map(|(i, mark)| (i + 1, (x(mark.beat) - px).abs()))
-                .filter(|(_, distance)| *distance <= 7.0)
-                .min_by(|(_, a), (_, b)| a.total_cmp(b))
-                .map(|(index, _)| index)
-        };
-        if response.double_clicked()
+        if clicked
+            && matches!(tool, Tool::Select | Tool::Draw)
             && let Some(pointer) = response.interact_pointer_pos()
         {
             if let Some(index) = hit(pointer.x) {
-                mapping.markers.remove(index);
-                commit = true;
+                if tool == Tool::Select {
+                    mapping.markers.remove(index);
+                    commit = true;
+                }
             } else {
-                let beat = at(pointer.x);
-                let index = mapping.markers.partition_point(|marker| marker.beat < beat);
+                let beat = snap(mirror(played_at(pointer.x).clamp(0.0, total)));
+                let index = mapping.markers.partition_point(|mark| mark.beat < beat);
                 if index > 0 && index < mapping.markers.len() && beat < mapping.markers[index].beat
                 {
                     let source_frame = source_at(&mapping.markers, beat);
@@ -242,37 +323,60 @@ pub(super) fn waveform(
                     commit = true;
                 }
             }
-        } else if response.drag_started()
+        } else if response.drag_started_by(PointerButton::Primary)
+            && matches!(tool, Tool::Select | Tool::Draw)
             && let Some(index) = ui
                 .input(|input| input.pointer.press_origin())
                 .and_then(|pos| hit(pos.x))
         {
+            response.request_focus();
             *drag = Some(MarkerDrag {
                 clip: target.id,
                 stamp,
-                index,
+                edit: MarkerEdit::Move(index),
             });
         }
-        if let Some(active) = drag
-            .as_ref()
-            .filter(|active| active.clip == target.id && active.stamp == stamp)
-            && let Some(pointer) = response.interact_pointer_pos()
-            && (response.dragged() || response.drag_stopped())
+        if let Some(active) = drag.as_mut()
+            && let Some(pointer) = release
+                .map(|(pointer, _)| pointer)
+                .or_else(|| down.then(|| response.interact_pointer_pos()).flatten())
         {
-            let lo = mapping.markers[active.index - 1].beat;
-            let hi = mapping.markers[active.index + 1].beat;
-            let gap = ((hi - lo) / 4.0).min(1e-3);
-            let beat = at(pointer.x).clamp(lo + gap, hi - gap);
-            let marker = &mut mapping.markers[active.index];
-            changed = beat > lo && beat < hi && beat != marker.beat;
-            if changed {
-                marker.beat = beat;
-                commit = response.drag_stopped();
+            match &mut active.edit {
+                MarkerEdit::Move(index) => {
+                    let lo = mapping.markers[*index - 1].beat;
+                    let hi = mapping.markers[*index + 1].beat;
+                    let gap = ((hi - lo) / 4.0).min(1e-3);
+                    let beat = snap(mirror(played_at(pointer.x).clamp(0.0, total)))
+                        .clamp(lo + gap, hi - gap);
+                    if beat > lo && beat < hi && beat != mapping.markers[*index].beat {
+                        mapping.markers[*index].beat = beat;
+                        moved = Some(beat);
+                        commit = release.is_some();
+                    }
+                }
+                MarkerEdit::Erase { last, indices } => {
+                    let low = last.min(pointer.x) - 7.0;
+                    let high = last.max(pointer.x) + 7.0;
+                    let end = mapping.markers.len() - 1;
+                    indices.extend(mapping.markers.iter().enumerate().filter_map(|(i, mark)| {
+                        (i > 0 && i < end && (low..=high).contains(&x(mark.beat))).then_some(i)
+                    }));
+                    *last = pointer.x;
+                    let mut i = 0;
+                    mapping.markers.retain(|_| {
+                        let keep = !indices.contains(&i);
+                        i += 1;
+                        keep
+                    });
+                    commit = release.is_some() && !indices.is_empty();
+                }
             }
         }
-        if !response.dragged() {
+        if !down || release.is_some() {
             *drag = None;
         }
+    } else {
+        *drag = None;
     }
 
     let painter = ui.painter().with_clip_rect(rect);
@@ -290,25 +394,32 @@ pub(super) fn waveform(
 
     let wave_area =
         Rect::from_min_max(pos2(rect.left(), rect.top() + super::TIME_HEADER), rect.max);
-    let played_at = |x: f32| f64::from((x - rect.left()) / rect.width()) * total;
-    audio_view::waveform(
+    let volume = audio_tools::read_points(target.data, ndms_session::ClipEnvelopeLane::Volume);
+    audio_view::waveform_with_envelope(
         &painter,
         wave_area,
         wave,
-        WaveformStyle::Smooth,
-        track_color(target.track.color),
+        (WaveformStyle::Smooth, track_color(target.track.color)),
+        edit.preview != ClipAdsr::default() || !volume.is_empty(),
         |x| source_at(&mapping.markers, mirror(played_at(x))),
         |x| {
             let played = played_at(x) - played_start;
             let level = if (0.0..=length).contains(&played) {
                 audio_view::gain_at(edit.preview, played, length)
+                    * audio_tools::volume_at(&volume, played)
             } else {
                 1.0
             };
             gain as f32 * level
         },
     );
-    frame.paint(&painter, &edit, adsr_handles, color(SUBTLE));
+    frame.paint(
+        &painter,
+        &edit,
+        adsr_handles,
+        color(SUBTLE),
+        target.song.tempo.bpm_at(position),
+    );
     paint_audio_ruler(
         &painter,
         rect,
@@ -324,13 +435,26 @@ pub(super) fn waveform(
             Stroke::new(1.0, SUBTLE),
         );
     }
-    for (index, mark) in mapping.markers.iter().enumerate() {
-        let color = if changed && drag.as_ref().is_some_and(|active| active.index == index) {
+    for mark in &mapping.markers {
+        let color = if moved == Some(mark.beat) && drag.is_some() {
             SUBTLE
         } else {
             AMBER
         };
         painter.vline(x(mark.beat), rect.y_range(), Stroke::new(1.0, color));
+    }
+    if envelope {
+        let frame = audio_tools::Frame {
+            rect: Rect::from_min_max(
+                pos2(screen_x(played_start), frame.rect.top()),
+                pos2(screen_x(played_start + length), frame.rect.bottom()),
+            ),
+            origin,
+            length,
+            grid,
+            clock: None,
+        };
+        tools.interact(&response, target, frame, out);
     }
     if commit {
         out.push(Command::SetAudioClipWarp {

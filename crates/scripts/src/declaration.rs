@@ -26,6 +26,8 @@ pub struct ToolDeclaration {
     pub can: ToolAccess,
     #[serde(default)]
     pub params: BTreeMap<String, ToolParameter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) first_numeric: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -55,6 +57,13 @@ pub enum ParameterKind {
 }
 
 impl ToolDeclaration {
+    pub fn first_numeric_parameter(&self) -> Option<(&str, &ToolParameter)> {
+        let name = self.first_numeric.as_deref()?;
+        let parameter = self.params.get(name)?;
+        matches!(parameter.kind, ParameterKind::Number | ParameterKind::Int)
+            .then_some((name, parameter))
+    }
+
     pub fn mcp_name(&self) -> String {
         let mut slug = String::new();
         for c in self.name.trim().to_lowercase().chars() {

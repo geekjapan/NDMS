@@ -30,6 +30,8 @@ pub(crate) mod metronome;
 mod project_key;
 #[cfg(test)]
 mod quit_dialog_tests;
+mod right_dock;
+pub(crate) use right_dock::review_custom_source;
 #[cfg(test)]
 mod tap_tempo_tests;
 pub(crate) mod time_ruler;
@@ -202,6 +204,7 @@ impl Desktop {
                 self.mixer_dock(ctx, actions);
                 mixer_visible = true;
             }
+            self.right_dock(ctx, actions);
             if self.browser_visible && !maximized {
                 let interactive = self.can_open_browser_project(ctx);
                 self.browser.set_known_projects(
@@ -251,6 +254,7 @@ impl Desktop {
             }
         } else {
             self.device_editor.close_window();
+            self.right_dock(ctx, actions);
             self.welcome(ctx, actions);
         }
         self.playback.show_mixer_meters(mixer_visible);
@@ -302,8 +306,7 @@ impl Desktop {
             {
                 self.mcp_reviews(ctx);
             }
-            self.scripts_window(ctx, actions);
-            self.connections_windows(ctx, actions);
+            self.remote_window(ctx, actions);
             let can_switch = !self.playback.playing
                 && !self.playback.preparing
                 && !self.recording.busy()
@@ -331,6 +334,14 @@ impl Desktop {
         self.show_palette(ctx, actions);
         self.show_palette_undo(ctx, actions);
         self.dialog(ctx, actions);
+        if let Some(focus) = self.device_editor.take_hosted_focus()
+            && let Some(workspace) = &mut self.workspace
+            && workspace
+                .arrangement
+                .follow_hosted_control(&workspace.session, focus)
+        {
+            ctx.request_repaint();
+        }
     }
 
     fn file_menu(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -503,6 +514,23 @@ impl Desktop {
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.workspace.is_some() && !self.show_welcome {
+                            let label = tr("Scripts");
+                            let button = ui
+                                .add(Button::selectable(self.scripts_visible, "🔑"))
+                                .on_hover_text(label);
+                            button.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::SelectableLabel,
+                                    button.enabled(),
+                                    self.scripts_visible,
+                                    label,
+                                )
+                            });
+                            if button.clicked() {
+                                self.toggle_scripts_dock(ctx);
+                            }
+                        }
                         if ui
                             .add(quiet_button(tr("Devices")))
                             .on_hover_text(tr("Audio output and MIDI ports"))
@@ -858,6 +886,7 @@ impl Desktop {
     }
 
     fn timeline(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        self.browser.prepare_locate_menu(ctx);
         let language = self.settings.preview().language;
         let tr = |s: &'static str| language.text(s);
         let session_can_start =
@@ -903,13 +932,22 @@ impl Desktop {
                 });
                 if self.view != View::Arrangement {
                     let input = if self.view == View::Session {
-                        let slot = self.recording.slot_indicator();
                         let mut runtime = self.playback.studio_runtime(
                             &workspace.session,
-                            self.recording.session_capture() || slot.is_some(),
+                            self.recording.session_capture()
+                                || self.recording.slot_take_in_progress(),
                         );
                         if let Ok(launch) = &mut runtime.launch {
-                            launch.recording_slot = slot;
+                            launch.recording_slots = self.recording.slot_indicators().collect();
+                            if !launch.recording_slots.is_empty() {
+                                launch.joinable_tracks = (0..crate::song::array(
+                                    &workspace.session.document().manifest()["tracks"],
+                                )
+                                .len())
+                                    .filter_map(|index| workspace.session.track_id(index))
+                                    .filter(|track| self.recording.can_join_slot(*track))
+                                    .collect();
+                            }
                         }
                         runtime.connectable &= session_can_start;
                         self.studio.show_session_with_layout(
@@ -956,6 +994,17 @@ impl Desktop {
                             drop,
                         ));
                     }
+                    if let Some((drop, track, scene)) = input.audio_drop {
+                        actions.push(Action::ImportAt {
+                            drop,
+                            stamp,
+                            target: ndms_session::AudioImportTarget::Session {
+                                track,
+                                scene,
+                                beat: self.playback.beat,
+                            },
+                        });
+                    }
                     if let Some(add) = input.add_track {
                         actions.push(Action::AddTrack(stamp, add));
                     }
@@ -979,8 +1028,10 @@ impl Desktop {
                             crate::record::RecordingAction::RecordSlot { track, scene },
                         ));
                     }
-                    if input.stop_slot_recording {
-                        actions.push(Action::Recording(crate::record::RecordingAction::Stop));
+                    if let Some(track) = input.stop_slot_recording {
+                        actions.push(Action::Recording(crate::record::RecordingAction::StopSlot(
+                            track,
+                        )));
                     }
                     if input.open_session_recording {
                         actions.push(Action::Recording(
@@ -1126,12 +1177,11 @@ impl Desktop {
                         drop,
                     ));
                 }
-                if let Some((path, track, beat)) = input.audio_drop {
+                if let Some((drop, track, beat)) = input.audio_drop {
                     actions.push(Action::ImportAt {
-                        path,
-                        stamp: workspace.session.stamp(),
-                        track,
-                        beat,
+                        drop,
+                        stamp,
+                        target: ndms_session::AudioImportTarget::Arrangement { track, beat },
                     });
                 }
                 if workspace.song.tracks.is_empty() {
@@ -1162,6 +1212,25 @@ impl Desktop {
         let freeze = self.freeze_availability();
         let can_edit = !blocked && self.pending_project_save.is_none();
         let workspace = self.workspace.as_mut().expect("browser requires a project");
+        let session = &workspace.session;
+        let audio = match self.view {
+            View::Arrangement => workspace
+                .arrangement
+                .selected_audio(session, &workspace.song),
+            View::Session => match self.studio.session_selection(session) {
+                Some(crate::studio::SessionSelection::Slot { track, scene }) => {
+                    crate::studio::slot_audio(session, track, scene)
+                }
+                _ => None,
+            },
+            View::Modular => None,
+        };
+        self.browser.mark_clip_source(audio.and_then(|clip| {
+            crate::file_reveal::source(session.document(), clip, |reference| {
+                self.browser.origin_paths().resolve(reference)
+            })
+            .map(|(_, path)| path)
+        }));
         let stamp = workspace.session.stamp();
         let plugins = self.device_editor.browser_plugin_catalog(stamp.generation);
         let side = self.settings.preview().dock_placement.browser;
@@ -1559,48 +1628,6 @@ impl Desktop {
             actions.push(Action::PanelCommands(workspace.session.stamp(), commands));
         }
         actions.extend(window_actions);
-    }
-
-    fn scripts_window(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
-        let Some(workspace) = &self.workspace else {
-            return;
-        };
-        if self.scripts_visible {
-            let selected_effect =
-                self.device_editor
-                    .selected_for_script(workspace)
-                    .filter(|&device| {
-                        !self.recording.busy()
-                            && self
-                                .playback
-                                .reviewed_custom_source(&workspace.session, device)
-                                .is_some()
-                    });
-            let mcp_scripting_available = self.mcp.server.is_some()
-                && self.mcp.toolsets.split(',').any(|group| {
-                    let group = group.trim();
-                    group.eq_ignore_ascii_case("all") || group.eq_ignore_ascii_case("scripting")
-                });
-            let window = egui::Window::new("Scripts")
-                .open(&mut self.scripts_visible)
-                .default_size([660.0, 466.0])
-                .vscroll(true)
-                .show(ctx, |ui| {
-                    if let Some(action) = self.scripts.show(
-                        ui,
-                        &workspace.session,
-                        mcp_scripting_available,
-                        self.mcp.server.as_ref(),
-                        &self.analysis,
-                        selected_effect,
-                    ) {
-                        actions.push(Action::Script(action));
-                    }
-                });
-            if !self.scripts_visible || window.is_none_or(|window| window.inner.is_none()) {
-                self.scripts.suspend_interaction();
-            }
-        }
     }
 
     fn mixer_dock(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
@@ -2304,7 +2331,7 @@ impl Desktop {
         }
     }
 
-    fn connections_windows(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+    fn remote_window(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         let session = self.workspace.as_ref().map(|workspace| &workspace.session);
         if self.remote_visible {
             egui::Window::new("Remote Control")
@@ -2316,22 +2343,6 @@ impl Desktop {
                         actions.push(Action::Remote(action));
                     }
                 });
-        }
-        if self.assistant_visible {
-            egui::Window::new("Assistant")
-                .open(&mut self.assistant_visible)
-                .default_size([590.0, 460.0])
-                .vscroll(true)
-                .show(ctx, |ui| {
-                    if let Some(action) =
-                        self.assistant.show(ui, session, self.recording.capturing())
-                    {
-                        actions.push(Action::Assistant(action));
-                    }
-                });
-            if !self.assistant_visible {
-                self.assistant.close_model();
-            }
         }
     }
 
@@ -2346,8 +2357,19 @@ impl Desktop {
                     .browser_plugin_catalog(session.stamp().generation)
             })
             .unwrap_or_default();
-        self.settings
-            .show(ctx, can_switch, &catalog, |page, ui, language| match page {
+        let plugin_target = session
+            .filter(|_| !self.recording.capturing())
+            .map(|session| (&mut self.device_editor, session));
+        let tools = session
+            .filter(|_| self.settings.showing_shortcuts())
+            .map_or_else(Vec::new, |session| self.scripts.keyboard_tools(session));
+        self.settings.show(
+            ctx,
+            can_switch,
+            &catalog,
+            &tools,
+            plugin_target,
+            |page, ui, language| match page {
                 ConnectionPage::Gamepads => self.playback.show_gamepads(ui, language),
                 ConnectionPage::Remote => {
                     if let Some(action) = self.remote.show(ui, session) {
@@ -2355,7 +2377,8 @@ impl Desktop {
                     }
                 }
                 ConnectionPage::Mcp => self.mcp.show(ui, session.is_some(), language, actions),
-            });
+            },
+        );
     }
 
     fn mcp_window(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
@@ -2375,7 +2398,9 @@ impl Desktop {
                 if let Some(server) = self.mcp.server.as_mut() {
                     ui.separator();
                     ui.strong("Optional access for this connection");
-                    self.mcp.host.show(ui, server);
+                    self.mcp
+                        .host
+                        .show(ui, server, &self.recording, &self.playback);
                     if server.has_toolset("instruments") {
                         self.mosaic_import.grant_controls(
                             ui,

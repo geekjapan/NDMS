@@ -35,6 +35,8 @@ enum PaletteCommand {
     ToggleAutomationMode,
     ToggleClipTrackMode,
     EditSelectedClips,
+    FadeAtSplits,
+    ShowScripts,
 }
 
 enum ResultItem<'a> {
@@ -232,6 +234,27 @@ impl Desktop {
                         .is_empty(),
                 shortcut: String::new(),
             },
+            ResultItem::Command {
+                command: PaletteCommand::FadeAtSplits,
+                category: "Arrangement",
+                name: "Fade at splits",
+                aliases: "fade crossfade declick",
+                enabled: arrangement
+                    && can_edit
+                    && !workspace
+                        .arrangement
+                        .fade_selected_splits(&workspace.session, &workspace.song)
+                        .is_empty(),
+                shortcut: String::new(),
+            },
+            ResultItem::Command {
+                command: PaletteCommand::ShowScripts,
+                category: "View",
+                name: language.text("Show scripts"),
+                aliases: "Show scripts scripting panel dock",
+                enabled: true,
+                shortcut: String::new(),
+            },
         ];
         let palette = self.palette.as_mut().expect("checked open palette");
         if workspace.session.stamp().generation != palette.generation {
@@ -336,7 +359,7 @@ impl Palette {
         tools: &[PaletteTool],
         workspace: Option<&Workspace>,
         user_presets: Option<&[devices::Entry]>,
-        commands: [ResultItem<'_>; 5],
+        commands: [ResultItem<'_>; 7],
     ) -> Option<Action> {
         let (up, down, enter, enter_press, apply_mode, mode) = ui.input_mut(|input| {
             let enter_modifiers = input.events.iter().find_map(|event| match event {
@@ -540,6 +563,14 @@ impl Palette {
                     PaletteCommand::RetryTake => Action::Recording(RecordingAction::RetryTake),
                     PaletteCommand::ToggleAutomationMode => Action::ToggleAutomationMode,
                     PaletteCommand::ToggleClipTrackMode => Action::ToggleClipTrackMode,
+                    PaletteCommand::ShowScripts => Action::OpenScripts,
+                    PaletteCommand::FadeAtSplits => {
+                        let workspace = workspace?;
+                        let commands = workspace
+                            .arrangement
+                            .fade_selected_splits(&workspace.session, &workspace.song);
+                        Action::PanelCommands(workspace.session.stamp(), commands)
+                    }
                     PaletteCommand::EditSelectedClips => Action::ShowSelectionDetail(
                         crate::arrangement::SelectionDetail::OpenSelectedMidi,
                     ),

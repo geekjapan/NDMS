@@ -4,6 +4,7 @@ use eframe::egui::Context;
 use ndms_session::{Command, ProjectSession, TrackId};
 
 pub(crate) mod cue_learn;
+pub(crate) mod tool_learn;
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod gamepad;
@@ -148,6 +149,14 @@ impl Monitor {
         Some(response)
     }
 
+    pub(crate) fn prepare_tool_learn(&self, ctx: &Context, target: Option<tool_learn::Pick>) {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        let target = target.filter(|_| self.controller.learn_input_available());
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        let target = target.filter(|_| false);
+        tool_learn::prepare(ctx, target);
+    }
+
     pub(crate) fn prepare_hosted_card(
         &mut self,
         _ctx: &Context,
@@ -177,12 +186,22 @@ impl Monitor {
         poll: &ndms_io::gamepad::Poll,
         session: Option<&ProjectSession>,
         selected: Option<TrackId>,
-        (editing, receiving, recording): (bool, bool, Option<ndms_session::LaunchTarget>),
+        (editing, receiving, recording): (bool, bool, &[ndms_session::LaunchTarget]),
         editor: &mut crate::devices_editor::DeviceEditor,
-    ) -> (GamepadActivity, Vec<Command>, Vec<session_launch::Edge>) {
+    ) -> (
+        GamepadActivity,
+        Vec<Command>,
+        Vec<session_launch::Edge>,
+        Vec<tool_learn::Trigger>,
+    ) {
         if poll.devices.is_empty() && poll.events.is_empty() && !self.controller.has_gamepad_state()
         {
-            return (GamepadActivity::default(), Vec::new(), Vec::new());
+            return (
+                GamepadActivity::default(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            );
         }
         #[cfg(any(
             target_os = "macos",
@@ -200,6 +219,7 @@ impl Monitor {
             )
         )))]
         let surface: Option<hosted::Surface<'_>> = None;
+        self.controller.drop_stale_tool_learn(ctx);
         let (activity, mut edits) = self.controller.gamepad_frame(
             poll,
             gamepad::Routing {
@@ -228,7 +248,8 @@ impl Monitor {
             );
         }
         let launches = std::mem::take(&mut edits.launches);
-        (activity, edits.commands(), launches)
+        let tools = std::mem::take(&mut edits.tools);
+        (activity, edits.commands(), launches, tools)
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -237,10 +258,14 @@ impl Monitor {
         ctx: &Context,
         session: Option<&ProjectSession>,
         selected: Option<TrackId>,
-        (enabled, recording): (bool, Option<ndms_session::LaunchTarget>),
+        (enabled, recording): (bool, &[ndms_session::LaunchTarget]),
         _editor: &mut crate::devices_editor::DeviceEditor,
         mut incoming: impl FnMut(bool, u8, u8, u8),
-    ) -> (Vec<Command>, Vec<session_launch::Edge>) {
+    ) -> (
+        Vec<Command>,
+        Vec<session_launch::Edge>,
+        Vec<tool_learn::Trigger>,
+    ) {
         #[cfg(any(
             target_os = "macos",
             all(
@@ -250,7 +275,7 @@ impl Monitor {
         ))]
         {
             let surface = session.and_then(|session| _editor.hosted_midi_surface(session));
-            let (mut commands, edits, launches) = self.controller.poll_with_hosted(
+            let (mut commands, edits, launches, tools) = self.controller.poll_with_hosted(
                 ctx,
                 (session, selected),
                 enabled,
@@ -270,7 +295,7 @@ impl Monitor {
                     &mut |_, _, _, _| {},
                 ));
             }
-            (commands, launches)
+            (commands, launches, tools)
         }
         #[cfg(not(any(
             target_os = "macos",
@@ -280,7 +305,7 @@ impl Monitor {
             )
         )))]
         {
-            let (commands, _, launches) = self.controller.poll_with_hosted(
+            let (commands, _, launches, tools) = self.controller.poll_with_hosted(
                 ctx,
                 (session, selected),
                 enabled,
@@ -288,7 +313,7 @@ impl Monitor {
                 &mut incoming,
                 Some(recording),
             );
-            (commands, launches)
+            (commands, launches, tools)
         }
     }
 

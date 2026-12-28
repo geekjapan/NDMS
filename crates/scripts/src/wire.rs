@@ -1623,6 +1623,7 @@ pub(crate) fn operation_fields(operation: &str) -> Option<&'static [&'static str
         .chain(DESTROY_OPERATIONS)
         .chain(READ_OPERATIONS)
         .chain(crate::theme::READ_OPERATIONS)
+        .chain(crate::live::READ_OPERATIONS)
         .chain(crate::source_reads::READ_OPERATIONS)
         .find(|(name, _)| *name == operation)
         .map(|(_, fields)| *fields)

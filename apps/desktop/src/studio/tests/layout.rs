@@ -49,6 +49,15 @@ impl SessionView {
         events: Vec<egui::Event>,
         modifiers: egui::Modifiers,
     ) -> (StudioInput, accesskit::TreeUpdate) {
+        self.frame_with_files(events, modifiers, vec![])
+    }
+
+    fn frame_with_files(
+        &mut self,
+        events: Vec<egui::Event>,
+        modifiers: egui::Modifiers,
+        dropped_files: Vec<egui::DroppedFile>,
+    ) -> (StudioInput, accesskit::TreeUpdate) {
         let mut result = StudioInput::default();
         let output = self.context.run(
             egui::RawInput {
@@ -58,6 +67,7 @@ impl SessionView {
                 )),
                 events,
                 modifiers,
+                dropped_files,
                 ..Default::default()
             },
             |context| {
@@ -288,6 +298,108 @@ fn browser_midi_drop_across(side: crate::workspace_ui::dock::TrackHeadersSide) {
 }
 
 #[test]
+fn session_local_audio_drop_keeps_original_source_after_save_as() {
+    use crate::browser::BrowserState;
+    use ndms_session::{AudioImportTarget, TrackKind};
+
+    let local = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let source = local.path().canonicalize().unwrap().join("Pulse.wav");
+    let audio = ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.25, -0.25]; 240],
+    };
+    audio.write_wav(&source).unwrap();
+    let mut project = ProjectSession::new(ProjectDocument::new());
+    project
+        .apply(
+            project.stamp(),
+            &[Command::CreateTrack {
+                kind: TrackKind::Audio,
+                name: "Audio".into(),
+            }],
+        )
+        .unwrap();
+    let track = project.track_id(0).unwrap();
+    let mut view = SessionView::new(940.0, project);
+    view.preferences.session_grid = Across;
+    let (_, tree) = view.frame(vec![]);
+    let cell = control(&tree, "Queue a stop on Audio in scene 2")
+        .1
+        .bounds()
+        .unwrap();
+    let point = egui::pos2(
+        ((cell.x0 + cell.x1) / 2.0) as f32,
+        ((cell.y0 + cell.y1) / 2.0) as f32,
+    );
+    let drop_file = |view: &mut SessionView| {
+        view.frame_with_files(
+            vec![egui::Event::PointerMoved(point)],
+            egui::Modifiers::NONE,
+            vec![egui::DroppedFile {
+                path: Some(source.clone()),
+                ..Default::default()
+            }],
+        )
+        .0
+        .audio_drop
+    };
+    let (drop, actual_track, scene) = drop_file(&mut view).expect("drop on vacant audio slot");
+    assert_eq!((actual_track, scene), (track, 1));
+    let mut browser = BrowserState::default();
+    browser.configure(Some(state.path().join("ndms")));
+    let target = AudioImportTarget::Session {
+        track,
+        scene,
+        beat: 0.,
+    };
+    let before = view.session.stamp();
+    browser.request_drop(drop, before, target);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !browser
+        .pump(&view.context, &mut view.session, Some(track), 0.)
+        .unwrap()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Session import timed out"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let after = view.session.stamp();
+    assert_eq!(after.revision, before.revision + 1);
+    assert!(drop_file(&mut view).is_none());
+    let project_path = state.path().join("session.nota");
+    ndms_storage::save_as(view.session.document(), &project_path).unwrap();
+    let reopened = ProjectDocument::open(&project_path).unwrap();
+    let clip = &reopened.manifest()["tracks"][0]["sessionSlots"][0];
+    assert_eq!(clip["scene"], 1);
+    assert_eq!(clip["name"], "Pulse");
+    assert_eq!(clip["audio"]["source"], source.to_str().unwrap());
+    assert!(
+        view.session
+            .document()
+            .resolve_sample(source.to_str().unwrap())
+            .is_err()
+    );
+    assert!(reopened.resolve_sample(source.to_str().unwrap()).is_err());
+    std::fs::remove_file(&source).unwrap();
+    let sample = reopened
+        .resolve_sample(clip["audio"]["sample"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(
+        ndms_media::Audio::read(&sample).unwrap().frames,
+        audio.frames
+    );
+    view.session.undo(after).unwrap();
+    assert!(
+        view.session.document().manifest()["tracks"][0]["sessionSlots"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    );
+}
+
+#[test]
 fn across_group_summary_still_targets_folded_nested_tracks() {
     let mut view = SessionView::new(940.0, ProjectSession::new(groups::project()));
     view.preferences.session_grid = Across;
@@ -380,7 +492,18 @@ fn f2112_right_session_headers_keep_narrow_tracks_and_launch_controls_reachable(
     assert_eq!(header.y0, stop.y0);
     assert_eq!(header.y0, mixer.y0);
 
-    let focus_on_clip = view.click("Launch Held note on Bass in scene 1");
+    let point = egui::pos2(
+        launch.x0 as f32 + 12.0,
+        ((launch.y0 + launch.y1) / 2.0) as f32,
+    );
+    let pointer = |pressed| egui::Event::PointerButton {
+        pos: point,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    view.frame(vec![egui::Event::PointerMoved(point), pointer(true)]);
+    let (focus_on_clip, _) = view.frame(vec![pointer(false)]);
     assert_eq!(
         focus_on_clip.playback,
         Some(StudioPlayback::LaunchSlot { track, scene: 0 })

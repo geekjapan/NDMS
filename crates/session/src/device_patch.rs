@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 mod catalog;
+pub mod faceplate;
 mod lower;
 pub use catalog::{Signal, list};
 
@@ -60,6 +61,12 @@ pub struct Block {
     source: String,
 }
 
+impl Block {
+    pub fn formula(&self) -> &str {
+        &self.formula
+    }
+}
+
 #[derive(Deserialize)]
 pub struct Wire {
     pub from: String,
@@ -67,6 +74,7 @@ pub struct Wire {
 }
 
 pub struct BlockPorts<'a> {
+    pub title: &'a str,
     pub inputs: Vec<(&'a str, Signal)>,
     pub outputs: Vec<(&'a str, Signal)>,
 }
@@ -136,10 +144,12 @@ impl DevicePatch {
             .iter()
             .map(|block| {
                 let mut ports = BlockPorts {
+                    title: &block.block_type,
                     inputs: Vec::new(),
                     outputs: Vec::new(),
                 };
                 if let Some(def) = definitions.iter().find(|def| def.key == block.block_type) {
+                    ports.title = def.title;
                     match def.operation {
                         Operation::Formula => {
                             ports.inputs.extend(

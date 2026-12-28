@@ -108,7 +108,9 @@ impl Energy {
         if frames.is_empty() || !sample_rate.is_finite() || sample_rate <= 0.0 {
             return;
         }
-        let sums = if clamp {
+        let sums = if ndms_media::is_silent(frames) {
+            [0.0; 3]
+        } else if clamp {
             moments::<true>(frames)
         } else {
             moments::<false>(frames)

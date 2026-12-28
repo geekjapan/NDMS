@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::{ClipError, finite, invalid, list, sample_value};
 
 #[derive(Debug)]
-pub(crate) struct Envelopes {
+pub struct Envelopes {
     adsr: Option<Adsr>,
     volume: Vec<Point>,
     pan: Vec<Point>,
@@ -42,14 +42,15 @@ struct Curve {
 }
 
 impl Envelopes {
-    pub(crate) fn prepare(clip: &Value) -> Result<Option<Self>, ClipError> {
+    pub fn prepare(clip: &Value) -> Result<Self, ClipError> {
         let adsr = Adsr::prepare(&clip["adsr"])?;
         let volume = points(clip, "volumeEnvelope")?;
         let pan = points(clip, "panEnvelope")?;
-        if adsr.is_none() && volume.is_empty() && pan.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(Self { adsr, volume, pan }))
+        Ok(Self { adsr, volume, pan })
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.adsr.is_none() && self.volume.is_empty() && self.pan.is_empty()
     }
 
     pub(crate) fn loop_levels(&self, phase: f64, age: f64, duration: f64) -> (f32, f32, f32) {

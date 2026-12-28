@@ -79,6 +79,57 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             split_frame,
             fade_at_cut,
         } => split(edit, *clip, *split_frame, Some(*fade_at_cut))?,
+        SplitAudioClipAtBeat {
+            clip,
+            beat,
+            fade_at_cut,
+        } => {
+            split_at_beat(edit, *clip, *beat, *fade_at_cut)?;
+        }
+        SetClipEnvelope { clip, lane, points } => {
+            let pos = position(edit, *clip, ClipKind::Audio)?;
+            let low = if *lane == crate::ClipEnvelopeLane::Pan {
+                -1.0
+            } else {
+                0.0
+            };
+            for point in points {
+                if !point.beat.is_finite()
+                    || !(low..=1.0).contains(&point.value)
+                    || !(-1.0..=1.0).contains(&point.curve)
+                {
+                    return Err(SessionError::InvalidEdit("invalid clip envelope point"));
+                }
+            }
+            if !points.windows(2).all(|pair| pair[0].beat <= pair[1].beat) {
+                return Err(SessionError::InvalidEdit(
+                    "clip envelope points must be ordered",
+                ));
+            }
+            let data = object(edit.clip_mut(pos)?, "audio clip")?;
+            let field = lane.field();
+            if points.is_empty() {
+                data.remove(field);
+            } else {
+                let original = data.get(field).and_then(Value::as_array);
+                let values = points
+                    .iter()
+                    .map(|point| {
+                        original
+                            .and_then(|rows| {
+                                rows.iter().find(|row| {
+                                    row["beat"].as_f64().unwrap_or(0.0) == point.beat
+                                        && row["value"].as_f64() == Some(point.value)
+                                        && row["curve"].as_f64().unwrap_or(0.0) == point.curve
+                                })
+                            })
+                            .cloned()
+                            .unwrap_or_else(|| json!(point))
+                    })
+                    .collect();
+                data.insert(field.into(), Value::Array(values));
+            }
+        }
         SetAudioClipAdsr { clip, adsr } => {
             let pos = position(edit, *clip, ClipKind::Audio)?;
             set_adsr(edit.clip_mut(pos)?, *adsr)?;
@@ -554,6 +605,50 @@ fn split(
         set_cut_adsr(left, fade, beat - start, false)?;
         set_cut_adsr(&mut right, fade, end - beat, true)?;
     }
+    edit.insert_clip(pos.track, ClipKind::Audio, right)
+}
+
+fn split_at_beat(
+    edit: &mut Candidate<'_>,
+    id: ClipId,
+    beat: f64,
+    fade_at_cut: bool,
+) -> Result<(), SessionError> {
+    let pos = position(edit, id, ClipKind::Audio)?;
+    let original = edit.clip(pos);
+    if !beat.is_finite() {
+        return Err(SessionError::InvalidEdit("split must be inside the clip"));
+    }
+    let tempo = TempoMap::from_manifest(&edit.manifest)?;
+    if ensure_source_geometry_editable(original, true).is_ok() {
+        let start = original["startBeat"].as_f64().unwrap_or(0.0);
+        let seconds = tempo.seconds_at(beat) - tempo.seconds_at(start);
+        let rate = f64::from(audio_geometry(&edit.document, original)?.sample_rate);
+        let speed = (original["pitchSemitones"].as_f64().unwrap_or(0.0) / 12.0).exp2();
+        return split(
+            edit,
+            id,
+            (seconds * rate * speed).round() as u64,
+            Some(fade_at_cut),
+        );
+    }
+    let fade = if fade_at_cut {
+        0.004 * tempo.bpm_at(beat) / 60.0
+    } else {
+        0.0
+    };
+    let mut media = crate::SessionMedia::new(&edit.document, tempo);
+    let span = media
+        .arrangement_clip(original, ClipKind::Audio, f64::INFINITY)?
+        .ok_or(SessionError::InvalidEdit("clip has no played region"))?;
+    if !(beat > span.start + 1e-6 && beat < span.end - 1e-6) {
+        return Err(SessionError::InvalidEdit("split must be inside the clip"));
+    }
+    let (mut left, _) = media.arrangement_slice(original, &span, span.start, beat, true)?;
+    let (mut right, _) = media.arrangement_slice(original, &span, beat, span.end, true)?;
+    set_cut_adsr(&mut left, fade, beat - span.start, false)?;
+    set_cut_adsr(&mut right, fade, span.end - beat, true)?;
+    *edit.clip_mut(pos)? = left;
     edit.insert_clip(pos.track, ClipKind::Audio, right)
 }
 

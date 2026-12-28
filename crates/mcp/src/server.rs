@@ -164,14 +164,14 @@ impl McpServer {
     pub fn set_user_presets(&mut self, entries: Option<&[crate::UserPreset]>) {
         let entries = entries.filter(|_| self.toolsets.includes("library"));
         let mut catalogs = self.catalogs.lock().expect("MCP catalog lock");
-        let published = &mut catalogs.host.user_presets;
-        match entries {
-            None => *published = None,
-            Some(entries) if !published.as_ref().is_some_and(|view| view.matches(entries)) => {
-                *published = Some(Arc::new(crate::presets::UserPresets::new(entries)));
+        let host = &mut catalogs.host;
+        if let Some(current) = &host.user_presets {
+            if entries.is_some_and(|entries| current.matches(entries)) {
+                return;
             }
-            Some(_) => {}
+            host.catalog_changed();
         }
+        host.user_presets = entries.map(|v| Arc::new(crate::presets::UserPresets::new(v)));
     }
 
     /// Permit MCP clients to propose drafts for local owner review.
@@ -425,11 +425,16 @@ impl McpServer {
     pub fn set_system_fonts(&mut self, names: Option<Arc<[String]>>) -> io::Result<()> {
         let names = names.filter(|_| self.has_toolset("settings"));
         crate::preview::check_fonts(names.as_deref())?;
-        self.catalogs
-            .lock()
-            .expect("MCP catalog lock")
-            .host
-            .system_fonts = names;
+        let mut catalogs = self.catalogs.lock().expect("MCP catalog lock");
+        let host = &mut catalogs.host;
+        if host.system_fonts.as_ref().is_some_and(|old| {
+            names
+                .as_ref()
+                .is_none_or(|new| !Arc::ptr_eq(old, new) && old != new)
+        }) {
+            host.catalog_changed();
+        }
+        host.system_fonts = names;
         Ok(())
     }
 
@@ -545,6 +550,9 @@ impl McpServer {
             .expect("MCP catalog lock")
             .host
             .update(|host| {
+                if host.models.is_some() && host.models != inventory {
+                    host.catalog_changed();
+                }
                 std::mem::replace(&mut host.models, inventory) != inventory
                     && host.analysis_generation.is_some()
             });
@@ -607,12 +615,39 @@ impl McpServer {
         Ok(())
     }
 
+    /// Opt in to reading published catalog metadata from approved local scripts for this project.
+    pub fn share_catalogs_with_scripts(&mut self, generation: Option<u64>) {
+        let generation = generation.filter(|_| self.has_toolset("scripting"));
+        let mut catalogs = self.catalogs.lock().expect("MCP catalog lock");
+        if catalogs.host.script_catalogs != generation {
+            catalogs.host.catalog_changed();
+            catalogs.host.script_catalogs = generation;
+        }
+    }
+
+    /// Capture only the views shared for this project and enabled in the server toolsets.
+    pub fn script_live_publication(
+        &self,
+        session: &ProjectSession,
+    ) -> Option<crate::LiveReadPublication> {
+        crate::LiveReadPublication::capture(&self.catalogs, session, self.toolsets)
+    }
+
     /// Publish meters the owner already reads from the active engine.
     pub fn set_meter_view(&mut self, view: Option<MeterView>) -> io::Result<()> {
         if let Some(view) = &view {
             view.validate()?;
         }
-        self.catalogs.lock().expect("MCP catalog lock").meters = view.map(Arc::new);
+        let mut state = self.catalogs.lock().expect("MCP catalog lock");
+        // A fresher sample does not revoke the snapshot already given to a script.
+        if let Some(old) = &state.meters
+            && view
+                .as_ref()
+                .is_none_or(|v| v.stamp != old.stamp || !old.tracks.keys().eq(v.tracks.keys()))
+        {
+            state.host.live_lease = Arc::default();
+        }
+        state.meters = view.map(Arc::new);
         Ok(())
     }
 
@@ -621,7 +656,15 @@ impl McpServer {
         if let Some(view) = &view {
             view.validate()?;
         }
-        self.catalogs.lock().expect("MCP catalog lock").audio_inputs = view.map(Arc::new);
+        let mut state = self.catalogs.lock().expect("MCP catalog lock");
+        if let Some(old) = &state.audio_inputs
+            && view
+                .as_ref()
+                .is_none_or(|v| v.stamp != old.stamp || v.channels != old.channels)
+        {
+            state.host.live_lease = Arc::default();
+        }
+        state.audio_inputs = view.map(Arc::new);
         Ok(())
     }
 
@@ -647,7 +690,15 @@ impl McpServer {
         if let Some(view) = view {
             view.validate()?;
         }
-        self.catalogs.lock().expect("MCP catalog lock").diagnostics = view;
+        let mut state = self.catalogs.lock().expect("MCP catalog lock");
+        if let Some(old) = state.diagnostics
+            && view.is_none_or(|v| {
+                v.stamp != old.stamp || (old.cpu_load.is_some() && v.cpu_load.is_none())
+            })
+        {
+            state.host.live_lease = Arc::default();
+        }
+        state.diagnostics = view;
         Ok(())
     }
 
@@ -803,6 +854,9 @@ impl McpServer {
             .host
             .update(|gates| {
                 let Some(mut plugins) = plugins else {
+                    if gates.plugins.is_some() {
+                        gates.catalog_changed();
+                    }
                     return gates.plugins.take().is_some();
                 };
                 plugins.sort_by_cached_key(|entry| entry.id().to_string());
@@ -812,6 +866,9 @@ impl McpServer {
                         && published.permissions == permissions
                 }) {
                     return false;
+                }
+                if gates.plugins.is_some() {
+                    gates.catalog_changed();
                 }
                 let unique = plugins.windows(2).all(|pair| pair[0].id() != pair[1].id());
                 if !unique || plugins.len() > 4096 {
@@ -841,6 +898,9 @@ impl McpServer {
             .update(|gates| {
                 if gates.catalog.as_deref() == catalog.as_ref() {
                     return false;
+                }
+                if gates.catalog.is_some() {
+                    gates.catalog_changed();
                 }
                 gates.catalog = catalog.map(Arc::new);
                 true
@@ -1000,6 +1060,7 @@ impl McpServer {
                     .as_ref()
                     .is_some_and(|plugins| plugins.generation != before.generation);
                 if plugins_changed {
+                    host.catalog_changed();
                     host.plugins = None;
                 }
                 let mosaic_count = host.mosaic_imports.len();
@@ -1220,7 +1281,8 @@ fn allowed_during_session_recording(target: &Target) -> bool {
         Target::Host {
             action:
                 HostAction::Recorder(
-                    crate::RecorderAction::Stop
+                    crate::RecorderAction::RecordSlot { .. }
+                    | crate::RecorderAction::Stop
                     | crate::RecorderAction::StopSlot { .. }
                     | crate::RecorderAction::RetryTake
                     | crate::RecorderAction::SetLoopRecordMode { .. },
@@ -1278,6 +1340,11 @@ impl Drop for McpServer {
         {
             let mut catalogs = self.catalogs.lock().expect("MCP catalog lock");
             catalogs.samples = None;
+            catalogs.host.live_lease = Arc::default();
+            catalogs.host.script_catalogs = None;
+            catalogs.meters = None;
+            catalogs.audio_inputs = None;
+            catalogs.diagnostics = None;
             catalogs.host.set_appearance_view(None);
         }
         *self.stamp.lock().expect("MCP stamp lock") = None;

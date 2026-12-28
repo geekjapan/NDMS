@@ -9,10 +9,10 @@ use eframe::egui::{
 use ndms_session::{ClipId, ClipKind, ClipSnapshot, Command, ProjectSession, Stamp, TrackId};
 use ndms_transport::{MeterMap, TempoMap};
 
-use crate::browser::BrowserAudio;
+use crate::browser::{AudioDrop, take_audio_drop};
 use crate::devices_editor::factory_kits::KitDrop;
 use crate::edit_grid::{EditGrid, GridLines, GridSettings, GridTarget, PhraseBars};
-use crate::editor::{audio_view, warp};
+use crate::editor::{audio_tools, audio_view, warp};
 use crate::mixer::{CueOutput, cue_key, group_link::GroupLinks, midi_source_picker};
 use crate::song::{Assets, Clip, ClipContent, Song, Track};
 use crate::theme::{color as themed, *};
@@ -21,9 +21,11 @@ use serde_json::Value;
 
 pub(crate) mod add_track;
 mod automation;
+mod clip_fades;
 mod loop_brace;
 mod meter_track;
 mod sizing;
+mod takes;
 mod tempo_lane;
 pub(crate) use tempo_lane::bend;
 mod tempo_mapping;
@@ -85,6 +87,7 @@ pub struct Arrangement {
     range_drag: Option<(usize, f64, bool, Stamp)>,
     headers: track_order::Headers,
     sizing: Sizing,
+    takes: takes::Lanes,
     brace_drag: Option<loop_brace::BraceDrag>,
     meter_track: meter_track::MeterTrack,
     pub(crate) grid_settings: GridSettings,
@@ -133,6 +136,7 @@ impl Default for Arrangement {
             range_drag: None,
             headers: track_order::Headers::default(),
             sizing: Sizing::default(),
+            takes: takes::Lanes::default(),
             brace_drag: None,
             meter_track: meter_track::MeterTrack::default(),
             grid_settings: GridSettings::default(),
@@ -211,7 +215,7 @@ pub struct ArrangementInput {
     pub(crate) add_track: Option<AddTrack>,
     pub(crate) kit_drop: Option<KitDrop>,
     pub midi_drop: Option<(crate::midi_drop::MidiDrop, Option<TrackId>, f64)>,
-    pub audio_drop: Option<(std::path::PathBuf, TrackId, f64)>,
+    pub audio_drop: Option<(AudioDrop, TrackId, f64)>,
 }
 
 pub(crate) struct ConsolidationSelection {
@@ -276,6 +280,25 @@ impl Arrangement {
             }
         }
         scope
+    }
+
+    pub(crate) fn selected_audio<'a>(
+        &self,
+        session: &'a ProjectSession,
+        song: &Song,
+    ) -> Option<&'a Value> {
+        if self.time_range.is_some() || !self.additional.is_empty() {
+            return None;
+        }
+        let selection = self.selection?;
+        let track = song.track(selection.track)?;
+        let index = selection.clip?;
+        if !matches!(track.clips.get(index)?.content, ClipContent::Audio { .. })
+            || linked_targets(session, song, track, index, self.picked_alone).len() != 1
+        {
+            return None;
+        }
+        Some(clip_document(session, track, index))
     }
 
     pub(crate) fn listener_selection(&self, session: &ProjectSession, song: &Song) -> Value {
@@ -990,11 +1013,13 @@ impl Arrangement {
             .beat(-timeline_width)
             .max(0.0);
         self.first_beat = self.first_beat.clamp(0.0, max_start);
+        let body_height = bounds.height() - OVERVIEW - RULER - self.meter_track.height();
+        let master_height = self.sizing.master_height(body_height);
         let footer = Rect::from_min_max(
-            pos2(bounds.left(), (bounds.bottom() - ROW).max(bounds.top())),
+            pos2(bounds.left(), bounds.bottom() - master_height),
             bounds.right_bottom(),
         );
-        let (_, footer_canvas) = columns.split(footer);
+        let (footer_header, footer_canvas) = columns.split(footer);
         self.lanes.begin(session);
         self.lanes.set_paste_ruler(ui.id().with("time-ruler"));
         let tempo_response = (self.master_lane_visible(session) && self.tempo_lane.showing_tempo(session)).then(|| {
@@ -1155,11 +1180,14 @@ impl Arrangement {
             .map(|candidate| candidate.id)
             .collect();
         let outline = Outline::new(session, song);
-        let rows = Rows::new(&self.sizing, &outline, song);
+        self.takes.sync(session, ui);
+        let rows = Rows::new(&self.sizing, &outline, song, |track| {
+            self.takes.height(session, track)
+        });
         let scroll = rows.show(
             egui::ScrollArea::vertical()
                 .id_salt("arrangement-tracks")
-                .max_height((body.height() - ROW).max(0.0))
+                .max_height((body.height() - master_height).max(0.0))
                 .auto_shrink([false, false]),
             ui,
             |ui, range, top| {
@@ -1179,7 +1207,22 @@ impl Arrangement {
                         vec2(ui.available_width(), rows.height(index)),
                         Sense::hover(),
                     );
-                    let (header, lane) = columns.split(row);
+                    let mut clips_row = row;
+                    clips_row.max.y = row.top() + rows.clip_height(index);
+                    let (header, lane) = columns.split(clips_row);
+                    let take_row =
+                        Rect::from_min_max(pos2(row.left(), clips_row.bottom()), row.max);
+                    self.take_lanes(
+                        ui,
+                        session,
+                        song,
+                        track,
+                        assets,
+                        columns,
+                        take_row,
+                        canonical_scale,
+                        &mut result.commands,
+                    );
                     self.track_header(
                         ui,
                         header,
@@ -1361,25 +1404,17 @@ impl Arrangement {
                             length_beats: meter.beats_per_bar(),
                         });
                     }
+                    if track.kind == "Audio"
+                        && let Some((drop, pointer)) = take_audio_drop(ui, lane)
+                    {
+                        result.audio_drop =
+                            Some((drop, track.id, self.snap_beat(song, scale.beat(pointer.x))));
+                    }
                     if let Some((drop, pointer)) = crate::midi_drop::take(ui, row) {
                         result.midi_drop = Some((
                             drop,
                             Some(track.id),
                             self.snap_beat(song, scale.beat(pointer.x.max(origin))),
-                        ));
-                    }
-                    if track.kind == "Audio"
-                        && egui::DragAndDrop::has_payload_of_type::<BrowserAudio>(ui.ctx())
-                        && ui.rect_contains_pointer(lane)
-                        && ui.input(|input| input.pointer.any_released())
-                        && let Some(payload) =
-                            egui::DragAndDrop::take_payload::<BrowserAudio>(ui.ctx())
-                        && let Some(pointer) = ui.input(|input| input.pointer.latest_pos())
-                    {
-                        result.audio_drop = Some((
-                            payload.0.clone(),
-                            track.id,
-                            self.snap_beat(song, scale.beat(pointer.x)),
                         ));
                     }
                     for (clip_index, clip) in track.clips.iter().enumerate() {
@@ -1444,6 +1479,7 @@ impl Arrangement {
         if ui.input(|input| input.pointer.any_released() || input.key_pressed(egui::Key::Escape)) {
             self.drag = None;
             self.adsr_drag = None;
+            self.takes.finish_swipe();
         }
         let clip = body_canvas.intersect(scroll.inner_rect);
         let painter = ui.painter().with_clip_rect(clip);
@@ -1509,8 +1545,10 @@ impl Arrangement {
             tempo_response.as_ref(),
             &tempo_mapping,
             playing,
+            track_menu.language,
             &mut result,
         );
+        self.sizing.master_handle(ui, footer_header);
         tempo_mapping.paint(
             ui,
             Rect::from_min_max(ruler_canvas.min, footer_canvas.max),
@@ -1887,11 +1925,17 @@ impl Arrangement {
         let title_x = if short_title { 6.0 } else { 38.0 };
         let link_size = if compact { 36.0 } else { 45.0 };
         let link_left = (rect.left() + 84.0).min(target.right() - link_size - 3.0);
-        let title_right = if compact_link {
+        let mut title_right = if compact_link {
             link_left
         } else {
             target.right()
         };
+        if self
+            .takes
+            .disclosure(ui, session, track, target, rect.top() + title_y)
+        {
+            title_right -= takes::DISCLOSURE_WIDTH;
+        }
         let indent = (outline.depth(track).min(5) as f32 * 9.0)
             .min((title_right - rect.left() - title_x - 25.0).max(0.0));
         title(
@@ -2175,7 +2219,7 @@ impl Arrangement {
                     clip: Some(index),
                 });
                 self.time_range = None;
-                if response.clicked() {
+                if response.clicked() && !shaping {
                     input.selection_detail = Some(SelectionDetail::from_click(&response));
                 }
             }
@@ -2204,14 +2248,18 @@ impl Arrangement {
                 None
             }
         };
-        let response = if adsr_edit.as_ref().is_some_and(|edit| edit.hovered()) {
-            response.on_hover_cursor(egui::CursorIcon::Grab)
+        let response = if let Some(cursor) = adsr_edit.as_ref().and_then(|edit| edit.cursor()) {
+            response.on_hover_cursor(cursor)
         } else if response.hover_pos().is_some_and(|p| edge_at(p.x).is_some()) {
             response.on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
         } else {
             response.on_hover_cursor(egui::CursorIcon::Grab)
         };
-        let response = response.on_hover_text(&clip.title);
+        let response = if shaping {
+            response
+        } else {
+            response.on_hover_text(&clip.title)
+        };
         if response.has_focus() {
             if let Some(action) = ui.input_mut(clipboard_shortcut) {
                 self.apply_clipboard(session, song, self.playhead, action, commands);
@@ -2253,6 +2301,16 @@ impl Arrangement {
                     targets = song.track(track.id).map_or_else(Vec::new, |track| {
                         linked_targets(session, song, track, index, self.picked_alone)
                     });
+                }
+                if self.time_range.is_none() {
+                    let fades = clip_fades::commands(session, song, &targets);
+                    if ui
+                        .add_enabled(!fades.is_empty(), Button::new("Fade at splits"))
+                        .clicked()
+                    {
+                        commands.extend(fades);
+                        ui.close();
+                    }
                 }
                 let label = if reverse { "Un-reverse" } else { "Reverse" };
                 if ui.button(label).clicked() {
@@ -2444,7 +2502,7 @@ impl Arrangement {
             let preview = |row: usize, start: f64, end: f64| {
                 let left = scale.x(start);
                 let right = scale.x(end).max(left + 1.0);
-                clip_rect(left, right, rows_top + rows.top(row), rows.height(row))
+                clip_rect(left, right, rows_top + rows.top(row), rows.clip_height(row))
             };
             let scope = self.selected_scope(session, song);
             let linked = scope.len() > 1;
@@ -2685,12 +2743,14 @@ impl Arrangement {
                 {
                     edit.preview = preview;
                 }
-                audio_view::waveform(
+                let volume =
+                    audio_tools::read_points(authored, ndms_session::ClipEnvelopeLane::Volume);
+                audio_view::waveform_with_envelope(
                     &painter.with_clip_rect(inner),
                     waveform_area,
                     waveform,
-                    waveform_style(),
-                    detail,
+                    (waveform_style(), detail),
+                    edit.preview != ndms_session::ClipAdsr::default() || !volume.is_empty(),
                     |x| {
                         let beat = scale.beat(x);
                         if let (Some(mapping), Some([low, high])) = (&warp, trim) {
@@ -2714,10 +2774,18 @@ impl Arrangement {
                     },
                     |x| {
                         let beat = scale.beat(x) - clip.start;
-                        *gain as f32 * audio_view::gain_at(edit.preview, beat, adsr_frame.length)
+                        *gain as f32
+                            * audio_view::gain_at(edit.preview, beat, adsr_frame.length)
+                            * audio_tools::volume_at(&volume, beat)
                     },
                 );
-                adsr_frame.paint(&painter, &edit, selected || response.hovered(), detail);
+                adsr_frame.paint(
+                    &painter,
+                    &edit,
+                    selected || response.hovered(),
+                    detail,
+                    song.tempo.bpm_at(self.playhead),
+                );
             }
         }
     }

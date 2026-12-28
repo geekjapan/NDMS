@@ -46,6 +46,7 @@ pub(crate) struct Sizes {
     pub(super) browser: Option<f32>,
     pub(super) mixer: Option<f32>,
     pub(super) clip: Option<f32>,
+    pub(super) scripts_split: Option<f32>,
 }
 
 #[derive(Clone, Copy)]

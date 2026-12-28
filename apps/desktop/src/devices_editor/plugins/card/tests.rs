@@ -212,6 +212,14 @@ fn hosted_card_pages_and_filters_the_same_editor_with_its_window_closed() {
         commands.try_recv(),
         Ok(HostCommand::SetParameter { id: 3, value: 0.75 })
     ));
+    let focus = inspector.focus.take().unwrap();
+    assert_eq!(focus.stamp, session.stamp());
+    assert_eq!(focus.track, track);
+    assert_eq!(focus.device, device);
+    assert_eq!(focus.plugin, APPROVED);
+    assert_eq!(focus.parameter, 3);
+    assert_eq!(focus.name, "Band 3");
+    assert_eq!(focus.normalized, 0.75);
     events
         .send(HostEvent::Parameters(vec![(
             3,

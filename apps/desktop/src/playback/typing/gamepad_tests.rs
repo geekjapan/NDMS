@@ -22,10 +22,8 @@ fn gamepad_scale_plays_only_armed_tracks_and_overflow_releases_only_the_gamepad_
     let route = || {
         Some(gamepad::Route {
             project: graph,
-            live: Some(gamepad::LiveRoute {
-                graph,
-                tracks: vec![1],
-            }),
+            live: Some(graph),
+            tracks: vec![1],
             take: None,
         })
     };
@@ -72,4 +70,119 @@ fn gamepad_scale_plays_only_armed_tracks_and_overflow_releases_only_the_gamepad_
     typing.key(Some(&mut control), LOCAL, 0, false).unwrap();
     audio.process(&mut frames);
     assert_eq!(control.pressed_pitches(graph, 1), 0);
+}
+
+#[test]
+fn gamepad_recorded_hold_survives_a_graph_rebuild_but_not_a_new_take() {
+    use std::path::Path;
+
+    use ndms_engine::Renderer;
+    use ndms_midi::MidiEventKind;
+    use ndms_realtime::{AudioEndpoint, Control, GraphStamp};
+
+    let (mut typing, session, mut control, mut audio) = setup();
+    let initial = stamp(&session);
+    let next = GraphStamp {
+        revision: initial.revision + 1,
+        ..initial
+    };
+    let mut pad = Gamepad::default();
+    let mut octave = 0;
+    let take = (Path::new("first-journal"), 10);
+    let rebuilding = (next, None, take);
+    let rebuilt = (next, Some(next), take);
+    let changed_take = (next, Some(next), (Path::new("second-journal"), 60));
+    let mut drive = |control: &mut Control,
+                     audio: &mut AudioEndpoint,
+                     (project, live, (journal, start)): (_, _, (&Path, u64)),
+                     at,
+                     buttons: &[usize]| {
+        pad.sample(
+            &[sample(1, std::array::from_fn(|i| buttons.contains(&i)))],
+            at,
+        );
+        let mut output = gamepad::Output {
+            control: Some(control),
+            take: Some((journal, start)),
+            notes: Vec::new(),
+            error: None,
+        };
+        let route = Some(gamepad::Route {
+            project,
+            live,
+            tracks: vec![1],
+            take: Some((journal.to_owned(), start)),
+        });
+        let poll = pad.poll();
+        let active = typing.gamepad_bind(&mut output, route, false, &poll, at + 1);
+        typing.gamepad_events(
+            &mut output,
+            active,
+            &mut octave,
+            poll,
+            Default::default(),
+            at + 1,
+        );
+        assert!(output.error.is_none());
+        audio.process(&mut [[0.; 2]; 128]);
+        output
+            .notes
+            .into_iter()
+            .map(|(at, kind)| match kind {
+                MidiEventKind::NoteOn { pitch, .. } => (at, pitch, true),
+                MidiEventKind::NoteOff { pitch, .. } => (at, pitch, false),
+                _ => panic!("expected a gamepad note"),
+            })
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        drive(
+            &mut control,
+            &mut audio,
+            (initial, Some(initial), take),
+            20,
+            &[0, 1]
+        ),
+        [(20, 60, true), (20, 62, true)]
+    );
+    assert_eq!(control.pressed_pitches(initial, 1), (1 << 60) | (1 << 62));
+
+    // Only the physical release is recorded while the new graph is being prepared.
+    assert_eq!(
+        drive(&mut control, &mut audio, rebuilding, 30, &[0]),
+        [(30, 62, false)]
+    );
+    assert_eq!(control.pressed_pitches(initial, 1), 0);
+
+    control
+        .publish_session_gates(next, Renderer::prepare(session.document(), 48_000).unwrap())
+        .unwrap();
+    audio.process(&mut [[0.; 2]; 128]);
+    assert!(drive(&mut control, &mut audio, rebuilt, 35, &[0]).is_empty());
+    assert_eq!(control.pressed_pitches(next, 1), 1 << 60);
+
+    assert_eq!(
+        drive(&mut control, &mut audio, rebuilt, 40, &[]),
+        [(40, 60, false)]
+    );
+    assert_eq!(control.pressed_pitches(next, 1), 0);
+
+    assert_eq!(
+        drive(&mut control, &mut audio, rebuilt, 50, &[1]),
+        [(50, 62, true)]
+    );
+    assert!(drive(&mut control, &mut audio, changed_take, 61, &[1]).is_empty());
+    assert_eq!(control.pressed_pitches(next, 1), 0);
+
+    assert!(drive(&mut control, &mut audio, changed_take, 70, &[]).is_empty());
+    assert_eq!(
+        drive(&mut control, &mut audio, changed_take, 80, &[1]),
+        [(80, 62, true)]
+    );
+    assert_eq!(
+        drive(&mut control, &mut audio, changed_take, 90, &[]),
+        [(90, 62, false)]
+    );
+    assert_eq!(control.pressed_pitches(next, 1), 0);
 }

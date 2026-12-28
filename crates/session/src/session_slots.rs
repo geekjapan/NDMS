@@ -140,6 +140,35 @@ pub(crate) fn add_prepared_audio(
     Ok(())
 }
 
+pub(crate) fn insert_imported_audio(
+    edit: &mut Candidate<'_>,
+    track: TrackId,
+    scene: usize,
+    beat: f64,
+    mut clip: Value,
+    name: Option<&str>,
+    (frames, sample_rate): (u64, u32),
+) -> Result<(), SessionError> {
+    let slot = Slot::resolve(edit, track, scene)?;
+    slot.require_kind(ClipKind::Audio)?;
+    slot.vacant(edit)?;
+    let tempo = TempoMap::from_manifest(&edit.manifest)
+        .map_err(|_| SessionError::InvalidEdit("invalid Session import tempo"))?;
+    clip["lengthFrames"] = json!(frames);
+    let length = audio_duration(&clip, frames, sample_rate)?.beats(tempo.bpm_at(beat));
+    validate_number(
+        length,
+        f64::MIN_POSITIVE,
+        MAX_BEAT,
+        "invalid Session audio file length",
+    )?;
+    let mut row = json!({"lengthBeats": length, "audio": clip});
+    if let Some(name) = name {
+        row["name"] = json!(name);
+    }
+    slot.insert(edit, row)
+}
+
 pub(crate) fn import_midi(
     edit: &mut Candidate<'_>,
     track: TrackId,

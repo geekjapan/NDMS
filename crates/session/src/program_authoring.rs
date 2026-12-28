@@ -179,6 +179,7 @@ fn set_device_source(
         ));
     }
 
+    device_patch::faceplate::validate(source, &program.parameters)?;
     let slots = complete_slots(prior, &program.parameters);
     let mut stored = source.to_owned();
     if !slots.is_empty() {

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+// Theme cards and actions follow Nota DAW at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors.
 
 use std::path::{Path, PathBuf};
 
@@ -13,6 +15,7 @@ pub(super) struct Editor {
     error: Option<&'static str>,
     themes: Option<(PathBuf, theme::user::UserThemes)>,
     refreshed: bool,
+    theme_status: Option<String>,
 }
 
 impl Editor {
@@ -106,41 +109,7 @@ impl Editor {
                 ui.selectable_value(&mut appearance.color_mode, mode, tr(label));
             }
         });
-        for (mode, palettes) in [
-            (ColorMode::Dark, Palette::DARK),
-            (ColorMode::Light, Palette::LIGHT),
-        ] {
-            ui.horizontal_wrapped(|ui| {
-                for palette in palettes {
-                    let pick = if palette.is_light() {
-                        appearance.light
-                    } else {
-                        appearance.dark.unwrap_or(Palette::StudioDark)
-                    };
-                    let user_theme = if palette.is_light() {
-                        &mut draft.user_light_theme
-                    } else {
-                        &mut draft.user_dark_theme
-                    };
-                    let selected = pick == palette
-                        && user_theme.is_none()
-                        && (appearance.color_mode == ColorMode::System
-                            || appearance.color_mode == mode);
-                    if palette_card(ui, palette, draft.classic, selected).clicked() {
-                        *user_theme = None;
-                        if palette.is_light() {
-                            appearance.light = palette;
-                        } else {
-                            appearance.dark = Some(palette);
-                        }
-                        if appearance.color_mode != ColorMode::System {
-                            appearance.color_mode = mode;
-                        }
-                    }
-                }
-            });
-        }
-        self.user_themes(ui, draft);
+        self.theme_cards(ui, draft);
         let appearance = &mut draft.appearance;
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Accent"));
@@ -177,44 +146,170 @@ impl Editor {
         });
     }
 
-    fn user_themes(&mut self, ui: &mut egui::Ui, draft: &mut Preferences) {
+    fn theme_cards(&mut self, ui: &mut egui::Ui, draft: &mut Preferences) {
+        let lang = draft.language;
+        let tr = |s| lang.text(s);
+        let mut copy = None;
+        let appearance = draft.appearance;
+        let can_duplicate = self.themes.is_some();
+        let catalog = self.catalog();
+        for (mode, palettes) in [
+            (ColorMode::Dark, Palette::DARK),
+            (ColorMode::Light, Palette::LIGHT),
+        ] {
+            let light = mode == ColorMode::Light;
+            let active =
+                appearance.color_mode == mode || appearance.color_mode == ColorMode::System;
+            let slot = if light {
+                &mut draft.user_light_theme
+            } else {
+                &mut draft.user_dark_theme
+            };
+            ui.horizontal_wrapped(|ui| {
+                for palette in palettes {
+                    let pick = if light {
+                        appearance.light
+                    } else {
+                        appearance.dark.unwrap_or(Palette::StudioDark)
+                    };
+                    let data = palette.data(draft.classic);
+                    let sample = theme::CardPreview::new(data, appearance, draft.classic);
+                    let card = theme_card(
+                        ui,
+                        palette.label(),
+                        sample,
+                        active && pick == palette && slot.is_none(),
+                        None,
+                    );
+                    if card.clicked() {
+                        *slot = None;
+                        if light {
+                            draft.appearance.light = palette;
+                        } else {
+                            draft.appearance.dark = Some(palette);
+                        }
+                        if appearance.color_mode != ColorMode::System {
+                            draft.appearance.color_mode = mode;
+                        }
+                    }
+                    if can_duplicate && duplicate_menu(&card, lang) {
+                        copy = Some((mode, data));
+                    }
+                }
+                for user in catalog
+                    .into_iter()
+                    .flat_map(|catalog| &catalog.choices)
+                    .filter(|user| theme::user::is_light(user) == light)
+                {
+                    let data = user.data();
+                    let name = theme::user::label(data["name"].as_str().unwrap_or(user.id()));
+                    let sample = theme::CardPreview::new(data, appearance, draft.classic);
+                    let warnings = user.validation()["warnings"]
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
+                    let caption = if warnings.is_empty() {
+                        tr("User theme").to_owned()
+                    } else {
+                        let word = if warnings.len() == 1 {
+                            tr("warning")
+                        } else {
+                            tr("warnings")
+                        };
+                        format!("{} · {} {word}", tr("User theme"), warnings.len())
+                    };
+                    let selected = active && slot.as_deref() == Some(user.id());
+                    let card = ui
+                        .push_id(user.id(), |ui| {
+                            theme_card(ui, &name, sample, selected, Some(&caption))
+                        })
+                        .inner;
+                    if !warnings.is_empty() {
+                        let mut tip: Vec<_> = warnings
+                            .iter()
+                            .take(5)
+                            .filter_map(|warning| warning["message"].as_str())
+                            .collect();
+                        let more = format!("+{}", warnings.len().saturating_sub(5));
+                        if warnings.len() > 5 {
+                            tip.push(&more);
+                        }
+                        card.clone().on_hover_text(tip.join("\n"));
+                    }
+                    if card.clicked() {
+                        *slot = Some(user.id().to_owned());
+                        if appearance.color_mode != ColorMode::System {
+                            draft.appearance.color_mode = mode;
+                        }
+                    }
+                    if duplicate_menu(&card, lang) {
+                        copy = Some((mode, data));
+                    }
+                }
+            });
+        }
+        let copy = copy.map(|(mode, data)| (mode, data.clone()));
         let Some((path, catalog)) = &mut self.themes else {
             return;
         };
-        let tr = |s| draft.language.text(s);
-        ui.horizontal(|ui| {
-            ui.label(tr("User themes"));
+        if let Some((mode, data)) = copy {
+            let source_name = data["name"].as_str().expect("validated theme name");
+            let name = if lang == Language::English {
+                format!("{source_name} copy")
+            } else {
+                format!("{source_name} のコピー")
+            };
+            match theme::user::duplicate(path, data, &name) {
+                Ok(id) => {
+                    *catalog = theme::user::UserThemes::scan(path);
+                    self.refreshed = true;
+                    self.theme_status = None;
+                    let light = mode == ColorMode::Light;
+                    if catalog.find(&id, light).is_some() {
+                        let slot = if light {
+                            &mut draft.user_light_theme
+                        } else {
+                            &mut draft.user_dark_theme
+                        };
+                        *slot = Some(id);
+                        if appearance.color_mode != ColorMode::System {
+                            draft.appearance.color_mode = mode;
+                        }
+                    } else {
+                        self.theme_status =
+                            Some(tr("The theme copy was saved but could not be loaded").to_owned());
+                    }
+                }
+                Err(error) => {
+                    self.theme_status =
+                        Some(format!("{} ({error})", tr("Could not duplicate theme")))
+                }
+            }
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(tr("Open themes folder")).clicked() {
+                self.theme_status = theme::user::open_folder(path, |mut command| {
+                    let mut child = command.spawn()?;
+                    std::thread::spawn(move || child.wait());
+                    Ok(())
+                })
+                .err()
+                .map(|error| format!("{} ({error})", tr("Could not open themes folder")));
+            }
             if ui.button(tr("Reload themes")).clicked() {
                 *catalog = theme::user::UserThemes::scan(path);
                 self.refreshed = true;
+                self.theme_status = None;
             }
         });
-        ui.small(tr(
-            "Theme files go in the Themes folder in NDMS’s data directory.",
-        ));
-        ui.horizontal_wrapped(|ui| {
-            for theme in &catalog.choices {
-                let (mode, slot) = if theme::user::is_light(theme) {
-                    (ColorMode::Light, &mut draft.user_light_theme)
-                } else {
-                    (ColorMode::Dark, &mut draft.user_dark_theme)
-                };
-                let active_mode = draft.appearance.color_mode;
-                let selected = slot.as_deref() == Some(theme.id())
-                    && (active_mode == mode || active_mode == ColorMode::System);
-                let name = theme::user::label(theme.data()["name"].as_str().unwrap_or(theme.id()));
-                if ui
-                    .push_id(theme.id(), |ui| ui.selectable_label(selected, name))
-                    .inner
-                    .clicked()
-                {
-                    *slot = Some(theme.id().to_owned());
-                    if active_mode != ColorMode::System {
-                        draft.appearance.color_mode = mode;
-                    }
-                }
-            }
-        });
+        if let Some(status) = &self.theme_status {
+            ui.colored_label(theme::color(theme::WARNING), status);
+        } else {
+            ui.small(tr(
+                "Theme files go in the Themes folder in NDMS’s data directory.",
+            ));
+        }
         for (mode, light, id) in [
             (ColorMode::Dark, false, draft.user_dark_theme.as_deref()),
             (ColorMode::Light, true, draft.user_light_theme.as_deref()),
@@ -296,65 +391,109 @@ fn parse_hex(text: &str) -> Option<[u8; 3]> {
     }
 }
 
-fn palette_card(
+fn duplicate_menu(card: &egui::Response, lang: Language) -> bool {
+    use egui::SetOpenCommand;
+
+    card.ctx.accesskit_node_builder(card.id, |node| {
+        node.set_has_popup(egui::accesskit::HasPopup::Menu)
+    });
+    let keyboard = card.has_focus()
+        && card
+            .ctx
+            .input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10));
+    let command = if card.secondary_clicked() || keyboard {
+        Some(SetOpenCommand::Bool(true))
+    } else if card.clicked() {
+        Some(SetOpenCommand::Bool(false))
+    } else {
+        None
+    };
+    let mut copy = false;
+    egui::Popup::menu(card).open_memory(command).show(|ui| {
+        let button = ui.button(lang.text("Duplicate"));
+        if keyboard {
+            button.request_focus();
+        }
+        if button.clicked() {
+            copy = true;
+            ui.close();
+        }
+    });
+    copy
+}
+
+fn theme_card(
     ui: &mut egui::Ui,
-    palette: Palette,
-    classic: bool,
+    name: &str,
+    sample: theme::CardPreview,
     selected: bool,
+    caption: Option<&str>,
 ) -> egui::Response {
-    let response =
-        ui.add(egui::Button::selectable(selected, palette.label()).min_size(vec2(142., 58.)));
+    let width = ui.max_rect().width().min(142.);
+    let height = if caption.is_some() { 75. } else { 60. };
+    let response = ui.add(egui::Button::selectable(selected, "").min_size(vec2(width, height)));
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
             response.enabled(),
             selected,
-            palette.label(),
+            name,
         )
     });
-    let [base, canvas, panel, ink, accent, first, second] = palette.sample(classic);
     let art = response.rect.shrink(4.);
-    let preview = Rect::from_min_max(art.min, pos2(art.right(), art.bottom() - 16.));
-    let painter = ui.painter();
-    painter.rect_filled(art, 3., base);
-    let sidebar = preview.left() + preview.width() * 0.21;
-    painter.rect_filled(
-        Rect::from_min_max(pos2(sidebar, preview.top() + 7.), preview.max),
-        0.,
-        canvas,
-    );
-    painter.rect_filled(
-        Rect::from_min_max(preview.min, pos2(sidebar, preview.bottom())),
-        0.,
-        panel,
-    );
-    let start = sidebar + 8.;
-    let top = preview.top() + 9.;
-    painter.rect_filled(
-        Rect::from_min_size(pos2(start, top), vec2(42., 7.)),
-        2.,
-        first,
-    );
-    painter.rect_filled(
-        Rect::from_min_size(pos2(start + 35., top + 9.), vec2(33., 7.)),
-        2.,
-        second,
-    );
-    painter.vline(start + 21., preview.y_range(), Stroke::new(1., accent));
-    painter.text(
-        pos2(art.center().x, art.bottom() - 7.),
-        egui::Align2::CENTER_CENTER,
-        palette.label(),
-        theme::readable(11.),
-        ink,
-    );
+    let painter = ui.painter().with_clip_rect(art);
+    let width = art.width();
+    let at = |x: f32, y: f32, w: f32, h: f32| {
+        Rect::from_min_size(art.min + vec2(x * width, y), vec2(w * width, h))
+    };
+    painter.rect_filled(art, 3., sample.background);
+    painter.rect_filled(at(0., 4., 1., 8.), 0., sample.panel);
+    for (x, fill) in [
+        (0.03, sample.accent),
+        (0.13, sample.control),
+        (0.23, sample.control),
+    ] {
+        painter.rect_filled(at(x, 5., 0.08, 5.), sample.field_radius, fill);
+    }
+    painter.rect_filled(at(0., 13., 0.22, 20.), 0., sample.panel);
+    painter.rect_filled(at(0.23, 13., 0.77, 20.), 0., sample.canvas);
+    for (row, color) in sample.tracks.into_iter().enumerate() {
+        let y = 14. + row as f32 * 5.;
+        let x = [0.30, 0.42, 0.28, 0.59][row];
+        painter.rect_filled(at(0.03, y + 1., 0.12, 1.), 0., sample.muted);
+        painter.rect_filled(at(x, y, 0.25, 4.), sample.field_radius, color);
+    }
+    painter.rect_filled(at(0.54, 13., 0.008, 20.), 0., sample.accent);
+    painter.rect_filled(at(0., 34., 1., 6.), 0., sample.panel);
+    for x in [0.03, 0.51] {
+        painter.rect_filled(at(x, 35., 0.46, 4.), sample.field_radius, sample.card);
+    }
+    let text = |label: &str, height, size| {
+        let galley = egui::WidgetText::from(egui::RichText::new(label).font(theme::readable(size)))
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Truncate),
+                art.width() - 4.,
+                egui::TextStyle::Body,
+            );
+        let origin = pos2(art.center().x, art.min.y + height) - galley.size() / 2.;
+        painter.galley(origin, galley, sample.text);
+    };
+    text(name, 45., 11.);
+
+    if let Some(caption) = caption {
+        response
+            .ctx
+            .accesskit_node_builder(response.id, |node| node.set_description(caption));
+        text(caption, 59., 10.);
+    }
     if selected || response.has_focus() {
         let color = if response.has_focus() {
             theme::color(theme::AMBER)
         } else {
             ui.visuals().selection.stroke.color
         };
-        painter.rect_stroke(
+        ui.painter().rect_stroke(
             response.rect,
             4.,
             Stroke::new(1., color),

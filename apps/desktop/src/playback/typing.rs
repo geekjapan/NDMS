@@ -196,8 +196,11 @@ impl Typing {
     }
 
     fn pitch_held(&self, pitch: u8) -> bool {
+        self.keyboard_pitch_held(pitch) || self.gamepads.held.values().any(|&p| p == pitch)
+    }
+
+    fn keyboard_pitch_held(&self, pitch: u8) -> bool {
         self.holds.iter().flatten().any(|&p| p == Some(pitch))
-            || self.gamepads.held.values().any(|&p| p == pitch)
     }
 
     fn shift_velocity(&mut self, delta: i8) {
@@ -356,18 +359,34 @@ impl Desktop {
                 if let Some(preview) = w.editor.automation_preview(w.session.stamp()) {
                     return super::piano_preview::Request::automation(&w.session, preview);
                 }
+                if let Some((clip, edit, command)) =
+                    w.editor.clip_envelope_preview(w.session.stamp())
+                {
+                    return super::piano_preview::Request::clip(&w.session, clip, edit, command);
+                }
                 let (edit, commands) = w.editor.piano_preview(w.session.stamp())?;
                 Some(super::piano_preview::Request::piano(
                     &w.session, edit, commands,
                 ))
             });
-        let poll = self.playback.typing.gamepads.poll(ctx, gamepad_enabled);
+        let inspect_gamepads = !self.exit_approved && self.settings.showing_gamepads();
+        let poll = self
+            .playback
+            .typing
+            .gamepads
+            .poll(ctx, gamepad_enabled, inspect_gamepads);
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        let controller_slot = self.controller_recording_slot();
+        let controller_slots = self.controller_recording_slots();
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        let (mapped, commands, launches) = self.midi_monitor.map_gamepads(
+        let inactive_poll = ndms_io::gamepad::Poll::default();
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        let (mapped, commands, launches, tools) = self.midi_monitor.map_gamepads(
             ctx,
-            &poll,
+            if gamepad_enabled {
+                &poll
+            } else {
+                &inactive_poll
+            },
             self.workspace.as_ref().map(|w| &w.session),
             self.workspace
                 .as_ref()
@@ -375,7 +394,7 @@ impl Desktop {
             (
                 available && !self.recording.busy(),
                 gamepad_mapping_available,
-                controller_slot,
+                controller_slots.as_slice(),
             ),
             &mut self.device_editor,
         );
@@ -387,14 +406,9 @@ impl Desktop {
             .filter(|_| gamepad_available)
             .map(|w| gamepad::Route {
                 project: stamp(&w.session),
-                live: self
-                    .playback
-                    .gamepad_graph(&w.session)
-                    .map(|graph| gamepad::LiveRoute {
-                        graph,
-                        tracks: armed_tracks(&w.session).collect(),
-                    }),
-                take: take.as_ref().map(|(path, _)| path.clone()),
+                live: self.playback.gamepad_graph(&w.session),
+                tracks: armed_tracks(&w.session).collect(),
+                take: take.clone(),
             });
         let typing = &mut self.playback.typing;
         let mut control = self.playback.output.as_mut().map(|output| output.control());
@@ -502,6 +516,11 @@ impl Desktop {
                 self.playback
                     .continue_gamepad_route(previous, stamp(&workspace.session));
             }
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        if let Some(workspace) = &self.workspace {
+            self.scripts
+                .queue_midi_tools(&workspace.session, ctx, tools);
         }
         if previous != self.playback.keyboard_pitches() {
             ctx.request_repaint();

@@ -573,3 +573,6 @@ fn f0120_follow_uses_tempo_axis_with_a_narrow_viewport() {
     ui.app.playback.playing = true;
     assert_playhead_at(&ui.frame(vec![]), 0.5);
 }
+
+#[path = "take_lane_tests.rs"]
+mod take_lane_tests;

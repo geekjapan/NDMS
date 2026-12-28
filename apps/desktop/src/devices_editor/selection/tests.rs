@@ -516,7 +516,10 @@ fn mixer_reveal_follows_the_new_chain_and_tracks_instrument_bypass() {
     let effect = session.device_id(b, DeviceKind::Audio, 0).unwrap();
     let mut ui = Inspector::new();
     ui.frame(&session, a, None);
-    assert!(ui.editor.reveal_from_mixer(&session, b, Some(effect)));
+    assert!(
+        ui.editor
+            .reveal_from_mixer(&session, b, Some(effect), false)
+    );
     let (shapes, _) = ui.frame(&session, b, None);
     assert!(ui.editor.is_selected(effect));
     text_position(&shapes, "Move down");

@@ -96,7 +96,7 @@ pub(super) struct Routing<'a> {
     pub mappings: &'a [(LaunchTarget, LaunchMapping)],
     pub stamp: Stamp,
     pub editing: bool,
-    pub recording: Option<LaunchTarget>,
+    pub recording: &'a [LaunchTarget],
 }
 
 pub(super) struct Holds<K> {
@@ -181,7 +181,7 @@ impl<K: Copy + Eq> Holds<K> {
             if captured
                 || before == pressed
                 || pressed == mapping.invert
-                || (!routing.editing && routing.recording != Some(target))
+                || (!routing.editing && !routing.recording.contains(&target))
             {
                 continue;
             }
@@ -235,12 +235,14 @@ impl crate::Desktop {
             && self.after_export.is_none()
     }
 
-    pub(crate) fn controller_recording_slot(&self) -> Option<LaunchTarget> {
-        let (track, scene, _) = self
-            .recording
-            .slot_indicator()
-            .filter(|_| self.controller_launch_available())?;
-        Some(LaunchTarget::Slot { track, scene })
+    pub(crate) fn controller_recording_slots(&self) -> Vec<LaunchTarget> {
+        if !self.controller_launch_available() {
+            return Vec::new();
+        }
+        self.recording
+            .slot_indicators()
+            .map(|(track, scene, _)| LaunchTarget::Slot { track, scene })
+            .collect()
     }
 
     pub(crate) fn sync_mapped_session_sources(&mut self) {
@@ -267,7 +269,11 @@ impl crate::Desktop {
         {
             return;
         }
-        let active_take = self.controller_recording_slot();
+        let active_take = self
+            .recording
+            .slot_indicators()
+            .map(|(track, scene, _)| LaunchTarget::Slot { track, scene })
+            .find(|target| *target == edge.target);
         use crate::{Action, studio::StudioPlayback::*};
         match launch_action(session, edge, self.recording.busy(), active_take) {
             Some(Action::Studio(ReleaseSlot { track, scene }))
@@ -335,7 +341,7 @@ fn launch_action(
                     .then_some(Action::Studio(StudioPlayback::ReleaseSlot { track, scene }));
             };
             if active_take == Some(edge.target) {
-                return Some(Action::Recording(RecordingAction::Stop));
+                return Some(Action::Recording(RecordingAction::StopSlot(track)));
             }
             if recording {
                 return None;
@@ -401,13 +407,13 @@ mod tests {
         recording: Option<LaunchTarget>,
     ) -> (Vec<Command>, Vec<Edge>) {
         controller.test.as_mut().unwrap().queued.extend(packets);
-        let (commands, _, launches) = controller.poll_with_hosted(
+        let (commands, _, launches, _) = controller.poll_with_hosted(
             context,
             (Some(session), None),
             enabled,
             (None, None),
             &mut |_, _, _, _| {},
-            Some(recording),
+            Some(recording.as_slice()),
         );
         (commands, launches)
     }
@@ -750,12 +756,12 @@ mod tests {
                     .collect();
                 time += 1_000_000;
                 gamepad.sample(&pads, time);
-                let (_, commands, launches) = app.midi_monitor.map_gamepads(
+                let (_, commands, launches, _) = app.midi_monitor.map_gamepads(
                     &ctx,
                     &gamepad.poll(),
                     app.workspace.as_ref().map(|ws| &ws.session),
                     None,
-                    (true, receiving, None),
+                    (true, receiving, &[]),
                     &mut app.device_editor,
                 );
                 assert!(commands.is_empty());
@@ -903,7 +909,7 @@ mod tests {
                     editing,
                     receiving: true,
                 },
-                recording,
+                recording.as_slice(),
             );
             let launches = std::mem::take(&mut edits.launches);
             (edits.commands(), launches)
@@ -991,7 +997,7 @@ mod tests {
         assert_eq!(edges[0].target, target);
         assert!(matches!(
             launch_action(&session, edges[0], true, Some(target)),
-            Some(Action::Recording(RecordingAction::Stop))
+            Some(Action::Recording(RecordingAction::StopSlot(target))) if target == track
         ));
         assert!(
             launch_action(

@@ -129,6 +129,29 @@ impl ProjectSession {
         )
     }
 
+    /// Continue a controller gesture only while its previous edit is still current.
+    pub fn commit_controller_preview(
+        &mut self,
+        preview: EditPreview,
+        previous: Option<Stamp>,
+        tempo: bool,
+    ) -> Result<Stamp, SessionError> {
+        let before = self.stamp;
+        let continuing = previous == Some(before) && self.last_controller_edit == previous;
+        let records_history = preview.record_history
+            && !std::sync::Arc::ptr_eq(&preview.snapshot.document, &self.current.document);
+        let commit = |session: &mut Self| session.commit_preview_with_history(preview, continuing);
+        let stamp = if tempo {
+            self.apply_with_overrides(before, std::iter::once(ManualTarget::Tempo), commit)?
+        } else {
+            commit(self)?
+        };
+        if records_history {
+            self.last_controller_edit = Some(stamp);
+        }
+        Ok(stamp)
+    }
+
     /// Replace the master Tempo curve in one undo step and hand playback back to the lane.
     pub fn apply_recorded_tempo(
         &mut self,

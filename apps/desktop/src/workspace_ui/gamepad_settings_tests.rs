@@ -67,13 +67,24 @@ fn gamepad_preferences_apply_the_opt_in_and_monitor_hotplug_and_button_activity(
     app.settings.open();
     let settings = frame(&mut app, vec![]);
     let gamepads = click(&mut app, &settings, "Gamepads");
-    assert!(text_is_painted(
-        &gamepads,
-        "Apply to enable gamepad monitoring."
-    ));
+    assert!(text_is_painted(&gamepads, "Gamepad input is off."));
+    assert!(text_is_painted(&gamepads, "No gamepad connected."));
     assert!(!app.settings.current.gamepad_enabled);
 
-    let draft = click(&mut app, &gamepads, "Enable gamepad input");
+    app.playback
+        .sample_gamepads(&[sample(1, c"First controller", true)], 100);
+    frame(&mut app, vec![]);
+    let plugged_in = frame(&mut app, vec![]);
+    assert!(text_is_painted(&plugged_in, "First controller"));
+    assert!(!text_is_painted(&plugged_in, "C4"));
+    app.playback
+        .sample_gamepads(&[sample(2, c"Second controller", false)], 200);
+    frame(&mut app, vec![]);
+    let replaced = frame(&mut app, vec![]);
+    assert!(!text_is_painted(&replaced, "First controller"));
+    assert!(text_is_painted(&replaced, "Second controller"));
+
+    let draft = click(&mut app, &replaced, "Enable gamepad input");
     assert!(app.settings.preview().gamepad_enabled);
     assert!(!app.settings.current.gamepad_enabled);
     click(&mut app, &draft, "Cancel");
@@ -82,18 +93,30 @@ fn gamepad_preferences_apply_the_opt_in_and_monitor_hotplug_and_button_activity(
     app.settings.open();
     let gamepads = frame(&mut app, vec![]);
     let draft = click(&mut app, &gamepads, "Enable gamepad input");
+    // The edge arrives after the last disabled poll but before Apply.
+    app.playback
+        .sample_gamepads(&[sample(2, c"Second controller", true)], 300);
     click(&mut app, &draft, "Apply");
     assert!(app.settings.current.gamepad_enabled);
 
     app.settings.open();
-    let waiting = frame(&mut app, vec![]);
-    assert!(text_is_painted(&waiting, "No gamepad connected."));
+    let held_at_apply = frame(&mut app, vec![]);
+    assert!(text_is_painted(&held_at_apply, "Second controller"));
+    assert!(!text_is_painted(&held_at_apply, "C4"));
+    app.playback.sample_gamepads(
+        &[
+            sample(1, c"First controller", false),
+            sample(2, c"Second controller", false),
+        ],
+        400,
+    );
+    frame(&mut app, vec![]);
     app.playback.sample_gamepads(
         &[
             sample(1, c"First controller", true),
             sample(2, c"Second controller", false),
         ],
-        100,
+        500,
     );
     frame(&mut app, vec![]);
     let activity = frame(&mut app, vec![]);
@@ -103,7 +126,7 @@ fn gamepad_preferences_apply_the_opt_in_and_monitor_hotplug_and_button_activity(
     assert_eq!(app.playback.keyboard_pitches(), 0);
 
     app.playback
-        .sample_gamepads(&[sample(2, c"Second controller", false)], 200);
+        .sample_gamepads(&[sample(2, c"Second controller", false)], 600);
     frame(&mut app, vec![]);
     for _ in 0..32 {
         let remaining = frame(&mut app, vec![]);

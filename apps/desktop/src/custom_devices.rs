@@ -4,10 +4,13 @@ mod bundle;
 pub(crate) mod import;
 mod package;
 mod remembered;
+mod review_targets;
 mod source_share;
+pub(crate) use review_targets::{ReviewLocation, ReviewTarget};
 pub(crate) use source_share::ReviewedAudioSource;
 
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -29,6 +32,12 @@ pub(crate) struct Device {
     pub(crate) track: TrackId,
     pub(crate) id: DeviceId,
     pub(crate) stage: DeviceKind,
+}
+
+impl Hash for Device {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
 }
 
 pub(crate) enum Action {
@@ -118,6 +127,7 @@ impl Drop for Consent {
 pub(crate) struct Approvals {
     active: BTreeMap<DeviceId, Consent>,
     remembered: Remembered,
+    review_targets: Option<(Stamp, Vec<ReviewTarget>)>,
 }
 
 #[derive(Clone, Default)]
@@ -409,6 +419,29 @@ impl Approvals {
         Ok(telemetry)
     }
 
+    pub(crate) fn unapproved(&mut self, session: &ProjectSession) -> Vec<&ReviewTarget> {
+        let stamp = session.stamp();
+        if self
+            .review_targets
+            .as_ref()
+            .is_none_or(|(cached, _)| *cached != stamp)
+        {
+            self.review_targets = Some((stamp, review_targets::collect(session)));
+        }
+        self.review_targets
+            .iter()
+            .flat_map(|(_, targets)| targets)
+            .filter(|target| {
+                let ReviewLocation::Track(device) = target.location else {
+                    return true;
+                };
+                !self.active.get(&device.id).is_some_and(|grant| {
+                    grant.review.device == device && grant.source_stamp == stamp
+                })
+            })
+            .collect()
+    }
+
     pub(crate) fn plan(&self, session: &ProjectSession) -> Result<Plan, String> {
         self.prepare_plan(session)(session.document())
     }
@@ -544,7 +577,7 @@ impl Plan {
 }
 
 impl Review {
-    fn read(session: &ProjectSession, device: Device) -> Result<Arc<Self>, String> {
+    pub(crate) fn read(session: &ProjectSession, device: Device) -> Result<Arc<Self>, String> {
         let (_, row) = resolve(session, device).ok_or("This custom device was replaced.")?;
         let stored = bundle::read(session.document(), row)?;
         let expected = kind(device.stage, row).expect("resolved custom kind");

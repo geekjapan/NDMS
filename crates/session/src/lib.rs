@@ -77,9 +77,10 @@ pub use clip_edit::audio_warp_editable;
 pub use clipboard::ClipSnapshot;
 pub use command::SampleInstrumentKind;
 pub use command::{
-    AutomationPoint, AutomationTarget, BuiltinDeviceEdit, ClipAdsr, ClipKind, ClipLoop, ClipWarp,
-    ClipWarpMode, Command, DeviceKind, ExpressionDimension, HostedEffect, NoteLiltEdit,
-    RecordInput, SessionNote, TrackKind, TrackOutput, WarpMarker,
+    AutomationPoint, AutomationTarget, BuiltinDeviceEdit, ClipAdsr, ClipEnvelopeLane,
+    ClipEnvelopePoint, ClipKind, ClipLoop, ClipWarp, ClipWarpMode, Command, DeviceKind,
+    ExpressionDimension, HostedEffect, NoteLiltEdit, RecordInput, SessionNote, TrackKind,
+    TrackOutput, WarpMarker,
 };
 pub use device::rhythm::{
     RhythmEdit, RhythmFx, RhythmMacro, RhythmMacroDestination, RhythmMacroTarget, RhythmRow,
@@ -121,6 +122,19 @@ pub struct AudioImportOptions<'a> {
     pub name: Option<&'a str>,
     pub warp_bpm: Option<f64>,
     pub transpose: i8,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum AudioImportTarget {
+    Arrangement {
+        track: TrackId,
+        beat: f64,
+    },
+    Session {
+        track: TrackId,
+        scene: usize,
+        beat: f64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -188,6 +202,7 @@ pub struct ProjectSession {
     redo: Vec<History>,
     piano_folds: HashMap<TrackId, bool>,
     manual_automation: std::collections::HashSet<curves::overrides::ManualTarget>,
+    last_controller_edit: Option<Stamp>,
 }
 
 #[derive(Clone, Debug)]
@@ -366,6 +381,7 @@ impl ProjectSession {
             redo: Vec::new(),
             piano_folds: HashMap::new(),
             manual_automation: Default::default(),
+            last_controller_edit: None,
         }
     }
 
@@ -850,8 +866,35 @@ impl ProjectSession {
         wav_path: &Path,
         options: AudioImportOptions<'_>,
     ) -> Result<Stamp, SessionError> {
+        self.import_local_audio(
+            expected,
+            AudioImportTarget::Arrangement {
+                track,
+                beat: start_beat,
+            },
+            staging_root,
+            wav_path,
+            None,
+            options,
+        )
+    }
+
+    /// Author a desktop import using an exact grant for the staged WAV and optional display provenance.
+    pub fn import_local_audio(
+        &mut self,
+        expected: Stamp,
+        target: AudioImportTarget,
+        staging_root: &Path,
+        wav_path: &Path,
+        original_source: Option<&Path>,
+        options: AudioImportOptions<'_>,
+    ) -> Result<Stamp, SessionError> {
         self.check_stamp(expected)?;
-        edit::validate_position(start_beat)?;
+        let beat = match target {
+            AudioImportTarget::Arrangement { beat, .. }
+            | AudioImportTarget::Session { beat, .. } => beat,
+        };
+        edit::validate_position(beat)?;
         let AudioImportOptions {
             name,
             warp_bpm,
@@ -868,7 +911,6 @@ impl ProjectSession {
             edit::validate_name(name)?;
         }
         let preview = self.build_preview(expected, |candidate| {
-            let track = candidate.track_index(track)?;
             let approved = candidate.document.with_sample_file(staging_root, wav_path)?;
             let absolute = if wav_path.is_absolute() { wav_path.to_owned() } else { staging_root.join(wav_path) }.canonicalize()?;
             let (_, path) = approved.sample_files().find(|(_, file)| *file == absolute)
@@ -881,7 +923,23 @@ impl ProjectSession {
             }
             reader.validate_samples()?;
             candidate.document = std::borrow::Cow::Owned(approved);
-            let mut clip = serde_json::json!({"sample":sample,"startBeat":start_beat,"active":true,"lengthFrames":0,"sourceOffsetFrames":0,"gain":1});
+            let mut clip = serde_json::json!({"sample":sample,"lengthFrames":0,"sourceOffsetFrames":0,"gain":1});
+            if let Some(source) = original_source
+                .filter(|path| path.is_absolute() && !path.starts_with(staging_root) && *path != absolute)
+                .and_then(Path::to_str)
+            {
+                clip["source"] = serde_json::json!(source);
+            }
+            let track = match target {
+                AudioImportTarget::Arrangement { track, beat } => {
+                    clip["startBeat"] = serde_json::json!(beat);
+                    clip["active"] = serde_json::json!(true);
+                    candidate.track_index(track)?
+                }
+                AudioImportTarget::Session { track, scene, beat } => {
+                    return session_slots::insert_imported_audio(candidate, track, scene, beat, clip, name, (reader.len() as u64, reader.sample_rate()));
+                }
+            };
             if let Some(name) = name {
                 clip["name"] = serde_json::json!(name);
             }
@@ -944,6 +1002,14 @@ impl ProjectSession {
     }
 
     pub fn commit_preview(&mut self, preview: EditPreview) -> Result<Stamp, SessionError> {
+        self.commit_preview_with_history(preview, false)
+    }
+
+    fn commit_preview_with_history(
+        &mut self,
+        preview: EditPreview,
+        continuing: bool,
+    ) -> Result<Stamp, SessionError> {
         self.check_stamp(preview.stamp)?;
         for asset in &preview.prepared_samples {
             asset.check_backing()?;
@@ -957,7 +1023,7 @@ impl ProjectSession {
         }
         self.saved.consolidate(&self.current.document)?;
         let previous = std::mem::replace(&mut self.current, preview.snapshot);
-        if preview.record_history {
+        if preview.record_history && !continuing {
             self.undo.push_back(History::Snapshot(previous));
             if self.undo.len() > UNDO_LIMIT {
                 self.undo.pop_front();

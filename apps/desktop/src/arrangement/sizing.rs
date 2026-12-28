@@ -50,32 +50,53 @@ impl Columns {
     }
 }
 
-pub(super) struct Rows(Vec<f32>);
+pub(super) struct Rows {
+    edges: Vec<f32>,
+    clip_heights: Vec<f32>,
+}
 
 impl Rows {
-    pub(super) fn new(sizing: &Sizing, outline: &Outline, song: &Song) -> Self {
+    pub(super) fn new(
+        sizing: &Sizing,
+        outline: &Outline,
+        song: &Song,
+        extra_height: impl Fn(&Track) -> f32,
+    ) -> Self {
         let mut edges = Vec::with_capacity(outline.rows.len() + 1);
+        let mut clip_heights = Vec::with_capacity(outline.rows.len());
         edges.push(0.0);
         for &index in &outline.rows {
-            edges.push(edges.last().unwrap() + sizing.height(song.tracks[index].id));
+            let track = &song.tracks[index];
+            let height = sizing.height(track.id);
+            clip_heights.push(height);
+            edges.push(edges.last().unwrap() + height + extra_height(track));
         }
-        Self(edges)
+        Self {
+            edges,
+            clip_heights,
+        }
+    }
+
+    pub(super) fn clip_height(&self, row: usize) -> f32 {
+        self.clip_heights[row]
     }
 
     pub(super) fn top(&self, row: usize) -> f32 {
-        self.0[row]
+        self.edges[row]
     }
 
     pub(super) fn height(&self, row: usize) -> f32 {
-        self.0[row + 1] - self.0[row]
+        self.edges[row + 1] - self.edges[row]
     }
 
     pub(super) fn bottom(&self) -> f32 {
-        *self.0.last().unwrap()
+        *self.edges.last().unwrap()
     }
 
     pub(super) fn index_at(&self, y: f32) -> usize {
-        self.0.partition_point(|&edge| edge <= y).saturating_sub(1)
+        self.edges
+            .partition_point(|&edge| edge <= y)
+            .saturating_sub(1)
     }
 
     pub(super) fn show(
@@ -87,7 +108,7 @@ impl Rows {
         scroll.show_viewport(ui, |ui, viewport| {
             ui.set_height(self.bottom());
             let top = ui.max_rect().top();
-            let count = self.0.len() - 1;
+            let count = self.edges.len() - 1;
             let first = self.index_at(viewport.top()).min(count);
             let end = (self.index_at(viewport.bottom()) + 2).min(count);
             let visible = Rect::from_x_y_ranges(
@@ -105,6 +126,7 @@ impl Rows {
 
 pub(super) struct Sizing {
     header: f32,
+    master: f32,
     heights: BTreeMap<TrackId, f32>,
     gesture: Option<Resize>,
     pub(super) changed: bool,
@@ -115,6 +137,7 @@ impl Default for Sizing {
     fn default() -> Self {
         Self {
             header: HEADER,
+            master: ROW,
             heights: BTreeMap::new(),
             gesture: None,
             changed: false,
@@ -129,6 +152,10 @@ enum Resize {
         x: f32,
         direction: f32,
     },
+    Master {
+        start: f32,
+        y: f32,
+    },
     Rows {
         start: f32,
         y: f32,
@@ -142,6 +169,24 @@ impl Sizing {
         self.header
             .min((available - MIN_LANE).max(MIN_HEADER))
             .min((available - 1.0).max(0.0))
+    }
+
+    pub(super) fn master_height(&self, body_height: f32) -> f32 {
+        let cap = (body_height * 0.5)
+            .min(body_height - ROW)
+            .max(MIN_ROW)
+            .min(body_height.max(0.0));
+        self.master.min(cap)
+    }
+
+    fn set_master_height(&mut self, height: f32) -> bool {
+        let height = height.clamp(MIN_ROW, MAX_ROW);
+        if self.master == height {
+            return false;
+        }
+        self.master = height;
+        self.changed = true;
+        true
     }
 
     fn height(&self, track: TrackId) -> f32 {
@@ -186,7 +231,7 @@ impl Sizing {
             grip,
             "arrangement-header-width",
             "Arrangement header width",
-            true,
+            ResizeHandle::Column,
         );
         let changed = if reset(&response) {
             self.set_header(HEADER)
@@ -208,6 +253,34 @@ impl Sizing {
         };
         if changed {
             ui.ctx().request_repaint();
+        }
+    }
+
+    pub(super) fn master_handle(&mut self, ui: &Ui, header: Rect) {
+        if header.width() <= SEAM || header.height() <= SEAM {
+            return;
+        }
+        let mut grip = header.shrink2(vec2(SEAM / 2.0, 0.0));
+        grip.max.y = grip.min.y + SEAM;
+        let response = resize_handle(
+            ui,
+            grip,
+            "arrangement-master-height",
+            "Arrangement row height for Master",
+            ResizeHandle::Master,
+        );
+        let step = resize_key(ui, &response, egui::Key::ArrowDown, egui::Key::ArrowUp);
+        if reset(&response) || step.is_some() {
+            if self.set_master_height(step.map_or(ROW, |step| self.master + step)) {
+                ui.ctx().request_repaint();
+            }
+        } else if response.drag_started_by(egui::PointerButton::Primary)
+            && let Some(pos) = ui.input(|input| input.pointer.press_origin())
+        {
+            self.gesture = Some(Resize::Master {
+                start: header.height(),
+                y: pos.y,
+            });
         }
     }
 
@@ -248,6 +321,9 @@ impl Sizing {
                     x,
                     direction,
                 } => self.set_header(start + direction * (pos.x - x)),
+                Resize::Master { start, y } => {
+                    self.set_master_height(snap_height(start + y - pos.y))
+                }
                 Resize::Rows {
                     start,
                     y,
@@ -272,7 +348,7 @@ impl Arrangement {
     pub(crate) fn track_height_presets(
         &mut self,
         ui: &mut Ui,
-        track: TrackId,
+        track: Option<TrackId>,
         language: crate::settings::Language,
     ) {
         let (label, names) = match language {
@@ -284,7 +360,8 @@ impl Arrangement {
         ui.label(label);
         ui.horizontal_wrapped(|ui| {
             for (height, name) in ROW_PRESETS.into_iter().zip(names) {
-                let selected = (self.sizing.height(track) - height).abs() < 0.5;
+                let current = track.map_or(self.sizing.master, |id| self.sizing.height(id));
+                let selected = (current - height).abs() < 0.5;
                 let response = ui.selectable_label(selected, name);
                 response.widget_info(|| {
                     WidgetInfo::selected(
@@ -294,10 +371,14 @@ impl Arrangement {
                         name,
                     )
                 });
-                if crate::workspace_ui::project_focus(ui, response).clicked()
-                    && self.sizing.set_heights(&[track], height)
-                {
-                    ui.ctx().request_repaint();
+                if crate::workspace_ui::project_focus(ui, response).clicked() {
+                    let changed = match track {
+                        Some(id) => self.sizing.set_heights(&[id], height),
+                        None => self.sizing.set_master_height(height),
+                    };
+                    if changed {
+                        ui.ctx().request_repaint();
+                    }
                 }
             }
         });
@@ -339,7 +420,7 @@ impl Arrangement {
             grip,
             ("arrangement-row-height", track.id),
             &format!("Arrangement row height for {}", track.title),
-            false,
+            ResizeHandle::Track,
         );
         let step = resize_key(ui, &response, egui::Key::ArrowUp, egui::Key::ArrowDown);
         let reset = reset(&response);
@@ -392,19 +473,32 @@ fn snap_height(height: f32) -> f32 {
         .unwrap_or_else(|| height.round().clamp(MIN_ROW, MAX_ROW))
 }
 
+enum ResizeHandle {
+    Column,
+    Track,
+    Master,
+}
+
 fn resize_handle(
     ui: &Ui,
     grip: Rect,
     id: impl std::hash::Hash,
     label: &str,
-    horizontal: bool,
+    handle: ResizeHandle,
 ) -> egui::Response {
+    let horizontal = matches!(handle, ResizeHandle::Column);
     let response = ui.interact(grip, ui.id().with(id), Sense::click_and_drag());
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
-    let tooltip = if horizontal {
-        "Drag or use Left/Right arrows to resize. Double-click or press Enter to reset."
-    } else {
-        "Drag or use Up/Down arrows to resize. Alt-drag resizes all tracks. Double-click or press Enter to reset."
+    let tooltip = match handle {
+        ResizeHandle::Column => {
+            "Drag or use Left/Right arrows to resize. Double-click or press Enter to reset."
+        }
+        ResizeHandle::Track => {
+            "Drag or use Up/Down arrows to resize. Alt-drag resizes all tracks. Double-click or press Enter to reset."
+        }
+        ResizeHandle::Master => {
+            "Drag the top edge or use Up/Down arrows to resize. Double-click or press Enter to reset."
+        }
     };
     let response = response
         .on_hover_cursor(if horizontal {
@@ -439,8 +533,11 @@ fn resize_handle(
         if horizontal {
             ui.painter().vline(grip.center().x, grip.y_range(), stroke);
         } else {
-            ui.painter()
-                .hline(grip.x_range(), grip.bottom() - 1.0, stroke);
+            let y = match handle {
+                ResizeHandle::Master => grip.top() + 1.0,
+                _ => grip.bottom() - 1.0,
+            };
+            ui.painter().hline(grip.x_range(), y, stroke);
         }
     }
     response

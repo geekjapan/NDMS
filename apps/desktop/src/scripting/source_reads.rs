@@ -19,7 +19,7 @@ fn selection<'a, 'b>(
     session: &'a ProjectSession,
     review: &'b Review,
 ) -> Option<(&'a str, Option<&'b ToolDeclaration>)> {
-    let entry = entries(session.document()).get(review.bundle.index())?;
+    let entry = entries(session.document()).get(review.bundle.project_index()?)?;
     let inspection = review.inspection.as_ref()?;
     if !authoring::has_editable_id(entry)
         || !review.bundle.enabled()

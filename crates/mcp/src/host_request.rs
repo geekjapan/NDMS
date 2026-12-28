@@ -160,7 +160,7 @@ pub struct ExportRequest {
     pub bitrate_kbps: u16,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DownloadSource {
     Skills,
@@ -193,7 +193,7 @@ impl DownloadSource {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadEntry {
     pub source: DownloadSource,
@@ -231,39 +231,89 @@ impl DownloadCatalog {
     }
 
     pub(crate) fn query(&self, args: &Value, toolsets: &crate::Toolsets) -> Result<Value, String> {
-        let source = DownloadSource::parse(args)?;
-        if !toolsets.includes(source.group()) {
-            return Err("The download source is disabled by the selected toolsets".into());
-        }
-        if args["refresh"] == true {
-            return Err("Refresh the catalog in the desktop to publish updated entries".into());
-        }
-        let filter = args["filter"].as_str().unwrap_or_default();
-        if filter.len() > 128 {
-            return Err("Catalog filter exceeds 128 bytes".into());
-        }
-        let filter = filter.to_lowercase();
-        let matching: Vec<_> = self
-            .entries
-            .iter()
-            .filter(|entry| {
-                entry.source == source
-                    && (entry.id.to_lowercase().contains(&filter)
-                        || entry.name.to_lowercase().contains(&filter))
-            })
-            .collect();
-        let more: Vec<_> = matching
-            .iter()
-            .skip(8)
-            .take(24)
-            .map(|entry| &entry.id)
-            .collect();
-        let hint = (matching.len() > 8).then_some("Use a name or id filter for a shorter listing");
-        Ok(
-            json!({"total":matching.len(),"stale":self.stale,"items":&matching[..matching.len().min(8)],
-            "more":(!more.is_empty()).then_some(more),"hint":hint}),
-        )
+        download_list(&self.entries, self.stale, args, |s| {
+            toolsets.includes(s.group())
+        })
     }
+
+    pub(crate) fn for_scripts(&self, tools: &crate::Toolsets) -> Option<ScriptDownloads> {
+        let sources: Vec<_> = [
+            DownloadSource::Skills,
+            DownloadSource::Plugins,
+            DownloadSource::Packs,
+        ]
+        .into_iter()
+        .filter(|s| tools.includes(s.group()))
+        .collect();
+        if sources.is_empty() {
+            return None;
+        }
+        Some(ScriptDownloads {
+            entries: self
+                .entries
+                .iter()
+                .filter(|e| sources.contains(&e.source))
+                .cloned()
+                .collect(),
+            sources,
+            stale: self.stale,
+        })
+    }
+}
+
+#[derive(Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ScriptDownloads {
+    sources: Vec<DownloadSource>,
+    entries: Vec<DownloadEntry>,
+    stale: bool,
+}
+
+impl ScriptDownloads {
+    pub(crate) fn query(&self, args: &Value) -> Result<Value, String> {
+        download_list(&self.entries, self.stale, args, |s| {
+            self.sources.contains(&s)
+        })
+    }
+}
+
+fn download_list(
+    entries: &[DownloadEntry],
+    stale: bool,
+    args: &Value,
+    enabled: impl FnOnce(DownloadSource) -> bool,
+) -> Result<Value, String> {
+    let source = DownloadSource::parse(args)?;
+    if !enabled(source) {
+        return Err("The download source is disabled by the selected toolsets".into());
+    }
+    if args["refresh"] == true {
+        return Err("Refresh the catalog in the desktop to publish updated entries".into());
+    }
+    let filter = args["filter"].as_str().unwrap_or_default();
+    if filter.len() > 128 {
+        return Err("Catalog filter exceeds 128 bytes".into());
+    }
+    let filter = filter.to_lowercase();
+    let matching: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            entry.source == source
+                && (entry.id.to_lowercase().contains(&filter)
+                    || entry.name.to_lowercase().contains(&filter))
+        })
+        .collect();
+    let more: Vec<_> = matching
+        .iter()
+        .skip(8)
+        .take(24)
+        .map(|entry| &entry.id)
+        .collect();
+    let hint = (matching.len() > 8).then_some("Use a name or id filter for a shorter listing");
+    Ok(
+        json!({"total":matching.len(),"stale":stale,"items":&matching[..matching.len().min(8)],
+            "more":(!more.is_empty()).then_some(more),"hint":hint}),
+    )
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -381,6 +431,8 @@ impl HostRequestError {
 #[derive(Clone, Default)]
 pub(crate) struct HostPublications {
     pub version: u64,
+    pub live_lease: Arc<()>,
+    pub script_catalogs: Option<u64>,
     pub controllers: crate::ControllerGrants,
     pub device_actions_generation: Option<u64>,
     pub session: BTreeSet<SessionActionKind>,
@@ -420,6 +472,12 @@ pub(crate) struct HostPublications {
 }
 
 impl HostPublications {
+    pub(crate) fn catalog_changed(&mut self) {
+        if self.script_catalogs.is_some() {
+            self.live_lease = Arc::default();
+        }
+    }
+
     pub(crate) fn enabled(&self, name: &str) -> bool {
         if crate::ControllerAction::is_tool(name) {
             return self.controllers.enabled(name);

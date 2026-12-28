@@ -157,6 +157,14 @@ pub(in crate::compiler) fn module_name(
     device_name(&object(&module.device)?)
 }
 
+pub(in crate::compiler) fn module_card(
+    module: &syntax::Module,
+) -> Result<Option<String>, Diagnostic> {
+    part(&object(&module.device)?, "card")
+        .map(|part| card(part.field()?))
+        .transpose()
+}
+
 fn device_name<'a>(parts: &[(&str, Part<'a>)]) -> Result<Option<&'a str>, Diagnostic> {
     part(parts, "name")
         .map(|name| text(name.field()?))

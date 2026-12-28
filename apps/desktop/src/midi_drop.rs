@@ -64,10 +64,10 @@ fn is_midi_file(file: &egui::DroppedFile) -> bool {
     file.path.as_deref().is_some_and(is_midi)
 }
 
-fn external_drop_position(ui: &Ui) -> Option<Pos2> {
+pub(crate) fn external_drop_position(ui: &Ui) -> Option<Pos2> {
     #[cfg(any(target_os = "macos", windows))]
-    if let Some(point) = native_cursor::position(ui.ctx()) {
-        return Some(point);
+    if let Some(point) = native_drop_position(ui.ctx()) {
+        return point;
     }
     ui.input(|input| {
         input

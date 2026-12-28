@@ -23,7 +23,7 @@ type ScanResult = Result<(ApprovedBinary, Vec<PluginDescriptor>), String>;
 #[derive(Default)]
 pub(super) struct BinaryInspector {
     generation: Option<u64>,
-    request: Option<BinarySelection>,
+    request: Option<(BinarySelection, Option<PathBuf>)>,
     awaiting: Option<BinarySelection>,
     candidate: Option<(BinarySelection, StagedBinary)>,
     confirmed: bool,
@@ -34,10 +34,41 @@ pub(super) struct BinaryInspector {
 }
 
 impl BinaryInspector {
-    pub(super) fn take_request(&mut self) -> Option<BinarySelection> {
-        let request = self.request.take()?;
+    pub(super) fn take_request(&mut self) -> Option<(BinarySelection, Option<PathBuf>)> {
+        let (request, path) = self.request.take()?;
         self.awaiting = Some(request);
-        Some(request)
+        Some((request, path))
+    }
+
+    pub(super) fn can_choose(&self) -> bool {
+        self.request.is_none()
+            && self.awaiting.is_none()
+            && self.scanner.is_none()
+            && !self.confirmed
+    }
+
+    pub(super) fn select_discovered(
+        &mut self,
+        session: &ProjectSession,
+        format: BinaryFormat,
+        path: PathBuf,
+    ) {
+        if let Some(track) = session.track_id(0)
+            && self.can_choose()
+        {
+            self.request = Some((
+                BinarySelection {
+                    stamp: session.stamp(),
+                    track,
+                    format,
+                    expected: None,
+                    from_settings: true,
+                },
+                Some(path),
+            ));
+            self.candidate = None;
+            self.notice = None;
+        }
     }
 
     pub(super) fn set_candidate(
@@ -199,7 +230,7 @@ impl BinaryInspector {
             for format in [BinaryFormat::Vst3, BinaryFormat::Vst2] {
                 self.choose(ui, session, track, format, None);
             }
-            self.review(ui, track, None);
+            self.review(ui, track, None, false);
             let mut found: Vec<_> = self.approved.values().collect();
             found.sort_by(|(left, _), (right, _)| left.name.cmp(&right.name));
             for (plugin, _) in found {
@@ -248,7 +279,7 @@ impl BinaryInspector {
     ) {
         if let Some(format) = id.binary_format() {
             self.choose(ui, session, track, format, Some(id));
-            self.review(ui, track, Some(id));
+            self.review(ui, track, Some(id), false);
         }
     }
 
@@ -265,29 +296,41 @@ impl BinaryInspector {
             BinaryFormat::Vst2 => "Choose VST2 library…",
         };
         if ui
-            .add_enabled(
-                self.request.is_none() && self.awaiting.is_none() && self.scanner.is_none(),
-                egui::Button::new(label),
-            )
+            .add_enabled(self.can_choose(), egui::Button::new(label))
             .clicked()
         {
-            self.request = Some(BinarySelection {
-                stamp: session.stamp(),
-                track,
-                format,
-                expected,
-            });
+            self.request = Some((
+                BinarySelection {
+                    stamp: session.stamp(),
+                    track,
+                    format,
+                    expected,
+                    from_settings: false,
+                },
+                None,
+            ));
             self.candidate = None;
             self.notice = None;
             ui.ctx().request_repaint();
         }
     }
 
-    fn review(&mut self, ui: &mut Ui, track: TrackId, expected: Option<PluginId>) {
+    pub(super) fn review(
+        &mut self,
+        ui: &mut Ui,
+        track: TrackId,
+        expected: Option<PluginId>,
+        from_settings: bool,
+    ) {
+        let matches = |request: &BinarySelection| {
+            request.track == track
+                && request.expected == expected
+                && request.from_settings == from_settings
+        };
         if let Some((_, candidate)) = self
             .candidate
             .as_ref()
-            .filter(|(request, _)| request.track == track && request.expected == expected)
+            .filter(|(request, _)| matches(request))
         {
             let path = candidate.source_path().display().to_string();
             ui.label(theme::secondary(
@@ -315,25 +358,18 @@ impl BinaryInspector {
                 self.confirmed = false;
             }
         }
-        if self
-            .awaiting
-            .is_some_and(|request| request.track == track && request.expected == expected)
-        {
+        if self.awaiting.as_ref().is_some_and(matches) {
             ui.spinner();
             ui.label(theme::secondary("Waiting for the selected binary…"));
         }
         if self
             .scanner
             .as_ref()
-            .is_some_and(|(request, _, _)| request.track == track && request.expected == expected)
+            .is_some_and(|(request, _, _)| matches(request))
         {
             ui.spinner();
         }
-        if let Some((_, error)) = self
-            .notice
-            .as_ref()
-            .filter(|(request, _)| request.track == track && request.expected == expected)
-        {
+        if let Some((_, error)) = self.notice.as_ref().filter(|(request, _)| matches(request)) {
             ui.label(egui::RichText::new(error).color(theme::WARNING));
         }
     }
@@ -385,6 +421,90 @@ mod tests {
     use ndms_session::TrackKind;
 
     #[test]
+    fn plugin_scan_discovered_binary_and_editor_require_exact_approval() {
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        session
+            .apply(
+                session.stamp(),
+                &[Command::CreateTrack {
+                    kind: TrackKind::Audio,
+                    name: "Review".into(),
+                }],
+            )
+            .unwrap();
+        let track = session.track_id(0).unwrap();
+        let plugin = PluginId::Vst2(2076);
+        session
+            .apply(
+                session.stamp(),
+                &[Command::InsertNamedHostedPlugin {
+                    track,
+                    index: Some(0),
+                    plugin_id: plugin,
+                    name: "Review".into(),
+                }],
+            )
+            .unwrap();
+        let device = session
+            .device_id(track, ndms_session::DeviceKind::Audio, 0)
+            .unwrap();
+
+        let scratch = tempfile::tempdir().unwrap();
+        let extension = if cfg!(target_os = "macos") {
+            "dylib"
+        } else if cfg!(windows) {
+            "dll"
+        } else {
+            "so"
+        };
+        let path = scratch.path().join("review-only").with_extension(extension);
+        std::fs::write(&path, b"non-executable fixture").unwrap();
+        let mut inspector = crate::devices_editor::plugins::PluginInspector::default();
+        let ctx = Context::default();
+        inspector.binaries.poll(&ctx, Some(&session));
+
+        inspector.select_discovered_plugin(&session, BinaryFormat::Vst2, path.clone());
+        let (request, selected) = inspector.take_binary_selection_request().unwrap();
+        assert_eq!(selected.as_deref(), Some(path.as_path()));
+        let staged = StagedBinary::stage(request.format, &path).unwrap();
+        inspector.set_binary_candidate(request, Ok(staged), Some(&session));
+        inspector
+            .binaries
+            .poll_with_worker(&ctx, Some(&session), || {
+                panic!("Unreviewed discovery must never resolve the scanner worker")
+            });
+        assert!(
+            inspector
+                .browser_catalog(session.stamp().generation)
+                .is_empty()
+        );
+        assert!(!inspector.open_inserted(&session, track, device, plugin));
+        assert!(inspector.pending_open.is_none());
+
+        let binary = inspector.binaries.candidate.take().unwrap().1.approve();
+        inspector.binaries.approved.insert(
+            plugin,
+            (
+                PluginDescriptor {
+                    id: plugin,
+                    name: "Review".into(),
+                    vendor: None,
+                    category: None,
+                    version: 0,
+                    instrument: false,
+                },
+                binary,
+            ),
+        );
+        assert!(inspector.open_inserted(&session, track, device, plugin));
+        let (target, native) = inspector.pending_open.take().unwrap();
+        assert_eq!(target.device, device);
+        assert!(native);
+        assert!(target.matches(&session, &inspector.binaries));
+        assert!(inspector.allowed.is_empty());
+    }
+
+    #[test]
     #[ignore = "requires the self-built NDMS scanner, Unicode VST3 fixture, and unresponsive worker"]
     fn unicode_rescans_keep_one_catalog_entry_and_timeout_keeps_editor_usable() {
         use crate::devices_editor::{
@@ -426,7 +546,7 @@ mod tests {
         click(&mut editor, &session, "VST plug-ins");
         let start = |editor: &mut DeviceEditor, session: &ProjectSession, worker: &Path| {
             click(editor, session, "Choose VST3 bundle…");
-            let request = editor.take_binary_selection_request().unwrap();
+            let (request, _) = editor.take_binary_selection_request().unwrap();
             editor.set_binary_candidate(
                 request,
                 StagedBinary::stage(request.format, &fixture).map_err(|error| error.to_string()),
@@ -526,12 +646,13 @@ mod tests {
             track,
             format: BinaryFormat::Vst2,
             expected: None,
+            from_settings: false,
         };
         let ctx = Context::default();
         let mut inspector = BinaryInspector::default();
         inspector.poll(&ctx, Some(&session));
-        inspector.request = Some(request);
-        assert_eq!(inspector.take_request(), Some(request));
+        inspector.request = Some((request, None));
+        assert_eq!(inspector.take_request(), Some((request, None)));
         assert_eq!(inspector.awaiting, Some(request));
         let candidate = StagedBinary::stage(request.format, &file).unwrap();
         inspector.set_candidate(request, Ok(candidate), Some(&session));

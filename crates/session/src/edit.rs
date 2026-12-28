@@ -21,6 +21,7 @@ mod lilt;
 mod note_split;
 mod note_transform;
 mod pitch_expression;
+mod takes;
 
 // A candidate shares stable IDs with its base until an edit changes the layout.
 pub(crate) struct CandidateIds {
@@ -688,6 +689,13 @@ impl<'a> Candidate<'a> {
             SelectAudioTake { track, take_id } => {
                 crate::clip_edit::select_take(self, *track, *take_id)?
             }
+            CompAudioTake {
+                track,
+                take_id,
+                beats,
+            } => takes::comp(self, *track, *take_id, *beats)?,
+            DeleteAudioTake { track, take_id } => takes::delete(self, *track, *take_id)?,
+            FlattenAudioTakes { track } => takes::flatten(self, *track)?,
             SetClipGain { .. }
             | SetClipReversed { .. }
             | SetClipActive { .. }
@@ -698,6 +706,8 @@ impl<'a> Candidate<'a> {
             | SetAudioClipTrim { .. }
             | SplitAudioClip { .. }
             | SplitAudioClipInEditor { .. }
+            | SplitAudioClipAtBeat { .. }
+            | SetClipEnvelope { .. }
             | SetAudioClipAdsr { .. }
             | SetAudioClipWarpMode { .. }
             | SetAudioClipWarp { .. } => crate::clip_edit::apply(self, command)?,

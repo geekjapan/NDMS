@@ -124,7 +124,7 @@ pub(crate) fn release_filtered_input(
                         || if source == -1 {
                             takes_keyboard_input(row)
                         } else {
-                            crate::audio::test_midi::matches(
+                            crate::audio::input_midi::matches(
                                 row,
                                 1 << channel,
                                 source,
@@ -159,7 +159,7 @@ pub(crate) fn release_filtered_input(
         let rejected = match &key.input {
             Some(input) => match unplugged {
                 Some(port) => input.port == port,
-                None => !crate::audio::test_midi::matches(
+                None => !crate::audio::input_midi::matches(
                     row,
                     1 << channel,
                     input.port,

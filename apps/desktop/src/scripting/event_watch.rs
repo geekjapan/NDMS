@@ -487,6 +487,7 @@ impl ScriptPanel {
             );
         }
         self.poll_run(session, ctx, transport);
+        self.poll_midi_tools(session, ctx, transport);
         if let Some(watch) = &mut self.watch {
             watch.observe_values(session, ctx);
         }

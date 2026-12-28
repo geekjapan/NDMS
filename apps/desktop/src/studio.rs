@@ -36,13 +36,14 @@ pub(crate) struct StudioState {
 pub(crate) struct StudioInput {
     pub(crate) commands: Vec<Command>,
     pub(crate) midi_drop: Option<(crate::midi_drop::MidiDrop, TrackId, usize)>,
+    pub(crate) audio_drop: Option<(crate::browser::AudioDrop, TrackId, usize)>,
     pub(crate) select_track: Option<TrackId>,
     pub(crate) add_track: Option<AddTrack>,
     pub(crate) kit_drop: Option<crate::devices_editor::factory_kits::KitDrop>,
     pub(crate) playback: Option<StudioPlayback>,
     pub(crate) clip_location: Option<crate::file_reveal::ClipLocation>,
     pub(crate) record_slot: Option<(TrackId, usize)>,
-    pub(crate) stop_slot_recording: bool,
+    pub(crate) stop_slot_recording: Option<TrackId>,
     pub(crate) open_session_recording: bool,
     pub(crate) stop_session_recording: bool,
     pub(crate) start_playback: bool,
@@ -98,7 +99,8 @@ pub(crate) struct StudioLaunch {
     pub(crate) bpm: f64,
     pub(crate) meter_numerator: Option<u8>,
     pub(crate) playing: bool,
-    pub(crate) recording_slot: Option<(TrackId, usize, bool)>,
+    pub(crate) recording_slots: Vec<(TrackId, usize, bool)>,
+    pub(crate) joinable_tracks: Vec<TrackId>,
 }
 
 #[derive(Default)]
@@ -111,6 +113,17 @@ pub(crate) struct StudioSlots {
 pub(crate) enum SessionSelection {
     Scene(usize),
     Slot { track: TrackId, scene: usize },
+}
+
+pub(super) fn slot_audio(session: &ProjectSession, track: TrackId, scene: usize) -> Option<&Value> {
+    let track = session.track_index(track)?;
+    let slots = &session.document().manifest()["tracks"][track]["sessionSlots"];
+    let row = array(slots)
+        .iter()
+        .rev()
+        .find(|row| index(&row["scene"]).unwrap_or(0) == scene)?;
+    let audio = &row["audio"];
+    audio.is_object().then_some(audio)
 }
 
 impl StudioState {

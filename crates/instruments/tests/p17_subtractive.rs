@@ -170,33 +170,26 @@ fn volt_stereo_stack_and_modulation_match_native() {
 
 #[test]
 fn volt_note_after_idle_matches_note_after_active_preroll() {
+    use ndms_instruments::with_parameter_value;
+
     let document = ProjectDocument::new();
     let registration = REGISTRATIONS
         .iter()
         .find(|entry| entry.slug == "volt")
         .unwrap();
-    let state: Vec<u8> = registration
-        .parameters
-        .iter()
-        .flat_map(|parameter| {
-            let value: f32 = match parameter.id {
-                "noise" => 0.7,
-                "lfo1rate" | "lfo1shape" | "lfo2sync" => 1.0,
-                "fil1lfo" | "fil2lfo" | "vibamt" => 0.9,
-                _ => parameter.default,
-            };
-            value.to_le_bytes()
-        })
-        .collect();
-    let make_volt = || {
-        let mut instrument =
-            Instrument::prepare_with_state(&document, &json!({"kind": 6}), Some(&state), RATE)
-                .unwrap();
-        instrument.set_transport(1.125, 24_000.0, true);
-        instrument
+    let state = |changes: &[(&str, f32)]| {
+        changes.iter().fold(
+            include_bytes!("reference/volt.bin").to_vec(),
+            |bytes, &(id, value)| {
+                let index = registration
+                    .parameters
+                    .iter()
+                    .position(|p| p.id == id)
+                    .unwrap();
+                with_parameter_value(6, Some(&bytes), index, value).unwrap()
+            },
+        )
     };
-    let mut idle = make_volt();
-    let mut active = make_volt();
     let note = |note_id, pitch, offset| {
         event(
             offset,
@@ -207,25 +200,126 @@ fn volt_note_after_idle_matches_note_after_active_preroll() {
             },
         )
     };
-    let mut silent = [[1.0; 2]; 512];
-    let mut audible = [[0.0; 2]; 512];
-    idle.process(&mut silent, &[]);
-    assert!(silent.iter().all(|frame| *frame == [0.0; 2]));
-    active.process(&mut audible, &[note(1, 48, 0)]);
-    for _ in 0..16 {
-        idle.process(&mut silent, &[]);
-        assert!(silent.iter().all(|frame| *frame == [0.0; 2]));
-        active.process(&mut audible, &[]);
+    let clear = [event(0, MidiEventKind::AllNotesOff)];
+    let wheel = |value| {
+        event(
+            0,
+            MidiEventKind::ControlChange {
+                controller: 1,
+                value,
+            },
+        )
+    };
+    let warm_up = [clear[0], wheel(0), note(1, 48, 0)];
+    let next = [
+        clear[0],
+        wheel(127),
+        note(2, 63, 0),
+        event(
+            31,
+            MidiEventKind::NoteOff {
+                note_id: 2,
+                pitch: 63,
+                velocity: 0,
+            },
+        ),
+        note(3, 63, 31),
+    ];
+    let cases: &[(&str, &[(&str, f32)])] = &[
+        ("default", &[]),
+        ("noise enabled on prepare", &[("noise", 0.7)]),
+        (
+            "noise macro",
+            &[
+                ("mac0val", 1.0),
+                ("mac0dest", 5.0 / 11.0),
+                ("mac0amt", 0.85),
+            ],
+        ),
+        ("vibrato wheel", &[("vibamt", 0.9), ("vibwheel", 1.0)]),
+        (
+            "filter LFOs",
+            &[
+                ("fil1lfo", 0.9),
+                ("fil2lfo", 0.9),
+                ("lfo2sync", 1.0),
+                ("osc2route", 1.0),
+                ("amp2level", 0.7),
+            ],
+        ),
+        ("matrix LFO", &[("mtx2_0", 0.8)]),
+        ("wheel LFO", &[("wheellfo", 0.9)]),
+    ];
+    let mut default_note = Vec::new();
+    for &(case, changes) in cases {
+        let mut changes = changes.to_vec();
+        if !changes.is_empty() {
+            changes.extend([("lfo1rate", 1.0), ("lfo1shape", 1.0)]);
+        }
+        let state = state(&changes);
+        let prepare = || {
+            Instrument::prepare_with_state(&document, &json!({"kind": 6}), Some(&state), RATE)
+                .unwrap()
+        };
+        let mut idle = prepare();
+        let mut active = prepare();
+        let mut silent = [[0.0; 2]; 512];
+        let mut audible = [[0.0; 2]; 512];
+        for (stage, (mut beat, spb, playing, seek)) in [
+            (1.125, 24_000.0, true, false),
+            (0.125, 24_000.0, true, false), // Backward loop.
+            (8.25, 19_200.0, true, true),
+            (9.75, 19_200.0, false, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if seek {
+                idle.release_for_playback_seek();
+                active.release_for_playback_seek();
+            }
+            let blocks = if stage == 0 { 320 } else { 11 };
+            for (block, frames) in [512, 17, 63, 127, 509]
+                .into_iter()
+                .cycle()
+                .take(blocks)
+                .enumerate()
+            {
+                idle.set_transport(beat, spb, playing);
+                active.set_transport(beat, spb, playing);
+                beat += frames as f64 / spb;
+                let events = if block == 0 { &warm_up[..] } else { &[] };
+                idle.process(&mut silent[..frames], if block == 0 { &clear } else { &[] });
+                active.process(&mut audible[..frames], events);
+                assert!(
+                    silent[..frames]
+                        .iter()
+                        .flatten()
+                        .all(|sample| sample.to_bits() == 0)
+                );
+            }
+            assert_eq!(idle.active_voices(), Some(0));
+            assert_eq!(active.active_voices(), Some(1));
+            assert!(audible.iter().flatten().any(|&sample| sample != 0.0));
+            idle.process(&mut silent, &next);
+            active.process(&mut audible, &next);
+            assert!(audible.iter().flatten().any(|&sample| sample != 0.0));
+            for (frame, (actual, expected)) in silent.into_iter().zip(audible).enumerate() {
+                assert_eq!(
+                    actual.map(f32::to_bits),
+                    expected.map(f32::to_bits),
+                    "{case}, stage {stage}, frame {frame}",
+                );
+            }
+            if stage == 0 {
+                if case == "default" {
+                    default_note.extend(silent);
+                } else {
+                    assert_ne!(silent.as_slice(), default_note, "{case} changes the note");
+                }
+            }
+        }
     }
-    assert!(audible.iter().any(|frame| *frame != [0.0; 2]));
-    assert_eq!(idle.active_voices(), Some(0));
-    assert_eq!(active.active_voices(), Some(1));
-
-    let next = [event(0, MidiEventKind::AllNotesOff), note(2, 63, 0)];
-    idle.process(&mut silent, &next);
-    active.process(&mut audible, &next);
-    assert!(audible.iter().any(|frame| *frame != [0.0; 2]));
-    assert_eq!(silent, audible);
 }
 
 #[test]

@@ -2,10 +2,16 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // MPE processing follows Nota ea4778c2.
 
-use super::parser::ChannelMessage;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ChannelMessage {
+    pub status: u8,
+    pub channel: u8,
+    pub first: u8,
+    pub second: u8,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Performance {
+pub enum Performance {
     On {
         pitch: u8,
         velocity: u8,
@@ -33,7 +39,7 @@ struct Channel {
     expression: [f32; 3],
 }
 
-pub(super) struct Mpe {
+pub struct Mpe {
     channels: [Channel; 16],
     enabled: bool,
     zones: [u8; 2],
@@ -46,7 +52,7 @@ impl Mpe {
             zones: [15, 0],
             channels: [Channel {
                 held: 0,
-                range,
+                range: range.clamp(1, 96),
                 rpn: [127, 127],
                 expression: [0.0, 0.0, 0.5],
             }; 16],
@@ -65,6 +71,14 @@ impl Mpe {
         }
     }
 
+    pub fn holds_note(&self, channel: u8, pitch: u8) -> bool {
+        self.channels[usize::from(channel)].held & (1u128 << pitch) != 0
+    }
+
+    pub fn clear_notes(&mut self, channel: u8) -> u128 {
+        std::mem::take(&mut self.channels[usize::from(channel)].held)
+    }
+
     pub fn message(&mut self, message: ChannelMessage, mut emit: impl FnMut(Performance)) {
         use Performance::*;
         let ChannelMessage {
@@ -73,6 +87,9 @@ impl Mpe {
             first,
             second,
         } = message;
+        if channel >= 16 || first >= 128 || second >= 128 {
+            return;
+        }
         let zone = self.zone(channel);
         let index = usize::from(channel);
         let state = &mut self.channels[index];
@@ -184,7 +201,7 @@ impl Mpe {
     }
 }
 
-pub(super) fn self_test() -> i32 {
+pub fn self_test() -> i32 {
     let mut decoder = Mpe::new(true, 48);
     let collect = |decoder: &mut Mpe, messages: &[(u8, u8, u8, u8)]| {
         let mut events = Vec::new();

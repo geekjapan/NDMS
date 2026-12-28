@@ -12,6 +12,7 @@ use ndms_session::{Command, ProjectSession, Stamp};
 use crate::custom_devices::{Action, Device, Notice, Review};
 use crate::theme::{self, WARNING};
 
+mod faceplate;
 mod patch;
 
 #[derive(Default)]
@@ -21,6 +22,7 @@ pub(super) struct Inspector {
     imported_sample: Option<(Stamp, Command)>,
     current: Option<Selection>,
     mcp_draft: Option<(Device, Draft, String)>,
+    faceplate: faceplate::Editor,
 }
 
 #[derive(Clone, Copy)]
@@ -270,6 +272,7 @@ impl Inspector {
         if self.current.as_ref().is_none_or(|state| {
             state.stamp.generation != stamp.generation || state.device != device
         }) {
+            self.faceplate = faceplate::Editor::default();
             self.current = Some(Selection {
                 stamp,
                 device,
@@ -297,6 +300,7 @@ impl Inspector {
             selection.remembered = false;
             selection.feedback = None;
             selection.knobs.clear();
+            self.faceplate.refresh();
         }
         ui.separator();
         ui.label(theme::strong("Custom DSP", 13.0));
@@ -384,6 +388,14 @@ impl Inspector {
             edit_source(ui, selection, kind, commands);
             return;
         }
+        let has_faceplate = saved
+            && self.faceplate.show(
+                ui,
+                session,
+                device,
+                selection.telemetry.as_deref(),
+                commands,
+            );
         let Some(review) = &selection.review else {
             return;
         };
@@ -397,7 +409,7 @@ impl Inspector {
                 ui.label(theme::secondary(format!("Program digest {}", program.digest))).on_hover_text(
                     "Approval applies to this exact compiled program for this device in the open project.",
                 );
-                if !program.parameters.is_empty() {
+                if !has_faceplate && !program.parameters.is_empty() {
                     ui.collapsing("Program parameters", |ui| {
                         for parameter in &program.parameters {
                             let current = review.normalized(parameter);
@@ -544,7 +556,13 @@ fn edit_source(ui: &mut Ui, selection: &mut Selection, kind: Kind, commands: &mu
     }
     let patch_source = ndms_session::device_patch::DevicePatch::looks_like(&draft.source);
     let changed = if patch_source {
-        let mut changed = draft.patch_editor.edit(ui, &mut draft.source);
+        // Keep the JSON disclosure and draft actions reachable below the graph.
+        let remaining = ui.clip_rect().bottom() - ui.next_widget_position().y;
+        let mut changed = egui::ScrollArea::vertical()
+            .id_salt("custom-patch-board")
+            .max_height((remaining - 6.0 * ui.spacing().interact_size.y).max(236.0))
+            .show(ui, |ui| draft.patch_editor.edit(ui, &mut draft.source))
+            .inner;
         egui::CollapsingHeader::new("Patch JSON")
             .default_open(true)
             .show(ui, |ui| {
@@ -639,7 +657,8 @@ fn validate(source: &str, expected: Kind) -> Result<(), String> {
             metadata.kind
         ));
     }
-    Ok(())
+    ndms_session::device_patch::faceplate::validate(source, &metadata.parameters)
+        .map_err(|error| error.to_string())
 }
 
 fn starter(kind: Kind) -> &'static str {

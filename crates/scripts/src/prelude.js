@@ -66,7 +66,8 @@
     }
     return freeze(returns);
   };
-  for (const name of ['list_themes', 'get_theme', 'list_user_tools', 'read_user_tool', 'read_custom_device']) {
+  for (const name of ['list_themes', 'get_theme', 'list_user_tools', 'read_user_tool', 'read_custom_device', 'get_track_meter', 'get_master_meter', 'get_engine_info', 'get_cpu_load', 'list_audio_inputs',
+    'list_system_fonts', 'list_user_presets', 'list_ai_models', 'list_plugins', 'find_plugin', 'list_downloads']) {
     if (reads.some(([operation]) => operation === name)) {
       nota[name] = args => reference(name, args ?? {});
     }

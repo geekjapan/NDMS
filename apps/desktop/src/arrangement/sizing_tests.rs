@@ -384,3 +384,80 @@ fn f2112_right_arrangement_gestures_use_the_rendered_columns() {
             .any(|clip| clip["name"] == "Phrase" && clip["startBeat"] == 3.0)
     );
 }
+
+#[test]
+fn f0170_master_resize_keeps_the_footer_pinned_and_reopens_on_either_side() {
+    for side in [TrackHeadersSide::Left, TrackHeadersSide::Right] {
+        let mut ui = bare();
+        ui.app.settings.current.dock_placement.track_headers = side;
+        let doc = ui.workspace().session.document();
+        let mut manifest = doc.manifest().clone();
+        manifest["master"] = json!({"automation":[{"target":6,"points":[]}]});
+        let doc = doc.clone().with_manifest(manifest).unwrap();
+        ui.app.workspace = Some(Workspace::new(doc, &ui.ctx, false));
+        let initial = ui.frame(vec![]);
+        let canvas = |frame: &FullOutput| widget(frame, "Master tempo automation lane");
+        let initial_canvas = canvas(&initial);
+        let master_top = grip(&initial, "Master");
+        let stamp = ui.workspace().session.stamp();
+        if side == TrackHeadersSide::Right {
+            assert!(master_top.x > initial_canvas.right());
+        } else {
+            assert!(master_top.x < initial_canvas.left());
+        }
+        drag(
+            &mut ui,
+            master_top,
+            master_top - vec2(0.0, 56.0),
+            Modifiers::ALT,
+        );
+        let taller = ui.frame(vec![]);
+        let taller_canvas = canvas(&taller);
+        assert_eq!(
+            taller_canvas.x_range(),
+            widget(&taller, RULER_CONTROL).x_range()
+        );
+        assert_eq!(taller_canvas.bottom(), initial_canvas.bottom());
+        assert_eq!(taller_canvas.height(), 128.0);
+        assert_eq!(lane(&taller, "Lead"), lane(&initial, "Lead"));
+        assert_eq!(ui.workspace().session.stamp(), stamp);
+
+        let root = tempfile::tempdir().unwrap();
+        let bundle = root.path().join("master.nota");
+        assert!(ui.app.save_to(&ui.ctx, &bundle, false));
+        let reopen = |ui: &mut Harness| {
+            let doc = ProjectDocument::open(&bundle).unwrap();
+            ui.app.workspace = Some(Workspace::new(doc, &ui.ctx, false));
+            ui.frame(vec![])
+        };
+        let reopened = reopen(&mut ui);
+        assert_eq!(canvas(&reopened), taller_canvas);
+
+        let edge = grip(&reopened, "Master");
+        click(&mut ui, edge, Modifiers::NONE);
+        key(&mut ui, egui::Key::ArrowDown);
+        assert_eq!(canvas(&ui.frame(vec![])).height(), 120.0);
+        key(&mut ui, egui::Key::Enter);
+        let reset = ui.frame(vec![]);
+        assert_eq!(canvas(&reset), initial_canvas);
+        let name = widget(&reset, "Master").center();
+        let secondary = |pressed| Event::PointerButton {
+            pos: name,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        ui.frame(vec![Event::PointerMoved(name), secondary(true)]);
+        ui.frame(vec![secondary(false)]);
+        let menu = ui.frame(vec![]);
+        click(&mut ui, widget(&menu, "Compact").center(), Modifiers::NONE);
+        assert_eq!(canvas(&ui.frame(vec![])).height(), 30.0);
+
+        std::fs::remove_file(bundle.join("ndms-arrangement-layout.json")).unwrap();
+        let legacy = br#"{"masterHeight":96,"automationShown":[-1]}"#;
+        let path = bundle.join("track-view.json");
+        std::fs::write(&path, legacy).unwrap();
+        assert_eq!(canvas(&reopen(&mut ui)).height(), 96.0);
+        assert_eq!(std::fs::read(path).unwrap(), legacy);
+    }
+}

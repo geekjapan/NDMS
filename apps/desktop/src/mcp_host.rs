@@ -18,6 +18,7 @@ mod controllers;
 mod factory_kit;
 mod history;
 mod midi;
+mod mixer;
 pub(crate) mod mosaic_import;
 #[cfg(unix)]
 mod mosaic_packs;
@@ -48,6 +49,7 @@ pub(super) struct Grants {
     session: bool,
     launch: bool,
     diagnostics: bool,
+    mixer: mixer::Grants,
     allow_export: bool,
     device_actions: bool,
     allow_recorder: bool,
@@ -59,6 +61,7 @@ pub(super) struct Grants {
     preview: preview::Reviews,
     scene_capture: Option<HostRequest>,
     script_drafts: bool,
+    script_catalogs: bool,
     javascript_checks: script_tools::JavaScriptChecks,
     script_project: Option<u64>,
     samples: samples::Reviews,
@@ -78,13 +81,27 @@ pub(super) struct Grants {
 }
 
 impl Grants {
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, server: &mut McpServer) {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        server: &mut McpServer,
+        recording: &crate::record::RecordingState,
+        playback: &Playback,
+    ) {
         self.midi.show(ui, server);
+        if server.has_toolset("mixer") {
+            self.mixer.show(ui, recording, playback);
+        }
         if server.has_toolset("scripting") {
             ui.checkbox(
                 &mut self.script_drafts,
                 "Accept MCP JavaScript, tool patch and DSP drafts",
             );
+            ui.checkbox(
+                &mut self.script_catalogs,
+                "Let approved local scripts read shared catalogs for this project",
+            );
+            ui.small("Only shared presets, plug-ins, downloads, fonts and model status. No installation or state access.");
         }
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         if server.has_toolset("controllers") {
@@ -144,6 +161,7 @@ impl Grants {
                 &mut self.diagnostics,
                 "Share output rate, dropouts and DSP load",
             );
+            ui.small("Approved local scripts can also read these diagnostics.");
             self.appearance.controls(ui, server);
             self.preview.controls(ui, server);
         }
@@ -265,6 +283,7 @@ impl Desktop {
             job.cancel();
         }
         self.playback.withdraw_session_requests();
+        self.playback.observe_mcp_meters(false);
         self.playback.withdraw_device_action();
         self.playback.allow_external_midi(None);
         self.settings.revert_mcp_theme();
@@ -283,6 +302,24 @@ impl Desktop {
     }
 
     pub(super) fn sync_mcp_grants(&mut self) -> io::Result<()> {
+        if let Some(server) = &mut self.mcp.server {
+            let project = self
+                .workspace
+                .as_ref()
+                .map(|workspace| workspace.session.stamp().generation);
+            if self.mcp.host.script_project != project {
+                self.mcp.host.script_project = project;
+                self.mcp.host.script_drafts = false;
+                self.mcp.host.script_catalogs = false;
+            }
+            server.share_catalogs_with_scripts(project.filter(|_| self.mcp.host.script_catalogs));
+            self.mcp.host.mixer.sync(
+                server,
+                &mut self.playback,
+                &self.recording,
+                self.workspace.as_ref().map(|workspace| &workspace.session),
+            )?;
+        }
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         self.sync_mcp_controllers();
         if !self.mcp.host.device_actions {
@@ -332,10 +369,6 @@ impl Desktop {
         #[cfg(unix)]
         self.mcp.host.mosaic.sync(server, session.stamp())?;
         {
-            let generation = session.stamp().generation;
-            if self.mcp.host.script_project.replace(generation) != Some(generation) {
-                self.mcp.host.script_drafts = false;
-            }
             let drafts = self.mcp.host.script_drafts && server.has_toolset("scripting");
             server.set_script_drafts_enabled(drafts);
             let stamp = drafts.then_some(session.stamp());

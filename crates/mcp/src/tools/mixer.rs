@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub(crate) mod for_scripts;
+
 use std::collections::BTreeMap;
 use std::io;
 
@@ -53,6 +55,16 @@ pub struct AudioInputView {
 }
 
 impl AudioInputView {
+    fn listing(&self) -> Value {
+        Value::Array(
+            self.channels
+                .iter()
+                .enumerate()
+                .map(|(index, name)| json!({"index": index + 1, "name": name}))
+                .collect(),
+        )
+    }
+
     pub(crate) fn validate(&self) -> io::Result<()> {
         validate(
             self.channels.len() <= 64
@@ -81,6 +93,10 @@ pub struct EngineDiagnosticsView {
 }
 
 impl EngineDiagnosticsView {
+    fn info(self, scenes: usize) -> Value {
+        json!({"sampleRate":self.sample_rate,"xruns":self.xruns,"sceneCount":scenes})
+    }
+
     pub(crate) fn validate(self) -> io::Result<()> {
         validate(self.cpu_load.is_none_or(|load| {
             (0.0..=1.0).contains(&load.dsp_load)
@@ -134,13 +150,7 @@ pub(crate) fn query(
                 .filter(|view| view.stamp == stamp)
                 .ok_or("No current approved audio input information")?;
             if name == "list_audio_inputs" {
-                return Ok(json!(
-                    view.channels
-                        .iter()
-                        .enumerate()
-                        .map(|(index, name)| { json!({"index": index + 1, "name": name}) })
-                        .collect::<Vec<_>>()
-                ));
+                return Ok(view.listing());
             }
             let (_, node) = track_at(session, args)?;
             if node["type"].as_u64().unwrap_or(0) != 0 {
@@ -163,7 +173,7 @@ pub(crate) fn query(
             }
             let manifest = session.document().manifest();
             let scene_count = scene_count(manifest)?;
-            Ok(json!({"sampleRate":view.sample_rate,"xruns":view.xruns,"sceneCount":scene_count}))
+            Ok(view.info(scene_count))
         }
         _ => Err("Unknown live mixer query".into()),
     }

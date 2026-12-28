@@ -18,6 +18,8 @@ mod mac_quit;
 mod mcp_host;
 mod mcp_scripts;
 mod midi_drop;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+mod midi_inputs;
 mod midi_monitor;
 mod mixer;
 mod operation_progress;
@@ -233,10 +235,9 @@ enum Action {
     ImportAudio,
     ImportMosaic,
     ImportAt {
-        path: PathBuf,
+        drop: browser::AudioDrop,
         stamp: ndms_session::Stamp,
-        track: TrackId,
-        beat: f64,
+        target: ndms_session::AudioImportTarget,
     },
     ImportMidi(
         ndms_session::Stamp,
@@ -273,6 +274,7 @@ enum Action {
     RunPaletteTool(scripting::ScriptAction),
     OpenPaletteTransform(ndms_session::Stamp, ndms_session::ClipId, &'static str),
     Script(scripting::ScriptAction),
+    ReviewCustomDevice(ndms_session::Stamp, custom_devices::ReviewTarget),
     PlayStop,
     Stop,
     Seek(f64),
@@ -467,6 +469,19 @@ struct Desktop {
     title: String,
 }
 
+fn hosted_insertion(command: &Command) -> Option<(TrackId, ndms_plugins::PluginId)> {
+    match *command {
+        Command::InsertNamedHostedPlugin {
+            track, plugin_id, ..
+        }
+        | Command::InsertHostedPlugin {
+            track, plugin_id, ..
+        }
+        | Command::InsertHostedInstrument { track, plugin_id } => Some((track, plugin_id)),
+        _ => None,
+    }
+}
+
 impl Desktop {
     fn new(
         creation: &eframe::CreationContext<'_>,
@@ -616,7 +631,7 @@ impl Desktop {
             ))]
             pending_binary: None,
             pending_project_save: None,
-            scripts: scripting::ScriptPanel::default(),
+            scripts: scripting::ScriptPanel::with_state_root(state_root),
             script_scene_capture: None,
             scripts_visible: false,
             palette: None,
@@ -1250,6 +1265,57 @@ impl Desktop {
         self.edit_with_routing(ctx, false, edit);
     }
 
+    fn edit_device_commands(
+        &mut self,
+        ctx: &Context,
+        stamp: Option<ndms_session::Stamp>,
+        commands: &[Command],
+        manual: bool,
+    ) -> bool {
+        let open = self.settings.current.open_plugin_editor_on_insert
+            && commands
+                .iter()
+                .any(|command| hosted_insertion(command).is_some());
+        let mut previous = None;
+        let mut accepted = false;
+        self.edit(ctx, |session| {
+            if open {
+                previous = Some(
+                    session
+                        .device_order()
+                        .collect::<std::collections::BTreeSet<_>>(),
+                );
+            }
+            let stamp = stamp.unwrap_or_else(|| session.stamp());
+            let result = if manual {
+                session.apply_manual(stamp, commands)
+            } else {
+                session.apply(stamp, commands)
+            };
+            accepted = result.is_ok();
+            result
+        });
+        if accepted
+            && let Some(previous) = previous
+            && let Some(workspace) = self.workspace.as_ref()
+        {
+            let session = &workspace.session;
+            for (track, plugin) in commands.iter().filter_map(hosted_insertion) {
+                if let Some(device) = session.device_order().find(|&device| {
+                    !previous.contains(&device)
+                        && session.hosted_device(track, device, plugin).is_some()
+                }) && self
+                    .device_editor
+                    .open_inserted_plugin(session, track, device, plugin)
+                {
+                    ctx.request_repaint();
+                    break;
+                }
+            }
+        }
+        accepted
+    }
+
     fn edit_with_routing(
         &mut self,
         ctx: &Context,
@@ -1598,7 +1664,7 @@ impl Desktop {
             return;
         }
         let session = self.workspace.as_ref().map(|workspace| &workspace.session);
-        let request = match &self.pending_binary {
+        let (request, discovered) = match &self.pending_binary {
             Some(PendingBinarySelection::Staging { request, result }) => {
                 use std::sync::mpsc::TryRecvError;
 
@@ -1617,7 +1683,7 @@ impl Desktop {
                 return;
             }
             _ if self.modal.is_some() || self.recording.capturing() => return,
-            Some(PendingBinarySelection::Choosing(request)) => *request,
+            Some(PendingBinarySelection::Choosing(request)) => (*request, None),
             None => {
                 let Some(request) = self.device_editor.take_binary_selection_request() else {
                     return;
@@ -1634,7 +1700,11 @@ impl Desktop {
             );
             return;
         }
-        let std::task::Poll::Ready(choice) = self.downloads.pick_plugin(ctx, request.format) else {
+        let choice = match discovered {
+            Some(path) => std::task::Poll::Ready(Some(downloads::plugin::PluginSource::File(path))),
+            None => self.downloads.pick_plugin(ctx, request.format),
+        };
+        let std::task::Poll::Ready(choice) = choice else {
             self.pending_binary = Some(PendingBinarySelection::Choosing(request));
             return;
         };
@@ -1871,7 +1941,7 @@ impl Desktop {
         if matches!(action, Action::Stop | Action::PlayStop | Action::Seek(_)) {
             self.tempo_recording.cancel();
         }
-        if self.recording.slot_indicator().is_some()
+        if self.recording.slot_take_in_progress()
             && matches!(action, Action::Stop | Action::PlayStop)
         {
             self.stop_slot_capture(None);
@@ -2061,20 +2131,27 @@ impl Desktop {
                     return;
                 }
                 let document = workspace.session.document();
+                let reference = match &location {
+                    file_reveal::ClipLocation::Browser(reference)
+                    | file_reveal::ClipLocation::FileManager(reference) => reference,
+                };
+                let path = document.resolve_sample(reference).or_else(|error| {
+                    self.browser
+                        .origin_paths()
+                        .resolve(reference)
+                        .ok_or_else(|| error.to_string())
+                });
                 let result = match location {
-                    file_reveal::ClipLocation::Browser(reference) => document
-                        .resolve_sample(&reference)
-                        .map_err(|error| error.to_string())
+                    file_reveal::ClipLocation::Browser(_) => path
                         .and_then(|path| self.browser.locate_clip_file(path))
                         .map(|()| {
                             self.clip_maximized = false;
                             self.browser_visible = true;
                             ctx.request_repaint();
                         }),
-                    file_reveal::ClipLocation::FileManager(reference) => document
-                        .resolve_sample(&reference)
-                        .map_err(|error| error.to_string())
-                        .and_then(|path| file_reveal::reveal(&path)),
+                    file_reveal::ClipLocation::FileManager(_) => {
+                        path.and_then(|path| file_reveal::reveal(&path))
+                    }
                 };
                 if let Err(error) = result {
                     self.status(error);
@@ -2091,12 +2168,11 @@ impl Desktop {
                 }
             }
             Action::ImportAt {
-                path,
+                drop,
                 stamp,
-                track,
-                beat,
+                target,
             } => {
-                self.browser.request_insert(path, stamp, track, beat);
+                self.browser.request_drop(drop, stamp, target);
             }
             Action::ImportMidi(stamp, target, drop) => {
                 self.begin_midi_drop(ctx, stamp, target, drop);
@@ -2352,7 +2428,7 @@ impl Desktop {
                         return;
                     }
                 };
-                self.edit(ctx, |session| session.apply(stamp, &commands));
+                self.edit_device_commands(ctx, Some(stamp), &commands, false);
                 if let Some(workspace) = &mut self.workspace
                     && workspace.session.track_index(track).is_some()
                 {
@@ -2416,9 +2492,7 @@ impl Desktop {
             }
             Action::Commands(commands) => {
                 if !commands.is_empty() {
-                    self.edit(ctx, |session| {
-                        session.apply_manual(session.stamp(), &commands)
-                    });
+                    self.edit_device_commands(ctx, None, &commands, true);
                 }
             }
             Action::CommitArticulation(pending) => self.commit_articulation(ctx, pending),
@@ -2432,14 +2506,37 @@ impl Desktop {
                                 fade_at_cut: self.settings.current.fade_audio_on_split,
                             };
                         }
+                        if let Command::SplitAudioClipAtBeat { fade_at_cut, .. } = command {
+                            *fade_at_cut = self.settings.current.fade_audio_on_split;
+                        }
                     }
-                    let mut accepted = false;
-                    self.edit(ctx, |session| {
-                        let result = session.apply_manual(stamp, &commands);
-                        accepted = result.is_ok();
-                        result
-                    });
-                    if accepted && let Some(workspace) = &self.workspace {
+                    let accepted = self.edit_device_commands(ctx, Some(stamp), &commands, true);
+                    if accepted && let Some(workspace) = &mut self.workspace {
+                        use ndms_session::AutomationTarget;
+                        for command in &commands {
+                            let target = match *command {
+                                Command::SetVolume { track, .. } => {
+                                    AutomationTarget::Volume { track }
+                                }
+                                Command::SetPan { track, .. } => AutomationTarget::Pan { track },
+                                Command::SetMasterVolume { .. } => AutomationTarget::MasterVolume,
+                                Command::SetMasterPan { .. } => AutomationTarget::MasterPan,
+                                Command::SetDeviceParameter { device, index, .. } => {
+                                    AutomationTarget::Device {
+                                        device,
+                                        param: index,
+                                    }
+                                }
+                                _ => continue,
+                            };
+                            if workspace.arrangement.follow_automation_control(
+                                &workspace.session,
+                                &workspace.song,
+                                target,
+                            ) {
+                                ctx.request_repaint();
+                            }
+                        }
                         self.studio.keep_selection_after_edit(
                             stamp,
                             workspace.session.stamp(),
@@ -2499,12 +2596,34 @@ impl Desktop {
                     self.show_selection_detail(arrangement::SelectionDetail::Follow, ctx);
                 }
             }
+            Action::ReviewCustomDevice(stamp, target) => {
+                if let Some(workspace) = &mut self.workspace
+                    && workspace.session.stamp() == stamp
+                {
+                    workspace_ui::review_custom_source(ctx, &workspace.session, &target);
+                    if let Some(device) = target.location.track_card()
+                        && self.device_editor.reveal_from_mixer(
+                            &workspace.session,
+                            device.track,
+                            Some(device.id),
+                            false,
+                        )
+                    {
+                        workspace.arrangement.select(device.track);
+                        self.show_selection_detail(arrangement::SelectionDetail::Open, ctx);
+                    }
+                }
+            }
             Action::OpenMixerDevices(generation, track, device) => {
+                let open_native = !self.device_editing_blocked();
                 if let Some(workspace) = &mut self.workspace
                     && workspace.session.stamp().generation == generation
-                    && self
-                        .device_editor
-                        .reveal_from_mixer(&workspace.session, track, device)
+                    && self.device_editor.reveal_from_mixer(
+                        &workspace.session,
+                        track,
+                        device,
+                        open_native,
+                    )
                 {
                     workspace.arrangement.select(track);
                     self.show_selection_detail(arrangement::SelectionDetail::Open, ctx);
@@ -2622,6 +2741,10 @@ impl Desktop {
             && !self.exit_approved;
         if !preview_available {
             self.browser.stop_audition();
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        if !self.controller_launch_available() || self.recording.busy() {
+            self.scripts.cancel_midi_tools();
         }
         if self.pending_project_save.is_some() {
             return;
@@ -2883,7 +3006,7 @@ impl Desktop {
                 &mut workspace.session,
                 &workspace.song.tempo,
                 end_beat,
-                self.recording.capturing(),
+                self.recording.holds_transport(),
                 |launch| self.scripts.launched(ctx, launch),
             );
             if previous != workspace.session.stamp() {
@@ -2945,6 +3068,8 @@ impl Desktop {
 
     fn finish_frame_input(&mut self, ctx: &Context, recording_after_typing: bool) {
         self.typing_input(ctx);
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        self.performance_midi_input(ctx);
         if recording_after_typing {
             self.recording_tick(ctx);
         }
@@ -3081,6 +3206,44 @@ impl Desktop {
         }
     }
 
+    fn tool_keyboard_shortcuts(&self, ctx: &Context, actions: &mut Vec<Action>) {
+        if !self.palette_available()
+            || self.palette.is_some()
+            || self.recording.busy()
+            || self.ime_active
+            || self.ime_input
+            || focused_text(ctx).is_some()
+            || egui::Popup::is_any_open(ctx)
+            || !self.settings.current.has_tool_shortcuts()
+            || !ctx.input(|input| {
+                input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        Event::Key {
+                            pressed: true,
+                            repeat: false,
+                            ..
+                        }
+                    )
+                })
+            })
+            || ctx.memory(|memory| memory.top_modal_layer().is_some())
+        {
+            return;
+        }
+        let Some(workspace) = &self.workspace else {
+            return;
+        };
+        let mut tools = self.scripts.keyboard_tools(&workspace.session);
+        if let Some(index) =
+            ctx.input_mut(|input| self.settings.current.consume_tool_shortcut(input, &tools))
+        {
+            actions.push(Action::RunPaletteTool(
+                tools.swap_remove(index).run(Default::default()),
+            ));
+        }
+    }
+
     fn shortcuts(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         if self.modal.is_some()
             || self.operation_modal_active()
@@ -3091,7 +3254,14 @@ impl Desktop {
             return;
         }
         if self.settings.is_open() {
-            self.settings.capture(ctx);
+            let tools = self
+                .workspace
+                .as_ref()
+                .filter(|_| self.settings.showing_shortcuts())
+                .map_or_else(Vec::new, |workspace| {
+                    self.scripts.keyboard_tools(&workspace.session)
+                });
+            self.settings.capture(ctx, &tools);
             return;
         }
         if self.palette_available() && palette::shortcut(ctx) {
@@ -3419,11 +3589,13 @@ impl eframe::App for Desktop {
             ctx,
             self.workspace.as_ref().map(|workspace| &workspace.session),
         );
+        self.prepare_script_midi_learn(ctx);
         self.draw(ctx, &mut actions);
         if let Some(edit) = self.device_editor.take_compare_edit() {
             actions.push(Action::DeviceEditorEdit(edit));
         }
         self.finish_frame_input(ctx, recording_after_typing);
+        self.tool_keyboard_shortcuts(ctx, &mut deferred);
         actions.extend(deferred);
         for action in actions {
             self.dispatch(action, ctx);
@@ -3439,6 +3611,7 @@ impl eframe::App for Desktop {
         {
             storage.flush();
         }
+        self.prepare_script_midi_learn(ctx);
         let workspace = self.workspace.as_ref();
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         if !self.mcp.host.controllers.simulation_requested() {
@@ -3447,12 +3620,14 @@ impl eframe::App for Desktop {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         let selected = workspace.and_then(Workspace::selected_track);
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        let recording_slots = self.controller_recording_slots();
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         let controller_mode = (
             self.controller_launch_available() && !self.recording.busy(),
-            self.controller_recording_slot(),
+            recording_slots.as_slice(),
         );
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        let (controls, launches) = self.midi_monitor.poll_hosted(
+        let (controls, launches, tools) = self.midi_monitor.poll_hosted(
             ctx,
             workspace.map(|ws| &ws.session),
             selected,
@@ -3470,6 +3645,10 @@ impl eframe::App for Desktop {
             }
             if !controls.is_empty() && !self.recording.busy() && !self.strata_busy() {
                 self.dispatch(Action::Commands(controls), ctx);
+            }
+            if let Some(workspace) = &self.workspace {
+                self.scripts
+                    .queue_midi_tools(&workspace.session, ctx, tools);
             }
             self.sync_mapped_session_sources();
             if let Some(workspace) = &self.workspace

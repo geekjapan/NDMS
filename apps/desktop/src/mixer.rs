@@ -198,6 +198,18 @@ pub(crate) fn show_with_stereo(
         layout
     };
     let output_room = output_layout.output_room() * if show_cue { 2.0 } else { 1.0 };
+    let devices_id = Id::new("mixer-device-section");
+    let devices = ui.data(|data| {
+        data.get_temp::<devices::Visibility>(devices_id)
+            .unwrap_or_default()
+    });
+    let strip_height = if map {
+        155.0
+    } else {
+        ui.available_height()
+            .min(ui.clip_rect().bottom() - ui.cursor().top())
+    };
+    let show_devices = devices.shown(layout, strip_height);
     let show_strips = |ui: &mut Ui, input: &mut MixerInput| {
         let track_height = (ui.available_height()
             - ui.spacing().interact_size.y
@@ -238,26 +250,24 @@ pub(crate) fn show_with_stereo(
                             }
                             let id = ("mixer-strip", ui.layer_id(), track.id);
                             ui.scope_builder(egui::UiBuilder::new().id(id), |ui| {
-                                ui.vertical(|ui| {
-                                    strip(
-                                        ui,
-                                        layout,
-                                        track,
-                                        route,
-                                        session,
-                                        song,
-                                        &returns,
-                                        meters.0.get(index).copied().flatten(),
-                                        stamp,
-                                        &group_links,
-                                        &folds,
-                                        playing,
-                                        selected_strip == Some(track.id),
-                                        stereo_pan,
-                                        input,
-                                    );
-                                    devices::show(ui, layout, track, route, session, input);
-                                });
+                                strip(
+                                    ui,
+                                    layout,
+                                    track,
+                                    route,
+                                    session,
+                                    song,
+                                    &returns,
+                                    meters.0.get(index).copied().flatten(),
+                                    stamp,
+                                    &group_links,
+                                    &folds,
+                                    playing,
+                                    selected_strip == Some(track.id),
+                                    stereo_pan,
+                                    show_devices,
+                                    input,
+                                );
                             });
                         }
                     });
@@ -388,6 +398,30 @@ pub(crate) fn show_with_stereo(
         ui.separator();
         pan_law(ui, &manifest["mixer"], &mut input);
         ui.separator();
+        let device_toggle = ui.selectable_label(show_devices, "Devices").on_hover_text(
+            if !show_devices && devices == devices::Visibility::Auto {
+                "Show Devices even when the Mixer is short"
+            } else {
+                "Show or hide Mixer Devices"
+            },
+        );
+        device_toggle.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::Checkbox,
+                true,
+                show_devices,
+                "Mixer Devices",
+            )
+        });
+        if project_focus(ui, device_toggle).clicked() {
+            let visibility = match (devices, show_devices) {
+                (_, true) => devices::Visibility::Hidden,
+                (devices::Visibility::Auto, false) => devices::Visibility::Pinned,
+                _ => devices::Visibility::Auto,
+            };
+            ui.data_mut(|data| data.insert_temp(devices_id, visibility));
+            ui.ctx().request_repaint();
+        }
         let routes = ui.toggle_value(&mut show_routes, "MIDI routes");
         if project_focus(ui, routes).changed() {
             ui.data_mut(|data| data.insert_persisted(routes_id, show_routes));
@@ -413,6 +447,7 @@ fn strip(
     playing: bool,
     selected: bool,
     stereo_pan: bool,
+    show_devices: bool,
     input: &mut MixerInput,
 ) {
     let compact = layout == StripLayout::Compact;
@@ -506,11 +541,19 @@ fn strip(
             }
             if track.kind == "MIDI" {
                 midi_source_picker(ui, track, routing, session, song, &mut input.commands);
-            } else if !compact {
+            } else if !compact && !show_devices {
                 ui.label(secondary("Gain · linear"));
             }
-            if !compact {
-                track_faders::slider(ui, layout, track, stamp, track_faders::Target::Gain, input);
+            if !compact && !show_devices {
+                track_faders::slider(
+                    ui,
+                    layout,
+                    track,
+                    stamp,
+                    track_faders::Target::Gain,
+                    track_faders::Target::Gain.automated(routing),
+                    input,
+                );
             }
             ui.horizontal(|ui| {
                 ui.label(if compact {
@@ -523,7 +566,15 @@ fn strip(
                         .on_hover_text("Groups keep balance with unity gain at center.");
                 }
             });
-            track_faders::slider(ui, layout, track, stamp, track_faders::Target::Pan, input);
+            track_faders::slider(
+                ui,
+                layout,
+                track,
+                stamp,
+                track_faders::Target::Pan,
+                track_faders::Target::Pan.automated(routing),
+                input,
+            );
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = if compact { 2.0 } else { 5.0 };
                 let size = if compact { [19.0, 18.0] } else { [25.0, 21.0] };
@@ -578,9 +629,34 @@ fn strip(
                     });
                 }
             });
+            if show_devices {
+                ui.scope(|ui| devices::show(ui, layout, track, routing, session, input));
+            }
             if compact {
-                track_faders::compact_gain(ui, track, stamp, meter, playing, input);
+                track_faders::compact_gain(
+                    ui,
+                    track,
+                    stamp,
+                    meter,
+                    playing,
+                    track_faders::Target::Gain.automated(routing),
+                    input,
+                );
             } else {
+                if show_devices {
+                    if track.kind != "MIDI" {
+                        ui.label(secondary("Gain · linear"));
+                    }
+                    track_faders::slider(
+                        ui,
+                        layout,
+                        track,
+                        stamp,
+                        track_faders::Target::Gain,
+                        track_faders::Target::Gain.automated(routing),
+                        input,
+                    );
+                }
                 track_meter(ui, track, stamp.generation, meter, playing);
             }
         });

@@ -43,6 +43,8 @@ pub(crate) struct ProjectView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shared_appearance: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) shared_live: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shared_samples: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shared_sources: Option<String>,

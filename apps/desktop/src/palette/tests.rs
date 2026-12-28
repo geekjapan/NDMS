@@ -568,3 +568,61 @@ fn f1880_palette_replaces_the_focused_chain_card_and_preserves_its_neighbor() {
     app.dispatch(Action::Undo, &ctx);
     assert_eq!(audio_kinds(&app), [4, 7]);
 }
+
+#[test]
+fn palette_fade_at_splits_commits_one_edit_to_both_sides() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    let document = ndms_project::ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "transport": {"bpm": 120},
+            "tracks": [{
+                "type": 0,
+                "audioClips": ([0, 2].map(|start| json!({
+                    "sample": "samples/synthetic.wav", "startBeat": start, "lengthFrames": 48_000
+                })))
+            }]
+        }))
+        .unwrap();
+    let mut workspace = Workspace::new(document, &ctx, false);
+    workspace.assets.waveforms.insert(
+        "samples/synthetic.wav".into(),
+        Ok(std::sync::Arc::new(crate::song::Waveform::from_audio(
+            ndms_media::Audio {
+                sample_rate: 48_000,
+                frames: vec![[0.0; 2]; 48_000],
+            },
+        ))),
+    );
+    workspace.song = crate::song::Song::read(&workspace.session, &workspace.assets);
+    workspace.arrangement.selection = Some(crate::arrangement::Selection {
+        track: workspace.session.track_id(0).unwrap(),
+        clip: Some(0),
+    });
+    let before = workspace.session.document().manifest().clone();
+    app.workspace = Some(workspace);
+
+    open(&mut app, &ctx);
+    let (nodes, _) = frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text("fade at splits".into())],
+    );
+    assert!(!node(&nodes, "Fade at splits   ·   Arrangement").is_disabled());
+    let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert!(
+        matches!(actions.as_slice(), [Action::PanelCommands(_, commands)] if commands.len() == 2)
+    );
+    for action in actions {
+        app.dispatch(action, &ctx);
+    }
+    let session = &app.workspace.as_ref().unwrap().session;
+    let clips = &session.document().manifest()["tracks"][0]["audioClips"];
+    assert_eq!(clips[0]["adsr"]["release"], 0.008);
+    assert_eq!(clips[1]["adsr"]["attack"], 0.008);
+    app.dispatch(Action::Undo, &ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+}

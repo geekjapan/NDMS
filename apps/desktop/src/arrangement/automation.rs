@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::*;
+use ndms_session::AutomationTarget;
 use std::collections::BTreeSet;
 
 #[derive(Default)]
@@ -118,6 +119,48 @@ impl Arrangement {
                 })
                 .collect()
         })
+    }
+
+    pub(crate) fn follow_automation_control(
+        &mut self,
+        session: &ProjectSession,
+        song: &Song,
+        target: AutomationTarget,
+    ) -> bool {
+        match target {
+            AutomationTarget::Volume { track } | AutomationTarget::Pan { track } => {
+                self.automation.shows(self.automation_mode, Some(track))
+                    && song
+                        .track(track)
+                        .is_some_and(|track| self.lanes.follow(session, Some(track), target))
+            }
+            AutomationTarget::Device { .. } => song.tracks.iter().any(|track| {
+                self.automation.shows(self.automation_mode, Some(track.id))
+                    && self.lanes.follow(session, Some(track), target)
+            }),
+            AutomationTarget::MasterPan | AutomationTarget::MasterVolume
+                if self.master_lane_visible(session)
+                    && self.lanes.follow(session, None, target) =>
+            {
+                if !self.automation.shows(self.automation_mode, None) {
+                    self.automation.toggle(None);
+                    self.sizing.changed = true;
+                }
+                self.tempo_lane.select_parameter();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn follow_hosted_control(
+        &mut self,
+        session: &ProjectSession,
+        focus: crate::devices_editor::HostedFocus,
+    ) -> bool {
+        self.automation
+            .shows(self.automation_mode, Some(focus.track))
+            && self.lanes.follow_hosted(session, focus)
     }
 
     pub(crate) fn automation_preview(

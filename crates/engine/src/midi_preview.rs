@@ -3,6 +3,7 @@
 
 use std::mem::swap;
 
+use ndms_clip::ClipEnvelopes;
 use ndms_midi::{MidiEvent, MidiPlayer, MidiTimeline};
 use ndms_mixer::{Automation, MixTarget, Mixer};
 use ndms_project::ProjectDocument;
@@ -19,6 +20,11 @@ pub struct MidiPreview {
 
 enum PreviewEdit {
     Midi(Box<MidiSchedule>),
+    Clip {
+        track: usize,
+        index: usize,
+        curves: ClipEnvelopes,
+    },
     Mixer {
         target: MixTarget,
         curve: Automation,
@@ -96,6 +102,38 @@ impl MidiPreview {
         })
     }
 
+    pub fn prepare_clip_envelopes(
+        document: &ProjectDocument,
+        sample_rate: f64,
+        track: usize,
+        ordinal: usize,
+    ) -> Result<Self, RenderError> {
+        let manifest = document.manifest();
+        let clips = manifest["tracks"][track]["audioClips"]
+            .as_array()
+            .ok_or_else(|| RenderError::InvalidSetting("Missing preview track".into()))?;
+        let clip = clips
+            .get(ordinal)
+            .filter(|clip| clip["active"].as_bool() != Some(false))
+            .ok_or_else(|| RenderError::InvalidSetting("Missing active preview clip".into()))?;
+        // The renderer retains manifest order but omits inactive clips.
+        let index = clips[..ordinal]
+            .iter()
+            .filter(|clip| clip["active"].as_bool() != Some(false))
+            .count();
+        let curves = ClipEnvelopes::prepare(clip)
+            .map_err(|error| RenderError::InvalidSetting(error.to_string()))?;
+        Ok(Self {
+            edit: PreviewEdit::Clip {
+                track,
+                index,
+                curves,
+            },
+            sample_rate,
+            tracks: manifest["tracks"].as_array().map_or(0, Vec::len),
+        })
+    }
+
     pub fn sample_rate(&self) -> f64 {
         self.sample_rate
     }
@@ -104,6 +142,14 @@ impl MidiPreview {
     pub fn replaces(&self, previous: &Self) -> bool {
         match (&self.edit, &previous.edit) {
             (PreviewEdit::Midi(_), PreviewEdit::Midi(_)) => true,
+            (
+                PreviewEdit::Clip { track, index, .. },
+                PreviewEdit::Clip {
+                    track: old_track,
+                    index: old_index,
+                    ..
+                },
+            ) => track == old_track && index == old_index,
             (PreviewEdit::Mixer { target, .. }, PreviewEdit::Mixer { target: old, .. }) => {
                 target == old
             }
@@ -133,6 +179,18 @@ impl Renderer {
                 midi.swap_preview(prepared, self.position, self.tempo.sample_phase());
                 swap(&mut self.midi_preview, &mut prepared.preview);
                 true
+            }
+            PreviewEdit::Clip {
+                track,
+                index,
+                curves,
+            } => {
+                let Some(crate::TrackSource::Clips(clips)) = self.tracks.get_mut(*track) else {
+                    return false;
+                };
+                clips
+                    .get_mut(*index)
+                    .is_some_and(|clip| clip.swap_envelopes(curves))
             }
             PreviewEdit::Mixer {
                 target,

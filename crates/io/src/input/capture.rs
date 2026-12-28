@@ -317,6 +317,9 @@ impl Capture {
 }
 
 #[cfg(test)]
+pub(super) use tests::heap_ops_during;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{ChannelPair, InputChannels};
@@ -350,6 +353,12 @@ mod tests {
 
     fn count_heap_operation() {
         let _ = CAPTURE_HEAP_OPS.try_with(|count| count.set(count.get().map(|count| count + 1)));
+    }
+
+    pub(in crate::input) fn heap_ops_during(run: impl FnOnce()) -> usize {
+        CAPTURE_HEAP_OPS.set(Some(0));
+        run();
+        CAPTURE_HEAP_OPS.replace(None).unwrap()
     }
 
     #[test]

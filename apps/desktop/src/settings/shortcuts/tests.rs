@@ -8,6 +8,7 @@ fn command(key: Key) -> KeyboardShortcut {
 
 fn input(binding: KeyboardShortcut) -> InputState {
     let mut input = InputState::default();
+    input.focused = true;
     input.events.push(Event::Key {
         key: binding.logical_key,
         physical_key: None,
@@ -207,7 +208,7 @@ fn edited_only_toggle_filters_the_visible_settings_rows() {
                 ..Default::default()
             },
             |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| editor.show(ui, &mut prefs));
+                egui::CentralPanel::default().show(ctx, |ui| editor.show(ui, &mut prefs, &[]));
             },
         )
     };
@@ -242,6 +243,7 @@ struct SettingsPane {
     ctx: Context,
     settings: Settings,
     output: egui::FullOutput,
+    tools: Vec<PaletteTool>,
 }
 
 impl SettingsPane {
@@ -250,6 +252,7 @@ impl SettingsPane {
             ctx: Context::default(),
             settings: Settings::default(),
             output: egui::FullOutput::default(),
+            tools: Vec::new(),
         };
         pane.ctx.enable_accesskit();
         theme::install_offscreen(&pane.ctx, false);
@@ -271,8 +274,9 @@ impl SettingsPane {
                 ..Default::default()
             },
             |ctx| {
-                self.settings.capture(ctx);
-                self.settings.show(ctx, true, &[], |_, _, _| {});
+                self.settings.capture(ctx, &self.tools);
+                self.settings
+                    .show(ctx, true, &[], &self.tools, None, |_, _, _| {});
             },
         );
     }
@@ -404,4 +408,66 @@ fn settings_capture_commits_on_return_and_cancels_on_escape_or_leaving_the_row()
     pane.click("Clear");
     assert!(!pane.matches(Open, alternate));
     assert!(pane.matches(Open, command(Key::O)));
+}
+
+#[test]
+fn tool_keyboard_shortcuts_persist_by_id_and_refuse_conflicts() {
+    let mut pane = SettingsPane::new();
+    let session = ndms_session::ProjectSession::new(ndms_project::ProjectDocument::new());
+    let mut tool = PaletteTool::synthetic_form(
+        &session,
+        serde_json::from_value(serde_json::json!({"name":"Synthetic timing"})).unwrap(),
+    );
+    tool.stable_id = Some([1; 16]);
+    pane.tools.push(tool.clone());
+    pane.frame(vec![]);
+    pane.ctx
+        .memory_mut(|memory| memory.request_focus(egui::Id::new("ndms.shortcut-filter")));
+    pane.frame(vec![Event::Text("Synthetic timing".into())]);
+    assert!(pane.node("Your tools").is_some());
+    pane.click("Synthetic timing · Primary shortcut · —");
+
+    pane.press(Key::S, Modifiers::COMMAND);
+    assert!(pane.node("Confirm").unwrap().1.is_disabled());
+    assert!(pane.matches(Save, command(Key::S)));
+    pane.press(Key::K, Modifiers::COMMAND);
+    pane.press(Key::Enter, Modifiers::NONE);
+    pane.click("Apply");
+    assert!(pane.matches(UserTool([1; 16]), command(Key::K)));
+
+    let mut storage = super::super::tests::Store::default();
+    eframe::set_value(&mut storage, "preferences", &pane.settings.current);
+    let mut restored = Preferences::load(Some(&storage));
+    let key = command(Key::K);
+    assert!(
+        restored
+            .consume_tool_shortcut(&mut input(key), &[])
+            .is_none()
+    );
+    tool.title = "Renamed tool".into();
+    assert_eq!(
+        restored.consume_tool_shortcut(&mut input(key), &[tool.clone()]),
+        Some(0)
+    );
+
+    let mut other = tool.clone();
+    other.stable_id = Some([2; 16]);
+    restored.set_test_tool_shortcut([2; 16], key);
+    let mut event = input(key);
+    assert!(
+        restored
+            .consume_tool_shortcut(&mut event, &[tool.clone(), other])
+            .is_none()
+    );
+    assert_eq!(event.events.len(), 1);
+    restored.reset_shortcut(UserTool([2; 16]));
+    let mut repeat = input(key);
+    if let Event::Key { repeat, .. } = &mut repeat.events[0] {
+        *repeat = true;
+    }
+    assert!(
+        restored
+            .consume_tool_shortcut(&mut repeat, &[tool])
+            .is_none()
+    );
 }

@@ -6,6 +6,16 @@ mod wav;
 use std::{fmt, io};
 pub use wav::{DiskAudio, WavReader};
 
+/// Only signed zeros are silent. Keep subnormals and non-finite samples on the normal path.
+#[inline]
+pub fn is_silent(frames: &[[f32; 2]]) -> bool {
+    let Some((&first, tail)) = frames.split_first() else {
+        return true;
+    };
+    let magnitude = |[l, r]: [f32; 2]| (l.to_bits() | r.to_bits()) & 0x7fff_ffff;
+    magnitude(first) == 0 && tail.iter().fold(0, |bits, frame| bits | magnitude(*frame)) == 0
+}
+
 /// Audio frames in left/right order. A decoded mono sample fills both channels.
 #[derive(Clone, Debug)]
 pub struct Audio<Rate = u32> {

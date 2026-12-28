@@ -371,3 +371,89 @@ fn reviewed_destructive_palette_tool_still_requires_confirmation() {
     );
     assert!(!session.can_undo());
 }
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+fn tool_keyboard_shortcuts_run_defaults_and_revalidate_approval() {
+    let mut app = PaletteFixture::new();
+    app.inspect(1);
+    let tool = app
+        .desktop
+        .scripts
+        .keyboard_tools(&app.desktop.workspace.as_ref().unwrap().session)
+        .pop()
+        .unwrap();
+    let chord = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::K);
+    app.desktop
+        .settings
+        .current
+        .set_test_tool_shortcut(tool.stable_id.unwrap(), chord);
+    let fire = |app: &PaletteFixture, focused_text: bool| {
+        let mut actions = Vec::new();
+        let _ = app.ctx.run(
+            egui::RawInput {
+                events: [true, false]
+                    .map(|pressed| egui::Event::Key {
+                        key: chord.logical_key,
+                        physical_key: Some(chord.logical_key),
+                        pressed,
+                        repeat: false,
+                        modifiers: chord.modifiers,
+                    })
+                    .to_vec(),
+                ..Default::default()
+            },
+            |ctx| {
+                if focused_text {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.text_edit_singleline(&mut String::new()).request_focus();
+                    });
+                } else if let Some(id) = crate::focused_text(ctx) {
+                    ctx.memory_mut(|memory| memory.surrender_focus(id));
+                }
+                app.desktop.tool_keyboard_shortcuts(ctx, &mut actions);
+            },
+        );
+        actions
+    };
+    assert!(fire(&app, true).is_empty());
+
+    let actions = fire(&app, false);
+    app.apply(actions);
+    assert_eq!(
+        app.session().document().manifest()["tracks"][0]["name"],
+        "Renamed"
+    );
+    assert_eq!(app.session().playback_tempo().unwrap().bpm_at(0.0), 146.0);
+    let session = app.session();
+    session.undo(session.stamp()).unwrap();
+    assert!(!session.can_undo());
+
+    let stale = fire(&app, false).pop().unwrap();
+    std::fs::write(&app.paths[1], "// source changed before dispatch").unwrap();
+    assert!(fire(&app, false).is_empty());
+    app.desktop.dispatch(stale, &app.ctx);
+    assert!(matches!(&app.desktop.scripts.feedback, Some(Err(_))));
+    assert_eq!(
+        app.session().document().manifest()["tracks"][0]["name"],
+        "Synthetic keys"
+    );
+    assert!(!app.session().can_undo());
+}
+
+#[test]
+fn tool_keyboard_shortcuts_require_one_stable_bundle_id() {
+    let app = PaletteFixture::new();
+    let session = &app.desktop.workspace.as_ref().unwrap().session;
+    let bundle = review_session_script(session, 1).unwrap();
+    let id = bundle.stable_id().unwrap();
+    assert_eq!(bundle.unambiguous_id(session), Some(id));
+
+    let mut manifest = session.document().manifest().clone();
+    let duplicate = manifest["scripting"]["items"][1]["id"].clone();
+    manifest["scripting"]["items"][2]["id"] = duplicate;
+    let ambiguous = ProjectSession::new(session.document().with_manifest(manifest).unwrap());
+    let reviewed = review_session_script(&ambiguous, 1).unwrap();
+    assert_eq!(reviewed.stable_id(), Some(id));
+    assert_eq!(reviewed.unambiguous_id(&ambiguous), None);
+}

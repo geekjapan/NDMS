@@ -226,7 +226,7 @@ fn closing_scripts_discards_destructive_batches_but_preserves_ordinary_runs() {
         if staged {
             app.wait_for(CONFIRM);
         }
-        app.click("Close window");
+        app.click("Close Scripts");
         app.reopen();
         let nodes = app.wait_for("Run script");
         assert!(button(&nodes, CONFIRM).is_none());
@@ -241,7 +241,7 @@ fn closing_scripts_discards_destructive_batches_but_preserves_ordinary_runs() {
     }});"#,
     );
     app.click("Run script");
-    app.click("Close window");
+    app.click("Close Scripts");
     app.reopen();
     app.wait_for("Run script");
     assert_eq!(

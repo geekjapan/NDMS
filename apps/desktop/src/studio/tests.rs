@@ -882,7 +882,7 @@ fn armed_empty_slot_exposes_record_and_cancel_actions() {
         panel.show_session(ui, &session, &runtime, TRACK_MENU)
     });
     assert_eq!(clicked.record_slot, Some((track, 0)));
-    runtime.launch.as_mut().unwrap().recording_slot = Some((track, 0, true));
+    runtime.launch.as_mut().unwrap().recording_slots = vec![(track, 0, true)];
     runtime.session_recording = true;
     let (_, tree) = frame(&ctx, vec![], |ui| {
         panel.show_session(ui, &session, &runtime, TRACK_MENU)
@@ -895,7 +895,7 @@ fn armed_empty_slot_exposes_record_and_cancel_actions() {
     let (clicked, _) = frame(&ctx, activate(cancel), |ui| {
         panel.show_session(ui, &session, &runtime, TRACK_MENU)
     });
-    assert!(clicked.stop_slot_recording);
+    assert_eq!(clicked.stop_slot_recording, Some(track));
     assert!(clicked.record_slot.is_none());
 }
 

@@ -23,7 +23,7 @@ mod mcp;
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
-mod plugin;
+pub(crate) mod plugin;
 
 const MAX_SKILL_PREVIEW_BYTES: usize = 32 * 1024;
 

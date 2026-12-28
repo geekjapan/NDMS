@@ -9,11 +9,12 @@ use ndms_session::{DeviceKind, MidiInputRouting, external_midi_route};
 use super::*;
 use crate::devices_editor::chain_rows;
 
-struct Route {
+struct Route<'a> {
     track: TrackId,
     name: String,
     sources: Vec<(String, String)>,
     destination: (String, String),
+    output_uid: Option<&'a str>,
 }
 
 pub(super) fn show(
@@ -71,20 +72,29 @@ pub(super) fn show(
                     },
                 )
             }));
-            let destination = if saved["instrument"]["kind"].as_i64() == Some(19) {
-                external_destination(manifest, &saved["instrument"]["externalMidi"])
+            let (destination, output_uid) = if saved["instrument"]["kind"].as_i64() == Some(19) {
+                let settings = &saved["instrument"]["externalMidi"];
+                let route = external_midi_route(manifest, settings);
+                let output_uid = route
+                    .and_then(|route| route["outputUid"].as_str())
+                    .filter(|uid| !uid.is_empty());
+                (
+                    external_destination(settings, route, output_uid),
+                    output_uid,
+                )
             } else {
                 let name = chain_rows(session, track.id, saved, DeviceKind::Instrument)
                     .next()
                     .map(|(_, name, _)| name)
                     .unwrap_or_else(|| "No instrument".into());
-                (String::new(), format!("Out · {name}"))
+                ((String::new(), format!("Out · {name}")), None)
             };
             Some(Route {
                 track: track.id,
                 name: track.title.clone(),
                 sources,
                 destination,
+                output_uid,
             })
         })
         .collect();
@@ -111,6 +121,7 @@ pub(super) fn show(
             rows.iter().map(|row| &row.destination),
         );
     });
+    let output = destination.strip_prefix("port:");
     let height =
         (ui.available_height() - ui.spacing().interact_size.y - 2.0 * ui.spacing().item_spacing.y)
             .max(65.0);
@@ -121,7 +132,9 @@ pub(super) fn show(
             let mut shown = false;
             for row in &rows {
                 if !source.is_empty() && !row.sources.iter().any(|(key, _)| key == &source)
-                    || !destination.is_empty() && row.destination.0 != destination
+                    || !destination.is_empty()
+                        && row.destination.0 != destination
+                        && output.is_none_or(|uid| row.output_uid != Some(uid))
                 {
                     continue;
                 }
@@ -227,12 +240,12 @@ fn channels(mask: u16) -> String {
     }
 }
 
-fn external_destination(manifest: &Value, settings: &Value) -> (String, String) {
+fn external_destination(
+    settings: &Value,
+    route: Option<&Value>,
+    uid: Option<&str>,
+) -> (String, String) {
     let role = settings["roleId"].as_str().filter(|id| !id.is_empty());
-    let route = external_midi_route(manifest, settings);
-    let uid = route
-        .and_then(|route| route["outputUid"].as_str())
-        .filter(|uid| !uid.is_empty());
     let channel = match settings["channel"].as_u64().unwrap_or(0) {
         0 => "Keep channels".into(),
         ch @ 1..=16 => format!("Ch {ch}"),

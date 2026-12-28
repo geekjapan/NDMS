@@ -1,0 +1,507 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LibraryDirectoryIdentity(u64, u64);
+
+/// An existing local library located by a traversal that rejects linked directories.
+pub struct LibraryDirectory {
+    path: PathBuf,
+    handle: File,
+    identity: LibraryDirectoryIdentity,
+    #[cfg(windows)]
+    _ancestors: Vec<File>,
+}
+
+impl LibraryDirectory {
+    pub fn open(path: &Path, create: bool) -> io::Result<Self> {
+        #[cfg(unix)]
+        let handle = open_directory(path, create)?;
+        #[cfg(windows)]
+        let (handle, ancestors) = {
+            let mut handles = ndms_project::windows_files::lock_directory(path, create)?;
+            (handles.pop().expect("checked drive handle"), handles)
+        };
+        #[cfg(not(any(unix, windows)))]
+        let handle = unsupported()?;
+        let identity = identity(&handle)?;
+        Ok(Self {
+            path: path.into(),
+            handle,
+            identity,
+            #[cfg(windows)]
+            _ancestors: ancestors,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn identity(&self) -> LibraryDirectoryIdentity {
+        self.identity
+    }
+
+    pub fn check_current(&self) -> io::Result<()> {
+        if Self::open(&self.path, false)?.identity != self.identity {
+            return Err(io::Error::other("The script library directory changed"));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub fn names(&self) -> io::Result<impl Iterator<Item = io::Result<OsString>> + use<>> {
+        use std::os::unix::ffi::OsStrExt;
+
+        Ok(rustix::fs::Dir::read_from(&self.handle)?.map(|entry| {
+            let entry = entry?;
+            Ok(OsStr::from_bytes(entry.file_name().to_bytes()).to_owned())
+        }))
+    }
+
+    #[cfg(windows)]
+    pub fn names(&self) -> io::Result<impl Iterator<Item = io::Result<OsString>> + use<>> {
+        Ok(std::fs::read_dir(&self.path)?.map(|entry| entry.map(|entry| entry.file_name())))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub fn names(&self) -> io::Result<std::iter::Empty<io::Result<OsString>>> {
+        unsupported()
+    }
+
+    pub fn exists(&self, name: impl AsRef<OsStr>) -> io::Result<bool> {
+        let name = name.as_ref();
+        validate_name(name)?;
+        #[cfg(unix)]
+        let info = rustix::fs::statat(&self.handle, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(io::Error::from);
+        #[cfg(windows)]
+        let info = std::fs::symlink_metadata(self.path.join(name));
+        #[cfg(not(any(unix, windows)))]
+        let info = unsupported::<()>();
+        match info {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn read(&self, name: &OsStr, limit: usize) -> Result<String, crate::ScriptError> {
+        validate_name(name)?;
+        #[cfg(unix)]
+        let file = {
+            use rustix::fs::{Mode, OFlags, openat};
+            File::from(
+                openat(
+                    &self.handle,
+                    name,
+                    OFlags::RDONLY | read_flags(),
+                    Mode::empty(),
+                )
+                .map_err(io::Error::from)?,
+            )
+        };
+        #[cfg(windows)]
+        let file = ndms_project::windows_files::open_dependency(&self.handle, Path::new(name))?;
+        #[cfg(not(any(unix, windows)))]
+        let file: File = unsupported()?;
+        if !file.metadata()?.is_file() {
+            return Err(crate::ScriptError::Input("expected a regular library file"));
+        }
+        let raw = crate::process::read_bounded(file, limit)?;
+        String::from_utf8(raw).map_err(|_| crate::ScriptError::Input("library file is not UTF-8"))
+    }
+
+    pub fn update_lock(&self) -> io::Result<File> {
+        self.check_current()?;
+        let name = ".ndms-script-library.lock";
+        #[cfg(unix)]
+        let file = {
+            use rustix::fs::{Mode, OFlags, openat};
+            use std::os::unix::fs::MetadataExt;
+
+            let file = File::from(openat(
+                &self.handle,
+                name,
+                read_flags() | OFlags::RDWR | OFlags::CREATE,
+                Mode::RUSR | Mode::WUSR,
+            )?);
+            let metadata = file.metadata()?;
+            if !metadata.is_file() || metadata.nlink() != 1 {
+                return Err(io::Error::other("Expected a regular library lock file"));
+            }
+            file
+        };
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+                FILE_SHARE_WRITE,
+            };
+
+            let file = File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(self.path.join(name))?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            {
+                return Err(io::Error::other("Expected a regular library lock file"));
+            }
+            file
+        };
+        #[cfg(not(any(unix, windows)))]
+        let file: File = unsupported()?;
+        file.try_lock().map_err(io::Error::from)?;
+        self.check_current()?;
+        Ok(file)
+    }
+
+    pub fn stage(&self, text: &str) -> io::Result<StagedLibraryFile<'_>> {
+        self.check_current()?;
+        let name = format!(".ndms-stage-{}", crate::new_script_id());
+        #[cfg(unix)]
+        let mut file = {
+            use rustix::fs::{Mode, OFlags, openat};
+
+            File::from(openat(
+                &self.handle,
+                name.as_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )?)
+        };
+        #[cfg(windows)]
+        let mut file = File::options()
+            .write(true)
+            .create_new(true)
+            .open(self.path.join(&name))?;
+        #[cfg(not(any(unix, windows)))]
+        let mut file: File = unsupported()?;
+        let stage = StagedLibraryFile {
+            directory: self,
+            name: Some(name),
+        };
+        let result = file
+            .write_all(text.as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        result?;
+        Ok(stage)
+    }
+
+    #[cfg(unix)]
+    fn move_file(&self, source: &str, destination: &OsStr, replace: bool) -> io::Result<()> {
+        if replace {
+            rustix::fs::renameat(&self.handle, source, &self.handle, destination)?;
+        } else {
+            move_new(&self.handle, source, destination)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn move_file(&self, source: &str, destination: &OsStr, replace: bool) -> io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
+
+        let source: Vec<_> = self
+            .path
+            .join(source)
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect();
+        let destination: Vec<_> = self
+            .path
+            .join(destination)
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect();
+        let flags = if replace {
+            MOVEFILE_REPLACE_EXISTING
+        } else {
+            0
+        };
+        // SAFETY: both strings are NUL-terminated and live through the call.
+        if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), flags) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+pub struct StagedLibraryFile<'a> {
+    directory: &'a LibraryDirectory,
+    name: Option<String>,
+}
+
+impl StagedLibraryFile<'_> {
+    pub fn replace(self, destination: impl AsRef<OsStr>) -> io::Result<()> {
+        self.publish(destination.as_ref(), true)
+    }
+
+    pub fn publish_new(self, destination: impl AsRef<OsStr>) -> io::Result<()> {
+        self.publish(destination.as_ref(), false)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn publish(mut self, destination: &OsStr, replace: bool) -> io::Result<()> {
+        validate_name(destination)?;
+        self.directory.check_current()?;
+        let name = self.name.as_deref().expect("unpublished staging file");
+        self.directory.move_file(name, destination, replace)?;
+        self.name = None;
+        self.directory.check_current()
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn publish(self, _: &OsStr, _: bool) -> io::Result<()> {
+        unsupported()
+    }
+}
+
+impl Drop for StagedLibraryFile<'_> {
+    fn drop(&mut self) {
+        let Some(name) = self.name.as_deref() else {
+            return;
+        };
+        #[cfg(unix)]
+        let _ = rustix::fs::unlinkat(&self.directory.handle, name, rustix::fs::AtFlags::empty());
+        #[cfg(windows)]
+        let _ = std::fs::remove_file(self.directory.path.join(name));
+    }
+}
+
+fn validate_name(name: &OsStr) -> io::Result<()> {
+    // Valid IDs and the staging and lock names only use these characters.
+    if name.to_str().is_some_and(|name| {
+        !matches!(name, "" | "." | "..")
+            && !name.ends_with('.')
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+    }) {
+        return Ok(());
+    }
+    Err(io::ErrorKind::InvalidInput.into())
+}
+
+#[cfg(unix)]
+fn read_flags() -> rustix::fs::OFlags {
+    use rustix::fs::OFlags;
+    OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY
+}
+
+#[cfg(unix)]
+fn identity(file: &File) -> io::Result<LibraryDirectoryIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    Ok(LibraryDirectoryIdentity(metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+fn identity(file: &File) -> io::Result<LibraryDirectoryIdentity> {
+    let (volume, index) = ndms_project::windows_files::file_identity(file)?;
+    Ok(LibraryDirectoryIdentity(volume, index))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn identity(_: &File) -> io::Result<LibraryDirectoryIdentity> {
+    unsupported()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn unsupported<T>() -> io::Result<T> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(unix)]
+fn open_directory(path: &Path, create: bool) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
+    use rustix::io::Errno;
+    use std::path::Component;
+
+    let mut parts = path.components();
+    if parts.next() != Some(Component::RootDir)
+        || parts
+            .clone()
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY;
+    let mut parent = open("/", flags, Mode::empty())?;
+    for part in parts {
+        let name = part.as_os_str();
+        parent = match openat(&parent, name, flags, Mode::empty()) {
+            Err(Errno::NOENT) if create => {
+                match mkdirat(&parent, name, Mode::RUSR | Mode::WUSR | Mode::XUSR) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(error) => return Err(error.into()),
+                }
+                openat(&parent, name, flags, Mode::empty())?
+            }
+            result => result?,
+        };
+    }
+    Ok(parent.into())
+}
+
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "redox"
+))]
+fn move_new(directory: &File, source: &str, destination: &OsStr) -> io::Result<()> {
+    use rustix::fs::{RenameFlags, renameat_with};
+    renameat_with(
+        directory,
+        source,
+        directory,
+        destination,
+        RenameFlags::NOREPLACE,
+    )?;
+    Ok(())
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "redox"
+    ))
+))]
+fn move_new(directory: &File, source: &str, destination: &OsStr) -> io::Result<()> {
+    use rustix::fs::{AtFlags, linkat, unlinkat};
+    linkat(directory, source, directory, destination, AtFlags::empty())?;
+    unlinkat(directory, source, AtFlags::empty())?;
+    Ok(())
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> io::Result<Self> {
+            let path = std::env::temp_dir()
+                .canonicalize()?
+                .join(crate::new_script_id());
+            fs::create_dir(&path)?;
+            Ok(Self(path))
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn library_directory_stages_and_locks_without_clobbering_existing_files() -> io::Result<()> {
+        let fixture = Fixture::new()?;
+        let path = fixture.0.join("state/scripting/library");
+        let directory = LibraryDirectory::open(&path, true)?;
+        let lock = directory.update_lock()?;
+        assert!(directory.update_lock().is_err());
+        drop(lock);
+        assert!(directory.update_lock().is_ok());
+
+        directory.stage("first")?.publish_new("tool.js")?;
+        let error = directory
+            .stage("second")?
+            .publish_new("tool.js")
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(path.join("tool.js"))?, "first");
+
+        directory.stage("second")?.replace("tool.js")?;
+        assert_eq!(fs::read_to_string(path.join("tool.js"))?, "second");
+        assert!(
+            directory
+                .names()?
+                .all(|name| !name.unwrap().to_string_lossy().starts_with(".ndms-stage-"))
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn library_directory_rejects_a_linked_ancestor_before_creating_any_directories()
+    -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new()?;
+        let outside = fixture.0.join("outside");
+        fs::create_dir(&outside)?;
+        let link = fixture.0.join("link");
+        symlink(&outside, &link)?;
+        let path = link.join("state/scripting/library");
+        assert!(LibraryDirectory::open(&path, false).is_err());
+        assert!(LibraryDirectory::open(&path, true).is_err());
+        assert_eq!(fs::read_dir(outside)?.count(), 0);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn library_directory_never_publishes_or_cleans_up_through_a_replaced_path() -> io::Result<()> {
+        let fixture = Fixture::new()?;
+        let state = fixture.0.join("state");
+        let path = state.join("scripting/library");
+        let original = LibraryDirectory::open(&path, true)?;
+        let staged = original.stage("original")?;
+        let staged_name = staged.name.clone().unwrap();
+
+        let displaced = fixture.0.join("displaced");
+        fs::rename(&state, &displaced)?;
+        let replacement = LibraryDirectory::open(&path, true)?;
+        assert_ne!(original.identity(), replacement.identity());
+        fs::write(path.join(&staged_name), "unrelated")?;
+        fs::write(path.join("tool.js"), "untouched")?;
+
+        assert!(staged.replace("tool.js").is_err());
+        assert!(original.update_lock().is_err());
+        assert!(!path.join(".ndms-script-library.lock").exists());
+        assert_eq!(fs::read_to_string(path.join("tool.js"))?, "untouched");
+        assert_eq!(fs::read_to_string(path.join(&staged_name))?, "unrelated");
+        assert!(
+            !displaced
+                .join("scripting/library")
+                .join(staged_name)
+                .exists()
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn library_directory_holds_every_windows_ancestor_in_place() -> io::Result<()> {
+        let fixture = Fixture::new()?;
+        let state = fixture.0.join("state");
+        let directory = LibraryDirectory::open(&state.join("scripting/library"), true)?;
+        let displaced = fixture.0.join("displaced");
+        assert!(fs::rename(&state, &displaced).is_err());
+        drop(directory);
+        fs::rename(state, displaced)?;
+        Ok(())
+    }
+}

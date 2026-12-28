@@ -1318,6 +1318,11 @@ impl Control {
         self.session.event_loss()
     }
 
+    /// Stamp accepted by new requests, including a graph waiting for its first callback.
+    pub fn requested_stamp(&self) -> GraphStamp {
+        self.intent.stamp
+    }
+
     pub fn snapshot_for(&self, stamp: GraphStamp) -> Option<Snapshot> {
         let snapshot = self.snapshot();
         (self.intent.stamp == stamp && snapshot.stamp == stamp && !snapshot.closed)
