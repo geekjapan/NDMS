@@ -89,6 +89,21 @@ impl<'a> Owner<'a> {
         self.track.map(|t| t.id)
     }
 
+    fn lane_key(&self, lane: &Value) -> Option<Address> {
+        if lane["target"].as_i64() == Some(3)
+            && lane["deviceIndex"].as_i64().unwrap_or(-1) == -1
+            && lane["chain"].is_null()
+            && (lane["slot"].is_null() || lane["slot"].as_i64() == Some(-1))
+        {
+            let kind = i32::try_from(self.node["instrument"]["kind"].as_i64()?).ok()?;
+            let id = lane["pluginParamId"].as_str()?;
+            let index = ndms_session::builtin_instrument_parameter_index(kind, id)?;
+            ndms_instruments::named_automation_parameter(kind, index)?;
+            return Some(Address(2, -1, index as i64));
+        }
+        Address::from_lane(lane).filter(|key| !matches!(key, Address(2, -1, _)))
+    }
+
     fn points(&self, key: Address) -> Option<&[Value]> {
         if self.track.is_none() && key == VOLUME {
             return Some(array(
@@ -97,12 +112,16 @@ impl<'a> Owner<'a> {
         }
         let mut lanes = array(&self.node["automation"])
             .iter()
-            .filter(|row| Address::from_lane(row) == Some(key));
+            .filter(|row| self.lane_key(row) == Some(key));
         let Some(lane) = lanes.next() else {
             return Some(&[]);
         };
         if lanes.next().is_some()
-            || Address::concealed(lane)
+            || if matches!(key, Address(2, -1, _)) {
+                lane["suppressRead"] == true
+            } else {
+                Address::concealed(lane)
+            }
             || (!lane["points"].is_null() && !lane["points"].is_array())
         {
             return None;
@@ -376,7 +395,7 @@ impl Row {
         let key = array(&owner.node["automation"])
             .iter()
             .filter(|lane| !array(&lane["points"]).is_empty())
-            .filter_map(Address::from_lane)
+            .filter_map(|lane| owner.lane_key(lane))
             .find_map(|key| {
                 owner.points(key)?;
                 let control = self.resolve(owner, key)?;

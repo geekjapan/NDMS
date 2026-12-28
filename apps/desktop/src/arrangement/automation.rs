@@ -121,6 +121,43 @@ impl Arrangement {
         })
     }
 
+    pub(crate) fn reveal_automation_control(
+        &mut self,
+        session: &ProjectSession,
+        song: &Song,
+        id: Option<TrackId>,
+        target: AutomationTarget,
+    ) -> bool {
+        let track = match id {
+            Some(id) => {
+                let Some(track) = song.track(id) else {
+                    return false;
+                };
+                Some(track)
+            }
+            None => None,
+        };
+        if !self.lanes.follow(session, track, target) {
+            return false;
+        }
+        if !self.automation.shows(self.automation_mode, id) {
+            if id.is_none() {
+                self.automation.toggle(None);
+                self.sizing.changed = true;
+            } else {
+                self.toggle_automation_lane(id, session);
+            }
+        }
+        if let Some(id) = id {
+            self.select(id);
+            self.reveal_track = Some(id);
+        } else {
+            self.select_master();
+            self.tempo_lane.select_parameter();
+        }
+        true
+    }
+
     pub(crate) fn follow_automation_control(
         &mut self,
         session: &ProjectSession,
@@ -151,6 +188,23 @@ impl Arrangement {
             }
             _ => false,
         }
+    }
+
+    pub(crate) fn reveal_hosted_control(
+        &mut self,
+        session: &ProjectSession,
+        focus: crate::devices_editor::HostedFocus,
+    ) -> bool {
+        let track = focus.track;
+        if !self.lanes.follow_hosted(session, focus) {
+            return false;
+        }
+        if !self.automation.shows(self.automation_mode, Some(track)) {
+            self.toggle_automation_lane(Some(track), session);
+        }
+        self.select(track);
+        self.reveal_track = Some(track);
+        true
     }
 
     pub(crate) fn follow_hosted_control(

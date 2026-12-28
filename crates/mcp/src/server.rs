@@ -630,7 +630,27 @@ impl McpServer {
         &self,
         session: &ProjectSession,
     ) -> Option<crate::LiveReadPublication> {
-        crate::LiveReadPublication::capture(&self.catalogs, session, self.toolsets)
+        self.script_live_with_controllers(session, None)
+    }
+
+    pub fn script_live_with_controllers(
+        &self,
+        session: &ProjectSession,
+        views: Option<crate::ControllerReadSnapshot>,
+    ) -> Option<crate::LiveReadPublication> {
+        crate::LiveReadPublication::capture(&self.catalogs, session, self.toolsets, views)
+    }
+
+    /// Grant local scripts a separate, project-bound view of the shared controller input.
+    pub fn share_controllers_with_scripts(&mut self, generation: Option<u64>) {
+        let mut catalogs = self.catalogs.lock().expect("MCP catalog lock");
+        let host = &mut catalogs.host;
+        let generation =
+            generation.filter(|_| host.controllers.share && self.has_toolset("scripting"));
+        if host.script_controllers != generation {
+            host.live_lease = Arc::default();
+            host.script_controllers = generation;
+        }
     }
 
     /// Publish meters the owner already reads from the active engine.
@@ -724,6 +744,9 @@ impl McpServer {
             .update(|host| {
                 if host.controllers == grants {
                     return false;
+                }
+                if !grants.share && host.script_controllers.take().is_some() {
+                    host.live_lease = Arc::default();
                 }
                 host.controllers = grants;
                 true

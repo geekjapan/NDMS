@@ -119,6 +119,24 @@ pub fn supports_live_parameter(kind: i32, index: usize) -> bool {
     }
 }
 
+/// The leaf parameters implemented by named timeline automation.
+pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static str> {
+    let id = REGISTRATIONS
+        .iter()
+        .find(|entry| entry.kind == kind)?
+        .parameters
+        .get(index)?
+        .id;
+    match (kind, id) {
+        (5, "bend" | "cutoff")
+        | (6, "fil1freq")
+        | (12, "bank" | "bank_switch" | "volume")
+        | (16, "dist" | "tremdepth" | "pedal") => Some(id),
+        (18, _) if twin_authoring::twin_automation_parameter_supported(index) => Some(id),
+        _ => None,
+    }
+}
+
 pub(crate) trait VoiceEngine: Send {
     fn sampler_mut(&mut self) -> Option<&mut sampler::Sampler> {
         None

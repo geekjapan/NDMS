@@ -17,14 +17,34 @@ struct LaneAddress {
     kind: i64,
     device: i64,
     param: i64,
-    plugin_parameter: Option<(crate::PluginId, u32)>,
+    parameter_id: Option<ParameterId>,
     range: (f64, f64),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ParameterId {
+    Builtin(&'static str),
+    Plugin(crate::PluginId, u32),
+}
+
+impl ParameterId {
+    pub(crate) fn matches(self, lane: &Value) -> bool {
+        let id = lane["pluginParamId"].as_str();
+        let slot = &lane["slot"];
+        (slot.is_null() || slot.as_i64() == Some(-1))
+            && match self {
+                Self::Builtin(name) => id == Some(name),
+                Self::Plugin(plugin, parameter) => {
+                    id.and_then(|id| plugin.automation_parameter_number(id)) == Some(parameter)
+                }
+            }
+    }
 }
 
 impl LaneAddress {
     fn read(edit: &Candidate<'_>, target: AutomationTarget) -> Result<Self, SessionError> {
         use AutomationTarget::*;
-        let mut plugin_parameter = None;
+        let mut parameter_id = None;
         let (track, kind, device, param, range) = match target {
             MasterVolume => {
                 return Err(SessionError::InvalidEdit(
@@ -83,18 +103,36 @@ impl LaneAddress {
                         "hosted effect sidechain is unsupported",
                     ));
                 }
-                plugin_parameter = Some((plugin, parameter));
+                parameter_id = Some(ParameterId::Plugin(plugin, parameter));
                 (track, 3, index as i64, -1, (0.0, 1.0))
             }
             Device { device, param } => {
                 let pos = device::position(edit, device)?;
-                let range = device::parameter_range(device::get(edit, pos), pos.kind, param)?;
+                let node = device::get(edit, pos);
+                let range = device::parameter_range(node, pos.kind, param)?;
                 let (kind, address) = match pos.kind {
-                    DeviceKind::Instrument => (2, -1),
+                    DeviceKind::Instrument => {
+                        parameter_id = ndms_instruments::named_automation_parameter(
+                            device::code(node, pos.kind)?,
+                            param,
+                        )
+                        .map(ParameterId::Builtin);
+                        (if parameter_id.is_some() { 3 } else { 2 }, -1)
+                    }
                     DeviceKind::Audio => (2, pos.index as i64),
                     DeviceKind::Midi => (4, pos.index as i64),
                 };
-                (Some(pos.track), kind, address, param as i64, range)
+                (
+                    Some(pos.track),
+                    kind,
+                    address,
+                    if parameter_id.is_some() {
+                        -1
+                    } else {
+                        param as i64
+                    },
+                    range,
+                )
             }
         };
         Ok(Self {
@@ -102,7 +140,7 @@ impl LaneAddress {
             kind,
             device,
             param,
-            plugin_parameter,
+            parameter_id,
             range,
         })
     }
@@ -114,31 +152,38 @@ impl LaneAddress {
             .filter(|(_, lane)| {
                 lane.is_object()
                     && lane["chain"].is_null()
-                    && lane["slot"].is_null()
                     && lane["target"].as_i64().unwrap_or(0) == self.kind
                     && lane["deviceIndex"].as_i64().unwrap_or(-1) == self.device
-                    && if let Some((plugin, parameter)) = self.plugin_parameter {
-                        lane["pluginParamId"]
-                            .as_str()
-                            .and_then(|id| plugin.automation_parameter_number(id))
-                            == Some(parameter)
+                    && if let Some(id) = self.parameter_id {
+                        id.matches(lane)
                     } else {
-                        lane["paramIndex"].as_i64().unwrap_or(-1) == self.param
+                        lane["slot"].is_null()
+                            && lane["paramIndex"].as_i64().unwrap_or(-1) == self.param
                     }
             });
-        let first = matches.next().map(|(index, _)| index);
+        let first = matches.next();
+        if self.parameter_id.is_some()
+            && first.is_some_and(|(_, lane)| lane["suppressRead"] == true)
+        {
+            return Err(SessionError::InvalidEdit("automation lane is suppressed"));
+        }
         if matches.next().is_some() {
             return Err(SessionError::InvalidEdit(
                 "automation target resolves to more than one lane",
             ));
         }
-        Ok(first)
+        Ok(first.map(|(index, _)| index))
     }
 
     fn new_row(&self) -> Value {
         let mut row = json!({"target":self.kind, "deviceIndex":self.device, "paramIndex":self.param, "points":[]});
-        if let Some((plugin, parameter)) = self.plugin_parameter {
-            row["pluginParamId"] = json!(plugin.automation_parameter_id(parameter));
+        if let Some(id) = self.parameter_id {
+            row["pluginParamId"] = match id {
+                ParameterId::Builtin(id) => json!(id),
+                ParameterId::Plugin(plugin, parameter) => {
+                    json!(plugin.automation_parameter_id(parameter))
+                }
+            };
         }
         row
     }

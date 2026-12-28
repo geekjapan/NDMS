@@ -351,3 +351,51 @@ fn gamepad_overrun_reports_an_incomplete_take_and_keeps_previously_recorded_note
         5000.0 / FRAMES_PER_BEAT,
     );
 }
+
+#[test]
+fn f2068_a_disabled_physical_pair_does_not_open_an_input_or_block_other_armed_tracks() {
+    let (ctx, mut app) = fixture();
+    let scratch = tempfile::tempdir().unwrap();
+    app.recording.recovery_root = Some(scratch.path().to_owned());
+    let session = &app.workspace.as_ref().unwrap().session;
+    let mut manifest = session.document().manifest().clone();
+    manifest["tracks"].as_array_mut().unwrap().push(json!({
+        "type": 0, "name": "Disabled stereo", "armed": true, "monitor": true,
+        "inputFirst": 3, "inputWidth": 2
+    }));
+    let document = session.document().with_manifest(manifest).unwrap();
+    app.workspace = Some(Workspace::new(document, &ctx, false));
+    app.recording
+        .set_test_audio_inputs(Some("synthetic:A"), &[("synthetic:A", 4)]);
+    let mut setup = crate::settings::input_setup::InputSetup::default();
+    setup.disabled.insert(3);
+    app.settings
+        .current
+        .audio_input_setups
+        .insert("synthetic:A".into(), setup);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let stamp = session.stamp();
+    let settings = app.recording.input_settings(&app.settings.current);
+    assert!(!has_armed_hardware(session, &settings));
+    app.start_recording(stamp, 0.0, false).unwrap();
+    let Phase::Capturing(capture) = &app.recording.phase else {
+        panic!("expected the armed gamepad track to record");
+    };
+    assert!(capture.input.is_none());
+    assert!(!capture.monitoring());
+    assert_eq!(capture.report().disabled_tracks, 1);
+    let anchor = capture.gamepad_start().unwrap();
+    input(&ctx, &mut app, &[sample(&[11])], at_frame(anchor, 100));
+    input(&ctx, &mut app, &[sample(&[0])], at_frame(anchor, 6000));
+    input(&ctx, &mut app, &[], at_frame(anchor, 12_000));
+    let take = finish(&mut app, 24_000);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let (adopted, _) = take.prepare_for_adoption(session, stamp).unwrap();
+    let tracks = adopted.manifest()["tracks"].as_array().unwrap();
+    assert_eq!(
+        tracks[0]["midiClips"][0]["notes"].as_array().unwrap().len(),
+        1
+    );
+    assert!(tracks[4]["audioClips"].is_null());
+    assert_eq!(hardware_channels(&tracks[4]), Ok((2, 2)));
+}

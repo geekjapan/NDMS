@@ -764,6 +764,11 @@ impl<'a> Candidate<'a> {
                 beat,
                 point,
             } => crate::curves::automation(self, *target, *beat, *point)?,
+            ClearMasterVolumeAutomation => {
+                if !self.manifest["masterVolumeAutomation"].is_null() {
+                    list(&mut self.manifest, "masterVolumeAutomation")?.clear();
+                }
+            }
             AddAutomationLane { target } => crate::curves::add_automation(self, *target)?,
             EditBuiltinAutomation {
                 track,

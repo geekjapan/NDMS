@@ -78,9 +78,11 @@ use crate::theme::*;
 pub(crate) use asio::Selection as AsioSelection;
 pub(crate) use routing_edit::RoutingEdit;
 
+#[derive(Clone, Copy)]
 pub(crate) struct AsioInput<'a> {
     pub(crate) config: &'a ndms_io::InputConfig,
     pub(crate) active_channels: &'a [bool],
+    pub(crate) names: &'a [String],
 }
 
 #[cfg(any(
@@ -1140,11 +1142,21 @@ impl Playback {
         Ok(())
     }
 
-    pub(crate) fn unapproved_custom_devices(
+    pub(crate) fn custom_device_reviews(
         &mut self,
         session: &ProjectSession,
-    ) -> Vec<&custom_devices::ReviewTarget> {
-        self.custom_permissions.unapproved(session)
+    ) -> custom_devices::Reviews<'_> {
+        self.custom_permissions.reviews(session)
+    }
+
+    pub(crate) fn custom_review_telemetry(
+        &self,
+        review: &custom_devices::Review,
+        stamp: ndms_session::Stamp,
+    ) -> Option<&ndms_engine::custom::CustomTelemetry> {
+        self.custom_permissions
+            .telemetry(review, stamp)
+            .map(Arc::as_ref)
     }
 
     pub(crate) fn reviewed_custom_source<'a>(
@@ -1857,6 +1869,7 @@ impl Playback {
         mut change: GraphChange,
     ) -> bool {
         self.cancel_mapped_session();
+        self.custom_permissions.refresh(session);
         if change == GraphChange::PreserveRender {
             if self.advance_revision(stamp(session)) {
                 return true;
@@ -1867,7 +1880,6 @@ impl Playback {
         let previous_release = self.routing_release.take();
         self.withdraw_device_action();
         self.external_midi.playing(false);
-        self.custom_permissions.refresh(session);
         // Unpublished revisions are folded into this graph even when their preparation failed.
         let routing_pending = self.pending.as_ref().is_some_and(|job| {
             matches!(
@@ -2732,6 +2744,7 @@ impl Playback {
             Some(AsioInput {
                 config: active.input()?,
                 active_channels: &active.config().active_inputs,
+                names: &active.config().input_channels,
             })
         }
         #[cfg(not(all(windows, target_pointer_width = "64")))]

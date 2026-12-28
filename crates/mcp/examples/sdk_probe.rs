@@ -124,7 +124,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }))?;
             server.set_audio_input_view(Some(AudioInputView {
                 stamp,
-                channels: vec!["Synthetic L".into(), "Synthetic R".into()],
+                channels: vec![Some("Synthetic L".into()), Some("Synthetic R".into())],
             }))?;
             server.set_engine_diagnostics(Some(EngineDiagnosticsView {
                 stamp,

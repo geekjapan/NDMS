@@ -110,7 +110,10 @@ pub(super) fn show(
             if let Some((index, original)) = parameter(id) {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(label);
-                    if let Some(value) = mixer::number(ui, original, 0.0..=1.0, 0.004, 3, label) {
+                    let (changed, response) =
+                        mixer::number_response(ui, original, 0.0..=1.0, 0.004, 3, label);
+                    super::parameters::instrument_control(ui, &response, card, chain, index);
+                    if let Some(value) = changed {
                         commands.push(edit_parameter(index, value));
                     }
                 });

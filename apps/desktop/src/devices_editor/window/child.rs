@@ -157,7 +157,7 @@ impl Page {
         }
         match &self.params {
             Ok(params) => ui.push_id(chain.session.stamp().revision, |ui| {
-                parameter_groups(ui, params, |index, value| {
+                parameter_groups(ui, params, None, |index, value| {
                     address.write(parent, chain, vec![(index, value as f32)], None, commands);
                 });
                 if params.is_empty() {

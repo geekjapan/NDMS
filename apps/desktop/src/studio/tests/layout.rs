@@ -876,3 +876,95 @@ fn session_inspector_colors_toggle_inheritance_and_keep_the_edited_target() {
         .unwrap();
     assert!(view.frame(activate(stale)).0.commands.is_empty());
 }
+
+#[test]
+fn f0897_arrangement_sample_payload_fills_a_vacant_audio_session_slot() {
+    use crate::browser::{AudioDrop, ClipSample};
+    use ndms_media::Audio;
+    use ndms_project::PreparedAudio;
+    use ndms_session::{ClipKind, PreparedSampleTarget};
+    use std::sync::Arc;
+
+    let audio = Audio {
+        sample_rate: 24_000,
+        frames: vec![[0.5, -0.25]; 2_400],
+    };
+    let asset = PreparedAudio::stage(Arc::new(audio.clone()), 2).unwrap();
+    let (document, _) = ProjectDocument::new()
+        .with_manifest(serde_json::json!({
+            "formatVersion": 39,
+            "tracks": [{"type": 0, "name": "Audio"}],
+        }))
+        .unwrap()
+        .with_prepared_audio_clip(0, asset, 1.)
+        .unwrap();
+    let mut view = SessionView::new(940., ProjectSession::new(document));
+    view.preferences.session_grid = Across;
+    let track = view.session.track_id(0).unwrap();
+    let clip = view.session.clip_id(track, ClipKind::Audio, 0).unwrap();
+    let source = ClipSample {
+        stamp: view.session.stamp(),
+        clip,
+    };
+    let original = view.session.document().manifest().clone();
+    let (_, tree) = view.frame(vec![]);
+    let cell = control(&tree, "Queue a stop on Audio in scene 2")
+        .1
+        .bounds()
+        .unwrap();
+    let point = egui::pos2(
+        ((cell.x0 + cell.x1) / 2.) as f32,
+        ((cell.y0 + cell.y1) / 2.) as f32,
+    );
+    let release = |view: &mut SessionView| {
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+            pressed,
+        };
+        view.frame(vec![egui::Event::PointerMoved(point), pointer(true)]);
+        egui::DragAndDrop::set_payload(&view.context, source);
+        view.frame(vec![pointer(false)]).0.audio_drop
+    };
+    let Some((AudioDrop::Clip(actual), target, scene)) = release(&mut view) else {
+        panic!("the vacant audio slot did not accept the arrangement sample");
+    };
+    assert_eq!((actual, target, scene), (source, track, 1));
+    let edit = view
+        .session
+        .prepare_clip_sample(
+            actual.stamp,
+            actual.clip,
+            PreparedSampleTarget::SessionAudioSlot {
+                track: target,
+                scene,
+                beat: 0.,
+            },
+        )
+        .unwrap()()
+    .unwrap();
+    view.session.commit_preview(edit).unwrap();
+    let document = view.session.document();
+    assert_eq!(
+        document.manifest()["tracks"][0]["audioClips"],
+        original["tracks"][0]["audioClips"]
+    );
+    let slot = &document.manifest()["tracks"][0]["sessionSlots"][0];
+    assert_eq!(slot["scene"], 1);
+    assert_eq!(slot["audio"]["lengthFrames"], 2_400);
+    let path = document
+        .resolve_sample(slot["audio"]["sample"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(
+        Audio::read(&path).unwrap().frames[1_200],
+        audio.frames[1_200]
+    );
+    assert!(
+        release(&mut view).is_none(),
+        "occupied slots keep their clips"
+    );
+    view.session.undo(view.session.stamp()).unwrap();
+    assert_eq!(view.session.document().manifest(), &original);
+    assert!(!view.session.can_undo());
+}

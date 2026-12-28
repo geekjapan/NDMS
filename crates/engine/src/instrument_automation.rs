@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ndms_instruments::{
-    REGISTRATIONS,
+    REGISTRATIONS, named_automation_parameter,
     twin_authoring::{twin_automation_parameter_supported, twin_parameter_index},
 };
 use ndms_mixer::{Automation, Point};
@@ -222,17 +222,17 @@ fn parameter_index(kind: i64, id: &str) -> Option<usize> {
             .ok()?
             .checked_sub(1)
             .filter(|index| *index < 8),
-        (5, "bend" | "cutoff")
-        | (6, "fil1freq")
-        | (12, "bank" | "bank_switch" | "volume")
-        | (16, "dist" | "tremdepth" | "pedal") => REGISTRATIONS
-            .iter()
-            .find(|entry| i64::from(entry.kind) == kind)?
-            .parameters
-            .iter()
-            .position(|parameter| parameter.id == id),
         (18, _) => twin_parameter_index(id),
-        _ => None,
+        _ => {
+            let registration = REGISTRATIONS
+                .iter()
+                .find(|entry| i64::from(entry.kind) == kind)?;
+            let index = registration
+                .parameters
+                .iter()
+                .position(|parameter| parameter.id == id)?;
+            named_automation_parameter(registration.kind, index).map(|_| index)
+        }
     }
 }
 

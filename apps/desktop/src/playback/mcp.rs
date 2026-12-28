@@ -52,29 +52,6 @@ impl Playback {
         })
     }
 
-    pub(crate) fn mcp_asio_input_labels(&self, _selected: &str) -> Option<&[String]> {
-        #[cfg(all(windows, target_pointer_width = "64"))]
-        {
-            let active = self.active_asio()?;
-            if active.input()?.device_id != _selected {
-                return None;
-            }
-            let config = active.config();
-            let count = config
-                .active_inputs
-                .iter()
-                .take_while(|&&active| active)
-                .count();
-            // The MCP view uses dense one-based indices, so it cannot describe gaps.
-            if count == 0 || config.active_inputs[count..].contains(&true) {
-                return None;
-            }
-            config.input_channels.get(..count)
-        }
-        #[cfg(not(all(windows, target_pointer_width = "64")))]
-        None
-    }
-
     pub(crate) fn can_mcp_audition(&self) -> bool {
         !self.preparing
             && self

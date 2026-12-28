@@ -69,7 +69,7 @@ impl Editor {
             device: card.id,
             params,
         };
-        ui.push_id(("nota-sampler", stamp.generation, card.id), |ui| {
+        let panel = ui.push_id(("nota-sampler", stamp.generation, card.id), |ui| {
             let tab_id = ui.id().with("tab");
             let mut tab = ui.data(|data| data.get_temp::<Tab>(tab_id).unwrap_or_default());
             ui.horizontal_wrapped(|ui| {
@@ -264,6 +264,14 @@ impl Editor {
                 );
             });
         });
+        crate::browser::ClipSample::drop_on(
+            ui,
+            panel.response.rect,
+            ndms_session::PreparedSampleTarget::Instrument {
+                track: chain.track,
+                kind: ndms_session::SampleInstrumentKind::Sampler,
+            },
+        );
         if program != *original {
             commands.push(Command::SetSamplerProgram {
                 device: card.id,

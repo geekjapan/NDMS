@@ -9,7 +9,7 @@ use eframe::egui::{
 use ndms_session::Stamp;
 
 use crate::{
-    browser::BrowserAudio,
+    browser::{BrowserAudio, ClipSample},
     song::Waveform,
     theme::{AMBER, GRID, LINE, MUTED, SOLO, WELL},
 };
@@ -27,6 +27,7 @@ pub(super) struct Display<'a> {
 pub(super) fn show(
     ui: &mut Ui,
     stamp: Stamp,
+    track: ndms_session::TrackId,
     position: f64,
     default: f64,
     display: Display<'_>,
@@ -40,9 +41,18 @@ pub(super) fn show(
         return (None, None);
     }
     let response = response.on_hover_cursor(CursorIcon::ResizeHorizontal);
+    ClipSample::drop_on(
+        ui,
+        frame,
+        ndms_session::PreparedSampleTarget::Instrument {
+            track,
+            kind: ndms_session::SampleInstrumentKind::Grain,
+        },
+    );
     let hover_drop = response.dnd_hover_payload::<BrowserAudio>().is_some();
-    let drop = response
-        .dnd_release_payload::<BrowserAudio>()
+    let drop = hover_drop
+        .then(|| response.dnd_release_payload::<BrowserAudio>())
+        .flatten()
         .map(|payload| payload.0.clone());
     let gesture_id = response.id.with("position-stamp");
     let primary = PointerButton::Primary;
@@ -91,9 +101,8 @@ pub(super) fn show(
     response.widget_info(|| {
         egui::WidgetInfo::slider(response.enabled(), visual, "Grain read position")
     });
-    response.on_hover_text(
-        "Drag to move Position · double-click to reset · drop a browser sample to load it",
-    );
+    response
+        .on_hover_text("Drag to move Position · double-click to reset · drop a sample to load it");
     paint(ui, frame, plot, visual as f32, display, hover_drop);
     let edit = selected.filter(|value| {
         (committed || keyboard.is_some()) && (value - position).abs() > f64::from(f32::EPSILON)

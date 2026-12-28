@@ -18,6 +18,7 @@ pub(crate) struct Controls<'a> {
     pub(crate) freeze: freeze::Availability,
     pub(crate) language: Language,
     pub(crate) can_edit: bool,
+    pub(crate) input_layout: Option<crate::record::input_setup::InputLayout<'a>>,
 }
 
 #[derive(Default)]
@@ -126,7 +127,15 @@ impl State {
                     });
 
                     if kind == 0 {
-                        audio_input(ui, target, track, index, tracks, &mut commands);
+                        audio_input(
+                            ui,
+                            target,
+                            (track, index),
+                            tracks,
+                            controls.as_ref().and_then(|controls| controls.input_layout),
+                            language,
+                            &mut commands,
+                        );
                     }
                     if kind == 1 {
                         midi_input(ui, target, track, index, tracks, &mut commands);
@@ -182,9 +191,10 @@ fn track_name<'a>(node: &'a Value, fallback: &'a str) -> &'a str {
 fn audio_input(
     ui: &mut Ui,
     target: &BrowserTarget<'_>,
-    track: TrackId,
-    index: usize,
+    (track, index): (TrackId, usize),
     tracks: &[Value],
+    layout: Option<crate::record::input_setup::InputLayout<'_>>,
+    language: Language,
     commands: &mut Vec<Command>,
 ) {
     let node = &tracks[index];
@@ -196,26 +206,64 @@ fn audio_input(
         .and_then(|source| usize::try_from(source - 2).ok())
         .filter(|&source| source != index)
         .and_then(|source| tracks.get(source));
+    let hardware = crate::record::hardware_channels(node).ok();
     let caption = match source {
-        Some(0) => "Hardware channels",
-        Some(-1) => "Master output",
-        Some(recorded) if recorded >= 2 => source_track.map_or("Unavailable track", |track| {
-            track_name(track, "Track output")
-        }),
-        _ => "Unavailable input",
+        Some(0) => layout
+            .zip(hardware)
+            .map(|(layout, (first, width))| layout.track_caption(first, width, language))
+            .unwrap_or_else(|| "Hardware channels".into()),
+        Some(-1) => "Master output".into(),
+        Some(recorded) if recorded >= 2 => source_track
+            .map_or("Unavailable track", |track| {
+                track_name(track, "Track output")
+            })
+            .into(),
+        _ => "Unavailable input".into(),
     };
     ui.label("Record input");
     ComboBox::from_id_salt("browser record input")
         .selected_text(caption)
         .truncate()
         .show_ui(ui, |ui| {
-            for (value, label, input) in [
-                (0, "Hardware channels", RecordInput::SavedHardware),
-                (-1, "Master output", RecordInput::Master),
-            ] {
-                if ui.selectable_label(source == Some(value), label).clicked() {
-                    commands.push(Command::SetTrackRecordInput { track, input });
-                }
+            if let Some(layout) = layout {
+                egui::ScrollArea::vertical()
+                    .max_height(200.0)
+                    .show(ui, |ui| {
+                        for (first, width) in layout.choices() {
+                            if ui
+                                .selectable_label(
+                                    source == Some(0) && hardware == Some((first, width)),
+                                    layout.label(first, width),
+                                )
+                                .clicked()
+                            {
+                                commands.push(Command::SetTrackRecordInput {
+                                    track,
+                                    input: RecordInput::Hardware {
+                                        first: first + 1,
+                                        width,
+                                    },
+                                });
+                            }
+                        }
+                    });
+            } else if ui
+                .selectable_label(source == Some(0), "Hardware channels")
+                .clicked()
+            {
+                commands.push(Command::SetTrackRecordInput {
+                    track,
+                    input: RecordInput::SavedHardware,
+                });
+            }
+            if ui
+                .selectable_label(source == Some(-1), "Master output")
+                .clicked()
+            {
+                commands.push(Command::SetTrackRecordInput {
+                    track,
+                    input: RecordInput::Master,
+                });
             }
             for (row, source_track) in tracks.iter().enumerate().filter(|(row, _)| *row != index) {
                 let fallback = format!("Track {}", row + 1);

@@ -19,7 +19,7 @@ use crate::clip_edit::AudioGeometry;
 use crate::edit::{Candidate, validate_span};
 use crate::identity::ClipIdentity;
 use crate::section_edit::{AudioPlacement, audio_placement};
-use crate::{ClipKind, SessionError};
+use crate::{ClipId, ClipKind, PreparedSampleTarget, ProjectSession, SessionError, Stamp};
 
 const EDGE: f64 = 1e-6;
 const MAX_BOUNCE_FRAMES: usize = 16_000_000;
@@ -187,46 +187,19 @@ impl AudioConsolidation {
     }
 
     fn bounce(&mut self, sources: &[Source<'_>]) -> Result<(PreparedAudio, Value), SessionError> {
+        let asset = self.render(sources, 2)?;
         let rate = f64::from(self.rate);
         let origin = self.clock.seconds_at(self.start) * rate;
-        let duration = self.clock.seconds_at(self.end) * rate - origin;
-        let frame_count = duration.round().max(1.) as usize;
-        Budget::spend(&mut self.budget.bounce, frame_count)?;
-        if !origin.is_finite() || !duration.is_finite() || origin + duration > (1_u64 << 53) as f64
-        {
-            return Err(SessionError::InvalidEdit(
-                "invalid audio consolidation frame range",
-            ));
-        }
-        let origin_frame = origin.round() as u64;
-        let range = origin_frame..origin_frame + frame_count as u64;
-        let mut frames = Vec::new();
-        frames
-            .try_reserve_exact(frame_count)
-            .map_err(|_| ndms_media::MediaError::TooLarge)?;
-        frames.resize(frame_count, [0.; 2]);
-
-        let mut warp_mode = None;
-        for source in sources {
+        let frame_count = asset.audio().frames.len();
+        let warp_mode = sources.iter().find_map(|source| {
             let row = source.row;
-            if row["active"].as_bool() == Some(false) {
-                continue;
-            }
-            if warp_mode.is_none() && row["warpEnabled"].as_i64().unwrap_or(0) != 0 {
-                warp_mode = Some(row["warpMode"].as_i64().unwrap_or(0));
-            }
-            self.mix(source, &mut frames, range.clone(), origin)?;
-        }
+            (row["active"].as_bool() != Some(false)
+                && row["warpEnabled"].as_i64().unwrap_or(0) != 0)
+                .then(|| row["warpMode"].as_i64().unwrap_or(0))
+        });
         let name = sources
             .iter()
             .find_map(|source| source.row["name"].as_str().filter(|name| !name.is_empty()));
-        let asset = PreparedAudio::stage(
-            Arc::new(Audio {
-                sample_rate: self.rate,
-                frames,
-            }),
-            2,
-        )?;
         let mut merged = json!({
             "sample": asset.path(),
             "startBeat": self.start,
@@ -253,6 +226,43 @@ impl AudioConsolidation {
             merged["warpMarkers"] = json!(markers);
         }
         Ok((asset, merged))
+    }
+
+    fn render(
+        &mut self,
+        sources: &[Source<'_>],
+        channels: u16,
+    ) -> Result<PreparedAudio, SessionError> {
+        let rate = f64::from(self.rate);
+        let origin = self.clock.seconds_at(self.start) * rate;
+        let duration = self.clock.seconds_at(self.end) * rate - origin;
+        let frame_count = duration.round().max(1.) as usize;
+        Budget::spend(&mut self.budget.bounce, frame_count)?;
+        if !origin.is_finite() || !duration.is_finite() || origin + duration > (1_u64 << 53) as f64
+        {
+            return Err(SessionError::InvalidEdit(
+                "invalid audio consolidation frame range",
+            ));
+        }
+        let origin_frame = origin.round() as u64;
+        let range = origin_frame..origin_frame + frame_count as u64;
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(frame_count)
+            .map_err(|_| ndms_media::MediaError::TooLarge)?;
+        frames.resize(frame_count, [0.; 2]);
+        for source in sources {
+            if source.row["active"].as_bool() != Some(false) {
+                self.mix(source, &mut frames, range.clone(), origin)?;
+            }
+        }
+        Ok(PreparedAudio::stage(
+            Arc::new(Audio {
+                sample_rate: self.rate,
+                frames,
+            }),
+            channels,
+        )?)
     }
 
     fn mix(
@@ -285,6 +295,70 @@ impl AudioConsolidation {
         let end = clip.end_frame().min(range.end).max(start);
         Budget::spend(&mut self.budget.mix, (end - start) as usize)?;
         clip.mix_bounce(output, origin).map_err(playback_error)
+    }
+}
+
+impl ProjectSession {
+    /// Capture an exact arrangement clip and destination for an atomic sample assignment.
+    pub fn prepare_clip_sample(
+        &self,
+        stamp: Stamp,
+        clip: ClipId,
+        target: PreparedSampleTarget,
+    ) -> Result<impl FnOnce() -> Result<crate::EditPreview, SessionError> + use<>, SessionError>
+    {
+        self.check_stamp(stamp)?;
+        let position = self
+            .current
+            .ids
+            .clip_position(clip)
+            .filter(|position| position.kind == ClipKind::Audio)
+            .ok_or(SessionError::UnknownClip(clip))?;
+        let document = Arc::clone(&self.current.document);
+        let assignment = self.prepare_sample_assignment(stamp, target, 60, "Sample 1")?;
+        Ok(move || {
+            let mut row =
+                document.manifest()["tracks"][position.track]["audioClips"][position.index].clone();
+            validate_source(&row)?;
+            // ClipAudioExport takes the source material without clip-level mix shaping.
+            if let Some(fields) = row.as_object_mut() {
+                for field in [
+                    "gain",
+                    "adsr",
+                    "volumeEnvelope",
+                    "panEnvelope",
+                    "joinedEdges",
+                ] {
+                    fields.remove(field);
+                }
+            }
+            row["active"] = json!(true);
+            let input = Input::open(&document, reference(&row)?)?;
+            let geometry = input.geometry();
+            let manifest = document.manifest();
+            let tempo = TempoMap::from_manifest(manifest)?;
+            let start = number(&row, "startBeat", 0.)?;
+            let placement = audio_placement(&row, &geometry, &tempo, start, true)?;
+            let mut bounce = AudioConsolidation::new(
+                manifest,
+                placement.start(),
+                placement.end(),
+                geometry.sample_rate,
+            )?;
+            let channels = match &input {
+                Input::Resident(_, channels) => *channels,
+                Input::Disk(audio) => audio.channels,
+            };
+            let asset = bounce.render(
+                &[Source {
+                    row: &row,
+                    input,
+                    placement,
+                }],
+                channels,
+            )?;
+            assignment.prepare(asset).map(|(preview, _)| preview)
+        })
     }
 }
 

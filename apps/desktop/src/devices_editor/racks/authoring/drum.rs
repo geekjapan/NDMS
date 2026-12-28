@@ -418,6 +418,21 @@ fn pad_grid(
                             Some(_) => format!("{label} · {note} · MIDI {pitch}"),
                             None => format!("{note} · MIDI {pitch} · Empty"),
                         });
+                    if edit.outer_chain.is_none()
+                        && chain.is_none_or(|index| {
+                            let pad = &rack.chains[index].controls;
+                            !pad.has_instrument || pad.instrument == 1
+                        })
+                    {
+                        crate::browser::ClipSample::drop_on(
+                            ui,
+                            response.rect,
+                            ndms_session::PreparedSampleTarget::RackInsert {
+                                rack: edit.rack,
+                                drum_pad: Some(pitch),
+                            },
+                        );
+                    }
                     if response.clicked() {
                         response.request_focus();
                     }

@@ -40,10 +40,37 @@ impl Hash for Device {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Target {
+    Track(Device),
+    Master(usize),
+}
+
+impl From<Device> for Target {
+    fn from(device: Device) -> Self {
+        Self::Track(device)
+    }
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum GrantKey {
+    Track(DeviceId),
+    Master(usize),
+}
+
+impl Target {
+    fn key(self) -> GrantKey {
+        match self {
+            Self::Track(device) => GrantKey::Track(device.id),
+            Self::Master(slot) => GrantKey::Master(slot),
+        }
+    }
+}
+
 pub(crate) enum Action {
     Inspect {
         stamp: Stamp,
-        device: Device,
+        device: Target,
     },
     Export {
         stamp: Stamp,
@@ -61,11 +88,11 @@ pub(crate) enum Action {
     },
     Revoke {
         stamp: Stamp,
-        device: Device,
+        device: Target,
     },
     ClearFault {
         stamp: Stamp,
-        device: Device,
+        device: Target,
     },
 }
 
@@ -76,11 +103,11 @@ pub(crate) enum Notice {
         remembered: bool,
     },
     Approved {
-        device: Device,
+        device: Target,
         telemetry: Arc<CustomTelemetry>,
         remembered: bool,
     },
-    Revoked(Device),
+    Revoked(Target),
     Exported(Device),
     Forgotten,
     Inactive,
@@ -88,11 +115,12 @@ pub(crate) enum Notice {
 }
 
 pub(crate) struct Review {
-    pub(crate) device: Device,
+    pub(crate) target: Target,
     pub(crate) source: String,
     pub(crate) validation: Result<ProgramDescription, String>,
     pub(crate) samples: [[u8; 32]; 8],
     generation: u64,
+    master_chain: Option<ProgramDigest>,
     identity: BundleIdentity,
     bytes: Vec<u8>,
     state: SavedState,
@@ -124,8 +152,14 @@ impl Drop for Consent {
 }
 
 #[derive(Default)]
+pub(crate) struct Reviews<'a> {
+    pub(crate) pending: Vec<&'a ReviewTarget>,
+    pub(crate) approved_master: Vec<&'a ReviewTarget>,
+}
+
+#[derive(Default)]
 pub(crate) struct Approvals {
-    active: BTreeMap<DeviceId, Consent>,
+    active: BTreeMap<GrantKey, Consent>,
     remembered: Remembered,
     review_targets: Option<(Stamp, Vec<ReviewTarget>)>,
 }
@@ -142,13 +176,36 @@ struct Binding {
     instance: u64,
     digest: ProgramDigest,
     state: Vec<u8>,
+    master_review: Option<Arc<Review>>,
 }
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-struct Row {
-    track: usize,
-    stage: u8,
-    slot: usize,
+enum Row {
+    Track {
+        track: usize,
+        stage: u8,
+        slot: usize,
+    },
+    Master(usize),
+}
+
+impl Row {
+    fn get(self, manifest: &Value) -> &Value {
+        match self {
+            Self::Track {
+                track,
+                stage: 0,
+                slot,
+            } => &manifest["tracks"][track]["devices"][slot],
+            Self::Track {
+                track,
+                stage: 1,
+                slot,
+            } => &manifest["tracks"][track]["midiEffects"][slot],
+            Self::Track { track, .. } => &manifest["tracks"][track]["instrument"],
+            Self::Master(slot) => &manifest["master"]["devices"][slot],
+        }
+    }
 }
 
 pub(crate) fn kind(stage: DeviceKind, value: &Value) -> Option<Kind> {
@@ -182,8 +239,9 @@ impl Approvals {
             return false;
         }
         let before = self.active.len();
-        self.active
-            .retain(|_, grant| !self.remembered.keys.contains(&grant.key));
+        self.active.retain(|target, grant| {
+            matches!(target, GrantKey::Master(_)) || !self.remembered.keys.contains(&grant.key)
+        });
         self.remembered.keys.clear();
         self.remembered.changed = true;
         self.active.len() != before
@@ -237,7 +295,8 @@ impl Approvals {
                             .is_some_and(|key| key.binding == binding)
                         {
                             let device = Device { track, id, stage };
-                            let review = Review::from_bundle(session, device, row, stored, kind);
+                            let review =
+                                Review::from_bundle(session, device.into(), row, stored, kind);
                             if let Ok(key) = review.key()
                                 && self.remembered.keys.contains(&key)
                             {
@@ -283,14 +342,11 @@ impl Approvals {
         match action {
             Action::Inspect { device, .. } => {
                 let review = Review::read(session, device)?;
-                let telemetry = self
-                    .active
-                    .get(&device.id)
-                    .filter(|grant| grant.review.identity == review.identity)
-                    .map(|grant| Arc::clone(&grant.telemetry));
-                let remembered = review
-                    .key()
-                    .is_ok_and(|key| self.remembered.keys.contains(&key));
+                let telemetry = self.telemetry(&review, stamp).cloned();
+                let remembered = matches!(device, Target::Track(_))
+                    && review
+                        .key()
+                        .is_ok_and(|key| self.remembered.keys.contains(&key));
                 Ok(Notice::Inspected {
                     review,
                     telemetry,
@@ -303,13 +359,10 @@ impl Approvals {
                 reviewed,
                 ..
             } => {
-                if !resolve(session, device).is_some_and(|(_, row)| row["pluginId"].is_null()) {
-                    return Err("This custom device was replaced.".into());
-                }
                 let review = Review::read(session, device)?;
-                if reviewed
-                    .is_some_and(|old| old.device != device || old.identity != review.identity)
-                {
+                if reviewed.is_some_and(|old| {
+                    old.target != Target::Track(device) || old.identity != review.identity
+                }) {
                     return Err(
                         "The saved inputs changed. Inspect the current device before exporting."
                             .into(),
@@ -326,6 +379,11 @@ impl Approvals {
                 }
                 let key = review.key()?;
                 if remember {
+                    if matches!(review.target, Target::Master(_)) {
+                        return Err(
+                            "Master Custom DSP can only be approved for the open project.".into(),
+                        );
+                    }
                     if !self.remembered.available {
                         return Err("Local app storage is unavailable. You can approve for this open project.".into());
                     }
@@ -335,7 +393,7 @@ impl Approvals {
                         return Err("The local Custom DSP approval limit has been reached.".into());
                     }
                 }
-                let device = review.device;
+                let device = review.target;
                 let telemetry = self.activate(session, review, key)?;
                 if remember {
                     self.remembered.changed |= self.remembered.keys.insert(key);
@@ -343,11 +401,19 @@ impl Approvals {
                 Ok(Notice::Approved {
                     device,
                     telemetry,
-                    remembered: self.remembered.keys.contains(&key),
+                    remembered: matches!(device, Target::Track(_))
+                        && self.remembered.keys.contains(&key),
                 })
             }
             Action::Revoke { device, .. } => {
-                let active = self.active.remove(&device.id);
+                let active = self.active.remove(&device.key());
+                if matches!(device, Target::Master(_)) {
+                    return Ok(if active.is_some() {
+                        Notice::Revoked(device)
+                    } else {
+                        Notice::Inactive
+                    });
+                }
                 let current_key = self
                     .has_remembered()
                     .then(|| {
@@ -365,7 +431,9 @@ impl Approvals {
                 {
                     if self.remembered.keys.remove(&key) {
                         self.remembered.changed = true;
-                        self.active.retain(|_, grant| grant.key != key);
+                        self.active.retain(|target, grant| {
+                            matches!(target, GrantKey::Master(_)) || grant.key != key
+                        });
                         revoked = true;
                     }
                 }
@@ -378,7 +446,7 @@ impl Approvals {
             Action::ClearFault { device, .. } => {
                 let grant = self
                     .active
-                    .get(&device.id)
+                    .get(&device.key())
                     .ok_or("Approve the reviewed program first.")?;
                 if !grant.review.matches(session) {
                     return Err("The saved version changed. Inspect the current device.".into());
@@ -395,7 +463,7 @@ impl Approvals {
         review: Arc<Review>,
         key: Key,
     ) -> Result<Arc<CustomTelemetry>, String> {
-        if self.active.len() == MAX_APPROVALS && !self.active.contains_key(&review.device.id) {
+        if self.active.len() == MAX_APPROVALS && !self.active.contains_key(&review.target.key()) {
             return Err("This project has reached its active custom device limit.".into());
         }
         let samples = bundle::samples(session.document(), &review.samples)?;
@@ -404,7 +472,7 @@ impl Approvals {
             Program::load(&review.bytes, Some(token.clone())).map_err(|error| error.to_string())?;
         let telemetry = Arc::new(CustomTelemetry::default());
         self.active.insert(
-            review.device.id,
+            review.target.key(),
             Consent {
                 key,
                 review,
@@ -419,7 +487,7 @@ impl Approvals {
         Ok(telemetry)
     }
 
-    pub(crate) fn unapproved(&mut self, session: &ProjectSession) -> Vec<&ReviewTarget> {
+    pub(crate) fn reviews(&mut self, session: &ProjectSession) -> Reviews<'_> {
         let stamp = session.stamp();
         if self
             .review_targets
@@ -428,18 +496,30 @@ impl Approvals {
         {
             self.review_targets = Some((stamp, review_targets::collect(session)));
         }
-        self.review_targets
-            .iter()
-            .flat_map(|(_, targets)| targets)
-            .filter(|target| {
-                let ReviewLocation::Track(device) = target.location else {
-                    return true;
-                };
-                !self.active.get(&device.id).is_some_and(|grant| {
-                    grant.review.device == device && grant.source_stamp == stamp
+        let mut reviews = Reviews::default();
+        for target in self.review_targets.iter().flat_map(|(_, targets)| targets) {
+            let approved = target.location.approvable().is_some_and(|device| {
+                self.active.get(&device.key()).is_some_and(|grant| {
+                    grant.review.target == device && grant.source_stamp == stamp
                 })
-            })
-            .collect()
+            });
+            if !approved {
+                reviews.pending.push(target);
+            } else if matches!(target.location, ReviewLocation::Master(_)) {
+                reviews.approved_master.push(target);
+            }
+        }
+        reviews
+    }
+
+    pub(crate) fn telemetry(&self, review: &Review, stamp: Stamp) -> Option<&Arc<CustomTelemetry>> {
+        let grant = self.active.get(&review.target.key())?;
+        (grant.source_stamp == stamp
+            && grant.review.target == review.target
+            && grant.review.generation == review.generation
+            && grant.review.master_chain == review.master_chain
+            && grant.review.identity == review.identity)
+            .then_some(&grant.telemetry)
     }
 
     pub(crate) fn plan(&self, session: &ProjectSession) -> Result<Plan, String> {
@@ -459,7 +539,7 @@ impl Approvals {
                 if grant.review.generation != generation {
                     return None;
                 }
-                let (row, _) = resolve(session, grant.review.device)?;
+                let (row, _) = resolve(session, grant.review.target)?;
                 Some((
                     index as u64 + 1,
                     row,
@@ -476,18 +556,9 @@ impl Approvals {
                 ..Plan::default()
             };
             for (instance, row, review, program, samples, telemetry) in grants {
-                let node = &document.manifest()["tracks"][row.track];
-                let device = match review.device.stage {
-                    DeviceKind::Audio => &node["devices"][row.slot],
-                    DeviceKind::Midi => &node["midiEffects"][row.slot],
-                    DeviceKind::Instrument => &node["instrument"],
-                };
-                let Ok(stored) = bundle::read(document, device) else {
+                let Some(stored) = review.stored_at(document, row) else {
                     continue;
                 };
-                if stored.identity != review.identity {
-                    continue;
-                }
                 let state = SavedState::from_parts(
                     *program.source_fingerprint(),
                     stored.state.values().to_vec(),
@@ -500,6 +571,7 @@ impl Approvals {
                         instance,
                         digest: program.digest(),
                         state: state.to_bytes(),
+                        master_review: matches!(row, Row::Master(_)).then_some(review),
                     },
                 );
                 plan.programs
@@ -523,7 +595,7 @@ impl Plan {
                     .any(|(slot, device)| {
                         device["bypassed"] != true
                             && kind(device_kind, device).is_some()
-                            && !self.binding.contains_key(&Row {
+                            && !self.binding.contains_key(&Row::Track {
                                 track,
                                 stage: stage as u8,
                                 slot,
@@ -546,6 +618,13 @@ impl Plan {
         let mut doc = original.clone();
         let mut staged = BTreeMap::new();
         for (row, binding) in &self.binding {
+            if binding
+                .master_review
+                .as_ref()
+                .is_some_and(|review| review.stored_at(original, *row).is_none())
+            {
+                continue;
+            }
             let (next, state) = doc
                 .with_plugin_state(&binding.state)
                 .map_err(|error| error.to_string())?;
@@ -558,9 +637,7 @@ impl Plan {
             object.remove(INSTANCE_FIELD);
             object.remove(DIGEST_FIELD);
             object.insert(DISABLED_FIELD.into(), json!(true));
-            if let Some((binding, state)) =
-                position.and_then(|pos| self.binding.get(&pos).zip(staged.get(&pos)))
-            {
+            if let Some((binding, state)) = self.binding.get(&position).zip(staged.get(&position)) {
                 object.insert(INSTANCE_FIELD.into(), json!(binding.instance));
                 object.insert(DIGEST_FIELD.into(), json!(binding.digest.to_string()));
                 object.insert("state".into(), json!(state));
@@ -577,16 +654,23 @@ impl Plan {
 }
 
 impl Review {
-    pub(crate) fn read(session: &ProjectSession, device: Device) -> Result<Arc<Self>, String> {
-        let (_, row) = resolve(session, device).ok_or("This custom device was replaced.")?;
+    pub(crate) fn read(
+        session: &ProjectSession,
+        target: impl Into<Target>,
+    ) -> Result<Arc<Self>, String> {
+        let target = target.into();
+        let (_, row) = resolve(session, target).ok_or("This custom device was replaced.")?;
         let stored = bundle::read(session.document(), row)?;
-        let expected = kind(device.stage, row).expect("resolved custom kind");
-        Ok(Self::from_bundle(session, device, row, stored, expected))
+        let expected = match target {
+            Target::Track(device) => kind(device.stage, row).expect("resolved custom kind"),
+            Target::Master(_) => Kind::Audio,
+        };
+        Ok(Self::from_bundle(session, target, row, stored, expected))
     }
 
     fn from_bundle(
         session: &ProjectSession,
-        device: Device,
+        target: Target,
         row: &Value,
         stored: bundle::Stored,
         expected: Kind,
@@ -616,11 +700,13 @@ impl Review {
             .copied()
             .unwrap_or_default();
         Arc::new(Self {
-            device,
+            target,
             source,
             validation,
             samples,
             generation: session.stamp().generation,
+            master_chain: matches!(target, Target::Master(_))
+                .then(|| master_chain(session.document())),
             identity: stored.identity,
             bytes,
             state: stored.state,
@@ -657,22 +743,46 @@ impl Review {
     }
 
     fn matches(&self, session: &ProjectSession) -> bool {
-        self.current_version(session).is_some()
+        self.generation == session.stamp().generation
+            && resolve(session, self.target)
+                .is_some_and(|(row, _)| self.stored_at(session.document(), row).is_some())
     }
 
-    fn current_version(&self, session: &ProjectSession) -> Option<bundle::Stored> {
-        if self.generation != session.stamp().generation {
+    fn stored_at(&self, document: &ProjectDocument, position: Row) -> Option<bundle::Stored> {
+        if self
+            .master_chain
+            .is_some_and(|digest| digest != master_chain(document))
+        {
             return None;
         }
-        resolve(session, self.device)
-            .and_then(|(_, row)| bundle::read(session.document(), row).ok())
+        let row = position.get(document.manifest());
+        if !row["pluginId"].is_null() {
+            return None;
+        }
+        bundle::read(document, row)
+            .ok()
             .filter(|stored| stored.identity == self.identity)
     }
 }
 
-fn resolve(session: &ProjectSession, device: Device) -> Option<(Row, &Value)> {
+fn master_chain(document: &ProjectDocument) -> ProgramDigest {
+    let devices = &document.manifest()["master"]["devices"];
+    ProgramDigest::of(&serde_json::to_vec(devices).expect("JSON value serializes"))
+}
+
+fn resolve(session: &ProjectSession, target: Target) -> Option<(Row, &Value)> {
+    let manifest = session.document().manifest();
+    let device = match target {
+        Target::Track(device) => device,
+        Target::Master(slot) => {
+            let position = Row::Master(slot);
+            let row = position.get(manifest);
+            return (row["pluginId"].is_null() && kind(DeviceKind::Audio, row).is_some())
+                .then_some((position, row));
+        }
+    };
     let track = session.track_index(device.track)?;
-    let node = &session.document().manifest()["tracks"][track];
+    let node = &manifest["tracks"][track];
     let (stage, values) = match device.stage {
         DeviceKind::Audio => (0, node["devices"].as_array()?.as_slice()),
         DeviceKind::Midi => (1, node["midiEffects"].as_array()?.as_slice()),
@@ -680,12 +790,13 @@ fn resolve(session: &ProjectSession, device: Device) -> Option<(Row, &Value)> {
     };
     let (slot, row) = values.iter().enumerate().find(|(slot, row)| {
         session.device_id(device.track, device.stage, *slot) == Some(device.id)
+            && row["pluginId"].is_null()
             && kind(device.stage, row).is_some()
     })?;
-    Some((Row { track, stage, slot }, row))
+    Some((Row::Track { track, stage, slot }, row))
 }
 
-fn visit(manifest: &mut Value, mut emit: impl FnMut(Option<Row>, &mut Value)) {
+fn visit(manifest: &mut Value, mut emit: impl FnMut(Row, &mut Value)) {
     if let Some(tracks) = manifest.get_mut("tracks").and_then(Value::as_array_mut) {
         for (track, node) in tracks.iter_mut().enumerate() {
             for (stage, field, device_kind) in [
@@ -695,7 +806,7 @@ fn visit(manifest: &mut Value, mut emit: impl FnMut(Option<Row>, &mut Value)) {
                 if let Some(rows) = node.get_mut(field).and_then(Value::as_array_mut) {
                     for (slot, row) in rows.iter_mut().enumerate() {
                         if kind(device_kind, row).is_some() {
-                            emit(Some(Row { track, stage, slot }), row);
+                            emit(Row::Track { track, stage, slot }, row);
                         }
                     }
                 }
@@ -704,11 +815,11 @@ fn visit(manifest: &mut Value, mut emit: impl FnMut(Option<Row>, &mut Value)) {
                 && kind(DeviceKind::Instrument, row).is_some()
             {
                 emit(
-                    Some(Row {
+                    Row::Track {
                         track,
                         stage: 2,
                         slot: 0,
-                    }),
+                    },
                     row,
                 );
             }
@@ -718,9 +829,9 @@ fn visit(manifest: &mut Value, mut emit: impl FnMut(Option<Row>, &mut Value)) {
         .pointer_mut("/master/devices")
         .and_then(Value::as_array_mut)
     {
-        for row in rows {
+        for (slot, row) in rows.iter_mut().enumerate() {
             if kind(DeviceKind::Audio, row).is_some() {
-                emit(None, row);
+                emit(Row::Master(slot), row);
             }
         }
     }

@@ -7,7 +7,7 @@ use ndms_project::ProjectDocument;
 use ndms_transport::{TempoMap, TimeError};
 use serde_json::Value;
 
-use super::automation_owner;
+use super::{ParameterId, automation_owner};
 use crate::{
     AutomationBreakpoint, AutomationLaneKey, AutomationTarget, BuiltinAutomationEdit, Command,
     DeviceId, DeviceKind, EditPreview, ProjectSession, SessionError, Snapshot, Stamp, TrackId,
@@ -39,7 +39,7 @@ impl ManualTarget {
     }
 
     pub(crate) fn locate(self, snapshot: &Snapshot) -> Option<(Option<usize>, usize)> {
-        let mut plugin_parameter = None;
+        let mut parameter_id = None;
         let (track, target, device, parameter) = match self {
             Self::Volume(track) => (Some(snapshot.ids.track_index(track)?), 0, -1, -1),
             Self::Pan(track) => (Some(snapshot.ids.track_index(track)?), 1, -1, -1),
@@ -56,7 +56,7 @@ impl ManualTarget {
                     DeviceKind::Instrument => -1,
                     DeviceKind::Midi => return None,
                 };
-                plugin_parameter = Some((plugin, parameter));
+                parameter_id = Some(ParameterId::Plugin(plugin, parameter));
                 (Some(pos.track), 3, index, -1)
             }
             Self::Parameter(device, parameter) => {
@@ -64,31 +64,40 @@ impl ManualTarget {
                 let (target, device) = match pos.kind {
                     DeviceKind::Audio => (2, pos.index as i64),
                     DeviceKind::Midi => (4, pos.index as i64),
-                    DeviceKind::Instrument => (2, -1),
+                    DeviceKind::Instrument => {
+                        let node = crate::device::node(snapshot.document.manifest(), pos);
+                        parameter_id = ndms_instruments::named_automation_parameter(
+                            crate::device::code(node, pos.kind).ok()?,
+                            parameter,
+                        )
+                        .map(ParameterId::Builtin);
+                        (if parameter_id.is_some() { 3 } else { 2 }, -1)
+                    }
                 };
                 (Some(pos.track), target, device, parameter as i64)
             }
         };
         let owner = automation_owner(snapshot.document.manifest(), track);
-        let lane = items(&owner["automation"])
+        let mut matching = items(&owner["automation"])
             .iter()
             .enumerate()
-            .find(|(_, lane)| {
+            .filter(|(_, lane)| {
                 lane.is_object()
                     && lane["target"].as_i64().unwrap_or(0) == target
                     && lane["deviceIndex"].as_i64().unwrap_or(-1) == device
                     && lane["chain"].is_null()
-                    && lane["slot"].is_null()
-                    && if let Some((plugin, id)) = plugin_parameter {
-                        lane["pluginParamId"]
-                            .as_str()
-                            .and_then(|id| plugin.automation_parameter_number(id))
-                            == Some(id)
+                    && if let Some(id) = parameter_id {
+                        id.matches(lane)
                     } else {
-                        lane["paramIndex"].as_i64().unwrap_or(-1) == parameter
+                        lane["slot"].is_null()
+                            && lane["paramIndex"].as_i64().unwrap_or(-1) == parameter
                     }
-            })?;
-        (!items(&lane.1["points"]).is_empty()).then_some((track, lane.0))
+            });
+        let (index, lane) = matching.next()?;
+        (matching.next().is_none()
+            && lane["suppressRead"] != true
+            && !items(&lane["points"]).is_empty())
+        .then_some((track, index))
     }
 }
 

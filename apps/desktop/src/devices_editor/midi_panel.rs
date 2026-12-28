@@ -81,6 +81,8 @@ pub(super) fn show(
     let count = live.map_or(0, |observer| observer.scope(&mut scope));
     let mut panel = Panel {
         kind,
+        card,
+        chain,
         values,
         scope: &scope[..count],
         mini,
@@ -154,6 +156,8 @@ pub(super) fn show(
 
 struct Panel<'a> {
     kind: MidiEffectKind,
+    card: Card<'a>,
+    chain: Chain<'a>,
     values: Vec<f32>,
     scope: &'a [f32],
     mini: bool,
@@ -185,6 +189,21 @@ impl Panel<'_> {
         }
     }
 
+    fn automation(&self, ui: &Ui, response: &egui::Response, index: usize) {
+        if self.kind.automation_parameter_supported(index)
+            && let Some(parameter) = self.kind.param(index)
+        {
+            super::parameters::show_control_automation(
+                ui,
+                response,
+                self.card,
+                self.chain,
+                index,
+                f64::from(parameter.default),
+            );
+        }
+    }
+
     fn choice(&mut self, ui: &mut Ui, index: usize, label: &str, items: &[&str]) {
         let current = (self.i(index) as usize).min(items.len() - 1);
         let mut selected = current;
@@ -194,7 +213,7 @@ impl Panel<'_> {
                 .truncate()
                 .show_index(ui, &mut selected, items.len(), |i| items[i]);
             let label = ui.add(egui::Label::new(label).truncate());
-            response.labelled_by(label.id);
+            self.automation(ui, &response.labelled_by(label.id), index);
         });
         if selected != current {
             self.set(index, selected as f32);
@@ -203,7 +222,9 @@ impl Panel<'_> {
 
     fn toggle(&mut self, ui: &mut Ui, index: usize, label: &str) {
         let mut value = self.on(index);
-        if ui.checkbox(&mut value, label).changed() {
+        let response = ui.checkbox(&mut value, label);
+        self.automation(ui, &response, index);
+        if response.changed() {
             self.set(index, f32::from(value));
         }
     }
@@ -226,7 +247,7 @@ impl Panel<'_> {
         let high = parameter.max * scale;
         ui.push_id(index, |ui| {
             ui.horizontal(|ui| {
-                let changed = crate::mixer::number(
+                let (changed, response) = crate::mixer::number_response(
                     ui,
                     f64::from(original),
                     f64::from(low)..=f64::from(high),
@@ -238,6 +259,7 @@ impl Panel<'_> {
                     decimals,
                     label,
                 );
+                self.automation(ui, &response, index);
                 let caption = if suffix.is_empty() {
                     label.to_owned()
                 } else {

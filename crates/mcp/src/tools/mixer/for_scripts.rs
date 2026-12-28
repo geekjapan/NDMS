@@ -11,7 +11,19 @@ use serde_json::{Value, json};
 use super::{AudioInputView, EngineDiagnosticsView, MeterView, scene_count};
 use crate::{Toolsets, local_catalog::LocalCatalogs, tools};
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControllerReadSnapshot {
+    pub devices: Value,
+    pub controllers: Value,
+    pub profiles: Value,
+    pub mappings: Value,
+    pub activity: Value,
+    pub focus: Value,
+}
+
 pub struct LiveReadPublication {
+    controller: Option<ControllerReadSnapshot>,
     owner: Weak<Mutex<LocalCatalogs>>,
     lease: Weak<()>,
     meters: Option<Arc<MeterView>>,
@@ -30,12 +42,19 @@ impl LiveReadPublication {
         owner: &Arc<Mutex<LocalCatalogs>>,
         session: &ProjectSession,
         tools: Toolsets,
+        controller: Option<ControllerReadSnapshot>,
     ) -> Option<Self> {
         let state = owner.lock().expect("MCP catalog lock");
         let stamp = session.stamp();
         let mixer = tools.includes("mixer");
         let settings = tools.includes("settings");
         let host = &state.host;
+        let controller = controller.filter(|_| {
+            host.script_controllers == Some(stamp.generation)
+                && host.controllers.share
+                && tools.includes("controllers")
+                && tools.includes("scripting")
+        });
         let shared = host.script_catalogs == Some(stamp.generation);
         let fonts = host
             .system_fonts
@@ -76,7 +95,8 @@ impl LiveReadPublication {
             .filter(|v| mixer && v.stamp == stamp)
             .cloned();
         let diagnostics = state.diagnostics.filter(|v| settings && v.stamp == stamp);
-        if meters.is_none()
+        if controller.is_none()
+            && meters.is_none()
             && inputs.is_none()
             && diagnostics.is_none()
             && fonts.is_none()
@@ -88,6 +108,7 @@ impl LiveReadPublication {
             return None;
         }
         Some(Self {
+            controller,
             owner: Arc::downgrade(owner),
             lease: Arc::downgrade(&state.host.live_lease),
             fonts,
@@ -114,6 +135,7 @@ impl LiveReadPublication {
             return Err("Live engine data is no longer shared".into());
         }
         serde_json::to_string(&LiveReadSnapshot {
+            controller: self.controller.clone(),
             fonts: self.fonts.as_deref().map(|names| json!(names)),
             presets: self.presets.as_ref().map(|p| p.listing()),
             plugins: self.plugins.as_ref().map(|p| p.listing()),
@@ -141,6 +163,7 @@ impl LiveReadPublication {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveReadSnapshot {
+    controller: Option<ControllerReadSnapshot>,
     master: Option<Value>,
     tracks: Option<Value>,
     inputs: Option<Value>,
@@ -156,6 +179,12 @@ pub struct LiveReadSnapshot {
 impl LiveReadSnapshot {
     fn view(&self, name: &str) -> Option<&Value> {
         match name {
+            "list_midi_devices" => Some(&self.controller.as_ref()?.devices),
+            "list_controllers" => Some(&self.controller.as_ref()?.controllers),
+            "list_controller_profiles" => Some(&self.controller.as_ref()?.profiles),
+            "get_midi_mappings" => Some(&self.controller.as_ref()?.mappings),
+            "get_midi_activity" => Some(&self.controller.as_ref()?.activity),
+            "get_controller_focus" => Some(&self.controller.as_ref()?.focus),
             "get_master_meter" => self.master.as_ref(),
             "get_track_meter" => self.tracks.as_ref(),
             "list_audio_inputs" => self.inputs.as_ref(),
@@ -192,6 +221,18 @@ impl LiveReadSnapshot {
                 .map(Cow::Owned);
         }
         let view = self.view(name).ok_or("Unknown live read operation")?;
+        if name == "get_controller_focus"
+            && let crate::ControllerAction::Focus {
+                port: Some(uid), ..
+            } = crate::ControllerAction::parse(name, &args)?
+            && !self
+                .controller
+                .as_ref()
+                .and_then(|c| c.devices.as_array())
+                .is_some_and(|ports| ports.iter().any(|p| p["uid"] == uid))
+        {
+            return Err("Controller input is not shared".into());
+        }
         if name == "find_plugin" {
             let id = args["identifier"]
                 .as_str()
@@ -222,6 +263,63 @@ mod tests {
     use super::*;
     use crate::{CpuLoad, McpServer, MeterLevels};
     use ndms_project::ProjectDocument;
+
+    #[test]
+    fn live_script_controllers_require_both_grants_and_check_the_requested_port() {
+        let session = ProjectSession::new(ProjectDocument::new());
+        let generation = session.stamp().generation;
+        let views = ControllerReadSnapshot {
+            devices: json!([{"uid":"test:Keyboard"}]),
+            controllers: json!([{"portUid":"test:Keyboard"}]),
+            profiles: json!({"profiles":[],"warnings":[]}),
+            activity: json!([{"number":60}]),
+            mappings: json!([]),
+            focus: json!({"section":"audio"}),
+        };
+        let capture =
+            |server: &McpServer| server.script_live_with_controllers(&session, Some(views.clone()));
+        let mut server = McpServer::start(0).unwrap();
+        let share = crate::ControllerGrants {
+            share: true,
+            ..Default::default()
+        };
+        server.share_controllers_with_scripts(Some(generation));
+        server.set_controller_grants(share);
+        server.share_catalogs_with_scripts(Some(generation));
+        assert!(capture(&server).is_none());
+        server.share_controllers_with_scripts(Some(generation + 1));
+        assert!(capture(&server).is_none());
+        server.share_controllers_with_scripts(Some(generation));
+        let publication = capture(&server).unwrap();
+        let view: LiveReadSnapshot =
+            serde_json::from_str(&publication.snapshot().unwrap()).unwrap();
+        for (name, expected) in [
+            ("list_midi_devices", &views.devices),
+            ("list_controllers", &views.controllers),
+            ("list_controller_profiles", &views.profiles),
+            ("get_midi_activity", &views.activity),
+            ("get_midi_mappings", &views.mappings),
+            ("get_controller_focus", &views.focus),
+        ] {
+            assert!(view.provides(name));
+            assert_eq!(
+                view.query(name, json!({}), |_| false).unwrap().as_ref(),
+                expected
+            );
+        }
+        assert!(!view.provides("clear_midi_activity"));
+        let focus = |port| view.query("get_controller_focus", json!({"portUid":port}), |_| false);
+        assert_eq!(focus("test:Keyboard").unwrap().as_ref(), &views.focus);
+        assert!(focus("test:Unknown").is_err());
+        server.share_controllers_with_scripts(None);
+        server.share_controllers_with_scripts(Some(generation));
+        assert!(!publication.is_current());
+        let regranted = capture(&server).unwrap();
+        server.set_controller_grants(Default::default());
+        server.set_controller_grants(share);
+        assert!(regranted.snapshot().is_err());
+        assert!(capture(&server).is_none());
+    }
 
     #[test]
     fn live_script_catalogs_require_project_and_source_grants_and_expire() {
@@ -389,7 +487,7 @@ mod tests {
         };
         let inputs = |label: &str| AudioInputView {
             stamp,
-            channels: vec![label.into()],
+            channels: vec![Some(label.into())],
         };
         let load = CpuLoad {
             dsp_load: 0.125,

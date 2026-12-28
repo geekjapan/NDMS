@@ -6,7 +6,7 @@ use eframe::egui;
 use ndms_mcp::{AudioInputView, McpServer};
 use ndms_session::ProjectSession;
 
-use crate::{playback::Playback, record::RecordingState};
+use crate::{playback::Playback, record::RecordingState, settings::Preferences};
 
 #[derive(Default)]
 pub(super) struct Grants {
@@ -21,10 +21,11 @@ impl Grants {
         ui: &mut egui::Ui,
         recording: &RecordingState,
         playback: &Playback,
+        preferences: &Preferences,
     ) {
         ui.checkbox(&mut self.meters, "Share live track and master levels");
         ui.small("Approved local scripts can also read shared levels and channel names.");
-        let input = recording.mcp_audio_inputs(playback);
+        let input = recording.mcp_audio_inputs(playback, preferences);
         let mut share = self.input.as_deref().is_some_and(|approved| {
             input
                 .as_ref()
@@ -47,6 +48,7 @@ impl Grants {
         server: &mut McpServer,
         playback: &mut Playback,
         recording: &RecordingState,
+        preferences: &Preferences,
         session: Option<&ProjectSession>,
     ) -> io::Result<()> {
         let session = session.filter(|_| server.has_toolset("mixer"));
@@ -71,7 +73,7 @@ impl Grants {
             && let Some(session) = session
         {
             inputs = recording
-                .mcp_audio_inputs(playback)
+                .mcp_audio_inputs(playback, preferences)
                 .filter(|(selected, _)| *selected == approved)
                 .map(|(_, channels)| AudioInputView {
                     stamp: session.stamp(),

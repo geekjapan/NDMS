@@ -9,7 +9,7 @@ use std::{
 use eframe::egui::Context;
 use ndms_mcp::{HostOutcome, HostRequest, TakeRetryResult};
 use ndms_realtime::{SessionOutcome, SessionRequestId};
-use ndms_session::{SessionTakeFollow, SessionTakePlan, Stamp, TrackId};
+use ndms_session::{SessionTakeFollow, SessionTakeKind, SessionTakePlan, Stamp, TrackId};
 
 use super::{
     Capture, Finished, Intent, Origin, Phase, RecordingState,
@@ -487,6 +487,18 @@ impl Desktop {
             SessionTakePlan::new(session, track, scene, rate, clock.position)
         }
         .map_err(|error| error.to_string())?;
+        if plan.kind == SessionTakeKind::Audio {
+            let settings = self.recording.input_settings(&self.settings.current);
+            let track = &session.document().manifest()["tracks"][plan.track_index];
+            let (first, width) = super::capture::hardware_channels(track)?;
+            if !crate::settings::input_setup::channels_enabled(
+                &settings.disabled_inputs,
+                first,
+                width,
+            ) {
+                return Err("The Session slot's audio input is switched off.".into());
+            }
+        }
         Ok((plan, count))
     }
 

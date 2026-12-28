@@ -166,7 +166,7 @@ impl Editor {
                     session,
                     super::Action::Inspect {
                         stamp: session.stamp(),
-                        device: device(session, stage),
+                        device: device(session, stage).into(),
                     },
                 )
                 .unwrap()
@@ -231,7 +231,7 @@ impl Editor {
                 session,
                 super::Action::Inspect {
                     stamp: session.stamp(),
-                    device,
+                    device: device.into(),
                 },
             )
             .unwrap();
@@ -592,7 +592,7 @@ fn remembered_custom_dsp_revalidates_source_and_sample_bytes_and_revokes_matchin
     let device = device(session, DeviceKind::Audio);
     let action = super::Action::Revoke {
         stamp: session.stamp(),
-        device,
+        device: device.into(),
     };
     editor
         .app

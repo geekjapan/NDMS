@@ -102,11 +102,16 @@ pub(super) fn show(
                 if scope.is_some_and(|s| s[5 + index] > 0.1) {
                     text = text.color(theme::color(theme::GREEN));
                 }
-                if ui
-                    .selectable_label(usize::from(voice) == index, text)
-                    .clicked()
-                    && usize::from(voice) != index
-                {
+                let response = ui.selectable_label(usize::from(voice) == index, text);
+                crate::browser::ClipSample::drop_on(
+                    ui,
+                    response.rect,
+                    ndms_session::PreparedSampleTarget::RhythmVoice {
+                        track: chain.track,
+                        voice: index as u8,
+                    },
+                );
+                if response.clicked() && usize::from(voice) != index {
                     edit(RhythmEdit::SelectVoice { voice: index as u8 });
                 }
             }

@@ -737,23 +737,17 @@ impl PluginInspector {
                         return;
                     }
                     if view.full {
-                        let learn =
-                            editor.midi_enabled() && editor.target.matches(session, &self.binaries);
-                        if let Some((parameter, name, normalized)) = editor.parameters.show(
+                        let target = editor.target.midi_device();
+                        let current = editor.target.matches(session, &self.binaries);
+                        let learn = editor.midi_enabled() && current;
+                        if let Some(focus) = editor.parameters.show(
                             ui,
                             &mut view,
                             &editor.request,
-                            learn.then(|| editor.target.midi_device()),
+                            learn.then_some(target),
+                            current.then_some((session, target)),
                         ) {
-                            self.focus = Some(super::HostedFocus {
-                                stamp: session.stamp(),
-                                track,
-                                device: card.id,
-                                plugin,
-                                parameter,
-                                name,
-                                normalized,
-                            });
+                            self.focus = Some(focus);
                         }
                         view.store(ui);
                     }

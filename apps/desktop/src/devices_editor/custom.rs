@@ -9,7 +9,7 @@ use ndms_custom::{Kind, ProgramDigest};
 use ndms_engine::custom::CustomTelemetry;
 use ndms_session::{Command, ProjectSession, Stamp};
 
-use crate::custom_devices::{Action, Device, Notice, Review};
+use crate::custom_devices::{Action, Device, Notice, Review, Target};
 use crate::theme::{self, WARNING};
 
 mod faceplate;
@@ -200,7 +200,7 @@ impl Inspector {
                 review,
                 telemetry,
                 remembered,
-            })) if current.device == review.device => {
+            })) if Target::Track(current.device) == review.target => {
                 let saved = current
                     .draft
                     .as_ref()
@@ -221,7 +221,7 @@ impl Inspector {
                 device,
                 telemetry,
                 remembered,
-            })) if current.device == device => {
+            })) if Target::Track(current.device) == device => {
                 current.telemetry = Some(telemetry);
                 current.remembered = remembered;
                 current.feedback = Some(Ok(if remembered {
@@ -230,7 +230,7 @@ impl Inspector {
                     "Approved for this open project. Press Play to load this version."
                 }));
             }
-            Ok(Some(Notice::Revoked(device))) if current.device == device => {
+            Ok(Some(Notice::Revoked(device))) if Target::Track(current.device) == device => {
                 current.telemetry = None;
                 current.remembered = false;
                 current.feedback = Some(Ok(
@@ -245,7 +245,10 @@ impl Inspector {
                 let device = current.device;
                 current.telemetry = None;
                 current.remembered = false;
-                self.request = Some(Action::Inspect { stamp, device });
+                self.request = Some(Action::Inspect {
+                    stamp,
+                    device: device.into(),
+                });
             }
             Ok(Some(Notice::Inactive)) => {
                 current.telemetry = None;
@@ -294,7 +297,10 @@ impl Inspector {
                 .as_ref()
                 .is_some_and(|draft| draft.submitted);
             if saved && (reviewed || submitted) {
-                self.request = Some(Action::Inspect { stamp, device });
+                self.request = Some(Action::Inspect {
+                    stamp,
+                    device: device.into(),
+                });
             }
             selection.telemetry = None;
             selection.remembered = false;
@@ -312,7 +318,7 @@ impl Inspector {
                 .add_enabled(saved, egui::Button::new("Inspect saved source"))
                 .clicked()
             {
-                self.request = Some(Action::Inspect { stamp, device });
+                self.request = Some(Action::Inspect { stamp, device: device.into() });
             }
             if ui
                 .add_enabled(saved, egui::Button::new("Export device…"))
@@ -347,7 +353,7 @@ impl Inspector {
                 .on_hover_text("Deactivate this version. If remembered, also forget it on this computer and deactivate all matching devices.")
                 .clicked()
             {
-                self.request = Some(Action::Revoke { stamp, device });
+                self.request = Some(Action::Revoke { stamp, device: device.into() });
             }
         });
         if let Some((_, _, request)) = self
@@ -536,7 +542,10 @@ impl Inspector {
                 };
                 ui.label(RichText::new(message).color(WARNING));
                 if ui.button("Clear DSP fault").clicked() {
-                    self.request = Some(Action::ClearFault { stamp, device });
+                    self.request = Some(Action::ClearFault {
+                        stamp,
+                        device: device.into(),
+                    });
                 }
             }
         }

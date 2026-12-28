@@ -61,6 +61,7 @@ use racks::{RackInspector, rack_kind};
 
 const EXTERNAL_MIDI_KIND: i32 = 19;
 
+#[derive(Clone)]
 pub(crate) struct HostedFocus {
     pub(crate) stamp: Stamp,
     pub(crate) track: TrackId,
@@ -1199,9 +1200,11 @@ impl DeviceEditor {
                             });
                             midi_panel::show(ui, card, chain, midi, live, in_window, commands);
                         }
-                        if let Some(support) = self.automation_support.as_ref().filter(|cached| {
-                            cached.stamp == chain.session.stamp() && cached.device == card.id
-                        }) {
+                        let automation_support =
+                            self.automation_support.as_ref().filter(|cached| {
+                                cached.stamp == chain.session.stamp() && cached.device == card.id
+                            });
+                        if let Some(support) = automation_support {
                             match &support.parameters {
                                 Ok(eligible) => self.automation.show(
                                     ui,
@@ -1230,7 +1233,17 @@ impl DeviceEditor {
                                 )
                             )
                         {
-                            parameter_groups(ui, &params, |index, value| {
+                            let automation = automation_support
+                                .and_then(|support| support.parameters.as_ref().ok())
+                                .map(|eligible| (card, chain, eligible.as_slice()))
+                                .or_else(|| {
+                                    (card.stage == DeviceKind::Instrument).then_some((
+                                        card,
+                                        chain,
+                                        &[][..],
+                                    ))
+                                });
+                            parameter_groups(ui, &params, automation, |index, value| {
                                 commands.push(Command::SetDeviceParameter {
                                     device: card.id,
                                     index,
@@ -1989,6 +2002,113 @@ mod tests {
             session.document().manifest()["tracks"][0]["midiEffects"][0]["bypassed"],
             true,
         );
+    }
+
+    #[test]
+    fn f1009_audio_device_automation_menu_edits_the_selected_device() {
+        use crate::control_automation::{self, Request};
+        use ndms_session::AutomationTarget;
+        use serde_json::json;
+
+        let document = ProjectDocument::new();
+        let mut manifest = document.manifest().clone();
+        manifest["tracks"] = json!([{
+            "type": 0, "name": "Audio",
+            "devices": [{"builtinKind": 9}, {"builtinKind": 4, "params": [6.0]}],
+            "automation": [
+                {"target": 2, "deviceIndex": 0, "paramIndex": 0, "points": [{"beat": 0, "value": 0.3}]},
+                {"target": 2, "deviceIndex": 1, "paramIndex": 0, "points": [{"beat": 0, "value": 3.0}]}
+            ]
+        }]);
+        let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+        let track = session.track_id(0).unwrap();
+        let device = session.device_id(track, DeviceKind::Audio, 1).unwrap();
+        let ctx = test_context();
+        ctx.enable_accesskit();
+        let mut editor = DeviceEditor::default();
+        editor.select_one(Some(device));
+
+        let mut draw = |session: &ProjectSession, events| {
+            let (output, commands) =
+                frame_with_events_at_height(&ctx, &mut editor, session, track, events, 1050.0);
+            assert!(commands.is_empty(), "{commands:?}");
+            output
+        };
+        let open_menu = |draw: &mut dyn FnMut(&ProjectSession, Vec<Event>) -> egui::FullOutput,
+                         session| {
+            let output = draw(session, vec![]);
+            let gain = output
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .into_iter()
+                .map(|(_, node)| node)
+                .find(|node| node.label() == Some("Gain") && node.description().is_some())
+                .expect("automated Utility gain control");
+            let bounds = gain.bounds().unwrap();
+            let pos = Pos2::new(
+                (bounds.x0 + bounds.x1) as f32 * 0.5,
+                (bounds.y0 + bounds.y1) as f32 * 0.5,
+            );
+            let pointer = |pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Secondary,
+                modifiers: Modifiers::NONE,
+            };
+            draw(session, vec![Event::PointerMoved(pos), pointer(true)]);
+            draw(session, vec![pointer(false)]);
+            draw(session, vec![])
+        };
+        let click = |output: &egui::FullOutput, label| {
+            let id = output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label))
+                .unwrap_or_else(|| panic!("missing menu item {label}"))
+                .0;
+            Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Click,
+                target: id,
+                data: None,
+            })
+        };
+
+        let menu = open_menu(&mut draw, &session);
+        draw(&session, vec![click(&menu, "Show automation")]);
+        assert!(matches!(
+            control_automation::take(&ctx),
+            Some((_, Request::Show(Some(owner), AutomationTarget::Device { device: selected, param: 0 })))
+                if owner == track && selected == device
+        ));
+
+        let menu = open_menu(&mut draw, &session);
+        draw(&session, vec![click(&menu, "Reset to default")]);
+        let Some((stamp, Request::Reset(command))) = control_automation::take(&ctx) else {
+            panic!("expected device reset");
+        };
+        session.apply_manual(stamp, &[command]).unwrap();
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["devices"][1]["params"][0],
+            0.0
+        );
+        assert_eq!(
+            session
+                .overridden_automation(Some(track))
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["devices"][1]["params"][0],
+            6.0
+        );
+        assert!(!session.can_undo());
     }
 
     #[test]

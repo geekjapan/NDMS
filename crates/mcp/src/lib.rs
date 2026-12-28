@@ -9,7 +9,9 @@ pub use controllers::{ControllerAction, ControllerGrants};
 mod automation_controls;
 mod host_request;
 mod local_catalog;
-pub use tools::mixer::for_scripts::{LiveReadPublication, LiveReadSnapshot};
+pub use tools::mixer::for_scripts::{
+    ControllerReadSnapshot, LiveReadPublication, LiveReadSnapshot,
+};
 mod plugin_tools;
 pub use automation_controls::ApprovedHostedAutomation;
 mod presets;

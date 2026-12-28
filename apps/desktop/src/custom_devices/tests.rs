@@ -107,7 +107,7 @@ fn inspect(approvals: &mut Approvals, session: &ProjectSession, stage: DeviceKin
             session,
             Action::Inspect {
                 stamp: session.stamp(),
-                device,
+                device: device.into(),
             },
         )
         .unwrap()
@@ -119,7 +119,9 @@ fn inspect(approvals: &mut Approvals, session: &ProjectSession, stage: DeviceKin
 
 fn approve(approvals: &mut Approvals, session: &ProjectSession, stage: DeviceKind) -> Device {
     let review = inspect(approvals, session, stage);
-    let device = review.device;
+    let Target::Track(device) = review.target else {
+        panic!("expected track device")
+    };
     assert!(
         review.validation.is_ok(),
         "{:?}",
@@ -186,7 +188,7 @@ fn all_three_custom_categories_use_approved_source_and_samples_and_revoke_live()
             &session,
             Action::Revoke {
                 stamp: session.stamp(),
-                device: effect,
+                device: effect.into(),
             },
         )
         .unwrap();
@@ -475,7 +477,7 @@ fn desktop_export_writes_approved_pcm_and_declines_a_revoked_plan() {
                 &session,
                 Action::Inspect {
                     stamp,
-                    device: device(&session, stage),
+                    device: device(&session, stage).into(),
                 },
             )
             .unwrap();
@@ -512,7 +514,7 @@ fn desktop_export_writes_approved_pcm_and_declines_a_revoked_plan() {
             &session,
             Action::Revoke {
                 stamp,
-                device: device(&session, DeviceKind::Audio),
+                device: device(&session, DeviceKind::Audio).into(),
             },
         )
         .unwrap();
@@ -566,7 +568,7 @@ fn f0372_freeze_captures_approved_custom_dsp_and_unfreezes_in_place() {
                 session,
                 Action::Inspect {
                     stamp,
-                    device: device(session, stage),
+                    device: device(session, stage).into(),
                 },
             )
             .unwrap();
@@ -673,7 +675,7 @@ fn script_source_snapshot_requires_a_current_audio_approval_and_revokes_its_leas
             &session,
             Action::Revoke {
                 stamp: session.stamp(),
-                device: effect,
+                device: effect.into(),
             },
         )
         .unwrap();
@@ -773,7 +775,7 @@ fn f2356_scripts_trust_list_opens_the_device_and_tracks_explicit_approval() {
             session,
             Action::Inspect {
                 stamp,
-                device: effect,
+                device: effect.into(),
             },
         )
         .unwrap()
@@ -795,7 +797,7 @@ fn f2356_scripts_trust_list_opens_the_device_and_tracks_explicit_approval() {
             session,
             Action::Revoke {
                 stamp,
-                device: effect,
+                device: effect.into(),
             },
         )
         .unwrap();
@@ -822,7 +824,13 @@ fn f2356_clearing_an_approved_fault_resumes_dsp_without_changing_trust() {
     let stamp = session.stamp();
     assert!(
         approvals
-            .apply(&session, Action::ClearFault { stamp, device })
+            .apply(
+                &session,
+                Action::ClearFault {
+                    stamp,
+                    device: device.into()
+                }
+            )
             .is_err()
     );
 
@@ -859,7 +867,13 @@ fn f2356_clearing_an_approved_fault_resumes_dsp_without_changing_trust() {
     assert!(runtime.faulted());
 
     assert!(matches!(
-        approvals.apply(&session, Action::ClearFault { stamp, device }),
+        approvals.apply(
+            &session,
+            Action::ClearFault {
+                stamp,
+                device: device.into()
+            }
+        ),
         Ok(Notice::FaultCleared)
     ));
     runtime.process(&mut safe, context);
@@ -869,7 +883,7 @@ fn f2356_clearing_an_approved_fault_resumes_dsp_without_changing_trust() {
 }
 
 #[test]
-fn f2356_scripts_reviews_master_and_nested_rack_sources_without_approval() {
+fn f2356_scripts_reviews_master_and_keeps_nested_racks_inactive() {
     use crate::{Desktop, Workspace};
     use eframe::egui::{self, Context, Event, RawInput, Rect, accesskit};
     use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
@@ -985,7 +999,50 @@ fn f2356_scripts_reviews_master_and_nested_rack_sources_without_approval() {
     };
 
     click(&mut app, PENDING);
-    for (label, expected) in [(MASTER, EFFECT), (MASTER_RACK, RACK), (NESTED_RACK, NESTED)] {
+    click(&mut app, &format!("Review {MASTER}"));
+    let update = frame(&mut app, vec![]);
+    let (id, source) = update
+        .nodes
+        .iter()
+        .find(|(_, node)| {
+            node.role() == accesskit::Role::MultilineTextInput && node.value() == Some(EFFECT)
+        })
+        .expect("saved Master source is visible");
+    assert!(source.is_read_only());
+    assert_eq!(*id, update.focus);
+    assert!(source.bounds().is_some_and(|bounds| bounds.x1 <= 550.0));
+    assert!(
+        !update
+            .nodes
+            .iter()
+            .any(|(_, node)| { node.label() == Some("Approve and remember on this computer") })
+    );
+    click(&mut app, "Approve this version");
+    let update = frame(&mut app, vec![]);
+    assert!(
+        update
+            .nodes
+            .iter()
+            .any(|(_, node)| { node.label() == Some("2 custom devices awaiting approval") })
+    );
+    assert!(
+        !update
+            .nodes
+            .iter()
+            .any(|(_, node)| { node.label() == Some("Review Master · Custom Audio Effect 1") })
+    );
+    click(&mut app, "Close custom device review");
+    click(&mut app, "Approved Master custom effects");
+    click(&mut app, &format!("Review {MASTER}"));
+    click(&mut app, "Revoke approval");
+    assert!(
+        frame(&mut app, vec![])
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some(PENDING))
+    );
+
+    for (label, expected) in [(MASTER_RACK, RACK), (NESTED_RACK, NESTED)] {
         click(&mut app, &format!("Review {label}"));
         let update = frame(&mut app, vec![]);
         assert!(
@@ -1030,7 +1087,8 @@ fn f2356_scripts_reviews_master_and_nested_rack_sources_without_approval() {
     let stale = session.stamp();
     let target = app
         .playback
-        .unapproved_custom_devices(session)
+        .custom_device_reviews(session)
+        .pending
         .into_iter()
         .find(|target| target.label == NESTED_RACK)
         .unwrap()
@@ -1079,4 +1137,238 @@ fn f2356_scripts_reviews_master_and_nested_rack_sources_without_approval() {
             .iter()
             .any(|(_, node)| node.value() == Some(NESTED))
     );
+}
+
+#[test]
+fn f2356_master_approval_applies_only_to_the_reviewed_insert_and_revokes_prepared_pcm() {
+    use ndms_engine::MidiPreview;
+    use ndms_session::{ClipEnvelopeLane, ClipEnvelopePoint, ClipKind, Command};
+
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let mut manifest = json!({"formatVersion":39,"scripting":{"devices":[]}});
+    let (state, source) = program(root, &mut manifest, "master", EFFECT, None);
+    let digest = ndms_custom::inspect_bytes(&ndms_custom::compiler::compile(EFFECT).unwrap())
+        .unwrap()
+        .digest
+        .to_string();
+    let mut row = json!({"builtinKind":28, "state":state, "ndmsCustomInstance":1,
+        "ndmsCustomProgram":digest});
+    manifest["tracks"] = json!([{
+        "type":0, "volume":1.0, "devices":[row.clone()],
+        "audioClips":[{"sample":"synthetic.wav","startBeat":0,"lengthFrames":96000}]
+    }]);
+    row["name"] = json!("First master effect");
+    let mut second = row.clone();
+    second["name"] = json!("Second master effect");
+    manifest["master"]["devices"] = json!([row, second]);
+    asset(root, "project.json", manifest.to_string());
+    ndms_media::Audio {
+        sample_rate: RATE,
+        frames: vec![[0.25, -0.25]; 96_000],
+    }
+    .write_wav_with_channels(&root.join("synthetic.wav"), 2)
+    .unwrap();
+
+    let mut session = ProjectSession::new(ProjectDocument::open(root).unwrap());
+    let mut playback = crate::playback::Playback::default();
+    let master = Target::Master(0);
+    let prepare = |playback: &crate::playback::Playback, session: &ProjectSession| {
+        playback
+            .hosted_plan(session)
+            .unwrap()
+            .prepare_custom_offline(session.document(), RATE)
+            .unwrap()
+    };
+    let pcm = |renderer: &mut Renderer| {
+        let mut output = [[0.0; 2]; 512];
+        renderer.process(&mut output);
+        output[400]
+    };
+    let assert_pcm = |actual: [f32; 2], multiplier: f32| {
+        let expected = 0.25 * std::f32::consts::FRAC_1_SQRT_2 * multiplier;
+        assert!(
+            (actual[0] - expected).abs() < 1e-6 && (actual[1] + expected).abs() < 1e-6,
+            "expected ±{expected}, got {actual:?}"
+        );
+    };
+    assert_pcm(pcm(&mut prepare(&playback, &session)), 1.0);
+    let first_stamp = session.stamp();
+    let review = Review::read(&session, master).unwrap();
+    assert!(
+        playback
+            .apply_custom_action(
+                &session,
+                Action::Remember {
+                    stamp: first_stamp,
+                    review: review.clone(),
+                }
+            )
+            .is_err()
+    );
+
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            first_stamp,
+            &[Command::RenameTrack {
+                track,
+                name: "Renamed".into(),
+            }],
+        )
+        .unwrap();
+    assert!(
+        playback
+            .apply_custom_action(
+                &session,
+                Action::Approve {
+                    stamp: first_stamp,
+                    review: review.clone(),
+                }
+            )
+            .is_err()
+    );
+    session.undo(session.stamp()).unwrap();
+    assert!(
+        playback
+            .apply_custom_action(
+                &session,
+                Action::Approve {
+                    stamp: first_stamp,
+                    review,
+                }
+            )
+            .is_err()
+    );
+    let stamp = session.stamp();
+    playback
+        .apply_custom_action(
+            &session,
+            Action::Approve {
+                stamp,
+                review: Review::read(&session, master).unwrap(),
+            },
+        )
+        .unwrap();
+    let pending = playback.custom_device_reviews(&session).pending;
+    assert_eq!(pending.len(), 2);
+    assert!(
+        pending
+            .iter()
+            .any(|target| target.location == ReviewLocation::Master(1))
+    );
+    assert!(
+        pending
+            .iter()
+            .any(|target| matches!(target.location, ReviewLocation::Track(_)))
+    );
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        all(windows, target_pointer_width = "64")
+    ))]
+    {
+        use std::time::{Duration, Instant};
+
+        let ctx = eframe::egui::Context::default();
+        let tempo = session.playback_tempo().unwrap();
+        playback
+            .prepare_test_output(&ctx, &session, Some(0.0))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !playback.studio_ready(&session) {
+            playback.tick(&ctx, &mut session, &tempo, 4.0, false, |_| {});
+            assert!(playback.error.is_none(), "{:?}", playback.error);
+            assert!(
+                Instant::now() < deadline,
+                "silent playback graph did not start"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut capture = playback.capture_test_master(&session);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while capture.available_frames() < 512 {
+            assert!(
+                Instant::now() < deadline,
+                "no MASTER frames reached the silent output"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        capture.seal();
+        let mut output = [[0.0; 2]; 512];
+        assert_eq!(capture.read(&mut output), output.len());
+        assert_pcm(output[400], 0.5);
+    }
+
+    let mut renderer = prepare(&playback, &session);
+    assert_pcm(pcm(&mut renderer), 0.5);
+    let preview = session
+        .preview(
+            stamp,
+            &[Command::SetClipEnvelope {
+                clip: session.clip_id(track, ClipKind::Audio, 0).unwrap(),
+                lane: ClipEnvelopeLane::Volume,
+                points: vec![ClipEnvelopePoint {
+                    beat: 0.0,
+                    value: 0.25,
+                    curve: 0.0,
+                }],
+            }],
+        )
+        .unwrap();
+    let mut edit =
+        MidiPreview::prepare_clip_envelopes(preview.document(), f64::from(RATE), 0, 0).unwrap();
+    assert!(renderer.swap_midi_preview(&mut edit));
+    assert_pcm(pcm(&mut renderer), 0.125);
+    assert!(renderer.swap_midi_preview(&mut edit));
+
+    let plan = playback.hosted_plan(&session).unwrap();
+    let mut reordered = session.document().manifest().clone();
+    reordered["master"]["devices"]
+        .as_array_mut()
+        .unwrap()
+        .swap(0, 1);
+    let reordered = session.document().with_manifest(reordered).unwrap();
+    let mut reordered = plan.prepare_custom_offline(&reordered, RATE).unwrap();
+    assert_pcm(pcm(&mut reordered), 1.0);
+    asset(root, &source, EFFECT.replace("0.5", "0.75"));
+    let mut mismatched = plan
+        .prepare_custom_offline(session.document(), RATE)
+        .unwrap();
+    assert_pcm(pcm(&mut mismatched), 1.0);
+    asset(root, &source, EFFECT);
+
+    playback
+        .apply_custom_action(
+            &session,
+            Action::Revoke {
+                stamp,
+                device: master,
+            },
+        )
+        .unwrap();
+    assert_pcm(pcm(&mut renderer), 1.0);
+    assert!(
+        plan.prepare_custom_offline(session.document(), RATE)
+            .is_err()
+    );
+    assert_pcm(pcm(&mut prepare(&playback, &session)), 1.0);
+    playback
+        .apply_custom_action(
+            &session,
+            Action::Approve {
+                stamp,
+                review: Review::read(&session, master).unwrap(),
+            },
+        )
+        .unwrap();
+    let mut old = prepare(&playback, &session);
+    assert_pcm(pcm(&mut old), 0.5);
+    playback.replace_project();
+    session.replace(ProjectDocument::open(root).unwrap());
+    playback.restore_custom_approvals(&session);
+    assert_eq!(playback.custom_device_reviews(&session).pending.len(), 3);
+    assert_pcm(pcm(&mut old), 1.0);
+    assert_pcm(pcm(&mut prepare(&playback, &session)), 1.0);
 }

@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::theme;
 
+mod history;
 mod local;
 mod semantic;
 use local::{Context, LocalPanel, Target};
@@ -37,6 +38,7 @@ pub(crate) struct AssistantPanel {
     proposal: Option<Proposal>,
     status: Option<Status>,
     local: LocalPanel,
+    history: history::History,
 }
 
 struct Proposal {
@@ -59,6 +61,26 @@ struct Status {
 }
 
 impl AssistantPanel {
+    pub(crate) fn new(state_root: Option<&std::path::Path>) -> Self {
+        Self {
+            history: history::History::new(state_root),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn project_opened(&mut self, document: &ndms_project::ProjectDocument) {
+        self.mode = Mode::Ask;
+        self.history.open_project(document);
+    }
+
+    pub(crate) fn project_saved(
+        &mut self,
+        before: &ndms_project::ProjectDocument,
+        after: &ndms_project::ProjectDocument,
+    ) {
+        self.history.project_saved(before, after);
+    }
+
     pub(crate) fn reset(&mut self) {
         self.semantic = None;
         self.search.clear();
@@ -103,6 +125,16 @@ impl AssistantPanel {
             });
         }
 
+        if self.history.show(ui, self.mode == Mode::Ask) {
+            self.mode = Mode::Ask;
+            self.proposal = None;
+            self.draft = Draft::default();
+            self.local.clear_question();
+            self.status = None;
+        }
+        if self.mode == Mode::Ask {
+            self.history.show_transcript(ui);
+        }
         ui.horizontal(|ui| {
             let previous = self.mode;
             ui.selectable_value(&mut self.mode, Mode::Ask, "Ask");
@@ -139,10 +171,22 @@ impl AssistantPanel {
         } else {
             None
         };
-        if let Some((target, reply)) = self.local.show(ui, self.mode, context, recording)
-            && let Some(session) = session
+        if let Some(reply) = self
+            .local
+            .show(ui, self.mode, context, recording, self.history.full())
         {
-            self.receive_model_proposal(session, target, &reply);
+            match reply {
+                local::Reply::Act(target, reply) => {
+                    if let Some(session) = session {
+                        self.receive_model_proposal(session, target, &reply);
+                    }
+                }
+                local::Reply::Ask(turn) => {
+                    if let Err(answer) = self.history.record(turn) {
+                        self.local.show_unsaved_answer(answer);
+                    }
+                }
+            }
             ui.ctx().request_repaint();
         }
         if !self.local.enabled()

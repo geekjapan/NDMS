@@ -32,7 +32,10 @@ use eframe::egui::{self, Context, Sense, Stroke, Ui, vec2};
 #[cfg(test)]
 use eframe::egui::{Rect, pos2};
 use ndms_import::ImportJob;
-use ndms_session::{AudioImportTarget, Command, DeviceKind, ProjectSession, Stamp, TrackId};
+use ndms_session::{
+    AudioImportTarget, ClipId, Command, DeviceKind, PreparedSampleTarget, ProjectSession, Stamp,
+    TrackId,
+};
 
 use crate::midi_drop::{BrowserMidi, is_midi};
 use crate::theme;
@@ -45,7 +48,65 @@ const AUDIO_EXTENSIONS: &[&str] = &["wav", "aif", "aiff", "flac", "mp3"];
 
 pub(crate) struct BrowserAudio(pub PathBuf);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClipSample {
+    pub(crate) stamp: Stamp,
+    pub(crate) clip: ClipId,
+}
+
+#[derive(Clone)]
+pub(crate) struct ClipSampleDrop {
+    pub(crate) source: ClipSample,
+    pub(crate) target: PreparedSampleTarget,
+}
+
+impl ClipSample {
+    pub(crate) fn take(ui: &Ui, rect: egui::Rect) -> Option<Self> {
+        if !ui.is_enabled()
+            || !ui.rect_contains_pointer(rect)
+            || !ui.input(|input| input.pointer.button_released(egui::PointerButton::Primary))
+        {
+            return None;
+        }
+        let source = *egui::DragAndDrop::payload::<Self>(ui.ctx())?;
+        egui::DragAndDrop::clear_payload(ui.ctx());
+        Some(source)
+    }
+
+    pub(crate) fn drop_on(ui: &Ui, rect: egui::Rect, target: PreparedSampleTarget) {
+        if let Some(source) = Self::take(ui, rect) {
+            ClipSampleDrop { source, target }.enqueue(ui.ctx());
+        } else if ui.is_enabled()
+            && ui.rect_contains_pointer(rect)
+            && egui::DragAndDrop::has_payload_of_type::<Self>(ui.ctx())
+        {
+            ui.painter().rect_stroke(
+                rect,
+                2.,
+                Stroke::new(1.5, theme::color(theme::AMBER)),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+}
+
+impl ClipSampleDrop {
+    fn key() -> egui::Id {
+        egui::Id::new("ndms-arrangement-clip-sample-drop")
+    }
+
+    pub(crate) fn enqueue(self, ctx: &Context) {
+        ctx.data_mut(|data| data.insert_temp(Self::key(), Some(self)));
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn take(ctx: &Context) -> Option<Self> {
+        ctx.data_mut(|data| data.remove_temp::<Option<Self>>(Self::key()).flatten())
+    }
+}
+
 pub(crate) enum AudioDrop {
+    Clip(ClipSample),
     Library(PathBuf),
     File(PathBuf),
 }
@@ -519,6 +580,7 @@ impl BrowserState {
         let (source, from_library) = match drop {
             AudioDrop::Library(path) => (path, true),
             AudioDrop::File(path) => (path, false),
+            AudioDrop::Clip(_) => return,
         };
         self.requests.push(Request::Prepare {
             source,

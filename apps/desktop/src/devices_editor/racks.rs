@@ -315,7 +315,7 @@ impl RackDetails {
             ui.label(theme::secondary("No chains."));
         }
         for (index, chain) in self.chains.iter().enumerate() {
-            egui::CollapsingHeader::new(collapse_title(ui, &chain.name))
+            let header = egui::CollapsingHeader::new(collapse_title(ui, &chain.name))
                 .id_salt(index)
                 .show(ui, |ui| {
                     chain.controls.show(
@@ -328,6 +328,16 @@ impl RackDetails {
                     );
                     self.show_children(ui, index, edit, outer_chain, dock, open);
                 });
+            if self.controls.kind == RackKind::Instrument && chain.controls.instrument == 1 {
+                crate::browser::ClipSample::drop_on(
+                    ui,
+                    header.header_response.rect,
+                    ndms_session::PreparedSampleTarget::RackChain {
+                        rack: edit.device(),
+                        chain: index,
+                    },
+                );
+            }
         }
     }
     fn show_children(
@@ -366,7 +376,7 @@ impl RackDetails {
                     }
                     match &child.parameters {
                         Ok(params) => {
-                            parameter_groups(ui, params, |parameter, value| {
+                            parameter_groups(ui, params, None, |parameter, value| {
                                 edit.apply(RackEdit::SetDeviceParameter {
                                     chain: index,
                                     kind: address.kind,

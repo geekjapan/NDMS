@@ -298,3 +298,170 @@ fn hosted_card_pages_and_filters_the_same_editor_with_its_window_closed() {
     assert!(visible(&closed, "Default preset"));
     assert!(inspector.take_approval().is_none());
 }
+
+#[test]
+fn f1016_hosted_parameter_touch_and_menu_use_the_loaded_card_without_opening_a_plugin() {
+    use ndms_project::ProjectDocument;
+    use serde_json::json;
+
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{
+        "type": 0, "devices": [{"builtinKind": -1, "pluginId": APPROVED, "bypassed": true}],
+        "automation": [
+            {"target": 0, "points": [{"beat": 1, "value": 0.8}]},
+            {"target": 3, "deviceIndex": 0, "pluginParamId": APPROVED.automation_parameter_id(3),
+                "points": [{"beat": 1, "value": 0.3}]},
+        ],
+    }]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let id = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let device = hosted::Device {
+        generation: session.stamp().generation,
+        track,
+        id,
+        plugin: APPROVED,
+    };
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let (request, commands) = mpsc::sync_channel(16);
+    let mut card = ParameterCard {
+        last_read: Some(Instant::now()),
+        watched: vec![3],
+        info: Some(PluginInfo {
+            descriptor: PluginDescriptor {
+                instrument: false,
+                id: APPROVED,
+                name: "Fixture".into(),
+                vendor: None,
+                category: None,
+                version: 1,
+            },
+            sample_rate: 48_000.0,
+            latency_frames: 0,
+            parameter_timing: ParameterTiming::BlockStart,
+            supports_offline_info: false,
+            instrument: false,
+            parameters: vec![ParameterInfo {
+                id: 3,
+                name: "Band".into(),
+                min: 0.0,
+                max: 1.0,
+                default: 0.4,
+            }],
+        }),
+        ..Default::default()
+    };
+    card.values.insert(
+        3,
+        Some(ParameterReading {
+            value: 0.7,
+            text: None,
+        }),
+    );
+    let mut view = ViewState::default();
+    let mut draw = |session: &ProjectSession, events| {
+        let mut focus = None;
+        let tree = ctx
+            .run(
+                RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 500.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        focus = card.show(ui, &mut view, &request, None, Some((session, device)));
+                    });
+                },
+            )
+            .platform_output
+            .accesskit_update
+            .unwrap();
+        (tree, focus)
+    };
+    let (tree, _) = draw(&session, vec![]);
+    let (_, knob) = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Reset Band to default"))
+        .unwrap();
+    assert_eq!(knob.description(), Some("Automated"));
+    let bounds = knob.bounds().unwrap();
+    let pos = egui::pos2(
+        (bounds.x0 + bounds.x1) as f32 * 0.5,
+        (bounds.y0 + bounds.y1) as f32 * 0.5,
+    );
+    let pointer = |button, pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let (_, focus) = draw(
+        &session,
+        vec![
+            Event::PointerMoved(pos),
+            pointer(egui::PointerButton::Primary, true),
+        ],
+    );
+    let focus = focus.expect("touching the knob focuses its lane without a value edit");
+    assert_eq!((focus.device, focus.parameter), (id, 3));
+    assert_eq!(focus.normalized, f64::from(0.7_f32));
+    draw(&session, vec![pointer(egui::PointerButton::Primary, false)]);
+    assert!(
+        commands
+            .try_iter()
+            .all(|command| matches!(command, HostCommand::ReadParameters(_)))
+    );
+
+    let mut choose = |label: &str| {
+        let session = &session;
+        draw(
+            session,
+            vec![
+                Event::PointerMoved(pos),
+                pointer(egui::PointerButton::Secondary, true),
+            ],
+        );
+        draw(
+            session,
+            vec![pointer(egui::PointerButton::Secondary, false)],
+        );
+        let shown = draw(session, vec![]).0;
+        draw(session, vec![action(&shown, label, Action::Click, None)]);
+    };
+    choose("Show automation");
+    assert!(
+        matches!(control_automation::take(&ctx), Some((_, Request::ShowHosted(focus)))
+        if focus.device == id && focus.parameter == 3)
+    );
+
+    choose("Reset to default");
+    assert!(
+        commands
+            .try_iter()
+            .any(|command| matches!(command, HostCommand::SetParameter { id: 3, value: 0.4 }))
+    );
+
+    choose("Delete automation");
+    let Some((stamp, Request::Delete(command))) = control_automation::take(&ctx) else {
+        panic!("expected a hosted lane edit");
+    };
+    session.apply(stamp, &[command]).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["automation"],
+        json!([
+            {"target": 0, "points": [{"beat": 1, "value": 0.8}]}
+        ])
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["automation"][1]["points"][0]["value"],
+        0.3
+    );
+}

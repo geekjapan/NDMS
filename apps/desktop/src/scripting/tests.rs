@@ -1267,14 +1267,20 @@ fn script_live_reads_require_current_desktop_grants_through_commit() {
         br#"
         tool({can:"change", run() {
             const trackId = nota.get_overview().tracks[0].id;
-            if (!nota.get_master_meter) return nota.list_plugins ? "unexpected" : "hidden";
+            if (!nota.get_master_meter) return nota.list_plugins || nota.get_midi_activity ? "unexpected" : "hidden";
             let rejected = false;
             try { nota.get_track_meter({trackId: 0}); } catch { rejected = true; }
+            const portUid = nota.list_midi_devices()[0].uid;
+            let blocked = false;
+            try { nota.get_controller_focus({portUid:"test:unshared"}); } catch { blocked = true; }
+            const controller = [nota.get_midi_activity()[0].number, nota.get_midi_mappings()[0].channel,
+                nota.get_controller_focus({portUid}).section, nota.list_controllers()[0].profileId,
+                nota.list_controller_profiles().profiles[0].id, blocked, typeof nota.clear_midi_activity];
             const plugin = nota.list_plugins()[0];
             const index = nota.find_plugin({identifier:plugin.id});
             const downloads = nota.list_downloads({source:"packs",filter:"kit"});
             nota.set_tempo({bpm:151});
-            return {rejected, track: nota.get_track_meter({trackId}).rmsL,
+            return {controller, rejected, track: nota.get_track_meter({trackId}).rmsL,
                 master: nota.get_master_meter().peakR, inputs: nota.list_audio_inputs(),
                 fonts: nota.list_system_fonts(), preset: nota.list_user_presets()[0].displayName,
                 plugin: index === plugin.index && plugin.id, kit: downloads.items[0].id,
@@ -1344,7 +1350,20 @@ fn script_live_reads_require_current_desktop_grants_through_commit() {
             &ctx,
             ScriptTransport::default(),
             None,
-            Some(server),
+            |session| {
+                let readings = ndms_mcp::ControllerReadSnapshot {
+                    devices: json!([{"uid":"test:keys"}]),
+                    controllers: json!([{"profileId":"fixture"}]),
+                    profiles: json!({"profiles":[{"id":"fixture"}],"warnings":[]}),
+                    mappings: json!([{"channel":4}]),
+                    activity: json!([{"number":68}]),
+                    focus: json!({"section":"audio"}),
+                };
+                (
+                    server.script_appearance_publication(),
+                    server.script_live_with_controllers(session, Some(readings)),
+                )
+            },
         );
         // Hold the delivered worker result until the test drives the normal desktop poll.
         let pending = panel.pending.as_mut().expect("started");
@@ -1384,7 +1403,7 @@ fn script_live_reads_require_current_desktop_grants_through_commit() {
     server
         .set_audio_input_view(Some(AudioInputView {
             stamp,
-            channels: vec!["L".into()],
+            channels: vec![Some("L".into())],
         }))
         .unwrap();
     server
@@ -1399,8 +1418,19 @@ fn script_live_reads_require_current_desktop_grants_through_commit() {
             }),
         }))
         .unwrap();
+    server.set_controller_grants(ndms_mcp::ControllerGrants {
+        share: true,
+        ..Default::default()
+    });
+    server.share_controllers_with_scripts(Some(stamp.generation));
     server.share_catalogs_with_scripts(Some(stamp.generation));
     server.set_meter_view(Some(levels.clone())).unwrap();
+    run(&mut panel, &mut session, &server);
+    server.share_controllers_with_scripts(None);
+    server.share_controllers_with_scripts(Some(stamp.generation));
+    assert!(!panel.poll(&mut session, &ctx));
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
     run(&mut panel, &mut session, &server);
     server.share_catalogs_with_scripts(None);
     server.share_catalogs_with_scripts(Some(stamp.generation));
@@ -1438,6 +1468,7 @@ fn script_live_reads_require_current_desktop_grants_through_commit() {
         json!({
             "rejected":true,"track":0.25,"master":0.5,"inputs":[{"index":1,"name":"L"}],
             "rate":48000,"load":0.125,"fonts":["Fixture Family"],"preset":"Fixture Utility",
+            "controller":[68,4,"audio","fixture","fixture",true,"undefined"],
             "plugin":"vst2:0000000b","kit":"kit"
         })
     );

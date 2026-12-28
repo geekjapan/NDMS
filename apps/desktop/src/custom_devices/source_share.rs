@@ -6,10 +6,11 @@ use ndms_scripts::{SharedCustomDeviceSource, SharedCustomDeviceState};
 use ndms_session::{DeviceId, DeviceKind, ProjectSession};
 use serde_json::Value;
 
-use super::{Approvals, Consent, DISABLED_FIELD, resolve};
+use super::{Approvals, Consent, DISABLED_FIELD, GrantKey, Target, resolve};
 
 pub(crate) struct ReviewedAudioSource<'a> {
     grant: &'a Consent,
+    device: DeviceId,
     row: &'a Value,
 }
 
@@ -19,18 +20,21 @@ impl Approvals {
         session: &'a ProjectSession,
         device: DeviceId,
     ) -> Option<ReviewedAudioSource<'a>> {
-        let grant = self.active.get(&device)?;
+        let grant = self.active.get(&GrantKey::Track(device))?;
+        let Target::Track(track_device) = grant.review.target else {
+            return None;
+        };
         if grant.source_stamp != session.stamp()
-            || grant.review.device.stage != DeviceKind::Audio
+            || track_device.stage != DeviceKind::Audio
             || grant.review.source.len() > 64 * 1024
         {
             return None;
         }
-        let (_, row) = resolve(session, grant.review.device)?;
+        let (_, row) = resolve(session, grant.review.target)?;
         if !row["pluginId"].is_null() || row[DISABLED_FIELD].as_bool() == Some(true) {
             return None;
         }
-        Some(ReviewedAudioSource { grant, row })
+        Some(ReviewedAudioSource { grant, device, row })
     }
 }
 
@@ -61,7 +65,7 @@ impl ReviewedAudioSource<'_> {
             .collect();
         (
             SharedCustomDeviceSource {
-                device: grant.review.device.id,
+                device: self.device,
                 source: visible.then(|| grant.review.source.clone()),
                 state,
                 params,

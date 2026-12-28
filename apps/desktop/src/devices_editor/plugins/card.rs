@@ -10,8 +10,14 @@ use eframe::egui::{self, Ui};
 use ndms_plugins::{ParameterInfo, PluginDescriptor, PluginId, PluginInfo};
 
 use super::{HostCommand, POLL};
-use crate::{midi_monitor::hosted, mixer, theme};
+use crate::{
+    control_automation::{self, Choice, Request},
+    devices_editor::HostedFocus,
+    midi_monitor::hosted,
+    mixer, theme,
+};
 use hosted::ParameterReading;
+use ndms_session::{Command, ProjectSession};
 
 const CELL_WIDTH: f32 = 104.0;
 const ROWS: usize = 3;
@@ -126,7 +132,8 @@ impl ParameterCard {
         view: &mut ViewState,
         request: &SyncSender<HostCommand>,
         learn: Option<hosted::Device>,
-    ) -> Option<(u32, String, f64)> {
+        automation: Option<(&ProjectSession, hosted::Device)>,
+    ) -> Option<HostedFocus> {
         let info = self.info.as_ref()?;
         let mut touched = None;
         if learn.is_some() {
@@ -196,7 +203,18 @@ impl ParameterCard {
                                 device,
                                 parameter: parameter.id,
                             });
-                            if let Some(value) = parameter_cell(ui, parameter, reading, address) {
+                            let automation = automation
+                                .filter(|(_, device)| info.descriptor.id == device.plugin)
+                                .filter(|_| {
+                                    info.parameters
+                                        .iter()
+                                        .filter(|p| p.id == parameter.id)
+                                        .count()
+                                        == 1
+                                });
+                            let (value, mut focus) =
+                                parameter_cell(ui, parameter, reading, address, automation);
+                            if let Some(value) = value {
                                 if request
                                     .try_send(HostCommand::SetParameter {
                                         id: parameter.id,
@@ -205,19 +223,15 @@ impl ParameterCard {
                                     .is_ok()
                                 {
                                     self.held_midi.remove(&parameter.id);
-                                    let low = f64::from(parameter.min);
-                                    let high = f64::from(parameter.max);
-                                    let normalized = (f64::from(value) - low) / (high - low);
-                                    if normalized.is_finite() {
-                                        touched = Some((
-                                            parameter.id,
-                                            parameter.name.clone(),
-                                            normalized.clamp(0.0, 1.0),
-                                        ));
+                                    if let Some(focus) = &mut focus {
+                                        focus.normalized = normalized(parameter, value);
                                     }
                                 } else {
                                     ui.label(theme::secondary("Plug-in is busy. Try again."));
                                 }
+                            }
+                            if focus.is_some() {
+                                touched = focus;
                             }
                         });
                     }
@@ -264,7 +278,8 @@ fn parameter_cell(
     parameter: &ParameterInfo,
     reading: Option<&Option<ParameterReading>>,
     address: Option<hosted::Address>,
-) -> Option<f32> {
+    automation: Option<(&ProjectSession, hosted::Device)>,
+) -> (Option<f32>, Option<HostedFocus>) {
     ui.vertical(|ui| {
         ui.set_width(CELL_WIDTH.min(ui.available_width()));
         ui.add(egui::Label::new(&parameter.name).truncate())
@@ -278,19 +293,49 @@ fn parameter_cell(
             Some(Some(reading)) => reading,
             None => {
                 ui.label(theme::secondary("Reading…"));
-                return None;
+                return (None, None);
             }
             Some(None) => {
                 ui.label(theme::secondary("Unavailable"));
-                return None;
+                return (None, None);
             }
         };
-        let writable = parameter.min < parameter.max;
+        let writable = hosted::writable(parameter);
+        let mut focus = None;
+        let automation = automation.and_then(|(session, device)| {
+            let (slot, node) = session.hosted_device(device.track, device.id, device.plugin)?;
+            if !writable
+                || !reading.value.is_finite()
+                || node["sidechainSource"]
+                    .as_i64()
+                    .is_some_and(|source| source >= 0)
+            {
+                return None;
+            }
+            let (lane, resume) =
+                control_automation::lane_status(session, Some(device.track), |lane| {
+                    control_automation::named_slot(lane, slot.map_or(-1, |slot| slot as i64))
+                        && lane["pluginParamId"]
+                            .as_str()
+                            .and_then(|id| device.plugin.automation_parameter_number(id))
+                            == Some(parameter.id)
+                })?;
+            let address = HostedFocus {
+                stamp: session.stamp(),
+                track: device.track,
+                device: device.id,
+                plugin: device.plugin,
+                parameter: parameter.id,
+                name: parameter.name.clone(),
+                normalized: normalized(parameter, reading.value),
+            };
+            Some((lane, resume, address))
+        });
         let mut change = None;
         ui.add_enabled_ui(writable, |ui| {
             ui.horizontal(|ui| {
-                change = knob(ui, parameter, reading.value);
-                let numeric = mixer::number(
+                let (knob, knob_response) = knob(ui, parameter, reading.value);
+                let (numeric, numeric_response) = mixer::number_response(
                     ui,
                     f64::from(reading.value),
                     f64::from(parameter.min)..=f64::from(parameter.max),
@@ -298,19 +343,67 @@ fn parameter_cell(
                     3,
                     &parameter.name,
                 );
-                change = change.or(numeric.map(|value| value as f32));
+                change = knob.or(numeric.map(|value| value as f32));
+                if let Some((lane, resume, address)) = automation {
+                    let track = Some(address.track);
+                    let stamp = address.stamp;
+                    let resettable = parameter.default.is_finite()
+                        && (parameter.min..=parameter.max).contains(&parameter.default);
+                    for response in [&knob_response, &numeric_response] {
+                        let choice = control_automation::menu(
+                            ui,
+                            response,
+                            stamp,
+                            resume.is_some(),
+                            lane.is_some(),
+                            resettable,
+                        );
+                        let request = match choice {
+                            Some(Choice::Show) => Some(Request::ShowHosted(address.clone())),
+                            Some(Choice::Resume) => {
+                                resume.map(|index| Request::Resume(track, index))
+                            }
+                            Some(Choice::Reset) => {
+                                if parameter.default != reading.value {
+                                    change = Some(parameter.default);
+                                }
+                                None
+                            }
+                            Some(Choice::Delete) => lane.map(|index| {
+                                Request::Delete(Command::RemoveAutomationLane { track, index })
+                            }),
+                            None => None,
+                        };
+                        if let Some(request) = request {
+                            control_automation::post(ui.ctx(), stamp, request);
+                        }
+                    }
+                    if change.is_some()
+                        || [&knob_response, &numeric_response]
+                            .iter()
+                            .any(|response| control_automation::touched(ui, response))
+                    {
+                        focus = Some(address);
+                    }
+                }
             });
         });
         if let Some(text) = &reading.text {
             ui.add(egui::Label::new(text).truncate())
                 .on_hover_text(text);
         }
-        change
+        (change, focus)
     })
     .inner
 }
 
-fn knob(ui: &mut Ui, parameter: &ParameterInfo, original: f32) -> Option<f32> {
+fn normalized(parameter: &ParameterInfo, value: f32) -> f64 {
+    let low = f64::from(parameter.min);
+    let high = f64::from(parameter.max);
+    ((f64::from(value) - low) / (high - low)).clamp(0.0, 1.0)
+}
+
+fn knob(ui: &mut Ui, parameter: &ParameterInfo, original: f32) -> (Option<f32>, egui::Response) {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click_and_drag());
     let response = response.on_hover_text("Drag to change. Double-click to reset.");
@@ -346,13 +439,14 @@ fn knob(ui: &mut Ui, parameter: &ParameterInfo, original: f32) -> Option<f32> {
         [center + 5.0 * direction, center + 9.0 * direction],
         style.fg_stroke,
     );
-    if response.double_clicked()
+    let change = if response.double_clicked()
         || response.clicked() && !response.clicked_by(egui::PointerButton::Primary)
     {
         (parameter.default != original).then_some(parameter.default)
     } else {
         (response.drag_stopped() && value != original).then_some(value)
-    }
+    };
+    (change, response)
 }
 
 #[cfg(all(test, target_os = "macos"))]

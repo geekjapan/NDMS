@@ -4,7 +4,7 @@
 
 use super::{Panel, Plot, fraction, frequency, tabs};
 use crate::{
-    browser::BrowserAudio,
+    browser::{BrowserAudio, ClipSample},
     theme::{AMBER, AMBER_WELL, GRID, LINE, MUTED, SOLO},
 };
 use eframe::egui::{
@@ -209,13 +209,20 @@ fn convolution(ui: &mut Ui, panel: &mut Panel<'_>) {
     ) else {
         return;
     };
+    ClipSample::drop_on(
+        ui,
+        rect,
+        ndms_session::PreparedSampleTarget::Chamber {
+            device: panel.card.id,
+        },
+    );
     let response = ui.interact(rect, ui.id().with("chamber-ir-drop"), Sense::hover());
     if response.dnd_hover_payload::<BrowserAudio>().is_some() {
         ui.painter()
             .rect_stroke(rect, 3, Stroke::new(2.0, AMBER), StrokeKind::Inside);
-    }
-    if let Some(payload) = response.dnd_release_payload::<BrowserAudio>() {
-        panel.load_ir(Some(payload.0.clone()));
+        if let Some(payload) = response.dnd_release_payload::<BrowserAudio>() {
+            panel.load_ir(Some(payload.0.clone()));
+        }
     }
 
     let missing_user_ir = ir == IR_NAMES.len() - 1

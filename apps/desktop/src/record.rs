@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod capture;
+pub(crate) mod input_setup;
 mod mcp;
 mod retry;
-pub(crate) use capture::midi_source_uid;
+pub(crate) use capture::{hardware_channels, midi_source_uid};
 mod slot;
 pub(crate) mod tempo;
 pub(crate) use slot::RemoteSlotTake;
@@ -19,8 +20,10 @@ use ndms_recording::{Recording, RecordingError};
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 
 use self::capture::{AudioSource, Capture, CaptureReport, Settings};
+use self::input_setup::{InputLayout, device_picker, devices, physical_label};
 use crate::playback::{AsioInput, Playback};
-use crate::settings::{Preferences, Shortcut};
+use crate::settings::input_setup::InputSetup;
+use crate::settings::{Language, Preferences, Shortcut};
 use crate::theme::{DANGER, GREEN, WARNING, primary_button, quiet_button, secondary, strong};
 use crate::{Action, Desktop, Workspace, files};
 
@@ -136,25 +139,6 @@ pub(crate) enum RecordingAction {
     KeepJournal,
 }
 
-#[derive(Clone, Copy)]
-struct InputLayout<'a> {
-    channels: u16,
-    active: Option<&'a [bool]>,
-}
-
-impl InputLayout<'_> {
-    fn allows(self, first: u16, width: u8) -> bool {
-        let start = usize::from(first);
-        let end = start + usize::from(width);
-        end <= usize::from(self.channels)
-            && self.active.is_none_or(|active| {
-                active
-                    .get(start..end)
-                    .is_some_and(|channels| channels.iter().all(|available| *available))
-            })
-    }
-}
-
 impl RecordingState {
     pub(crate) fn sync_asio_input(&mut self, active: Option<AsioInput<'_>>) {
         if self.settings.audio_device.as_deref().is_some_and(|id| {
@@ -212,28 +196,41 @@ impl RecordingState {
     fn input_settings(&self, preferences: &Preferences) -> Settings {
         Settings {
             gamepad: preferences.gamepad_input_enabled(),
+            disabled_inputs: self
+                .settings
+                .audio_device
+                .as_deref()
+                .and_then(|device| preferences.audio_input_setups.get(InputSetup::key(device)))
+                .map(|setup| setup.disabled.clone())
+                .unwrap_or_default(),
             midi_mpe: preferences.midi_mpe,
             ..self.settings.clone()
         }
     }
 
-    pub(crate) fn mcp_audio_inputs(&self, playback: &Playback) -> Option<(&str, Vec<String>)> {
+    pub(crate) fn mcp_audio_inputs(
+        &self,
+        playback: &Playback,
+        preferences: &Preferences,
+    ) -> Option<(&str, Vec<Option<String>>)> {
         let selected = self.settings.audio_device.as_deref()?;
-        if selected.starts_with("asio:") {
-            return Some((selected, playback.mcp_asio_input_labels(selected)?.to_vec()));
-        }
-        let mut matches = self
-            .devices
-            .as_ref()?
-            .audio
-            .iter()
-            .filter(|device| device.id == selected);
-        let channels = matches.next()?.input_channels?;
-        if matches.next().is_some() || !(1..=64).contains(&channels) {
+        let layout = self.input_layout(playback.asio_input(), preferences)?;
+        if !(1..=64).contains(&layout.channels) {
             return None;
         }
-        // The system inventory reports a channel count, with no per-channel names.
-        Some((selected, vec![String::new(); usize::from(channels)]))
+        let channels = (0..layout.channels)
+            .map(|first| {
+                layout.allows(first, 1).then(|| {
+                    layout
+                        .setup
+                        .and_then(|setup| setup.name(first, 1))
+                        .or_else(|| layout.names.get(usize::from(first)).map(String::as_str))
+                        .unwrap_or_default()
+                        .to_owned()
+                })
+            })
+            .collect();
+        Some((selected, channels))
     }
 
     #[cfg(test)]
@@ -396,13 +393,7 @@ impl RecordingState {
                 egui::ScrollArea::vertical()
                     .max_height(460.0)
                     .show(ui, |ui| {
-                        self.draw_content(
-                            ui,
-                            workspace,
-                            playback,
-                            preferences.gamepad_input_enabled(),
-                            actions,
-                        );
+                        self.draw_content(ui, workspace, playback, preferences, actions);
                     });
             });
         self.open = open;
@@ -550,7 +541,10 @@ impl Desktop {
                         &self.recording.settings,
                         self.playback.beat,
                     )?;
-                    capture::has_armed_hardware(&workspace.session)
+                    capture::has_armed_hardware(
+                        &workspace.session,
+                        &self.recording.input_settings(&self.settings.current),
+                    )
                 }
             }
             Intent::Slot { track, scene } => {
@@ -1007,7 +1001,7 @@ impl RecordingState {
         ui: &mut Ui,
         workspace: Option<&Workspace>,
         playback: &Playback,
-        gamepad: bool,
+        preferences: &Preferences,
         actions: &mut Vec<Action>,
     ) {
         if let Some(message) = &self.message {
@@ -1026,7 +1020,7 @@ impl RecordingState {
             }
             Phase::Idle => {
                 if let Some(workspace) = workspace {
-                    self.draw_setup(ui, workspace, playback, gamepad, actions);
+                    self.draw_setup(ui, workspace, playback, preferences, actions);
                 }
             }
             Phase::Authorizing(..) => {
@@ -1106,10 +1100,12 @@ impl RecordingState {
         ui: &mut Ui,
         workspace: &Workspace,
         playback: &Playback,
-        gamepad: bool,
+        preferences: &Preferences,
         actions: &mut Vec<Action>,
     ) {
         let playing = playback.playing;
+        let gamepad = preferences.gamepad_input_enabled();
+        let language = preferences.language;
         ui.horizontal(|ui| {
             ui.label("Count-in bars");
             ui.add(egui::DragValue::new(&mut self.settings.count_in_bars).range(0..=4));
@@ -1135,13 +1131,17 @@ impl RecordingState {
                 actions.push(Action::Recording(RecordingAction::Refresh));
             }
         });
-        let available = self.draw_devices(ui, playback.asio_input(), gamepad);
+        let asio = playback.asio_input();
+        self.draw_devices(ui, asio, gamepad, language);
+        let available = self.input_layout(asio, preferences);
+        let has_input_device = available.is_some();
         ui.separator();
         ui.label(strong("Track arming", 16.0));
 
         let manifest = workspace.session.document().manifest();
         let mut audio_armed = false;
         let mut physical_armed = false;
+        let mut disabled_armed = false;
         let mut midi_armed = false;
         let mut error = None;
         for track in &workspace.song.tracks {
@@ -1168,7 +1168,7 @@ impl RecordingState {
                     ui.label(secondary(track.kind));
                     if track.kind == "Audio" {
                         let (source, problem) =
-                            draw_channels(ui, track.id, index, data, workspace, available, actions);
+                            draw_channels(ui, (track.id, index), data, workspace, available, language, actions);
                         let physical = matches!(source, Some(AudioSource::Physical(..)));
                         if physical || matches!(source, Some(AudioSource::Bus(ndms_engine::NodeId::Track(_)))) {
                             let mut monitor = data["monitor"].as_bool().unwrap_or(false);
@@ -1188,9 +1188,16 @@ impl RecordingState {
                             }
                         }
                         if armed {
-                            audio_armed = true;
-                            physical_armed |= physical;
-                            error = error.or(problem);
+                            if let (Some(AudioSource::Physical(first, width)), Some(layout)) =
+                                (source, available)
+                                && !layout.enabled(first, width)
+                            {
+                                disabled_armed = true;
+                            } else {
+                                audio_armed = true;
+                                physical_armed |= physical;
+                                error = error.or(problem);
+                            }
                         }
                     } else if armed {
                         midi_armed = true;
@@ -1253,8 +1260,12 @@ impl RecordingState {
         });
 
         let blocked = if !audio_armed && !midi_armed {
-            Some("Arm an audio or MIDI track.")
-        } else if physical_armed && available.is_none() {
+            Some(if disabled_armed {
+                "All armed audio inputs are switched off."
+            } else {
+                "Arm an audio or MIDI track."
+            })
+        } else if physical_armed && !has_input_device {
             Some("Select an audio input device.")
         } else if midi_armed
             && !cfg!(any(
@@ -1285,12 +1296,13 @@ impl RecordingState {
         });
     }
 
-    fn draw_devices<'a>(
+    fn draw_devices(
         &mut self,
         ui: &mut Ui,
-        asio: Option<AsioInput<'a>>,
+        asio: Option<AsioInput<'_>>,
         gamepad: bool,
-    ) -> Option<InputLayout<'a>> {
+        language: Language,
+    ) {
         let inventory = self.devices.as_ref();
         if inventory.is_none() {
             ui.label(secondary(
@@ -1300,83 +1312,35 @@ impl RecordingState {
         if let Some(error) = inventory.and_then(|inventory| inventory.midi.error.as_ref()) {
             ui.label(RichText::new(error).color(WARNING));
         }
-        let system_inputs = inventory
-            .into_iter()
-            .flat_map(|inventory| &inventory.audio)
-            .filter_map(|device| {
-                let channels = device.input_channels.filter(|&channels| channels != 0)?;
-                Some((
-                    device.id.as_str(),
-                    device.name.as_str(),
-                    InputLayout {
-                        channels,
-                        active: None,
-                    },
-                    device.sample_rate,
-                ))
-            });
-        let asio_input = asio.map(|input| {
-            let config = input.config;
-            (
-                config.device_id.as_str(),
-                config.device_name.as_str(),
-                InputLayout {
-                    channels: config.channels,
-                    active: Some(input.active_channels),
-                },
-                Some(config.sample_rate),
-            )
-        });
-        let devices = system_inputs.chain(asio_input);
-        let mut layout = None;
         ui.horizontal_wrapped(|ui| {
-            ui.label("Audio input");
-            let selected = |id: &Option<String>| {
-                devices
-                    .clone()
-                    .find(|device| Some(device.0) == id.as_deref())
-            };
-            let caption = selected(&self.settings.audio_device).map_or_else(
-                || "Select a device".into(),
-                |(_, name, layout, _)| input_label(name, layout),
+            let mut devices = devices(inventory, asio);
+            device_picker(
+                ui,
+                devices.clone(),
+                &mut self.settings.audio_device,
+                language,
             );
-            egui::ComboBox::from_id_salt("record_audio_device")
-                .selected_text(caption)
-                .show_ui(ui, |ui| {
-                    for (id, name, layout, _) in devices.clone() {
-                        ui.selectable_value(
-                            &mut self.settings.audio_device,
-                            Some(id.to_owned()),
-                            input_label(name, layout),
-                        );
-                    }
-                });
-            if let Some((_, _, selected_layout, rate)) = selected(&self.settings.audio_device) {
-                layout = Some(selected_layout);
-                let channels = selected_layout.active.map_or_else(
-                    || selected_layout.channels.to_string(),
-                    |active| {
-                        active
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, available)| **available)
-                            .map(|(index, _)| (index + 1).to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    },
-                );
-                if selected_layout.active.is_some() {
+            if let Some(device) =
+                devices.find(|device| Some(device.id) == self.settings.audio_device.as_deref())
+            {
+                let layout = device.layout;
+                if layout.active.is_some() {
+                    let channels = (0..layout.channels)
+                        .filter(|&first| layout.device_allows(first, 1))
+                        .map(|first| (u32::from(first) + 1).to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     ui.label(secondary(format!("Physical inputs · {channels}")));
                 } else {
-                    ui.label(secondary(format!("{channels} inputs")));
+                    ui.label(secondary(format!("{} inputs", layout.channels)));
                 }
-                if let Some(rate) = rate {
+                if let Some(rate) = device.rate {
                     ui.label(secondary(format!("{rate} Hz")));
                 }
             }
         });
         if inventory.is_none() && !gamepad {
-            return layout;
+            return;
         }
         ui.horizontal_wrapped(|ui| {
             ui.label("MIDI source");
@@ -1432,7 +1396,6 @@ impl RecordingState {
                     ui.selectable_value(&mut self.settings.midi_replace, true, "Replace");
                 });
         });
-        layout
     }
 
     fn draw_review(ui: &mut Ui, review: &Review, actions: &mut Vec<Action>) {
@@ -1529,15 +1492,16 @@ impl RecordingState {
     }
 }
 
-fn input_label(name: &str, layout: InputLayout<'_>) -> String {
-    if layout.active.is_some() {
-        format!("ASIO · {name}")
-    } else {
-        name.to_owned()
-    }
-}
-
 fn draw_monitor_status(ui: &mut Ui, report: &CaptureReport, live: bool) {
+    if report.disabled_tracks != 0 {
+        ui.label(
+            RichText::new(format!(
+                "Skipped {} armed tracks with switched-off inputs.",
+                report.disabled_tracks,
+            ))
+            .color(WARNING),
+        );
+    }
     if let Some(note) = &report.monitor_note {
         ui.label(RichText::new(note).color(WARNING));
     } else if live {
@@ -1553,11 +1517,11 @@ fn draw_monitor_status(ui: &mut Ui, report: &CaptureReport, live: bool) {
 
 fn draw_channels(
     ui: &mut Ui,
-    track: TrackId,
-    index: usize,
+    (track, index): (TrackId, usize),
     data: &serde_json::Value,
     workspace: &Workspace,
     layout: Option<InputLayout<'_>>,
+    language: Language,
     actions: &mut Vec<Action>,
 ) -> (Option<AudioSource>, Option<&'static str>) {
     use ndms_engine::NodeId;
@@ -1574,10 +1538,10 @@ fn draw_channels(
     let current = pick.ok();
     let mut selected = current;
     let caption = match selected {
-        Some(AudioSource::Physical(first, 2)) => {
-            format!("Inputs {} + {}", u32::from(first) + 1, u32::from(first) + 2)
-        }
-        Some(AudioSource::Physical(first, _)) => format!("Input {}", u32::from(first) + 1),
+        Some(AudioSource::Physical(first, width)) => layout.map_or_else(
+            || physical_label(first, width),
+            |layout| layout.track_caption(first, width, language),
+        ),
         Some(AudioSource::Bus(NodeId::Master)) => "Master output".into(),
         Some(AudioSource::Bus(NodeId::Track(source))) => tracks
             .iter()
@@ -1592,22 +1556,12 @@ fn draw_channels(
                 .max_height(220.0)
                 .show(ui, |ui| {
                     if let Some(layout) = layout {
-                        for first in 0..layout.channels {
-                            if !layout.allows(first, 1) {
-                                continue;
-                            }
+                        for (first, width) in layout.choices() {
                             ui.selectable_value(
                                 &mut selected,
-                                Some(AudioSource::Physical(first, 1)),
-                                format!("Input {}", first + 1),
+                                Some(AudioSource::Physical(first, width)),
+                                layout.label(first, width),
                             );
-                            if layout.allows(first, 2) {
-                                ui.selectable_value(
-                                    &mut selected,
-                                    Some(AudioSource::Physical(first, 2)),
-                                    format!("Stereo {} + {}", first + 1, first + 2),
-                                );
-                            }
                         }
                     } else {
                         ui.label(secondary("Select a device to choose physical channels."));
@@ -1631,10 +1585,9 @@ fn draw_channels(
         });
     if selected != current {
         let input = match selected {
-            Some(AudioSource::Physical(first, width)) => Some(RecordInput::Hardware {
-                first: first + 1,
-                width,
-            }),
+            Some(AudioSource::Physical(first, width)) => first
+                .checked_add(1)
+                .map(|first| RecordInput::Hardware { first, width }),
             Some(AudioSource::Bus(NodeId::Master)) => Some(RecordInput::Master),
             Some(AudioSource::Bus(NodeId::Track(index))) => workspace
                 .session
@@ -1651,7 +1604,9 @@ fn draw_channels(
     }
     let issue = match (pick, layout) {
         (Err(error), _) => Some(error),
-        (Ok(AudioSource::Physical(first, width)), Some(layout)) if !layout.allows(first, width) => {
+        (Ok(AudioSource::Physical(first, width)), Some(layout))
+            if layout.enabled(first, width) && !layout.device_allows(first, width) =>
+        {
             Some("An armed audio track needs an available channel on the selected device.")
         }
         _ => None,
@@ -1731,6 +1686,7 @@ fn asio_input_selection_expires_with_the_active_connection() {
     let active = || AsioInput {
         config: &config,
         active_channels,
+        names: &[],
     };
     recording.sync_asio_input(Some(active()));
     assert!(recording.settings.audio_device.is_none());
@@ -1744,6 +1700,7 @@ fn asio_input_selection_expires_with_the_active_connection() {
     recording.sync_asio_input(Some(AsioInput {
         config: &config,
         active_channels,
+        names: &[],
     }));
     assert!(recording.settings.audio_device.is_none());
     recording.settings.audio_device = Some(config.device_id);
@@ -1763,6 +1720,8 @@ fn recording_layout_preserves_physical_channel_numbers_with_missing_asio_lanes()
     let layout = InputLayout {
         channels: 5,
         active: Some(&[false, true, true, false, true]),
+        names: &[],
+        setup: None,
     };
     assert!(!layout.allows(0, 1));
     assert!(layout.allows(1, 2));

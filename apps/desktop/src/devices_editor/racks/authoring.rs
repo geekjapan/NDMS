@@ -91,6 +91,10 @@ pub(super) struct RackEditor<'a> {
 }
 
 impl<'a> RackEditor<'a> {
+    pub(super) fn device(&self) -> DeviceId {
+        self.rack
+    }
+
     pub(super) fn new(
         card: Card<'_>,
         session: &'a ProjectSession,
@@ -428,7 +432,7 @@ pub(super) struct ChainControls {
     select: [i32; 2],
     transpose: i32,
     velocity_scale: f32,
-    instrument: i32,
+    pub(super) instrument: i32,
     has_instrument: bool,
     audio_count: usize,
     midi_count: usize,

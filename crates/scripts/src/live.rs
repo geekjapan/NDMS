@@ -16,6 +16,12 @@ pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
     ("list_plugins", &[]),
     ("find_plugin", &["identifier"]),
     ("list_downloads", &["source", "filter", "refresh"]),
+    ("list_midi_devices", &[]),
+    ("list_controllers", &[]),
+    ("list_controller_profiles", &[]),
+    ("get_midi_mappings", &[]),
+    ("get_midi_activity", &[]),
+    ("get_controller_focus", &["portUid"]),
 ];
 
 pub(crate) fn check(current: Option<&(dyn Fn() -> bool + Send)>) -> Result<(), ScriptError> {
@@ -57,7 +63,8 @@ mod tests {
     fn run(mode: RunMode, snapshot: Option<String>) -> Outcome {
         let source = r#"tool({ can: "read", run() {
             const names = ["get_master_meter", "get_track_meter", "get_engine_info", "get_cpu_load", "list_audio_inputs",
-                "list_system_fonts", "list_user_presets", "list_plugins", "find_plugin", "list_downloads", "list_ai_models"];
+                "list_system_fonts", "list_user_presets", "list_plugins", "find_plugin", "list_downloads", "list_ai_models",
+                "list_midi_devices", "list_controllers", "list_controller_profiles", "get_midi_mappings", "get_midi_activity", "get_controller_focus"];
             return names.map(name => {
                 let described = false;
                 try { nota.describe(name); described = true; } catch {}

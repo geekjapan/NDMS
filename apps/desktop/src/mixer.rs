@@ -284,7 +284,7 @@ pub(crate) fn show_with_stereo(
         master(
             ui,
             output_layout,
-            session.stamp(),
+            session,
             master_position,
             meters.1,
             playing,
@@ -551,7 +551,7 @@ fn strip(
                     track,
                     stamp,
                     track_faders::Target::Gain,
-                    track_faders::Target::Gain.automated(routing),
+                    session,
                     input,
                 );
             }
@@ -572,7 +572,7 @@ fn strip(
                 track,
                 stamp,
                 track_faders::Target::Pan,
-                track_faders::Target::Pan.automated(routing),
+                session,
                 input,
             );
             ui.horizontal(|ui| {
@@ -633,15 +633,7 @@ fn strip(
                 ui.scope(|ui| devices::show(ui, layout, track, routing, session, input));
             }
             if compact {
-                track_faders::compact_gain(
-                    ui,
-                    track,
-                    stamp,
-                    meter,
-                    playing,
-                    track_faders::Target::Gain.automated(routing),
-                    input,
-                );
+                track_faders::compact_gain(ui, track, stamp, meter, playing, session, input);
             } else {
                 if show_devices {
                     if track.kind != "MIDI" {
@@ -653,7 +645,7 @@ fn strip(
                         track,
                         stamp,
                         track_faders::Target::Gain,
-                        track_faders::Target::Gain.automated(routing),
+                        session,
                         input,
                     );
                 }
@@ -868,6 +860,17 @@ pub fn number(
     decimals: usize,
     name: &str,
 ) -> Option<f64> {
+    number_response(ui, original, range, speed, decimals, name).0
+}
+
+pub(crate) fn number_response(
+    ui: &mut Ui,
+    original: f64,
+    range: RangeInclusive<f64>,
+    speed: f64,
+    decimals: usize,
+    name: &str,
+) -> (Option<f64>, egui::Response) {
     ui.push_id(name, |ui| {
         let key = ui.id().with("number-value");
         let mut value = ui
@@ -888,7 +891,10 @@ pub fn number(
             info.label = Some(name.into());
             info
         });
-        finish_gesture(ui, key, original, value, &response)
+        (
+            finish_gesture(ui, key, original, value, &response),
+            response,
+        )
     })
     .inner
 }
@@ -929,7 +935,11 @@ struct MasterPanDrag {
     pan: f64,
 }
 
-fn master_pan(ui: &mut Ui, layout: StripLayout, stamp: Stamp, pan: f64) -> Option<f64> {
+fn master_pan(ui: &mut Ui, layout: StripLayout, session: &ProjectSession, pan: f64) -> Option<f64> {
+    use crate::control_automation::Control;
+    use ndms_session::{AutomationLaneKey, AutomationTarget};
+
+    let stamp = session.stamp();
     let key = ui.label(secondary("Pan")).id.with("master-pan-drag");
     let previous = ui.data_mut(|data| {
         let drag = data.get_temp::<MasterPanDrag>(key);
@@ -946,27 +956,23 @@ fn master_pan(ui: &mut Ui, layout: StripLayout, stamp: Stamp, pan: f64) -> Optio
         "Master pan, left to right",
         false,
     );
+    for response in [&rail, &field] {
+        Control {
+            session,
+            track: None,
+            key: AutomationLaneKey(1, -1, -1),
+            target: AutomationTarget::MasterPan,
+            reset: Command::SetMasterPan { pan: 0.0 },
+        }
+        .show(ui, response);
+    }
     let response = project_focus(ui, rail.union(field));
-    if ui.input(|input| !input.focused || input.key_pressed(egui::Key::Escape)) {
-        return None;
-    }
-    let secondary = egui::PointerButton::Secondary;
-    let menu_click =
-        response.contains_pointer() && ui.input(|input| input.pointer.button_clicked(secondary));
-    let center = egui::Popup::context_menu(&response)
-        .open_memory(menu_click.then_some(egui::SetOpenCommand::Bool(true)))
-        .show(|ui| {
-            let clicked = ui.button("Center pan").clicked();
-            if clicked {
-                ui.close();
-            }
-            clicked
-        })
-        .is_some_and(|menu| menu.inner);
-    if center {
-        return (pan != 0.0).then_some(0.0);
-    }
-    if ui.input(|input| input.pointer.button_down(secondary) || menu_click) {
+    if ui.input(|input| {
+        !input.focused
+            || input.key_pressed(egui::Key::Escape)
+            || input.pointer.button_down(egui::PointerButton::Secondary)
+            || input.pointer.secondary_clicked()
+    }) {
         return None;
     }
     if response.dragged() {
@@ -995,12 +1001,16 @@ fn master_pan(ui: &mut Ui, layout: StripLayout, stamp: Stamp, pan: f64) -> Optio
 fn master(
     ui: &mut Ui,
     layout: StripLayout,
-    stamp: Stamp,
+    session: &ProjectSession,
     [pan, volume]: [f64; 2],
     reading: Option<MixerLevel>,
     playing: bool,
     input: &mut MixerInput,
 ) {
+    use crate::control_automation::Control;
+    use ndms_session::{AutomationLaneKey, AutomationTarget};
+
+    let stamp = session.stamp();
     ui.vertical(|ui| {
         let (width, meter_left, rail_width, rail_stride) = match layout {
             StripLayout::Full => (98.0, 20.0, 15.0, 20.0),
@@ -1008,12 +1018,22 @@ fn master(
         };
         ui.set_width(width);
         ui.label(strong("Master", 13.0));
-        if let Some(pan) = master_pan(ui, layout, stamp, pan) {
+        if let Some(pan) = master_pan(ui, layout, session, pan) {
             input.commands.push(Command::SetMasterPan { pan });
         }
         ui.horizontal(|ui| {
             ui.label(secondary("Gain"));
-            if let Some(volume) = number(ui, volume, 0.0..=4.0, 0.01, 2, "Master gain") {
+            let (changed, response) =
+                number_response(ui, volume, 0.0..=4.0, 0.01, 2, "Master gain");
+            Control {
+                session,
+                track: None,
+                key: AutomationLaneKey(0, -1, -1),
+                target: AutomationTarget::MasterVolume,
+                reset: Command::SetMasterVolume { volume: 1.0 },
+            }
+            .show(ui, &response);
+            if let Some(volume) = changed {
                 input.commands.push(Command::SetMasterVolume { volume });
             }
         });
@@ -1331,6 +1351,7 @@ mod tests {
                         | crate::Action::SelectMixerMaster(_)
                         | crate::Action::OpenMixerDevices(..)
                         | crate::Action::ReenableAutomation
+                        | crate::Action::ControlAutomation(..)
                         | crate::Action::Undo
                 ));
                 self.app.dispatch(action, &self.ctx);
@@ -1528,21 +1549,9 @@ mod tests {
         assert!(dock.session().document().manifest()["master"]["pan"].is_null());
     }
 
-    #[test]
-    fn master_pan_menu_centers_pan_in_one_undo() {
-        let project = ProjectDocument::new();
-        let mut manifest = project.manifest().clone();
-        manifest["master"]["pan"] = json!(0.65);
-        let mut dock = Dock::new(project.with_manifest(manifest).unwrap(), vec2(940.0, 620.0));
+    fn automation_menu(dock: &mut Dock, name: &str) -> egui::FullOutput {
         let output = dock.frame(vec![]);
-        let bounds = control(&output, "Master pan, left to right")
-            .1
-            .bounds()
-            .unwrap();
-        let pos = pos2(
-            ((bounds.x0 + bounds.x1) * 0.5) as f32,
-            ((bounds.y0 + bounds.y1) * 0.5) as f32,
-        );
+        let pos = parity_tests::point(&output, name);
         let pointer = |pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Secondary,
@@ -1550,11 +1559,200 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         dock.frame(vec![egui::Event::PointerMoved(pos), pointer(true)]);
-        let menu = dock.frame(vec![pointer(false)]);
-        let edited = dock.frame(vec![click(&menu, "Center pan")]);
+        dock.frame(vec![pointer(false)]);
+        dock.frame(vec![])
+    }
+
+    #[test]
+    fn f1009_master_pan_menu_resets_in_one_undo() {
+        let project = ProjectDocument::new();
+        let mut manifest = project.manifest().clone();
+        manifest["master"]["pan"] = json!(0.65);
+        let mut dock = Dock::new(project.with_manifest(manifest).unwrap(), vec2(940.0, 620.0));
+        let menu = automation_menu(&mut dock, "Master pan, left to right");
+        let edited = dock.frame(vec![click(&menu, "Reset to default")]);
         assert_eq!(dock.session().document().manifest()["master"]["pan"], 0.0);
         dock.frame(vec![click(&edited, "Undo")]);
         assert_eq!(dock.session().document().manifest()["master"]["pan"], 0.65);
+        assert!(!dock.session().can_undo());
+    }
+
+    #[test]
+    fn f1009_mixer_automation_menu_reveals_resumes_and_deletes_the_addressed_lane() {
+        let project = ProjectDocument::new();
+        let mut manifest = project.manifest().clone();
+        let gain = json!({"target": 0, "points": [{"beat": 1, "value": 0.8}]});
+        let pan = json!({"target": 1, "points": [{"beat": 1, "value": -0.75}]});
+        manifest["tracks"] = json!([
+            {"type": 0, "name": "Other"},
+            {"type": 0, "name": "Keys", "automation": [gain.clone(), pan.clone()]}
+        ]);
+        let mut dock = Dock::new(
+            project.with_manifest(manifest).unwrap(),
+            vec2(1020.0, 780.0),
+        );
+        dock.app.view = crate::View::Session;
+        let name = "Keys pan, left to right";
+        let menu = automation_menu(&mut dock, name);
+        assert_eq!(control(&menu, name).1.description(), Some("Automated"));
+        let stamp = dock.session().stamp();
+        dock.frame(vec![click(&menu, "Show automation")]);
+        let frame = dock.frame(vec![]);
+        control(&frame, "Keys automation · Pan");
+        assert_eq!(dock.session().stamp(), stamp);
+        let track = dock.session().track_id(1).unwrap();
+        assert_eq!(
+            dock.app.workspace.as_ref().unwrap().selected_track(),
+            Some(track)
+        );
+
+        let pan_value = control(&frame, "Keys pan, left to right value").0;
+        dock.frame(vec![action(
+            pan_value,
+            Action::SetValue,
+            Some(ActionData::NumericValue(0.6)),
+        )]);
+        let menu = automation_menu(&mut dock, name);
+        assert_eq!(
+            control(&menu, name).1.description(),
+            Some("Automation overridden")
+        );
+        assert_eq!(
+            dock.session()
+                .overridden_automation(Some(track))
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        dock.frame(vec![click(&menu, "Re-enable automation")]);
+        assert!(!dock.session().has_automation_overrides());
+        let menu = automation_menu(&mut dock, name);
+        assert_eq!(control(&menu, name).1.description(), Some("Automated"));
+        let edited = dock.frame(vec![click(&menu, "Delete automation")]);
+        assert_eq!(
+            dock.session().document().manifest()["tracks"][1]["automation"],
+            json!([gain.clone()]),
+        );
+        dock.frame(vec![click(&edited, "Undo")]);
+        assert_eq!(
+            dock.session().document().manifest()["tracks"][1]["automation"],
+            json!([gain, pan]),
+        );
+    }
+
+    #[test]
+    fn f1016_twin_morph_menu_reveals_touches_and_resets_a_named_lane() {
+        let project = ProjectDocument::new();
+        let mut manifest = project.manifest().clone();
+        manifest["tracks"] = json!([{
+            "type": 1, "name": "Twin", "instrument": {"kind": 18},
+            "automation": [{"target": 3, "deviceIndex": -1, "slot": -1,
+                "pluginParamId": "lo.morph", "points": [{"beat": 1, "value": 0.7}]}],
+        }]);
+        let mut dock = Dock::new(
+            project.with_manifest(manifest).unwrap(),
+            vec2(1200.0, 850.0),
+        );
+        let track = dock.session().track_id(0).unwrap();
+        let stamp = dock.session().stamp();
+        let device = dock
+            .session()
+            .device_id(track, ndms_session::DeviceKind::Instrument, 0)
+            .unwrap();
+        let index = ndms_instruments::twin_authoring::twin_parameter_index("lo.morph").unwrap();
+        let initial = dock.session().twin_parameters(track).unwrap()[index];
+        dock.app.dispatch(
+            crate::Action::OpenMixerDevices(stamp.generation, track, Some(device)),
+            &dock.ctx,
+        );
+        let keyboard_menu = |dock: &mut Dock| {
+            let frame = dock.frame(vec![]);
+            dock.frame(vec![action(
+                control(&frame, "Morph").0,
+                Action::Focus,
+                None,
+            )]);
+            dock.frame_with_modifiers(
+                vec![egui::Event::Key {
+                    key: egui::Key::F10,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::SHIFT,
+                }],
+                egui::Modifiers::SHIFT,
+            );
+            dock.frame(vec![egui::Event::Key {
+                key: egui::Key::F10,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }])
+        };
+        let menu = keyboard_menu(&mut dock);
+        assert_eq!(control(&menu, "Morph").1.description(), Some("Automated"));
+        dock.frame(vec![click(&menu, "Show automation")]);
+        let frame = dock.frame(vec![]);
+        control(&frame, "Twin automation · lo.morph");
+        assert_eq!(dock.session().stamp(), stamp);
+
+        let pan = control(&frame, "Twin pan, left to right value").0;
+        dock.frame(vec![action(pan, Action::Focus, None)]);
+        let frame = dock.frame(vec![]);
+        control(&frame, "Twin automation · Pan");
+        let morph = control(&frame, "Morph").0;
+        dock.frame(vec![action(morph, Action::Focus, None)]);
+        control(&dock.frame(vec![]), "Twin automation · lo.morph");
+        assert_eq!(dock.session().stamp(), stamp);
+
+        let frame = dock.frame(vec![]);
+        dock.frame(vec![action(
+            control(&frame, "Morph").0,
+            Action::SetValue,
+            Some(ActionData::NumericValue(0.73)),
+        )]);
+        assert!((dock.session().twin_parameters(track).unwrap()[index] - 0.73).abs() < 1e-6);
+        let menu = keyboard_menu(&mut dock);
+        assert_eq!(
+            control(&menu, "Morph").1.description(),
+            Some("Automation overridden")
+        );
+        dock.frame(vec![click(&menu, "Re-enable automation")]);
+        assert!(!dock.session().has_automation_overrides());
+        let menu = keyboard_menu(&mut dock);
+        dock.frame(vec![click(&menu, "Reset to default")]);
+        assert_eq!(
+            dock.session().twin_parameters(track).unwrap()[index],
+            initial
+        );
+        assert!(dock.session().can_undo());
+        dock.app.dispatch(crate::Action::Undo, &dock.ctx);
+        let restored = dock.session().twin_parameters(track).unwrap()[index];
+        assert!((restored - 0.73).abs() < 1e-6, "Undo restored {restored}");
+    }
+
+    #[test]
+    fn f1009_master_gain_menu_deletes_the_dedicated_curve_and_can_undo() {
+        let project = ProjectDocument::new();
+        let mut manifest = project.manifest().clone();
+        let curve = json!([{"beat": 1, "value": 0.8}, {"beat": 4, "value": 0.3}]);
+        manifest["masterVolumeAutomation"] = curve.clone();
+        let mut dock = Dock::new(project.with_manifest(manifest).unwrap(), vec2(950.0, 700.0));
+        let menu = automation_menu(&mut dock, "Master gain");
+        assert_eq!(
+            control(&menu, "Master gain").1.description(),
+            Some("Automated")
+        );
+        let edited = dock.frame(vec![click(&menu, "Delete automation")]);
+        assert_eq!(
+            dock.session().document().manifest()["masterVolumeAutomation"],
+            json!([])
+        );
+        dock.frame(vec![click(&edited, "Undo")]);
+        assert_eq!(
+            dock.session().document().manifest()["masterVolumeAutomation"],
+            curve
+        );
         assert!(!dock.session().can_undo());
     }
 

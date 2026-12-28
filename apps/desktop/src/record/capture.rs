@@ -65,10 +65,12 @@ use serde_json::Value;
 
 use super::{Finished, Origin, RECORDING_STOP_GRACE};
 use crate::playback::{ArrangementCountIn, ArrangementRolling, Playback};
+use crate::settings::input_setup::channels_enabled;
 
 #[derive(Clone)]
 pub(super) struct Settings {
     pub(super) audio_device: Option<String>,
+    pub(super) disabled_inputs: std::collections::BTreeSet<u16>,
     pub(super) midi_device: Option<i32>,
     pub(super) midi_mpe: crate::settings::MpeInputPreferences,
     pub(super) gamepad: bool,
@@ -89,6 +91,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             audio_device: None,
+            disabled_inputs: Default::default(),
             midi_device: None,
             midi_mpe: Default::default(),
             gamepad: false,
@@ -107,7 +110,7 @@ impl Default for Settings {
     }
 }
 
-pub(super) fn has_armed_hardware(session: &ProjectSession) -> bool {
+pub(super) fn has_armed_hardware(session: &ProjectSession, settings: &Settings) -> bool {
     session.document().manifest()["tracks"]
         .as_array()
         .is_some_and(|tracks| {
@@ -115,6 +118,9 @@ pub(super) fn has_armed_hardware(session: &ProjectSession) -> bool {
                 track["armed"].as_bool() == Some(true)
                     && track["type"].as_i64().unwrap_or_default() == 0
                     && track["recordInput"].as_i64().unwrap_or_default() == 0
+                    && hardware_channels(track).is_ok_and(|(first, width)| {
+                        channels_enabled(&settings.disabled_inputs, first, width)
+                    })
             })
         })
 }
@@ -211,7 +217,7 @@ pub(super) fn arrangement_bus(
     Ok(bus)
 }
 
-pub(super) fn hardware_channels(track: &Value) -> Result<(u16, u8), &'static str> {
+pub(crate) fn hardware_channels(track: &Value) -> Result<(u16, u8), &'static str> {
     if track["recordInput"].as_i64().unwrap_or_default() != 0 {
         return Err("Session slot audio recording requires a physical input.");
     }
@@ -346,6 +352,7 @@ pub(super) struct CaptureReport {
     pub(super) bus_dropped: u64,
     pub(super) problem: Option<String>,
     pub(super) monitor_note: Option<String>,
+    pub(super) disabled_tracks: usize,
     pub(super) monitor_dropped: u64,
     pub(super) count_in_cancelled: bool,
     pub(super) rolling_cancelled: bool,
@@ -498,6 +505,7 @@ impl Capture {
             .as_array()
             .ok_or("The project does not contain a track list.")?;
         let mut selected_audio = Vec::new();
+        let mut disabled_tracks = 0;
         let mut bus_tracks = Vec::new();
         let mut midi_routes = Vec::new();
         let mut midi_masks = std::collections::BTreeMap::<i32, Vec<(usize, u16)>>::new();
@@ -511,13 +519,24 @@ impl Capture {
                 continue;
             }
             match track["type"].as_i64().unwrap_or_default() {
-                0 if slot.is_some() => selected_audio.push((index, hardware_channels(track)?)),
-                0 => match audio_source(track, index, tracks.len())? {
-                    AudioSource::Physical(first, width) => {
-                        selected_audio.push((index, (first, width)))
+                0 => {
+                    let source = if slot.is_some() {
+                        let (first, width) = hardware_channels(track)?;
+                        AudioSource::Physical(first, width)
+                    } else {
+                        audio_source(track, index, tracks.len())?
+                    };
+                    match source {
+                        AudioSource::Physical(first, width) => {
+                            if channels_enabled(&settings.disabled_inputs, first, width) {
+                                selected_audio.push((index, (first, width)));
+                            } else {
+                                disabled_tracks += 1;
+                            }
+                        }
+                        AudioSource::Bus(_) => bus_tracks.push((index, source)),
                     }
-                    source @ AudioSource::Bus(_) => bus_tracks.push((index, source)),
-                },
+                }
                 1 => {
                     armed_midi = true;
                     let mut physical = false;
@@ -570,6 +589,8 @@ impl Capture {
         if selected_audio.is_empty() && bus_tracks.is_empty() && midi_routes.is_empty() {
             return Err(if armed_midi {
                 "No armed MIDI track matches the selected MIDI source and channel.".into()
+            } else if disabled_tracks != 0 {
+                "All armed audio inputs are switched off.".into()
             } else {
                 "Arm at least one audio or MIDI track.".into()
             });
@@ -851,6 +872,7 @@ impl Capture {
                 stop: None,
                 report: CaptureReport {
                     monitor_note,
+                    disabled_tracks,
                     ..CaptureReport::default()
                 },
                 session: None,
@@ -1854,7 +1876,7 @@ mod tests {
                 generation: origin.stamp.generation,
                 revision: origin.stamp.revision,
             };
-            assert!(!has_armed_hardware(&session));
+            assert!(!has_armed_hardware(&session, &Settings::default()));
             let node = arrangement_bus(&session, &Settings::default(), 0.1)
                 .unwrap()
                 .unwrap();
@@ -2142,7 +2164,7 @@ mod tests {
                 }))
                 .unwrap(),
         );
-        assert!(has_armed_hardware(&session));
+        assert!(has_armed_hardware(&session, &Settings::default()));
         assert_eq!(
             arrangement_bus(&session, &Settings::default(), 0.0),
             Err("A take can record only one distinct internal bus.")

@@ -7,7 +7,7 @@ use eframe::egui::{self, Ui};
 use ndms_assistant::{AssistantError, Cancellation, LocalModel, act_prompt};
 use ndms_session::{ProjectSession, Stamp, TrackId};
 
-use super::Mode;
+use super::{Mode, history::Turn};
 use crate::theme;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -34,8 +34,14 @@ pub(super) struct LocalPanel {
     manual_query: Option<String>,
 }
 
+pub(super) enum Reply {
+    Ask(Turn),
+    Act(Target, String),
+}
+
 struct Pending {
     target: Option<Target>,
+    ask: Option<String>,
     cancellation: Cancellation,
     response: Receiver<Result<String, AssistantError>>,
 }
@@ -62,10 +68,19 @@ impl LocalPanel {
         self.manual_query.take()
     }
 
-    pub fn reset(&mut self) {
+    pub fn clear_question(&mut self) {
         self.cancel();
-        self.enabled = false;
         self.question.clear();
+    }
+
+    pub fn reset(&mut self) {
+        self.clear_question();
+        self.enabled = false;
+    }
+
+    pub fn show_unsaved_answer(&mut self, answer: String) {
+        self.answer = Some(answer);
+        self.status = Some("This answer could not be added to the chat.");
     }
 
     pub fn show(
@@ -74,7 +89,8 @@ impl LocalPanel {
         mode: Mode,
         context: Option<Context<'_>>,
         recording: bool,
-    ) -> Option<(Target, String)> {
+        chat_full: bool,
+    ) -> Option<Reply> {
         let target = context.as_ref().map(|context| context.target);
         if let Some(pending) = &self.pending
             && pending.target.is_some()
@@ -103,7 +119,7 @@ impl LocalPanel {
                         }
                     });
                     if self.enabled {
-                        self.request_ui(ui, mode, context, recording);
+                        self.request_ui(ui, mode, context, recording, chat_full);
                     }
                 }
                 if mode == Mode::Ask
@@ -178,6 +194,7 @@ impl LocalPanel {
         mode: Mode,
         context: Option<Context<'_>>,
         recording: bool,
+        chat_full: bool,
     ) {
         if self.pending.is_some() {
             ui.horizontal(|ui| {
@@ -190,6 +207,12 @@ impl LocalPanel {
             });
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(50));
+            return;
+        }
+        if mode == Mode::Ask && chat_full {
+            ui.label(theme::secondary(
+                "Start a new chat to send another Ask request.",
+            ));
             return;
         }
         theme::text_edit(
@@ -259,6 +282,7 @@ impl LocalPanel {
         let (send, response) = mpsc::channel();
         let cancellation = Cancellation::default();
         let request = cancellation.clone();
+        let ask = target.is_none().then(|| prompt.clone());
         self.answer = None;
         self.status = None;
         if std::thread::Builder::new()
@@ -270,6 +294,7 @@ impl LocalPanel {
         {
             self.pending = Some(Pending {
                 target,
+                ask,
                 response,
                 cancellation,
             });
@@ -278,22 +303,39 @@ impl LocalPanel {
         }
     }
 
-    fn poll(&mut self) -> Option<(Target, String)> {
-        let pending = self.pending.as_ref()?;
+    #[cfg(test)]
+    pub(super) fn stage_reply(
+        &mut self,
+        target: Option<Target>,
+        question: Option<&str>,
+        result: Result<String, AssistantError>,
+    ) -> Cancellation {
+        let (send, response) = mpsc::channel();
+        send.send(result).unwrap();
+        let cancellation = Cancellation::default();
+        self.pending = Some(Pending {
+            target,
+            ask: question.map(str::to_owned),
+            cancellation: cancellation.clone(),
+            response,
+        });
+        cancellation
+    }
+
+    fn poll(&mut self) -> Option<Reply> {
+        let pending = self.pending.as_mut()?;
         let result = match pending.response.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err(AssistantError::ModelUnavailable),
         };
         let target = pending.target;
+        let ask = pending.ask.take();
         self.pending = None;
         match result {
-            Ok(response) => match target {
-                Some(target) => Some((target, response)),
-                None => {
-                    self.answer = Some(response);
-                    None
-                }
+            Ok(answer) => match target {
+                Some(target) => Some(Reply::Act(target, answer)),
+                None => ask.map(|question| Reply::Ask(Turn { question, answer })),
             },
             Err(AssistantError::Cancelled) => None,
             Err(_) => {

@@ -2065,7 +2065,7 @@ fn mixer_telemetry_requires_publication_and_monitor_has_its_own_gate() {
     server
         .set_audio_input_view(Some(AudioInputView {
             stamp,
-            channels: vec!["Left".into(), "Right".into()],
+            channels: vec![Some("Left".into()), Some("Right".into())],
         }))
         .unwrap();
     server

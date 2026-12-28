@@ -1,0 +1,613 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
+
+use eframe::egui::{self, Ui};
+use ndms_project::ProjectDocument;
+use serde::{Deserialize, Serialize};
+
+use crate::theme;
+
+const VERSION: u32 = 1;
+const MAX_CHATS: usize = 32;
+const MAX_TURNS: usize = 32;
+const MAX_BYTES: usize = 4 * 1024 * 1024;
+const MAX_QUESTION: usize = 4_096;
+const MAX_ANSWER: usize = 16 * 1024;
+const TITLE_LENGTH: usize = 60;
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Turn {
+    pub(super) question: String,
+    pub(super) answer: String,
+}
+
+impl Turn {
+    fn valid(&self) -> bool {
+        valid_text(&self.question, MAX_QUESTION) && valid_text(&self.answer, MAX_ANSWER)
+    }
+}
+
+fn valid_text(text: &str, max: usize) -> bool {
+    !text.trim().is_empty()
+        && text.len() <= max
+        && !text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+}
+
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Chat {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    turns: Vec<Turn>,
+}
+
+impl Chat {
+    fn title(&self) -> String {
+        self.title.clone().unwrap_or_else(|| {
+            self.turns
+                .first()
+                .map_or_else(|| "New chat".into(), |turn| title_from(&turn.question))
+        })
+    }
+
+    fn valid(&self) -> bool {
+        self.title
+            .as_ref()
+            .is_none_or(|title| valid_text(title, TITLE_LENGTH * 4) && title_from(title) == *title)
+            && (1..=MAX_TURNS).contains(&self.turns.len())
+            && self.turns.iter().all(Turn::valid)
+    }
+}
+
+fn title_from(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= TITLE_LENGTH {
+        line
+    } else {
+        let prefix: String = line.chars().take(TITLE_LENGTH - 1).collect();
+        format!("{}…", prefix.trim_end())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Destination {
+    New,
+    Saved(usize),
+}
+
+impl Destination {
+    fn index(self) -> Option<usize> {
+        match self {
+            Self::New => None,
+            Self::Saved(index) => Some(index),
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Saved {
+    version: u32,
+    chats: Vec<Chat>,
+}
+
+impl Default for Saved {
+    fn default() -> Self {
+        Self {
+            version: VERSION,
+            chats: Vec::new(),
+        }
+    }
+}
+
+impl Saved {
+    fn valid(&self) -> bool {
+        self.version == VERSION
+            && self.chats.len() <= MAX_CHATS
+            && self.chats.iter().all(Chat::valid)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct History {
+    root: Option<PathBuf>,
+    file: Option<PathBuf>,
+    saved: Saved,
+    current: Option<usize>,
+    draft: Chat,
+    confirm_remove: bool,
+    confirm_switch: Option<Destination>,
+    rename: Option<String>,
+    unavailable: bool,
+    pending_first_write: bool,
+    pending_migration: Option<PathBuf>,
+    status: Option<&'static str>,
+}
+
+impl History {
+    pub(super) fn new(root: Option<&Path>) -> Self {
+        Self {
+            root: root.map(|root| root.join("assistant").join("chats")),
+            ..Self::default()
+        }
+    }
+
+    fn file_for(&self, document: &ProjectDocument) -> Option<PathBuf> {
+        let root = self.root.as_ref()?;
+        let project = document.root();
+        if project.as_os_str().is_empty() {
+            return None;
+        }
+        // Include the location so a copied or imported project cannot claim another chat by UID.
+        let path = fs::canonicalize(project)
+            .or_else(|_| std::path::absolute(project))
+            .ok()?;
+        let mut identity = path.as_os_str().as_encoded_bytes().to_vec();
+        if let Some(uid) = document.manifest()["uid"].as_str() {
+            identity.push(0);
+            identity.extend_from_slice(uid.as_bytes());
+        }
+        let key = ndms_custom::ProgramDigest::of(&identity);
+        Some(root.join(format!("{key}.json")))
+    }
+
+    pub(super) fn open_project(&mut self, document: &ProjectDocument) {
+        self.open(self.file_for(document));
+    }
+
+    fn open(&mut self, file: Option<PathBuf>) {
+        *self = Self {
+            root: self.root.take(),
+            file,
+            ..Self::default()
+        };
+        if let Some(file) = &self.file {
+            match read(file) {
+                Ok(saved) => self.saved = saved,
+                Err(_) => {
+                    self.unavailable = true;
+                    self.status = Some("Saved Assistant chats could not be loaded.");
+                }
+            }
+        }
+        self.select((!self.saved.chats.is_empty()).then_some(0));
+    }
+
+    pub(super) fn project_saved(&mut self, before: &ProjectDocument, after: &ProjectDocument) {
+        let file = self.file_for(after);
+        if file == self.file || (file.is_some() && file == self.pending_migration) {
+            if self.pending_first_write || self.pending_migration.is_some() {
+                self.change(self.saved.clone());
+            }
+            return;
+        }
+        let first_save = before.root().as_os_str().is_empty();
+        let legacy_upgrade = before.root() == after.root() && before.manifest()["uid"].is_null();
+        match file {
+            Some(file) if first_save => {
+                self.file = Some(file);
+                if !self.saved.chats.is_empty() {
+                    self.pending_first_write = true;
+                    self.change(self.saved.clone());
+                }
+            }
+            Some(file) if legacy_upgrade && !self.unavailable => {
+                if self.saved.chats.is_empty() {
+                    self.file = Some(file);
+                } else {
+                    self.pending_migration = Some(file);
+                    self.change(self.saved.clone());
+                }
+            }
+            file => self.open(file),
+        }
+    }
+
+    pub(super) fn full(&self) -> bool {
+        self.draft.turns.len() >= MAX_TURNS
+    }
+
+    pub(super) fn record(&mut self, turn: Turn) -> Result<(), String> {
+        if self.full() || !turn.valid() {
+            return Err(turn.answer);
+        }
+        self.draft.turns.push(turn);
+        Ok(())
+    }
+
+    fn select(&mut self, index: Option<usize>) {
+        self.current = index;
+        self.draft = index.map_or_else(Chat::default, |index| self.saved.chats[index].clone());
+        self.confirm_remove = false;
+        self.confirm_switch = None;
+        self.rename = None;
+    }
+
+    fn has_unsaved_turns(&self) -> bool {
+        self.current.map_or(!self.draft.turns.is_empty(), |index| {
+            self.draft.turns != self.saved.chats[index].turns
+        })
+    }
+
+    fn change(&mut self, candidate: Saved) -> bool {
+        if self.unavailable {
+            return false;
+        }
+        let encoded = serde_json::to_vec(&candidate).expect("Assistant history serializes");
+        if !candidate.valid() || encoded.len() > MAX_BYTES {
+            self.status = Some("Chat storage is full or the title is invalid.");
+            return false;
+        }
+        if let Some(destination) = &self.pending_migration {
+            if migrate(
+                self.file.as_deref().expect("legacy chat file"),
+                destination,
+                &self.saved,
+            )
+            .is_err()
+            {
+                self.status = Some("Could not move the saved chats to the updated project.");
+                return false;
+            }
+            self.file = self.pending_migration.take();
+            self.status = Some("Chat history saved on this device.");
+            if self.saved == candidate {
+                return true;
+            }
+        }
+        if let Some(file) = &self.file {
+            let empty = Saved::default();
+            let previous = if self.pending_first_write {
+                &empty
+            } else {
+                &self.saved
+            };
+            if write(file, previous, &encoded).is_err() {
+                self.status = Some("Could not save Assistant chats. The chats are still open.");
+                return false;
+            }
+            self.pending_first_write = false;
+            self.status = Some("Chat history saved on this device.");
+        } else {
+            self.status = Some("Save the project to keep this chat on this device.");
+        }
+        self.saved = candidate;
+        true
+    }
+
+    fn save_chat(&mut self) {
+        let mut candidate = self.saved.clone();
+        if let Some(index) = self.current {
+            candidate.chats.remove(index);
+        }
+        candidate.chats.insert(0, self.draft.clone());
+        if self.change(candidate) {
+            self.select(Some(0));
+        }
+    }
+
+    fn rename_chat(&mut self, title: &str) -> bool {
+        let Some(index) = self.current else {
+            return false;
+        };
+        let title = title_from(title);
+        if !valid_text(&title, TITLE_LENGTH * 4) {
+            return false;
+        }
+        let mut candidate = self.saved.clone();
+        candidate.chats[index].title = Some(title.clone());
+        if self.change(candidate) {
+            self.draft.title = Some(title);
+            return true;
+        }
+        false
+    }
+
+    fn show_rename(&mut self, ui: &mut Ui, focus: bool) {
+        let Some(mut name) = self.rename.take() else {
+            return;
+        };
+        let (save, cancel) = ui
+            .horizontal_wrapped(|ui| {
+                let entry = theme::text_edit(
+                    ui,
+                    egui::TextEdit::singleline(&mut name)
+                        .hint_text("Chat name")
+                        .char_limit(256)
+                        .desired_width(145.0),
+                );
+                if focus {
+                    entry.request_focus();
+                    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), entry.id) {
+                        state
+                            .cursor
+                            .set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                egui::text::CCursor::new(name.chars().count()),
+                            )));
+                        state.store(ui.ctx(), entry.id);
+                    }
+                }
+                let pressed_enter = (entry.has_focus() || entry.lost_focus())
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let pressed_escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
+                let save = ui
+                    .add_enabled(!name.trim().is_empty(), theme::quiet_button("Save name"))
+                    .clicked();
+                let cancel = ui.add(theme::quiet_button("Cancel rename")).clicked();
+                (save || pressed_enter, cancel || pressed_escape)
+            })
+            .inner;
+        if cancel || (save && self.rename_chat(&name)) {
+            return;
+        }
+        self.rename = Some(name);
+    }
+
+    pub(super) fn show(&mut self, ui: &mut Ui, ask: bool) -> bool {
+        let mut requested = None;
+        let mut select = None;
+        let mut remove = false;
+        let mut focus_rename = false;
+        let title = self.draft.title();
+        ui.horizontal_wrapped(|ui| {
+            egui::ComboBox::from_id_salt("assistant-chat-history")
+                .selected_text(&title)
+                .width((ui.available_width() - 95.0).clamp(85.0, 165.0))
+                .truncate()
+                .show_ui(ui, |ui| {
+                    if self.saved.chats.is_empty() {
+                        ui.label("No saved chats");
+                    }
+                    for (index, chat) in self.saved.chats.iter().enumerate() {
+                        if ui
+                            .add(egui::Button::selectable(self.current == Some(index), chat.title()).truncate())
+                            .clicked()
+                            && self.current != Some(index)
+                        {
+                            requested = Some(Destination::Saved(index));
+                        }
+                    }
+                })
+                .response
+                .widget_info(|| egui::WidgetInfo {
+                    current_text_value: Some(title.clone()),
+                    ..egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Chat history")
+                });
+            if ui.add(theme::quiet_button("New chat")).clicked() {
+                requested = Some(Destination::New);
+            }
+            let changed = self.pending_first_write || self.pending_migration.is_some()
+                || self.has_unsaved_turns();
+            if ui.add_enabled(
+                ask && self.root.is_some() && !self.unavailable && !self.draft.turns.is_empty() && changed,
+                theme::quiet_button("Save chat"),
+            ).on_hover_text("Keep this Ask transcript on this device. Review it for private text before saving.").clicked() {
+                self.save_chat();
+            }
+            if ui.add_enabled(self.current.is_some(), theme::quiet_button("Rename chat")).clicked() {
+                self.rename = Some(self.draft.title());
+                focus_rename = true;
+                self.confirm_remove = false;
+                self.confirm_switch = None;
+            }
+            if ui.add_enabled(self.current.is_some(), theme::quiet_button("Remove chat")).clicked() {
+                self.confirm_remove = true;
+                self.confirm_switch = None;
+                self.rename = None;
+            }
+        });
+        if ask && self.root.is_some() && !self.draft.turns.is_empty() && self.current.is_none() {
+            ui.label(theme::secondary(
+                "Save chat keeps these Ask messages on this device.",
+            ));
+        }
+        self.show_rename(ui, focus_rename);
+        if let Some(destination) = requested {
+            self.rename = None;
+            self.confirm_remove = false;
+            if self.has_unsaved_turns() {
+                self.confirm_switch = Some(destination);
+            } else {
+                select = Some(destination.index());
+            }
+        }
+        if let Some(destination) = self.confirm_switch {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Discard the unsaved messages in this chat?");
+                if ui
+                    .add(theme::quiet_button("Discard unsaved messages"))
+                    .clicked()
+                {
+                    select = Some(destination.index());
+                }
+                if ui.add(theme::quiet_button("Keep editing")).clicked() {
+                    self.confirm_switch = None;
+                }
+            });
+        }
+        if self.confirm_remove {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(if self.has_unsaved_turns() {
+                    "Remove this saved chat and discard its unsaved messages?"
+                } else {
+                    "Remove this saved chat?"
+                });
+                remove = ui.add(theme::quiet_button("Remove saved chat")).clicked();
+                if ui.add(theme::quiet_button("Cancel removal")).clicked() {
+                    self.confirm_remove = false;
+                }
+            });
+        }
+        if remove && let Some(index) = self.current {
+            let mut candidate = self.saved.clone();
+            candidate.chats.remove(index);
+            if self.change(candidate) {
+                select = Some((!self.saved.chats.is_empty()).then_some(0));
+            }
+        }
+        if let Some(index) = select {
+            self.select(index);
+        }
+        if let Some(status) = self.status {
+            ui.label(theme::secondary(status));
+        }
+        select.is_some()
+    }
+
+    pub(super) fn show_transcript(&self, ui: &mut Ui) {
+        if self.draft.turns.is_empty() {
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .id_salt(("assistant-chat-transcript", self.current))
+            .max_height(170.0)
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                for turn in &self.draft.turns {
+                    ui.label(theme::secondary("You"));
+                    ui.label(&turn.question);
+                    ui.label(theme::secondary("Assistant"));
+                    ui.label(&turn.answer);
+                }
+            });
+    }
+}
+
+fn checked_parent(path: &Path, create: bool) -> io::Result<PathBuf> {
+    let chats = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let assistant = chats.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let state = assistant.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut real = match state.symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() && !redirected(&metadata) => state.canonicalize()?,
+        Ok(_) => return Err(io::ErrorKind::PermissionDenied.into()),
+        Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(state)?;
+            let metadata = state.symlink_metadata()?;
+            if !metadata.is_dir() || redirected(&metadata) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            state.canonicalize()?
+        }
+        Err(error) => return Err(error),
+    };
+    for folder in [assistant, chats] {
+        real.push(folder.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+        if create
+            && let Err(error) = fs::create_dir(&real)
+            && error.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(error);
+        }
+        let metadata = real.symlink_metadata()?;
+        if !metadata.is_dir() || redirected(&metadata) || real.canonicalize()? != real {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    Ok(real)
+}
+
+fn redirected(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const REPARSE_POINT: u32 = 0x0400;
+        metadata.file_attributes() & REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    metadata.is_symlink()
+}
+
+fn read(path: &Path) -> io::Result<Saved> {
+    let root = match checked_parent(path, false) {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Saved::default()),
+        Err(error) => return Err(error),
+    };
+    read_file(&root.join(path.file_name().ok_or(io::ErrorKind::InvalidInput)?))
+}
+
+fn read_file(path: &Path) -> io::Result<Saved> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata)
+            if metadata.is_file()
+                && !redirected(&metadata)
+                && metadata.len() <= MAX_BYTES as u64 => {}
+        Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Saved::default()),
+        Err(error) => return Err(error),
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_BYTES {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let saved: Saved = serde_json::from_slice(&bytes)?;
+    if !saved.valid() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(saved)
+}
+
+fn lock_for(root: &Path) -> io::Result<File> {
+    let path = root.join("write.lock");
+    if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file() || redirected(&m)) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    lock.try_lock().map_err(io::Error::from)?;
+    Ok(lock)
+}
+
+fn write(path: &Path, previous: &Saved, encoded: &[u8]) -> io::Result<()> {
+    let root = checked_parent(path, true)?;
+    let _lock = lock_for(&root)?;
+    let file = root.join(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+    if read_file(&file)? != *previous {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    let mut staged = tempfile::NamedTempFile::new_in(&root)?;
+    staged.write_all(encoded)?;
+    staged.flush()?;
+    staged.as_file().sync_all()?;
+    checked_parent(path, false)?;
+    staged.persist(file)?;
+    Ok(())
+}
+
+fn migrate(from: &Path, to: &Path, previous: &Saved) -> io::Result<()> {
+    let root = checked_parent(from, false)?;
+    if checked_parent(to, false)? != root {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let _lock = lock_for(&root)?;
+    let source = root.join(from.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+    let destination = root.join(to.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+    if read_file(&source)? != *previous {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    match destination.symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error),
+        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+    }
+    checked_parent(to, false)?;
+    fs::rename(source, destination)
+}
+
+#[cfg(test)]
+mod tests;

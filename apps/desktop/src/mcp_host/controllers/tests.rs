@@ -334,7 +334,9 @@ fn mcp_controller_grant_does_not_follow_later_physical_selection() {
     let first = grants.sync(Some("first".into()), true, false, Some(1));
     assert_eq!(first.reload_scope, Some(1));
     assert_eq!(grants.physical.as_deref(), Some("first"));
+    grants.scripts = true;
     let second = grants.sync(Some("second".into()), true, false, Some(1));
+    assert!(!grants.scripts);
     assert_eq!(second.reload_scope, None);
     assert_eq!(grants.physical, None);
     grants.sync(Some("first".into()), true, false, None);

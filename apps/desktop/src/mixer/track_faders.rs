@@ -5,6 +5,8 @@
 use eframe::egui::accesskit::{Action, ActionData};
 
 use super::*;
+use crate::control_automation::Control;
+use ndms_session::{AutomationLaneKey, AutomationTarget};
 
 #[derive(Clone, Copy)]
 pub(super) enum Target {
@@ -21,22 +23,26 @@ impl Target {
         format!("{} {control}", track.title)
     }
 
-    pub(super) fn automated(self, routing: &Value) -> bool {
-        use ndms_session::AutomationLaneKey;
-        let key = AutomationLaneKey(
-            match self {
-                Self::Gain => 0,
-                Self::Pan => 1,
-            },
-            -1,
-            -1,
-        );
-        let mut lanes = array(&routing["automation"])
-            .iter()
-            .filter(|lane| AutomationLaneKey::from_lane(lane) == Some(key));
-        lanes.next().is_some_and(|lane| {
-            !array(&lane["points"]).is_empty() && !AutomationLaneKey::concealed(lane)
-        }) && lanes.next().is_none()
+    fn automation(self, session: &ProjectSession, track: TrackId) -> Control<'_> {
+        let (target, key, default) = match self {
+            Self::Gain => (
+                AutomationTarget::Volume { track },
+                AutomationLaneKey(0, -1, -1),
+                1.0,
+            ),
+            Self::Pan => (
+                AutomationTarget::Pan { track },
+                AutomationLaneKey(1, -1, -1),
+                0.0,
+            ),
+        };
+        Control {
+            session,
+            track: Some(track),
+            target,
+            key,
+            reset: self.command(track, default),
+        }
     }
 
     fn command(self, track: TrackId, value: f64) -> Command {
@@ -47,13 +53,6 @@ impl Target {
     }
 }
 
-pub(super) fn automation_mark(ui: &Ui, response: &egui::Response) {
-    ui.painter()
-        .circle_filled(response.rect.right_top() + vec2(-3., 3.), 2.5, AMBER);
-    ui.ctx()
-        .accesskit_node_builder(response.id, |node| node.set_description("Automated"));
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn slider(
     ui: &mut Ui,
@@ -61,7 +60,7 @@ pub(super) fn slider(
     track: &Track,
     stamp: Stamp,
     target: Target,
-    automated: bool,
+    session: &ProjectSession,
     input: &mut MixerInput,
 ) {
     let (original, default, range, suffix) = match target {
@@ -80,11 +79,8 @@ pub(super) fn slider(
         &target.name(track),
         true,
     );
-    if automated {
-        automation_mark(ui, &rail);
-        ui.ctx()
-            .accesskit_node_builder(field.id, |node| node.set_description("Automated"));
-    }
+    target.automation(session, track.id).show(ui, &rail);
+    target.automation(session, track.id).show(ui, &field);
     let reset = double_click_reset(ui, &rail, stamp);
     let pointer_edit = rail.interact_pointer_pos().is_some();
     let rail = project_focus(ui, rail);
@@ -165,7 +161,7 @@ pub(super) fn compact_gain(
     stamp: Stamp,
     reading: Option<MixerLevel>,
     playing: bool,
-    automated: bool,
+    session: &ProjectSession,
     input: &mut MixerInput,
 ) {
     let target = Target::Gain;
@@ -277,9 +273,7 @@ pub(super) fn compact_gain(
             node.add_action(Action::Decrement);
         }
     });
-    if automated {
-        automation_mark(ui, &response);
-    }
+    target.automation(session, track.id).show(ui, &response);
     let response = response.on_hover_text(format!(
         "Drag to set gain. Double-click to reset.\n{readings}"
     ));
@@ -301,14 +295,16 @@ pub(super) fn compact_gain(
         ui.spacing_mut().item_spacing.x = 2.0;
         ui.spacing_mut().interact_size.x = 24.0;
         ui.style_mut().drag_value_text_style = egui::TextStyle::Small;
-        if let Some(value) = number(
+        let (changed, response) = number_response(
             ui,
             track.volume,
             0.0..=1.5,
             0.01,
             2,
             &format!("{name} value"),
-        ) {
+        );
+        target.automation(session, track.id).show(ui, &response);
+        if let Some(value) = changed {
             input.commands.push(target.command(track.id, value));
         }
         gain_db(ui, value);

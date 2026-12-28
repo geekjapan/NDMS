@@ -8,6 +8,7 @@ use std::{
 };
 
 mod appearance;
+pub(crate) mod input_setup;
 mod plugin_scan;
 pub(crate) mod plugin_visibility;
 mod shortcuts;
@@ -624,6 +625,21 @@ impl Language {
             "Unsaved" => "未保存",
             "Stop local MCP" => "ローカル MCP を停止",
             "Untitled" => "名称未設定",
+            "Inputs" => "入力",
+            "Audio input" => "オーディオ入力",
+            "Refresh input devices" => "入力デバイスを更新",
+            "Select a device" => "デバイスを選択",
+            "Select an audio input device to configure its channels." => {
+                "チャンネルを設定するオーディオ入力デバイスを選択してください。"
+            }
+            "Finish recording before changing input setup." => {
+                "入力設定を変更する前に録音を終了してください。"
+            }
+            "Stereo pairs" => "ステレオペア",
+            "Input name" => "入力名",
+            "Stereo pair name" => "ステレオペア名",
+            "Switched off" => "無効",
+            "Unavailable on this device" => "このデバイスでは使用不可",
             "Audio output and MIDI ports" => "音声出力と MIDI ポート",
             "Audio format" => "音声フォーマット",
             "DSP monitor" => "DSP モニター",
@@ -1157,6 +1173,8 @@ pub struct Preferences {
     pub(crate) midi_mpe: MpeInputPreferences,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) performance_midi_inputs: BTreeSet<i32>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) audio_input_setups: BTreeMap<String, input_setup::InputSetup>,
     pub(crate) gamepad_enabled: bool,
     pub(crate) gamepad_octave: i8,
     pub(crate) session_grid: SessionGridOrientation,
@@ -1207,6 +1225,7 @@ impl Default for Preferences {
             arm_on_select: false,
             midi_mpe: Default::default(),
             performance_midi_inputs: BTreeSet::new(),
+            audio_input_setups: BTreeMap::new(),
             gamepad_enabled: false,
             gamepad_octave: 0,
             session_grid: SessionGridOrientation::default(),
@@ -1505,6 +1524,7 @@ fn valid_replacement(command: Shortcut, binding: KeyboardShortcut) -> bool {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConnectionPage {
+    Inputs,
     Gamepads,
     Remote,
     Mcp,
@@ -1535,6 +1555,7 @@ impl Page {
             Self::Library => "Library",
             Self::Shortcuts => "Shortcuts",
             Self::AudioEngine => "Audio engine",
+            Self::Connection(ConnectionPage::Inputs) => "Inputs",
             Self::Midi => "MIDI",
             Self::Connection(ConnectionPage::Gamepads) => "Gamepads",
             Self::Plugins => "Plug-ins",
@@ -1549,7 +1570,7 @@ impl Page {
         appearance_editor: &mut appearance::Editor,
         (shortcut_editor, tools): (&mut shortcuts::Editor, &[PaletteTool]),
         can_change_storage: bool,
-        connection_panel: impl FnOnce(ConnectionPage, &mut egui::Ui, Language),
+        connection_panel: impl FnOnce(ConnectionPage, &mut egui::Ui, &mut Preferences),
     ) {
         let lang = draft.language;
         let tr = |s: &'static str| lang.text(s);
@@ -1583,9 +1604,9 @@ impl Page {
             }
             Page::Connection(page @ ConnectionPage::Gamepads) => {
                 ui.checkbox(&mut draft.gamepad_enabled, tr("Enable gamepad input"));
-                connection_panel(page, ui, lang);
+                connection_panel(page, ui, draft);
             }
-            Page::Connection(page) => connection_panel(page, ui, lang),
+            Page::Connection(page) => connection_panel(page, ui, draft),
             Page::Layout => draft.dock_placement.show(ui, lang),
             Page::Language => {
                 ui.horizontal(|ui| {
@@ -1898,7 +1919,7 @@ impl Settings {
             &mut crate::devices_editor::DeviceEditor,
             &ndms_session::ProjectSession,
         )>,
-        mut connection_panel: impl FnMut(ConnectionPage, &mut egui::Ui, Language),
+        mut connection_panel: impl FnMut(ConnectionPage, &mut egui::Ui, &mut Preferences),
     ) {
         let Some(draft) = self.draft.as_mut() else {
             return;
@@ -1925,6 +1946,7 @@ impl Settings {
                             "Devices",
                             &[
                                 Page::AudioEngine,
+                                Page::Connection(ConnectionPage::Inputs),
                                 Page::Midi,
                                 Page::Plugins,
                                 Page::Connection(ConnectionPage::Gamepads),
@@ -2046,6 +2068,10 @@ impl Settings {
             draft.lookahead = self.current.lookahead;
         }
         if apply {
+            draft.audio_input_setups.retain(|_, setup| {
+                setup.normalize();
+                !setup.is_empty()
+            });
             self.current = Preferences {
                 mcp_listener: self.current.mcp_listener.take(),
                 clip_panel: self.current.clip_panel,

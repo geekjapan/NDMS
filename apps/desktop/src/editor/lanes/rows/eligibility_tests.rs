@@ -185,30 +185,73 @@ fn chord_picker_omits_event_tail_controls_and_keeps_playable_ones() {
 }
 
 #[test]
-fn twin_picker_omits_numeric_instrument_lanes_the_renderer_rejects() {
-    let session = session(json!({"type":1, "instrument":{"kind":18}}));
-    Renderer::prepare(session.document(), 48_000).unwrap();
-    let song = song(&session);
-    let owner = Owner::new(&session, song.tracks.first());
-    let mut unsupported = ProjectSession::new(session.document().clone());
-    let device = unsupported
-        .device_id(unsupported.track_id(0).unwrap(), DeviceKind::Instrument, 0)
-        .unwrap();
+fn f1016_twin_picker_writes_renderable_named_lanes_and_excludes_unimplemented_parameters() {
+    let mut project = session(json!({"type":1, "instrument":{"kind":18}}));
+    Renderer::prepare(project.document(), 48_000).unwrap();
+    let song = song(&project);
+    let track = song.tracks.first().unwrap();
+    let owner = Owner::new(&project, Some(track));
     let pad_x = ndms_instruments::twin_authoring::twin_parameter_index("padx").unwrap();
-    add_point(
-        &mut unsupported,
-        AutomationTarget::Device {
-            device,
-            param: pad_x,
-        },
-        0.8,
+    let mode = ndms_instruments::twin_authoring::twin_parameter_index("mode").unwrap();
+    let controls: Vec<_> = owner.controls(DeviceKind::Instrument, 0).collect();
+    assert!(
+        controls
+            .iter()
+            .all(|(key, _)| *key != Address(2, -1, mode as i64))
     );
-    let error = Renderer::prepare(unsupported.document(), 48_000)
-        .err()
+    let (_, control) = controls
+        .iter()
+        .find(|(key, _)| *key == Address(2, -1, pad_x as i64))
         .unwrap();
-    assert!(error.to_string().contains("instrument automation"));
+    let target = control.lane.target;
+    add_point(&mut project, target, 0.8);
+    let lane = &project.document().manifest()["tracks"][0]["automation"][0];
+    assert_eq!(lane["target"], 3);
+    assert_eq!(lane["pluginParamId"], "padx");
+    Renderer::prepare(project.document(), 48_000).unwrap();
 
-    assert!(owner.controls(DeviceKind::Instrument, 0).next().is_none());
+    let AutomationTarget::Device { device, .. } = target else {
+        panic!("expected a Twin parameter")
+    };
+    project
+        .apply_manual(
+            project.stamp(),
+            &[Command::SetDeviceParameter {
+                device,
+                index: pad_x,
+                value: 0.4,
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        project
+            .overridden_automation(Some(track.id))
+            .collect::<Vec<_>>(),
+        [0]
+    );
+    assert_eq!(
+        project.playback_document().unwrap().manifest()["tracks"][0]["automation"][0]["points"],
+        json!([])
+    );
+    assert_eq!(
+        project
+            .reenable_automation(project.stamp(), Some(track.id), Some(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        project.playback_document().unwrap().manifest()["tracks"][0]["automation"][0]["points"][0]
+            ["value"],
+        0.8
+    );
+
+    let numeric = session(json!({
+        "type":1, "instrument":{"kind":18},
+        "automation":[{"target":2,"deviceIndex":-1,"paramIndex":pad_x,
+            "points":[{"beat":1.0,"value":0.8}]}],
+    }));
+    let error = Renderer::prepare(numeric.document(), 48_000).err().unwrap();
+    assert!(error.to_string().contains("instrument automation"));
 }
 
 #[test]

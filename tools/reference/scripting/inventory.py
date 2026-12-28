@@ -146,9 +146,10 @@ def ndms_api(root):
     require(" ".join(prelude.split()),
             "if (reads.some(([name]) => name === 'get_session_selection')) { "
             "nota.get_session_selection = () => reference('get_session_selection', {}); }")
+    controllers = {"list_midi_devices", "list_controllers", "list_controller_profiles", "get_midi_mappings", "get_midi_activity", "get_controller_focus"}
     catalogs = {"list_user_presets", "list_ai_models", "list_system_fonts", "list_plugins", "find_plugin", "list_downloads"}
     if (computed != unique([*samples, *themes, *live, *shared, "find_similar_samples"])
-            or live != catalogs | {"get_track_meter", "get_master_meter", "get_engine_info", "get_cpu_load", "list_audio_inputs"}
+            or live != catalogs | controllers | {"get_track_meter", "get_master_meter", "get_engine_info", "get_cpu_load", "list_audio_inputs"}
             or shared != {"list_user_tools", "read_user_tool", "read_custom_device"}
             or themes != {"list_themes", "get_theme"} or "get_session_selection" not in reads):
         raise ValueError("Unrecognized conditional read table")
@@ -177,8 +178,13 @@ def ndms_api(root):
     entries["list_versions"]["requires"] = "local run with shared version history"
     entries["get_session_selection"]["requires"] = "local run with session selection"
     for name in live:
-        entries[name]["requires"] = ("local run with script catalog permission and a current owner-shared listing"
-                                     if name in catalogs else "local run with a current owner-shared live snapshot")
+        if name in catalogs:
+            requirement = "local run with script catalog permission and a current owner-shared listing"
+        elif name in controllers:
+            requirement = "local run with separate script permission for the shared controller input"
+        else:
+            requirement = "local run with a current owner-shared live snapshot"
+        entries[name]["requires"] = requirement
     entries["list_themes"]["requires"] = "local run with shared built-in appearance"
     entries["get_theme"]["requires"] = "local run with shared built-in theme templates"
     entries["load_mosaic_preset"].update(source="crates/scripts/src/mosaic.rs",

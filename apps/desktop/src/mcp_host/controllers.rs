@@ -11,6 +11,7 @@ use crate::{Desktop, View};
 #[derive(Default)]
 pub(crate) struct Grants {
     share: bool,
+    pub(super) scripts: bool,
     change: bool,
     remove: bool,
     simulate: bool,
@@ -22,11 +23,16 @@ pub(crate) struct Grants {
 }
 
 impl Grants {
-    pub(super) fn show(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, scripting: bool) {
         ui.checkbox(
             &mut self.share,
             "Share this controller input, loaded profile information, and the Session and device selections",
         );
+        if self.share && scripting {
+            ui.checkbox(&mut self.scripts, "Let approved local scripts read this project's shared MIDI input, recent activity, mappings, profiles and device focus");
+        } else {
+            self.scripts = false;
+        }
         if self.share {
             ui.checkbox(&mut self.change, "Allow MIDI Learn and controller changes");
             if self.change {
@@ -62,6 +68,7 @@ impl Grants {
         }
         self.sharing = self.share;
         if !self.share || self.physical != input {
+            self.scripts = false;
             self.physical = None;
         }
         ControllerGrants {
@@ -79,6 +86,32 @@ impl Grants {
                 None
             },
         }
+    }
+
+    pub(crate) fn script_snapshot(
+        &self,
+        monitor: &mut crate::midi_monitor::Monitor,
+        session: &ndms_session::ProjectSession,
+        focus: impl FnOnce() -> serde_json::Value,
+    ) -> Option<ndms_mcp::ControllerReadSnapshot> {
+        if !self.share || !self.scripts || self.physical != monitor.mcp_input(session) {
+            return None;
+        }
+        let mut read = |action| monitor.mcp(&action, session, self.physical.as_deref()).ok();
+        let mut profiles = read(ControllerAction::Profiles)?;
+        // Local profile filenames and load diagnostics stay on the host.
+        for profile in profiles["profiles"].as_array_mut()? {
+            profile["source"] = json!("");
+        }
+        profiles["warnings"] = json!([]);
+        Some(ndms_mcp::ControllerReadSnapshot {
+            devices: read(ControllerAction::Devices)?,
+            controllers: read(ControllerAction::Controllers)?,
+            profiles,
+            mappings: read(ControllerAction::Mappings)?,
+            activity: read(ControllerAction::Activity)?,
+            focus: focus(),
+        })
     }
 
     pub(crate) fn simulation_requested(&self) -> bool {
@@ -126,6 +159,11 @@ impl Desktop {
             self.midi_monitor.clear_simulator();
         }
         server.set_controller_grants(state);
+        server.share_controllers_with_scripts(
+            grants
+                .scripts
+                .then_some(workspace.session.stamp().generation),
+        );
     }
 
     pub(super) fn route_mcp_controller(&mut self, request: HostRequest) {

@@ -87,10 +87,11 @@ impl Grants {
         server: &mut McpServer,
         recording: &crate::record::RecordingState,
         playback: &Playback,
+        preferences: &crate::settings::Preferences,
     ) {
         self.midi.show(ui, server);
         if server.has_toolset("mixer") {
-            self.mixer.show(ui, recording, playback);
+            self.mixer.show(ui, recording, playback, preferences);
         }
         if server.has_toolset("scripting") {
             ui.checkbox(
@@ -105,7 +106,7 @@ impl Grants {
         }
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         if server.has_toolset("controllers") {
-            self.controllers.show(ui);
+            self.controllers.show(ui, server.has_toolset("scripting"));
         }
         if server.has_toolset("instruments") {
             self.factory_kits.controls(ui);
@@ -311,12 +312,18 @@ impl Desktop {
                 self.mcp.host.script_project = project;
                 self.mcp.host.script_drafts = false;
                 self.mcp.host.script_catalogs = false;
+                #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                {
+                    self.mcp.host.controllers.scripts = false;
+                    server.share_controllers_with_scripts(None);
+                }
             }
             server.share_catalogs_with_scripts(project.filter(|_| self.mcp.host.script_catalogs));
             self.mcp.host.mixer.sync(
                 server,
                 &mut self.playback,
                 &self.recording,
+                &self.settings.current,
                 self.workspace.as_ref().map(|workspace| &workspace.session),
             )?;
         }

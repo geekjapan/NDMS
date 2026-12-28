@@ -3,7 +3,7 @@
 use ndms_racks::{Child, RackKind, RackReadBudget, RackState};
 use serde_json::Value;
 
-use super::{Device, DeviceKind, Kind, ProjectSession, bundle, kind};
+use super::{Device, DeviceKind, Kind, ProjectSession, Target, bundle, kind};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(crate) enum ReviewLocation {
@@ -30,6 +30,14 @@ pub(crate) struct ReviewTarget {
 }
 
 impl ReviewLocation {
+    pub(crate) fn approvable(self) -> Option<Target> {
+        match self {
+            Self::Track(device) => Some(Target::Track(device)),
+            Self::Master(slot) => Some(Target::Master(slot)),
+            Self::Rack { .. } => None,
+        }
+    }
+
     pub(crate) fn track_card(self) -> Option<Device> {
         match self {
             Self::Track(device)
@@ -45,14 +53,7 @@ impl ReviewLocation {
         let document = session.document();
         let missing = "This custom device is no longer available.";
         let stored = match self {
-            Self::Track(_) => return Err(missing.into()),
-            Self::Master(slot) => {
-                let row = &document.manifest()["master"]["devices"][slot];
-                if kind(DeviceKind::Audio, row).is_none() || !row["pluginId"].is_null() {
-                    return Err(missing.into());
-                }
-                bundle::read(document, row)?
-            }
+            Self::Track(_) | Self::Master(_) => return Err(missing.into()),
             Self::Rack {
                 owner,
                 outer_chain,

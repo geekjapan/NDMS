@@ -5,6 +5,7 @@ mod arrangement;
 mod browser;
 mod card_actions;
 mod connections;
+mod control_automation;
 mod custom_devices;
 mod devices_editor;
 mod downloads;
@@ -275,6 +276,7 @@ enum Action {
     OpenPaletteTransform(ndms_session::Stamp, ndms_session::ClipId, &'static str),
     Script(scripting::ScriptAction),
     ReviewCustomDevice(ndms_session::Stamp, custom_devices::ReviewTarget),
+    MasterCustomDevice(custom_devices::Action),
     PlayStop,
     Stop,
     Seek(f64),
@@ -297,6 +299,7 @@ enum Action {
     PanelCommands(ndms_session::Stamp, Vec<Command>),
     CommitArticulation(editor::articulation::Commit),
     ReenableAutomation,
+    ControlAutomation(ndms_session::Stamp, control_automation::Request),
     DeviceEditorEdit(devices_editor::DeviceEditorEdit),
     SelectTrack(TrackId),
     SelectMixerMaster(u64),
@@ -606,7 +609,7 @@ impl Desktop {
             remote: connections::RemotePanel::default(),
             remote_visible: false,
             remote_clock: None,
-            assistant: connections::AssistantPanel::default(),
+            assistant: connections::AssistantPanel::new(state_root),
             assistant_visible: false,
             browser: browser::BrowserState::default(),
             browser_visible: false,
@@ -733,6 +736,7 @@ impl Desktop {
         self.device_editor.reset_project();
         self.articulation.reset_project();
         self.reset_connections();
+        self.assistant.project_opened(&document);
         self.editor_visible = false;
         self.devices_detail_visible = false;
         self.clip_maximized = false;
@@ -1204,6 +1208,7 @@ impl Desktop {
         let path = document.root().to_path_buf();
         let workspace = self.workspace.as_mut().expect("workspace already checked");
         let new_location = workspace.path() != Some(path.as_path());
+        let assistant_previous = workspace.session.document_identity().upgrade();
         let adopted = match previous {
             Some(backup) => workspace
                 .session
@@ -1220,6 +1225,10 @@ impl Desktop {
                 self.playback.update_graph(ctx, &workspace.session);
                 let layout = self.studio.save_routing_layout(&workspace.session);
                 let arrangement_layout = workspace.arrangement.save_layout(&path, &workspace.song);
+                if let Some(before) = &assistant_previous {
+                    self.assistant
+                        .project_saved(before, workspace.session.document());
+                }
                 self.reset_connections();
                 let title = files::title(&path);
                 self.remember(path);
@@ -1934,6 +1943,31 @@ impl Desktop {
         }
     }
 
+    fn apply_custom_device_action(
+        &mut self,
+        action: custom_devices::Action,
+    ) -> Result<Option<custom_devices::Notice>, String> {
+        let session = &self
+            .workspace
+            .as_ref()
+            .ok_or("This project has been closed.")?
+            .session;
+        let notice = self.playback.apply_custom_action(session, action)?;
+        if matches!(
+            notice,
+            Some(custom_devices::Notice::Approved { .. } | custom_devices::Notice::Revoked(_))
+        ) && let Some(job) = &self.freeze
+        {
+            job.cancel();
+        }
+        if matches!(notice, Some(custom_devices::Notice::Revoked(_)))
+            && let Some(job) = &self.export
+        {
+            job.cancel();
+        }
+        Ok(notice)
+    }
+
     fn dispatch(&mut self, action: Action, ctx: &Context) {
         if self.pending_project_save.is_some() {
             return;
@@ -1994,6 +2028,7 @@ impl Desktop {
                     | Action::CommitArticulation(_)
                     | Action::MetronomePreset { .. }
                     | Action::ReenableAutomation
+                    | Action::ControlAutomation(..)
                     | Action::DeviceEditorEdit(_)
                     | Action::ClipClipboard(_)
                     | Action::TrackEdit(..)
@@ -2171,9 +2206,21 @@ impl Desktop {
                 drop,
                 stamp,
                 target,
-            } => {
-                self.browser.request_drop(drop, stamp, target);
-            }
+            } => match (drop, target) {
+                (
+                    browser::AudioDrop::Clip(source),
+                    ndms_session::AudioImportTarget::Session { track, scene, beat },
+                ) => browser::ClipSampleDrop {
+                    source,
+                    target: ndms_session::PreparedSampleTarget::SessionAudioSlot {
+                        track,
+                        scene,
+                        beat,
+                    },
+                }
+                .enqueue(ctx),
+                (drop, target) => self.browser.request_drop(drop, stamp, target),
+            },
             Action::ImportMidi(stamp, target, drop) => {
                 self.begin_midi_drop(ctx, stamp, target, drop);
             }
@@ -2327,6 +2374,7 @@ impl Desktop {
                         && action.requested_source().is_none_or(|device| {
                             self.device_editor.selected_for_script(workspace) == Some(device)
                         });
+                    let track = workspace.selected_track();
                     if self.scripts.dispatch_local(
                         action,
                         &mut workspace.session,
@@ -2338,7 +2386,31 @@ impl Desktop {
                             session_selection,
                         },
                         can_capture.then_some((&mut self.playback, &mut self.script_scene_capture)),
-                        self.mcp.server.as_ref(),
+                        |session| {
+                            let Some(server) = &self.mcp.server else {
+                                return Default::default();
+                            };
+                            #[cfg(any(
+                                target_os = "macos",
+                                target_os = "linux",
+                                target_os = "windows"
+                            ))]
+                            let controllers = self.mcp.host.controllers.script_snapshot(
+                                &mut self.midi_monitor,
+                                session,
+                                || self.device_editor.controller_focus(session, track, None),
+                            );
+                            #[cfg(not(any(
+                                target_os = "macos",
+                                target_os = "linux",
+                                target_os = "windows"
+                            )))]
+                            let controllers = None;
+                            (
+                                server.script_appearance_publication(),
+                                server.script_live_with_controllers(session, controllers),
+                            )
+                        },
                     ) {
                         self.revision_changed(ctx);
                     }
@@ -2583,6 +2655,59 @@ impl Desktop {
                     ctx.request_repaint();
                 }
             }
+            Action::ControlAutomation(stamp, request) => {
+                use control_automation::Request;
+                match request {
+                    Request::Show(track, target) => {
+                        if let Some(workspace) = &mut self.workspace
+                            && workspace.session.stamp() == stamp
+                            && workspace.arrangement.reveal_automation_control(
+                                &workspace.session,
+                                &workspace.song,
+                                track,
+                                target,
+                            )
+                        {
+                            self.view = View::Arrangement;
+                            self.clip_maximized = false;
+                            ctx.request_repaint();
+                        }
+                    }
+                    Request::ShowHosted(focus) => {
+                        if let Some(workspace) = &mut self.workspace
+                            && workspace
+                                .arrangement
+                                .reveal_hosted_control(&workspace.session, focus)
+                        {
+                            self.view = View::Arrangement;
+                            self.clip_maximized = false;
+                            ctx.request_repaint();
+                        }
+                    }
+                    Request::Follow(target) => {
+                        if let Some(workspace) = &mut self.workspace
+                            && workspace.session.stamp() == stamp
+                            && workspace.arrangement.follow_automation_control(
+                                &workspace.session,
+                                &workspace.song,
+                                target,
+                            )
+                        {
+                            ctx.request_repaint();
+                        }
+                    }
+                    Request::Resume(track, index) => self.edit(ctx, |session| {
+                        session.reenable_automation(stamp, track, Some(index))?;
+                        Ok(session.stamp())
+                    }),
+                    Request::Reset(command) => {
+                        self.edit_device_commands(ctx, Some(stamp), &[command], true);
+                    }
+                    Request::Delete(command) => {
+                        self.edit_device_commands(ctx, Some(stamp), &[command], false);
+                    }
+                }
+            }
             Action::ReenableAutomation => {
                 self.edit(ctx, |session| {
                     session.reenable_all_automation(session.stamp())
@@ -2612,6 +2737,14 @@ impl Desktop {
                         workspace.arrangement.select(device.track);
                         self.show_selection_detail(arrangement::SelectionDetail::Open, ctx);
                     }
+                }
+            }
+            Action::MasterCustomDevice(action) => {
+                if !self.device_editing_blocked() {
+                    if let Err(error) = self.apply_custom_device_action(action) {
+                        self.status(error);
+                    }
+                    ctx.request_repaint();
                 }
             }
             Action::OpenMixerDevices(generation, track, device) => {
@@ -3534,29 +3667,11 @@ impl eframe::App for Desktop {
         self.defer_quit(ctx, close_requested, menu_requested, &mut deferred);
         let recording_after_typing = self.tick(ctx);
         if !self.recording.capturing() && !self.strata_busy() && !self.exit_approved {
-            let session = self.workspace.as_ref().map(|workspace| &workspace.session);
             if let Some(action) = self.device_editor.poll_custom_action() {
-                let result = session
-                    .ok_or_else(|| "This project has been closed.".to_owned())
-                    .and_then(|session| self.playback.apply_custom_action(session, action));
-                if matches!(
-                    result,
-                    Ok(Some(
-                        custom_devices::Notice::Approved { .. }
-                            | custom_devices::Notice::Revoked(_)
-                    ))
-                ) {
-                    if let Some(job) = &self.freeze {
-                        job.cancel();
-                    }
-                    if let Some(export) = &self.export
-                        && matches!(result, Ok(Some(custom_devices::Notice::Revoked(_))))
-                    {
-                        export.cancel();
-                    }
-                }
+                let result = self.apply_custom_device_action(action);
                 self.device_editor.receive_custom_notice(result);
             }
+            let session = self.workspace.as_ref().map(|workspace| &workspace.session);
             match self.device_editor.poll_plugin(ctx, session) {
                 Some(edit @ devices_editor::DeviceEditorEdit::HostedState { .. }) => {
                     self.dispatch(Action::DeviceEditorEdit(edit), ctx);

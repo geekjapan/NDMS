@@ -5,10 +5,12 @@ use std::borrow::Cow;
 use eframe::egui::{self, ComboBox, DragValue, ScrollArea, Ui};
 use ndms_effects::ParameterInfo;
 use ndms_project::ProjectDocument;
-use ndms_session::{AutomationPoint, AutomationTarget, Command, DeviceId, DeviceKind};
+use ndms_session::{
+    AutomationLaneKey, AutomationPoint, AutomationTarget, Command, DeviceId, DeviceKind,
+};
 use serde_json::Value;
 
-use super::{Card, array, builtin_kind, midi_kind};
+use super::{Card, Chain, array, builtin_kind, midi_kind};
 use crate::{mixer, theme};
 
 pub(super) struct Parameter {
@@ -48,7 +50,12 @@ impl Parameter {
             .then(|| ((self.value - self.low) / (self.high - self.low)).clamp(0.0, 1.0))
     }
 
-    fn show(&self, ui: &mut Ui, changed: impl FnOnce(usize, f64)) {
+    fn show(
+        &self,
+        ui: &mut Ui,
+        automation: Option<(Card<'_>, Chain<'_>, &[usize])>,
+        changed: impl FnOnce(usize, f64),
+    ) {
         let label = if self.unit.is_empty() {
             Cow::Borrowed(self.name.as_ref())
         } else {
@@ -56,9 +63,9 @@ impl Parameter {
         };
         ui.push_id(self.index, |ui| {
             ui.horizontal_wrapped(|ui| {
-                let value = match self.control {
+                let (value, response) = match self.control {
                     Control::Number { integral } => {
-                        let value = mixer::number(
+                        let control = mixer::number_response(
                             ui,
                             self.value,
                             self.low..=self.high,
@@ -72,13 +79,12 @@ impl Parameter {
                         );
                         ui.add(egui::Label::new(theme::secondary(label.as_ref())).truncate())
                             .on_hover_text(label.as_ref());
-                        value
+                        control
                     }
                     Control::Toggle => {
                         let mut checked = self.value >= 0.5;
-                        ui.checkbox(&mut checked, self.name.as_ref())
-                            .changed()
-                            .then_some(if checked { 1.0 } else { 0.0 })
+                        let response = ui.checkbox(&mut checked, self.name.as_ref());
+                        (response.changed().then_some(f64::from(checked)), response)
                     }
                     Control::Choice(options) => {
                         let current = (self.value.round() as usize).min(options.len() - 1);
@@ -90,10 +96,34 @@ impl Parameter {
                             .on_hover_text(options[current]);
                         let label =
                             ui.add(egui::Label::new(theme::secondary(self.name.as_ref())).wrap());
-                        response.labelled_by(label.id);
-                        (selected != current).then_some(selected as f64)
+                        (
+                            (selected != current).then_some(selected as f64),
+                            response.labelled_by(label.id),
+                        )
                     }
                 };
+                if let Some((card, chain, eligible)) = automation
+                    && self.snapshot
+                {
+                    match card.stage {
+                        DeviceKind::Audio if eligible.contains(&self.index) => {
+                            if let Some(default) = builtin_kind(card.stage, card.value)
+                                .and_then(|kind| u32::try_from(kind).ok())
+                                .and_then(ndms_effects::builtin_parameters)
+                                .and_then(|info| info.get(self.index))
+                                .map(|info| f64::from(info.default))
+                            {
+                                show_control_automation(
+                                    ui, &response, card, chain, self.index, default,
+                                );
+                            }
+                        }
+                        DeviceKind::Instrument => {
+                            instrument_control(ui, &response, card, chain, self.index)
+                        }
+                        _ => {}
+                    }
+                }
                 if let Some(value) = value {
                     changed(self.index, value);
                 }
@@ -105,23 +135,92 @@ impl Parameter {
 pub(super) fn parameter_groups(
     ui: &mut Ui,
     params: &[Parameter],
+    automation: Option<(Card<'_>, Chain<'_>, &[usize])>,
     mut changed: impl FnMut(usize, f64),
 ) {
     for (group, items) in params.chunks(12).enumerate() {
         if group == 0 {
             for param in items {
-                param.show(ui, &mut changed);
+                param.show(ui, automation, &mut changed);
             }
         } else {
             let first = group * 12 + 1;
             let last = first + items.len() - 1;
             ui.collapsing(format!("Parameters {first}–{last}"), |ui| {
                 for param in items {
-                    param.show(ui, &mut changed);
+                    param.show(ui, automation, &mut changed);
                 }
             });
         }
     }
+}
+
+pub(super) fn instrument_control(
+    ui: &Ui,
+    response: &egui::Response,
+    card: Card<'_>,
+    chain: Chain<'_>,
+    index: usize,
+) {
+    let Some(kind) = builtin_kind(DeviceKind::Instrument, card.value) else {
+        return;
+    };
+    let Some(name) = ndms_instruments::named_automation_parameter(kind, index) else {
+        return;
+    };
+    let Some(default) = ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|entry| entry.kind == kind)
+        .and_then(|entry| entry.parameters.get(index))
+        .map(|parameter| f64::from(parameter.default))
+    else {
+        return;
+    };
+    crate::control_automation::Control {
+        session: chain.session,
+        track: Some(chain.track),
+        key: AutomationLaneKey(2, -1, index as i64),
+        target: AutomationTarget::Device {
+            device: card.id,
+            param: index,
+        },
+        reset: Command::SetDeviceParameter {
+            device: card.id,
+            index,
+            value: default,
+        },
+    }
+    .named(ui, response, name);
+}
+
+pub(super) fn show_control_automation(
+    ui: &Ui,
+    response: &egui::Response,
+    card: Card<'_>,
+    chain: Chain<'_>,
+    index: usize,
+    default: f64,
+) {
+    let kind = match card.stage {
+        DeviceKind::Audio => 2,
+        DeviceKind::Midi => 4,
+        DeviceKind::Instrument => return,
+    };
+    crate::control_automation::Control {
+        session: chain.session,
+        track: Some(chain.track),
+        key: AutomationLaneKey(kind, card.slot as i64, index as i64),
+        target: AutomationTarget::Device {
+            device: card.id,
+            param: index,
+        },
+        reset: Command::SetDeviceParameter {
+            device: card.id,
+            index,
+            value: default,
+        },
+    }
+    .show(ui, response);
 }
 
 pub(super) fn parameters(
@@ -305,13 +404,29 @@ pub(crate) fn automation_parameters(
                     .collect()
             })
             .unwrap_or_default(),
-        // Instrument playback requires named lanes. The arrangement editor writes indexed lanes.
-        DeviceKind::Instrument => Vec::new(),
+        DeviceKind::Instrument => builtin_kind(stage, node)
+            .and_then(|kind| {
+                ndms_instruments::REGISTRATIONS
+                    .iter()
+                    .find(|entry| entry.kind == kind)
+            })
+            .map(|entry| {
+                (0..entry.parameters.len())
+                    .filter(|&index| {
+                        ndms_instruments::named_automation_parameter(entry.kind, index).is_some()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
     };
     let params = if support.is_empty() {
         Vec::new()
     } else {
-        parameters(stage, node, None).unwrap_or_default()
+        let native = (stage == DeviceKind::Instrument).then(|| {
+            ndms_instruments::read_parameter_values(document, node)
+                .map_err(|error| error.to_string())
+        });
+        parameters(stage, node, native.as_ref()).unwrap_or_default()
     };
     params.into_iter().filter_map(move |p| {
         if !support.contains(&p.index) || p.high <= p.low || !p.snapshot || !p.value.is_finite() {

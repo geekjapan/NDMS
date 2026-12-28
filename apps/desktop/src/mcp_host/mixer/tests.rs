@@ -26,6 +26,7 @@ fn toggle(app: &mut crate::Desktop, ctx: &Context, label: &str) {
                         app.mcp.server.as_mut().unwrap(),
                         &app.recording,
                         &app.playback,
+                        &app.settings.current,
                     );
                 });
             },
@@ -45,6 +46,57 @@ fn toggle(app: &mut crate::Desktop, ctx: &Context, label: &str) {
         target,
         data: None,
     })]);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[test]
+fn script_controller_reads_require_project_permission_on_top_of_controller_sharing() {
+    let fixture = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = http_tests::start(
+        &ctx,
+        fixture.path(),
+        "scripting,controllers",
+        ProjectDocument::new(),
+    );
+    let input = "Share this controller input, loaded profile information, and the Session and device selections";
+    let scripts = "Let approved local scripts read this project's shared MIDI input, recent activity, mappings, profiles and device focus";
+    let snapshot = |app: &mut crate::Desktop| {
+        app.sync_mcp_grants().unwrap();
+        let session = &app.workspace.as_ref().unwrap().session;
+        let view =
+            app.mcp
+                .host
+                .controllers
+                .script_snapshot(&mut app.midi_monitor, session, || json!(null))?;
+        app.mcp
+            .server
+            .as_ref()
+            .unwrap()
+            .script_live_with_controllers(session, Some(view))
+    };
+
+    toggle(&mut app, &ctx, input);
+    assert!(snapshot(&mut app).is_none());
+    toggle(&mut app, &ctx, scripts);
+    let old = snapshot(&mut app).unwrap();
+    let raw: serde_json::Value = serde_json::from_str(&old.snapshot().unwrap()).unwrap();
+    assert_eq!(
+        raw["controller"]["profiles"]["profiles"][0]["id"],
+        "midi-mixer"
+    );
+    assert_eq!(raw["controller"]["activity"], json!([]));
+    toggle(&mut app, &ctx, input);
+    assert!(snapshot(&mut app).is_none());
+    assert!(!old.is_current());
+    toggle(&mut app, &ctx, input);
+    assert!(snapshot(&mut app).is_none());
+    toggle(&mut app, &ctx, scripts);
+    let restored = snapshot(&mut app).unwrap();
+    app.workspace = Some(crate::Workspace::new(ProjectDocument::new(), &ctx, false));
+    assert!(snapshot(&mut app).is_none());
+    assert!(!restored.is_current());
+    app.stop_mcp();
 }
 
 #[test]

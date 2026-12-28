@@ -1092,6 +1092,7 @@ pub enum Command {
         beat: f64,
         point: Option<AutomationPoint>,
     },
+    ClearMasterVolumeAutomation,
     AddAutomationLane {
         target: AutomationTarget,
     },

@@ -106,8 +106,14 @@ impl Editor {
                     band: (mode != 2).then_some(controls.parameter("spray").value as f32 * 0.25),
                     rate: density * 1000.0 / size,
                 };
-                let (edit, path) =
-                    graph::show(ui, stamp, position.value, position.default, display);
+                let (edit, path) = graph::show(
+                    ui,
+                    stamp,
+                    chain.track,
+                    position.value,
+                    position.default,
+                    display,
+                );
                 if let Some(value) = edit {
                     controls.set(position.index, value);
                 }

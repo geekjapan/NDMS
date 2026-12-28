@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Automation menus and markers follow Nota at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors.
+
+use eframe::egui::{self, Context, Id, Popup, Response, SetOpenCommand, Stroke, Ui, vec2};
+use ndms_session::{
+    AutomationLaneKey, AutomationTarget, BuiltinAutomationEdit, Command, ProjectSession, Stamp,
+    TrackId,
+};
+use serde_json::Value;
+
+use crate::{
+    devices_editor::HostedFocus,
+    theme::{AMBER, DANGER, MUTED, color as themed},
+};
+
+const REQUEST: &str = "control-automation-request";
+
+#[derive(Clone)]
+pub(crate) enum Request {
+    Show(Option<TrackId>, AutomationTarget),
+    ShowHosted(HostedFocus),
+    Follow(AutomationTarget),
+    Resume(Option<TrackId>, usize),
+    Reset(Command),
+    Delete(Command),
+}
+
+pub(crate) fn post(ctx: &Context, stamp: Stamp, request: Request) {
+    ctx.data_mut(|data| data.insert_temp(Id::new(REQUEST), Some((stamp, request))));
+}
+
+pub(crate) fn take(ctx: &Context) -> Option<(Stamp, Request)> {
+    ctx.data_mut(|data| data.remove_temp::<Option<_>>(Id::new(REQUEST)).flatten())
+}
+
+pub(crate) struct Control<'a> {
+    pub session: &'a ProjectSession,
+    pub track: Option<TrackId>,
+    pub key: AutomationLaneKey,
+    pub target: AutomationTarget,
+    pub reset: Command,
+}
+
+impl Control<'_> {
+    pub(crate) fn show(self, ui: &Ui, response: &Response) {
+        self.show_inner(ui, response, None);
+    }
+
+    pub(crate) fn named(self, ui: &Ui, response: &Response, name: &str) {
+        self.show_inner(ui, response, Some(name));
+    }
+
+    fn show_inner(self, ui: &Ui, response: &Response, name: Option<&str>) {
+        let manifest = self.session.document().manifest();
+        let (resume, delete) = if self.target == AutomationTarget::MasterVolume {
+            (
+                None,
+                has_points(&manifest["masterVolumeAutomation"])
+                    .then_some(Command::ClearMasterVolumeAutomation),
+            )
+        } else {
+            let Some((lane, resume)) = lane_status(self.session, self.track, |lane| {
+                if let Some(name) = name {
+                    named_slot(lane, -1) && lane["pluginParamId"] == name
+                } else {
+                    AutomationLaneKey::from_lane(lane) == Some(self.key)
+                        && lane["pluginParamId"].is_null()
+                }
+            }) else {
+                return;
+            };
+            let delete = lane.map(|index| {
+                if name.is_some() {
+                    Command::RemoveAutomationLane {
+                        track: self.track,
+                        index,
+                    }
+                } else {
+                    Command::EditBuiltinAutomation {
+                        track: self.track,
+                        expected: self.key,
+                        action: BuiltinAutomationEdit::Remove { index },
+                    }
+                }
+            });
+            (resume, delete)
+        };
+        let stamp = self.session.stamp();
+        if touched(ui, response) {
+            post(ui.ctx(), stamp, Request::Follow(self.target));
+        }
+        if let Some(action) = menu(
+            ui,
+            response,
+            stamp,
+            resume.is_some(),
+            delete.is_some(),
+            true,
+        ) {
+            let request = match action {
+                Choice::Show => Some(Request::Show(self.track, self.target)),
+                Choice::Resume => resume.map(|index| Request::Resume(self.track, index)),
+                Choice::Reset => Some(Request::Reset(self.reset)),
+                Choice::Delete => delete.map(Request::Delete),
+            };
+            if let Some(request) = request {
+                post(ui.ctx(), stamp, request);
+            }
+        }
+    }
+}
+
+pub(crate) fn touched(ui: &Ui, response: &Response) -> bool {
+    response.enabled()
+        && (response.gained_focus()
+            || response.contains_pointer() && ui.input(|input| input.pointer.primary_pressed()))
+}
+
+pub(crate) fn named_slot(lane: &Value, slot: i64) -> bool {
+    lane["target"].as_i64() == Some(3)
+        && lane["deviceIndex"].as_i64().unwrap_or(-1) == slot
+        && lane["chain"].is_null()
+        && (lane["slot"].is_null() || lane["slot"].as_i64() == Some(-1))
+}
+
+pub(crate) fn lane_status(
+    session: &ProjectSession,
+    track: Option<TrackId>,
+    matches: impl FnMut(&Value) -> bool,
+) -> Option<(Option<usize>, Option<usize>)> {
+    let manifest = session.document().manifest();
+    let node = match track {
+        Some(track) => &manifest["tracks"][session.track_index(track)?],
+        None => &manifest["master"],
+    };
+    let mut matches = matches;
+    let mut matching = node["automation"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, lane)| matches(lane));
+    let first = matching.next();
+    if matching.next().is_some()
+        || first.is_some_and(|(_, lane)| {
+            lane["suppressRead"] == true
+                || (!lane["points"].is_array() && !lane["points"].is_null())
+        })
+    {
+        return None;
+    }
+    let index = first
+        .filter(|(_, lane)| has_points(&lane["points"]))
+        .map(|(index, _)| index);
+    let overridden = index.filter(|index| {
+        session
+            .overridden_automation(track)
+            .any(|lane| lane == *index)
+    });
+    Some((index, overridden))
+}
+
+pub(crate) enum Choice {
+    Show,
+    Resume,
+    Reset,
+    Delete,
+}
+
+pub(crate) fn menu(
+    ui: &Ui,
+    response: &Response,
+    stamp: Stamp,
+    overridden: bool,
+    automated: bool,
+    resettable: bool,
+) -> Option<Choice> {
+    let marker = response.rect.right_top() + vec2(-3.0, 3.0);
+    if overridden {
+        ui.painter()
+            .circle_stroke(marker, 2.5, Stroke::new(1.0, themed(MUTED)));
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_description("Automation overridden")
+        });
+    } else if automated {
+        ui.painter().circle_filled(marker, 2.5, themed(AMBER));
+        ui.ctx()
+            .accesskit_node_builder(response.id, |node| node.set_description("Automated"));
+    }
+    if !response.enabled() {
+        return None;
+    }
+
+    let secondary =
+        response.contains_pointer() && ui.input(|input| input.pointer.secondary_clicked());
+    let keyboard = response.has_focus()
+        && ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10));
+    let id = response
+        .id
+        .with(("control-automation", stamp.generation, stamp.revision));
+    let mut popup = Popup::menu(response)
+        .id(id)
+        .open_memory(if secondary || keyboard {
+            Some(SetOpenCommand::Bool(true))
+        } else if response.clicked() {
+            Some(SetOpenCommand::Bool(false))
+        } else {
+            None
+        });
+    if secondary || !keyboard && Popup::position_of_id(ui.ctx(), id).is_some() {
+        popup = popup.at_pointer_fixed();
+    }
+    popup
+        .show(|ui| {
+            let mut selected = None;
+            if ui.button("Show automation").clicked() {
+                selected = Some(Choice::Show);
+            }
+            if overridden && ui.button("Re-enable automation").clicked() {
+                selected = Some(Choice::Resume);
+            }
+            if resettable && ui.button("Reset to default").clicked() {
+                selected = Some(Choice::Reset);
+            }
+            if automated
+                && ui
+                    .button(egui::RichText::new("Delete automation").color(themed(DANGER)))
+                    .clicked()
+            {
+                selected = Some(Choice::Delete);
+            }
+            if selected.is_some() {
+                ui.close();
+            }
+            selected
+        })
+        .and_then(|menu| menu.inner)
+}
+
+fn has_points(points: &Value) -> bool {
+    points.as_array().is_some_and(|points| !points.is_empty())
+}

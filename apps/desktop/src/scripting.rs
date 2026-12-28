@@ -718,25 +718,41 @@ impl ScriptPanel {
 
     pub(crate) fn show_custom_trust(
         ui: &mut Ui,
-        devices: &[&crate::custom_devices::ReviewTarget],
+        reviews: crate::custom_devices::Reviews<'_>,
     ) -> Option<crate::custom_devices::ReviewTarget> {
-        if devices.is_empty() {
-            return None;
-        }
-        let count = devices.len();
+        let count = reviews.pending.len();
         let label = if count == 1 {
             "1 custom device awaiting approval".to_owned()
         } else {
             format!("{count} custom devices awaiting approval")
         };
+        let pending = Self::custom_review_list(ui, &reviews.pending, label, "custom-device-trust");
+        let approved = Self::custom_review_list(
+            ui,
+            &reviews.approved_master,
+            "Approved Master custom effects",
+            "custom-master-approvals",
+        );
+        pending.or(approved)
+    }
+
+    fn custom_review_list(
+        ui: &mut Ui,
+        devices: &[&crate::custom_devices::ReviewTarget],
+        label: impl Into<egui::WidgetText>,
+        id: &str,
+    ) -> Option<crate::custom_devices::ReviewTarget> {
+        if devices.is_empty() {
+            return None;
+        }
         let mut review = None;
         egui::CollapsingHeader::new(label)
-            .id_salt("custom-device-trust")
+            .id_salt(id)
             .show(ui, |ui| {
                 ScrollArea::vertical()
-                    .id_salt("custom-device-reviews")
+                    .id_salt(("custom-device-reviews", id))
                     .max_height(110.0)
-                    .show_rows(ui, 28.0, count, |ui, rows| {
+                    .show_rows(ui, 28.0, devices.len(), |ui, rows| {
                         for &target in &devices[rows] {
                             ui.push_id(target.location, |ui| {
                                 let label = format!("Review {}", target.label);
@@ -1282,23 +1298,31 @@ impl ScriptPanel {
         ctx: &Context,
         transport: ScriptTransport,
         capture: Option<(&mut crate::playback::Playback, &mut Option<SceneCapture>)>,
-        mcp_server: Option<&McpServer>,
+        shared: impl FnOnce(
+            &ProjectSession,
+        ) -> (
+            Option<ThemeReadPublication>,
+            Option<ndms_mcp::LiveReadPublication>,
+        ),
     ) -> bool {
         let source_device = action.requested_source();
-        self.dispatch_with_capture(action, session, ctx, transport, |session| RunInputs {
-            shared_custom_source: source_device.and_then(|device| {
-                capture
-                    .as_ref()?
-                    .0
-                    .reviewed_custom_source(session, device)
-                    .map(|view| view.snapshot())
-            }),
-            session: capture
-                .map(|(playback, capture)| SceneCapture::start(capture, playback, session))
-                .unwrap_or_default(),
-            appearance: mcp_server.and_then(McpServer::script_appearance_publication),
-            live: mcp_server.and_then(|server| server.script_live_publication(session)),
-            ..RunInputs::default()
+        self.dispatch_with_capture(action, session, ctx, transport, |session| {
+            let (appearance, live) = shared(session);
+            RunInputs {
+                shared_custom_source: source_device.and_then(|device| {
+                    capture
+                        .as_ref()?
+                        .0
+                        .reviewed_custom_source(session, device)
+                        .map(|view| view.snapshot())
+                }),
+                session: capture
+                    .map(|(playback, capture)| SceneCapture::start(capture, playback, session))
+                    .unwrap_or_default(),
+                appearance,
+                live,
+                ..RunInputs::default()
+            }
         })
     }
 

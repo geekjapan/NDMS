@@ -145,11 +145,7 @@ impl Desktop {
         Ok(())
     }
 
-    pub(super) fn card_request(
-        &mut self,
-        ctx: &Context,
-        target: EffectTarget,
-    ) -> Result<(), String> {
+    fn check_card_file_edit(&self) -> Result<(), String> {
         if self.modal.is_some()
             || self.exit_approved
             || self.pending_project_save.is_some()
@@ -160,6 +156,46 @@ impl Desktop {
         {
             return Err("Finish the current operation before editing a device.".into());
         }
+        Ok(())
+    }
+
+    fn begin_clip_sample(
+        &mut self,
+        ctx: &Context,
+        drop: crate::browser::ClipSampleDrop,
+    ) -> Result<(), String> {
+        self.check_card_file_edit()?;
+        if self.card_job.is_some() || self.strata_capture.is_some() {
+            return Err("Another device file is still being processed.".into());
+        }
+        let session = &self
+            .workspace
+            .as_ref()
+            .ok_or("The project has closed.")?
+            .session;
+        let stamp = drop.source.stamp;
+        let prepare = session
+            .prepare_clip_sample(stamp, drop.source.clip, drop.target)
+            .map_err(|error| error.to_string())?;
+        self.start_card_job(ctx, false, move || {
+            let edit = prepare().map_err(|error| error.to_string())?;
+            Ok(Completed::Edit {
+                expected: stamp,
+                applied_to: None,
+                label: "clip sample",
+                edit: Box::new(edit),
+            })
+        })?;
+        self.status("Preparing the clip sample…");
+        Ok(())
+    }
+
+    pub(super) fn card_request(
+        &mut self,
+        ctx: &Context,
+        target: EffectTarget,
+    ) -> Result<(), String> {
+        self.check_card_file_edit()?;
         let session = &self
             .workspace
             .as_ref()
@@ -263,6 +299,11 @@ impl Desktop {
     }
 
     pub(super) fn tick_card_job(&mut self, ctx: &Context) {
+        if let Some(drop) = crate::browser::ClipSampleDrop::take(ctx)
+            && let Err(error) = self.begin_clip_sample(ctx, drop)
+        {
+            self.error("Could not use the clip as a sample", error);
+        }
         let Some(job) = &self.card_job else { return };
         let result = match job.result.try_recv() {
             Ok(result) => result,

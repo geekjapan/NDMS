@@ -98,6 +98,7 @@ impl Editor {
             ui.data_mut(|data| data.insert_temp(tab_id, tab));
             let mut controls = Controls {
                 card,
+                chain,
                 params,
                 commands,
             };
@@ -365,7 +366,9 @@ fn drop_path(ui: &Ui, response: &Response) -> Option<Result<PathBuf, String>> {
     if !ui.is_enabled() {
         return None;
     }
-    if let Some(path) = response.dnd_release_payload::<BrowserAudio>() {
+    if response.dnd_hover_payload::<BrowserAudio>().is_some()
+        && let Some(path) = response.dnd_release_payload::<BrowserAudio>()
+    {
         return Some(if is_wavetable(&path.0) {
             Ok(path.0.clone())
         } else {
@@ -463,6 +466,7 @@ fn waveform_stack<const N: usize>(
 
 struct Controls<'a> {
     card: Card<'a>,
+    chain: Chain<'a>,
     params: &'a [Parameter],
     commands: &'a mut Vec<Command>,
 }
@@ -518,9 +522,18 @@ impl Controls<'_> {
                     format!("{label} · {unit}")
                 };
                 ui.label(&label);
-                if let Some(next) =
-                    mixer::number(ui, value, min..=max, (max - min) / 250.0, 0, &label)
-                {
+                let (changed, response) =
+                    mixer::number_response(ui, value, min..=max, (max - min) / 250.0, 0, &label);
+                if let Some(param) = self.parameter(id) {
+                    super::parameters::instrument_control(
+                        ui,
+                        &response,
+                        self.card,
+                        self.chain,
+                        param.index,
+                    );
+                }
+                if let Some(next) = changed {
                     self.set(id, (next - min) / (max - min));
                 }
             });

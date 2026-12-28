@@ -21,6 +21,7 @@ pub(super) struct Editor {
 
 struct Snapshot {
     review: Arc<Review>,
+    device: Device,
     card: Value,
     controls: Option<Vec<Control>>,
 }
@@ -47,6 +48,7 @@ impl Snapshot {
             faceplate::controls(&card, &program.parameters).map_err(|err| err.to_string())?;
         Ok(Self {
             review,
+            device,
             card,
             controls,
         })
@@ -467,7 +469,7 @@ fn live(
                         && normalized as f32 != original as f32
                     {
                         commands.push(Command::SetCustomDeviceParameter {
-                            device: snapshot.review.device.id,
+                            device: snapshot.device.id,
                             parameter_id: parameter.id,
                             normalized: normalized as f32,
                         });

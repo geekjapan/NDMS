@@ -11,7 +11,10 @@ use crate::edit_grid::GridTarget;
 use crate::settings::{ConnectionPage, Language, Preferences, Shortcut};
 use crate::song::ClipContent;
 use crate::theme::*;
-use crate::{Action, Desktop, Inspector, Modal, Transition, View, Workspace, files, mixer};
+use crate::{
+    Action, Desktop, Inspector, Modal, Transition, View, Workspace, control_automation, files,
+    mixer,
+};
 
 pub(super) mod app_menu;
 #[cfg(test)]
@@ -333,6 +336,9 @@ impl Desktop {
         }
         self.show_palette(ctx, actions);
         self.show_palette_undo(ctx, actions);
+        if let Some((stamp, request)) = control_automation::take(ctx) {
+            actions.push(Action::ControlAutomation(stamp, request));
+        }
         self.dialog(ctx, actions);
         if let Some(focus) = self.device_editor.take_hosted_focus()
             && let Some(workspace) = &mut self.workspace
@@ -926,7 +932,14 @@ impl Desktop {
                 panel(worn_surface(BASE, self.settings.preview().classic), 11, 3).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.selectable_value(&mut self.view, View::Arrangement, tr("Arrangement"));
-                        ui.selectable_value(&mut self.view, View::Session, tr("Session"));
+                        let session_tab =
+                            ui.selectable_value(&mut self.view, View::Session, tr("Session"));
+                        if self.view == View::Arrangement
+                            && kit_drops_allowed
+                            && peek_session_tab(&session_tab, stamp)
+                        {
+                            self.view = View::Session;
+                        }
                         ui.selectable_value(&mut self.view, View::Modular, tr("Modular"));
                     });
                 });
@@ -1143,6 +1156,9 @@ impl Desktop {
                 if let Some(add) = input.add_track {
                     actions.push(Action::AddTrack(stamp, add));
                 }
+                if let Some(track) = input.sample_peek {
+                    actions.push(Action::OpenMixerDevices(stamp.generation, track, None));
+                }
                 if let Some(detail) = input.selection_detail {
                     actions.push(Action::ShowSelectionDetail(detail));
                 }
@@ -1275,6 +1291,9 @@ impl Desktop {
                         freeze,
                         language: self.settings.preview().language,
                         can_edit,
+                        input_layout: self
+                            .recording
+                            .input_layout(self.playback.asio_input(), &self.settings.current),
                     }),
                 );
                 edge.show(
@@ -1501,7 +1520,10 @@ impl Desktop {
                         self.device_editor.show_dock(
                             ui,
                             &workspace.session,
-                            workspace.selected_track(),
+                            workspace
+                                .arrangement
+                                .clip_sample_devices_track(ctx)
+                                .or_else(|| workspace.selected_track()),
                             language,
                             &mut commands,
                         );
@@ -2369,14 +2391,21 @@ impl Desktop {
             &catalog,
             &tools,
             plugin_target,
-            |page, ui, language| match page {
-                ConnectionPage::Gamepads => self.playback.show_gamepads(ui, language),
+            |page, ui, draft| match page {
+                ConnectionPage::Inputs => {
+                    self.recording
+                        .show_input_setup(ui, self.playback.asio_input(), draft, actions)
+                }
+                ConnectionPage::Gamepads => self.playback.show_gamepads(ui, draft.language),
                 ConnectionPage::Remote => {
                     if let Some(action) = self.remote.show(ui, session) {
                         actions.push(Action::Remote(action));
                     }
                 }
-                ConnectionPage::Mcp => self.mcp.show(ui, session.is_some(), language, actions),
+                ConnectionPage::Mcp => {
+                    self.mcp
+                        .show(ui, session.is_some(), draft.language, actions)
+                }
             },
         );
     }
@@ -2398,9 +2427,13 @@ impl Desktop {
                 if let Some(server) = self.mcp.server.as_mut() {
                     ui.separator();
                     ui.strong("Optional access for this connection");
-                    self.mcp
-                        .host
-                        .show(ui, server, &self.recording, &self.playback);
+                    self.mcp.host.show(
+                        ui,
+                        server,
+                        &self.recording,
+                        &self.playback,
+                        &self.settings.current,
+                    );
                     if server.has_toolset("instruments") {
                         self.mosaic_import.grant_controls(
                             ui,
@@ -2922,6 +2955,38 @@ pub(crate) fn pointer_double_click(response: &egui::Response) -> bool {
                 && position.distance(origin) <= distance
         })
     })
+}
+
+fn peek_session_tab(response: &egui::Response, stamp: ndms_session::Stamp) -> bool {
+    use crate::browser::ClipSample;
+
+    let ctx = &response.ctx;
+    let key = response.id.with("clip-sample-peek");
+    let Some(source) = response
+        .dnd_hover_payload::<ClipSample>()
+        .filter(|source| source.stamp == stamp && ctx.input(|input| input.pointer.primary_down()))
+    else {
+        ctx.data_mut(|data| data.remove::<(ClipSample, f64)>(key));
+        return false;
+    };
+    let now = ctx.input(|input| input.time);
+    let start = ctx.data_mut(|data| {
+        if let Some((previous, start)) = data.get_temp::<(ClipSample, f64)>(key)
+            && previous == *source
+        {
+            start
+        } else {
+            data.insert_temp(key, (*source, now));
+            now
+        }
+    });
+    let remaining = 0.5 - (now - start);
+    if remaining > 0.0 {
+        ctx.request_repaint_after_secs(remaining as f32);
+        return false;
+    }
+    ctx.data_mut(|data| data.remove::<(ClipSample, f64)>(key));
+    true
 }
 
 fn mixer_selection(workspace: &Workspace) -> Option<mixer::MixerSelection> {

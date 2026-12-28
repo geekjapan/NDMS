@@ -113,6 +113,10 @@ pub enum PreparedSampleTarget {
         rack: DeviceId,
         chain: usize,
     },
+    RackInsert {
+        rack: DeviceId,
+        drum_pad: Option<u8>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -340,7 +344,8 @@ pub(crate) fn assign(
             device::rhythm::assign_sample(candidate, track, voice, asset)?;
             Ok(track)
         }
-        PreparedSampleTarget::RackChain { rack, chain } => {
+        PreparedSampleTarget::RackChain { rack, .. }
+        | PreparedSampleTarget::RackInsert { rack, .. } => {
             let pos = device::position(candidate, rack)?;
             if pos.kind != DeviceKind::Instrument {
                 return Err(SessionError::InvalidEdit(
@@ -351,6 +356,9 @@ pub(crate) fn assign(
             let original = device::read_native_state_from(&candidate.document, instrument)?;
             let mut state = rack_edit::read_at(&candidate.document, instrument, pos)?;
             if !matches!(state.kind, RackKind::Instrument | RackKind::Drum)
+                || instrument["pluginId"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty())
                 || original
                     .as_ref()
                     .is_some_and(|bytes| state.encode().ok().as_ref() != Some(bytes))
@@ -359,6 +367,50 @@ pub(crate) fn assign(
                     "existing rack state cannot be safely rewritten",
                 ));
             }
+            let (chain, root) = match target {
+                PreparedSampleTarget::RackChain { chain, .. } => (chain, root),
+                PreparedSampleTarget::RackInsert { drum_pad, .. } => {
+                    let (trigger, root) = match (state.kind, drum_pad) {
+                        (RackKind::Drum, Some(pad)) if (36..100).contains(&pad) => {
+                            (i32::from(pad), pad)
+                        }
+                        (RackKind::Drum, None) => {
+                            let pad = (36..52)
+                                .find(|&note| {
+                                    !state
+                                        .chains
+                                        .iter()
+                                        .any(|chain| chain.trigger == i32::from(note))
+                                })
+                                .ok_or(SessionError::InvalidEdit("no available drum rack pad"))?;
+                            (i32::from(pad), pad)
+                        }
+                        (RackKind::Instrument, None) => (-1, root),
+                        _ => return Err(SessionError::InvalidEdit("invalid rack sample target")),
+                    };
+                    let chain = if let Some(index) = state
+                        .chains
+                        .iter()
+                        .position(|chain| trigger >= 0 && chain.trigger == trigger)
+                    {
+                        index
+                    } else {
+                        let index = state.chains.len();
+                        state.chains.push(ndms_racks::Chain {
+                            name: name.to_owned(),
+                            trigger,
+                            ..Default::default()
+                        });
+                        index
+                    };
+                    let child = &mut state.chains[chain].instrument;
+                    if child.kind == -1 && child.plugin_id.is_empty() {
+                        child.kind = 1;
+                    }
+                    (chain, root)
+                }
+                _ => unreachable!(),
+            };
             let chain = state
                 .chains
                 .get_mut(chain)

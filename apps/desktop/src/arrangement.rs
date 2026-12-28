@@ -6,10 +6,13 @@ use eframe::egui::{
     self, Align2, Button, Color32, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui,
     WidgetInfo, WidgetType, pos2, vec2,
 };
-use ndms_session::{ClipId, ClipKind, ClipSnapshot, Command, ProjectSession, Stamp, TrackId};
+use ndms_session::{
+    ClipId, ClipKind, ClipSnapshot, Command, DeviceKind, PreparedSampleTarget, ProjectSession,
+    SampleInstrumentKind, Stamp, TrackId,
+};
 use ndms_transport::{MeterMap, TempoMap};
 
-use crate::browser::{AudioDrop, take_audio_drop};
+use crate::browser::{AudioDrop, ClipSample, ClipSampleDrop, take_audio_drop};
 use crate::devices_editor::factory_kits::KitDrop;
 use crate::edit_grid::{EditGrid, GridLines, GridSettings, GridTarget, PhraseBars};
 use crate::editor::{audio_tools, audio_view, warp};
@@ -79,6 +82,7 @@ pub struct Arrangement {
     initial_view: bool,
     selected_clip: Option<ClipId>,
     drag: Option<ClipDrag>,
+    sample_hover: Option<(TrackId, Option<f64>)>,
     adsr_drag: Option<audio_view::AdsrDrag>,
     drag_edges: Vec<f64>,
     picked_alone: bool,
@@ -128,6 +132,7 @@ impl Default for Arrangement {
             initial_view: true,
             selected_clip: None,
             drag: None,
+            sample_hover: None,
             adsr_drag: None,
             drag_edges: Vec::new(),
             picked_alone: false,
@@ -216,6 +221,7 @@ pub struct ArrangementInput {
     pub(crate) kit_drop: Option<KitDrop>,
     pub midi_drop: Option<(crate::midi_drop::MidiDrop, Option<TrackId>, f64)>,
     pub audio_drop: Option<(AudioDrop, TrackId, f64)>,
+    pub sample_peek: Option<TrackId>,
 }
 
 pub(crate) struct ConsolidationSelection {
@@ -228,6 +234,13 @@ pub(crate) struct ConsolidationSelection {
 impl Arrangement {
     pub(crate) fn cancel_automation_gestures(&mut self) {
         self.lanes.cancel();
+    }
+
+    pub(crate) fn clip_sample_devices_track(&self, ctx: &egui::Context) -> Option<TrackId> {
+        let source = egui::DragAndDrop::payload::<ClipSample>(ctx)?;
+        self.drag
+            .filter(|drag| drag.id == source.clip && drag.stamp == source.stamp)?
+            .device_track
     }
 
     pub fn select(&mut self, track: TrackId) {
@@ -932,7 +945,11 @@ impl Arrangement {
         self.observe_playback(playing);
         self.sync_selection(session, song);
         if self.drag.is_some_and(|drag| drag.stamp != session.stamp())
-            || ui.input(|input| input.key_pressed(egui::Key::Escape))
+            || ui.input(|input| {
+                input.key_pressed(egui::Key::Escape)
+                    || !input.pointer.primary_down()
+                        && !input.pointer.button_released(egui::PointerButton::Primary)
+            })
         {
             self.drag = None;
         }
@@ -1164,6 +1181,12 @@ impl Arrangement {
         }
 
         let body = ui.available_rect_before_wrap();
+        if !ui.rect_contains_pointer(body)
+            && egui::DragAndDrop::has_payload_of_type::<ClipSample>(ui.ctx())
+            && let Some(drag) = &mut self.drag
+        {
+            drag.sample_only = true;
+        }
         ui.painter().rect_filled(body, 0.0, themed(CANVAS));
         let (body_header, body_canvas) = columns.split(body);
         grid.lines(
@@ -1443,6 +1466,67 @@ impl Arrangement {
                 }
             },
         );
+        let sample_target = egui::DragAndDrop::payload::<ClipSample>(ui.ctx())
+            .filter(|source| ui.is_enabled() && source.stamp == session.stamp())
+            .and_then(|_| {
+                let pointer = ui.input(|input| input.pointer.latest_pos())?;
+                if !ui.rect_contains_pointer(scroll.inner_rect) {
+                    return None;
+                }
+                let row = rows.index_at(pointer.y - scroll.inner);
+                let track = &song.tracks[*outline.rows.get(row)?];
+                let target = clip_sample_target(session, track.id);
+                if target.is_none()
+                    && session.document().manifest()["tracks"][session.track_index(track.id)?]["instrument"]["kind"]
+                        != 12
+                {
+                    return None;
+                }
+                let top = scroll.inner + rows.top(row);
+                let rect = Rect::from_x_y_ranges(
+                    scroll.inner_rect.x_range(),
+                    top..=top + rows.clip_height(row),
+                )
+                .intersect(scroll.inner_rect);
+                rect.contains(pointer).then_some((rect, track.id, target))
+            });
+        if let Some((rect, track, target)) = sample_target {
+            if target.is_some() {
+                ui.painter().rect_stroke(
+                    rect,
+                    2.,
+                    Stroke::new(1.5, themed(AMBER)),
+                    StrokeKind::Inside,
+                );
+            }
+            if let Some(target) = target
+                && let Some(source) = ClipSample::take(ui, rect)
+            {
+                ClipSampleDrop { source, target }.enqueue(ui.ctx());
+                result.sample_peek = Some(track);
+            } else if ui.input(|input| input.pointer.primary_down()) {
+                let now = ui.input(|input| input.time);
+                let (hovered, since) = self.sample_hover.get_or_insert((track, Some(now)));
+                if *hovered != track {
+                    (*hovered, *since) = (track, Some(now));
+                }
+                if let Some(start) = *since {
+                    let remaining = 0.5 - (now - start);
+                    if remaining <= 0.0 {
+                        result.sample_peek = Some(track);
+                        *since = None;
+                        if let Some(drag) = &mut self.drag {
+                            drag.sample_only = true;
+                            drag.device_track = Some(track);
+                        }
+                    } else {
+                        ui.ctx().request_repaint_after_secs(remaining as f32);
+                    }
+                }
+            }
+        } else {
+            self.sample_hover = None;
+        }
         self.finish_header_drag(
             ui,
             song,
@@ -2179,6 +2263,7 @@ impl Arrangement {
         });
         let shaping = adsr_edit.as_ref().is_some_and(|edit| edit.owns_pointer);
         let partner = selected_partners.contains(&id);
+        let device_track = self.selection.map(|selection| selection.track);
         let selecting =
             response.clicked() || response.secondary_clicked() || response.drag_started();
         if selecting && let Some(pointer) = response.interact_pointer_pos() {
@@ -2475,12 +2560,19 @@ impl Arrangement {
             && let Some(cursor) = ui.input(|input| input.pointer.press_origin())
         {
             self.collect_drag_edges(session, song);
+            let stamp = session.stamp();
+            let edge = edge_at(cursor.x);
             self.drag = Some(ClipDrag {
                 id,
-                stamp: session.stamp(),
-                edge: edge_at(cursor.x),
+                stamp,
+                edge,
                 anchor_beat: scale.beat(cursor.x),
+                sample_only: false,
+                device_track,
             });
+            if edge.is_none() && matches!(clip.content, ClipContent::Audio { .. }) {
+                egui::DragAndDrop::set_payload(ui.ctx(), ClipSample { stamp, clip: id });
+            }
         }
         if let Some(drag) = self.drag.filter(|drag| drag.id == id)
             && let Some(pointer) = ui.input(|input| input.pointer.latest_pos())
@@ -2498,7 +2590,20 @@ impl Arrangement {
             );
             let source_row = outline.position(track);
             let rows_top = lane.top() - rows.top(source_row);
-            let row_offset = rows.index_at(pointer.y - rows_top) as isize - source_row as isize;
+            let target_row = rows.index_at(pointer.y - rows_top);
+            let row_offset = target_row as isize - source_row as isize;
+            let mut sample_handoff = false;
+            if drag.edge.is_none() && matches!(clip.content, ClipContent::Audio { .. }) {
+                let outside = !ui.rect_contains_pointer(ui.clip_rect());
+                if outside && let Some(drag) = &mut self.drag {
+                    drag.sample_only = true;
+                }
+                sample_handoff = outside
+                    || drag.sample_only
+                    || outline.rows.get(target_row).is_some_and(|&index| {
+                        clip_sample_target(session, song.tracks[index].id).is_some()
+                    });
+            }
             let preview = |row: usize, start: f64, end: f64| {
                 let left = scale.x(start);
                 let right = scale.x(end).max(left + 1.0);
@@ -2550,7 +2655,8 @@ impl Arrangement {
                     });
                     edits.extend(trim.commands);
                 }
-            } else if lane.x_range().contains(pointer.x)
+            } else if !sample_handoff
+                && lane.x_range().contains(pointer.x)
                 && ui.clip_rect().contains(pointer)
                 && (row_offset != 0 || (target - clip.start).abs() > 1e-9)
                 && let Some(moved) =
@@ -2574,7 +2680,7 @@ impl Arrangement {
             }
             if response.drag_stopped() {
                 self.drag = None;
-                if linked {
+                if linked && !sample_handoff {
                     self.clipboard_error = (edits.is_empty()
                         && (row_offset != 0 || (target - original_beat).abs() > 1e-9))
                         .then_some("The linked clips cannot all be edited at this position.");
@@ -2803,6 +2909,28 @@ struct ClipDrag {
     stamp: Stamp,
     edge: Option<TrimEdge>,
     anchor_beat: f64,
+    sample_only: bool,
+    device_track: Option<TrackId>,
+}
+
+fn clip_sample_target(session: &ProjectSession, track: TrackId) -> Option<PreparedSampleTarget> {
+    let row = &session.document().manifest()["tracks"][session.track_index(track)?];
+    let node = &row["instrument"];
+    if row["type"] != 1 || node["pluginId"].as_str().is_some_and(|id| !id.is_empty()) {
+        return None;
+    }
+    let kind = match node["kind"].as_i64()? {
+        1 => SampleInstrumentKind::Sampler,
+        10 => SampleInstrumentKind::Grain,
+        3 | 4 => {
+            return Some(PreparedSampleTarget::RackInsert {
+                rack: session.device_id(track, DeviceKind::Instrument, 0)?,
+                drum_pad: None,
+            });
+        }
+        _ => return None,
+    };
+    Some(PreparedSampleTarget::Instrument { track, kind })
 }
 
 struct DragPreview<'a> {
@@ -3906,3 +4034,6 @@ mod timeline_input_tests;
 
 #[cfg(test)]
 mod automation_jump_tests;
+
+#[cfg(test)]
+mod clip_sample_tests;
