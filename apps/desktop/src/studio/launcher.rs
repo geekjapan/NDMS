@@ -690,20 +690,26 @@ impl SessionGrid {
                         Label::new(theme::strong(
                             controls.track_menu.language.text("Scene"),
                             13.0,
-                        )),
+                        ))
+                        .truncate(),
                     );
                     for &track in tracks {
-                        ui.push_id(track.id, |ui| {
-                            controls.track_header(self, ui, track, track_width, true);
+                        lane_cell(ui, track_width, |ui| {
+                            ui.push_id(track.id, |ui| {
+                                controls.track_header(self, ui, track, track_width, true);
+                            });
                         });
                     }
                 });
                 if tracks.iter().any(|track| track.kind == TrackKind::Audio) {
                     ui.horizontal(|ui| {
                         lane_cell(ui, SCENE_WIDTH, |ui| {
-                            ui.label(theme::secondary(
-                                controls.track_menu.language.text("Input monitoring"),
-                            ));
+                            ui.add(
+                                Label::new(theme::secondary(
+                                    controls.track_menu.language.text("Input monitoring"),
+                                ))
+                                .truncate(),
+                            );
                         });
                         for &track in tracks {
                             lane_cell(ui, track_width, |ui| {
@@ -730,10 +736,14 @@ impl SessionGrid {
                         for scene in rows {
                             ui.push_id(scene, |ui| {
                                 ui.horizontal(|ui| {
-                                    controls.scene(self, ui, scene);
+                                    lane_cell(ui, SCENE_WIDTH, |ui| {
+                                        controls.scene(self, ui, scene);
+                                    });
                                     for &track in tracks {
-                                        ui.push_id(track.id, |ui| {
-                                            controls.slot(self, ui, track, scene, track_width);
+                                        lane_cell(ui, track_width, |ui| {
+                                            ui.push_id(track.id, |ui| {
+                                                controls.slot(self, ui, track, scene, track_width);
+                                            });
                                         });
                                     }
                                 });
@@ -864,9 +874,12 @@ impl SessionGrid {
                                 let Some(track) = row.checked_sub(1).map(|index| tracks[index])
                                 else {
                                     if monitor_room > 0.0 {
-                                        ui.label(theme::secondary(
-                                            language.text("Input monitoring"),
-                                        ));
+                                        ui.add(
+                                            Label::new(theme::secondary(
+                                                language.text("Input monitoring"),
+                                            ))
+                                            .truncate(),
+                                        );
                                     }
                                     return;
                                 };
@@ -925,10 +938,13 @@ impl SessionGrid {
                             controls.track_header(self, ui, track, width, false);
                         });
                     } else {
-                        ui.label(theme::strong(
-                            controls.track_menu.language.text("Scene"),
-                            13.0,
-                        ));
+                        ui.add(
+                            Label::new(theme::strong(
+                                controls.track_menu.language.text("Scene"),
+                                13.0,
+                            ))
+                            .truncate(),
+                        );
                     }
                 });
             }
@@ -1425,6 +1441,8 @@ impl GridControls<'_> {
         let header = ui.push_id(revision, |ui| {
             ui.scope(|ui| {
                 ui.spacing_mut().item_spacing.x = EDIT_GAP;
+                ui.spacing_mut().button_padding.x = 4.0;
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                 let width = if with_stop {
                     width - 49.0 - self.cue_room()
                 } else {
@@ -1624,14 +1642,14 @@ fn scroll_to_row(ui: &Ui, row: usize, first: usize) {
 }
 
 fn lane_cell(ui: &mut Ui, width: f32, contents: impl FnOnce(&mut Ui)) {
-    ui.allocate_ui_with_layout(
-        egui::vec2(width, ROW_HEIGHT),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            ui.set_min_size(egui::vec2(width, ROW_HEIGHT));
-            contents(ui);
-        },
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, ROW_HEIGHT), egui::Sense::hover());
+    let mut cell = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
+    cell.set_clip_rect(rect.intersect(ui.clip_rect()));
+    contents(&mut cell);
 }
 
 fn ancestors(session: &ProjectSession, tracks: &[Value], child: usize) -> Vec<TrackId> {
@@ -1935,20 +1953,13 @@ fn show_track(
             track.edit_link,
             28.0,
         ));
-    } else if track.kind.editable() {
-        header_width -= 26.0;
-        links.arm_button(
-            ui,
-            stamp,
-            track.id,
-            &format!("Arm {}", track.name),
-            28.0,
-            &mut input.commands,
-        );
     }
-    if links.linked(track.id) {
+    if track.kind.editable() {
+        header_width -= 26.0;
+    }
+    let linked = links.linked(track.id);
+    if linked {
         header_width -= 18.0;
-        group_link::linked_mark(ui, &track.name);
     }
     let header = ui
         .add_sized(
@@ -1973,6 +1984,23 @@ fn show_track(
         ui.separator();
         track_menu.button(ui, Some(track.id), &mut input.add_track);
     });
+    if linked {
+        ui.allocate_ui_with_layout(
+            egui::vec2(14.0, 28.0),
+            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+            |ui| group_link::linked_mark(ui, &track.name),
+        );
+    }
+    if track.kind.editable() {
+        links.arm_button(
+            ui,
+            stamp,
+            track.id,
+            &format!("Arm {}", track.name),
+            28.0,
+            &mut input.commands,
+        );
+    }
 }
 
 fn show_stop(
@@ -1984,7 +2012,7 @@ fn show_stop(
 ) {
     let stop = ui
         .add_enabled_ui(enabled, |ui| {
-            ui.add_sized([45.0, 28.0], Button::new(language.text("Stop")))
+            ui.add_sized([45.0, 28.0], Button::new(language.text("Stop")).truncate())
         })
         .inner
         .on_hover_text(format!("Queue a stop on {}", track.name));

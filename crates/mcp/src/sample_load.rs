@@ -195,6 +195,7 @@ impl SampleLoadRequest {
 /// Sealed work for the exact request whose sample the owner approved.
 pub struct SampleLoadWork {
     work: PreparedSampleAssignment,
+    detected_root: Option<u8>,
     request: HostRequest,
 }
 
@@ -210,12 +211,14 @@ pub struct PreparedSampleLoad {
 #[derive(Clone)]
 struct SampleBacking {
     path: PathBuf,
+    detected_root: Option<u8>,
     audio: Weak<Audio>,
 }
 
 impl SampleBacking {
-    fn from_asset(asset: &PreparedAudio) -> Self {
+    fn from_asset(asset: &PreparedAudio, detected_root: Option<u8>) -> Self {
         Self {
+            detected_root,
             path: asset.path().to_path_buf(),
             audio: Arc::downgrade(asset.audio()),
         }
@@ -265,8 +268,9 @@ impl HostRequest {
             return Err(HostRequestError::Disconnected);
         }
         let target = action.target(session, beat);
+        let detected_root = detected_root.filter(|&note| note < 128);
         let root = detected_root
-            .filter(|note| *note < 128 && action.detect_root)
+            .filter(|_| action.detect_root)
             .unwrap_or(action.root);
         let work = target.and_then(|target| {
             session
@@ -276,6 +280,7 @@ impl HostRequest {
         match work {
             Ok(work) => Ok(SampleLoadWork {
                 work,
+                detected_root,
                 request: self,
             }),
             Err(error) => {
@@ -319,7 +324,7 @@ impl SampleLoadWork {
             return Err(HostRequestError::Disconnected);
         }
         let request = self.request;
-        let backing = SampleBacking::from_asset(&asset);
+        let backing = SampleBacking::from_asset(&asset, self.detected_root);
         let work = self.work.prepare(asset).and_then(|(preview, track)| {
             let summary = if matches!(request.action(), HostAction::SampleLoad(action)
                 if matches!(action.destination, SampleDestination::MosaicZone { .. }))
@@ -543,12 +548,18 @@ pub(crate) fn info(
     )
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SharedSample<'a> {
+    pub(crate) asset: &'a PreparedAudio,
+    pub(crate) detected_root: Option<u8>,
+}
+
 pub(crate) fn approved_sample<'a>(
     session: &'a ProjectSession,
     published: &crate::host_request::HostPublications,
     track: TrackId,
     kind: SampleInstrumentKind,
-) -> Option<(&'a PreparedAudio, PreparedSampleInfo)> {
+) -> Option<(SharedSample<'a>, PreparedSampleInfo)> {
     if !published.sample_info || published.sample_generation != Some(session.stamp().generation) {
         return None;
     }
@@ -560,17 +571,24 @@ pub(crate) fn approved_sample<'a>(
     let reference = document.manifest()["tracks"][index]["instrument"]["sampler"]["sample"]
         .as_str()
         .map(Path::new)?;
-    let approved_name = grants.iter().find_map(|grant| {
+    let (approved_name, detected_root) = grants.iter().find_map(|grant| {
         (grant.kind == kind
             && grant.instrument == instrument
             && grant.backing.matches(document, reference))
         .then(|| published.sample_loads.get(&grant.reference))
         .flatten()
+        .map(|name| (name, grant.backing.detected_root))
     })?;
     let asset = document.prepared_audio(reference)?;
     asset.check_backing().ok()?;
     let sample = session.sample_instrument_info(track, kind).ok()??;
-    (&sample.name == approved_name).then_some((asset, sample))
+    (&sample.name == approved_name).then_some((
+        SharedSample {
+            asset,
+            detected_root,
+        },
+        sample,
+    ))
 }
 
 #[cfg(test)]

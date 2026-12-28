@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from check_distribution import main
-from inventory import sha256
+from inventory import collect_notices, sha256
 from native import text as native_text
 from package import MANIFEST, TARGETS, file_inventory, file_names, layout, stage_package
 
@@ -36,7 +36,9 @@ class DistributionTest(unittest.TestCase):
                      "packaging/linux/io.github.geekjapan.ndms.desktop", "packaging/linux/ndms.png",
                      "crates/clip/vendor/README.md", "crates/clip/vendor/signalsmith-linear/LICENSE.txt",
                      "crates/clip/vendor/signalsmith-stretch/LICENSE.txt", "crates/mcp/resources/skills/NOTICE.md",
-                     "crates/mcp/resources/skills/CC-BY-4.0.txt"):
+                     "crates/mcp/resources/skills/CC-BY-4.0.txt", "apps/desktop/fonts/OFL.txt",
+                     "apps/desktop/fonts/Geist-Regular.ttf", "apps/desktop/fonts/GeistMono-Regular.ttf",
+                     "apps/desktop/fonts/GeistMono-SemiBold.ttf", "apps/desktop/fonts/Geist-Medium.ttf"):
             self.write(name, name.encode())
         self.write("packaging/cargo-notices/index.json", b"[]")
         self.write("crates/mcp/src/tools/skills/catalog.rs", b'[skill!("genre/example"), skill!("genre/missing")]')
@@ -79,6 +81,8 @@ class DistributionTest(unittest.TestCase):
         for name in file_names(self.kind):
             (binaries / name).write_bytes(b"synthetic executable")
         (binaries / "ndms-desktop").write_bytes(
+            b'apps/desktop/fonts/Geist-Medium.ttf | '
+            b'apps/desktop/fonts/Geist-Regular.ttf | apps/desktop/fonts/GeistMono-Regular.ttf | '
             b'synthetic executable | Bundled font fixture | Bundled documentation fixture.\n | {"fixture":true}'
         )
         stage_package(self.target, binaries, self.stage)
@@ -109,7 +113,13 @@ class DistributionTest(unittest.TestCase):
         self.assertEqual(report["status"], "UNRESOLVED")
         self.assertEqual(report["manifest_sha256"], sha256(self.manifest))
         self.assertEqual(report["verified"]["cargo_dependencies"], 2)
-        self.assertEqual(report["verified"]["font_assets_in_desktop"], ["fonts 1.0.0: fonts/test.ttf"])
+        self.assertEqual(report["verified"]["font_assets_in_desktop"], [
+            "apps/desktop/fonts/Geist-Medium.ttf",
+            "apps/desktop/fonts/Geist-Regular.ttf", "apps/desktop/fonts/GeistMono-Regular.ttf",
+            "fonts 1.0.0: fonts/test.ttf",
+        ])
+        self.assertEqual(report["unresolved"]["font_candidates_absent_from_desktop"],
+                         ["apps/desktop/fonts/GeistMono-SemiBold.ttf"])
         self.assertEqual(report["verified"]["bundled_skill_assets_in_desktop"], 2)
         self.assertEqual(report["verified"]["local_update_target"], {
             "namespace": "io.github.geekjapan.ndms", "target": self.target,
@@ -117,6 +127,27 @@ class DistributionTest(unittest.TestCase):
         self.assertEqual(report["unresolved"]["cargo_notices_missing"], ["missing 1.0.0"])
         self.assertEqual(report["unresolved"]["bundled_skill_assets_absent_from_desktop"], ["genre/missing.md"])
         self.assertIn("published_update_destination", report["unresolved"]["distribution_evidence_missing"])
+
+    def test_legacy_checkout_does_not_need_new_fonts_but_current_inventory_cannot_drop_them(self):
+        document = json.loads(self.manifest.read_bytes())
+        for name in ("bundled_desktop_fonts", "bundled_font_notices"):
+            del document[name]
+        self.manifest.write_text(json.dumps(document))
+        self.assertEqual(self.check()[0], 1)
+
+        (self.repo / "apps/desktop/fonts").rename(self.root / "held-fonts")
+        subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "user.name=Fixture",
+                        "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgSign=false",
+                        "commit", "-qam", "Legacy checkout"], cwd=self.repo, check=True)
+        self.stage = self.root / "legacy" / "NDMS.AppDir"
+        _, self.resources = layout(self.stage, self.kind)
+        self.manifest = self.resources / MANIFEST
+        with patch("package.collect_notices", side_effect=lambda repo, out:
+                   collect_notices(repo, out, include_desktop_fonts=False)):
+            stage_package(self.target, self.root / "binaries", self.stage)
+        code, stdout, stderr = self.check()
+        self.assertEqual((code, stderr), (2, ""))
+        self.assertEqual(json.loads(stdout)["verified"]["font_assets_in_desktop"], ["fonts 1.0.0: fonts/test.ttf"])
 
     def build_source_stage(self):
         import os

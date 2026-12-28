@@ -507,6 +507,23 @@ impl Renderer {
         Self::prepare_with_hosted_and_frozen(doc, rate, inserts, custom, policy, [])
     }
 
+    /// Build a live graph while approved rack children are still loading.
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    pub fn prepare_with_loading_hosted_sources(
+        doc: &ProjectDocument,
+        rate: u32,
+        inserts: Vec<PreparedHostedInsert>,
+        custom: &CustomPrograms,
+        policy: StreamingPolicy,
+    ) -> Result<Self, RenderError> {
+        let mut hosted = HostedInserts::bind(doc, f64::from(rate), inserts)?;
+        hosted.allow_unavailable_rack_children = true;
+        Self::prepare_hosted(doc, rate, hosted, custom, policy, [])
+    }
+
     /// Frozen tracks already contain their inserts. Supply live bindings only for the other tracks.
     #[cfg(any(
         unix,

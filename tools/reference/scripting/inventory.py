@@ -100,14 +100,19 @@ def ndms_api(root):
             "crate::sample_info::import::OPERATIONS",
             "let edits: Vec<_> = EDIT_OPERATIONS .iter() .filter(|(name, _)| available(name)) .chain(local_kits) "
             ".chain(local_run.then_some(&crate::mosaic::LOAD_OPERATION)) .chain(imports) "
-            ".chain(plugin_edits.iter().copied()) .collect()",
+            ".chain(plugin_edits.iter().copied()) .chain(user_preset_edits.then_some(&crate::factory_presets::APPLY_USER)) .collect()",
+            "let user_preset_edits = if tool_id.is_none() && state.borrow().local_run { "
+            "let presets = live_snapshot .as_mut() .and_then(ndms_mcp::LiveReadSnapshot::take_user_preset_edits); "
+            "let available = presets.is_some(); state.borrow_mut().user_presets = presets; available } else { false };",
             "let plugin_edits: Vec<_> = crate::plugin_edits::OPERATIONS .iter() .filter(|(name, _)| { "
             "local_run && tool_id.is_none() && state.borrow().plugin_catalog.enables(name) }) .collect()",
             'midi_output_edit || !matches!(name, "set_external_midi" | "rebind_midi_output_role")',
-            "!available(&name) || (crate::plugin_edits::OPERATIONS .iter() .any(|(operation, _)| *operation == name) "
+            "!available(&name) || (!user_preset_edits && name == crate::factory_presets::APPLY_USER.0) "
+            "|| (crate::plugin_edits::OPERATIONS .iter() .any(|(operation, _)| *operation == name) "
             "&& !plugin_edits.iter().any(|(operation, _)| *operation == name)) "
             "|| (!local_run && name == crate::mosaic::LOAD_OPERATION.0)",
             "let catalog = state.borrow().user_tools.tools.clone()",
+            'commands.set( "callUserTool",', "user_tools::invoke(ctx, &state, name, value, check_number)",
             "serialize(&(edits, reads, DESTROY_OPERATIONS, user_operations))", "ctx.json_parse(operations)?",
             "crate::theme::READ_OPERATIONS", '"list_themes" => theme_list_available',
             '"get_theme" => theme_file_available')
@@ -167,7 +172,9 @@ def ndms_api(root):
     require(" ".join(mosaic.split()), 'const LOAD_OPERATION: (&str, &[&str]) = ( "load_mosaic_preset", '
             '&["name", "trackId", "folder", "chain"], );')
     plugins = rust_entries((source / "plugin_edits.rs").read_text(encoding="utf-8"), "OPERATIONS")
-    edits = unique([*changes, *destroys, *kits, *imports, *plugins, "load_mosaic_preset"])
+    presets = (source / "factory_presets.rs").read_text(encoding="utf-8")
+    require(" ".join(presets.split()), 'const APPLY_USER: (&str, &[&str]) = ("apply_user_preset", &["path", "targetTrackId"]);')
+    edits = unique([*changes, *destroys, *kits, *imports, *plugins, "load_mosaic_preset", "apply_user_preset"])
     direct = list(DIRECT.finditer(prelude))
     registrations = unique([*(match[1] for match in direct), *computed])
     if edits & (reads | registrations):
@@ -207,9 +214,14 @@ def ndms_api(root):
         entries[name]["requires"] = f"reviewed {target} shared for one local run"
     for name in imports:
         entries[name].update(source="crates/scripts/src/sample_info/import.rs", requires="sample approved for one local run")
+    entries["apply_user_preset"].update(source="crates/scripts/src/factory_presets.rs",
+                                        requires="local run with explicit script permission to apply owner-shared presets")
     for name in plugins:
         entries[name].update(source="crates/scripts/src/plugin_edits.rs",
                              requires="local run with project edit permission for the owner-shared plugin catalog")
+    if "add_plugin_param_automation" in plugins:
+        entries["add_plugin_param_automation"].update(
+            requires="local run with explicit script permission for hosted effect parameter automation")
     for name in kits:
         entries[name].update(source="crates/scripts/src/factory_kits.rs", requires="local run with factory kits")
     for name in samples:
@@ -259,7 +271,7 @@ def main():
         },
         "dynamic_user_tools_in_javascript": {
             "nota": "Approval-dependent registrations from _users.Tools",
-            "ndms": "unsupported",
+            "ndms": "Granted user tools from the worker catalog, registered for this run",
             "runtime": "NOT RUN",
         },
     })

@@ -36,9 +36,8 @@ impl Playback {
             unix,
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         ))]
-        if self.snapshot.is_some_and(|snapshot| {
-            snapshot.hosted_unavailable != 0 || snapshot.closed || snapshot.faulted
-        }) {
+        // A different insert can still be loading or have failed into bypass.
+        if !self.installed_hosted_workers_ready(session) {
             return Vec::new();
         }
         #[cfg(any(
@@ -493,6 +492,11 @@ mod tests {
         for installed in [false, true] {
             let mut app = Desktop::empty(None, Vec::new());
             app.workspace = Some(Workspace::new(document.clone(), &ctx, false));
+            app.dispatch(
+                Action::Recording(crate::record::RecordingAction::Toggle),
+                &ctx,
+            );
+            assert!(app.tempo_recording.transport_armed);
             let workspace = app.workspace.as_ref().unwrap();
             let session = &workspace.session;
             let stamp = session.stamp();
@@ -564,6 +568,7 @@ mod tests {
             assert_eq!(session.document().manifest(), document.manifest());
             assert!(!app.playback.hosted_plan(session).unwrap().is_active());
             assert!(!app.playback.playing);
+            assert!(!app.tempo_recording.write_armed());
             assert!(app.playback.output.is_none());
             assert!(app.playback.pending.is_none());
             assert!(app.playback.route == route);

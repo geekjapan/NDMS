@@ -4,6 +4,7 @@
 
 use std::{
     collections::BTreeMap,
+    sync::LazyLock,
     time::{Duration, Instant},
 };
 
@@ -11,7 +12,7 @@ use eframe::egui::Color32;
 use ndms_effects::ParameterInfo;
 use ndms_remote::{
     ClipContent, ClipPreview, ControlBinding, ControlDevice, ControlKnob, ControlPage,
-    DisplayDevice, DisplayReadback, RemoteHub, TrackControls,
+    DisplayDevice, DisplayProfile, DisplayReadback, RemoteHub, TrackControls,
 };
 use ndms_session::{DeviceId, DeviceKind, ProjectSession, SessionTakeKind, Stamp, TrackId};
 use serde_json::{Value, json};
@@ -809,6 +810,70 @@ fn pages(knobs: Vec<ControlKnob>) -> Vec<ControlPage> {
     result
 }
 
+fn authored_controls(
+    kind: DisplayDevice,
+    knobs: Vec<ControlKnob>,
+) -> (Vec<ControlPage>, DisplayProfile) {
+    static PAGES: LazyLock<Value> = LazyLock::new(|| {
+        serde_json::from_str(include_str!("device_pages.json")).expect("bundled controller pages")
+    });
+    let key = match kind {
+        DisplayDevice::Audio(slug) => format!(
+            "builtin:fx:{}",
+            match slug {
+                "eq" => "eq-8",
+                "dynamic-eq" => "dynamic-eq-8",
+                "eq3" => "eq-3",
+                "amp" => "valve",
+                "auto-pan" => "orbit",
+                "auto-gain" => "level",
+                _ => slug,
+            }
+        ),
+        DisplayDevice::Color { .. } => "builtin:fx:color".into(),
+        DisplayDevice::Instrument(slug) => format!("builtin:inst:{slug}"),
+        DisplayDevice::Midi(slug) => format!(
+            "builtin:midi:{}",
+            match slug {
+                "arpeggiator" => "arp",
+                "note-length" => "length",
+                _ => slug,
+            }
+        ),
+    };
+    let authored = array(&PAGES["types"][key]);
+    let mut used = vec![false; knobs.len()];
+    let mut result: Vec<_> = authored
+        .iter()
+        .map(|page| ControlPage {
+            name: page["name"].as_str().unwrap_or_default().into(),
+            knobs: array(&page["params"])
+                .iter()
+                .take(8)
+                .filter_map(|name| {
+                    let name = name.as_str()?;
+                    let index = knobs
+                        .iter()
+                        .position(|knob| knob.name.eq_ignore_ascii_case(name))?;
+                    used[index] = true;
+                    Some(knobs[index].clone())
+                })
+                .collect(),
+        })
+        .collect();
+    let profile = DisplayProfile {
+        kind,
+        authored_pages: result.len(),
+    };
+    let remaining = knobs
+        .into_iter()
+        .zip(used)
+        .filter_map(|(knob, used)| (!used).then_some(knob))
+        .collect();
+    result.extend(pages(remaining));
+    (result, profile)
+}
+
 fn rack(session: &ProjectSession, id: DeviceId, name: String) -> Option<ControlDevice> {
     let state = session.rack_state(id).ok()?;
     let knobs = state
@@ -912,7 +977,7 @@ fn measured_tail(scope: &[f32]) -> Option<[Option<u8>; 64]> {
 
 fn device_controls(
     session: &ProjectSession,
-) -> (Vec<TrackControls>, BTreeMap<DeviceId, DisplayDevice>) {
+) -> (Vec<TrackControls>, BTreeMap<DeviceId, DisplayProfile>) {
     let mut displays = BTreeMap::new();
     let tracks = array(&session.document().manifest()["tracks"])
         .iter()
@@ -966,14 +1031,15 @@ fn device_controls(
                         ))
                     })
                     .collect();
-                displays.insert(id, DisplayDevice::Midi(kind.slug()));
+                let (pages, profile) = authored_controls(DisplayDevice::Midi(kind.slug()), knobs);
+                displays.insert(id, profile);
                 let name = effect["name"]
                     .as_str()
                     .filter(|name| !name.trim().is_empty())
                     .unwrap_or(kind.slug());
                 devices.push(ControlDevice {
                     name: name.chars().take(80).collect(),
-                    pages: pages(knobs),
+                    pages,
                 });
             }
             let instrument = &row["instrument"];
@@ -1017,10 +1083,12 @@ fn device_controls(
                             xy = Some(("Nota Flux".into(), [x, y]));
                         }
                     }
-                    displays.insert(id, DisplayDevice::Instrument(registration.slug));
+                    let (pages, profile) =
+                        authored_controls(DisplayDevice::Instrument(registration.slug), knobs);
+                    displays.insert(id, profile);
                     devices.push(ControlDevice {
                         name: registration.slug.into(),
-                        pages: pages(knobs),
+                        pages,
                     });
                 }
             }
@@ -1084,13 +1152,29 @@ fn device_controls(
                     }
                 }
                 if !knobs.is_empty() {
-                    if let Some(kind) = ndms_effects::builtin_id(kind) {
-                        displays.insert(id, DisplayDevice::Audio(kind));
-                    }
-                    devices.push(ControlDevice {
-                        name,
-                        pages: pages(knobs),
-                    });
+                    let pages = if let Some(slug) = ndms_effects::builtin_id(kind) {
+                        let display = if slug == "color" {
+                            let pre_enabled = metadata
+                                .iter()
+                                .enumerate()
+                                .find(|(_, info)| info.name == "Pre enabled")
+                                .is_some_and(|(parameter, info)| {
+                                    effect["params"][parameter]
+                                        .as_f64()
+                                        .unwrap_or(f64::from(info.default))
+                                        >= 0.5
+                                });
+                            DisplayDevice::Color { pre_enabled }
+                        } else {
+                            DisplayDevice::Audio(slug)
+                        };
+                        let (pages, profile) = authored_controls(display, knobs);
+                        displays.insert(id, profile);
+                        pages
+                    } else {
+                        pages(knobs)
+                    };
+                    devices.push(ControlDevice { name, pages });
                 }
             }
             Some(TrackControls { track, devices, xy })
@@ -1256,8 +1340,8 @@ mod tests {
         let id = session.device_id(track, DeviceKind::Audio, 0).unwrap();
         let (grids, displays) = device_controls(&session);
         assert_eq!(
-            displays.get(&id),
-            Some(&DisplayDevice::Audio("auto-filter"))
+            displays.get(&id).map(|profile| profile.kind),
+            Some(DisplayDevice::Audio("auto-filter"))
         );
         let grid = grids.iter().find(|grid| grid.track == track).unwrap();
         let (name, xy) = grid.xy.as_ref().unwrap();
@@ -1339,6 +1423,338 @@ mod tests {
             assert_eq!(packet["light"], light_id);
             assert_eq!(packet["th"][light_id]["dark"], false);
             assert_eq!(packet["th"][light_id]["c"]["BgApp"], light_bg);
+        }
+    }
+
+    fn f0808_audio(kind: u32, edits: &[(&str, f64)]) -> ProjectSession {
+        let params: Vec<_> = ndms_effects::builtin_parameters(kind)
+            .unwrap()
+            .iter()
+            .map(|info| {
+                edits
+                    .iter()
+                    .find(|(name, _)| *name == info.name)
+                    .map_or(f64::from(info.default), |entry| entry.1)
+            })
+            .collect();
+        ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({"formatVersion": 39, "tracks": [
+                    {"type": 1, "devices": [{"builtinKind": kind, "params": params}]}
+                ]}))
+                .unwrap(),
+        )
+    }
+
+    fn f0808_display(session: &ProjectSession, page: usize) -> Vec<u8> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let hub = RemoteHub::new();
+        let track = session.track_id(0).unwrap();
+        let (tracks, displays) = device_controls(session);
+        hub.set_controls_with_displays(session.stamp(), tracks, displays);
+        let packet = hub.render_display(track, 0, page).unwrap();
+        assert_eq!(packet["pg"], page);
+        assert_eq!(packet["enc"], "rle4");
+        let image: Vec<_> = STANDARD
+            .decode(packet["f"].as_str().unwrap())
+            .unwrap()
+            .into_iter()
+            .flat_map(|run| std::iter::repeat_n(run & 15, usize::from(run >> 4) + 1))
+            .collect();
+        assert_eq!(image.len(), 128 * 48);
+        image
+    }
+
+    #[test]
+    fn f0808_authored_instrument_controls_bind_to_registered_ids() {
+        let authored: Value = serde_json::from_str(include_str!("device_pages.json")).unwrap();
+        let mut mismatches = Vec::new();
+        for registration in ndms_instruments::REGISTRATIONS {
+            let expected = array(&authored["types"][format!("builtin:inst:{}", registration.slug)]);
+            if expected.is_empty() {
+                continue;
+            }
+            let session = ProjectSession::new(
+                ProjectDocument::new()
+                    .with_manifest(json!({"formatVersion": 39, "tracks": [{
+                        "type": 1, "instrument": {"kind": registration.kind}
+                    }]}))
+                    .unwrap(),
+            );
+            let (tracks, _) = device_controls(&session);
+            let pages = &tracks[0].devices[0].pages;
+            for (i, source) in expected.iter().enumerate() {
+                let ids: Vec<_> = array(&source["params"])
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let page = &pages[i];
+                let actual: Vec<_> = page.knobs.iter().map(|knob| knob.name.as_str()).collect();
+                if actual != ids {
+                    mismatches.push((
+                        registration.slug,
+                        page.name.clone(),
+                        ids.into_iter()
+                            .filter(|id| !actual.contains(id))
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>(),
+                    ));
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+    }
+
+    #[test]
+    fn f0808_authored_forge_and_color_pages_use_real_knobs_and_config() {
+        let forge = f0808_audio(
+            17,
+            &[("S1 Drive", 1.0), ("S2 Drive", 0.8), ("S3 Drive", 0.6)],
+        );
+        let (tracks, _) = device_controls(&forge);
+        let stages = &tracks[0].devices[0].pages[1];
+        assert_eq!(stages.name, "Stages");
+        assert_eq!(
+            stages
+                .knobs
+                .iter()
+                .map(|knob| knob.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "S1 Drive", "S2 Drive", "S3 Drive", "S1 Out", "S2 Out", "S3 Out", "Env Tone"
+            ]
+        );
+        assert_eq!(f0808_display(&forge, 1)[10 * 128 + 2], 10);
+
+        let centered = f0808_audio(27, &[("Pre", 0.5), ("Post", 0.5)]);
+        let disabled = f0808_audio(27, &[("Pre", 1.0), ("Post", 0.5), ("Pre enabled", 0.0)]);
+        let enabled = f0808_audio(27, &[("Pre", 1.0), ("Post", 0.5), ("Pre enabled", 1.0)]);
+        let post = f0808_audio(27, &[("Pre", 0.5), ("Post", 1.0), ("Pre enabled", 0.0)]);
+        let (tracks, _) = device_controls(&enabled);
+        let pages = &tracks[0].devices[0].pages;
+        assert_eq!(pages[1].name, "Spectral");
+        assert_eq!(pages[1].knobs[0].name, "Pre");
+        assert!(
+            pages
+                .iter()
+                .flat_map(|page| &page.knobs)
+                .all(|knob| knob.name != "Pre enabled")
+        );
+        let unshifted = f0808_display(&disabled, 1);
+        assert_eq!(unshifted, f0808_display(&centered, 1));
+        let shifted = f0808_display(&enabled, 1);
+        assert_ne!(unshifted, shifted);
+        assert_eq!(shifted, f0808_display(&post, 1));
+        assert_eq!(f0808_display(&enabled, 0), f0808_display(&disabled, 0));
+    }
+
+    fn f0808_set_instrument(session: &mut ProjectSession, instrument: i32, name: &str, value: f64) {
+        let track = session.track_id(0).unwrap();
+        let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let index = ndms_instruments::REGISTRATIONS
+            .iter()
+            .find(|reg| reg.kind == instrument)
+            .unwrap()
+            .parameters
+            .iter()
+            .position(|parameter| parameter.id == name)
+            .unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[ndms_session::Command::SetDeviceParameter {
+                    device,
+                    index,
+                    value,
+                }],
+            )
+            .unwrap();
+    }
+
+    fn f0808_columns(dots: &[u8], x0: usize, x1: usize) -> Vec<u8> {
+        dots.chunks_exact(128)
+            .skip(9)
+            .flat_map(|row| &row[x0..x1])
+            .copied()
+            .collect()
+    }
+
+    #[test]
+    fn f0808_aurora_mod_draws_the_second_envelope_and_both_lfos() {
+        let mut session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({"formatVersion": 39, "tracks": [
+                    {"type": 1, "instrument": {"kind": 5}}
+                ]}))
+                .unwrap(),
+        );
+        let (tracks, _) = device_controls(&session);
+        assert_eq!(tracks[0].devices[0].pages[2].name, "Mod");
+        let initial = f0808_display(&session, 2);
+        f0808_set_instrument(&mut session, 5, "env2attack", 0.9);
+        let envelope = f0808_display(&session, 2);
+        assert_ne!(
+            f0808_columns(&initial, 0, 61),
+            f0808_columns(&envelope, 0, 61)
+        );
+        assert_eq!(
+            f0808_columns(&initial, 66, 128),
+            f0808_columns(&envelope, 66, 128)
+        );
+        let mut previous = envelope;
+        for parameter in ["lfo1rate", "lfo2rate"] {
+            f0808_set_instrument(&mut session, 5, parameter, 0.95);
+            let next = f0808_display(&session, 2);
+            assert_ne!(
+                f0808_columns(&previous, 66, 128),
+                f0808_columns(&next, 66, 128)
+            );
+            assert_eq!(f0808_columns(&previous, 0, 61), f0808_columns(&next, 0, 61));
+            previous = next;
+        }
+    }
+
+    #[test]
+    fn f0808_volt_filter_page_tracks_filter_two_and_filter_envelope() {
+        let mut session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({"formatVersion": 39, "tracks": [
+                    {"type": 1, "instrument": {"kind": 6}}
+                ]}))
+                .unwrap(),
+        );
+        let (tracks, _) = device_controls(&session);
+        let filter = &tracks[0].devices[0].pages[2];
+        assert_eq!(filter.name, "Filter");
+        assert_eq!(
+            filter
+                .knobs
+                .iter()
+                .map(|knob| knob.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "fattack",
+                "fdecay",
+                "fsustain",
+                "frelease",
+                "fil2freq",
+                "fil2reso",
+                "velfilter",
+                "velamp"
+            ]
+        );
+        let initial = f0808_display(&session, 2);
+        f0808_set_instrument(&mut session, 6, "fil1freq", 0.1);
+        assert_eq!(initial, f0808_display(&session, 2));
+        f0808_set_instrument(&mut session, 6, "fil2freq", 0.15);
+        let filter_two = f0808_display(&session, 2);
+        assert_ne!(
+            f0808_columns(&initial, 81, 128),
+            f0808_columns(&filter_two, 81, 128)
+        );
+        assert_eq!(
+            f0808_columns(&initial, 0, 75),
+            f0808_columns(&filter_two, 0, 75)
+        );
+        f0808_set_instrument(&mut session, 6, "fattack", 0.9);
+        let envelope = f0808_display(&session, 2);
+        assert_ne!(
+            f0808_columns(&filter_two, 0, 75),
+            f0808_columns(&envelope, 0, 75)
+        );
+        assert_eq!(
+            f0808_columns(&filter_two, 81, 128),
+            f0808_columns(&envelope, 81, 128)
+        );
+    }
+
+    #[test]
+    fn f0808_effect_previews_use_modulation_and_engine_frequency_ranges() {
+        let phaser =
+            |rate, depth| f0808_display(&f0808_audio(24, &[("Rate", rate), ("Depth", depth)]), 0);
+        assert_ne!(phaser(0.2, 0.6), phaser(0.8, 0.6));
+        assert_ne!(phaser(0.2, 0.6), phaser(0.2, 0.0));
+        let phaser = f0808_display(
+            &f0808_audio(24, &[("Center", 0.5), ("Depth", 0.0), ("Stages", 0.0)]),
+            0,
+        );
+        let trough = phaser
+            .chunks_exact(128)
+            .rfind(|row| row.contains(&13))
+            .unwrap();
+        assert!(
+            trough[57..=61].contains(&13),
+            "500 Hz on the log frequency axis"
+        );
+
+        let vocoder = |bands| {
+            f0808_display(
+                &f0808_audio(26, &[("Bands", bands), ("Low", 0.5), ("High", 0.5)]),
+                1,
+            )
+        };
+        for (setting, count) in [(0.0, 8), (1.0, 32)] {
+            let image = vocoder(setting);
+            let centers: Vec<_> = image[13 * 128..14 * 128]
+                .iter()
+                .enumerate()
+                .filter_map(|(x, &dot)| (dot == 9).then_some(x))
+                .collect();
+            assert_eq!(centers.len(), count);
+            assert!(centers.iter().all(|x| (36..=106).contains(x)));
+        }
+
+        let amp = f0808_display(&f0808_audio(6, &[("Low Cut", 0.5), ("High Cut", 0.5)]), 1);
+        let chamber = f0808_display(
+            &f0808_audio(20, &[("EQ Low Cut", 0.5), ("EQ High Cut", 0.5)]),
+            1,
+        );
+        for image in [amp, chamber] {
+            assert!(
+                image
+                    .chunks_exact(128)
+                    .skip(9)
+                    .take(22)
+                    .any(|row| row[64] == 13)
+            );
+        }
+    }
+
+    #[test]
+    fn f0808_equalizer_response_stays_visible_on_appended_control_pages() {
+        for kind in [0, 13] {
+            let on = f0808_audio(
+                kind,
+                &[
+                    ("1 Type", 2.0),
+                    ("1 Freq", 1000.0),
+                    ("1 Gain", 15.0),
+                    ("1 On", 1.0),
+                ],
+            );
+            let off = f0808_audio(
+                kind,
+                &[
+                    ("1 Type", 2.0),
+                    ("1 Freq", 1000.0),
+                    ("1 Gain", 15.0),
+                    ("1 On", 0.0),
+                ],
+            );
+            let (tracks, displays) = device_controls(&on);
+            let authored = displays.values().next().unwrap().authored_pages;
+            let page = tracks[0].devices[0]
+                .pages
+                .iter()
+                .enumerate()
+                .skip(authored)
+                .find(|(_, page)| page.knobs.iter().any(|knob| knob.name == "1 On"))
+                .map(|(index, _)| index)
+                .unwrap();
+            let main = f0808_display(&on, 0);
+            let remaining = f0808_display(&on, page);
+            assert_eq!(&main[8 * 128..], &remaining[8 * 128..]);
+            assert_ne!(&remaining[8 * 128..], &f0808_display(&off, page)[8 * 128..]);
         }
     }
 

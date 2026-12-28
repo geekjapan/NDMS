@@ -326,7 +326,7 @@ impl Desktop {
         if let Some((stamp, beat)) = self.recording.arrangement_parameter_position() {
             return (stamp == session.stamp()).then_some(beat);
         }
-        (self.tempo_recording.armed
+        (self.tempo_recording.write_armed()
             && self.playback.playing
             && !self.recording.busy()
             && self.playback.parameter_write_available(session))
@@ -697,9 +697,17 @@ impl Desktop {
     }
 
     pub(crate) fn parameter_recording_pending(&self) -> bool {
-        self.workspace
-            .as_ref()
-            .is_some_and(|workspace| self.parameter_recording.pending(workspace.session.stamp()))
+        self.tempo_recording.transport_drag_pending()
+            || self.workspace.as_ref().is_some_and(|workspace| {
+                self.parameter_recording.pending(workspace.session.stamp())
+            })
+    }
+
+    pub(crate) fn finish_transport_automation(&mut self, ctx: &Context) -> bool {
+        let finished = self.finish_parameter_recording(ctx);
+        self.tempo_recording.transport_armed = false;
+        ctx.request_repaint();
+        finished
     }
 
     pub(crate) fn finish_parameter_recording(&mut self, ctx: &Context) -> bool {
@@ -710,16 +718,29 @@ impl Desktop {
             return true;
         };
         let before = workspace.session.stamp();
-        match self
+        let tempo = self
+            .tempo_recording
+            .finish_transport_drag(&mut workspace.session, self.playback.beat);
+        let result = self
             .parameter_recording
-            .finish(&mut workspace.session, self.playback.beat)
-        {
+            .finish(&mut workspace.session, self.playback.beat);
+        if workspace.session.stamp() != before {
+            let change = if matches!(tempo, Ok(true)) {
+                crate::playback::GraphChange::Tempo
+            } else {
+                crate::playback::GraphChange::Replace
+            };
+            self.revision_changed_for_graph(ctx, change);
+        }
+        match result {
             Ok((after, simplified)) => {
-                if self.tempo_recording.armed && (self.playback.playing || after != before) {
+                if self.tempo_recording.write_armed() && (self.playback.playing || after != before)
+                {
                     self.midi_monitor.end_automation_pass();
                 }
-                if after != before {
-                    self.revision_changed(ctx);
+                if let Err(error) = tempo {
+                    self.error("Could not record tempo", error);
+                    return false;
                 }
                 if simplified {
                     self.status(AUTOMATION_POINTS_REDUCED);

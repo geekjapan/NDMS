@@ -122,6 +122,35 @@ fn ui_order(output: &FullOutput, names: &[&str]) {
 }
 
 #[test]
+fn link_button_drag_never_moves_a_group_with_a_visible_automation_picker() {
+    for side in [TrackHeadersSide::Left, TrackHeadersSide::Right] {
+        let mut ui = project(json!([
+            {"type":3, "name":"Parent", "editLink":true},
+            {"type":0, "name":"Child","groupId":0},
+            {"type":0, "name":"Other"},
+        ]));
+        ui.app.settings.current.dock_placement.track_headers = side;
+        ui.app
+            .workspace
+            .as_mut()
+            .unwrap()
+            .arrangement
+            .set_automation_mode(true);
+        let initial = ui.frame(vec![]);
+        let link = row(&initial, "Arrangement link tracks in Parent").center();
+        let after_other = pos2(link.x, row(&initial, "Other").bottom() - 10.);
+        let stamp = ui.workspace().session.stamp();
+        press(&mut ui, link);
+        let preview = ui.frame(vec![Event::PointerMoved(after_other)]);
+        assert!(guide(&preview).is_none());
+        ui.frame(vec![pointer(after_other, false)]);
+        assert_eq!(ui.workspace().session.stamp(), stamp);
+        assert_eq!(parent(manifest(&ui), "Child"), Some("Parent"));
+        assert_eq!(track(manifest(&ui), "Parent")["editLink"], true);
+    }
+}
+
+#[test]
 fn header_drag_moves_group_subtree_and_persists_hierarchy_and_routes() {
     for side in [TrackHeadersSide::Left, TrackHeadersSide::Right] {
         drag_group_subtree(side);

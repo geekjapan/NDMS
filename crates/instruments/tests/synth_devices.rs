@@ -176,6 +176,35 @@ fn keys_native() {
 }
 
 #[test]
+fn keys_pickup_symmetry_changes_a_held_voice_without_allocating_or_changing_its_tail() {
+    let (state, _) = fixture!("keys");
+    let mut baseline = prepare(16, state, 39, RATE);
+    let mut modulated = prepare(16, state, 39, RATE);
+    let mut dry = [[0.0; 2]; 256];
+    let mut wet = dry;
+    let note = on(0, 57);
+    baseline.process(&mut dry, &[note]);
+    modulated.process(&mut wet, &[note]);
+    assert_eq!(dry, wet);
+    let tail = modulated.tail_frames();
+    assert_eq!(modulated.active_voices(), Some(1));
+
+    baseline.process(&mut dry, &[]);
+    RT_OPS.with(|count| count.set(Some(0)));
+    modulated.set_automated_parameter(8, 0.0);
+    modulated.process(&mut wet, &[]);
+    assert_eq!(RT_OPS.with(|count| count.replace(None)), Some(0));
+
+    assert_eq!(modulated.tail_frames(), tail);
+    assert_eq!(modulated.active_voices(), Some(1));
+    assert!(
+        wet.iter()
+            .zip(dry)
+            .any(|(a, b)| (a[0] - b[0]).abs() > 0.001)
+    );
+}
+
+#[test]
 fn consort_native() {
     compare(
         15,

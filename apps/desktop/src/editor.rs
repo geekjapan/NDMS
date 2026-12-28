@@ -497,11 +497,12 @@ impl Editor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "The floating viewport receives editor inputs and keyboard routing"
+        reason = "The floating viewport receives editor inputs"
     )]
     pub(crate) fn detached<'a>(
         &mut self,
         ctx: &Context,
+        class: egui::ViewportClass,
         session: &ProjectSession,
         song: &Song,
         assets: &Assets,
@@ -509,111 +510,94 @@ impl Editor {
         transport: impl Into<EditorTransport<'a>>,
         devices: DetachedDevices<'_>,
         mut show_chain: impl FnMut(&mut Ui, Option<TrackId>, &mut Vec<Command>),
-        mut shortcuts: impl FnMut(&Context, &mut Self, bool),
-    ) -> Vec<Command> {
+    ) -> (Vec<Command>, Option<TrackId>) {
         if !self.floating {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let mut transport = transport.into();
         let mut open = true;
         let mut dock = false;
         let mut commands = Vec::new();
-        ctx.show_viewport_immediate(
-            egui::ViewportId::from_hash_of("detached-clip-editor"),
-            egui::ViewportBuilder::default()
-                .with_title("NDMS Clip Editor")
-                .with_inner_size([900.0, 620.0])
-                .with_min_inner_size([390.0, 330.0]),
-            |ctx, class| {
-                if class != egui::ViewportClass::Embedded
-                    && !ctx.input(|input| input.viewport().close_requested())
-                {
-                    shortcuts(ctx, self, true);
+        let mut displayed_track = None;
+        let content = |ui: &mut Ui| {
+            ui.horizontal(|ui| {
+                dock = ui.button("Dock clip editor").clicked();
+                let visible = *devices.shown;
+                let toggle = ui.add_enabled(
+                    devices.can_toggle && !dock,
+                    egui::Button::selectable(visible, devices.label),
+                );
+                toggle.widget_info(|| {
+                    WidgetInfo::selected(
+                        WidgetType::SelectableLabel,
+                        toggle.enabled(),
+                        visible,
+                        devices.label,
+                    )
+                });
+                if toggle.clicked() {
+                    *devices.shown = !visible;
+                    self.cancel_gestures();
                 }
-                let content = |ui: &mut Ui| {
-                    ui.horizontal(|ui| {
-                        dock = ui.button("Dock clip editor").clicked();
-                        let visible = *devices.shown;
-                        let toggle = ui.add_enabled(
-                            devices.can_toggle && !dock,
-                            egui::Button::selectable(visible, devices.label),
-                        );
-                        toggle.widget_info(|| {
-                            WidgetInfo::selected(
-                                WidgetType::SelectableLabel,
-                                toggle.enabled(),
-                                visible,
-                                devices.label,
-                            )
-                        });
-                        if toggle.clicked() {
-                            *devices.shown = !visible;
-                            self.cancel_gestures();
-                        }
-                    });
-                    if dock {
-                        return;
-                    }
-                    let bounds = ui.available_rect_before_wrap();
-                    let chain_height = if *devices.shown {
-                        (bounds.height().max(0.0) * 0.36).min(236.0)
-                    } else {
-                        0.0
-                    };
-                    let split = bounds.bottom() - chain_height;
-                    let clip = Rect::from_min_max(bounds.min, pos2(bounds.right(), split));
-                    let mut clip_ui =
-                        ui.new_child(egui::UiBuilder::new().id_salt("clip").max_rect(clip));
-                    clip_ui.set_clip_rect(clip.intersect(ui.clip_rect()));
-                    let (edits, track) = self.content(
-                        &mut clip_ui,
-                        session,
-                        song,
-                        assets,
-                        DetailSelection::Arrangement(selection),
-                        &mut transport,
-                    );
-                    commands.extend(edits);
-                    if chain_height > 8.0 {
-                        let chain = Rect::from_min_max(pos2(bounds.left(), split), bounds.max);
-                        ui.painter()
-                            .hline(chain.x_range(), split, Stroke::new(1.0, LINE));
-                        let mut chain_ui = ui.new_child(
-                            egui::UiBuilder::new()
-                                .id_salt("devices")
-                                .max_rect(chain.shrink(4.0)),
-                        );
-                        chain_ui.set_clip_rect(chain.intersect(ui.clip_rect()));
-                        show_chain(&mut chain_ui, track, &mut commands);
-                    }
-                    ui.advance_cursor_after_rect(bounds);
-                    self.publish_adsr_preview(ui.ctx());
-                };
-                if class == egui::ViewportClass::Embedded {
-                    egui::Window::new("Clip editor")
-                        .id(egui::Id::new("detached-clip-editor"))
-                        .open(&mut open)
-                        .default_size(vec2(900.0, 620.0))
-                        .min_width(390.0)
-                        .show(ctx, content);
-                } else if ctx.input(|input| input.viewport().close_requested()) {
-                    open = false;
-                } else {
-                    egui::CentralPanel::default().show(ctx, content);
-                    if !dock {
-                        shortcuts(ctx, self, false);
-                    }
-                }
-            },
-        );
+            });
+            if dock {
+                return;
+            }
+            let bounds = ui.available_rect_before_wrap();
+            let chain_height = if *devices.shown {
+                (bounds.height().max(0.0) * 0.36).min(236.0)
+            } else {
+                0.0
+            };
+            let split = bounds.bottom() - chain_height;
+            let clip = Rect::from_min_max(bounds.min, pos2(bounds.right(), split));
+            let mut clip_ui = ui.new_child(egui::UiBuilder::new().id_salt("clip").max_rect(clip));
+            clip_ui.set_clip_rect(clip.intersect(ui.clip_rect()));
+            let (edits, track) = self.content(
+                &mut clip_ui,
+                session,
+                song,
+                assets,
+                DetailSelection::Arrangement(selection),
+                &mut transport,
+            );
+            displayed_track = track;
+            commands.extend(edits);
+            if chain_height > 8.0 {
+                let chain = Rect::from_min_max(pos2(bounds.left(), split), bounds.max);
+                ui.painter()
+                    .hline(chain.x_range(), split, Stroke::new(1.0, LINE));
+                let mut chain_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("devices")
+                        .max_rect(chain.shrink(4.0)),
+                );
+                chain_ui.set_clip_rect(chain.intersect(ui.clip_rect()));
+                show_chain(&mut chain_ui, track, &mut commands);
+            }
+            ui.advance_cursor_after_rect(bounds);
+            self.publish_adsr_preview(ui.ctx());
+        };
+        if class == egui::ViewportClass::Embedded {
+            egui::Window::new("Clip editor")
+                .id(egui::Id::new("detached-clip-editor"))
+                .open(&mut open)
+                .default_size(vec2(900.0, 620.0))
+                .min_width(390.0)
+                .show(ctx, content);
+        } else if ctx.input(|input| input.viewport().close_requested()) {
+            open = false;
+        } else {
+            egui::CentralPanel::default().show(ctx, content);
+        }
         if !open || dock {
             self.floating = false;
             self.cancel_gestures();
             audio_view::publish_editor_preview(ctx, None);
             ctx.request_repaint_of(egui::ViewportId::ROOT);
-            return Vec::new();
+            return (Vec::new(), None);
         }
-        commands
+        (commands, displayed_track)
     }
 
     fn publish_adsr_preview(&self, ctx: &Context) {
@@ -4960,6 +4944,7 @@ mod tests {
                         editor
                             .detached(
                                 ctx,
+                                egui::ViewportClass::Embedded,
                                 &session,
                                 &changed,
                                 &assets,
@@ -4970,9 +4955,9 @@ mod tests {
                                     label: "Devices",
                                     can_toggle: true,
                                 },
-                                |_, _, _| {},
                                 |_, _, _| {}
                             )
+                            .0
                             .is_empty()
                     );
                 },

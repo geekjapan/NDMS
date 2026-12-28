@@ -248,69 +248,64 @@ fn entering_a_modal_or_switching_projects_retires_pending_device_audio() {
 }
 
 #[test]
+fn frozen_factory_previews_play_without_editing_the_song_or_history() {
+    for label in ["Stone Hold", "Tape Hold"] {
+        let ctx = context();
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let mut desktop = Desktop::empty(None, Vec::new());
+        desktop.browser_visible = true;
+        desktop.show_inspector = false;
+        desktop.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
+        let session = &mut desktop.workspace.as_mut().unwrap().session;
+        session
+            .apply(
+                session.stamp(),
+                &[Command::CreateTrack {
+                    kind: TrackKind::Audio,
+                    name: "Synthetic".into(),
+                }],
+            )
+            .unwrap();
+        let track = session.track_id(0).unwrap();
+        session
+            .apply(session.stamp(), &[Command::SetVolume { track, value: 0.5 }])
+            .unwrap();
+        session.undo(session.stamp()).unwrap();
+        let stamp = session.stamp();
+        let manifest = session.document().manifest().clone();
+
+        key_click(&ctx, &mut desktop, "Audio Effects");
+        search_devices(&ctx, &mut desktop, label);
+        key_click(&ctx, &mut desktop, &format!("Preview {label}"));
+        prepared_audio(&ctx, &mut desktop);
+
+        let session = &desktop.workspace.as_ref().unwrap().session;
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &manifest);
+        assert!(session.can_undo() && session.can_redo());
+    }
+}
+
+#[test]
 fn unsupported_factory_previews_explain_why_play_is_disabled() {
     let ctx = context();
     let mut desktop = Desktop::empty(None, Vec::new());
     desktop.browser_visible = true;
     desktop.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
-    for (tab, label, reason) in [
-        (
-            "Audio Effects",
-            "Stone Hold",
-            "freezes audio already in the effect",
-        ),
-        (
-            "Audio Effects",
-            "Tape Hold",
-            "freezes audio already in the effect",
-        ),
-        ("MIDI Effects", "Hold Drone", "Arp Hold can sustain notes"),
-    ] {
-        key_click(&ctx, &mut desktop, tab);
-        let output = desktop_draw(&ctx, &mut desktop, vec![]);
-        let search = text_position(&output, "Search devices")
-            .or_else(|| text_position(&output, "Stone Hold"))
-            .unwrap();
-        desktop_draw(
-            &ctx,
-            &mut desktop,
-            pointer(search, egui::PointerButton::Primary, true),
-        );
-        desktop_draw(
-            &ctx,
-            &mut desktop,
-            pointer(search, egui::PointerButton::Primary, false),
-        );
-        let command = egui::Modifiers {
-            command: true,
-            ctrl: !cfg!(target_os = "macos"),
-            mac_cmd: cfg!(target_os = "macos"),
-            ..Default::default()
-        };
-        let output = desktop_draw(
-            &ctx,
-            &mut desktop,
-            vec![
-                Event::Key {
-                    key: egui::Key::A,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: command,
-                },
-                Event::Text(label.into()),
-            ],
-        );
-        let preview = format!("Preview {label}");
-        let update = output.platform_output.accesskit_update.unwrap();
-        let (_, node) = update
-            .nodes
-            .iter()
-            .find(|(_, node)| node.label() == Some(&preview))
-            .unwrap();
-        assert!(node.is_disabled());
-        assert!(node.description().unwrap().contains(reason));
-    }
+    key_click(&ctx, &mut desktop, "MIDI Effects");
+    let output = search_devices(&ctx, &mut desktop, "Hold Drone");
+    let update = output.platform_output.accesskit_update.unwrap();
+    let (_, node) = update
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Preview Hold Drone"))
+        .unwrap();
+    assert!(node.is_disabled());
+    assert!(
+        node.description()
+            .unwrap()
+            .contains("Arp Hold can sustain notes")
+    );
 }
 
 #[cfg(any(

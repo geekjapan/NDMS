@@ -216,6 +216,7 @@ struct Staging {
     arrangement: Arrangement,
     project: ProjectView,
     plugin_catalog: crate::plugin_edits::Catalog,
+    user_presets: Option<std::collections::BTreeMap<String, ndms_session::preset::PresetPatch>>,
     new_track_ids: Option<std::vec::IntoIter<u32>>,
     log: Vec<String>,
     log_bytes: usize,
@@ -334,9 +335,11 @@ fn stage_edit<'js>(
     }
     if matches!(
         edit,
-        Edit::ApplyFactoryPreset { .. } | Edit::ApplyFactoryPresetInPlace { .. }
+        Edit::ApplyUserPreset { .. }
+            | Edit::ApplyFactoryPreset { .. }
+            | Edit::ApplyFactoryPresetInPlace { .. }
     ) {
-        return stage_factory_preset(ctx, state, edit);
+        return stage_preset(ctx, state, edit);
     }
     if matches!(edit, Edit::LoadMosaicPreset { .. }) {
         return stage_factory_mosaic(ctx, state, edit);
@@ -427,6 +430,33 @@ fn stage_edit<'js>(
         return ctx.json_parse(serialize(
             &serde_json::json!({"trackId":track,"pads":pads,"warning":""}),
         )?);
+    }
+    if matches!(edit, Edit::AddPluginParamAutomation { .. }) {
+        if !state.local_run
+            || !matches!(
+                state.declaration.as_ref().map(|tool| tool.can),
+                Some(ToolAccess::Change | ToolAccess::Destroy)
+            )
+        {
+            return Err(state.reject(&ctx, "plug-in edits require a local change tool run"));
+        }
+        let grant = state
+            .plugin_catalog
+            .automation
+            .as_ref()
+            .ok_or_else(|| Exception::throw_type(&ctx, "hosted automation is not shared"))?;
+        let result = grant
+            .stage(&mut state.project, &edit)
+            .map_err(|reason| state.reject(&ctx, reason))?;
+        return match result {
+            Some((index, target)) => {
+                if target.is_some() {
+                    state.edits.push(edit);
+                }
+                ctx.json_parse(serialize(&index)?)
+            }
+            None => ctx.json_parse("-1"),
+        };
     }
     if let Some(action) = crate::plugin_edits::Action::from_edit(&edit) {
         if !state.local_run
@@ -583,17 +613,33 @@ fn stage_factory_mosaic<'js>(
 
 // Keep the preset staging frame off other operations' QuickJS call paths.
 #[inline(never)]
-fn stage_factory_preset<'js>(
+fn stage_preset<'js>(
     ctx: Ctx<'js>,
     state: &mut Staging,
     edit: Edit,
 ) -> rquickjs::Result<Value<'js>> {
-    use crate::factory_presets::{FactoryRequest, StagedPreset};
-    let request = FactoryRequest::from_edit(&edit).expect("factory preset edit");
+    use crate::factory_presets::{PresetRequest, StagedPreset};
+    let request = PresetRequest::from_edit(&edit).expect("preset edit");
+    if matches!(request, PresetRequest::User { .. })
+        && (!state.local_run
+            || state.user_presets.is_none()
+            || !matches!(
+                state.declaration.as_ref().map(|tool| tool.can),
+                Some(ToolAccess::Change | ToolAccess::Destroy)
+            ))
+    {
+        return Err(state.reject(
+            &ctx,
+            "user preset edits require an approved local change tool run",
+        ));
+    }
     let result = request
-        .stage(&mut state.project, &mut state.arrangement, || {
-            state.new_track_ids.as_mut().and_then(Iterator::next)
-        })
+        .stage(
+            &mut state.project,
+            &mut state.arrangement,
+            || state.new_track_ids.as_mut().and_then(Iterator::next),
+            |reference| state.user_presets.as_ref()?.get(reference).cloned(),
+        )
         .map_err(|reason| state.reject(&ctx, reason))?;
     match result {
         StagedPreset::Warning(warning) => warning.into_js(&ctx),
@@ -952,6 +998,7 @@ fn install_bridge<'js>(
                         | "set_instrument_sidechain"
                         | "move_device_to_track"
                         | "load_mosaic_preset"
+                        | "apply_user_preset"
                         | "apply_factory_preset"
                         | "apply_factory_preset_in_place"
                 ) {
@@ -1112,7 +1159,7 @@ fn install_bridge<'js>(
             sample_catalog,
         )
     };
-    let live_snapshot = state
+    let mut live_snapshot = state
         .borrow_mut()
         .project
         .shared_live
@@ -1120,6 +1167,16 @@ fn install_bridge<'js>(
         .map(|snapshot| serde_json::from_str::<ndms_mcp::LiveReadSnapshot>(&snapshot))
         .transpose()
         .map_err(|_| Exception::throw_type(ctx, "Invalid live engine snapshot"))?;
+    let user_preset_edits = if tool_id.is_none() && state.borrow().local_run {
+        let presets = live_snapshot
+            .as_mut()
+            .and_then(ndms_mcp::LiveReadSnapshot::take_user_preset_edits);
+        let available = presets.is_some();
+        state.borrow_mut().user_presets = presets;
+        available
+    } else {
+        false
+    };
     let live_reads = crate::live::READ_OPERATIONS.iter().filter(|(name, _)| {
         live_snapshot
             .as_ref()
@@ -1207,6 +1264,7 @@ fn install_bridge<'js>(
         .chain(local_run.then_some(&crate::mosaic::LOAD_OPERATION))
         .chain(imports)
         .chain(plugin_edits.iter().copied())
+        .chain(user_preset_edits.then_some(&crate::factory_presets::APPLY_USER))
         .collect();
     let catalog = state.borrow().user_tools.tools.clone();
     let user_operations: Vec<_> = catalog
@@ -1458,24 +1516,37 @@ fn install_bridge<'js>(
             .map_err(|_| Exception::throw_type(&ctx, "expected a top-level device address"))?;
             let mut state = state.borrow_mut();
             let live = state.project.transport.playing;
-            let parameters = state
-                .project
-                .device_parameters(device)
-                .map_err(|reason| Exception::throw_range(&ctx, &reason))?;
+            let parameters = |project: &mut ProjectView| {
+                project
+                    .device_parameters(device)
+                    .map_err(|reason| Exception::throw_range(&ctx, &reason))
+            };
             let result = match name.as_str() {
                 "describe_device" => {
                     let offset = device_page_argument(&ctx, args.remove("offset"), 0)?;
-                    let limit = device_page_argument(&ctx, args.remove("limit"), 256)?;
+                    let limit = args.remove("limit");
                     if args.remove("group").is_some_and(|value| !value.is_null())
                         || !args.is_empty()
                     {
                         return Err(Exception::throw_type(
                             &ctx,
-                            "only ungrouped built-in parameters can be described",
+                            "only ungrouped parameters can be described",
                         ));
                     }
-                    parameters
-                        .describe(offset, limit)
+                    if local_run
+                        && tool_id.is_none()
+                        && let Some(grant) = state.plugin_catalog.automation.as_ref()
+                    {
+                        let limit = device_page_argument(&ctx, limit.clone(), 64)?;
+                        if let Some(result) = grant.describe(&state.project, device, offset, limit)
+                        {
+                            let result =
+                                result.map_err(|reason| Exception::throw_range(&ctx, reason))?;
+                            return ctx.json_parse(serialize(&result)?);
+                        }
+                    }
+                    parameters(&mut state.project)?
+                        .describe(offset, device_page_argument(&ctx, limit, 256)?)
                         .map_err(|reason| Exception::throw_range(&ctx, &reason))?
                 }
                 "get_device_state" => {
@@ -1497,7 +1568,7 @@ fn install_bridge<'js>(
                             "device text and profile options are unavailable",
                         ));
                     }
-                    parameters.state(raw, live)
+                    parameters(&mut state.project)?.state(raw, live)
                 }
                 _ => {
                     return Err(Exception::throw_type(
@@ -1653,6 +1724,7 @@ fn install_bridge<'js>(
             }))?);
         }
         if !available(&name)
+            || (!user_preset_edits && name == crate::factory_presets::APPLY_USER.0)
             || (crate::plugin_edits::OPERATIONS
                 .iter()
                 .any(|(operation, _)| *operation == name)

@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use ndms_plugins::PluginId;
-use ndms_racks::{Payload, RackState};
+use ndms_racks::{Child, Payload, RackKind, RackState};
 use serde_json::Value;
 
 use crate::{
@@ -23,7 +23,85 @@ struct ChildIdentity {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Identities {
     reference: Option<String>,
-    children: BTreeMap<(usize, usize), ChildIdentity>,
+    children: BTreeMap<RackHostedAddress, ChildIdentity>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct RackHostedAddress {
+    pub drum: Option<usize>,
+    pub chain: usize,
+    pub slot: Option<usize>,
+}
+
+impl RackHostedAddress {
+    pub fn child(self, root: &RackState) -> Option<&Child> {
+        let rack = match self.drum {
+            Some(drum) => drum_child(root, drum)?.payload.rack()?,
+            None => root,
+        };
+        let chain = rack.chains.get(self.chain)?;
+        match self.slot {
+            Some(slot) if rack.kind != RackKind::Midi => chain.effects.get(slot),
+            None if matches!(rack.kind, RackKind::Instrument | RackKind::Drum) => {
+                Some(&chain.instrument)
+            }
+            _ => None,
+        }
+    }
+
+    fn child_mut(self, root: &mut RackState) -> Option<&mut Child> {
+        let rack = match self.drum {
+            Some(drum) => crate::rack_transactions::nested_drum(root, drum).ok()?,
+            None => root,
+        };
+        let chain = rack.chains.get_mut(self.chain)?;
+        match self.slot {
+            Some(slot) if rack.kind != RackKind::Midi => chain.effects.get_mut(slot),
+            None if matches!(rack.kind, RackKind::Instrument | RackKind::Drum) => {
+                Some(&mut chain.instrument)
+            }
+            _ => None,
+        }
+    }
+
+    fn direct_effect(chain: usize, slot: usize) -> Self {
+        Self {
+            drum: None,
+            chain,
+            slot: Some(slot),
+        }
+    }
+}
+
+fn drum_child(root: &RackState, drum: usize) -> Option<&Child> {
+    let instrument = &root.chains.get(drum)?.instrument;
+    (root.kind == RackKind::Instrument && instrument.kind == 4).then_some(instrument)
+}
+
+pub(crate) fn activate(
+    rack: &mut RackState,
+    address: RackHostedAddress,
+    plugin: PluginId,
+) -> Result<bool, SessionError> {
+    let child = address
+        .child_mut(rack)
+        .filter(|child| {
+            child.kind == -1
+                && child.plugin_id == plugin.to_string()
+                && child.payload.bytes().is_some()
+        })
+        .ok_or(SessionError::InvalidEdit("the rack plug-in changed"))?;
+    child.bypassed = false;
+    Ok(true)
+}
+
+#[derive(Clone)]
+pub struct RackHostedPosition {
+    pub track: usize,
+    pub rack_slot: Option<usize>,
+    pub address: RackHostedAddress,
+    pub bypassed: bool,
+    pub state: Arc<[u8]>,
 }
 
 #[derive(Clone)]
@@ -51,9 +129,33 @@ impl RackEffectPosition {
 
 impl ProjectSession {
     pub fn rack_effect_id(&self, rack: DeviceId, chain: usize, slot: usize) -> Option<DeviceId> {
+        let (position, _) =
+            hosted_rack_identities(self.document().manifest(), &self.current.ids, rack)?;
+        (position.kind == DeviceKind::Audio).then_some(())?;
+        self.rack_hosted_id(rack, RackHostedAddress::direct_effect(chain, slot))
+    }
+
+    pub fn rack_hosted_id(&self, rack: DeviceId, address: RackHostedAddress) -> Option<DeviceId> {
         let (_, identities) =
             hosted_rack_identities(self.document().manifest(), &self.current.ids, rack)?;
-        Some(identities.children.get(&(chain, slot))?.id)
+        Some(identities.children.get(&address)?.id)
+    }
+
+    pub fn hosted_rack_child(
+        &self,
+        track: TrackId,
+        rack: DeviceId,
+        device: DeviceId,
+        plugin: PluginId,
+    ) -> Option<RackHostedPosition> {
+        let leaf = hosted_position(
+            self.document().manifest(),
+            &self.current.ids,
+            rack,
+            device,
+            plugin,
+        )?;
+        (self.track_id(leaf.track) == Some(track)).then_some(leaf)
     }
 
     pub fn hosted_rack_effect(
@@ -81,17 +183,37 @@ pub(crate) fn effect_position(
     effect: DeviceId,
     plugin: PluginId,
 ) -> Option<RackEffectPosition> {
+    let leaf = hosted_position(manifest, ids, rack, effect, plugin)?;
+    if leaf.address.drum.is_some() {
+        return None;
+    }
+    Some(RackEffectPosition {
+        track: leaf.track,
+        rack_slot: leaf.rack_slot?,
+        chain: leaf.address.chain,
+        slot: leaf.address.slot?,
+        bypassed: leaf.bypassed,
+        state: leaf.state,
+    })
+}
+
+fn hosted_position(
+    manifest: &Value,
+    ids: &SessionIdentities,
+    rack: DeviceId,
+    device: DeviceId,
+    plugin: PluginId,
+) -> Option<RackHostedPosition> {
     let (position, identities) = hosted_rack_identities(manifest, ids, rack)?;
-    let ((chain, slot), leaf) = identities
+    let (&address, leaf) = identities
         .children
         .iter()
-        .find(|(_, leaf)| leaf.id == effect && leaf.plugin == plugin)?;
+        .find(|(_, leaf)| leaf.id == device && leaf.plugin == plugin)?;
     let node = device::node(manifest, position);
-    Some(RackEffectPosition {
+    Some(RackHostedPosition {
         track: position.track,
-        rack_slot: position.index,
-        chain: *chain,
-        slot: *slot,
+        rack_slot: (position.kind == DeviceKind::Audio).then_some(position.index),
+        address,
         bypassed: leaf.bypassed || node["bypassed"] == true,
         state: leaf.state.clone(),
     })
@@ -105,10 +227,16 @@ fn hosted_rack_identities<'a>(
     let position = ids.device_position(rack)?;
     let node = device::node(manifest, position);
     let identities = ids.1.get(&rack)?;
-    (position.kind == DeviceKind::Audio
-        && node["builtinKind"] == 5
-        && node["state"].as_str() == identities.reference.as_deref())
-    .then_some((position, identities))
+    (is_rack(position, node) && node["state"].as_str() == identities.reference.as_deref())
+        .then_some((position, identities))
+}
+
+fn is_rack(position: DevicePosition, node: &Value) -> bool {
+    match position.kind {
+        DeviceKind::Audio => node["builtinKind"] == 5,
+        DeviceKind::Instrument => matches!(node["kind"].as_i64(), Some(3 | 4)),
+        DeviceKind::Midi => false,
+    }
 }
 
 pub(crate) fn set_state(
@@ -126,15 +254,13 @@ pub(crate) fn set_state(
     if device::get(batch, position)["state"].as_str() != identities.reference.as_deref() {
         return Err(stale());
     }
-    let ((chain, slot), _) = identities
+    let (&address, _) = identities
         .children
         .iter()
         .find(|(_, leaf)| leaf.id == device && leaf.plugin == plugin)
         .ok_or_else(stale)?;
-    let child = state
-        .chains
-        .get_mut(*chain)
-        .and_then(|chain| chain.effects.get_mut(*slot))
+    let child = address
+        .child_mut(state)
         .filter(|child| child.kind == -1 && child.plugin_id == plugin.to_string())
         .ok_or_else(stale)?;
     if child.payload.bytes() != Some(expected) {
@@ -154,10 +280,23 @@ pub(crate) fn update(
     position: DevicePosition,
     previous: Option<&str>,
     root: &RackState,
+    drum: Option<usize>,
     edit: &RackEdit,
 ) {
-    let adding = matches!(edit, RackEdit::ActivateHostedEffect { .. });
-    if !adding && !batch.ids.1.contains_key(&rack) {
+    let added = match *edit {
+        RackEdit::ActivateHostedEffect {
+            chain,
+            slot,
+            plugin_id,
+        } => Some((RackHostedAddress::direct_effect(chain, slot), plugin_id)),
+        RackEdit::ActivateHostedChild {
+            chain,
+            slot,
+            plugin_id,
+        } => Some((RackHostedAddress { drum, chain, slot }, plugin_id)),
+        _ => None,
+    };
+    if added.is_none() && !batch.ids.1.contains_key(&rack) {
         return;
     }
     let reference = device::get(batch, position)["state"]
@@ -169,95 +308,122 @@ pub(crate) fn update(
     }
     identities.reference = reference;
     let children = std::mem::take(&mut identities.children);
-    for ((chain, slot), mut leaf) in children {
-        let Some((chain, slot)) = map_position(chain, slot, edit, root) else {
+    for (address, mut leaf) in children {
+        let Some(address) = map_position(address, drum, edit, root) else {
             continue;
         };
-        if let Some(child) = root
-            .chains
-            .get(chain)
-            .and_then(|chain| chain.effects.get(slot))
+        if let Some(child) = address.child(root)
             && child.kind == -1
             && child.plugin_id == leaf.plugin.to_string()
             && let Some(bytes) = child.payload.bytes()
         {
-            leaf.bypassed = child.bypassed;
+            leaf.bypassed = child.bypassed
+                || address
+                    .drum
+                    .and_then(|drum| drum_child(root, drum))
+                    .is_some_and(|child| child.bypassed);
             if bytes != leaf.state.as_ref() {
                 leaf.state = Arc::from(bytes);
             }
-            identities.children.insert((chain, slot), leaf);
+            identities.children.insert(address, leaf);
         }
     }
-    if let RackEdit::ActivateHostedEffect {
-        chain,
-        slot,
-        plugin_id,
-    } = *edit
-    {
-        let child = &root.chains[chain].effects[slot];
+    if let Some((address, plugin)) = added {
+        let child = address.child(root).expect("validated hosted child");
         identities
             .children
-            .entry((chain, slot))
+            .entry(address)
             .or_insert_with(|| ChildIdentity {
                 id: DeviceId::new(),
-                plugin: plugin_id,
-                bypassed: child.bypassed,
+                plugin,
+                bypassed: child.bypassed
+                    || address
+                        .drum
+                        .and_then(|drum| drum_child(root, drum))
+                        .is_some_and(|child| child.bypassed),
                 state: Arc::from(child.payload.bytes().expect("validated hosted child")),
             });
     }
 }
 
-fn map_position(
-    chain: usize,
-    slot: usize,
-    edit: &RackEdit,
-    state: &RackState,
-) -> Option<(usize, usize)> {
+fn map_chain(chain: usize, edit: &RackEdit) -> Option<usize> {
     Some(match *edit {
-        RackEdit::MoveChain { chain: from, index } => (moved(chain, from, index), slot),
-        RackEdit::DuplicateChain { index, .. } => (chain + usize::from(chain >= index), slot),
+        RackEdit::MoveChain { chain: from, index } => moved(chain, from, index),
+        RackEdit::DuplicateChain { index, .. } => chain + usize::from(chain >= index),
         RackEdit::RemoveChain { chain: removed } => {
             if chain == removed {
                 return None;
             }
-            (chain - usize::from(chain > removed), slot)
+            chain - usize::from(chain > removed)
         }
+        RackEdit::SetChainInstrument { chain: changed, .. } if chain == changed => return None,
+        _ => chain,
+    })
+}
+
+fn map_position(
+    mut address: RackHostedAddress,
+    drum: Option<usize>,
+    edit: &RackEdit,
+    root: &RackState,
+) -> Option<RackHostedAddress> {
+    if address.drum != drum {
+        if drum.is_none() {
+            address.drum = Some(map_chain(address.drum?, edit)?);
+        }
+        return Some(address);
+    }
+    let old_chain = address.chain;
+    // Replacing an instrument retires that identity and its nested rack, not sibling effects.
+    if address.slot.is_none() || !matches!(edit, RackEdit::SetChainInstrument { .. }) {
+        address.chain = map_chain(old_chain, edit)?;
+    }
+    let Some(slot) = address.slot else {
+        return Some(address);
+    };
+    address.slot = Some(match *edit {
         RackEdit::MoveChild {
-            chain: at,
+            chain,
             kind: DeviceKind::Audio,
             slot: from,
             index,
-        } if chain == at => (chain, moved(slot, from, index)),
+        } if old_chain == chain => moved(slot, from, index),
         RackEdit::DuplicateChild {
-            chain: at,
+            chain,
             kind: DeviceKind::Audio,
             index,
             ..
-        } if chain == at => (chain, slot + usize::from(slot >= index)),
+        } if old_chain == chain => slot + usize::from(slot >= index),
         RackEdit::RemoveChild {
-            chain: at,
+            chain,
             kind: DeviceKind::Audio,
             slot: removed,
-        } if chain == at => {
+        } if old_chain == chain => {
             if slot == removed {
                 return None;
             }
-            (chain, slot - usize::from(slot > removed))
+            slot - usize::from(slot > removed)
         }
         RackEdit::MoveChildToChain {
-            chain: at,
+            chain,
             kind: DeviceKind::Audio,
             slot: from,
             destination,
-        } if chain == at => {
+        } if old_chain == chain => {
             if slot == from {
-                (destination, state.chains[destination].effects.len() - 1)
+                address.chain = destination;
+                let rack = match drum {
+                    Some(drum) => drum_child(root, drum)?.payload.rack()?,
+                    None => root,
+                };
+                rack.chains[destination].effects.len() - 1
             } else {
-                (chain, slot - usize::from(slot > from))
+                slot - usize::from(slot > from)
             }
         }
-        _ => (chain, slot),
-    })
+        _ => slot,
+    });
+    Some(address)
 }
 
 fn moved(position: usize, from: usize, to: usize) -> usize {
@@ -280,9 +446,7 @@ pub(crate) fn prune(batch: &mut Candidate<'_>) {
         .filter_map(|(id, identities)| {
             let current = batch.ids.device_position(*id).is_some_and(|position| {
                 let node = device::get(batch, position);
-                position.kind == DeviceKind::Audio
-                    && node["builtinKind"] == 5
-                    && node["state"].as_str() == identities.reference.as_deref()
+                is_rack(position, node) && node["state"].as_str() == identities.reference.as_deref()
             });
             (!current).then_some(*id)
         })

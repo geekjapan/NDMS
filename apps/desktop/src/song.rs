@@ -12,8 +12,10 @@ use std::sync::{
 use eframe::egui::Context;
 use ndms_engine::{Renderer, StreamingPolicy};
 use ndms_media::{Audio, WavReader};
+use ndms_plugins::PluginId;
 use ndms_project::ProjectDocument;
-use ndms_session::{ProjectSession, SessionMedia, TrackId};
+use ndms_racks::{RackKind, RackState};
+use ndms_session::{ProjectSession, RackHostedAddress, SessionMedia, TrackId};
 use ndms_transport::{MeterMap, TempoMap};
 use serde_json::Value;
 
@@ -421,10 +423,68 @@ impl Waveform {
     }
 }
 
+pub(crate) struct ExportRackHost {
+    pub track: usize,
+    pub address: RackHostedAddress,
+    pub plugin: PluginId,
+}
+
+fn required_export_rack_hosts(document: &ProjectDocument) -> Option<Vec<ExportRackHost>> {
+    fn collect(
+        rack: &RackState,
+        track: usize,
+        drum: Option<usize>,
+        hosts: &mut Vec<ExportRackHost>,
+    ) -> Option<()> {
+        for (chain, branch) in rack.chains.iter().enumerate() {
+            for (slot, child) in std::iter::once((None, &branch.instrument)).chain(
+                branch
+                    .effects
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, child)| (Some(slot), child)),
+            ) {
+                if child.bypassed {
+                    continue;
+                }
+                if child.is_hosted_effect() {
+                    hosts.push(ExportRackHost {
+                        track,
+                        address: RackHostedAddress { drum, chain, slot },
+                        plugin: child.plugin_id.parse().ok()?,
+                    });
+                } else if slot.is_none()
+                    && let Some(nested) = child.payload.rack()
+                {
+                    collect(nested, track, Some(chain), hosts)?;
+                }
+            }
+        }
+        Some(())
+    }
+
+    let mut hosts = Vec::new();
+    for (track, row) in array(&document.manifest()["tracks"]).iter().enumerate() {
+        let instrument = &row["instrument"];
+        if row["type"] != 1 || instrument["bypassed"] == true || !row["frozenState"].is_null() {
+            continue;
+        }
+        let kind = match instrument["kind"].as_i64() {
+            Some(3) => RackKind::Instrument,
+            Some(4) => RackKind::Drum,
+            _ => continue,
+        };
+        let rack = ndms_racks::read_state(document, kind, instrument["state"].as_str()).ok()?;
+        collect(&rack, track, None, &mut hosts)?;
+    }
+    Some(hosts)
+}
+
 pub struct Assets {
     pub(crate) waveform_revision: u64,
     pub waveforms: HashMap<String, Result<Arc<Waveform>, String>>,
     pub validation: Option<Result<u64, String>>,
+    pub(crate) export_rack_hosts: Option<Vec<ExportRackHost>>,
     incoming: mpsc::Receiver<AssetResult>,
     cancelled: Arc<AtomicBool>,
     streaming: bool,
@@ -432,7 +492,7 @@ pub struct Assets {
 
 enum AssetResult {
     Waveform(String, Result<Arc<Waveform>, String>),
-    Validation(Result<u64, String>),
+    Validation(Result<u64, String>, Option<Vec<ExportRackHost>>),
 }
 
 impl Assets {
@@ -457,6 +517,7 @@ impl Assets {
             waveform_revision: 0,
             waveforms: HashMap::new(),
             validation: None,
+            export_rack_hosts: None,
             incoming,
             cancelled: Arc::new(AtomicBool::new(false)),
             streaming,
@@ -508,6 +569,7 @@ impl Assets {
         let cancelled = Arc::new(AtomicBool::new(false));
         self.cancelled = Arc::clone(&cancelled);
         self.validation = None;
+        self.export_rack_hosts = None;
         self.incoming = incoming;
         let document = document.clone();
         let ctx = ctx.clone();
@@ -542,22 +604,37 @@ impl Assets {
             if cancelled.load(Ordering::Relaxed) {
                 return;
             }
+            let export_rack_hosts = required_export_rack_hosts(&document);
             let result = crate::custom_devices::prepare_inactive(&document)
                 .and_then(|document| {
-                    let renderer = if streaming {
-                        Renderer::prepare_with_streaming(
-                            &document,
-                            EXPORT_RATE,
-                            StreamingPolicy::Disk,
-                        )
+                    let policy = if streaming {
+                        StreamingPolicy::Disk
                     } else {
-                        Renderer::prepare(&document, EXPORT_RATE)
+                        StreamingPolicy::Memory
                     };
+                    #[cfg(any(
+                        unix,
+                        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+                    ))]
+                    let renderer = Renderer::prepare_with_loading_hosted_sources(
+                        &document,
+                        EXPORT_RATE,
+                        Vec::new(),
+                        &Default::default(),
+                        policy,
+                    );
+                    #[cfg(not(any(
+                        unix,
+                        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+                    )))]
+                    let renderer = Renderer::prepare_with_streaming(&document, EXPORT_RATE, policy);
                     renderer.map_err(|error| error.to_string())
                 })
                 .map(|renderer| renderer.duration_frames());
             if !cancelled.load(Ordering::Relaxed)
-                && sender.send(AssetResult::Validation(result)).is_ok()
+                && sender
+                    .send(AssetResult::Validation(result, export_rack_hosts))
+                    .is_ok()
             {
                 ctx.request_repaint();
             }
@@ -573,7 +650,10 @@ impl Assets {
                     self.waveforms.insert(reference, peaks);
                     self.waveform_revision = self.waveform_revision.wrapping_add(1);
                 }
-                AssetResult::Validation(result) => self.validation = Some(result),
+                AssetResult::Validation(result, export_rack_hosts) => {
+                    self.validation = Some(result);
+                    self.export_rack_hosts = export_rack_hosts;
+                }
             }
         }
         changed

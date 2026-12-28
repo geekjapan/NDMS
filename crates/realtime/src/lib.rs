@@ -134,6 +134,20 @@ pub enum PublishError {
 pub struct HostedAttachRequest {
     stamp: GraphStamp,
     identity: Arc<()>,
+    deadline: Option<std::time::Instant>,
+}
+
+impl HostedAttachRequest {
+    /// Limit when the callback may begin installation, independent of UI polling.
+    pub fn with_deadline(mut self, deadline: std::time::Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+}
+
+struct AttachClaim {
+    outcome: AtomicU8,
+    deadline: Option<std::time::Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,14 +165,15 @@ const ATTACH_CLAIMED: u8 = u8::MAX;
 /// Callback acknowledgement for one same-stamp hosted attach.
 #[derive(Clone)]
 pub struct HostedAttachReceipt {
-    outcome: Arc<AtomicU8>,
+    claim: Arc<AttachClaim>,
     shared: Arc<Shared>,
 }
 
 impl HostedAttachReceipt {
     /// Withdraw a candidate while it is still queued and the callback has not begun installing it.
     pub fn withdraw(&self) -> bool {
-        self.outcome
+        self.claim
+            .outcome
             .compare_exchange(
                 ATTACH_PENDING,
                 HostedAttachOutcome::Withdrawn as u8,
@@ -170,7 +185,7 @@ impl HostedAttachReceipt {
 
     pub fn outcome(&self) -> Option<HostedAttachOutcome> {
         let accepting = self.shared.accepting_graphs.load(Acquire);
-        match self.outcome.load(Acquire) {
+        match self.claim.outcome.load(Acquire) {
             value if value == HostedAttachOutcome::Applied as u8 => {
                 Some(HostedAttachOutcome::Applied)
             }
@@ -197,7 +212,7 @@ struct Graph {
     render_stamp: GraphStamp,
     renderer: Renderer,
     position: GraphPosition,
-    hosted_attach: Option<Arc<AtomicU8>>,
+    hosted_attach: Option<Arc<AttachClaim>>,
     external_routes_from: Option<GraphStamp>,
     previews: Arc<mix::Previews>,
     effect_previews: Arc<effect_preview::Previews>,
@@ -444,6 +459,7 @@ impl Snapshot {
 enum Retired {
     Graph(Box<Graph>),
     Panic(Box<dyn Any + Send>),
+    Custom(Box<dyn Send>),
 }
 
 /// Single writer. A read either observes one complete update or defers to the next block.
@@ -652,6 +668,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             midi_preview: preview_audio,
             active: Some(Box::new(graph)),
             graph_page_wait: 0,
+            custom_fades_pending: true,
             shared,
             seek_version: 0,
             stop_version: 0,
@@ -972,7 +989,11 @@ impl Control {
         self.check_hosted_attach(stamp)?;
         let identity = Arc::new(());
         self.hosted_attach = Some(identity.clone());
-        Ok(HostedAttachRequest { stamp, identity })
+        Ok(HostedAttachRequest {
+            stamp,
+            identity,
+            deadline: None,
+        })
     }
 
     pub fn publish_hosted_attach(
@@ -990,7 +1011,10 @@ impl Control {
         self.hosted_attach = None;
         self.check_hosted_attach(request.stamp)?;
         let receipt = HostedAttachReceipt {
-            outcome: Arc::new(AtomicU8::new(ATTACH_PENDING)),
+            claim: Arc::new(AttachClaim {
+                outcome: AtomicU8::new(ATTACH_PENDING),
+                deadline: request.deadline,
+            }),
             shared: Arc::clone(&self.shared),
         };
         self.queue_graph(
@@ -1097,7 +1121,7 @@ impl Control {
                 position,
                 hosted_attach: hosted_attach
                     .as_ref()
-                    .map(|receipt| Arc::clone(&receipt.outcome)),
+                    .map(|receipt| Arc::clone(&receipt.claim)),
                 external_routes_from: None,
                 previews,
                 effect_previews,
@@ -1753,6 +1777,7 @@ impl Control {
                     count += 1;
                 }
                 Retired::Panic(payload) => drop(payload),
+                Retired::Custom(runtime) => drop(runtime),
             }
         }
         count
@@ -1778,6 +1803,7 @@ pub struct AudioEndpoint {
     midi_preview: midi_preview::Audio,
     active: Option<Box<Graph>>,
     graph_page_wait: u8,
+    custom_fades_pending: bool,
     shared: Arc<Shared>,
     seek_version: u64,
     stop_version: u64,
@@ -2021,7 +2047,7 @@ impl AudioEndpoint {
             let same_stamp_attach = graph
                 .hosted_attach
                 .as_ref()
-                .is_some_and(|outcome| outcome.load(Acquire) == ATTACH_PENDING)
+                .is_some_and(|claim| claim.outcome.load(Acquire) == ATTACH_PENDING)
                 && graph.render_stamp == current.render_stamp;
             let streamed_attach = same_stamp_attach && graph.renderer.has_streamed_audio();
             // Use the same transport intent for page checks and this callback's render.
@@ -2066,7 +2092,8 @@ impl AudioEndpoint {
             };
             self.graph_page_wait = 0;
             let current = self.active.as_mut().expect("active graph");
-            if let Some(outcome) = &graph.hosted_attach {
+            if let Some(claim) = &graph.hosted_attach {
+                let outcome = &claim.outcome;
                 if outcome
                     .compare_exchange(ATTACH_PENDING, ATTACH_CLAIMED, AcqRel, Acquire)
                     .is_err()
@@ -2074,7 +2101,10 @@ impl AudioEndpoint {
                     slot.fill_from_iter([Retired::Graph(graph)]);
                     continue;
                 }
-                if recording_blocks_attach
+                if claim
+                    .deadline
+                    .is_some_and(|end| std::time::Instant::now() >= end)
+                    || recording_blocks_attach
                     || intent_blocks_attach
                     || !matches!(attach_ready, Ok(true))
                     || graph.render_stamp != current.render_stamp
@@ -2125,6 +2155,7 @@ impl AudioEndpoint {
                         graph
                             .renderer
                             .continue_click_sounds_from(&mut current.renderer);
+                        self.custom_fades_pending = true;
                         slot.fill_from_iter(self.active.replace(graph).map(Retired::Graph));
                         self.active
                             .as_ref()
@@ -2132,6 +2163,7 @@ impl AudioEndpoint {
                             .hosted_attach
                             .as_ref()
                             .expect("hosted attach outcome")
+                            .outcome
                             .store(HostedAttachOutcome::Applied as u8, Release);
                         if (alone || streamed_attach) && checked_intent.is_some() {
                             attach_intent = checked_intent;
@@ -2270,6 +2302,7 @@ impl AudioEndpoint {
             graph
                 .renderer
                 .continue_click_sounds_from(&mut current.renderer);
+            self.custom_fades_pending = true;
             slot.fill_from_iter(self.active.replace(graph).map(Retired::Graph));
             match continued_sound {
                 Some(Err(payload)) => {
@@ -2732,7 +2765,18 @@ impl AudioEndpoint {
         callback_frames: usize,
         hybrid_began: Option<std::time::Instant>,
     ) {
-        let graph = self.active.as_ref().expect("active graph");
+        let graph = self.active.as_mut().expect("active graph");
+        while self.custom_fades_pending && self.retired.slots() > 2 {
+            let Ok(slot) = self.retired.write_chunk_uninit(1) else {
+                break;
+            };
+            let (runtime, pending) = graph.renderer.take_retired_custom_fade(self.playing);
+            let Some(runtime) = runtime else {
+                self.custom_fades_pending = pending;
+                break;
+            };
+            slot.fill_from_iter([Retired::Custom(runtime)]);
+        }
         let mut snapshot = graph.snapshot(peak, self.playing, self.faulted, callback_frames);
         snapshot.session_recording_position = self.session.recording_position(snapshot.position);
         self.shared.snapshot.write(snapshot.words());

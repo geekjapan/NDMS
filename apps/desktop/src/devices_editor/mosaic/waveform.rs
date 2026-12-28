@@ -1,0 +1,395 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+// Waveform marker editing follows MosaicWaveSection.cs at ea4778c2.
+
+use std::{
+    ops::RangeInclusive,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+};
+
+use eframe::egui::{self, CursorIcon, Event, Key, PointerButton, Rect, Sense, Stroke, pos2, vec2};
+use ndms_instruments::{MosaicWaveformSource, MosaicZoneSample};
+use ndms_session::{MosaicLoop, MosaicSampleMarker as Marker};
+
+use super::{Command, MosaicEdit, MosaicZoneEdit, ProjectSession, Stamp, Target, Ui, mixer, theme};
+use crate::song::Waveform;
+
+type Selection = (Stamp, Target, usize);
+type Loaded = Result<Option<Sample>, String>;
+
+#[derive(Default)]
+pub(super) struct Editor {
+    ready: Option<(Selection, Loaded)>,
+    pending: Option<Pending>,
+}
+
+struct Pending {
+    selection: Selection,
+    result: mpsc::Receiver<Loaded>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+struct Sample {
+    waveform: Waveform,
+    markers: [f64; 4],
+    loop_mode: u8,
+}
+
+impl Editor {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        selection: Selection,
+        commands: &mut Vec<Command>,
+    ) {
+        if let Some(pending) = &self.pending {
+            if pending.selection != selection {
+                pending.cancelled.store(true, Ordering::Relaxed);
+            }
+            let result = match pending.result.try_recv() {
+                Ok(sample) => Some(sample),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Waveform worker stopped".into()))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                if !pending.cancelled.load(Ordering::Relaxed) {
+                    self.ready = Some((pending.selection, result));
+                }
+                self.pending = None;
+            }
+        }
+        if let Some((key, result)) = &self.ready
+            && *key == selection
+        {
+            match result {
+                Ok(Some(sample)) => {
+                    ui.push_id(selection.0.revision, |ui| {
+                        sample.show(ui, selection, commands)
+                    });
+                }
+                Ok(None) => {
+                    ui.label("Sample unavailable");
+                }
+                Err(error) => {
+                    ui.label("Waveform unavailable").on_hover_text(error);
+                }
+            }
+            return;
+        }
+
+        self.ready = None;
+        if self.pending.is_none() {
+            let (sender, receiver) = mpsc::channel();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let worker_cancelled = Arc::clone(&cancelled);
+            let snapshot = session.command_snapshot();
+            let ctx = ui.ctx().clone();
+            let (_, target, zone) = selection;
+            let started = std::thread::Builder::new()
+                .name("ndms-mosaic-waveform".into())
+                .spawn(move || {
+                    let result = match target {
+                        Target::Track { track, .. } => snapshot.mosaic_zone_sample(track, zone),
+                        Target::Rack { rack, chain } => {
+                            snapshot.rack_mosaic_zone_sample(rack, chain, zone)
+                        }
+                    };
+                    let result = result
+                        .map_err(|error| error.to_string())
+                        .and_then(|sample| {
+                            sample
+                                .map(|sample| Sample::load(sample, &worker_cancelled))
+                                .transpose()
+                        });
+                    let _ = sender.send(result);
+                    ctx.request_repaint();
+                });
+            match started {
+                Ok(_) => {
+                    self.pending = Some(Pending {
+                        selection,
+                        result: receiver,
+                        cancelled,
+                    })
+                }
+                Err(error) => {
+                    self.ready = Some((selection, Err(error.to_string())));
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        ui.label("Loading waveform…");
+    }
+}
+
+const MARKERS: [(Marker, &str); 4] = [
+    (Marker::Start, "Sample start"),
+    (Marker::End, "Sample end"),
+    (Marker::LoopStart, "Loop start"),
+    (Marker::LoopEnd, "Loop end"),
+];
+
+#[derive(Clone, Copy)]
+struct Drag {
+    marker: Marker,
+    origin: f32,
+    frame: u64,
+}
+
+impl Sample {
+    fn load(sample: MosaicZoneSample, cancelled: &AtomicBool) -> Result<Self, String> {
+        let waveform = match sample.source {
+            MosaicWaveformSource::Audio(audio) => {
+                Waveform::from_frames(audio.sample_rate, &audio.frames)
+            }
+            MosaicWaveformSource::Wav(path) => Waveform::from_wav(&path, cancelled)?,
+        };
+        Ok(Self {
+            waveform,
+            markers: sample.markers,
+            loop_mode: sample.loop_mode,
+        })
+    }
+
+    fn show(&self, ui: &mut Ui, (_, target, index): Selection, commands: &mut Vec<Command>) {
+        const MODES: [(MosaicLoop, &str); 3] = [
+            (MosaicLoop::Off, "Off"),
+            (MosaicLoop::Forward, "Forward"),
+            (MosaicLoop::PingPong, "Ping-pong"),
+        ];
+        let mut edit = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Loop");
+            for (mode, label) in MODES {
+                if ui
+                    .selectable_label(self.loop_mode == mode as u8, label)
+                    .clicked()
+                    && self.loop_mode != mode as u8
+                {
+                    edit = Some(MosaicEdit::Zone {
+                        index,
+                        changes: Some(MosaicZoneEdit {
+                            loop_mode: Some(mode),
+                            ..Default::default()
+                        }),
+                    });
+                }
+            }
+        });
+
+        let frame_count = self.waveform.frames as f64;
+        if frame_count <= 1.0 {
+            ui.label("Sample is too short for range editing");
+            commands.extend(edit.map(|edit| target.command(edit)));
+            return;
+        }
+        let looping = self.loop_mode != 0;
+        let markers = &MARKERS[..if looping { 4 } else { 2 }];
+        let initial = effective_markers(self.markers, frame_count);
+        let (bounds, response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 96.0), Sense::click_and_drag());
+        let plot = bounds.shrink(7.0);
+        if plot.is_positive() {
+            let x = |frame| egui::lerp(plot.x_range(), (frame / frame_count) as f32);
+            let id = response.id.with("marker-drag");
+            let frame = ui.ctx().cumulative_frame_nr();
+            let hit = |point: egui::Pos2| {
+                let lane = if looping && point.y > plot.center().y {
+                    2..4
+                } else {
+                    0..2
+                };
+                lane.map(|i| (MARKERS[i].0, (point.x - x(initial[i])).abs()))
+                    .filter(|(_, distance)| *distance <= 7.0)
+                    .min_by(|(_, a), (_, b)| a.total_cmp(b))
+                    .map(|(marker, _)| marker)
+            };
+            let cancel = !response.enabled()
+                || !ui.is_rect_visible(bounds)
+                || ui.input(|input| {
+                    !input.focused
+                        || input.events.contains(&Event::PointerGone)
+                        || input.events.contains(&Event::WindowFocused(false))
+                        || input.key_pressed(Key::Escape)
+                });
+            let mut preview = self.markers;
+            let mut active = false;
+            let previous = ui.data_mut(|data| {
+                let drag = data.get_temp::<Drag>(id);
+                data.remove::<Drag>(id);
+                drag.filter(|drag| frame.saturating_sub(drag.frame) <= 1)
+            });
+            if !cancel {
+                let pointer = response.interact_pointer_pos();
+                if response.double_clicked_by(PointerButton::Primary)
+                    || response.clicked_by(PointerButton::Primary) && ui.input(|i| i.modifiers.alt)
+                {
+                    if let Some(marker) = pointer.and_then(hit)
+                        && self.markers[marker as usize]
+                            != if marker == Marker::Start { 0.0 } else { -1.0 }
+                    {
+                        edit = Some(MosaicEdit::ZoneSampleMarker {
+                            index,
+                            marker,
+                            frame: None,
+                        });
+                    }
+                } else {
+                    let mut drag = previous;
+                    if response.drag_started_by(PointerButton::Primary)
+                        && let Some(origin) = ui.input(|input| input.pointer.press_origin())
+                        && let Some(marker) = hit(origin)
+                    {
+                        drag = Some(Drag {
+                            marker,
+                            origin: origin.x,
+                            frame,
+                        });
+                    }
+                    if let (Some(mut drag), Some(pointer)) = (drag, pointer) {
+                        let marker = drag.marker;
+                        let initial_value = initial[marker as usize];
+                        let delta =
+                            f64::from((pointer.x - drag.origin) / plot.width()) * frame_count;
+                        let limits = marker_limits(marker, initial, frame_count);
+                        if !limits.is_empty() && delta != 0.0 {
+                            let value = (initial_value + delta)
+                                .round()
+                                .clamp(*limits.start(), *limits.end());
+                            preview[marker as usize] = value;
+                            if response.drag_stopped_by(PointerButton::Primary)
+                                && value != initial_value
+                            {
+                                edit = Some(MosaicEdit::ZoneSampleMarker {
+                                    index,
+                                    marker,
+                                    frame: Some(value as u32),
+                                });
+                            }
+                        }
+                        if response.dragged_by(PointerButton::Primary) {
+                            active = true;
+                            drag.frame = frame;
+                            ui.data_mut(|data| data.insert_temp(id, drag));
+                            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                        }
+                    } else if response.hover_pos().and_then(hit).is_some() {
+                        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                    }
+                }
+            }
+            let shown = effective_markers(preview, frame_count);
+            self.draw(ui, bounds, plot, shown, looping);
+            ui.push_id(id.with("marker-values"), |ui| {
+                for &(marker, name) in markers {
+                    let limits = marker_limits(marker, initial, frame_count);
+                    ui.add_enabled_ui(!active && !limits.is_empty(), |ui| {
+                        ui.horizontal(|ui| {
+                            let value = shown[marker as usize];
+                            if let Some(next) = mixer::number(ui, value, limits, 1.0, 0, name)
+                                && next.round() != value
+                            {
+                                edit = Some(MosaicEdit::ZoneSampleMarker {
+                                    index,
+                                    marker,
+                                    frame: Some(next.round() as u32),
+                                });
+                            }
+                            ui.add(egui::Label::new(name).truncate());
+                        });
+                    });
+                }
+            });
+        }
+        commands.extend(edit.map(|edit| target.command(edit)));
+    }
+
+    fn draw(&self, ui: &Ui, bounds: Rect, plot: Rect, markers: [f64; 4], looping: bool) {
+        let painter = ui.painter();
+        let frames = self.waveform.frames;
+        let x = |frame| egui::lerp(plot.x_range(), (frame / frames as f64) as f32);
+        painter.rect_filled(bounds, 3.0, theme::color(theme::WELL));
+        let [start, end, loop_start, loop_end] = markers.map(x);
+        let shade = |left, right, color| {
+            painter.rect_filled(
+                Rect::from_min_max(pos2(left, plot.top()), pos2(right, plot.bottom())),
+                0.0,
+                color,
+            );
+        };
+        shade(start, end, theme::color(theme::AMBER).gamma_multiply(0.12));
+        if looping {
+            shade(
+                loop_start,
+                loop_end,
+                theme::color(theme::SOLO).gamma_multiply(0.22),
+            );
+        }
+        let columns = (plot.width().ceil() as usize).clamp(1, 1200);
+        for i in 0..columns {
+            let left = i * frames / columns;
+            let right = ((i + 1) * frames).div_ceil(columns);
+            let [low, high] = self.waveform.peaks(left, right);
+            let at = egui::lerp(plot.x_range(), (i as f32 + 0.5) / columns as f32);
+            let y = |v: f32| plot.center().y - v.clamp(-1.0, 1.0) * plot.height() * 0.5;
+            painter.line_segment(
+                [pos2(at, y(low)), pos2(at, y(high))],
+                Stroke::new(1.0, theme::color(theme::MUTED)),
+            );
+        }
+        let handle = |at, y, opposite, color| {
+            painter.line_segment([pos2(at, y), pos2(at, opposite)], Stroke::new(1.5, color));
+            painter.circle_filled(pos2(at, y), 3.0, color);
+        };
+        for at in [start, end] {
+            handle(at, plot.top(), plot.bottom(), theme::color(theme::AMBER));
+        }
+        if looping {
+            for at in [loop_start, loop_end] {
+                handle(at, plot.bottom(), plot.top(), theme::color(theme::SOLO));
+            }
+        }
+    }
+}
+
+fn effective_markers([start, end, loop_start, loop_end]: [f64; 4], frames: f64) -> [f64; 4] {
+    let start = start.clamp(0.0, frames - 1.0);
+    let end = if end > 0.0 {
+        end.clamp(start + 1.0, frames)
+    } else {
+        frames
+    };
+    let loop_start = loop_start.clamp(start, end - 1.0);
+    let loop_end = if loop_end > 0.0 {
+        loop_end.clamp(loop_start + 1.0, end)
+    } else {
+        end
+    };
+    [start, end, loop_start, loop_end]
+}
+
+fn marker_limits(
+    marker: Marker,
+    [start, end, loop_start, loop_end]: [f64; 4],
+    frames: f64,
+) -> RangeInclusive<f64> {
+    match marker {
+        Marker::Start => 0.0..=(end - 1.0).floor(),
+        Marker::End => (start + 1.0).ceil()..=frames,
+        Marker::LoopStart => start.ceil()..=(loop_end - 1.0).floor(),
+        Marker::LoopEnd => (loop_start + 1.0).ceil()..=end.floor(),
+    }
+}

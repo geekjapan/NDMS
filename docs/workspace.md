@@ -197,6 +197,18 @@ MCP で `scripting` が有効なとき、**Let approved local scripts read share
 
 曲を閉じるか別の曲に切り替えると、この許可は解除されます。スクリプトに一覧を渡す必要がないときはオフのままにしてください。
 
+### 保存済みプリセットを適用する
+
+MCP の `library` と `scripting` を使います。一覧の読み取りに加え、**Share saved Browser presets with MCP** と **Let approved local scripts apply shared Browser presets to this project** を有効にします。
+
+承認したローカルスクリプトでは、`nota.list_user_presets()` が返した項目の `path` を `nota.apply_user_preset({path, targetTrackId})` に渡します。`path` は共有一覧の参照 ID です。適用できるのは、対応する内蔵機器のプリセットです。処理中にプリセットをゴミ箱に移すか共有を解除すると、その実行の変更は確定しません。
+
+### プラグインのオートメーションを書く
+
+MCP の `arrangement` と `scripting` を使います。稼働中のエフェクトを承認したうえで、**Share and edit automation for approved running plug-in effects** と **Let approved local scripts describe plug-in parameters and add automation lanes** を有効にします。プラグインの挿入とは別に許可できます。
+
+`nota.describe_device({device:{track:trackId, chain:"audio", index:deviceIndex}})` の `parameters` から対象の `id` を選び、`nota.add_plugin_param_automation({trackId,deviceIndex,paramId})` に渡します。マスターは `trackId:0` です。マスターの機器をラックにまとめた直後は、再生側の準備が整ってからスクリプトを再実行します。パラメーター一覧が実行時の共有データ上限に収まらない場合は、この操作を利用できません。
+
 ### MIDI 入力と操作を共有する
 
 MCP のコントローラー情報の共有を有効にしたうえで、この曲の承認済みローカルスクリプトにも読み取りを許可できます。対象は MIDI 機器、コントローラー、プロファイル、割り当て、直近の操作、操作対象の 6 種類です。演奏の内容や機器名も含みます。プロファイルの保存場所と読み込み時の警告はスクリプトに渡しません。この許可だけでは機器や割り当ては変更できません。
@@ -211,6 +223,12 @@ MCP の `arrangement` と `scripting` を有効にして MIDI ルートの共有
 - `rebind_midi_output_role` で同じ役割を使うトラックをまとめて移動します。`preview: true` を渡すと、移動対象の名前だけを確認できます。
 
 曲や出力の切り替え、機器の切断の検出、共有の取り消しで以前の許可は失効します。実際の演奏データを送るには、別途 **Enable MIDI output during playback for this project** を有効にします。
+
+## Remote でスマートフォンを接続する
+
+プライベートネットワークの待受には、信頼できるネットワークを選び、許可する端末の IPv4 アドレスを指定してから開始操作が必要です。通信は暗号化されません。接続先やコードを画面共有や写真に残さないでください。
+
+**New pairing code** を押し、許可したスマートフォンで QR コードを読み取ります。手入力する場合はスマートフォンで表示先のアドレスを開き、4 桁のコードを入力します。ペアリングが成立した時点、期限切れ、または **Close pairing** でコードは無効になります。ループバック接続では同じパソコンから手入力します。
 
 ## カスタム機器を編集する
 

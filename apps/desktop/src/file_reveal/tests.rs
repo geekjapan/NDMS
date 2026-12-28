@@ -421,6 +421,15 @@ fn f1839_folder_command_passes_one_existing_canonical_literal_path() {
     #[cfg(target_os = "linux")]
     assert_eq!(open.get_program(), "xdg-open");
     assert_eq!(open.get_args().collect::<Vec<_>>(), [folder.as_os_str()]);
+    let reveal = command_for_location(&folder, true, true).unwrap();
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        reveal.get_args().collect::<Vec<_>>(),
+        ["-R".as_ref(), folder.as_os_str()]
+    );
+    #[cfg(target_os = "linux")]
+    assert_eq!(reveal.get_args().collect::<Vec<_>>(), [root.as_os_str()]);
+
     let link = root.join("alias");
     std::os::unix::fs::symlink(&folder, &link).unwrap();
     assert!(command_for(&link, true).is_err());

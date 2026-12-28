@@ -250,7 +250,8 @@ pub(crate) fn renderer(
                 && track["instrument"]["kind"].as_i64() == Some(-1)
                 && track["instrument"]["pluginId"].is_string()
             {
-                instrument.loading_midi = Some(crate::instrument::LoadingMidi::new()?);
+                instrument.loading_midi =
+                    Some(ndms_racks::LoadingMidi::new().map_err(RenderError::MidiAllocation)?);
             }
             if chases_external_routes {
                 instrument.wire = Some(crate::instrument::SourceWire::new(matches!(
@@ -540,6 +541,18 @@ pub(crate) fn renderer(
         };
     }
     let (streams, streaming_observer) = audio_by_path.start()?;
+    if custom.expects_replacement() {
+        let instruments = prepared.iter().filter(|track| {
+            matches!(track, TrackSource::Instrument(source)
+                if matches!(&source.instrument, TrackInstrument::Custom(device) if device.replacing()))
+        }).count();
+        if instruments + effects.replacement_count() != 1 {
+            return Err(RenderError::Custom {
+                location: "live edit".into(),
+                source: crate::custom::CustomError::Invalid("missing or duplicate replacement"),
+            });
+        }
+    }
     let renderer = Renderer {
         external_midi_clock: None,
         sample_rate,

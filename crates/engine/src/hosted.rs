@@ -599,6 +599,7 @@ pub(crate) struct HostedInserts {
     processors: HashMap<EffectId, HostedProcessor>,
     racks: HashMap<EffectId, ndms_racks::RackHosts>,
     pub(crate) clock: Option<Arc<HostedClock>>,
+    pub(crate) allow_unavailable_rack_children: bool,
 }
 
 impl HostedInserts {
@@ -616,7 +617,9 @@ impl HostedInserts {
     }
 
     pub(crate) fn take_rack(&mut self, owner: EffectId) -> ndms_racks::RackHosts {
-        self.racks.remove(&owner).unwrap_or_default()
+        let mut rack = self.racks.remove(&owner).unwrap_or_default();
+        rack.allow_unavailable = self.allow_unavailable_rack_children;
+        rack
     }
 
     pub(crate) fn reject_unused_racks(&self) -> Result<(), HostedInsertError> {

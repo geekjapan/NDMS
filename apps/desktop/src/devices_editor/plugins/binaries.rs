@@ -590,6 +590,32 @@ fn scan(
     Ok(receiver)
 }
 
+#[cfg(all(test, target_os = "macos"))]
+impl super::PluginInspector {
+    pub(in crate::devices_editor) fn seed_reviewed_test_instrument(
+        &mut self,
+        generation: u64,
+        plugin: PluginId,
+        binary: ApprovedBinary,
+    ) {
+        self.binaries.generation = Some(generation);
+        self.binaries.approved.insert(
+            plugin,
+            (
+                PluginDescriptor {
+                    id: plugin,
+                    name: "Fixture".into(),
+                    vendor: None,
+                    category: None,
+                    version: 1,
+                    instrument: true,
+                },
+                binary,
+            ),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -656,9 +682,12 @@ mod tests {
             stamp,
             track,
             rack,
-            rack_slot: 0,
-            chain: 0,
-            slot: 0,
+            rack_slot: Some(0),
+            address: ndms_session::RackHostedAddress {
+                drum: None,
+                chain: 0,
+                slot: Some(0),
+            },
             plugin,
             enabled: true,
         };

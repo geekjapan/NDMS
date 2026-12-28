@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::{net::Ipv4Addr, time::Duration};
+use std::{io, net::Ipv4Addr, time::Duration};
 
 use eframe::egui::{self, ScrollArea, Ui};
 use ndms_remote::{
-    Access, ArticulationSelection, Client, Device, HostCapabilities, PrivateNetwork, RemoteEvent,
-    RemoteHub,
+    Access, ArticulationSelection, Client, Device, HostCapabilities, LocalAddress, PrivateNetwork,
+    RemoteEvent, RemoteHub, local_addresses,
 };
 use ndms_session::{ProjectSession, TrackId};
 use ndms_transport::Transport;
@@ -16,6 +16,7 @@ use crate::{
 };
 
 mod presentation;
+mod qr;
 
 pub(crate) struct RemoteSessionPresentation<'a> {
     pub(crate) selection: Option<SessionSelection>,
@@ -42,6 +43,7 @@ enum Intent {
 #[derive(Default)]
 pub(crate) struct RemotePanel {
     hub: RemoteHub,
+    pairing_qr: Option<qrcode::QrCode>,
     capabilities: HostCapabilities,
     error: Option<String>,
     drain: bool,
@@ -52,9 +54,24 @@ pub(crate) struct RemotePanel {
 #[derive(Default)]
 struct ListenSettings {
     port: String,
+    address_choice: AddressChoice,
+    local_addresses: Option<io::Result<Vec<LocalAddress>>>,
+    automatic_address_changed: bool,
     private_ip: String,
     client_ips: String,
     accepted: bool,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum AddressChoice {
+    #[default]
+    Automatic,
+    Listed(Ipv4Addr),
+    Manual,
+}
+
+fn link_label(link: &LocalAddress) -> String {
+    format!("{} · {}", link.kind.label(), link.address)
 }
 
 impl ListenSettings {
@@ -71,11 +88,23 @@ impl ListenSettings {
     }
 
     fn private_network(&self) -> Result<PrivateNetwork, String> {
-        let address = self
-            .private_ip
-            .trim()
-            .parse::<Ipv4Addr>()
-            .map_err(|_| "Enter this computer’s private IPv4 address.")?;
+        let links = self.addresses();
+        let address = match self.address_choice {
+            AddressChoice::Automatic => links
+                .first()
+                .map(|link| link.address)
+                .ok_or("No local address is available. Refresh or enter it manually.")?,
+            AddressChoice::Listed(address) => links
+                .iter()
+                .find(|link| link.address == address)
+                .map(|link| link.address)
+                .ok_or("That address is no longer listed. Choose another address.")?,
+            AddressChoice::Manual => self
+                .private_ip
+                .trim()
+                .parse::<Ipv4Addr>()
+                .map_err(|_| "Enter this computer’s private IPv4 address.")?,
+        };
         let peers = self
             .client_ips
             .split(',')
@@ -85,7 +114,83 @@ impl ListenSettings {
         PrivateNetwork::new(address, peers).map_err(|error| error.to_string())
     }
 
-    fn controls(&mut self, ui: &mut Ui, has_project: bool) -> Option<Intent> {
+    fn addresses(&self) -> &[LocalAddress] {
+        self.local_addresses
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn address_controls(
+        &mut self,
+        ui: &mut Ui,
+        read_addresses: impl FnOnce() -> io::Result<Vec<LocalAddress>>,
+    ) {
+        let address_label = ui.label("This computer’s private IPv4 address");
+        if ui.button("Refresh local addresses").clicked() || self.local_addresses.is_none() {
+            self.local_addresses = Some(read_addresses());
+            self.automatic_address_changed = false;
+            self.accepted = false;
+        }
+        if self.local_addresses.as_ref().is_some_and(Result::is_err) {
+            ui.label(theme::secondary(
+                "Could not read local addresses. Enter an address manually.",
+            ));
+        }
+        let addresses = self.addresses();
+        let automatic = addresses.first().map_or_else(
+            || "Automatic · no address".into(),
+            |link| format!("Automatic · {}", link_label(link)),
+        );
+        let selected = match self.address_choice {
+            AddressChoice::Automatic => automatic.clone(),
+            AddressChoice::Listed(address) => addresses
+                .iter()
+                .find(|link| link.address == address)
+                .map_or_else(|| address.to_string(), link_label),
+            AddressChoice::Manual => "Enter manually".into(),
+        };
+        let mut choice = self.address_choice;
+        egui::ComboBox::from_id_salt("remote-private-address")
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut choice, AddressChoice::Automatic, automatic);
+                for link in addresses {
+                    ui.selectable_value(
+                        &mut choice,
+                        AddressChoice::Listed(link.address),
+                        link_label(link),
+                    );
+                }
+                ui.selectable_value(&mut choice, AddressChoice::Manual, "Enter manually");
+            })
+            .response
+            .labelled_by(address_label.id);
+        if self.address_choice != choice {
+            self.address_choice = choice;
+            self.automatic_address_changed = false;
+            self.accepted = false;
+        }
+        if self.address_choice == AddressChoice::Manual
+            && ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.private_ip)
+                        .desired_width(160.0)
+                        .char_limit(15),
+                )
+                .labelled_by(address_label.id)
+                .changed()
+        {
+            self.accepted = false;
+        }
+    }
+
+    fn controls(
+        &mut self,
+        ui: &mut Ui,
+        has_project: bool,
+        mut read_addresses: impl FnMut() -> io::Result<Vec<LocalAddress>>,
+    ) -> Option<Intent> {
         ui.label(theme::secondary(
             "Remote is stopped. Choose how clients can connect.",
         ));
@@ -119,19 +224,14 @@ impl ListenSettings {
         ui.label(theme::secondary(
             "Use a fixed port for a local USB forward.",
         ));
-        ui.collapsing("Private network · unencrypted HTTP", |ui| {
+        let private = ui.collapsing("Private network · unencrypted HTTP", |ui| {
             ui.colored_label(theme::DANGER, "Plaintext HTTP and WebSocket");
             ui.label(
-                "Someone who can observe or interfere with this network can read pairing codes, +                 session tokens, project data and control messages. Start only on a network you +                 trust. Control approval permits transport and editing actions.",
+                "Someone who can observe or interfere with this network can read pairing codes, \
+                 session tokens, project data and control messages. Start only on a network you \
+                 trust. Control approval permits transport and editing actions.",
             );
-            ui.label("This computer’s private IPv4 address");
-            let address_changed = ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.private_ip)
-                        .desired_width(160.0)
-                        .char_limit(15),
-                )
-                .changed();
+            self.address_controls(ui, &mut read_addresses);
             ui.label("Allowed client IPv4 addresses (comma-separated)");
             let peers_changed = ui
                 .add(
@@ -140,7 +240,7 @@ impl ListenSettings {
                         .char_limit(272),
                 )
                 .changed();
-            if address_changed || peers_changed {
+            if peers_changed {
                 self.accepted = false;
             }
             let network = self.private_network();
@@ -150,7 +250,10 @@ impl ListenSettings {
                 ui.colored_label(theme::DANGER, message);
             }
             ui.add_enabled_ui(has_project && network.is_ok() && port.is_ok(), |ui| {
-                ui.checkbox(&mut self.accepted, "I trust this network and accept plaintext access for this start.");
+                ui.checkbox(
+                    &mut self.accepted,
+                    "I trust this network and accept plaintext access for this start.",
+                );
             });
             if let (Ok(network), Ok(port)) = (network, port)
                 && ui
@@ -161,12 +264,29 @@ impl ListenSettings {
                     .clicked()
             {
                 self.accepted = false;
-                return Some(Intent::StartPrivate(network, port));
+                if self.address_choice == AddressChoice::Automatic {
+                    let approved_address = self.addresses().first().copied();
+                    self.local_addresses = Some(read_addresses());
+                    self.automatic_address_changed =
+                        self.addresses().first().copied() != approved_address;
+                }
+                if !self.automatic_address_changed {
+                    return Some(Intent::StartPrivate(network, port));
+                }
+                ui.ctx().request_repaint();
+            }
+            if self.automatic_address_changed {
+                ui.colored_label(
+                    theme::DANGER,
+                    "The automatic address changed. Check the address and confirm again.",
+                );
             }
             None
-        })
-        .body_returned
-        .flatten()
+        });
+        if private.body_returned.is_none() {
+            self.local_addresses = None;
+        }
+        private.body_returned.flatten()
     }
 }
 
@@ -219,7 +339,9 @@ impl RemotePanel {
     }
 
     pub(crate) fn stop(&mut self) {
+        self.pairing_qr = None;
         self.listen.accepted = false;
+        self.listen.local_addresses = None;
         self.presentation.clear();
         if self.running() {
             self.hub.stop();
@@ -248,7 +370,7 @@ impl RemotePanel {
                 } else {
                     ui.label(theme::secondary("Loopback only"));
                 }
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.colored_label(theme::GREEN, "Listening");
                     ui.hyperlink_to(
                         format!("Open client at {address}"),
@@ -258,11 +380,12 @@ impl RemotePanel {
                         action = Some(Intent::Stop);
                     }
                 });
-                ui.horizontal(|ui| {
+                let code = self.hub.active_pairing_code();
+                ui.horizontal_wrapped(|ui| {
                     if ui.add(theme::primary_button("New pairing code")).clicked() {
                         action = Some(Intent::NewCode);
                     }
-                    if let Some(code) = self.hub.active_pairing_code() {
+                    if let Some(code) = &code {
                         ui.label(theme::digits(code.as_str(), 16.0));
                         ui.label(theme::secondary(format!(
                             "{} s left",
@@ -273,9 +396,18 @@ impl RemotePanel {
                         }
                     }
                 });
+                if code.is_some() && self.hub.is_private() {
+                    if let Some(qr) = &self.pairing_qr {
+                        qr::show(ui, qr);
+                    } else {
+                        ui.label(theme::secondary(
+                            "QR unavailable. Enter the pairing code on your phone.",
+                        ));
+                    }
+                }
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
             } else {
-                action = self.listen.controls(ui, session.is_some());
+                action = self.listen.controls(ui, session.is_some(), local_addresses);
                 if session.is_none() {
                     ui.label(theme::secondary("Open a project first."));
                 }
@@ -352,15 +484,21 @@ impl RemotePanel {
             }
             Intent::Stop => self.stop(),
             Intent::NewCode => {
-                if !self.running() {
-                    return Err("Start Remote before pairing.".into());
-                }
+                let address = self.hub.address().ok_or("Start Remote before pairing.")?;
                 self.hub.rotate_code();
-                self.hub
+                self.pairing_qr = None;
+                let code = self
+                    .hub
                     .pairing_code()
                     .map_err(|_| "Could not create a pairing code.")?;
+                if self.hub.is_private() {
+                    self.pairing_qr = qr::encode(address, code.as_str());
+                }
             }
-            Intent::ClosePairing => self.hub.rotate_code(),
+            Intent::ClosePairing => {
+                self.hub.rotate_code();
+                self.pairing_qr = None;
+            }
             Intent::Access(id, access) => {
                 if !self.hub.set_access(&id, access) {
                     return Err("This client is no longer paired.".into());
@@ -396,6 +534,9 @@ impl RemotePanel {
             .tick_with_articulation_selection(session, transport, notes, |event| {
                 events.push(event)
             });
+        if self.pairing_qr.is_some() && self.hub.active_pairing_code().is_none() {
+            self.pairing_qr = None;
+        }
         self.drain = false;
         events
     }
@@ -457,6 +598,158 @@ mod tests {
     use super::*;
 
     #[test]
+    fn remote_address_choice_requires_explicit_start_and_fresh_trust() {
+        use egui::accesskit::{Action, ActionRequest};
+        use ndms_remote::LocalAddressKind;
+
+        let usb = Ipv4Addr::new(192, 168, 42, 1);
+        let wifi = Ipv4Addr::new(192, 168, 1, 10);
+        let peer = Ipv4Addr::new(192, 168, 1, 20);
+        let links = std::cell::RefCell::new(vec![
+            LocalAddress {
+                address: usb,
+                kind: LocalAddressKind::Usb,
+            },
+            LocalAddress {
+                address: wifi,
+                kind: LocalAddressKind::Wifi,
+            },
+        ]);
+        let read_count = std::cell::Cell::new(0);
+        let mut settings = ListenSettings {
+            client_ips: peer.to_string(),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        crate::theme::install_offscreen(&ctx, false);
+        ctx.enable_accesskit();
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let mut output = egui::FullOutput::default();
+        let mut step = |click: Option<&str>| {
+            let event = click.map(|label| {
+                let nodes = &output
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .unwrap()
+                    .nodes;
+                let (target, _) = nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some(label) || node.value() == Some(label))
+                    .unwrap_or_else(|| panic!("missing {label}"));
+                egui::Event::AccessKitActionRequest(ActionRequest {
+                    target: *target,
+                    action: Action::Click,
+                    data: None,
+                })
+            });
+            let mut intent = None;
+            output = ctx.run(
+                egui::RawInput {
+                    events: event.into_iter().collect(),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(330.0, 790.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if let Some(action) = settings.controls(ui, true, || {
+                            read_count.set(read_count.get() + 1);
+                            Ok(links.borrow().clone())
+                        }) {
+                            intent = Some(action);
+                        }
+                    });
+                },
+            );
+            intent
+        };
+
+        assert!(step(None).is_none());
+        assert!(matches!(
+            step(Some("Start on this computer")),
+            Some(Intent::StartLoopback(0))
+        ));
+        assert!(step(None).is_none());
+        assert_eq!(read_count.get(), 0);
+        assert!(step(Some("Private network · unencrypted HTTP")).is_none());
+        assert!(step(None).is_none());
+        assert_eq!(read_count.get(), 1);
+        let start = Some("Start private network access");
+        let trust = Some("I trust this network and accept plaintext access for this start.");
+        assert!(step(start).is_none());
+        assert!(step(trust).is_none());
+        assert!(matches!(
+            step(start),
+            Some(Intent::StartPrivate(network, 0)) if network == PrivateNetwork::new(usb, [peer]).unwrap()
+        ));
+        assert!(step(trust).is_none());
+        assert!(step(Some("Automatic · USB · 192.168.42.1")).is_none());
+        assert!(step(None).is_none());
+        assert!(step(Some("Wi-Fi · 192.168.1.10")).is_none());
+        assert!(step(None).is_none());
+        assert!(step(start).is_none());
+        assert!(step(trust).is_none());
+        assert!(matches!(
+            step(start),
+            Some(Intent::StartPrivate(network, 0)) if network == PrivateNetwork::new(wifi, [peer]).unwrap()
+        ));
+        assert!(step(trust).is_none());
+        assert!(step(Some("Refresh local addresses")).is_none());
+        assert_eq!(read_count.get(), 3);
+        assert!(step(start).is_none());
+
+        assert!(step(Some("Wi-Fi · 192.168.1.10")).is_none());
+        assert!(step(None).is_none());
+        assert!(step(Some("Automatic · USB · 192.168.42.1")).is_none());
+        assert!(step(None).is_none());
+        assert!(step(trust).is_none());
+        links.borrow_mut().remove(0);
+        assert!(step(start).is_none());
+        assert_eq!(read_count.get(), 4);
+        assert!(step(start).is_none());
+        assert!(step(trust).is_none());
+        assert!(matches!(
+            step(start),
+            Some(Intent::StartPrivate(network, 0)) if network == PrivateNetwork::new(wifi, [peer]).unwrap()
+        ));
+        assert!(step(trust).is_none());
+        links.borrow_mut()[0].kind = LocalAddressKind::Ethernet;
+        assert!(step(start).is_none());
+        assert!(step(start).is_none());
+        assert!(step(trust).is_none());
+        links.borrow_mut().clear();
+        assert!(step(start).is_none());
+        assert!(step(None).is_none());
+        assert_eq!(read_count.get(), 7);
+    }
+
+    #[test]
+    fn remote_address_choice_preserves_literal_entry_and_requires_peers() {
+        let address = Ipv4Addr::new(192, 168, 42, 1);
+        let mut settings = ListenSettings {
+            address_choice: AddressChoice::Listed(address),
+            local_addresses: Some(Ok(Vec::new())),
+            private_ip: address.to_string(),
+            ..Default::default()
+        };
+        assert!(settings.private_network().is_err());
+        settings.address_choice = AddressChoice::Manual;
+        assert!(settings.private_network().is_err());
+        settings.client_ips = "10.0.0.1, 10.0.0.2".into();
+        assert_eq!(
+            settings.private_network().unwrap(),
+            PrivateNetwork::new(
+                address,
+                [Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2)]
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
     fn remote_is_opt_in_and_a_stop_closes_listener_and_pairing() {
         let mut panel = RemotePanel::default();
         let mutate = |panel: &mut RemotePanel, session: &ProjectSession, intent| {
@@ -482,7 +775,10 @@ mod tests {
 
         mutate(&mut panel, &session, Intent::NewCode);
         assert!(panel.hub.active_pairing_code().is_some());
+        assert!(panel.pairing_qr.is_none());
+        panel.pairing_qr = qr::encode("192.168.7.12:7700".parse().unwrap(), "0042");
         mutate(&mut panel, &session, Intent::ClosePairing);
+        assert!(panel.pairing_qr.is_none());
         assert!(panel.hub.active_pairing_code().is_none());
         mutate(&mut panel, &session, Intent::NewCode);
 

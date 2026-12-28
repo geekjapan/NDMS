@@ -434,7 +434,9 @@ pub(crate) struct HostPublications {
     pub live_lease: Arc<()>,
     pub midi_edit_lease: Arc<()>,
     pub script_catalogs: Option<u64>,
+    pub script_user_preset_edits: Option<u64>,
     pub script_plugin_edits: Option<u64>,
+    pub script_hosted_automation: Option<u64>,
     pub script_controllers: Option<u64>,
     pub script_output: Option<(u64, crate::SelectedMidiOutput, crate::ScriptMidiAccess)>,
     pub controllers: crate::ControllerGrants,
@@ -481,6 +483,7 @@ impl HostPublications {
         if self.script_catalogs != generation {
             self.catalog_changed();
             self.script_catalogs = generation;
+            self.script_user_preset_edits = None;
             self.script_plugin_edits = None;
         }
     }
@@ -490,6 +493,35 @@ impl HostPublications {
         if self.script_plugin_edits != generation {
             self.live_lease = Arc::default();
             self.script_plugin_edits = generation;
+        }
+    }
+
+    pub(crate) fn set_script_user_preset_edits(&mut self, generation: Option<u64>) {
+        let generation = generation.filter(|&generation| {
+            self.script_catalogs == Some(generation) && self.user_presets.is_some()
+        });
+        if self.script_user_preset_edits != generation {
+            self.live_lease = Arc::default();
+            self.script_user_preset_edits = generation;
+        }
+    }
+
+    pub(crate) fn set_script_hosted_automation(&mut self, generation: Option<u64>) {
+        if self.script_hosted_automation != generation {
+            self.live_lease = Arc::default();
+            self.script_hosted_automation = generation;
+        }
+    }
+
+    pub(crate) fn set_automation(
+        &mut self,
+        next: Option<crate::automation_controls::AutomationPublication>,
+    ) {
+        if self.automation.as_deref() != next.as_ref() {
+            if self.script_hosted_automation.is_some() {
+                self.live_lease = Arc::default();
+            }
+            self.automation = next.map(Arc::new);
         }
     }
 

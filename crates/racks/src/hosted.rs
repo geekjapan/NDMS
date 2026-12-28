@@ -87,7 +87,7 @@ pub struct HostedInstrumentAddress {
     pub chain: usize,
 }
 
-pub trait HostedInstrument: Send {
+pub trait HostedInstrument: Send + std::any::Any {
     fn identifier(&self) -> &str;
     fn process(
         &mut self,
@@ -97,6 +97,13 @@ pub trait HostedInstrument: Send {
     );
     fn latency_frames(&self) -> usize;
     fn reset(&mut self);
+    fn can_continue_from(&self, _previous: &dyn HostedInstrument) -> bool {
+        false
+    }
+    fn continue_from(&mut self, _previous: &mut dyn HostedInstrument) {}
+    fn is_prepared_live(&self) -> bool {
+        false
+    }
     fn telemetry(&self) -> HostedTelemetry {
         HostedTelemetry::default()
     }
@@ -106,6 +113,7 @@ pub type HostedInstruments = BTreeMap<HostedInstrumentAddress, Box<dyn HostedIns
 
 #[derive(Default)]
 pub struct RackHosts {
+    pub allow_unavailable: bool,
     pub effects: HostedEffects,
     pub instruments: HostedInstruments,
 }

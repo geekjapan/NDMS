@@ -870,8 +870,8 @@ impl RackState {
                 }
                 device => {
                     if let Some(child) = chain.effects.get_mut(device as usize) {
-                        // Hosted state is opaque. The prepared audio rack drives this mapping.
-                        if self.kind == RackKind::Audio && child.is_hosted_effect() {
+                        // The prepared worker owns hosted parameters and preserves opaque state.
+                        if child.is_hosted_effect() {
                             continue;
                         }
                         changed |= map_audio(child, parameter, target)?;
@@ -1215,7 +1215,7 @@ fn map_instrument(child: &mut Child, parameter: usize, target: f32) -> Result<bo
         Payload::Rack(rack) => return rack.apply_macro_with_changes(parameter, target),
         Payload::Bytes(bytes) => bytes,
     };
-    if child.kind == -1 && child.plugin_id.is_empty() {
+    if child.kind == -1 {
         return Ok(false);
     }
     let registration = ndms_instruments::REGISTRATIONS

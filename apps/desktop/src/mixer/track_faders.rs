@@ -2,11 +2,12 @@
 // The compact meter and fader interaction follow Nota's Controls/MeterFader.cs.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use eframe::egui::accesskit::{Action, ActionData};
 
 use ndms_engine::{MixTarget, MixerAutomation, NodeId, prepare_mixer_automation};
+use ndms_project::ProjectDocument;
 
 use super::*;
 use crate::control_automation::Control;
@@ -32,48 +33,42 @@ pub(super) struct TrackCurves {
 }
 
 impl TrackCurves {
-    pub(super) fn at(&self, beat: f64, track: &Track) -> Values {
-        let sample = |curve: &MixerAutomation, base| {
-            if curve.points().is_empty() {
+    pub(super) fn at(&self, beat: f64, track: &Track, [gain, pan]: [bool; 2]) -> Values {
+        let sample = |curve: &MixerAutomation, base, overridden| {
+            if overridden || curve.points().is_empty() {
                 base
             } else {
                 f64::from(curve.value_at(beat))
             }
         };
         Values {
-            gain: sample(&self.gain, track.volume),
-            pan: sample(&self.pan, track.pan).clamp(-1.0, 1.0),
+            gain: sample(&self.gain, track.volume, gain),
+            pan: sample(&self.pan, track.pan, pan).clamp(-1.0, 1.0),
         }
     }
 }
 
 pub(super) fn curves(ui: &Ui, session: &ProjectSession) -> Arc<[TrackCurves]> {
     let key = Id::new("mixer-track-curves");
-    let stamp = session.stamp();
+    let identity = session.document_identity();
     if let Some((_, curves)) = ui
-        .data(|data| data.get_temp::<(Stamp, Arc<[TrackCurves]>)>(key))
-        .filter(|(previous, _)| *previous == stamp)
+        .data(|data| data.get_temp::<(Weak<ProjectDocument>, Arc<[TrackCurves]>)>(key))
+        .filter(|(previous, _)| previous.ptr_eq(&identity))
     {
         return curves;
     }
-    let curves: Arc<[TrackCurves]> = session
-        .playback_document()
-        .ok()
-        .map(|document| {
-            let manifest = document.manifest();
-            let read = |target| prepare_mixer_automation(manifest, target).unwrap_or_default();
-            (0..array(&manifest["tracks"]).len())
-                .map(|index| {
-                    let track = NodeId::Track(index);
-                    TrackCurves {
-                        gain: read(MixTarget::Volume(track)),
-                        pan: read(MixTarget::Pan(track)),
-                    }
-                })
-                .collect()
+    let manifest = session.document().manifest();
+    let read = |target| prepare_mixer_automation(manifest, target).unwrap_or_default();
+    let curves: Arc<[TrackCurves]> = (0..array(&manifest["tracks"]).len())
+        .map(|index| {
+            let track = NodeId::Track(index);
+            TrackCurves {
+                gain: read(MixTarget::Volume(track)),
+                pan: read(MixTarget::Pan(track)),
+            }
         })
-        .unwrap_or_default();
-    ui.data_mut(|data| data.insert_temp(key, (stamp, Arc::clone(&curves))));
+        .collect();
+    ui.data_mut(|data| data.insert_temp(key, (identity, Arc::clone(&curves))));
     curves
 }
 

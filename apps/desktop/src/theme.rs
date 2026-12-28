@@ -48,6 +48,9 @@ pub(crate) const TRACKS: [Color32; 9] = [
     Color32::from_rgb(212, 156, 146),
 ];
 
+pub(crate) const SCRIPT_REGULAR: &str = "script-regular";
+pub(crate) const SCRIPT_SEMIBOLD: &str = "script-semibold";
+
 fn display_family() -> FontFamily {
     FontFamily::Name("display".into())
 }
@@ -123,12 +126,11 @@ pub fn install(ctx: &egui::Context) {
 }
 
 fn platform_fonts() -> FontDefinitions {
-    #[allow(unused_mut)]
     let mut fonts = builtin_fonts();
 
     #[cfg(all(not(test), target_os = "macos"))]
     {
-        use eframe::egui::FontData;
+        use egui::FontData;
         use std::sync::Arc;
 
         // Use the installed faces so Japanese editing needs no bundled system fonts.
@@ -191,6 +193,24 @@ fn platform_fonts() -> FontDefinitions {
 
     #[cfg(all(not(test), any(target_os = "windows", target_os = "linux")))]
     japanese_fonts::add_installed(&mut fonts);
+
+    for (name, bytes) in [
+        (
+            SCRIPT_REGULAR,
+            include_bytes!("../fonts/GeistMono-Regular.ttf").as_slice(),
+        ),
+        (
+            SCRIPT_SEMIBOLD,
+            include_bytes!("../fonts/GeistMono-SemiBold.ttf").as_slice(),
+        ),
+    ] {
+        let mut faces = fonts.families[&FontFamily::Monospace].clone();
+        faces.insert(0, name.to_owned());
+        fonts.families.insert(FontFamily::Name(name.into()), faces);
+        fonts
+            .font_data
+            .insert(name.to_owned(), typography::geist(bytes));
+    }
 
     fonts
 }

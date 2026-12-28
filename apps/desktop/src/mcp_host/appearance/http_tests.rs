@@ -31,7 +31,7 @@ pub(in crate::mcp_host) fn start(
     app
 }
 
-pub(in crate::mcp_host) fn call(
+pub(crate) fn call(
     app: &mut Desktop,
     ctx: &Context,
     tool: &str,
@@ -175,7 +175,8 @@ fn desktop_appearance_http_grants_try_on_and_offscreen_preview() {
     assert_eq!(appearance(&mut app)["choice"]["look"], "new");
 
     theme["id"] = json!("synthetic");
-    theme["radius"]["steps"]["card"] = json!(11);
+    theme["kind"] = json!("light");
+    theme["radius"] = json!({"scale":1.5,"steps":{"card":11}});
     let trial = json!({"theme":theme.to_string()});
     assert_eq!(accept(&mut app, "try_on_theme", trial)["wearing"], true);
     let temporary = appearance(&mut app);
@@ -183,11 +184,13 @@ fn desktop_appearance_http_grants_try_on_and_offscreen_preview() {
     assert_eq!(temporary["tryOn"], true);
     assert_eq!(temporary["choice"]["single"], "ndms-studio");
     assert_eq!(ctx.style().visuals.window_corner_radius.nw, 11);
+    assert_eq!(ctx.theme(), egui::Theme::Light);
     assert_eq!(
         accept(&mut app, "revert_try_on", json!({})),
         json!({"worn":"ndms-studio"})
     );
     assert_eq!(appearance(&mut app)["tryOn"], false);
+    assert_eq!(ctx.theme(), egui::Theme::Dark);
     assert_eq!(ctx.style().visuals.window_corner_radius.nw, 8);
 
     app.mcp.host.appearance.allow_render = true;

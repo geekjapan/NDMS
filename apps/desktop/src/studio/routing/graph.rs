@@ -630,12 +630,21 @@ impl Editor {
                                         &title,
                                     )
                                 });
-                                if response.drag_started_by(egui::PointerButton::Primary) {
+                                let starts_patch =
+                                    if cv_source && matches!(node.id, NodeId::Modulator(..)) {
+                                        // The first motion can arrive together with the release.
+                                        response.is_pointer_button_down_on()
+                                            && ui.input(|i| i.pointer.primary_pressed())
+                                    } else {
+                                        response.drag_started_by(egui::PointerButton::Primary)
+                                    };
+                                if starts_patch {
                                     self.cv = cv::Editor::default();
                                     self.patch = Some((stamp, port));
                                 }
                                 if cv_source {
                                     if response.clicked() {
+                                        self.patch = None;
                                         self.cv.start(graph, node, port);
                                     }
                                     continue;

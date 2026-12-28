@@ -111,13 +111,13 @@ impl HostedBinding {
             && same_binary(self.binary.as_ref(), other.binary.as_ref())
     }
 
-    pub(super) fn rack_address(&self) -> Option<ndms_racks::HostedEffectAddress> {
-        let leaf = self.rack.as_ref()?;
-        Some(ndms_racks::HostedEffectAddress {
-            drum: None,
-            chain: leaf.chain,
-            slot: leaf.slot,
-        })
+    pub(super) fn rack_address(&self) -> Option<ndms_session::RackHostedAddress> {
+        self.rack.as_ref().map(|leaf| leaf.address)
+    }
+
+    fn is_instrument(&self) -> bool {
+        self.rack_address()
+            .map_or(self.slot.is_none(), |address| address.slot.is_none())
     }
 
     fn owner_mut<'a>(&self, manifest: &'a mut serde_json::Value) -> &'a mut serde_json::Value {
@@ -251,7 +251,7 @@ impl Loads {
                 },
                 Phase::Loading(worker) => match worker.control.poll_event() {
                     Some(PluginEvent::Ready(info))
-                        if info.instrument == entry.binding.slot.is_none() =>
+                        if info.instrument == entry.binding.is_instrument() =>
                     {
                         let Phase::Loading(worker) =
                             std::mem::replace(&mut entry.phase, Phase::Submitted(stamp))
@@ -438,7 +438,7 @@ impl Entry {
                 device,
             } => {
                 return session
-                    .hosted_rack_effect(track, rack, device, self.binding.id)
+                    .hosted_rack_child(track, rack, device, self.binding.id)
                     .is_some_and(|current| {
                         !current.bypassed
                             && self
@@ -500,8 +500,11 @@ impl Entry {
                     };
                     let identifier = launch.id.to_string();
                     let marker = journal.as_deref().and_then(|root| {
-                        let name = device["name"]
-                            .as_str()
+                        let name = launch
+                            .rack
+                            .is_none()
+                            .then(|| device["name"].as_str())
+                            .flatten()
                             .filter(|name| !name.is_empty())
                             .unwrap_or(&identifier);
                         Marker::begin(root, launch.id, name).ok()
@@ -551,8 +554,8 @@ impl Playback {
         binary: Option<ApprovedBinary>,
     ) -> Result<bool, String> {
         let device = session
-            .rack_effect_id(request.rack, request.chain, request.slot)
-            .ok_or("The rack effect changed before approval.")?;
+            .rack_hosted_id(request.rack, request.address)
+            .ok_or("The rack plug-in changed before approval.")?;
         let owner = HostedOwner::Rack {
             track: request.track,
             rack: request.rack,
@@ -560,16 +563,16 @@ impl Playback {
         };
         if session.stamp() != request.stamp
             || session
-                .hosted_rack_effect(request.track, request.rack, device, request.plugin)
+                .hosted_rack_child(request.track, request.rack, device, request.plugin)
                 .is_none()
         {
-            return Err("The rack effect changed before approval.".into());
+            return Err("The rack plug-in changed before approval.".into());
         }
         if !request.enabled {
             return Ok(self.revoke_hosted_owner(session, owner));
         }
         if request.plugin.binary_format() != binary.as_ref().map(ApprovedBinary::format) {
-            return Err("This rack effect needs approval for its exact binary.".into());
+            return Err("This rack plug-in needs approval for its exact binary.".into());
         }
         self.install_hosted_consent(
             session,
@@ -749,7 +752,7 @@ impl Playback {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use ndms_engine::LiveMidiEvent;
     use ndms_midi::{MidiEvent, MidiEventKind};
@@ -757,6 +760,172 @@ mod tests {
 
     use crate::{Action as DesktopAction, Desktop, Workspace};
     use serde_json::json;
+
+    #[test]
+    fn f1669_saved_rack_macro_keeps_transport_ready_after_reopen_and_last_revoke() {
+        use crate::devices_editor::RackHostedRequest;
+        use ndms_plugins::{BinaryFormat, StagedBinary};
+        use ndms_racks::{Chain, Child, MacroMapping, Payload, RackKind, RackState};
+        use ndms_session::{RackEdit, RackHostedAddress};
+
+        let plugin = PluginId::Vst2(42);
+        let instrument = PluginId::Vst2(43);
+        let mut drum = RackState::empty(RackKind::Drum);
+        drum.chains.push(Chain {
+            trigger: 60,
+            instrument: Child {
+                plugin_id: instrument.to_string(),
+                payload: Payload::Bytes(b"opaque instrument program".to_vec()),
+                ..Child::default()
+            },
+            effects: vec![Child {
+                plugin_id: plugin.to_string(),
+                ..Child::default()
+            }],
+            ..Chain::default()
+        });
+        drum.mappings.push(MacroMapping {
+            macro_index: 0,
+            chain: 0,
+            device: 0,
+            parameter: 0,
+            min: 0.1,
+            max: 0.9,
+            curve: 0,
+        });
+        drum.mappings.push(MacroMapping {
+            device: -1,
+            ..drum.mappings[0]
+        });
+        drum.macro_values[0] = 0.75;
+        let mut rack = RackState::empty(RackKind::Instrument);
+        rack.chains.push(Chain {
+            instrument: Child {
+                kind: 4,
+                payload: Payload::Rack(Box::new(drum)),
+                ..Child::default()
+            },
+            ..Chain::default()
+        });
+        let (doc, reference) = ProjectDocument::new()
+            .with_plugin_state(&rack.encode().unwrap())
+            .unwrap();
+        let doc = doc
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "tracks":[{"type":1, "instrument":{"kind":3,"state":reference},
+                    "midiClips":[{"startBeat":0,"lengthBeats":2,"active":true,
+                        "notes":[{"pitch":60,"start":0,"length":1,"velocity":0.8}]}]}]
+            }))
+            .unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("rack.nota");
+        ndms_storage::save_as(&doc, &path).unwrap();
+        let doc = ProjectDocument::open(&path).unwrap();
+        assert!(Renderer::prepare(&doc, 48_000).is_err());
+        let ctx = Context::default();
+        let mut app = Desktop::empty(None, Vec::new());
+        app.workspace = Some(Workspace::new(doc, &ctx, false));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let workspace = app.workspace.as_mut().unwrap();
+        while workspace.assets.validation.is_none() {
+            assert!(Instant::now() < deadline);
+            workspace.assets.poll();
+            std::thread::yield_now();
+        }
+        assert!(app.play_ready());
+        assert!(!app.export_ready());
+        fn start_silent(app: &mut Desktop, ctx: &Context) {
+            let workspace = app.workspace.as_ref().unwrap();
+            app.playback
+                .prepare_test_output(ctx, &workspace.session, Some(0.0))
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while app.playback.connecting_output() {
+                assert!(Instant::now() < deadline);
+                app.playback
+                    .poll_graph(ctx, &workspace.session, &workspace.song.tempo, false);
+                std::thread::yield_now();
+            }
+            assert!(app.playback.playing, "{:?}", app.playback.error);
+        }
+        start_silent(&mut app, &ctx);
+
+        let binary_path = scratch
+            .path()
+            .join(if cfg!(windows) { "Gain.dll" } else { "Gain.so" });
+        std::fs::write(&binary_path, b"synthetic approval identity").unwrap();
+        let binary = StagedBinary::stage(BinaryFormat::Vst2, &binary_path)
+            .unwrap()
+            .approve();
+        let (mut effect_request, mut instrument_request) = {
+            let session = &mut app.workspace.as_mut().unwrap().session;
+            let track = session.track_id(0).unwrap();
+            let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+            let targets = [(Some(0), plugin), (None, instrument)];
+            let edits = targets.map(|(slot, plugin_id)| Command::EditNestedDrumRack {
+                rack,
+                outer_chain: 0,
+                edit: RackEdit::ActivateHostedChild {
+                    chain: 0,
+                    slot,
+                    plugin_id,
+                },
+            });
+            session.apply(session.stamp(), &edits).unwrap();
+            let requests = targets.map(|(slot, plugin)| RackHostedRequest {
+                stamp: session.stamp(),
+                track,
+                rack,
+                rack_slot: None,
+                address: RackHostedAddress {
+                    drum: Some(0),
+                    chain: 0,
+                    slot,
+                },
+                plugin,
+                enabled: true,
+            });
+            let [effect, instrument] = requests;
+            let saved = session.rack_state(rack).unwrap();
+            let drum = saved.chains[0].instrument.payload.rack().unwrap();
+            assert_eq!(drum.mappings[1].device, -1);
+            assert_eq!(
+                drum.chains[0].instrument.payload.bytes(),
+                Some(b"opaque instrument program".as_slice())
+            );
+            app.playback
+                .set_rack_hosted(session, effect, Some(binary.clone()))
+                .unwrap();
+            (effect, instrument)
+        };
+        assert!(
+            !app.export_ready(),
+            "one consent left the instrument unbound"
+        );
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.playback
+            .set_rack_hosted(session, instrument_request, Some(binary))
+            .unwrap();
+        assert!(app.export_ready());
+        let session = &app.workspace.as_ref().unwrap().session;
+        instrument_request.enabled = false;
+        effect_request.enabled = false;
+        assert!(
+            app.playback
+                .set_rack_hosted(session, instrument_request, None)
+                .unwrap()
+        );
+        assert!(
+            !app.playback
+                .set_rack_hosted(session, effect_request, None)
+                .unwrap()
+        );
+        assert!(!app.playback.hosted_plan(session).unwrap().is_active());
+        assert!(app.play_ready());
+        assert!(!app.export_ready());
+        start_silent(&mut app, &ctx);
+    }
 
     #[test]
     fn f1669_rack_load_is_dry_and_revocation_only_retires_its_own_approval() {
@@ -818,9 +987,12 @@ mod tests {
             stamp: session.stamp(),
             track,
             rack,
-            rack_slot: 0,
-            chain: 0,
-            slot: 0,
+            rack_slot: Some(0),
+            address: ndms_session::RackHostedAddress {
+                drum: None,
+                chain: 0,
+                slot: Some(0),
+            },
             plugin,
             enabled: true,
         };
@@ -830,7 +1002,7 @@ mod tests {
                 .set_rack_hosted(&session, request, Some(binary.clone()))
                 .unwrap()
         );
-        request.slot = 1;
+        request.address.slot = Some(1);
         assert!(
             !playback
                 .set_rack_hosted(&session, request, Some(binary))
@@ -977,7 +1149,7 @@ mod tests {
         assert!(!playback.set_rack_hosted(&session, request, None).unwrap());
         let remaining = playback.hosted_plan(&session).unwrap();
         assert_eq!(remaining.inserts.len(), 1);
-        assert_eq!(remaining.inserts[0].rack_address().unwrap().slot, 0);
+        assert_eq!(remaining.inserts[0].rack_address().unwrap().slot, Some(0));
         assert_eq!(
             playback
                 .rack_hosted_approvals(&session)
@@ -1034,6 +1206,261 @@ mod tests {
     }
 
     #[test]
+    fn f1669_instrument_and_drum_rack_loads_are_isolated_and_keep_saved_state() {
+        use crate::devices_editor::RackHostedRequest;
+        use ndms_plugins::{BinaryFormat, StagedBinary};
+        use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+        use ndms_session::{RackEdit, RackHostedAddress};
+
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch
+            .path()
+            .join(if cfg!(windows) { "Rack.dll" } else { "Rack.so" });
+        std::fs::write(&path, b"identity only").unwrap();
+        let binary = StagedBinary::stage(BinaryFormat::Vst2, &path)
+            .unwrap()
+            .approve();
+        let plugin = PluginId::Vst2(42);
+        let state = vec![7; 32 * 1024 + 1];
+        let leaf = |state: Vec<u8>| Child {
+            plugin_id: plugin.to_string(),
+            bypassed: true,
+            payload: Payload::Bytes(state),
+            ..Child::default()
+        };
+        let mut drum = RackState::empty(RackKind::Drum);
+        drum.chains = vec![
+            Chain {
+                instrument: leaf(b"saved pad instrument".to_vec()),
+                trigger: 61,
+                ..Chain::default()
+            },
+            Chain {
+                instrument: Child {
+                    kind: 18,
+                    ..Child::default()
+                },
+                effects: vec![leaf(b"saved pad insert".to_vec())],
+                trigger: 60,
+                ..Chain::default()
+            },
+        ];
+        let mut rack = RackState::empty(RackKind::Instrument);
+        rack.chains = vec![
+            Chain {
+                instrument: leaf(state.clone()),
+                ..Chain::default()
+            },
+            Chain {
+                instrument: Child {
+                    kind: 4,
+                    payload: Payload::Rack(Box::new(drum)),
+                    ..Child::default()
+                },
+                ..Chain::default()
+            },
+        ];
+        let (doc, reference) = ProjectDocument::new()
+            .with_plugin_state(&rack.encode().unwrap())
+            .unwrap();
+        let doc = doc
+            .with_manifest(json!({
+                "formatVersion":39,
+                "tracks":[{
+                    "type":1, "instrument":{"kind":3,"state":reference},
+                    "midiClips":[{"startBeat":0,"lengthBeats":4,"active":true,
+                        "notes":[
+                            {"pitch":60,"start":0,"length":2,"velocity":0.8},
+                            {"pitch":61,"start":0,"length":2,"velocity":0.8}
+                        ]}]
+                }]
+            }))
+            .unwrap();
+        let mut reference = rack.clone();
+        reference.chains[0].instrument = Child::default();
+        let Payload::Rack(drum) = &mut reference.chains[1].instrument.payload else {
+            unreachable!()
+        };
+        drum.chains[0].instrument = Child::default();
+        let reference = doc
+            .with_replaced_plugin_state(
+                doc.manifest()["tracks"][0]["instrument"]["state"].as_str(),
+                &reference.encode().unwrap(),
+                |manifest, state| manifest["tracks"][0]["instrument"]["state"] = json!(state),
+            )
+            .unwrap();
+        let dry = Renderer::prepare(&reference, 48_000)
+            .unwrap()
+            .render(1024, 128)
+            .unwrap();
+
+        let mut session = ProjectSession::new(doc);
+        let track = session.track_id(0).unwrap();
+        let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let addresses = [
+            RackHostedAddress {
+                drum: None,
+                chain: 0,
+                slot: None,
+            },
+            RackHostedAddress {
+                drum: Some(1),
+                chain: 0,
+                slot: None,
+            },
+            RackHostedAddress {
+                drum: Some(1),
+                chain: 1,
+                slot: Some(0),
+            },
+        ];
+        let mut playback = Playback::default();
+        let mut senders = Vec::new();
+        let mut cancellations = Vec::new();
+        let mut devices = Vec::new();
+        for address in addresses {
+            let edit = RackEdit::ActivateHostedChild {
+                chain: address.chain,
+                slot: address.slot,
+                plugin_id: plugin,
+            };
+            let command = address.drum.map_or_else(
+                || Command::EditRack {
+                    rack,
+                    edit: edit.clone(),
+                },
+                |outer_chain| Command::EditNestedDrumRack {
+                    rack,
+                    outer_chain,
+                    edit: edit.clone(),
+                },
+            );
+            session.apply(session.stamp(), &[command]).unwrap();
+            let request = RackHostedRequest {
+                stamp: session.stamp(),
+                track,
+                rack,
+                rack_slot: None,
+                address,
+                plugin,
+                enabled: true,
+            };
+            playback
+                .set_rack_hosted(&session, request, Some(binary.clone()))
+                .unwrap();
+            let device = session.rack_hosted_id(rack, address).unwrap();
+            devices.push(device);
+            let binding = playback
+                .hosted_plan(&session)
+                .unwrap()
+                .inserts
+                .pop()
+                .unwrap();
+            assert_eq!(binding.is_instrument(), address.slot.is_none());
+            let (sender, receiver) = mpsc::channel();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            senders.push(sender);
+            cancellations.push(Arc::clone(&cancelled));
+            playback.hosted_loads.entries.push(Entry {
+                binding,
+                rate: 48_000,
+                frames: 64,
+                deadline: Instant::now(),
+                phase: Phase::Preparing(Launch {
+                    receiver,
+                    cancel: CancelPreparation(cancelled),
+                }),
+            });
+        }
+        assert!(Renderer::prepare(session.document(), 48_000).is_err());
+        let ctx = Context::default();
+        let plan = playback.hosted_plan(&session).unwrap();
+        let staged = playback.hosted_loads.stage_graph(&session, plan, true);
+        let graph = prepare_graph(
+            &ctx,
+            &session,
+            staged,
+            48_000,
+            Some(64),
+            Vec::new(),
+            GraphDestination::Publish {
+                beat: 0.0,
+                change: GraphChange::Replace,
+            },
+        )
+        .unwrap();
+        let (_, result) = graph.result.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (mut rendered, _) = result.unwrap();
+        let actual = rendered.renderer.render(1024, 128).unwrap();
+        assert!(dry.frames.iter().any(|frame| frame[0] != 0.0));
+        assert_eq!(actual.frames, dry.frames);
+
+        let stale = session.stamp();
+        session
+            .apply(
+                stale,
+                &[Command::EditRack {
+                    rack,
+                    edit: RackEdit::MoveChain { chain: 1, index: 0 },
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            session.rack_hosted_id(
+                rack,
+                RackHostedAddress {
+                    drum: Some(0),
+                    ..addresses[1]
+                }
+            ),
+            Some(devices[1])
+        );
+        assert_eq!(
+            session.rack_hosted_id(
+                rack,
+                RackHostedAddress {
+                    drum: Some(0),
+                    ..addresses[2]
+                }
+            ),
+            Some(devices[2])
+        );
+        let current = session.stamp();
+        let manifest = session.document().manifest().clone();
+        for (device, action, stamp) in [
+            (devices[1], Action::GiveUp, stale),
+            (devices[1], Action::KeepWaiting, current),
+            (devices[0], Action::GiveUp, current),
+        ] {
+            playback.hosted_load_action(&ctx, &session, stamp, track, device, action);
+        }
+        let statuses = playback.hosted_loads.statuses(&session);
+        assert!(matches!(statuses[&(track, devices[0])], Status::Failed(_)));
+        assert!(matches!(statuses[&(track, devices[1])], Status::Loading));
+        assert!(matches!(statuses[&(track, devices[2])], Status::TimedOut));
+        assert!(cancellations[0].load(Ordering::Acquire));
+        assert!(!cancellations[1].load(Ordering::Acquire));
+        assert!(!cancellations[2].load(Ordering::Acquire));
+
+        // The oversized synthetic state makes playback preparation fail before launching any worker.
+        playback.hosted_load_action(&ctx, &session, current, track, devices[0], Action::Retry);
+        assert!(matches!(
+            playback.hosted_loads.statuses(&session)[&(track, devices[0])],
+            Status::Loading
+        ));
+        assert_eq!(session.document().manifest(), &manifest);
+        assert_eq!(
+            session
+                .hosted_rack_child(track, rack, devices[0], plugin)
+                .unwrap()
+                .state
+                .as_ref(),
+            state
+        );
+        drop(senders);
+    }
+
+    #[test]
     fn replacing_an_output_does_not_wait_for_an_unresponsive_attach() {
         let ctx = Context::default();
         let session = ProjectSession::new(ProjectDocument::new());
@@ -1063,6 +1490,12 @@ mod tests {
         assert!(playback.error.is_none(), "{:?}", playback.error);
         assert!(playback.hosted_install.is_none());
         assert_eq!(receipt.outcome(), None);
+    }
+
+    pub(in crate::playback) fn fail_sibling_load(playback: &mut Playback) {
+        let _request = start_test_load(playback);
+        playback.hosted_loads.entries.last_mut().unwrap().phase =
+            Phase::Failed("Synthetic failure".into());
     }
 
     fn start_test_load(

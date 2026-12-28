@@ -137,8 +137,10 @@ impl Reviews {
             request.finish(Err(HostRequestError::Unavailable), stamp);
             return (true, false);
         };
-        let detected_root = candidate.detected_root.filter(|_| action.detect_root);
-        let root = detected_root.unwrap_or(action.root);
+        let detected_root = candidate.detected_root;
+        let root = detected_root
+            .filter(|_| action.detect_root)
+            .unwrap_or(action.root);
         let target = destination(session, action.destination);
         let response = egui::Modal::new("mcp-sample-approval".into()).show(ctx, |ui| {
             ui.set_width(390.);

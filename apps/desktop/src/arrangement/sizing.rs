@@ -203,7 +203,7 @@ impl Sizing {
         true
     }
 
-    fn set_heights(&mut self, tracks: &[TrackId], height: f32) -> bool {
+    pub(super) fn set_heights(&mut self, tracks: &[TrackId], height: f32) -> bool {
         let mut changed = false;
         for &track in tracks {
             if self.height(track) != height {

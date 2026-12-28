@@ -281,12 +281,21 @@ pub struct Instance {
     params: [f32; MAX_PARAMETERS],
     scratch: Vec<Frame>,
     approval_fade_remaining: usize,
+    outgoing_frames: Option<usize>,
     initialised: bool,
     fault: bool,
     instrument: Option<Instrument>,
     midi: Option<Midi>,
     samples: [Option<Sample>; MAX_SAMPLES],
     wanted_samples: [[u8; 32]; MAX_SAMPLES],
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        if self.outgoing_frames.is_some() {
+            self.program.approval.release_tail();
+        }
+    }
 }
 
 impl Instance {
@@ -328,6 +337,7 @@ impl Instance {
             params,
             scratch: vec![[0.0; 2]; max_block],
             approval_fade_remaining: 0,
+            outgoing_frames: None,
             initialised: false,
             fault: false,
             instrument,
@@ -341,11 +351,27 @@ impl Instance {
         self.program.kind()
     }
 
+    pub fn is_approved(&self) -> bool {
+        self.program
+            .approval
+            .may_process(self.outgoing_frames.is_some())
+    }
+
+    /// Reserve the last 10 ms for a single outgoing renderer at the handoff boundary.
+    pub fn begin_output_fade(&mut self) -> bool {
+        if self.kind() == Kind::Midi || !self.program.approval.claim_tail() {
+            return false;
+        }
+        self.outgoing_frames = Some(self.approval_fade_frames());
+        true
+    }
+
     pub fn has_same_approval(&self, other: &Self) -> bool {
-        Arc::ptr_eq(
-            &self.program.approval.active,
-            &other.program.approval.active,
-        )
+        self.uses_approval(&other.program.approval)
+    }
+
+    pub fn uses_approval(&self, approval: &crate::Approval) -> bool {
+        Arc::ptr_eq(&self.program.approval.state, &approval.state)
     }
 
     pub fn latency_frames(&self) -> u32 {
@@ -357,6 +383,13 @@ impl Instance {
             Kind::Instrument => (self.rate * 10.0).ceil() as u64,
             Kind::Audio => u64::from(self.program.latency_frames()) + self.rate.ceil() as u64,
             Kind::Midi => 0,
+        }
+    }
+
+    /// Keep channel expression for future notes when the host replaces an instrument.
+    pub fn continue_channel_expression_from(&mut self, previous: &Self) {
+        if let (Some(next), Some(old)) = (&mut self.instrument, &previous.instrument) {
+            next.channel = old.channel;
         }
     }
 
@@ -567,7 +600,7 @@ impl Instance {
         }
     }
 
-    fn check(&self, kind: Kind, frames: usize, context: ProcessContext) -> Result<(), Error> {
+    fn check(&mut self, kind: Kind, frames: usize, context: ProcessContext) -> Result<(), Error> {
         if self.kind() != kind {
             return Err(Error::WrongKind);
         }
@@ -577,8 +610,18 @@ impl Instance {
         if !context.valid() {
             return Err(Error::Format("invalid transport context"));
         }
-        if !self.program.approval.active() {
+        if !self
+            .program
+            .approval
+            .may_process(self.outgoing_frames.is_some())
+        {
             return Err(Error::Unapproved);
+        }
+        if let Some(left) = &mut self.outgoing_frames {
+            if *left == 0 || frames == 0 {
+                return Err(Error::Unapproved);
+            }
+            *left = left.checked_sub(frames).ok_or(Error::Unapproved)?;
         }
         if self.fault {
             return Err(Error::Fault("instance stopped after a fault"));
@@ -620,7 +663,11 @@ impl Instance {
             self.fault = true;
             return Err(error);
         }
-        if !self.program.approval.active() {
+        if !self
+            .program
+            .approval
+            .may_process(self.outgoing_frames.is_some())
+        {
             return Err(Error::Unapproved);
         }
         let wet = &self.scratch[..frames.len()];
@@ -660,7 +707,11 @@ impl Instance {
             &mut budget,
         )?;
         for (index, (input, output)) in frames.iter().zip(&mut self.scratch).enumerate() {
-            if !self.program.approval.active() {
+            if !self
+                .program
+                .approval
+                .may_process(self.outgoing_frames.is_some())
+            {
                 return Err(Error::Unapproved);
             }
             let [l, r] = input.map(f64::from);
@@ -708,11 +759,19 @@ impl Instance {
             return Err(Error::Format("unresolved custom instrument sample"));
         }
         validate_events(events, output.len())?;
-        let result = self.instrument(output.len(), events, context);
+        let result = self
+            .instrument(output.len(), events, context)
+            .and_then(|()| {
+                if self.is_approved() {
+                    Ok(())
+                } else {
+                    Err(Error::Unapproved)
+                }
+            });
         if result.is_ok() {
             output.copy_from_slice(&self.scratch[..output.len()]);
         } else {
-            self.fault = true;
+            self.fault = result != Err(Error::Unapproved);
             if let Some(inst) = &mut self.instrument {
                 inst.silence();
             }
@@ -747,6 +806,13 @@ impl Instance {
         let release_frames = (self.rate * 10.0).ceil() as usize;
         let mut events = events.iter().peekable();
         for (index, output) in self.scratch[..frames].iter_mut().enumerate() {
+            if !self
+                .program
+                .approval
+                .may_process(self.outgoing_frames.is_some())
+            {
+                return Err(Error::Unapproved);
+            }
             signal.globals[2] = context.beat + index as f64 * context.beat_step(self.rate);
             while events
                 .peek()

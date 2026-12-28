@@ -20,7 +20,7 @@ class InventoryTest(unittest.TestCase):
         self.source.mkdir(parents=True)
         (self.source / "sample_info").mkdir()
         for file in ("prelude.js", "wire.rs", "worker.rs", "theme.rs", "live.rs", "source_reads.rs", "factory_kits.rs", "mosaic.rs",
-                     "plugin_edits.rs", "sample_info/library.rs", "sample_info/import.rs"):
+                     "plugin_edits.rs", "factory_presets.rs", "sample_info/library.rs", "sample_info/import.rs"):
             shutil.copyfile(ROOT / "crates/scripts/src" / file, self.source / file)
 
     def test_current_conditional_registrations(self):
@@ -46,6 +46,10 @@ class InventoryTest(unittest.TestCase):
         for name in ("add_plugin_effect", "add_plugin_instrument", "set_track_instrument_plugin"):
             self.assertEqual(inventory[name]["kind"], "change")
             self.assertIn("project edit permission", inventory[name]["requires"])
+            self.assertNotIn(name, advertised)
+        for name in ("apply_user_preset", "add_plugin_param_automation"):
+            self.assertEqual(inventory[name]["kind"], "change")
+            self.assertIn("explicit script permission", inventory[name]["requires"])
             self.assertNotIn(name, advertised)
         self.assertEqual(inventory["load_mosaic_preset"], {
             "kind": "change", "source": "crates/scripts/src/mosaic.rs",
@@ -80,6 +84,7 @@ class InventoryTest(unittest.TestCase):
             ("prelude.js", "operation === name", "true"),
             ("prelude.js", "callUserTool(name, args", "reference(name, args"),
             ("worker.rs", "reads, DESTROY_OPERATIONS, user_operations", "reads, DESTROY_OPERATIONS"),
+            ("worker.rs", 'commands.set(\n            "callUserTool",', 'commands.set(\n            "otherTool",'),
             ("prelude.js", "name === 'get_session_selection'", "true"),
             ("prelude.js", "nota.get_theme_catalogue =", "nota.get_theme ="),
             ("worker.rs", "let local_run = state.borrow().local_run", "let local_run = true"),
@@ -89,6 +94,10 @@ class InventoryTest(unittest.TestCase):
             ("worker.rs", ".chain(plugin_edits.iter().copied())", ""),
             ("worker.rs", "state.borrow().plugin_catalog.enables(name)", "true"),
             ("worker.rs", "!plugin_edits.iter().any", "plugin_edits.iter().any"),
+            ("factory_presets.rs", '"apply_user_preset"', '"replacement"'),
+            ("worker.rs", "user_preset_edits.then_some", "true.then_some"),
+            ("worker.rs", "!user_preset_edits && name", "false && name"),
+            ("worker.rs", "if tool_id.is_none() && state.borrow().local_run {", "if true {"),
             ("mosaic.rs", '"load_mosaic_preset"', '"replacement"'),
             ("worker.rs", "samples_shared && state.borrow().project.sample_import.is_some()", "samples_shared"),
             ("worker.rs", '"get_theme" => theme_file_available', '"get_theme" => true'),

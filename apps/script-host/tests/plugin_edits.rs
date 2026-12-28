@@ -20,7 +20,7 @@ use std::{
 
 use ndms_project::ProjectDocument;
 use ndms_scripts::{Cancellation, Fingerprint, ScriptError, ScriptHost, StagedRun};
-use ndms_session::{Command, DeviceKind, PluginId, ProjectSession, RackEdit};
+use ndms_session::{Command, DeviceKind, HostedEffect, PluginId, ProjectSession, RackEdit};
 use serde_json::json;
 
 const EFFECT: PluginId = PluginId::Vst2(0x1234);
@@ -340,5 +340,301 @@ fn plugin_edits_require_a_current_direct_grant_and_cannot_accept_a_plugin_id_or_
         .unwrap();
     let intervening = session.document().manifest().clone();
     assert!(host.commit(&mut session, staged, &cancel).is_err());
+    assert_eq!(session.document().manifest(), &intervening);
+}
+
+fn automation_fixture() -> (ScriptHost, ProjectSession) {
+    let (host, session) = fixture();
+    let mut manifest = session.document().manifest().clone();
+    let effect = json!({"builtinKind":-1,"pluginId":EFFECT,"bypassed":false});
+    manifest["tracks"][0]["devices"] = json!([{"builtinKind":4}, effect]);
+    manifest["tracks"][0]["automation"] = json!([
+        {"target":0,"points":[]},
+        {"target":3,"deviceIndex":1,"slot":-1,"pluginParamId":"9","points":[]}
+    ]);
+    manifest["tracks"].as_array_mut().unwrap().push(json!({
+        "type":0,"name":"Second instance","devices":[{"builtinKind":4}, effect],
+    }));
+    manifest["master"]["devices"] = json!([{"builtinKind":-1,"pluginId":INITIAL,"bypassed":false}]);
+    let session = ProjectSession::new(session.document().with_manifest(manifest).unwrap());
+    (host, session)
+}
+
+fn automation_snapshot(session: &ProjectSession) -> serde_json::Value {
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Audio, 1).unwrap();
+    json!({"plugin_automation":{
+        "stamp":session.stamp(),
+        "effects":[
+            {"track":track,"slot":1,"effect":HostedEffect::Track(device),
+             "plugin":EFFECT,"name":"Synthetic VST2","parameters":[[9,"Previous"],[41,"Gain"]]},
+            {"track":0,"slot":0,"effect":HostedEffect::Master(0),
+             "plugin":INITIAL,"name":"Synthetic VST3","parameters":[[12,"Mix"]]},
+        ],
+    }})
+}
+
+const AUTOMATION_EDIT: &str = r#"
+tool({can:"change",run({trackId}) {
+  const name = "add_plugin_param_automation";
+  const contract = [nota.list().find(tool => tool.name === name).safety,
+    Object.keys(nota.describe(name).properties).sort()];
+  const address = {device:{track:trackId,chain:"audio",index:1}};
+  const desc = nota.describe_device({...address,offset:1,limit:1});
+  const paramId = desc.parameters[0].id;
+  const lane = nota[name]({trackId,deviceIndex:1,paramId});
+  const duplicate = nota[name]({trackId,deviceIndex:1,paramId:"41"});
+  const previous = nota[name]({trackId,deviceIndex:1,paramId:"vst2-p9"});
+  const second = nota.get_overview().tracks[1].id;
+  const missing = [
+    nota[name]({trackId:second,deviceIndex:1,paramId}),
+    nota[name]({trackId,deviceIndex:0,paramId}),
+    nota[name]({trackId,deviceIndex:-1,paramId}),
+    nota[name]({trackId:-1,deviceIndex:1,paramId}),
+    nota[name]({trackId,deviceIndex:1,paramId:"vst2-p99"})
+  ];
+  let unshared = false;
+  try {nota.describe_device({device:{track:second,chain:"audio",index:1}});}
+  catch {unshared = true;}
+  const masterId = nota.describe_device({device:{track:0,chain:"audio"}}).parameters[0].id;
+  const master = nota[name]({trackId:0,deviceIndex:0,paramId:masterId});
+  nota.set_track_volume({trackId,volume:0.5});
+  return {contract,paramId,lane,duplicate,previous,missing,unshared,masterId,master};
+}});
+"#;
+
+#[test]
+fn hosted_automation_uses_approved_parameter_ids_and_one_undo() {
+    let (host, mut session) = automation_fixture();
+    let before = session.document().manifest().clone();
+    let cancel = Cancellation::default();
+    let staged = stage(
+        &host,
+        &session,
+        AUTOMATION_EDIT,
+        Some(automation_snapshot(&session).to_string()),
+        Arc::new(AtomicBool::new(true)),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+    let result = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(
+        result.result,
+        json!({
+            "contract":["change",["deviceIndex","paramId","trackId"]],
+            "paramId":"vst2-p41","lane":2,"duplicate":2,"previous":1,
+            "missing":[-1,-1,-1,-1,-1],"unshared":true,"masterId":"12","master":0,
+        })
+    );
+    let manifest = session.document().manifest();
+    assert_eq!(
+        manifest["tracks"][0]["automation"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        manifest["tracks"][0]["automation"][1],
+        before["tracks"][0]["automation"][1]
+    );
+    assert_eq!(
+        manifest["tracks"][0]["automation"][2],
+        json!({
+            "target":3,"deviceIndex":1,"paramIndex":-1,"pluginParamId":"vst2-p41","points":[]
+        })
+    );
+    assert_eq!(
+        manifest["master"]["automation"][0],
+        json!({
+            "target":3,"deviceIndex":0,"paramIndex":-1,"pluginParamId":"12","points":[]
+        })
+    );
+    assert_eq!(manifest["tracks"][0]["volume"], 0.5);
+    assert_eq!(
+        manifest["tracks"][0]["devices"],
+        before["tracks"][0]["devices"]
+    );
+    assert_eq!(manifest["tracks"][1], before["tracks"][1]);
+    assert_eq!(manifest["master"]["devices"], before["master"]["devices"]);
+    session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn regrouping_master_does_not_transfer_automation_to_an_identical_effect() {
+    let (host, session) = automation_fixture();
+    let mut manifest = session.document().manifest().clone();
+    let effect = manifest["master"]["devices"][0].clone();
+    manifest["master"]["devices"] = json!([{"builtinKind":2},{"builtinKind":4},effect,effect]);
+    let mut session = ProjectSession::new(session.document().with_manifest(manifest).unwrap());
+    let mut shared = automation_snapshot(&session);
+    let grant = &mut shared["plugin_automation"]["effects"][1];
+    grant["slot"] = json!(2);
+    grant["effect"] = json!(HostedEffect::Master(2));
+    let cancel = Cancellation::default();
+    let script = r#"tool({can:"change",run(){
+        const device = {track:0,chain:"audio",index:2};
+        const paramId = nota.describe_device({device}).parameters[0].id;
+        nota.group_devices({trackId:0,fxFirst:0,fxCount:2});
+        let visible = false;
+        try { nota.describe_device({device}); visible = true; } catch {}
+        return [visible,nota.add_plugin_param_automation({trackId:0,deviceIndex:2,paramId})];
+    }})"#;
+    let staged = stage(
+        &host,
+        &session,
+        script,
+        Some(shared.to_string()),
+        Arc::new(AtomicBool::new(true)),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(
+        host.commit(&mut session, staged, &cancel).unwrap().result,
+        json!([false, -1])
+    );
+    assert_eq!(
+        session.document().manifest()["master"]["devices"][2],
+        effect
+    );
+    assert!(
+        session.document().manifest()["master"]["automation"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    );
+}
+
+#[test]
+fn hosted_automation_refuses_missing_revoked_stale_and_tampered_access() {
+    let (host, mut session) = automation_fixture();
+    let before = session.document().manifest().clone();
+    let cancel = Cancellation::default();
+    let live = || Arc::new(AtomicBool::new(true));
+    let shared = automation_snapshot(&session);
+    let source = r#"tool({can:"change",run({trackId}){
+        const name = "add_plugin_param_automation";
+        let described = false, metadata = false;
+        try {nota.describe(name); described = true;} catch {}
+        try {nota.describe_device({device:{track:trackId,chain:"audio",index:1}}); metadata = true;} catch {}
+        return [typeof nota[name], nota.list().some(x=>x.name === name), described, metadata];
+    }})"#;
+    let staged = stage(
+        &host,
+        &session,
+        source,
+        Some(snapshot(true)),
+        live(),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(
+        host.commit(&mut session, staged, &cancel).unwrap().result,
+        json!(["undefined", false, false, false])
+    );
+
+    for bad in [
+        "{trackId,deviceIndex:1,paramId:'vst2-p41',pluginId:'unapproved',path:'fixture.vst'}",
+        "{trackId,deviceIndex:Infinity,paramId:'vst2-p41'}",
+    ] {
+        let script = format!(
+            "tool({{can:'change',run({{trackId}}){{ nota.set_tempo({{bpm:144}}); try {{nota.add_plugin_param_automation({bad});}} catch {{}} }}}})"
+        );
+        assert!(
+            stage(
+                &host,
+                &session,
+                &script,
+                Some(shared.to_string()),
+                live(),
+                &cancel
+            )
+            .is_err()
+        );
+    }
+    let read_only = r#"tool({can:"read",run({trackId}){
+        nota.add_plugin_param_automation({trackId,deviceIndex:1,paramId:"vst2-p41"});
+    }})"#;
+    assert!(
+        stage(
+            &host,
+            &session,
+            read_only,
+            Some(shared.to_string()),
+            live(),
+            &cancel
+        )
+        .is_err()
+    );
+
+    let mut wrong_identity = shared.clone();
+    let second = session.track_id(1).unwrap();
+    wrong_identity["plugin_automation"]["effects"][0]["effect"]["device"] =
+        json!(session.device_id(second, DeviceKind::Audio, 1).unwrap());
+    let script = r#"tool({can:"change",run({trackId}){
+        let metadata = false;
+        try {nota.describe_device({device:{track:trackId,chain:"audio",index:1}}); metadata = true;} catch {}
+        return [metadata, nota.add_plugin_param_automation({trackId,deviceIndex:1,paramId:"vst2-p41"})];
+    }})"#;
+    let staged = stage(
+        &host,
+        &session,
+        script,
+        Some(wrong_identity.to_string()),
+        live(),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(
+        host.commit(&mut session, staged, &cancel).unwrap().result,
+        json!([false, -1])
+    );
+
+    let current = live();
+    let staged = stage(
+        &host,
+        &session,
+        AUTOMATION_EDIT,
+        Some(shared.to_string()),
+        current.clone(),
+        &cancel,
+    )
+    .unwrap();
+    current.store(false, Ordering::Release);
+    assert!(host.commit(&mut session, staged, &cancel).is_err());
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+
+    let staged = stage(
+        &host,
+        &session,
+        AUTOMATION_EDIT,
+        Some(shared.to_string()),
+        live(),
+        &cancel,
+    )
+    .unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetMasterVolume { volume: 0.66 }],
+        )
+        .unwrap();
+    let intervening = session.document().manifest().clone();
+    assert!(host.commit(&mut session, staged, &cancel).is_err());
+    assert!(
+        stage(
+            &host,
+            &session,
+            script,
+            Some(shared.to_string()),
+            live(),
+            &cancel
+        )
+        .is_err()
+    );
     assert_eq!(session.document().manifest(), &intervening);
 }

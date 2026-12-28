@@ -27,6 +27,7 @@ mod track;
 mod user_dirs;
 
 pub(crate) use modular::Insert as ModularInsert;
+pub(crate) use projects::{ProjectAction, ProjectTarget};
 pub(crate) use track::Controls as TrackInspectorControls;
 
 use std::cell::OnceCell;

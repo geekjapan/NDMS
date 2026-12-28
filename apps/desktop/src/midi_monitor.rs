@@ -773,8 +773,15 @@ impl crate::Desktop {
         }
     }
 
+    fn surface_recording(&self) -> bool {
+        self.tempo_recording.transport_armed
+            || self.recording.session_capture()
+            || self.recording.arrangement_rolling_transport()
+    }
+
     pub(crate) fn update_hardware_surface(&mut self, ctx: &Context) {
-        self.update_minilab_output(ctx);
+        let recording = self.surface_recording();
+        self.update_minilab_output(ctx, recording);
         for controller in [
             &mut self.midi_monitor.controller,
             &mut self.midi_monitor.companion,
@@ -817,8 +824,7 @@ impl crate::Desktop {
                         session: &workspace.session,
                         selected: workspace.selected_track(),
                         playing: self.playback.playing,
-                        recording: self.recording.session_capture()
-                            || self.recording.arrangement_rolling_transport(),
+                        recording,
                         looping: workspace.session.document().manifest()["transport"]["loopOn"]
                             == true,
                         position: (u64::from(bar), beat - meter.beat_at_bar(bar)),
@@ -834,7 +840,7 @@ impl crate::Desktop {
         }
     }
 
-    fn update_minilab_output(&mut self, ctx: &Context) {
+    fn update_minilab_output(&mut self, ctx: &Context, recording: bool) {
         let readback = self.workspace.as_ref().filter(|_| {
             self.midi_monitor.controller.minilab_feedback_enabled() && !self.exit_approved
         });
@@ -876,8 +882,7 @@ impl crate::Desktop {
                     hosted: hosted.as_ref(),
                     latches: &latches,
                     playing: self.playback.playing,
-                    recording: self.recording.session_capture()
-                        || self.recording.arrangement_rolling_transport(),
+                    recording,
                     looping: session.document().manifest()["transport"]["loopOn"] == true,
                 }));
         } else {
@@ -1531,6 +1536,23 @@ fn f1055_ordered_keylab_keeps_the_packet_limit_across_profile_actions() {
     app.poll_midi_controller(&ctx);
     let session = &app.workspace.as_ref().unwrap().session;
     assert_eq!(session.document().manifest()["tracks"][0]["volume"], 1.5);
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn f1022_surface_record_led_tracks_hardware_automation_without_an_armed_track() {
+    let (mut app, ctx) = keylab_for_test(serde_json::json!({
+        "formatVersion": 39, "tracks": [{"type": 0, "volume": 0.0}]
+    }));
+    assert!(!app.surface_recording());
+    poll_keylab_for_test(&mut app, &ctx, &[[0xb0, 22, 127]]);
+    assert!(app.surface_recording());
+    assert!(!app.recording.busy());
+    poll_keylab_for_test(&mut app, &ctx, &[[0xb0, 22, 0], [0xb0, 22, 127]]);
+    assert!(!app.surface_recording());
 }
 
 #[cfg(all(

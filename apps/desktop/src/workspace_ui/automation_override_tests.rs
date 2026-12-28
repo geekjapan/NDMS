@@ -118,6 +118,21 @@ fn node(output: &FullOutput, label: &str) -> Option<NodeId> {
         .find_map(|(id, node)| (node.label() == Some(label)).then_some(*id))
 }
 
+fn bounds(output: &FullOutput, target: NodeId) -> accesskit::Rect {
+    output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == target)
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap()
+}
+
 fn click(target: NodeId) -> Vec<Event> {
     vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
         action: accesskit::Action::Click,
@@ -126,9 +141,9 @@ fn click(target: NodeId) -> Vec<Event> {
     })]
 }
 
-fn marker(output: &FullOutput, tone: egui::Color32) -> bool {
+fn marker(output: &FullOutput, radius: f32, tone: egui::Color32) -> bool {
     output.shapes.iter().any(|shape| {
-        matches!(&shape.shape, Shape::Circle(circle) if circle.radius == 3. && circle.fill == tone)
+        matches!(&shape.shape, Shape::Circle(circle) if circle.radius == radius && circle.fill == tone)
     })
 }
 
@@ -145,8 +160,8 @@ fn automation_override_indicators_and_release_from_arrangement() {
     let open = harness.frame(wide, click(lane)).0;
     assert!(node(&open, "Bass automation · Volume").is_some());
     let amber = color(AMBER);
-    assert!(marker(&open, amber.gamma_multiply(0.4)));
-    assert!(!marker(&open, amber));
+    assert!(marker(&open, 3., amber.gamma_multiply(0.4)));
+    assert!(!marker(&open, 3., amber));
     assert!(before.shapes.iter().any(|shape| {
         matches!(&shape.shape, Shape::Text(text) if text.galley.job.text == "A" && text.fallback_color == amber)
     }));
@@ -169,24 +184,13 @@ fn automation_override_indicators_and_release_from_arrangement() {
             .collect::<Vec<_>>(),
         [1]
     );
-    assert!(marker(&resumed, amber));
+    assert!(marker(&resumed, 3., amber));
     assert!(node(&resumed, "Bass automation lane · 1 overridden").is_some());
 
     let compact = 650.;
     let compact_frame = harness.frame(compact, vec![]).0;
     let release_all = node(&compact_frame, "Re-enable automation (1)").unwrap();
-    let bounds = compact_frame
-        .platform_output
-        .accesskit_update
-        .as_ref()
-        .unwrap()
-        .nodes
-        .iter()
-        .find(|(id, _)| *id == release_all)
-        .unwrap()
-        .1
-        .bounds()
-        .unwrap();
+    let bounds = bounds(&compact_frame, release_all);
     assert!(bounds.x0 >= 0. && bounds.x1 <= f64::from(compact));
     let at = pos2(
         (bounds.x0 + bounds.x1) as f32 / 2.,
@@ -303,6 +307,8 @@ fn automation_override_master_tempo_picker_resumes_only_tempo() {
     let wide = 1100.;
     let before = harness.frame(wide, vec![]).0;
     assert!(node(&before, "Master automation lane · 2 overridden").is_some());
+    assert!(marker(&before, 3.5, AMBER.gamma_multiply(0.4)));
+    assert!(!marker(&before, 3.5, AMBER));
     let popup = harness
         .frame(
             wide,
@@ -312,6 +318,9 @@ fn automation_override_master_tempo_picker_resumes_only_tempo() {
     let release = node(&popup, "Re-enable automation").unwrap();
     let (_, actions) = harness.frame(wide, click(release));
     harness.dispatch_release(actions);
+    let resumed = harness.frame(wide, vec![]).0;
+    assert!(marker(&resumed, 3.5, AMBER));
+    assert!(!marker(&resumed, 3.5, AMBER.gamma_multiply(0.4)));
     assert!(harness.session().tempo_automated());
     assert_eq!(
         harness.session().playback_tempo().unwrap().bpm_at(0.0),
@@ -323,5 +332,45 @@ fn automation_override_master_tempo_picker_resumes_only_tempo() {
             .overridden_automation(None)
             .collect::<Vec<_>>(),
         [1]
+    );
+}
+
+#[test]
+fn automation_override_group_picker_resumes_one_lane_beside_link_control() {
+    let document = document();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"][0]["type"] = json!(3);
+    manifest["tracks"][0]["name"] = json!("Bus");
+    manifest["tracks"][0]["editLink"] = json!(true);
+    let mut harness = Harness::new(document.with_manifest(manifest).unwrap());
+    harness.manual_overrides();
+    let wide = 1100.;
+    let closed = harness.frame(wide, vec![]).0;
+    let lane = node(&closed, "Bus automation lane · 2 overridden").unwrap();
+    let open = harness.frame(wide, click(lane)).0;
+    assert!(node(&open, "Bus automation · Volume").is_some());
+    let picker = node(&open, "Bus automation destination").unwrap();
+    let link = node(&open, "Arrangement link tracks in Bus").unwrap();
+    let picker_bounds = bounds(&open, picker);
+    let link_bounds = bounds(&open, link);
+    assert!(
+        picker_bounds.y0 >= link_bounds.y1 || picker_bounds.x1 <= link_bounds.x0,
+        "picker {picker_bounds:?} overlaps Link {link_bounds:?}"
+    );
+
+    let popup = harness.frame(wide, click(picker)).0;
+    let release = node(&popup, "Re-enable automation").unwrap();
+    let (_, actions) = harness.frame(wide, click(release));
+    harness.dispatch_release(actions);
+    assert_eq!(
+        harness
+            .session()
+            .overridden_automation(Some(harness.track()))
+            .collect::<Vec<_>>(),
+        [1]
+    );
+    assert_eq!(
+        harness.session().document().manifest()["tracks"][0]["editLink"],
+        true
     );
 }

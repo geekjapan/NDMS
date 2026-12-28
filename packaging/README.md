@@ -130,6 +130,8 @@ python3 -B tools/package/check_distribution.py aarch64-apple-darwin "$stage" "$m
 
 実行ファイルを起動せず、ネイティブ依存と収録ファイル、Cargo の依存一覧と告知、デスクトップに埋め込まれたフォント候補とスキル資料を照合する。ローカル更新の名前空間と対象を記録する。差異があれば終了コード 1 を返す。照合できた項目と未解決の項目を JSON に記録した場合は終了コード 2 を返す。`--from-source` の場合は、記録した各実行ファイルと同梱ソースを再照合する。告知の配布条件、対応するソースの提供と公開更新先の確認には別途証拠が必要になる。
 
+Geist の Regular・Medium と Geist Mono の Regular・SemiBold は、[固定版のフォント](https://github.com/geekjapan/nota/tree/ea4778c2d0b1048340542d955fdaec28642636e7/assets/fonts) を変更せずにデスクトップへ埋め込む。各ファイルの SHA-256 を目録に記録し、著作権表示と SIL Open Font License 1.1 を `notices/geist/OFL.txt` に収録する。照合時はフォントのバイト列と告知の両方を検査する。
+
 Cargo 配布物に告知ファイルがない場合は `cargo-notices/index.json` の収録元を照合する。同じクレート名と版で、Cargo 配布物の VCS コミットと取得済み告知の SHA-256 が一致した場合だけ、固定した上流ソースの告知を同梱する。この照合はオフラインで行う。
 
 ピッチ・音源分離を利用するときは、対象 OS と CPU 向けに固定された ONNX Runtime 1.23.2 と承認済みモデルを分析用フォルダーに用意する。これらは配布物に同梱していない。ONNX Runtime は分析時に動的ロードされるため、ELF、PE、Mach-O の依存一覧とは別に読み込みを確認する。

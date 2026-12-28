@@ -438,6 +438,63 @@ fn f1992_show_devices_uses_the_bottom_dock_and_keeps_the_inspector_independent()
     assert!(rect(&frame, CLIP).is_none());
 }
 
+#[test]
+fn f1376_xl_dock_resizes_without_using_the_clip_height() {
+    use ndms_session::{Command, DeviceKind};
+
+    const XL: &str = "Reset XL editor height";
+    let mut view = Harness::new(Preferences::default());
+    view.size.y = 1140.0;
+    view.app.settings.current.dock_sizes.clip = Some(280.0);
+    view.app.show_devices_detail();
+    let large_top = view.edge("Close dock").top();
+    assert!(rect(&view.frame(Vec::new()), XL).is_none());
+
+    let session = &mut view.app.workspace.as_mut().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::InsertDevice {
+                track,
+                kind: DeviceKind::Audio,
+                builtin_kind: 7,
+                index: 0,
+            }],
+        )
+        .unwrap();
+    let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetDeviceParameter {
+                device,
+                index: 26,
+                value: 2.0,
+            }],
+        )
+        .unwrap();
+
+    assert!(view.edge("Close dock").top() < large_top - 100.0);
+    let default = view.edge(XL).center();
+    view.drag(XL, vec2(0.0, 80.0), vec2(0.0, 1.0));
+    let resized = view.edge(XL).center();
+    assert!(resized.y > default.y + 70.0);
+    view.size.y = 510.0;
+    let short = view.edge(XL);
+    assert!(short.top() > 0.0 && short.bottom() < view.size.y);
+    assert!(view.edge("Close dock").bottom() < view.size.y);
+    view.size.y = 1140.0;
+    assert_eq!(view.edge(XL).center(), resized);
+    assert_eq!(view.app.settings.current.dock_sizes.clip, Some(280.0));
+
+    let workspace = view.app.workspace.as_mut().unwrap();
+    workspace.session.undo(workspace.session.stamp()).unwrap();
+    let frame = view.frame(Vec::new());
+    assert!(rect(&frame, XL).is_none());
+    assert_eq!(rect(&frame, "Close dock").unwrap().top(), large_top);
+}
+
 fn choose_track_header_side(app: &mut Harness, side: &str) -> Rect {
     let frame = app.frame(Vec::new());
     let tree = frame.platform_output.accesskit_update.unwrap();

@@ -3,7 +3,7 @@
 
 use ndms_instruments::REGISTRATIONS;
 use ndms_midi_effects::MidiEffectKind;
-use ndms_project::{PreparedAudio, ProjectDocument};
+use ndms_project::ProjectDocument;
 use ndms_racks::{Child, RackState};
 use ndms_session::{
     AutomationBreakpoint, AutomationTarget, Command, DeviceId, DeviceKind, EditPreview,
@@ -274,7 +274,7 @@ impl Resolved<'_> {
         live: bool,
         text_ids: &[i32],
         document: &ProjectDocument,
-        sample: Option<&PreparedAudio>,
+        sample: Option<crate::sample_load::SharedSample<'_>>,
     ) -> Result<Value, String> {
         let profiled = self.has_eq3_profile() || sampler::supports(self);
         let parameters = (raw || profiled)

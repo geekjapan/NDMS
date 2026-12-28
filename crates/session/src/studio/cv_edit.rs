@@ -232,6 +232,7 @@ impl ParameterDevice<'_> {
                     "bank" => "Bank",
                     "bank_switch" => "Bank Switch",
                     "volume" => "Volume",
+                    "sym" => "Pickup Symmetry",
                     "dist" => "Pickup Distance",
                     "tremdepth" => "Tremolo Depth",
                     _ => id,

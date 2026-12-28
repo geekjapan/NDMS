@@ -532,6 +532,7 @@ fn desktop_export_writes_approved_pcm_and_declines_a_revoked_plan() {
     assert!(!rejected.exists());
 }
 
+mod live_replacement;
 mod workflow;
 
 #[test]

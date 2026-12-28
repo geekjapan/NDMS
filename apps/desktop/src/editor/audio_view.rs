@@ -305,6 +305,8 @@ pub(crate) struct AdsrFrame {
 }
 
 impl AdsrFrame {
+    pub(crate) const MIN_WIDTH: f32 = 12.0;
+
     fn fit(self, mut a: ClipAdsr) -> ClipAdsr {
         a.attack = a.attack.min(self.length);
         a.decay = a.decay.min(self.length - a.attack);
@@ -321,24 +323,41 @@ impl AdsrFrame {
     }
 
     fn points(self, a: ClipAdsr) -> [Pos2; 3] {
-        [
-            pos2(self.x(a.attack), self.y(attack_level(a))),
-            pos2(self.x(a.attack + a.decay), self.y(a.sustain)),
-            pos2(self.x(self.length - a.release), self.y(a.sustain)),
-        ]
+        let attack = pos2(self.x(a.attack), self.y(attack_level(a)));
+        let decay = pos2(self.x(a.attack + a.decay), self.y(a.sustain));
+        let mut release = pos2(self.x(self.length - a.release), decay.y);
+        if release.x == decay.x {
+            // A fade at its maximum must still have a separate square to grab.
+            let below = self.rect.bottom() - release.y;
+            let above = release.y - self.rect.top();
+            release.y += if below >= 8.0 || below >= above {
+                below.min(8.0)
+            } else {
+                -above.min(8.0)
+            };
+        }
+        [attack, decay, release]
     }
 
     fn hit(self, pos: Pos2, mut a: ClipAdsr, alt: bool, double: bool) -> Option<Handle> {
-        if self.length <= 0.0 || self.rect.width() < 12.0 || self.rect.height() <= 0.0 {
+        if self.length <= 0.0 || self.rect.width() < Self::MIN_WIDTH || self.rect.height() <= 0.0 {
             return None;
         }
         let [attack, decay, release] = self.points(a);
         let near = |p: Pos2| (p.x - pos.x).abs() <= 6.0 && (p.y - pos.y).abs() <= 6.0;
-        match (near(attack), near(decay), near(release)) {
-            (true, true, _) => return Some(Handle::Shared),
-            (_, true, _) => return Some(Handle::DecaySustain),
-            (true, _, _) => return Some(Handle::Attack),
-            (_, _, true) => return Some(Handle::Release),
+        let attack_hit = near(attack);
+        let decay_hit = near(decay);
+        let release_distance = pos.distance_sq(release);
+        if near(release)
+            && (!attack_hit || release_distance < pos.distance_sq(attack))
+            && (!decay_hit || release_distance < pos.distance_sq(decay))
+        {
+            return Some(Handle::Release);
+        }
+        match (attack_hit, decay_hit) {
+            (true, true) => return Some(Handle::Shared),
+            (_, true) => return Some(Handle::DecaySustain),
+            (true, _) => return Some(Handle::Attack),
             _ => {}
         }
         if !alt && !double {
@@ -423,7 +442,7 @@ impl AdsrFrame {
         bpm: f64,
     ) {
         let a = self.fit(edit.preview);
-        if self.length <= 0.0 || self.rect.width() < 12.0 || self.rect.height() <= 0.0 {
+        if self.length <= 0.0 || self.rect.width() < Self::MIN_WIDTH || self.rect.height() <= 0.0 {
             return;
         }
         if handles || a != ClipAdsr::default() {

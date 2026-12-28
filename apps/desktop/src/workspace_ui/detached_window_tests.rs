@@ -1327,3 +1327,194 @@ fn f0120_detached_track_follow_suspends_and_reveals_in_both_viewports() {
     assert_eq!(ui.app.playback.beat, 180.0);
     assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
 }
+
+fn palette_chord() -> Vec<Event> {
+    let modifiers = Modifiers::COMMAND | Modifiers::SHIFT;
+    vec![
+        Event::Key {
+            key: Key::P,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers,
+        },
+        key(Key::P, modifiers),
+    ]
+}
+
+fn palette_drawn(ui: &DesktopWindows, viewport: ViewportId) -> bool {
+    ui.inspect(viewport, |output| {
+        text_is_painted(output, "Command palette")
+    })
+}
+
+#[test]
+fn f1880_detached_palette_draws_and_dispatches_once_in_its_source_window() {
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+    for (source, other, control_name) in [
+        (mixer_id(), clip_id(), "Dock mixer"),
+        (clip_id(), mixer_id(), "Dock clip editor"),
+    ] {
+        ui.control(source, control_name, AccessAction::Focus, None);
+        let prior_focus = ui.inspect(source, |output| control(output, control_name).0);
+        ui.frame(raw(source, true, palette_chord()));
+        ui.idle(source);
+        assert!(palette_drawn(&ui, source));
+        assert!(!palette_drawn(&ui, other));
+        assert!(!palette_drawn(&ui, ROOT));
+
+        ui.frame(raw(
+            source,
+            true,
+            vec![key(Key::P, Modifiers::COMMAND | Modifiers::SHIFT)],
+        ));
+        assert!(palette_drawn(&ui, source));
+        ui.frame(raw(source, true, vec![Event::Text("envelopes".into())]));
+        let mut toggles = 0;
+        ui.frame_with(
+            raw(source, true, vec![key(Key::Enter, Modifiers::NONE)]),
+            |app, action, ctx| {
+                toggles += usize::from(matches!(action, Action::ToggleAutomationMode));
+                app.dispatch(action, ctx);
+            },
+        );
+        ui.idle(source);
+        assert_eq!(toggles, 1);
+        assert!(!palette_drawn(&ui, source));
+        ui.inspect(source, |output| {
+            assert_eq!(
+                output
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .unwrap()
+                    .focus,
+                prior_focus
+            );
+        });
+    }
+    assert_eq!(
+        control(&ui.root, "Automation").1.toggled(),
+        Some(Toggled::False)
+    );
+}
+
+#[test]
+fn f1880_detached_detail_palette_replaces_focused_device_and_undoes_in_that_window() {
+    use ndms_session::DeviceKind;
+
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+    let track = ui.app.workspace.as_ref().unwrap().selected_track().unwrap();
+    ui.app.dispatch(
+        Action::Commands(vec![Command::InsertDevice {
+            track,
+            kind: DeviceKind::Audio,
+            builtin_kind: 4,
+            index: 0,
+        }]),
+        &ui.ctx,
+    );
+    let clip = clip_id();
+    ui.idle(clip);
+    ui.click(clip, "Utility");
+    ui.inspect(clip, |output| {
+        assert_eq!(
+            output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .focus,
+            control(output, "Utility").0,
+        );
+    });
+    ui.frame(raw(clip, true, palette_chord()));
+    ui.idle(clip);
+    ui.frame(raw(clip, true, vec![Event::Text("+compressor".into())]));
+    ui.inspect(clip, |output| {
+        let nodes = &output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes;
+        let destinations: Vec<_> = nodes
+            .iter()
+            .filter_map(|(_, node)| node.label().or(node.value()))
+            .filter(|label| label.starts_with('→'))
+            .collect();
+        assert!(
+            destinations.contains(&"→ Keys · after Utility"),
+            "{destinations:?}"
+        );
+    });
+    ui.shortcut(clip, Key::Enter, Modifiers::ALT);
+
+    let devices = |ui: &DesktopWindows| {
+        ui.app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["tracks"][0]["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|device| device["builtinKind"].as_i64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(devices(&ui), [1, 0]);
+    assert!(!palette_drawn(&ui, clip));
+    ui.click(clip, "Undo palette insertion");
+    assert_eq!(devices(&ui), [4, 0]);
+}
+
+#[test]
+fn f1880_detached_palette_yields_to_ime_and_settings_and_closes_with_its_window() {
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+    let mixer = mixer_id();
+    ui.click(mixer, "Keys gain, linear multiplier value");
+    ui.frame(raw(mixer, true, palette_chord()));
+    ui.idle(mixer);
+    assert!(palette_drawn(&ui, mixer));
+    ui.frame(raw(mixer, true, palette_chord()));
+    ui.idle(mixer);
+    assert!(!palette_drawn(&ui, mixer));
+
+    for ime in [
+        egui::ImeEvent::Preedit("あ".into()),
+        egui::ImeEvent::Commit("あ".into()),
+    ] {
+        let mut events = vec![Event::Ime(ime)];
+        events.extend(palette_chord());
+        ui.frame(raw(mixer, true, events));
+        assert!(!palette_drawn(&ui, mixer));
+    }
+    let mut events = vec![Event::WindowFocused(false)];
+    events.extend(palette_chord());
+    ui.frame(raw(mixer, true, events));
+    assert!(!palette_drawn(&ui, mixer));
+
+    ui.frame(raw(mixer, true, palette_chord()));
+    ui.idle(mixer);
+    assert!(palette_drawn(&ui, mixer));
+    let mut close = raw(mixer, true, palette_chord());
+    close
+        .viewports
+        .get_mut(&mixer)
+        .unwrap()
+        .events
+        .push(ViewportEvent::Close);
+    ui.frame(close);
+    ui.idle(ROOT);
+    assert!(!ui.root.viewport_output.contains_key(&mixer));
+    assert!(!palette_drawn(&ui, ROOT));
+
+    ui.app.settings.open();
+    ui.frame(raw(clip_id(), true, palette_chord()));
+    assert!(!palette_drawn(&ui, clip_id()));
+}

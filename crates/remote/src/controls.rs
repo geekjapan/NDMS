@@ -88,7 +88,14 @@ pub struct TrackControls {
 pub enum DisplayDevice {
     Instrument(&'static str),
     Audio(&'static str),
+    Color { pre_enabled: bool },
     Midi(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayProfile {
+    pub kind: DisplayDevice,
+    pub authored_pages: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,7 +112,7 @@ pub enum DisplayReadback {
 pub(crate) struct Catalog {
     pub(crate) stamp: Option<Stamp>,
     pub(crate) tracks: Vec<TrackControls>,
-    pub(crate) displays: BTreeMap<DeviceId, DisplayDevice>,
+    pub(crate) displays: BTreeMap<DeviceId, DisplayProfile>,
     pub(crate) readbacks: BTreeMap<DeviceId, DisplayReadback>,
 }
 
@@ -124,7 +131,7 @@ pub(crate) struct Cursor {
 }
 
 impl Cursor {
-    fn page(self, controls: &TrackControls) -> Option<&ControlPage> {
+    pub(crate) fn page(self, controls: &TrackControls) -> Option<&ControlPage> {
         controls.devices.get(self.device)?.pages.get(self.page)
     }
 
@@ -255,7 +262,7 @@ impl Cursor {
             .first()?
             .binding
             .device();
-        Some((device, *tracks.displays.get(&device)?))
+        Some((device, tracks.displays.get(&device)?.kind))
     }
 
     pub(crate) fn display(
@@ -274,8 +281,14 @@ impl Cursor {
                 .knobs
                 .first()
                 .and_then(|knob| tracks.displays.get(&knob.binding.device()));
-            let picture =
-                kind.and_then(|kind| display::Picture::for_device(*kind, device, current.page));
+            let picture = kind.and_then(|profile| {
+                display::Picture::for_device(
+                    profile.kind,
+                    device,
+                    current.page,
+                    profile.authored_pages,
+                )
+            });
             let overlay =
                 gesture.and_then(|gesture| gesture.overlay(tracks.stamp?, controls.track, page));
             let readback = page
@@ -419,6 +432,13 @@ mod tests {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use ndms_project::ProjectDocument;
 
+    fn profile(kind: DisplayDevice, authored_pages: usize) -> DisplayProfile {
+        DisplayProfile {
+            kind,
+            authored_pages,
+        }
+    }
+
     fn decode(packet: Value) -> Vec<u8> {
         assert_eq!(
             (packet["w"].as_u64(), packet["h"].as_u64()),
@@ -433,6 +453,179 @@ mod tests {
             .collect();
         assert_eq!(dots.len(), 128 * 48);
         dots
+    }
+
+    #[test]
+    fn f0808_held_knob_cannot_write_to_a_reordered_parameter() {
+        let mut session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion": 39, "tracks": [{"type": 1, "devices": [{
+                        "builtinKind": 0, "params": [1.0, 2.0, 100.0, 0.0, 0.7]
+                    }]}]
+                }))
+                .unwrap(),
+        );
+        let track = session.track_id(0).unwrap();
+        let device = session
+            .device_id(track, ndms_session::DeviceKind::Audio, 0)
+            .unwrap();
+        let cursor = Cursor::default();
+        let page = |name: &str, parameter, min, max| ControlPage {
+            name: name.into(),
+            knobs: vec![ControlKnob {
+                name: name.into(),
+                normalized: 0.5,
+                text: String::new(),
+                automated: true,
+                binding: ControlBinding::DeviceParameter {
+                    device,
+                    parameter,
+                    min,
+                    max,
+                },
+            }],
+        };
+        let mut controls = TrackControls {
+            track,
+            devices: vec![ControlDevice {
+                name: "EQ-8".into(),
+                pages: vec![
+                    page("Freq", 2, 20.0, 20_000.0),
+                    page("Gain", 3, -30.0, 30.0),
+                ],
+            }],
+            xy: None,
+        };
+        let bindings = |controls: &TrackControls| {
+            [
+                Some(
+                    cursor
+                        .knob(controls, 0, (Some(0), Some(0)), true)
+                        .unwrap()
+                        .binding
+                        .clone(),
+                ),
+                None,
+            ]
+        };
+        let stamp = session.stamp();
+        let kind = GestureKind::Macro(0);
+        let mut held = Gesture::new(stamp, track, kind, bindings(&controls), 0.5);
+        controls.devices[0].pages.swap(0, 1);
+        let current = bindings(&controls);
+        assert!(
+            held.overlay(stamp, track, &controls.devices[0].pages[0])
+                .is_none()
+        );
+        held.update(stamp, track, kind, &current, 0.75);
+        let before = session.document().manifest().clone();
+        held.finish(&mut session, track, kind, &current, [0.75, 0.0]);
+        assert_eq!(*session.document().manifest(), before);
+        assert!(!session.can_undo());
+
+        Gesture::new(stamp, track, kind, current.clone(), 0.5).finish(
+            &mut session,
+            track,
+            kind,
+            &current,
+            [0.75, 0.0],
+        );
+        let params = &session.document().manifest()["tracks"][0]["devices"][0]["params"];
+        assert_eq!(params[2], 100.0);
+        assert_eq!(params[3], 15.0);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(*session.document().manifest(), before);
+    }
+
+    #[test]
+    fn f0808_forge_packet_draws_shaper_and_stage_controls_by_parameter_name() {
+        let session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion": 39, "tracks": [{"type": 1, "devices": [{"builtinKind": 17}]}]
+                }))
+                .unwrap(),
+        );
+        let track = session.track_id(0).unwrap();
+        let device = session
+            .device_id(track, ndms_session::DeviceKind::Audio, 0)
+            .unwrap();
+        let knob = |index, name: &str, normalized| ControlKnob {
+            name: name.into(),
+            normalized,
+            text: String::new(),
+            automated: false,
+            binding: ControlBinding::DeviceParameter {
+                device,
+                parameter: index,
+                min: 0.0,
+                max: 1.0,
+            },
+        };
+        let mut catalog = Catalog {
+            tracks: vec![TrackControls {
+                track,
+                devices: vec![ControlDevice {
+                    name: "Renamed".into(),
+                    pages: vec![
+                        ControlPage {
+                            name: "Page 1".into(),
+                            knobs: vec![knob(0, "Amount", 0.0), knob(4, "Bias", 0.5)],
+                        },
+                        ControlPage {
+                            name: "Page 2".into(),
+                            knobs: vec![knob(18, "S3 Out", 0.5)],
+                        },
+                        ControlPage {
+                            name: "Page 3".into(),
+                            knobs: vec![knob(11, "S1 Drive", 1.0)],
+                        },
+                    ],
+                }],
+                xy: None,
+            }],
+            displays: BTreeMap::from([(device, profile(DisplayDevice::Audio("forge"), 2))]),
+            ..Catalog::default()
+        };
+        let packet = |catalog: &Catalog, page| {
+            let packet = Cursor { device: 0, page }
+                .display(catalog, Some(track), 41, None)
+                .packet(12);
+            assert_eq!(packet["t"], "led");
+            assert_eq!(packet["pg"], page);
+            assert_eq!(packet["bpp"], 4);
+            assert_eq!(packet["g"], 41);
+            assert_eq!(packet["seq"], 12);
+            decode(packet)
+        };
+        let shaper = packet(&catalog, 0);
+        assert_eq!(shaper[8 * 128 + 1], 2, "transfer box reaches above plot");
+        assert_eq!(shaper[9 * 128 + 39], 13, "upper endpoint of transfer");
+        assert!(
+            shaper
+                .chunks_exact(128)
+                .skip(9)
+                .any(|row| row[47..].contains(&9)),
+            "shaped sine beside the transfer"
+        );
+
+        let stages = packet(&catalog, 1);
+        assert_eq!(
+            stages[10 * 128 + 2],
+            10,
+            "S1 Drive can come from another page"
+        );
+        assert_eq!(stages[10 * 128 + 92], 0, "S3 Out fills only half its slot");
+        assert_eq!(stages[39 * 128 + 92], 10, "S3 Out has its named position");
+        assert_ne!(&packet(&catalog, 2)[8 * 128..], &stages[8 * 128..]);
+
+        let device = &mut catalog.tracks[0].devices[0];
+        device.pages[0].knobs[0].normalized = 1.0;
+        let driven = packet(&catalog, 0);
+        assert_eq!(&shaper[..8 * 128], &driven[..8 * 128]);
+        assert_ne!(&shaper[9 * 128..], &driven[9 * 128..]);
+        assert_eq!(packet(&catalog, 1), stages);
     }
 
     #[test]
@@ -506,8 +699,8 @@ mod tests {
             }],
             readbacks: BTreeMap::new(),
             displays: BTreeMap::from([
-                (filter, DisplayDevice::Audio("auto-filter")),
-                (reverb, DisplayDevice::Audio("reverb")),
+                (filter, profile(DisplayDevice::Audio("auto-filter"), 2)),
+                (reverb, profile(DisplayDevice::Audio("reverb"), 1)),
             ]),
         };
         let frame = |catalog: &Catalog, device, page| {

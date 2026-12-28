@@ -13,6 +13,8 @@ use ndms_session::ProjectSession;
 use crate::{Desktop, ExportDraft, files::ExportMode, playback::Playback};
 
 mod appearance;
+#[cfg(test)]
+pub(crate) use appearance::http_tests::call as test_call;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod controllers;
 mod factory_kit;
@@ -56,6 +58,7 @@ pub(super) struct Grants {
     controls_project: Option<u64>,
     reenable_automation: bool,
     hosted_automation: bool,
+    script_hosted_automation: bool,
     recorder: recorder::Review,
     appearance: appearance::Reviews,
     preview: preview::Reviews,
@@ -131,6 +134,15 @@ impl Grants {
                     &mut self.hosted_automation,
                     "Share and edit automation for approved running plug-in effects",
                 );
+                if server.has_toolset("scripting") {
+                    ui.add_enabled(
+                        self.hosted_automation,
+                        egui::Checkbox::new(
+                            &mut self.script_hosted_automation,
+                            "Let approved local scripts describe plug-in parameters and add automation lanes",
+                        ),
+                    );
+                }
             }
         }
         if server.has_toolset("session") {
@@ -161,7 +173,12 @@ impl Grants {
             }
         }
         if server.has_toolset("library") {
-            self.presets.controls(ui);
+            self.presets.controls(
+                ui,
+                server
+                    .has_toolset("scripting")
+                    .then_some(self.script_catalogs && self.script_project.is_some()),
+            );
         }
         #[cfg(unix)]
         if server.has_toolset("instruments") {
@@ -183,6 +200,32 @@ impl Grants {
             ui.checkbox(&mut self.allow_export, "Review export requests");
             ui.small("You choose the destination for each approved export.");
         }
+    }
+
+    fn sync_automation_tools(
+        &mut self,
+        server: &mut McpServer,
+        playback: &Playback,
+        session: Option<&ProjectSession>,
+    ) {
+        let session = session.filter(|s| self.controls_project == Some(s.stamp().generation));
+        if let Some(session) = session {
+            let hosted = if self.hosted_automation && server.has_toolset("arrangement") {
+                playback.mcp_hosted_automation(session)
+            } else {
+                Vec::new()
+            };
+            server.set_automation_tools(session.stamp(), self.reenable_automation, hosted);
+        }
+        let eligible = session
+            .filter(|_| self.hosted_automation)
+            .map(|s| s.stamp().generation);
+        if eligible.is_none() {
+            self.script_hosted_automation = false;
+        }
+        server.share_hosted_automation_with_scripts(
+            eligible.filter(|_| self.script_hosted_automation),
+        );
     }
 
     fn sync_script_plugin_edits(&mut self, server: &mut McpServer, project: Option<u64>) {
@@ -227,12 +270,7 @@ impl Grants {
             self.hosted_automation = false;
         }
         server.set_device_actions_generation(self.device_actions.then_some(stamp.generation));
-        let hosted = if self.hosted_automation && server.has_toolset("arrangement") {
-            playback.mcp_hosted_automation(session)
-        } else {
-            Vec::new()
-        };
-        server.set_automation_tools(stamp, self.reenable_automation, hosted);
+        self.sync_automation_tools(server, playback, Some(session));
         server.set_session_actions(if self.launch { SESSION_ACTIONS } else { &[] });
         server.set_export_requests_enabled(self.allow_export);
         server.set_recorder_requests_enabled(self.allow_recorder);
@@ -356,6 +394,24 @@ impl Desktop {
                 .as_ref()
                 .map(|workspace| workspace.session.stamp().generation);
             self.mcp.host.sync_script_plugin_edits(server, project);
+            // Revoking a worker does not change the document stamp.
+            self.mcp.host.sync_automation_tools(
+                server,
+                &self.playback,
+                self.workspace.as_ref().map(|workspace| &workspace.session),
+            );
+            self.mcp
+                .host
+                .presets
+                .refresh_script_catalog(server, &self.browser);
+            self.mcp.host.presets.sync_script_edits(
+                server,
+                &self.browser,
+                project.filter(|generation| {
+                    self.mcp.host.script_catalogs
+                        && Some(*generation) == self.mcp.host.script_project
+                }),
+            );
             self.mcp.host.appearance.sync_view(server, &self.settings);
         }
     }
@@ -423,6 +479,14 @@ impl Desktop {
             self.recording.busy(),
         )?;
         self.mcp.host.presets.sync(server, &self.browser);
+        self.mcp.host.presets.sync_script_edits(
+            server,
+            &self.browser,
+            self.mcp
+                .host
+                .script_project
+                .filter(|_| self.mcp.host.script_catalogs),
+        );
         #[cfg(unix)]
         self.mcp.host.mosaic.sync(server, session.stamp())?;
         {

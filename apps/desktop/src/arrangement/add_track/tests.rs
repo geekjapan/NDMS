@@ -122,10 +122,11 @@ fn node<'a>(
         .nodes
         .iter()
         .filter_map(|(id, node)| {
-            (node
-                .label()
-                .or(node.value())
-                .is_some_and(|name| name == label || name.strip_suffix(" ⏵") == Some(label)))
+            (node.role() == egui::accesskit::Role::Button
+                && node
+                    .label()
+                    .or(node.value())
+                    .is_some_and(|name| name == label || name.strip_suffix(" ⏵") == Some(label)))
             .then_some((*id, node))
         })
         .max_by(|(_, a), (_, b)| a.bounds().unwrap().y0.total_cmp(&b.bounds().unwrap().y0))
@@ -200,7 +201,7 @@ fn f0366_arrangement_and_session_headers_share_add_after_and_recent() {
     let child = ui.session().track_id(2).unwrap();
     let outside = ui.session().track_id(3).unwrap();
     ui.right_click("Root group");
-    ui.click("Add track");
+    ui.click("Add track ⏵");
     ui.click("Instrument");
     let added = ui.selected();
     assert_eq!(ui.session().track_index(group), Some(0));
@@ -221,7 +222,7 @@ fn f0366_arrangement_and_session_headers_share_add_after_and_recent() {
     for view in [View::Arrangement, View::Session] {
         ui.app.view = view;
         ui.right_click("Nested child");
-        ui.click("Add track");
+        ui.click("Add track ⏵");
         let menu = ui.click("Recent");
         let controls = &menu
             .platform_output

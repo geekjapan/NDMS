@@ -26,6 +26,8 @@ pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
 ];
 
 pub(crate) type PublicationCheck = dyn Fn(bool) -> bool + Send;
+pub(crate) type UserPresetResolver =
+    dyn Fn(&str) -> Option<ndms_session::preset::PresetPatch> + Send;
 
 pub(crate) fn check(
     current: Option<&PublicationCheck>,
@@ -38,6 +40,18 @@ pub(crate) fn check(
 }
 
 impl ScriptRun {
+    /// Bind the host publication used to resolve opaque preset references during replay.
+    pub fn with_user_preset_edits(
+        mut self,
+        resolve: impl Fn(&str) -> Option<ndms_session::preset::PresetPatch> + Send + 'static,
+    ) -> Result<Self, ScriptError> {
+        if self.live_publication.is_none() {
+            return Err(ScriptError::Input("user preset catalog is not shared"));
+        }
+        self.user_preset_resolver = Some(Box::new(resolve));
+        Ok(self)
+    }
+
     /// Supply the host binding only for the lifetime of the attached live snapshot.
     pub fn with_midi_output(
         mut self,

@@ -13,8 +13,9 @@ use ndms_media::Audio;
 use ndms_project::{PreparedAudio, ProjectDocument};
 use ndms_session::preset::{PresetPatch, PresetTarget};
 use ndms_session::{
-    ClipKind, Command, DeviceKind, PreparedFactoryMosaicPreset, PreparedSampleTarget,
-    ProjectSession, RhythmEdit, SampleInstrumentKind, TrackId, TrackKind, factory_mosaic_presets,
+    AutomationPoint, AutomationTarget, ClipKind, Command, DeviceKind, PreparedFactoryMosaicPreset,
+    PreparedSampleTarget, ProjectSession, RhythmEdit, SampleInstrumentKind, TrackId, TrackKind,
+    factory_mosaic_presets,
 };
 use serde_json::json;
 
@@ -156,38 +157,21 @@ impl DevicePreview {
     }
 
     pub(super) fn checks_preset(kind: DeviceKind, builtin_kind: i32) -> bool {
-        matches!(
-            (kind, builtin_kind),
-            (DeviceKind::Audio, 2 | 3) | (DeviceKind::Midi, 0)
-        )
+        kind == DeviceKind::Midi && builtin_kind == 0
     }
 
     pub(super) fn unavailable_reason(patch: &PresetPatch) -> Option<&'static str> {
         if !Self::checks_preset(patch.kind, patch.builtin_kind) {
             return None;
         }
-        if patch.kind == DeviceKind::Midi {
-            let arp = ndms_midi_effects::MidiEffectKind::Arpeggiator;
-            let hold = patch.values.iter().enumerate().find_map(|(index, value)| {
-                arp.param(index)
-                    .filter(|param| param.name == "Hold")
-                    .and(*value)
-            });
-            return hold.is_some_and(|hold| hold > 0.5).then_some(
-                "Preview unavailable. Arp Hold can sustain notes until playback stops.",
-            );
-        }
-        let parameters = ndms_effects::builtin_parameters(patch.builtin_kind as u32)?;
-        let value = |name| {
-            parameters
-                .iter()
-                .zip(&patch.values)
-                .find_map(|(parameter, value)| {
-                    (parameter.name == name).then_some(value.unwrap_or(parameter.default))
-                })
-        };
-        (value("Freeze")? >= 0.5 && value("Dry Level")? == 0.0 && value("Dry/Wet")? == 1.0)
-            .then_some("Preview unavailable. This preset freezes audio already in the effect.")
+        let arp = ndms_midi_effects::MidiEffectKind::Arpeggiator;
+        let hold = patch.values.iter().enumerate().find_map(|(index, value)| {
+            arp.param(index)
+                .filter(|param| param.name == "Hold")
+                .and(*value)
+        });
+        hold.is_some_and(|hold| hold > 0.5)
+            .then_some("Preview unavailable. Arp Hold can sustain notes until playback stops.")
     }
 }
 
@@ -559,17 +543,21 @@ fn with_midi_audition_drums(
 }
 
 fn render(excerpt: Excerpt, cancelled: &AtomicBool) -> Result<Audio, String> {
+    let audio = render_document(excerpt, cancelled)?;
+    if !audio.frames.iter().flatten().any(|&sample| sample != 0.0) {
+        return Err("This device or preset produced no preview audio.".into());
+    }
+    Ok(audio)
+}
+
+fn render_document(excerpt: Excerpt, cancelled: &AtomicBool) -> Result<Audio, String> {
     if cancelled.load(Relaxed) {
         return Err("Audition cancelled.".into());
     }
     let renderer = ndms_engine::Renderer::prepare(&excerpt.document, SAMPLE_RATE)
         .map_err(|error| error.to_string())?;
     let frame_count = (excerpt.duration.as_secs_f64() * f64::from(SAMPLE_RATE)) as usize;
-    let audio = render_pcm(renderer, frame_count, cancelled)?;
-    if !audio.frames.iter().flatten().any(|&sample| sample != 0.0) {
-        return Err("This device or preset produced no preview audio.".into());
-    }
-    Ok(audio)
+    render_pcm(renderer, frame_count, cancelled)
 }
 
 fn render_pcm(
@@ -789,20 +777,51 @@ fn render_audio_effect(
     input: Audio,
     cancelled: &AtomicBool,
 ) -> Result<Audio, String> {
+    if cancelled.load(Relaxed) {
+        return Err("Audition cancelled.".into());
+    }
     let result = || -> Result<Excerpt, Box<dyn std::error::Error>> {
-        if let Some(reason) = DevicePreview::unavailable_reason(&patch) {
-            return Err(reason.into());
-        }
-        let duration =
-            Duration::from_secs_f64(input.frames.len() as f64 / f64::from(input.sample_rate))
-                + Duration::from_millis(500);
+        const BPM: f64 = 120.0;
+        let source_seconds = input.frames.len() as f64 / f64::from(input.sample_rate);
+        let freeze = ndms_effects::builtin_parameters(patch.builtin_kind as u32)
+            .filter(|_| matches!(patch.builtin_kind, 2 | 3))
+            .and_then(|parameters| {
+                let setting = |name| {
+                    let param = parameters.iter().position(|info| info.name == name)?;
+                    let value = patch
+                        .values
+                        .get(param)
+                        .copied()
+                        .flatten()
+                        .unwrap_or(parameters[param].default);
+                    Some((param, value))
+                };
+                let (param, value) = setting("Freeze")?;
+                if value < 0.5 {
+                    return None;
+                }
+                let drain = if patch.builtin_kind == 2 {
+                    let (_, pre_delay) = setting("Pre-Delay")?;
+                    // Reverb's pre-delay spans 0–200 ms. Allow 1 ms for modulation and interpolation.
+                    Duration::from_millis((f64::from(pre_delay) * 200.0).ceil() as u64 + 1)
+                } else {
+                    Duration::ZERO
+                };
+                Some((param, f64::from(value), drain))
+            });
+        let hold_time = Duration::from_secs_f64(source_seconds)
+            + freeze.map_or(Duration::ZERO, |(_, _, drain)| drain);
+        let duration = hold_time + Duration::from_millis(500);
         let mut session = ProjectSession::new(ProjectDocument::new());
         session.apply(
             session.stamp(),
-            &[Command::CreateTrack {
-                kind: TrackKind::Audio,
-                name: "Effect audition".into(),
-            }],
+            &[
+                Command::SetTempo { bpm: BPM },
+                Command::CreateTrack {
+                    kind: TrackKind::Audio,
+                    name: "Effect audition".into(),
+                },
+            ],
         )?;
         let track = session.track_id(0).expect("audition audio track");
         session.apply(
@@ -813,11 +832,41 @@ fn render_audio_effect(
                 tag: None,
             }],
         )?;
+        if let Some((param, value, _)) = freeze {
+            let device = session
+                .device_id(track, DeviceKind::Audio, 0)
+                .expect("audition effect");
+            let hold = hold_time.as_secs_f64() * BPM / 60.0;
+            let before_hold = (hold - BPM / (60.0 * f64::from(SAMPLE_RATE))).max(0.0);
+            // Let the isolated effect take in the demo before freezing its buffer.
+            session.apply(
+                session.stamp(),
+                &[(before_hold, 0.0), (hold, value)].map(|(beat, value)| {
+                    Command::SetAutomationPoint {
+                        target: AutomationTarget::Device { device, param },
+                        beat,
+                        point: Some(AutomationPoint { value, curve: 0.0 }),
+                    }
+                }),
+            )?;
+        }
         let asset = PreparedAudio::stage(Arc::new(input), 2)?;
         let (document, _) = session.document().with_prepared_audio_clip(0, asset, 0.0)?;
         Ok(Excerpt { document, duration })
     };
-    render(result().map_err(|error| error.to_string())?, cancelled)
+    // Effects such as Utility Mute can intentionally produce exact silence.
+    let mut audio = render_document(result().map_err(|error| error.to_string())?, cancelled)?;
+    let peak = audio
+        .frames
+        .iter()
+        .flatten()
+        .fold(1.0_f32, |peak, sample| peak.max(sample.abs()));
+    if peak > 1.0 {
+        for sample in audio.frames.iter_mut().flatten() {
+            *sample /= peak;
+        }
+    }
+    Ok(audio)
 }
 
 fn kit_excerpt(id: &str, rhythm: bool, cancelled: &AtomicBool) -> Result<Excerpt, String> {
@@ -1000,6 +1049,147 @@ mod tests {
         assert!(matches!(plan.render(&ctx), Err(message) if message.contains("changed")));
         let missing = Plan::new(preview, Demo::Sample, Some(SampleInput::new(path)));
         assert!(matches!(missing.render(&ctx), Err(message) if message.contains("unavailable")));
+    }
+
+    #[test]
+    fn frozen_audio_effect_presets_hold_the_demo_after_the_source_ends() {
+        let cancelled = AtomicBool::new(false);
+        let tone = |gain: f32| Audio {
+            sample_rate: SAMPLE_RATE,
+            frames: (0..SAMPLE_RATE)
+                .map(|index| {
+                    let phase = std::f32::consts::TAU * 440.0 * index as f32 / SAMPLE_RATE as f32;
+                    [gain * phase.sin(); 2]
+                })
+                .collect(),
+        };
+        let end = SAMPLE_RATE as usize;
+        for (id, drain_ms) in [("reverb/Stone Hold", 27), ("delay/Tape Hold", 0)] {
+            let factory = ndms_session::preset::factory_catalog()
+                .iter()
+                .find(|preset| preset.id == id)
+                .unwrap();
+            let frozen = patch(rows::Item::Factory(factory).preview(&[]).unwrap());
+            let mut unfrozen = frozen.clone();
+            let freeze = ndms_effects::builtin_parameters(frozen.builtin_kind as u32)
+                .unwrap()
+                .iter()
+                .position(|info| info.name == "Freeze")
+                .unwrap();
+            unfrozen.values[freeze] = Some(0.0);
+            let held = render_audio_effect(frozen.clone(), tone(0.5), &cancelled).unwrap();
+            let decaying = render_audio_effect(unfrozen, tone(0.5), &cancelled).unwrap();
+
+            assert_eq!(held.frames.len(), end * 3 / 2 + end * drain_ms / 1000);
+            assert!(
+                held.frames[end..]
+                    .iter()
+                    .flatten()
+                    .any(|sample| sample.abs() > 0.001),
+                "{id}"
+            );
+            assert!(
+                held.frames[end..]
+                    .iter()
+                    .zip(&decaying.frames[end..])
+                    .any(|(held, decaying)| (held[0] - decaying[0]).abs() > 0.001),
+                "{id} should hold rather than decay"
+            );
+            let silence = render_audio_effect(frozen, tone(0.0), &cancelled).unwrap();
+            assert!(
+                silence.frames.iter().all(|frame| *frame == [0.0; 2]),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn frozen_factory_previews_capture_a_sample_shorter_than_reverb_pre_delay() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().canonicalize().unwrap();
+        let frames = SAMPLE_RATE as usize / 100;
+        let audition = |id, path: &std::path::Path| {
+            let factory = ndms_session::preset::factory_catalog()
+                .iter()
+                .find(|preset| preset.id == id)
+                .unwrap();
+            let preview = rows::Item::Factory(factory).preview(&[]).unwrap();
+            Plan::new(
+                preview,
+                Demo::Sample,
+                Some(SampleInput::new(path.to_path_buf())),
+            )
+            .render(&AtomicBool::new(false))
+            .unwrap()
+        };
+
+        for gain in [0.5, 0.0] {
+            let path = directory.join(format!("pulse-{gain}.wav"));
+            Audio {
+                sample_rate: SAMPLE_RATE,
+                frames: (0..frames)
+                    .map(|index| {
+                        let phase =
+                            std::f32::consts::TAU * 600.0 * index as f32 / SAMPLE_RATE as f32;
+                        [gain * phase.sin(); 2]
+                    })
+                    .collect(),
+            }
+            .write_wav(&path)
+            .unwrap();
+            for (id, drain_ms) in [("reverb/Stone Hold", 27), ("delay/Tape Hold", 0)] {
+                let pcm = audition(id, &path);
+                assert_eq!(pcm.frames.len(), frames + 24_000 + 48 * drain_ms, "{id}");
+                assert!(
+                    pcm.frames
+                        .iter()
+                        .flatten()
+                        .all(|sample| sample.abs() <= 1.0),
+                    "{id}"
+                );
+                if gain == 0.0 {
+                    assert!(pcm.frames.iter().all(|frame| *frame == [0.0; 2]), "{id}");
+                } else {
+                    let held_tail = &pcm.frames[pcm.frames.len() - 12_000..];
+                    assert!(
+                        held_tail
+                            .iter()
+                            .flatten()
+                            .any(|sample| sample.abs() > 0.001),
+                        "{id} should hold the short source"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn effect_audition_preserves_mute_and_caps_over_full_scale_output() {
+        let preview = patch(DevicePreview::builtin("Utility", DeviceKind::Audio, 4).unwrap());
+        let cancelled = AtomicBool::new(false);
+        let source = || Audio {
+            sample_rate: SAMPLE_RATE,
+            frames: vec![[0.5, 0.25]; 2400],
+        };
+        let mut boosted = preview.clone();
+        boosted.values[0] = Some(24.0);
+        let loud = render_audio_effect(boosted, source(), &cancelled).unwrap();
+        assert!(
+            loud.frames
+                .iter()
+                .flatten()
+                .all(|sample| sample.abs() <= 1.0)
+        );
+        assert!(
+            loud.frames
+                .iter()
+                .any(|[left, right]| *left >= 0.9 && (left * 0.5 - right).abs() < 1e-4)
+        );
+
+        let mut muted = preview;
+        muted.values[6] = Some(1.0);
+        let quiet = render_audio_effect(muted, source(), &cancelled).unwrap();
+        assert!(quiet.frames.iter().all(|frame| *frame == [0.0; 2]));
     }
 
     #[test]

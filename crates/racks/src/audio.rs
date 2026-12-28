@@ -140,22 +140,7 @@ impl AudioRack {
                         .devices
                         .iter()
                         .zip(&old.devices)
-                        .all(|(next, old)| match (next, old) {
-                            (AudioChild::Hosted(next), AudioChild::Hosted(old)) => {
-                                next.can_continue_from(old.as_ref())
-                            }
-                            (AudioChild::Hosted(next), AudioChild::UnavailableHosted) => {
-                                next.is_prepared_live()
-                            }
-                            (AudioChild::Effect(next), AudioChild::Effect(old)) => {
-                                next.id() == old.id()
-                            }
-                            (AudioChild::Bypassed, AudioChild::Bypassed)
-                            | (AudioChild::UnavailableHosted, AudioChild::UnavailableHosted) => {
-                                true
-                            }
-                            _ => false,
-                        })
+                        .all(|(next, old)| next.can_attach_hosted_from(old))
             })
     }
 
@@ -333,10 +318,7 @@ impl AudioRack {
                         chain: index,
                         slot,
                     };
-                    if unavailable_hosted(child, hosts, address) {
-                        return Ok(AudioChild::UnavailableHosted);
-                    }
-                    AudioChild::prepare_hosted(child, spec, hosts, address)
+                    AudioChild::prepare_hosted(child, spec, hosts, address, true)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let active = !chain.mute && (!any_solo || chain.solo);
@@ -598,11 +580,26 @@ impl AudioChild {
         spec: PrepareSpec<f64>,
         hosts: &mut HostedEffects,
         address: HostedEffectAddress,
+        allow_unavailable: bool,
     ) -> Result<Self, RackError> {
         if let Some(host) = hosted::take(hosts, address, child)? {
             return Ok(Self::Hosted(host));
         }
+        if allow_unavailable && child.is_hosted_effect() {
+            return Ok(Self::UnavailableHosted);
+        }
         Self::prepare(child, spec)
+    }
+
+    pub(crate) fn can_attach_hosted_from(&self, previous: &Self) -> bool {
+        match (self, previous) {
+            (Self::Hosted(next), Self::Hosted(old)) => next.can_continue_from(old.as_ref()),
+            (Self::Hosted(next), Self::UnavailableHosted) => next.is_prepared_live(),
+            (Self::Effect(next), Self::Effect(old)) => next.id() == old.id(),
+            (Self::Bypassed, Self::Bypassed)
+            | (Self::UnavailableHosted, Self::UnavailableHosted) => true,
+            _ => false,
+        }
     }
 
     pub(crate) fn prepare(child: &Child, spec: PrepareSpec<f64>) -> Result<Self, RackError> {
@@ -678,10 +675,6 @@ impl AudioChild {
             Self::Hosted(host) => host.reset(),
         }
     }
-}
-
-fn unavailable_hosted(child: &Child, hosts: &HostedEffects, address: HostedEffectAddress) -> bool {
-    child.is_hosted_effect() && !hosts.contains_key(&address)
 }
 
 fn make_bindings(

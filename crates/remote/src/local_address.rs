@@ -1,10 +1,80 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+// Address selection adapted from Nota RemoteLinks.cs at ea4778c2.
 
 //! Read the local interface address table without opening a Remote listener.
 
+use std::{io, net::Ipv4Addr};
+
+/// A local interface address eligible for the private Remote listener.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalAddress {
+    pub address: Ipv4Addr,
+    pub kind: LocalAddressKind,
+}
+
+/// In automatic selection order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LocalAddressKind {
+    Usb,
+    Wifi,
+    Ethernet,
+}
+
+impl LocalAddressKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Usb => "USB",
+            Self::Wifi => "Wi-Fi",
+            Self::Ethernet => "Ethernet",
+        }
+    }
+}
+
+/// List the computer's active private IPv4 endpoints in automatic selection order.
+/// Reads local OS metadata only. Starting Remote still requires explicit approval and peers.
+pub fn local_addresses() -> io::Result<Vec<LocalAddress>> {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    return system::addresses().map(ranked);
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
+fn ranked(mut addresses: Vec<LocalAddress>) -> Vec<LocalAddress> {
+    use std::collections::BTreeSet;
+
+    addresses.retain(|link| link.address.is_private());
+    addresses.sort_unstable_by_key(|link| (link.kind, link.address));
+    let mut seen = BTreeSet::new();
+    addresses.retain(|link| seen.insert(link.address));
+    addresses
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn has_usb_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["usb", "rndis", "apple mobile", "android"]
+        .iter()
+        .any(|keyword| name.contains(keyword))
+}
+
+#[cfg(target_os = "macos")]
+mod macos;
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod system {
-    use std::{ffi::c_char, io, net::Ipv4Addr, ptr};
+    use std::{
+        ffi::{CStr, c_char},
+        io,
+        net::Ipv4Addr,
+        ptr,
+    };
+
+    use super::LocalAddress;
+    #[cfg(target_os = "linux")]
+    use super::LocalAddressKind;
 
     // Prefix common to the Linux and Darwin C ifaddrs structs.
     #[repr(C)]
@@ -30,6 +100,58 @@ mod system {
     }
 
     pub(super) fn contains(address: Ipv4Addr) -> io::Result<bool> {
+        find(|candidate, _| candidate == address)
+    }
+
+    pub(super) fn addresses() -> io::Result<Vec<LocalAddress>> {
+        #[cfg(target_os = "macos")]
+        let media = super::macos::media();
+
+        let mut addresses = Vec::new();
+        find(|address, interface| {
+            const RUNNING: u32 = 0x40;
+            if interface.flags & RUNNING != 0 && address.is_private() && !interface.name.is_null() {
+                // SAFETY: ifa_name is a NUL-terminated interface name owned by the list.
+                let name = unsafe { CStr::from_ptr(interface.name) }.to_string_lossy();
+                #[cfg(target_os = "linux")]
+                let kind = linux_kind(&name);
+                #[cfg(target_os = "macos")]
+                let kind = media.get(name.as_ref()).copied();
+                if let Some(kind) = kind {
+                    addresses.push(LocalAddress { address, kind });
+                }
+            }
+            false
+        })?;
+        Ok(addresses)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_kind(name: &str) -> Option<LocalAddressKind> {
+        use std::{fs, path::Path};
+
+        let path = Path::new("/sys/class/net").join(name);
+        let device = path.join("device");
+        if path.join("wireless").exists() || path.join("phy80211").exists() {
+            return Some(LocalAddressKind::Wifi);
+        }
+        let ethernet = fs::read_to_string(path.join("type")).ok()?;
+        if ethernet.trim() != "1" {
+            return None;
+        }
+        if fs::read_link(device.join("subsystem"))
+            .ok()
+            .is_some_and(|link| link.ends_with("usb"))
+        {
+            Some(LocalAddressKind::Usb)
+        } else if device.exists() {
+            Some(LocalAddressKind::Ethernet)
+        } else {
+            None
+        }
+    }
+
+    fn find(mut predicate: impl FnMut(Ipv4Addr, &IfAddr) -> bool) -> io::Result<bool> {
         let mut head = ptr::null();
         // SAFETY: getifaddrs receives a writable pointer to one list head.
         if unsafe { getifaddrs(&mut head) } != 0 {
@@ -60,7 +182,7 @@ mod system {
                 if family == IPV4 {
                     // SAFETY: AF_INET supplies a sockaddr_in. sin_addr is at byte 4.
                     let bytes = unsafe { interface.address.add(4).cast::<[u8; 4]>().read() };
-                    if bytes == address.octets() {
+                    if predicate(Ipv4Addr::from(bytes), interface) {
                         return Ok(true);
                     }
                 }
@@ -75,12 +197,76 @@ mod system {
 mod system {
     use std::{io, net::Ipv4Addr};
 
+    use super::{LocalAddress, LocalAddressKind, has_usb_name};
+
+    // MIB_IFROW, including the byte description returned by GetIfEntry.
+    #[repr(C)]
+    struct IfRow {
+        name: [u16; 256],
+        index: u32,
+        kind: u32,
+        mtu: u32,
+        speed: u32,
+        hardware_address_length: u32,
+        hardware_address: [u8; 8],
+        admin_status: u32,
+        oper_status: u32,
+        last_change: u32,
+        statistics: [u32; 12],
+        description_length: u32,
+        description: [u8; 256],
+    }
+
+    const _: () = assert!(size_of::<IfRow>() == 860);
+
     #[link(name = "iphlpapi")]
     unsafe extern "system" {
         fn GetIpAddrTable(table: *mut u32, size: *mut u32, sort: i32) -> u32;
+        fn GetIfEntry(row: *mut IfRow) -> u32;
     }
 
     pub(super) fn contains(address: Ipv4Addr) -> io::Result<bool> {
+        find(|candidate, _| candidate == address)
+    }
+
+    pub(super) fn addresses() -> io::Result<Vec<LocalAddress>> {
+        let mut addresses = Vec::new();
+        find(|address, index| {
+            if address.is_private()
+                && let Some(kind) = kind(index)
+            {
+                addresses.push(LocalAddress { address, kind });
+            }
+            false
+        })?;
+        Ok(addresses)
+    }
+
+    fn kind(index: u32) -> Option<LocalAddressKind> {
+        // SAFETY: All fields have integer representations. GetIfEntry requires only index as input.
+        let mut row: IfRow = unsafe { std::mem::zeroed() };
+        row.index = index;
+        // SAFETY: row uses the C layout of MIB_IFROW and is writable for the whole call.
+        if unsafe { GetIfEntry(&mut row) } != 0 || !matches!(row.oper_status, 4 | 5) {
+            return None;
+        }
+        let description = row.description.get(..row.description_length as usize)?;
+        let description = String::from_utf8_lossy(description).to_ascii_lowercase();
+        if ["virtual", "vmware", "tunnel", "loopback"]
+            .iter()
+            .any(|keyword| description.contains(keyword))
+        {
+            return None;
+        }
+        match row.kind {
+            71 => Some(LocalAddressKind::Wifi),
+            6 if has_usb_name(&description) => Some(LocalAddressKind::Usb),
+            6 => Some(LocalAddressKind::Ethernet),
+            _ => None,
+        }
+    }
+
+    fn find(mut predicate: impl FnMut(Ipv4Addr, u32) -> bool) -> io::Result<bool> {
         const INSUFFICIENT_BUFFER: u32 = 122;
         // MIB_IPADDRTABLE starts with a DWORD count followed by MIB_IPADDRROW
         // entries: five DWORDs and two WORDs. The address is in network order.
@@ -108,7 +294,8 @@ mod system {
                     }
                     return Ok(rows.by_ref().take(*count as usize).any(|row| {
                         let flags = (row[5] >> 16) as u16;
-                        flags & DISCONNECTED == 0 && row[0].to_ne_bytes() == address.octets()
+                        flags & DISCONNECTED == 0
+                            && predicate(Ipv4Addr::from(row[0].to_ne_bytes()), row[1])
                     }));
                 }
                 error => return Err(io::Error::from_raw_os_error(error as i32)),
@@ -140,4 +327,50 @@ mod tests {
         assert!(contains(std::net::Ipv4Addr::LOCALHOST).unwrap());
         assert!(!contains(std::net::Ipv4Addr::UNSPECIFIED).unwrap());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn remote_address_suggestions_rank_active_private_links_and_deduplicate() {
+    use LocalAddressKind::{Ethernet, Usb, Wifi};
+
+    let ethernet = LocalAddress {
+        address: Ipv4Addr::new(10, 6, 0, 1),
+        kind: Ethernet,
+    };
+    let wifi = LocalAddress {
+        address: Ipv4Addr::new(172, 16, 0, 2),
+        kind: Wifi,
+    };
+    let usb = LocalAddress {
+        address: Ipv4Addr::new(192, 168, 42, 1),
+        kind: Usb,
+    };
+    assert_eq!(
+        ranked(vec![
+            ethernet,
+            wifi,
+            LocalAddress {
+                kind: Ethernet,
+                ..usb
+            },
+            LocalAddress {
+                address: Ipv4Addr::new(169, 254, 0, 3),
+                kind: Usb
+            },
+            LocalAddress {
+                address: Ipv4Addr::LOCALHOST,
+                kind: Wifi
+            },
+            LocalAddress {
+                address: Ipv4Addr::new(203, 0, 113, 2),
+                kind: Usb
+            },
+            usb,
+        ]),
+        [usb, wifi, ethernet],
+    );
+    assert_eq!(ranked(vec![ethernet, wifi]), [wifi, ethernet]);
+    assert_eq!(ranked(vec![ethernet]), [ethernet]);
+    assert!(ranked(vec![]).is_empty());
 }

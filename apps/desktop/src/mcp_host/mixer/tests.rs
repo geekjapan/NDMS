@@ -100,6 +100,59 @@ fn script_controller_reads_require_project_permission_on_top_of_controller_shari
 }
 
 #[test]
+fn script_views_expire_when_an_approved_worker_disappears_without_an_edit() {
+    use ndms_mcp::ApprovedHostedAutomation;
+    use ndms_session::{HostedEffect, PluginId};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    let plugin = PluginId::Vst3([0x12; 16]);
+    manifest["master"]["devices"] = json!([{"builtinKind":-1,"pluginId":plugin,"bypassed":false}]);
+    let mut app = http_tests::start(
+        &ctx,
+        fixture.path(),
+        "arrangement,scripting",
+        doc.with_manifest(manifest).unwrap(),
+    );
+    app.sync_mcp_grants().unwrap();
+    let session = &app.workspace.as_ref().unwrap().session;
+    let stamp = session.stamp();
+    app.mcp.host.hosted_automation = true;
+    app.mcp.host.script_hosted_automation = true;
+    let server = app.mcp.server.as_mut().unwrap();
+    let approved = ApprovedHostedAutomation::new(
+        HostedEffect::Master(0),
+        plugin,
+        "Fixture".into(),
+        48_000,
+        true,
+        vec![(4, "Mix".into())],
+    )
+    .unwrap();
+    server.set_automation_tools(stamp, false, vec![approved]);
+    server.share_hosted_automation_with_scripts(Some(stamp.generation));
+    let previous = server.script_live_publication(session).unwrap();
+    assert!(previous.is_current());
+
+    // The synthetic worker was present at publication, then removed before the script completed.
+    app.sync_script_views();
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.stamp(), stamp);
+    assert!(!previous.is_current());
+    assert!(
+        app.mcp
+            .server
+            .as_ref()
+            .unwrap()
+            .script_live_publication(session)
+            .is_none()
+    );
+    app.stop_mcp();
+}
+
+#[test]
 fn desktop_mixer_mcp_catalog_access_ends_with_project_even_when_server_stays_open() {
     let fixture = tempfile::tempdir().unwrap();
     let ctx = Context::default();

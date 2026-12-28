@@ -2011,13 +2011,6 @@ impl Arrangement {
             }
             WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, label)
         });
-        if track.kind != "Return" {
-            let title = Rect::from_min_max(
-                target.min,
-                pos2(target.right(), (target.top() + 32.0).min(content_bottom)),
-            );
-            self.start_header_drag(&response, ui, title, track.id, session.stamp());
-        }
         if response.clicked() {
             response.request_focus();
             self.header_clicked(ui, song, outline, track);
@@ -2131,8 +2124,16 @@ impl Arrangement {
         } else {
             23.0
         };
-        let compact_link = compact && group_link.is_some();
-        let short_title = compact && frozen || compact_link || target.width() < 66.0;
+        let picker = Rect::from_min_max(
+            rect.min + vec2(33., 35.),
+            pos2(target.right() - 3., content_bottom),
+        );
+        let show_picker = !compact
+            && !frozen
+            && picker.width() >= 44.
+            && self.automation.shows(self.automation_mode, key);
+        let link_on_title = group_link.is_some() && (compact || show_picker);
+        let short_title = compact && frozen || link_on_title || target.width() < 66.0;
         if !short_title {
             painter.text(
                 rect.left_top() + vec2(12.0, title_y),
@@ -2144,8 +2145,13 @@ impl Arrangement {
         }
         let title_x = if short_title { 6.0 } else { 38.0 };
         let link_size = if compact { 36.0 } else { 45.0 };
-        let link_left = (rect.left() + 84.0).min(target.right() - link_size - 3.0);
-        let mut title_right = if compact_link {
+        let link_rightmost = target.right() - link_size - 3.0;
+        let link_left = if show_picker {
+            link_rightmost
+        } else {
+            (rect.left() + 84.0).min(link_rightmost)
+        };
+        let mut title_right = if link_on_title {
             link_left
         } else {
             target.right()
@@ -2171,30 +2177,20 @@ impl Arrangement {
         } else {
             track.kind.into()
         };
-        if !compact
-            && !frozen
-            && group_link.is_none()
-            && self.automation.shows(self.automation_mode, key)
-        {
-            let picker = Rect::from_min_max(
-                rect.min + vec2(33., 35.),
-                pos2(target.right() - 3., content_bottom),
+        if show_picker {
+            let mut picker_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(("lane-parameter", track.id))
+                    .max_rect(picker)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
             );
-            if picker.width() >= 44. {
-                let mut picker_ui = ui.new_child(
-                    egui::UiBuilder::new()
-                        .id_salt(("lane-parameter", track.id))
-                        .max_rect(picker)
-                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                );
-                self.lanes.picker(
-                    &mut picker_ui,
-                    session,
-                    Some(track),
-                    picker.width(),
-                    crate::editor::LaneKind::Parameter,
-                );
-            }
+            self.lanes.picker(
+                &mut picker_ui,
+                session,
+                Some(track),
+                picker.width(),
+                crate::editor::LaneKind::Parameter,
+            );
         } else if !compact {
             title(
                 painter.with_clip_rect(target),
@@ -2226,13 +2222,16 @@ impl Arrangement {
                 .sense(Sense::hover()),
             );
         }
-        if let Some(linked) = group_link {
-            let y = if compact {
-                rect.top() + title_y - 10.0
+        let link_rect = if let Some(linked) = group_link {
+            let (y, height) = if show_picker {
+                let height = ui.spacing().interact_size.y.max(20.0);
+                (picker.top() - height - 2.0, height)
+            } else if compact {
+                (rect.top() + title_y - 10.0, 20.0)
             } else {
-                rect.top() + 33.0
+                (rect.top() + 33.0, 20.0)
             };
-            let key = Rect::from_min_size(pos2(link_left, y), vec2(link_size, 20.0));
+            let key = Rect::from_min_size(pos2(link_left, y), vec2(link_size, height));
             let response = ui
                 .push_id(
                     ("group-link", track.id, stamp.generation, stamp.revision),
@@ -2254,6 +2253,16 @@ impl Arrangement {
                     on: !linked,
                 });
             }
+            response.interact_rect
+        } else {
+            Rect::NOTHING
+        };
+        if track.kind != "Return" {
+            let title = Rect::from_min_max(
+                target.min,
+                pos2(target.right(), (target.top() + 32.0).min(content_bottom)),
+            );
+            self.start_header_drag(&response, ui, title, link_rect, track.id, stamp);
         }
         let mute = Rect::from_min_size(
             pos2(
@@ -2384,8 +2393,18 @@ impl Arrangement {
         });
         let authored = clip_document(session, track, index);
         let waveform_area = waveform_rect(rect);
+        let adsr_inset = ((rect.width() - audio_view::AdsrFrame::MIN_WIDTH) / 2.0).clamp(0.0, 6.0);
+        // Keep the fade handles away from the middle trim grip even on short rows.
+        let adsr_top = if waveform_area.height() > 8.0 {
+            (waveform_area.top() + 4.0).min(rect.center().y - 8.0)
+        } else {
+            waveform_area.top() + 4.0
+        };
         let adsr_frame = audio_view::AdsrFrame {
-            rect: waveform_area.shrink2(vec2(4.0, 4.0)),
+            rect: Rect::from_min_max(
+                pos2(rect.left() + adsr_inset, adsr_top),
+                pos2(rect.right() - adsr_inset, waveform_area.bottom() - 4.0),
+            ),
             length: clip.end - clip.start,
         };
         let adsr_edit = matches!(clip.content, ClipContent::Audio { .. }).then(|| {

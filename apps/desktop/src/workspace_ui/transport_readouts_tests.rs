@@ -451,6 +451,219 @@ fn f0075_armed_drag_writes_a_master_tempo_pass_and_undoes_once() {
 }
 
 #[test]
+fn f1022_transport_record_writes_pointer_and_controller_automation_without_a_take() {
+    use egui::accesskit::Toggled;
+    use ndms_session::Command;
+
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"tracks":[{"type":0,"volume":1.0}]}))
+        .unwrap();
+    let mut ui = Harness::new(doc);
+    let before = ui.session().document().manifest().clone();
+
+    let initial = ui.frame(vec![]);
+    let record = bounds(node(&initial, "Record").1).center();
+    let armed = ui.click(record);
+    assert_eq!(node(&armed, "Record").1.toggled(), Some(Toggled::True));
+    assert_eq!(node(&armed, TEMPO_ARM).1.toggled(), Some(Toggled::False));
+    assert!(!ui.app.playback.playing);
+    assert!(!ui.app.recording.busy());
+    assert_eq!(ui.session().document().manifest(), &before);
+
+    ui.app.playback.playing = true;
+    ui.app.playback.beat = 2.0;
+    ui.drag(BPM, vec2(0.0, -40.0), 140.0);
+    assert_eq!(ui.session().playback_tempo().unwrap().bpm_at(2.0), 140.0);
+    let after_pointer = ui.session().document().manifest().clone();
+
+    let track = ui.session().track_id(0).unwrap();
+    ui.app.playback.beat = 3.0;
+    ui.app.dispatch(
+        Action::ControllerCommands(vec![Command::SetVolume { track, value: 0.5 }]),
+        &ui.ctx,
+    );
+    assert_eq!(ui.session().document().manifest(), &after_pointer);
+    ui.app.playback.beat = 4.0;
+    ui.app.dispatch(Action::Stop, &ui.ctx);
+
+    let stopped = ui.frame(vec![]);
+    assert_eq!(node(&stopped, "Record").1.toggled(), Some(Toggled::False));
+    assert_eq!(
+        ui.session().document().manifest()["tracks"][0]["automation"][0]["points"],
+        json!([{"beat":3.0,"value":1.0}, {"beat":3.0,"value":0.5}, {"beat":4.0,"value":0.5}])
+    );
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.session().document().manifest(), &after_pointer);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.session().document().manifest(), &before);
+    assert!(!ui.session().can_undo());
+}
+
+#[test]
+fn f1022_transport_record_off_keeps_playback_and_explicit_automation_armed() {
+    use egui::accesskit::Toggled;
+    use ndms_session::Command;
+
+    let mut ui = Harness::new(ProjectDocument::new());
+    let initial = ui.frame(vec![]);
+    ui.click(bounds(node(&initial, TEMPO_ARM).1).center());
+    ui.app.playback.playing = true;
+    ui.app.playback.beat = 2.0;
+    let explicit = ui.frame(vec![]);
+    let record = bounds(node(&explicit, "Record").1).center();
+    ui.click(record);
+
+    ui.app.dispatch(
+        Action::ControllerCommands(vec![Command::SetMasterPan { pan: 0.5 }]),
+        &ui.ctx,
+    );
+    ui.app.playback.beat = 3.0;
+    let off = ui.click(record);
+    assert_eq!(node(&off, "Record").1.toggled(), Some(Toggled::False));
+    assert_eq!(node(&off, TEMPO_ARM).1.toggled(), Some(Toggled::True));
+    assert!(ui.app.playback.playing);
+    assert_eq!(
+        ui.session().document().manifest()["master"]["automation"][0]["points"]
+            .as_array()
+            .unwrap()
+            .last(),
+        Some(&json!({"beat":3.0,"value":0.5}))
+    );
+}
+
+fn transport_pass_across_edit(tempo_conflict: bool) -> (Harness, Pos2, serde_json::Value) {
+    use ndms_session::Command;
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"tracks":[{"type":0,"volume":1.0}]}))
+        .unwrap();
+    let mut ui = Harness::new(doc);
+    let initial = ui.frame(vec![]);
+    let track = ui.session().track_id(0).unwrap();
+    ui.click(bounds(node(&initial, "Record").1).center());
+    ui.app.playback.playing = true;
+    ui.app.playback.beat = 2.0;
+    let playing = ui.frame(vec![]);
+    let field = bounds(node(&playing, BPM).1).center();
+    ui.frame(vec![Event::PointerMoved(field), pointer(field, true)]);
+    let moved = field + vec2(0.0, -40.0);
+    ui.frame(vec![Event::PointerMoved(moved)]);
+    ui.app.dispatch(
+        Action::ControllerCommands(vec![Command::SetVolume { track, value: 0.5 }]),
+        &ui.ctx,
+    );
+    assert!(!ui.session().can_undo());
+
+    let edit = if tempo_conflict {
+        Command::SetTempo { bpm: 130.0 }
+    } else {
+        Command::SetMute { track, value: true }
+    };
+    ui.app.dispatch(Action::Commands(vec![edit]), &ui.ctx);
+    let after_edit = ui.session().document().manifest().clone();
+    ui.frame(vec![]);
+    ui.app.playback.beat = 3.0;
+    (ui, moved, after_edit)
+}
+
+#[test]
+fn f1022_transport_record_stop_finishes_compatible_writes_across_project_edits() {
+    use egui::accesskit::Toggled;
+
+    for tempo_conflict in [false, true] {
+        let (mut ui, moved, after_edit) = transport_pass_across_edit(tempo_conflict);
+        ui.app.dispatch(Action::Stop, &ui.ctx);
+        let stopped = ui.frame(vec![pointer(moved, false)]);
+        assert_eq!(node(&stopped, "Record").1.toggled(), Some(Toggled::False));
+        assert!(!ui.app.playback.playing);
+        assert_eq!(
+            ui.session().document().manifest()["tracks"][0]["automation"][0]["points"],
+            json!([{"beat":2.0,"value":1.0}, {"beat":2.0,"value":0.5}, {"beat":3.0,"value":0.5}])
+        );
+        let tempo = ui.session().playback_tempo().unwrap();
+        let expected_bpm = if tempo_conflict { 130.0 } else { 140.0 };
+        assert_eq!(tempo.bpm_at(2.0), expected_bpm);
+        assert_eq!(tempo.bpm_at(3.0), expected_bpm);
+        assert_eq!(
+            ui.app.notice.as_ref().is_some_and(|notice| notice.error),
+            tempo_conflict
+        );
+
+        ui.app.dispatch(Action::Undo, &ui.ctx);
+        if !tempo_conflict {
+            ui.app.dispatch(Action::Undo, &ui.ctx);
+        }
+        assert_eq!(ui.session().document().manifest(), &after_edit);
+        assert!(ui.session().can_undo());
+    }
+}
+
+#[test]
+fn f1022_conflicting_drag_blocks_seek_but_never_prevents_stop() {
+    for remote in [false, true] {
+        for stop in [false, true] {
+            let (mut ui, _, _) = transport_pass_across_edit(true);
+            if remote {
+                ui.app.mcp.port = 0;
+                ui.app.mcp.allow_transport = true;
+                ui.app.dispatch(Action::StartMcp, &ui.ctx);
+                let (tool, args) = if stop {
+                    ("stop", json!({}))
+                } else {
+                    ("seek", json!({"beat": 9.0}))
+                };
+                let reply = crate::mcp_host::test_call(&mut ui.app, &ui.ctx, tool, args, |_| {});
+                ui.app.stop_mcp();
+                assert_eq!(reply["result"]["isError"], !stop, "{reply}");
+            } else {
+                ui.app.dispatch(
+                    if stop {
+                        Action::Stop
+                    } else {
+                        Action::Seek(9.0)
+                    },
+                    &ui.ctx,
+                );
+            }
+            assert_eq!(ui.app.playback.playing, !stop);
+            assert_eq!(ui.app.tempo_recording.transport_armed, !stop);
+            if !stop {
+                assert_eq!(ui.app.playback.beat, 3.);
+            }
+            assert_eq!(ui.session().playback_tempo().unwrap().bpm_at(3.), 130.);
+            assert_eq!(
+                ui.session().document().manifest()["tracks"][0]["automation"][0]["points"][2],
+                json!({"beat":3.0,"value":0.5})
+            );
+            assert!(
+                ui.app
+                    .notice
+                    .as_ref()
+                    .is_some_and(|n| n.error && n.message.contains("Could not record tempo"))
+            );
+        }
+    }
+}
+
+#[test]
+fn f1022_revoked_output_reports_a_discarded_tempo_drag_and_flushes_the_controller() {
+    let (mut ui, _, _) = transport_pass_across_edit(true);
+    ui.app.playback.playing = false;
+    ui.app.finish_revoked_output(
+        &ui.ctx,
+        "Rack plug-in approval revoked. Audio output stopped.",
+    );
+    assert!(!ui.app.tempo_recording.transport_armed);
+    let notice = ui.app.notice.as_ref().unwrap();
+    assert!(notice.error);
+    assert!(notice.message.contains("approval revoked"));
+    assert!(notice.message.contains("Could not record tempo"));
+    assert_eq!(
+        ui.session().document().manifest()["tracks"][0]["automation"][0]["points"][2],
+        json!({"beat":3.0,"value":0.5})
+    );
+}
+
+#[test]
 fn f0075_cancelled_recording_has_no_effect_and_stopped_entry_is_manual() {
     let mut ui = Harness::new(ProjectDocument::new());
     let initial = ui.frame(vec![]);

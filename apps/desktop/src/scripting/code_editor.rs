@@ -2,7 +2,7 @@
 
 use std::{borrow::Cow, ops::Range};
 
-use eframe::egui::{self, Align, Align2, Galley, Pos2, Rect, TextEdit, TextStyle, Ui, pos2};
+use eframe::egui::{self, Align, Align2, FontId, Galley, Pos2, Rect, TextEdit, Ui, pos2};
 use ndms_scripts::javascript_line_breaks;
 
 use crate::theme;
@@ -16,15 +16,23 @@ pub(super) fn edit(
     error_line: Option<usize>,
 ) -> egui::Response {
     let lines = javascript_line_breaks(source).count() + 1;
-    let gutter = gutter_width(ui, lines);
+    let fonts = syntax::EditorFonts::resolve(ui);
+    let gutter = gutter_width(ui, lines, &fonts.regular);
     let mut layout = |ui: &Ui, buffer: &dyn egui::TextBuffer, width: f32| {
         let text = buffer.as_str();
-        let mut job = syntax::job(ui, text, 0..text.len(), display_editor_text);
+        let mut job = syntax::job(
+            &fonts,
+            ui.visuals().dark_mode,
+            text,
+            0..text.len(),
+            display_editor_text,
+        );
         job.wrap.max_width = width;
         ui.fonts_mut(|fonts| fonts.layout_job(job))
     };
     let output = TextEdit::multiline(source)
         .code_editor()
+        .font(fonts.regular.clone())
         .hint_text(hint)
         .desired_rows(9)
         .desired_width(f32::INFINITY)
@@ -52,6 +60,7 @@ pub(super) fn edit(
         response.rect,
         1,
         if response.changed() { None } else { error_line },
+        &fonts.regular,
     ) {
         let gutter = Rect::from_min_max(
             response.rect.min,
@@ -94,19 +103,19 @@ pub(super) fn review(
 ) {
     let page = &source[range.clone()];
     let lines = javascript_line_breaks(page).count();
-    let mut job = syntax::job(ui, source, range, |text| display_review_text(text).into());
+    let fonts = syntax::EditorFonts::resolve(ui);
+    let mut job = syntax::job(&fonts, ui.visuals().dark_mode, source, range, |text| {
+        display_review_text(text).into()
+    });
     // Keep an empty final line in the galley even when the editor ends at a line break.
     if page.is_empty() || page.ends_with(['\n', '\r', '\u{2028}', '\u{2029}']) {
         job.append(
             " ",
             0.0,
-            egui::TextFormat::simple(
-                TextStyle::Monospace.resolve(ui.style()),
-                egui::Color32::PLACEHOLDER,
-            ),
+            egui::TextFormat::simple(fonts.regular.clone(), egui::Color32::PLACEHOLDER),
         );
     }
-    let gutter = gutter_width(ui, first_line + lines);
+    let gutter = gutter_width(ui, first_line + lines, &fonts.regular);
     let background = ui.painter().add(egui::Shape::Noop);
     let mut layout = |ui: &Ui, _: &dyn egui::TextBuffer, width: f32| {
         let mut job = job.clone();
@@ -115,7 +124,7 @@ pub(super) fn review(
     };
     let mut display = job.text.as_str();
     let output = TextEdit::multiline(&mut display)
-        .font(TextStyle::Monospace)
+        .font(fonts.regular.clone())
         .desired_rows(1)
         .desired_width(f32::INFINITY)
         .margin(egui::Margin {
@@ -134,6 +143,7 @@ pub(super) fn review(
         output.response.rect,
         first_line,
         error_line,
+        &fonts.regular,
     ) {
         let wash = theme::DANGER.gamma_multiply(0.20);
         ui.painter().set(
@@ -161,10 +171,14 @@ fn display_review_text(source: &str) -> String {
     text
 }
 
-fn gutter_width(ui: &Ui, last_line: usize) -> f32 {
-    let font = TextStyle::Monospace.resolve(ui.style());
+fn gutter_width(ui: &Ui, last_line: usize, font: &FontId) -> f32 {
     let text = last_line.to_string();
-    let width = ui.fonts_mut(|fonts| fonts.layout_no_wrap(text, font, theme::MUTED).size().x);
+    let width = ui.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(text, font.clone(), theme::MUTED)
+            .size()
+            .x
+    });
     (width + 12.0)
         .ceil()
         .min((ui.available_width() * 0.45).max(0.0))
@@ -177,10 +191,10 @@ fn paint_gutter(
     rect: Rect,
     first_line: usize,
     error_line: Option<usize>,
+    font: &FontId,
 ) -> Option<Rect> {
     let gutter = Rect::from_min_max(rect.min, pos2(origin.x, rect.bottom()));
     let painter = ui.painter().with_clip_rect(gutter);
-    let font = TextStyle::Monospace.resolve(ui.style());
     let mut line = first_line;
     let mut starts_line = true;
     let mut marked: Option<Rect> = None;
@@ -221,7 +235,8 @@ mod tests {
     #[test]
     fn f2310_editor_gutter_tracks_logical_lines_through_wrap_scroll_and_ime() {
         let ctx = Context::default();
-        let mut source = format!("{}\r\n\n最後\u{2028}4 source\n", "wrap ".repeat(20));
+        theme::install_offscreen(&ctx, false);
+        let mut source = format!("{}\r\n\n最後\u{2028}4 source\n", "const ".repeat(20));
         let mut editor = Rect::NOTHING;
         let mut time = 0.;
         let mut draw = |events, source: &mut String| {
@@ -313,7 +328,8 @@ mod tests {
     #[test]
     fn f2310_editor_paints_tokens_without_changing_selection_or_source() {
         let ctx = Context::default();
-        let original = "const 変数 = nota.describe(\"return\\\" //\");\r\n/* const\ncontinue */\n\
+        theme::install_offscreen(&ctx, false);
+        let original = "const 変数 = nota.describe(\"return\\\" //\");\r\n/* const\nconst comment\ncontinue */\nnota.list();\n\
                         const label = `日本\u{2028}false`; // \"if\"\u{2029}\
                         return [.5e-2, 0xFF, 42];\nconstellation + const\u{301}";
         let mut source = original.to_string();
@@ -334,14 +350,15 @@ mod tests {
 
         let output = draw(Vec::new());
         let expected = original.replace(['\u{2028}', '\u{2029}'], "\n");
-        let galley = output
+        let painted = output
             .shapes
             .iter()
             .find_map(|shape| match &shape.shape {
-                Shape::Text(shape) if shape.galley.text() == expected => Some(&shape.galley),
+                Shape::Text(shape) if shape.galley.text() == expected => Some(shape),
                 _ => None,
             })
             .expect("painted source");
+        let galley = &painted.galley;
         let job = &galley.job;
         let color = |token: &str| {
             let start = job.text.find(token).expect(token);
@@ -373,6 +390,65 @@ mod tests {
         assert_eq!(color("constellation"), plain);
         assert_eq!(color("const\u{301}"), plain);
 
+        let glyph_o = |token: &str| {
+            galley
+                .rows
+                .iter()
+                .find_map(|row| {
+                    let row_text = row.text();
+                    let start = row_text.find(token)?;
+                    let offset = start + token.find('o').unwrap();
+                    Some(row.glyphs[row_text[..offset].chars().count()])
+                })
+                .expect(token)
+        };
+        let atlas = ctx.fonts(|fonts| fonts.image());
+        let ink_coverage = |token| {
+            let glyph = glyph_o(token);
+            let [x0, y0] = glyph.uv_rect.min.map(usize::from);
+            let [x1, y1] = glyph.uv_rect.max.map(usize::from);
+            let mut coverage = 0_u32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    coverage += u32::from(atlas[(x, y)].a());
+                }
+            }
+            coverage
+        };
+        let regular = "constellation";
+        let plain_ink = ink_coverage(regular);
+        assert!(plain_ink > 0);
+        assert_eq!(ink_coverage("const comment"), plain_ink);
+        for token in ["const 変数", "nota.list"] {
+            assert_eq!(glyph_o(token).advance_width, glyph_o(regular).advance_width);
+            assert!(ink_coverage(token) > plain_ink);
+        }
+
+        let cursor_position = |token: &str| {
+            let byte = galley.text().find(token).unwrap();
+            let index = galley.text()[..byte].chars().count();
+            painted.pos
+                + galley
+                    .pos_from_cursor(egui::text::CCursor::new(index))
+                    .center()
+                    .to_vec2()
+        };
+        let start = cursor_position("変数");
+        let end = cursor_position("(\"return");
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        draw(vec![Event::PointerMoved(start), button(start, true)]);
+        draw(vec![Event::PointerMoved(end)]);
+        draw(vec![button(end, false)]);
+        let copied = draw(vec![Event::Copy]);
+        assert!(copied.platform_output.commands.iter().any(|command| {
+            matches!(command, egui::OutputCommand::CopyText(text) if text == "変数 = nota.describe")
+        }));
+
         let select_all = Event::Key {
             key: Key::A,
             physical_key: None,
@@ -390,6 +466,7 @@ mod tests {
     #[test]
     fn f2310_review_paints_escaped_page_inside_multiline_comment() {
         let ctx = Context::default();
+        theme::install_offscreen(&ctx, false);
         let source = "/* other page\r\nconst 日本\u{2028}*/\r\nnota.describe(\"\\\");\"";
         let start = source.find("const").unwrap();
         let output = ctx.run(RawInput::default(), |ctx| {

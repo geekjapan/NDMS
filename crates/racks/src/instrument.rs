@@ -16,7 +16,8 @@ use crate::audio::AudioChild;
 use crate::midi::prepare_chain;
 use crate::{
     Chain, Child, HostedEffectAddress, HostedInstrument, HostedInstrumentAddress, HostedTelemetry,
-    MacroMapping, RackError, RackHosts, RackKind, RackReadback, RackState,
+    LoadingMidi, MAX_LOADING_REPLAY_EVENTS, MacroMapping, RackError, RackHosts, RackKind,
+    RackReadback, RackState,
 };
 
 mod offline;
@@ -50,6 +51,7 @@ struct Part {
 struct Branch {
     sampler: bool,
     source: Option<Source>,
+    loading: Option<Box<LoadingMidi>>,
     effects: Vec<AudioChild>,
     midi: Option<MidiChain>,
     active: bool,
@@ -73,9 +75,13 @@ enum MacroTarget {
     Drum(usize, usize),
 }
 
-fn macro_target(branches: &[Branch], mapping: MacroMapping) -> Option<MacroTarget> {
+fn macro_target(
+    branches: &mut [Branch],
+    mapping: MacroMapping,
+    initial: f32,
+) -> Option<MacroTarget> {
     let chain = usize::try_from(mapping.chain).ok()?;
-    let branch = branches.get(chain)?;
+    let branch = branches.get_mut(chain)?;
     match (mapping.device, mapping.parameter) {
         (-2, 0) => Some(MacroTarget::Gain(chain)),
         (-2, 1) => Some(MacroTarget::Pan(chain)),
@@ -88,11 +94,17 @@ fn macro_target(branches: &[Branch], mapping: MacroMapping) -> Option<MacroTarge
             }
             _ => None,
         },
-        (slot, parameter) if slot >= 0 && parameter >= 0 => branch
-            .effects
-            .get(slot as usize)
-            .filter(|device| device.supports_parameter(parameter as u32))
-            .map(|_| MacroTarget::Audio(chain, slot as usize, parameter as u32)),
+        (slot, parameter) if slot >= 0 && parameter >= 0 => {
+            let (slot, parameter) = (slot as usize, parameter as u32);
+            let effect = branch.effects.get_mut(slot)?;
+            if let AudioChild::Hosted(host) = effect {
+                host.bind_macro_parameter(parameter).then_some(())?;
+                host.set_macro_parameter(parameter, mapping.value(initial));
+            } else if !effect.supports_parameter(parameter) {
+                return None;
+            }
+            Some(MacroTarget::Audio(chain, slot, parameter))
+        }
         _ => None,
     }
 }
@@ -133,9 +145,11 @@ pub struct InstrumentRack {
     scratch: Vec<Frame>,
     offline: Vec<offline::BranchBuffers>,
     pad_groups: [u128; 128],
+    loading_pad_groups: [u128; 128],
     volume: f32,
     macros: [Option<Vec<(MacroMapping, MacroTarget)>>; 8],
     rate: f64,
+    track: usize,
     drum_time: Option<DrumTime>,
     mono: Option<Mono>,
     timed_events: Vec<MidiEvent>,
@@ -211,7 +225,7 @@ impl InstrumentRack {
         if !self.can_continue_unchanged_from(previous) {
             return false;
         }
-        self.move_runtime_from(previous);
+        self.move_runtime_from(previous, false);
         true
     }
 
@@ -236,15 +250,61 @@ impl InstrumentRack {
                 })
     }
 
-    fn move_runtime_from(&mut self, previous: &mut Self) {
+    pub fn can_attach_hosted_from(&self, previous: &Self) -> bool {
+        self.rate == previous.rate
+            && self.branches.len() == previous.branches.len()
+            && self
+                .branches
+                .iter()
+                .zip(&previous.branches)
+                .all(|(next, old)| {
+                    let source_matches = match (&next.source, &old.source) {
+                        (Some(Source::Hosted(next)), Some(Source::Hosted(old))) => {
+                            next.can_continue_from(old.as_ref())
+                        }
+                        (Some(Source::Hosted(next)), None) => next.is_prepared_live(),
+                        (Some(Source::Drum(next)), Some(Source::Drum(old))) => {
+                            next.can_attach_hosted_from(old)
+                        }
+                        (Some(Source::Instrument(_)), Some(Source::Instrument(_)))
+                        | (None, None) => true,
+                        _ => false,
+                    };
+                    source_matches
+                        && next.effects.len() == old.effects.len()
+                        && next
+                            .effects
+                            .iter()
+                            .zip(&old.effects)
+                            .all(|(next, old)| next.can_attach_hosted_from(old))
+                })
+    }
+
+    pub fn continue_hosted_from(&mut self, previous: &mut Self) {
+        self.move_runtime_from(previous, true);
+    }
+
+    fn move_runtime_from(&mut self, previous: &mut Self, hosted: bool) {
         std::mem::swap(&mut self.drum_time, &mut previous.drum_time);
         std::mem::swap(&mut self.mono, &mut previous.mono);
         for (next, old) in self.branches.iter_mut().zip(&mut previous.branches) {
+            if hosted {
+                std::mem::swap(&mut next.loading, &mut old.loading);
+            }
             match (&mut next.source, &mut old.source) {
-                (Some(Source::Instrument(next)), Some(Source::Instrument(old))) => {
+                (Some(Source::Instrument(next)), Some(Source::Instrument(old)))
+                    if !hosted
+                        || (next.can_continue_midi_routing()
+                            && old.can_continue_midi_routing()) =>
+                {
                     next.continue_midi_routing_from(old);
                 }
-                (Some(Source::Drum(next)), Some(Source::Drum(old))) => next.move_runtime_from(old),
+                (Some(Source::Drum(next)), Some(Source::Drum(old))) => {
+                    next.move_runtime_from(old, hosted)
+                }
+                (Some(Source::Hosted(next)), Some(Source::Hosted(old))) if hosted => {
+                    next.continue_from(old.as_mut());
+                }
                 _ => {}
             }
             if let (Some(next), Some(old)) = (&mut next.pad, &old.pad) {
@@ -254,8 +314,14 @@ impl InstrumentRack {
                 next.continue_midi_routing_from(old);
             }
             for (next, old) in next.effects.iter_mut().zip(&mut old.effects) {
-                if let (AudioChild::Effect(next), AudioChild::Effect(old)) = (next, old) {
-                    next.continue_observed_runtime_from(old);
+                match (next, old) {
+                    (AudioChild::Effect(next), AudioChild::Effect(old)) => {
+                        next.continue_observed_runtime_from(old)
+                    }
+                    (AudioChild::Hosted(next), AudioChild::Hosted(old)) if hosted => {
+                        next.continue_from(old.as_mut())
+                    }
+                    _ => {}
                 }
             }
         }
@@ -443,6 +509,7 @@ impl InstrumentRack {
         let solo = state.chains.iter().any(|chain| chain.solo);
         let mut branches = Vec::with_capacity(state.chains.len());
         let mut pad_groups = [0; 128];
+        let mut loading_pad_groups = [0; 128];
         let mut tail = 0;
         let mut latent = 0;
         for (index, chain) in state.chains.iter().enumerate() {
@@ -459,11 +526,25 @@ impl InstrumentRack {
                 chain: index,
             });
             let source = prepare_source(doc, chain, spec, tempo, depth, address, hosts)?;
+            let loading = if source.is_none()
+                && hosts.allow_unavailable
+                && !chain.instrument.bypassed
+                && chain.instrument.is_hosted_effect()
+            {
+                Some(Box::new(LoadingMidi::new().map_err(|_| {
+                    RackError::Invalid("rack loading MIDI capacity")
+                })?))
+            } else {
+                None
+            };
             let one_shot =
                 matches!(&source, Some(Source::Instrument(leaf)) if leaf.plays_one_shot());
             let pad = if drum && chain.trigger >= 0 {
                 if source.is_some() {
                     pad_groups[chain.trigger as usize] |= 1_u128 << index;
+                }
+                if source.is_some() || loading.is_some() {
+                    loading_pad_groups[chain.trigger as usize] |= 1_u128 << index;
                 }
                 Some(Pad {
                     trigger: chain.trigger as u8,
@@ -500,6 +581,7 @@ impl InstrumentRack {
                             chain: index,
                             slot,
                         },
+                        hosts.allow_unavailable,
                     )
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -525,6 +607,7 @@ impl InstrumentRack {
             branches.push(Branch {
                 sampler: chain.instrument.kind == 1,
                 source,
+                loading,
                 effects,
                 midi,
                 active: !chain.mute && (!solo || chain.solo),
@@ -537,12 +620,23 @@ impl InstrumentRack {
                 part: None,
             });
         }
+        let routing_capacity = EVENT_CAPACITY
+            + if branches.iter().any(|branch| {
+                branch.loading.is_some() || matches!(branch.source, Some(Source::Hosted(_)))
+            }) {
+                MAX_LOADING_REPLAY_EVENTS
+            } else {
+                0
+            };
         let macros = std::array::from_fn(|index| {
             state
                 .mappings
                 .iter()
                 .filter(|mapping| mapping.macro_index == index as i32)
-                .map(|mapping| macro_target(&branches, *mapping).map(|target| (*mapping, target)))
+                .map(|mapping| {
+                    macro_target(&mut branches, *mapping, state.macro_values[index])
+                        .map(|target| (*mapping, target))
+                })
                 .collect()
         });
         Ok(Self {
@@ -550,9 +644,11 @@ impl InstrumentRack {
             scratch: vec![[0.0; 2]; max_block],
             offline: Vec::new(),
             pad_groups,
+            loading_pad_groups,
             volume: state.volume.clamp(0.0, 4.0),
             macros,
             rate: sample_rate,
+            track: rack_location.map_or(0, |(track, _)| track),
             drum_time: drum.then_some(DrumTime {
                 swing: state.swing.clamp(0.0, 1.0),
                 humanize: state.humanize.clamp(0.0, 1.0),
@@ -567,8 +663,8 @@ impl InstrumentRack {
             timed_events: Vec::with_capacity(EVENT_CAPACITY),
             mono_events: Vec::with_capacity(EVENT_CAPACITY),
             drum_events: Vec::with_capacity(EVENT_CAPACITY),
-            routed: Vec::with_capacity(EVENT_CAPACITY),
-            played: Vec::with_capacity(EVENT_CAPACITY),
+            routed: Vec::with_capacity(routing_capacity),
+            played: Vec::with_capacity(routing_capacity),
             part_frames: 0,
             latent,
             readback: None,
@@ -589,6 +685,9 @@ impl InstrumentRack {
         }
         self.part_frames = 0;
         for branch in &mut self.branches {
+            if let Some(loading) = &mut branch.loading {
+                loading.clear();
+            }
             match &mut branch.source {
                 Some(Source::Instrument(leaf)) => leaf.reset(),
                 Some(Source::Drum(nested)) => nested.reset(),
@@ -754,7 +853,12 @@ impl InstrumentRack {
                     }
                 }
                 MacroTarget::Audio(chain, slot, parameter) => {
-                    self.branches[chain].effects[slot].set_parameter(parameter, value);
+                    let effect = &mut self.branches[chain].effects[slot];
+                    if let AudioChild::Hosted(host) = effect {
+                        host.set_macro_parameter(parameter, value);
+                    } else {
+                        effect.set_parameter(parameter, value);
+                    }
                 }
                 MacroTarget::Leaf(chain, index) => {
                     if let Some(Source::Instrument(leaf)) = &mut self.branches[chain].source {
@@ -926,6 +1030,7 @@ impl InstrumentRack {
             events,
             plain_events,
             pads: &self.pad_groups,
+            loading_pads: &self.loading_pad_groups,
             groups: &groups,
             admit,
             drum: self.drum_time.is_some(),
@@ -964,7 +1069,7 @@ impl InstrumentRack {
             if let Some(readback) = dsp.readback {
                 readback.set(index, 0.0);
             }
-            if branch.source.is_none() {
+            if branch.source.is_none() && branch.loading.is_none() {
                 continue;
             }
             let events = routing.route(
@@ -975,6 +1080,18 @@ impl InstrumentRack {
                 &mut self.routed,
                 &mut self.played,
             );
+            if let Some(loading) = &mut branch.loading {
+                if branch.source.is_none() {
+                    loading.remember(events);
+                    continue;
+                }
+                if !loading.is_empty() {
+                    if !loading.resume(self.track, events) {
+                        continue;
+                    }
+                    loading.clear();
+                }
+            }
             branch.render(index, scratch, events, dsp, sidechain);
             branch.mix(scratch, output, self.volume);
         }
@@ -985,6 +1102,7 @@ struct BlockRouting<'a> {
     events: &'a [MidiEvent],
     plain_events: &'a [MidiEvent],
     pads: &'a [u128; 128],
+    loading_pads: &'a [u128; 128],
     groups: &'a [i32; 128],
     admit: &'a dyn Fn(usize, &MidiEvent) -> bool,
     drum: bool,
@@ -999,16 +1117,22 @@ impl BlockRouting<'_> {
         frames: usize,
         routed: &'a mut Vec<MidiEvent>,
         played: &'a mut Vec<MidiEvent>,
-    ) -> &'a [MidiEvent] {
+    ) -> &'a mut Vec<MidiEvent> {
         routed.clear();
         if let Some(pad) = &branch.pad {
+            // Pending hits update pending history without interrupting audible siblings.
+            let pads = if branch.source.is_none() {
+                self.loading_pads
+            } else {
+                self.pads
+            };
             route_pad(
                 pad,
-                self.pads,
+                pads,
                 self.groups,
                 self.events,
                 routed,
-                matches!(branch.source, Some(Source::Hosted(_))),
+                branch.loading.is_some() || matches!(branch.source, Some(Source::Hosted(_))),
             );
         } else if !self.drum {
             let incoming = if branch.midi.is_some() {
@@ -1154,7 +1278,10 @@ fn prepare_source(
         return Ok(Some(Source::Hosted(host)));
     }
     if *kind == -1 {
-        return if plugin_id.is_empty() || chain.instrument.bypassed {
+        return if plugin_id.is_empty()
+            || chain.instrument.bypassed
+            || (hosts.allow_unavailable && payload.bytes().is_some())
+        {
             Ok(None)
         } else {
             Err(RackError::Unsupported("hosted instrument in rack"))

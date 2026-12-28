@@ -244,7 +244,11 @@ fn named_button(ui: &mut Ui, text: &str, label: &str) -> egui::Response {
     response
 }
 
-pub(super) fn localized(language: Language, en: &'static str, ja: &'static str) -> &'static str {
+pub(in crate::devices_editor) fn localized(
+    language: Language,
+    en: &'static str,
+    ja: &'static str,
+) -> &'static str {
     match language {
         Language::English => en,
         Language::Japanese => ja,

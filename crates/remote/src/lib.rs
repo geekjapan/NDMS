@@ -28,10 +28,11 @@ use tokio::sync::{mpsc, watch};
 
 pub use articulations::ArticulationSelection;
 pub use controls::{
-    ControlBinding, ControlDevice, ControlKnob, ControlPage, DisplayDevice, DisplayReadback,
-    TrackControls,
+    ControlBinding, ControlDevice, ControlKnob, ControlPage, DisplayDevice, DisplayProfile,
+    DisplayReadback, TrackControls,
 };
 pub use listener_policy::PrivateNetwork;
+pub use local_address::{LocalAddress, LocalAddressKind, local_addresses};
 pub use pairing::{Access, Device, PairingCode};
 pub use previews::{ClipContent, ClipPreview};
 
@@ -611,7 +612,7 @@ impl RemoteHub {
         &self,
         stamp: Stamp,
         tracks: Vec<TrackControls>,
-        displays: BTreeMap<DeviceId, DisplayDevice>,
+        displays: BTreeMap<DeviceId, DisplayProfile>,
     ) {
         let mut core = lock(&self.core);
         if core.generation <= stamp.generation {
@@ -622,6 +623,19 @@ impl RemoteHub {
                 readbacks: BTreeMap::new(),
             };
         }
+    }
+
+    /// Render a selected Macros page directly from the host catalog.
+    pub fn render_display(&self, track: TrackId, device: usize, page: usize) -> Option<Value> {
+        let core = lock(&self.core);
+        let catalog = &core.controls;
+        let cursor = controls::Cursor { device, page };
+        cursor.page(catalog.on_track(Some(track))?)?;
+        Some(
+            cursor
+                .display(catalog, Some(track), catalog.stamp?.generation, None)
+                .packet(0),
+        )
     }
 
     pub fn watched_displays(&self, stamp: Stamp) -> BTreeSet<(TrackId, DeviceId, DisplayDevice)> {

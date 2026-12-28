@@ -298,7 +298,7 @@ fn envelope_handles_a_scope_without_cutoff_history() {
         },
         |ctx| {
             CentralPanel::default().show(ctx, |ui| {
-                envelope(ui, &mut state);
+                envelope(ui, &mut state, 116.0);
                 assert!(ui.min_rect().right() <= ui.max_rect().right() + 1.0);
             });
         },

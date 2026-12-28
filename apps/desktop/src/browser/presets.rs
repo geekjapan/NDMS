@@ -1189,6 +1189,15 @@ fn device<'a>(
 }
 
 #[cfg(test)]
+impl super::BrowserState {
+    pub(crate) fn queue_preset_trash(&mut self, index: usize) {
+        self.presets.storage_action = Some(StorageAction::Trash(
+            self.preferences.presets[index].identity.clone(),
+        ));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use ndms_project::ProjectDocument;

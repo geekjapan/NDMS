@@ -276,6 +276,7 @@ impl Edit {
             }
             _ => return Ok(None),
         };
+        project.master_layout_changed |= operation.track_id() == 0;
         project.sidechains.after_grouping(operation.track_id());
         Ok(Some((operation, reply)))
     }

@@ -75,6 +75,8 @@ enum QuitChoice {
 }
 
 const CLIP_DOCK_ID: &str = "clip-editor-dock";
+const CLIP_WINDOW_ID: &str = "detached-clip-editor";
+const MIXER_WINDOW_ID: &str = "detached-mixer";
 
 impl Desktop {
     pub(super) fn arrangement_visible(&self) -> bool {
@@ -243,12 +245,15 @@ impl Desktop {
             }
             self.right_dock(ctx, actions);
             if self.browser_visible && !maximized {
-                let interactive = self.can_open_browser_project(ctx);
+                let interactive = self.browser_project_controls_available();
                 self.browser.set_known_projects(
                     self.recent.iter().map(|entry| entry.path.as_path()),
                     interactive,
                 );
                 self.browser_panel(ctx, actions);
+                if let Some(action) = self.browser.take_project_action() {
+                    actions.push(Action::BrowserProject(action));
+                }
                 if let Some(path) = self.browser.take_project_open() {
                     actions.push(Action::OpenBrowserProject(path));
                 }
@@ -379,6 +384,20 @@ impl Desktop {
                 .show_dsp_monitor(ctx, self.settings.preview().ui_language())
         {
             actions.push(Action::DeviceWindow);
+        }
+        if (self.palette_host == ViewportId::from_hash_of(CLIP_WINDOW_ID)
+            && !self
+                .workspace
+                .as_ref()
+                .is_some_and(|ws| ws.editor.is_floating() && !self.show_welcome))
+            || (self.palette_host == ViewportId::from_hash_of(MIXER_WINDOW_ID)
+                && !(self.detached
+                    && self.show_mixer
+                    && self.workspace.is_some()
+                    && !self.show_welcome))
+        {
+            self.palette = None;
+            self.palette_return_focus = None;
         }
         self.show_palette(ctx, actions);
         self.show_palette_undo(ctx, actions);
@@ -778,7 +797,7 @@ impl Desktop {
         let tr = |s: &'static str| translation.text(s);
         let workspace = self.workspace.as_ref().unwrap();
         let stamp = workspace.session.stamp();
-        let active = self.recording.capturing();
+        let active = self.recording.capturing() || self.tempo_recording.transport_armed;
         let record = ui
             .add_sized([28.0, 34.0], quiet_button("●").selected(active))
             .on_hover_text(format!(
@@ -1411,6 +1430,14 @@ impl Desktop {
         };
         let clip_available = (clip.is_some() || session_slot.is_some() || live_midi)
             && !workspace.editor.is_floating();
+        let devices_track = workspace
+            .arrangement
+            .clip_sample_devices_track(ctx)
+            .or_else(|| workspace.selected_track());
+        let devices_xl = tab == Tab::Devices
+            && self
+                .device_editor
+                .has_docked_xl(&workspace.session, devices_track);
         let area = ctx.available_rect();
         let edge = dock::Edge::Clip(tab);
         let mixer_space = if mixer_docked {
@@ -1429,6 +1456,8 @@ impl Desktop {
             .max(0.0);
         let height = if maximized {
             area.height().max(0.0)
+        } else if devices_xl {
+            dock::Edge::DevicesXl.size(ctx, &mut self.settings.current.dock_sizes.devices_xl, cap)
         } else if tab == Tab::Devices {
             tab.default_height().min(cap)
         } else {
@@ -1545,16 +1574,21 @@ impl Desktop {
                         self.device_editor.show_dock(
                             ui,
                             &workspace.session,
-                            workspace
-                                .arrangement
-                                .clip_sample_devices_track(ctx)
-                                .or_else(|| workspace.selected_track()),
+                            devices_track,
                             language,
                             &mut commands,
                         );
                     });
                     if !commands.is_empty() {
                         actions.push(Action::PanelCommands(workspace.session.stamp(), commands));
+                    }
+                    if devices_xl && !maximized {
+                        dock::Edge::DevicesXl.show(
+                            panel,
+                            area,
+                            height,
+                            tr("Reset XL editor height"),
+                        );
                     }
                     return;
                 }
@@ -1682,6 +1716,26 @@ impl Desktop {
             return;
         }
         self.read_clip_presses(ctx);
+        ctx.show_viewport_immediate(
+            ViewportId::from_hash_of(CLIP_WINDOW_ID),
+            ViewportBuilder::default()
+                .with_title("NDMS Clip Editor")
+                .with_inner_size([900.0, 620.0])
+                .with_min_inner_size([390.0, 330.0]),
+            |ctx, class| self.floating_clip_editor_contents(ctx, class, actions),
+        );
+    }
+
+    fn floating_clip_editor_contents(
+        &mut self,
+        ctx: &Context,
+        class: ViewportClass,
+        actions: &mut Vec<Action>,
+    ) {
+        let floating = class == ViewportClass::Immediate
+            && !ctx.input(|input| input.viewport().close_requested());
+        let ime = floating && detached_keys::ime_for_frame(ctx);
+        let toggle_palette = floating && self.detached_palette_shortcut(ctx, ime);
         let preview = self.settings.preview();
         let clip_panel_side = preview.dock_placement.clip_panel;
         let mut show_devices = preview.detached_clip_show_devices;
@@ -1693,14 +1747,16 @@ impl Desktop {
             .detached_keys_available()
             .then_some(&self.settings.current);
         let editing = !self.recording.capturing();
+        let window_shortcuts = shortcuts.filter(|_| floating && !ime && !toggle_palette);
         let mut window_actions = Vec::new();
+        detached_keys::transport(ctx, window_shortcuts, true, &mut window_actions);
         let workspace = self
             .workspace
             .as_mut()
             .expect("clip editor requires a project");
         workspace
             .editor
-            .set_envelope_shortcuts(shortcuts.filter(|_| editing));
+            .set_envelope_shortcuts(shortcuts.filter(|_| editing && !ime && !toggle_palette));
         workspace.editor.show_time = self.settings.current.transport_show_time;
         workspace.editor.set_pattern_playing(self.playback.playing);
         workspace.editor.grid_settings = self.settings.current.clip_grid;
@@ -1717,8 +1773,10 @@ impl Desktop {
                 .additional_midi_selections(&workspace.session, &workspace.song),
         );
         let selected_track = workspace.selected_track();
-        let commands = workspace.editor.detached(
+        let mut chain = None;
+        let (commands, displayed_track) = workspace.editor.detached(
             ctx,
+            class,
             &workspace.session,
             &workspace.song,
             &workspace.assets,
@@ -1742,27 +1800,27 @@ impl Desktop {
                 can_toggle: can_toggle_devices,
             },
             |ui, clip_track, commands| {
+                let track = clip_track.or(selected_track);
+                chain = Some((ui.clip_rect(), track));
                 ui.add_enabled_ui(!device_blocked, |ui| {
                     self.device_editor.show_clip_chain(
                         ui,
                         &workspace.session,
-                        clip_track.or(selected_track),
+                        track,
                         language,
                         commands,
                     );
                 });
             },
-            |ctx, editor, before_contents| {
-                if before_contents {
-                    detached_keys::transport(ctx, shortcuts, true, &mut window_actions);
-                } else if editing
-                    && detached_keys::edits(ctx, shortcuts, &mut window_actions)
-                    && editor.grid_available
-                {
-                    ctx.input_mut(|input| editor.grid_settings.shortcut(input));
-                }
-            },
         );
+        let active = workspace.editor.is_floating() && floating;
+        if active
+            && editing
+            && detached_keys::edits(ctx, window_shortcuts, &mut window_actions)
+            && workspace.editor.grid_available
+        {
+            ctx.input_mut(|input| workspace.editor.grid_settings.shortcut(input));
+        }
         if can_toggle_devices {
             self.settings.current.detached_clip_show_devices = show_devices;
         }
@@ -1776,8 +1834,17 @@ impl Desktop {
         if !commands.is_empty() {
             actions.push(Action::PanelCommands(workspace.session.stamp(), commands));
         }
-        if workspace.editor.is_floating() {
+        if active {
             actions.extend(window_actions);
+            if toggle_palette {
+                let focused_chain = chain.filter(|(bounds, _)| {
+                    crate::palette::device_chain_has_focus(ctx, Some(*bounds))
+                });
+                let track = focused_chain.map_or(displayed_track, |(_, track)| track);
+                self.toggle_palette_detached(ctx, track, focused_chain.is_some());
+            }
+            self.show_palette_with_ime(ctx, actions, ime);
+            self.show_palette_undo(ctx, actions);
         }
     }
 
@@ -1874,60 +1941,8 @@ impl Desktop {
     fn mixer_window(&mut self, ctx: &Context, actions: &mut Vec<Action>) -> bool {
         let translation = self.settings.preview().translation();
         let tr = |s: &'static str| translation.text(s);
-        let workspace = self
-            .workspace
-            .as_ref()
-            .expect("a mixer requires a workspace");
-        let selected = mixer_selection(workspace);
         let dock = std::cell::Cell::new(false);
-        let shortcuts = self
-            .detached_keys_available()
-            .then_some(&self.settings.current);
-        let editing = !self.recording.capturing();
-        let mut content = |ui: &mut Ui| {
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    [
-                        ui.available_width().min(112.0),
-                        ui.spacing().interact_size.y,
-                    ],
-                    egui::Label::new(strong(workspace.title(), 16.0)).truncate(),
-                )
-                .on_hover_text(workspace.title());
-                mixer::view_selector(ui);
-                self.playback.show_master_hosted(
-                    ui,
-                    &self.device_editor,
-                    &workspace.session,
-                    actions,
-                );
-                ui.label(
-                    digits(format!("{:.2} beat", self.playback.beat + 1.0), 11.0).color(MUTED),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    dock.set(ui.add(quiet_button(tr("Dock mixer"))).clicked());
-                });
-            });
-            take_mixer(
-                mixer::show_with_stereo(
-                    ui,
-                    &workspace.song,
-                    &workspace.session,
-                    selected,
-                    self.playback.mixer_meters(&workspace.session),
-                    self.playback.playing,
-                    self.playback.mixer_stereo(&workspace.session),
-                    Some(mixer::Readback {
-                        beat: self.playback.beat,
-                        master: self.playback.mixer_master_controls(&workspace.session),
-                    }),
-                    mixer::CueOutput::read(&self.playback),
-                ),
-                workspace.session.stamp(),
-                actions,
-            );
-        };
-        let id = ViewportId::from_hash_of("detached-mixer");
+        let id = ViewportId::from_hash_of(MIXER_WINDOW_ID);
         let mut window_actions = Vec::new();
         let (close_requested, minimized) = ctx.show_viewport_immediate(
             id,
@@ -1936,6 +1951,64 @@ impl Desktop {
                 .with_inner_size([720.0, 252.0])
                 .with_min_inner_size([440.0, 244.0]),
             |ctx, class| {
+                let floating = class == ViewportClass::Immediate
+                    && !ctx.input(|input| input.viewport().close_requested());
+                let ime = floating && detached_keys::ime_for_frame(ctx);
+                let toggle_palette = floating && self.detached_palette_shortcut(ctx, ime);
+                let shortcuts =
+                    (floating && !ime && !toggle_palette && self.detached_keys_available())
+                        .then_some(&self.settings.current);
+                let editing = !self.recording.capturing();
+                let workspace = self
+                    .workspace
+                    .as_ref()
+                    .expect("a mixer requires a workspace");
+                let selected = mixer_selection(workspace);
+                let track = workspace.selected_track();
+                let mut content = |ui: &mut Ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [
+                                ui.available_width().min(112.0),
+                                ui.spacing().interact_size.y,
+                            ],
+                            egui::Label::new(strong(workspace.title(), 16.0)).truncate(),
+                        )
+                        .on_hover_text(workspace.title());
+                        mixer::view_selector(ui);
+                        self.playback.show_master_hosted(
+                            ui,
+                            &self.device_editor,
+                            &workspace.session,
+                            actions,
+                        );
+                        ui.label(
+                            digits(format!("{:.2} beat", self.playback.beat + 1.0), 11.0)
+                                .color(MUTED),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            dock.set(ui.add(quiet_button(tr("Dock mixer"))).clicked());
+                        });
+                    });
+                    take_mixer(
+                        mixer::show_with_stereo(
+                            ui,
+                            &workspace.song,
+                            &workspace.session,
+                            selected,
+                            self.playback.mixer_meters(&workspace.session),
+                            self.playback.playing,
+                            self.playback.mixer_stereo(&workspace.session),
+                            Some(mixer::Readback {
+                                beat: self.playback.beat,
+                                master: self.playback.mixer_master_controls(&workspace.session),
+                            }),
+                            mixer::CueOutput::read(&self.playback),
+                        ),
+                        workspace.session.stamp(),
+                        actions,
+                    );
+                };
                 if class == ViewportClass::Embedded {
                     egui::Window::new(tr("Mixer"))
                         .id(egui::Id::new("Mixer"))
@@ -1961,6 +2034,13 @@ impl Desktop {
                         detached_keys::edits(ctx, shortcuts, &mut window_actions);
                     }
                 }
+                if floating && !dock.get() {
+                    if toggle_palette {
+                        self.toggle_palette_detached(ctx, track, false);
+                    }
+                    self.show_palette_with_ime(ctx, actions, ime);
+                    self.show_palette_undo(ctx, actions);
+                }
                 (close_requested, minimized)
             },
         );
@@ -1975,11 +2055,19 @@ impl Desktop {
         if visible
             && (self.playback.playing
                 || (mixer::map_selected(ctx)
-                    && self.playback.mixer_stereo(&workspace.session).is_some()))
+                    && self.workspace.as_ref().is_some_and(|workspace| {
+                        self.playback.mixer_stereo(&workspace.session).is_some()
+                    })))
         {
             ctx.request_repaint_after_for(std::time::Duration::from_millis(32), id);
         }
         visible
+    }
+
+    fn detached_palette_shortcut(&self, ctx: &Context, ime: bool) -> bool {
+        !ime && self.after_export.is_none()
+            && self.palette_available()
+            && crate::palette::shortcut(ctx)
     }
 
     fn detached_keys_available(&self) -> bool {
@@ -2023,7 +2111,13 @@ impl Desktop {
             &mut commands,
             |ctx, before_contents| {
                 if before_contents {
-                    detached_keys::transport(ctx, shortcuts, false, &mut window_actions);
+                    let ime = detached_keys::ime_for_frame(ctx);
+                    detached_keys::transport(
+                        ctx,
+                        shortcuts.filter(|_| !ime),
+                        false,
+                        &mut window_actions,
+                    );
                 } else {
                     detached_keys::edits(ctx, shortcuts, &mut window_actions);
                 }
@@ -2806,6 +2900,41 @@ impl Desktop {
         let translation = self.settings.preview().translation();
         let tr = |s: &'static str| translation.text(s);
         match modal {
+            Modal::TrashBrowserProject(target) => {
+                let result = egui::Modal::new("trash-browser-project".into()).show(ctx, |ui| {
+                    ui.set_width(386.0);
+                    ui.label(strong(tr("Move project to Trash?"), 21.0));
+                    ui.label(target.path.display().to_string());
+                    ui.label(tr(
+                        "You can restore the project from Project Trash in the Projects tab.",
+                    ));
+                    ui.horizontal_wrapped(|ui| {
+                        let cancel = ui.add(quiet_button(tr("Cancel")));
+                        if ui.memory(|memory| memory.top_modal_layer() != Some(ui.layer_id())) {
+                            cancel.request_focus();
+                        }
+                        let cancel = project_focus(ui, cancel);
+                        let confirm = ui.button(tr("Move to Trash"));
+                        let confirm = project_focus(ui, confirm);
+                        if cancel.clicked() {
+                            Some(false)
+                        } else if confirm.clicked() {
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    })
+                    .inner
+                });
+                match result.inner {
+                    Some(true) => actions.push(Action::TrashBrowserProject(target)),
+                    Some(false) => {}
+                    None if !result.should_close() => {
+                        self.modal = Some(Modal::TrashBrowserProject(target));
+                    }
+                    None => {}
+                }
+            }
             Modal::BrowserDeviceDrop { request, question } => {
                 let result = egui::Modal::new("replace-browser-device".into()).show(ctx, |ui| {
                     ui.label(question);
@@ -3128,12 +3257,17 @@ impl Desktop {
     pub(super) fn export_ready(&self) -> bool {
         !self.operation_modal_active()
             && self.workspace.as_ref().is_some_and(|workspace| {
-                workspace.playable()
+                let Some(hosts) = &workspace.assets.export_rack_hosts else {
+                    return false;
+                };
+                (hosts.is_empty() && workspace.playable())
                     || workspace.end_beat() > 0.0
                         && self
                             .playback
                             .hosted_plan(&workspace.session)
-                            .is_ok_and(|plan| plan.is_active())
+                            .is_ok_and(|plan| {
+                                plan.is_active() && plan.includes_export_rack_hosts(hosts)
+                            })
             })
     }
 

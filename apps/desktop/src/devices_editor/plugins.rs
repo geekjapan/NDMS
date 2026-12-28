@@ -249,14 +249,39 @@ impl super::DeviceEditor {
     }
 }
 
+impl super::RackHostedRequest {
+    pub(crate) fn activation_command(self) -> Command {
+        let edit = RackEdit::ActivateHostedChild {
+            chain: self.address.chain,
+            slot: self.address.slot,
+            plugin_id: self.plugin,
+        };
+        match self.address.drum {
+            Some(outer_chain) => Command::EditNestedDrumRack {
+                rack: self.rack,
+                outer_chain,
+                edit,
+            },
+            None => Command::EditRack {
+                rack: self.rack,
+                edit,
+            },
+        }
+    }
+}
+
 impl PluginInspector {
     fn effect_approval(&self, plugin: PluginId) -> Option<Option<ApprovedBinary>> {
-        if cfg!(target_os = "macos") && plugin == APPROVED {
+        self.rack_approval(plugin, false)
+    }
+
+    fn rack_approval(&self, plugin: PluginId, instrument: bool) -> Option<Option<ApprovedBinary>> {
+        if !instrument && cfg!(target_os = "macos") && plugin == APPROVED {
             return Some(None);
         }
         self.binaries
             .approved(plugin)
-            .filter(|_| self.binaries.instrument(plugin) == Some(false))
+            .filter(|_| self.binaries.instrument(plugin) == Some(instrument))
             .map(|binary| Some(binary.clone()))
     }
 
@@ -268,12 +293,13 @@ impl PluginInspector {
         bypassed: bool,
     ) {
         let plugin = request.plugin;
-        let device = session.rack_effect_id(request.rack, request.chain, request.slot);
+        let device = session.rack_hosted_id(request.rack, request.address);
         let approved = device.and_then(|id| self.rack_approved.get(&id));
-        let binary = self.effect_approval(plugin);
+        let instrument = request.address.slot.is_none();
+        let binary = self.rack_approval(plugin, instrument);
         if binary.is_none() && approved.is_none() {
             ui.label(theme::secondary(
-                "Review the effect binary to enable processing.",
+                "Review the plug-in binary to enable processing.",
             ));
             self.binaries
                 .choose_for_device(ui, session, request.track, plugin);
@@ -283,10 +309,10 @@ impl PluginInspector {
             .zip(binary.as_ref())
             .is_some_and(|(approved, binary)| same_binary(approved.as_ref(), binary.as_ref()));
         if !approved_binary || bypassed {
-            let label = if approved_binary {
-                "Enable effect"
-            } else {
-                "Allow this plug-in to process audio"
+            let label = match (approved_binary, instrument) {
+                (true, true) => "Enable instrument",
+                (true, false) => "Enable effect",
+                (false, _) => "Allow this plug-in to process audio",
             };
             if ui
                 .add_enabled(binary.is_some(), egui::Button::new(label))
@@ -305,7 +331,7 @@ impl PluginInspector {
         }
         if let Some(device) = device
             && let Some(status) = self.playback_loads.get(&(request.track, device))
-            && let Some(action) = status.show(ui, false)
+            && let Some(action) = status.show(ui, instrument)
         {
             self.playback_load_action = Some((request.stamp, request.track, device, action));
             ui.ctx().request_repaint();

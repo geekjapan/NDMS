@@ -101,6 +101,7 @@ pub(crate) fn templates() -> Arc<ThemeTemplates> {
 pub(crate) struct SkinPreview {
     id: String,
     previous: Arc<Style>,
+    previous_preference: egui::ThemePreference,
     previous_typography: Typography,
     previous_colors: Option<BTreeMap<[u8; 4], Color32>>,
     context: egui::Context,
@@ -122,7 +123,7 @@ impl SkinPreview {
         theme_accent: bool,
     ) -> Option<Self> {
         let patch = prepare(look, theme)?;
-        Some(Self::wear(ctx, look, theme, false, patch, theme_accent))
+        Some(Self::wear(ctx, look, theme, patch, theme_accent))
     }
 
     pub(crate) fn wear_user(
@@ -132,21 +133,13 @@ impl SkinPreview {
         theme_accent: bool,
     ) -> Option<Self> {
         let patch = palette_patch(look, theme)?;
-        Some(Self::wear(
-            ctx,
-            look,
-            theme,
-            super::user::is_light(theme),
-            patch,
-            theme_accent,
-        ))
+        Some(Self::wear(ctx, look, theme, patch, theme_accent))
     }
 
     fn wear(
         ctx: &egui::Context,
         look: AppearanceLook,
         theme: &ThemeDraft,
-        light: bool,
         mut patch: PalettePatch,
         theme_accent: bool,
     ) -> Self {
@@ -158,6 +151,13 @@ impl SkinPreview {
                 patch.colors.insert(user.to_array(), user);
             }
         }
+        let light = super::user::is_light(theme);
+        let previous_preference = ctx.options(|options| options.theme_preference);
+        ctx.set_theme(if light {
+            egui::Theme::Light
+        } else {
+            egui::Theme::Dark
+        });
         let previous = ctx.style();
         let previous_typography = typography::current(ctx);
         typography::wear(
@@ -192,6 +192,7 @@ impl SkinPreview {
         Self {
             id: theme.id().to_owned(),
             previous,
+            previous_preference,
             previous_typography,
             previous_colors,
             context: ctx.clone(),
@@ -203,6 +204,8 @@ impl Drop for SkinPreview {
     fn drop(&mut self) {
         MAPPING.with_borrow_mut(|mapping| *mapping = self.previous_colors.take());
         self.context.set_style(self.previous.clone());
+        self.context.set_theme(self.previous_preference);
+        self.context.request_repaint();
         typography::wear(&self.context, std::mem::take(&mut self.previous_typography));
     }
 }
@@ -222,16 +225,11 @@ fn prepare(look: AppearanceLook, theme: &ThemeDraft) -> Option<PalettePatch> {
         &templates.studio
     };
     let data = theme.data();
-    if data["kind"] != "dark"
-        || ["family", "values"].iter().any(|key| {
-            data["font"][key]
-                .as_str()
-                .is_some_and(|name| !typography::eligible_name(name))
-        })
-        || data["radius"]["scale"]
-            .as_f64()
-            .is_some_and(|scale| scale != 1.)
-    {
+    if ["family", "values"].iter().any(|key| {
+        data["font"][key]
+            .as_str()
+            .is_some_and(|name| !typography::eligible_name(name))
+    }) {
         return None;
     }
     let supported: BTreeMap<_, _> = supported_names().collect();

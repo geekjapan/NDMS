@@ -604,9 +604,9 @@ PASS は各行に書いた範囲の動作が確認できたことを示す。FAI
 | P30.02 | macOS x86_64で共通手順とAU読込を通す | NOT RUN | x86_64 の DMG 内の実行ファイル 5 本の依存を照合し、Rosetta で編集、復元、純正 AU の試験を実行。Intel Mac での実機試験は未実施。 | [記録](README.md#mac-用-dmg-の照合) |
 | P30.03 | Windows x64に設定を保ってインストールする | BLOCKED | 旧音声設定をRustで読んで他の設定を保持した。Windows x64でインストールしWASAPIで共通手順を通す試験は未実施。 | [試験](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/crates/ffi/src/audio/config.rs#L115) |
 | P30.04 | Windows arm64実機で共通手順とMIDIとVSTを試す | BLOCKED | Windows arm64実機でインストール、録音、再読込までの共通手順とネイティブ依存、MIDI、VSTの復元は未実施。 | — |
-| P30.05 | Linux x86_64でAppImageとNixを起動する | BLOCKED | Linux x86_64で両配布物を起動し、シンボル条件を確認して録音、編集、書出しを含む共通手順を通す試験は未実施。 | — |
-| P30.06 | Linux aarch64で両配布物と実機入出力を試す | BLOCKED | Linux aarch64の実機で両配布物を起動し、共通手順と音声およびMIDIの入出力を通す試験は未実施。 | — |
+| P30.05 | Linux x86_64でAppImageとNixを起動する | BLOCKED | x86_64 の AppImage と Nix をエミュレーションで起動し、履歴復元、書き出し、合成 VST2・VST3 の編集窓を確認した。実機の録音を含む共通手順は未実施。 | [記録](README.md#同じソースから作った-dmg-と-appimage) |
+| P30.06 | Linux aarch64で両配布物と実機入出力を試す | BLOCKED | aarch64 の AppImage と Nix をコンテナで起動し、履歴復元、書き出し、合成 VST2・VST3 の編集窓を確認した。実機の音声と MIDI の入出力は未確認。 | [記録](README.md#同じソースから作った-dmg-と-appimage) |
 | P30.07 | 更新失敗時に以前の実行ファイルとデータに戻す | PASS | Mac arm64 の作業用アプリ 2 版で、目録破損、起動時と切替後のバージョン照合失敗を再現した。旧版で再起動でき、設定、曲、履歴のバイト列も復元した。署名済み配布物や他 OS での更新は未確認。 | [照合](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/tools/package/check_update.py) |
 | P30.08 | NDMSで保存した複製を旧版で開く | PASS | NDMS の v39 保存コピーを旧版の ProjectStore で開き、ProjectHistory で初版と最新版を復元した。テンポ、パン則、Utility、設定を確認し、両版の 8,192 フレームが一致した。外部プラグインと画面操作は含まない。 | [照合](https://github.com/geekjapan/NDMS/blob/48a12e9c058980c9d70cf1e58f5d27ee4ce62294/tools/abi/projectstore/rollback.py) |
-| P30.09 | 配布物の同梱物と告知と更新先を突き合わせる | FAIL | 両 Mac 用 DMG のフォントと資料は一致。dispatch 0.2.0 の告知ファイルがなく、対応ソースの提供と公開更新先も未確認。他の 4 構成は未実施。 | [記録](README.md#mac-用-dmg-の照合) |
+| P30.09 | 配布物の同梱物と告知と更新先を突き合わせる | FAIL | Mac と Linux の 4 構成で告知ファイルの欠落は 0 件。告知の内容、依存を含む対応ソースの提供、公開更新先が未確認。Windows インストーラー 2 構成も未検査。 | [記録](README.md#同じソースから作った-dmg-と-appimage) |
 | P30.10 | 移植台帳と成果物から全六対象の証拠を再集計する | NOT RUN | 六対象の配布物と台帳を照合し、未試験と免除を区別して全対象の実行証拠を再集計した記録は未確認。 | — |

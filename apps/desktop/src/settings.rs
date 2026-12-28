@@ -3258,6 +3258,37 @@ mod tests {
     }
 
     #[test]
+    fn f1916_light_theme_trial_restores_both_styles_and_uses_scaled_radii() {
+        let ctx = Context::default();
+        let mut settings = Settings::default();
+        theme::apply(&ctx, false);
+        let dark = ctx.style();
+        let light = ctx.style_of(egui::Theme::Light);
+        let mut data = theme::templates().studio.data().clone();
+        data["id"] = serde_json::json!("light-paper");
+        data["kind"] = serde_json::json!("light");
+        data["colors"]["Panel"] = serde_json::json!("#F5F2EF");
+        data["radius"] = serde_json::json!({"scale":1.5,"steps":{"field":2}});
+        let draft = ndms_mcp::theme_template(data).unwrap();
+        assert!(settings.try_mcp_theme(&ctx, &draft));
+        settings.sync_os_appearance(&ctx);
+        assert_eq!(ctx.theme(), egui::Theme::Light);
+        let shown = ctx.style();
+        assert!(!shown.visuals.dark_mode);
+        assert_eq!(
+            shown.visuals.window_fill,
+            egui::Color32::from_rgb(245, 242, 239)
+        );
+        assert_eq!(shown.visuals.window_corner_radius.nw, 12);
+        assert_eq!(shown.visuals.widgets.inactive.corner_radius.nw, 2);
+        assert!(settings.try_mcp_theme(&ctx, &theme::templates().studio));
+        assert_eq!(ctx.theme(), egui::Theme::Dark);
+        assert_eq!(ctx.style_of(egui::Theme::Light), light);
+        settings.revert_mcp_theme();
+        assert_eq!(ctx.style(), dark);
+    }
+
+    #[test]
     fn mcp_theme_preview_applies_actual_egui_colours_and_restores_on_revert() {
         let mut settings = Settings::default();
         let ctx = Context::default();

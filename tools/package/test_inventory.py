@@ -33,11 +33,20 @@ class ReleaseVersionTest(unittest.TestCase):
 
 
 class LocalDependencyTest(unittest.TestCase):
-    def test_native_and_skill_notices_are_part_of_the_package(self):
+    def test_native_font_and_skill_notices_are_part_of_the_package(self):
         root = Path(__file__).resolve().parents[2]
         with tempfile.TemporaryDirectory() as out:
             files = collect_notices(root, Path(out))
             self.assertEqual(len(files["vendored_native_notices"]), 3)
+            self.assertEqual(files["bundled_font_notices"], ["notices/geist/OFL.txt"])
+            self.assertEqual(sha256(Path(out) / "notices/geist/OFL.txt"),
+                             sha256(root / "apps/desktop/fonts/OFL.txt"))
+            self.assertEqual(files["bundled_desktop_fonts"], {
+                "apps/desktop/fonts/Geist-Medium.ttf": "0090e004725f6f64b841715b4167920580f883fcf9b67fc6d744089103fec101",
+                "apps/desktop/fonts/Geist-Regular.ttf": "5c8968eafb98a4c4f47033daf29e38e284a6f2a82eb017d171ab040fe7c4b615",
+                "apps/desktop/fonts/GeistMono-Regular.ttf": "42d8ad2e610238e64e8abfcde3037c63f7850a73928742b7ab7229d897bcb155",
+                "apps/desktop/fonts/GeistMono-SemiBold.ttf": "8b6e127117b03046495b40d4227de66bf5f81f7fe2f4546ee578e89738052314",
+            })
             self.assertEqual(
                 files["bundled_skill_notices"],
                 ["notices/skills/NOTICE.md", "notices/skills/CC-BY-4.0.txt"],

@@ -117,6 +117,12 @@ pub enum RackEdit {
         plugin_id: crate::PluginId,
     },
     #[serde(skip)]
+    ActivateHostedChild {
+        chain: usize,
+        slot: Option<usize>,
+        plugin_id: crate::PluginId,
+    },
+    #[serde(skip)]
     SetHostedEffectState {
         device: DeviceId,
         plugin_id: crate::PluginId,
@@ -227,11 +233,9 @@ pub(crate) fn apply(
         (&mut root, rack_edit::host(position)?)
     };
     let owner = LinkOwner::Track(position.track);
-    let previous_reference = (outer_chain.is_none() && rack.kind == RackKind::Audio).then(|| {
-        device::get(batch, position)["state"]
-            .as_str()
-            .map(str::to_owned)
-    });
+    let previous_reference = device::get(batch, position)["state"]
+        .as_str()
+        .map(str::to_owned);
     if let RackEdit::SetChainMidiMapping {
         chain,
         solo,
@@ -259,31 +263,41 @@ pub(crate) fn apply(
             slot,
             plugin_id,
         } => {
-            if previous_reference.is_none() {
+            if outer_chain.is_some() || rack.kind != RackKind::Audio {
                 return Err(SessionError::InvalidEdit(
                     "expected a direct audio effect rack",
                 ));
             }
-            let child = rack
-                .chains
-                .get_mut(*chain)
-                .and_then(|chain| chain.effects.get_mut(*slot))
-                .filter(|child| {
-                    child.kind == -1
-                        && child.plugin_id == plugin_id.to_string()
-                        && child.payload.bytes().is_some()
-                })
-                .ok_or(SessionError::InvalidEdit("the rack effect changed"))?;
-            child.bypassed = false;
-            true
+            rack_edit::hosted::activate(
+                rack,
+                crate::RackHostedAddress {
+                    drum: None,
+                    chain: *chain,
+                    slot: Some(*slot),
+                },
+                *plugin_id,
+            )?
         }
+        RackEdit::ActivateHostedChild {
+            chain,
+            slot,
+            plugin_id,
+        } => rack_edit::hosted::activate(
+            rack,
+            crate::RackHostedAddress {
+                drum: None,
+                chain: *chain,
+                slot: *slot,
+            },
+            *plugin_id,
+        )?,
         RackEdit::SetHostedEffectState {
             device,
             plugin_id,
             expected_state,
             bytes,
         } => {
-            if previous_reference.is_none() {
+            if outer_chain.is_some() || rack.kind != RackKind::Audio {
                 return Err(SessionError::InvalidEdit(
                     "expected a direct audio effect rack",
                 ));
@@ -482,9 +496,15 @@ pub(crate) fn apply(
             }
         }
         rack_edit::stage(batch, position, &root)?;
-        if let Some(previous) = previous_reference {
-            rack_edit::hosted::update(batch, id, position, previous.as_deref(), &root, edit);
-        }
+        rack_edit::hosted::update(
+            batch,
+            id,
+            position,
+            previous_reference.as_deref(),
+            &root,
+            outer_chain,
+            edit,
+        );
     }
     Ok(())
 }

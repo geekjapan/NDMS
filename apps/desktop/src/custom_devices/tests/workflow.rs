@@ -747,3 +747,65 @@ fn remembering_requires_available_storage_and_respects_its_approval_limit() {
     let rejected = Editor::open_with_storage(&original, Some(&store));
     assert!(!rejected.app.playback.has_remembered_custom_approvals());
 }
+
+#[test]
+fn f2356_desktop_live_replacement_review_shows_exact_draft_before_approval() {
+    let folder = tempfile::tempdir().unwrap();
+    let song = folder.path().canonicalize().unwrap().join("Reviewed.nota");
+    project(&song);
+    let mut editor = Editor::open(&song);
+    editor.approve_all();
+    let stamp = editor.session().stamp();
+    let workspace = editor.app.workspace.as_ref().unwrap();
+    let device = device(&workspace.session, DeviceKind::Audio);
+    let review = super::Review::read(&workspace.session, device).unwrap();
+    editor
+        .app
+        .playback
+        .prepare_test_output(&editor.ctx, &workspace.session, Some(0.0))
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while editor
+        .app
+        .playback
+        .custom_review_telemetry(&review, stamp)
+        .is_none_or(|t| t.fault().0 != 0)
+    {
+        assert!(std::time::Instant::now() < deadline);
+        editor.app.tick(&editor.ctx);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    editor.click("Custom Audio Effect");
+    editor.click("Inspect saved source");
+    editor.click("Edit source");
+    editor.click(super::EFFECT);
+    let draft = "export default device({ process(l,r){return [l*0.5,r*0.5];} });";
+    editor.replace_text(draft);
+    editor.click("Validate draft");
+    editor.click("Review live replacement…");
+    let shapes = editor.frame(vec![]);
+    let disclosure =
+        "Approval saves this draft and switches during playback with a 10 ms crossfade.";
+    assert!(text_positions(&shapes, draft).next().is_some());
+    assert!(text_positions(&shapes, disclosure).next().is_some());
+    assert!(
+        text_positions(&shapes, "Approve, save and switch")
+            .next()
+            .is_some()
+    );
+    assert_eq!(editor.session().stamp(), stamp);
+    assert_eq!(
+        super::Review::read(editor.session(), device)
+            .unwrap()
+            .source,
+        super::EFFECT
+    );
+    editor.click("Back to draft");
+    assert!(
+        text_positions(&editor.frame(vec![]), "Save source")
+            .next()
+            .is_some()
+    );
+    assert_eq!(editor.session().stamp(), stamp);
+}

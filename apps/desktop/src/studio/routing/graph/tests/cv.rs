@@ -446,16 +446,35 @@ fn modular_cv_drop_uses_the_shutter_control_binding_and_rejects_stale_release() 
             .is_empty()
     );
     graph.frame(&session, vec![]);
-    let to = graph.bounds("Threshold dB").center();
-    let commands = cv_drop(&mut graph, &session, to, "Shutter");
-    assert_eq!(commands.len(), 1);
-    session.apply(session.stamp(), &commands).unwrap();
-    assert_eq!(
-        session.document().manifest()["tracks"][0]["cvLinks"],
-        json!([{"source":3,"targetTrack":-1,"device":0,"param":0,"base":0.4}])
-    );
-    session.undo(session.stamp()).unwrap();
-    assert_eq!(session.document().manifest(), &original);
+    for batched_release in [false, true] {
+        graph.frame(&session, vec![]);
+        let from = graph.bounds("Macro 3 · CV out").center();
+        let to = graph.bounds("Threshold dB").center();
+        let commands = if batched_release {
+            for events in [
+                vec![egui::Event::PointerMoved(from)],
+                vec![super::pointer(from, true)],
+            ] {
+                assert!(graph.frame(&session, events).commands.is_empty());
+            }
+            graph
+                .frame(
+                    &session,
+                    vec![egui::Event::PointerMoved(to), super::pointer(to, false)],
+                )
+                .commands
+        } else {
+            cv_drop(&mut graph, &session, to, "Shutter")
+        };
+        assert_eq!(commands.len(), 1, "batched release: {batched_release}");
+        session.apply(session.stamp(), &commands).unwrap();
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["cvLinks"],
+            json!([{"source":3,"targetTrack":-1,"device":0,"param":0,"base":0.4}])
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &original);
+    }
     graph.frame(&session, vec![]);
 
     let from = graph.bounds("Macro 3 · CV out").center();
@@ -616,6 +635,110 @@ fn modular_cv_drop_resolves_each_fusion_pad_region() {
     session.undo(session.stamp()).unwrap();
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &original);
+}
+
+#[test]
+fn modular_cv_drop_links_both_keys_pickup_parameters_and_changes_audio() {
+    let mut session = ProjectSession::new(project(json!([{
+        "type": 1, "name": "Track", "modulators": [{"id": 3, "kind": 4, "depth": -1.0}],
+        "instrument": {"kind": 16, "name": "Keys"},
+        "automation": [{"target": 3, "deviceIndex": -1, "pluginParamId": "sym",
+            "points": [{"beat": 0, "value": 0.6}]}],
+        "midiClips": [{"startBeat": 0, "lengthBeats": 1,
+            "notes": [{"pitch": 57, "start": 0, "length": 0.5, "velocity": 0.9}]}]
+    }])));
+    let original = session.document().manifest().clone();
+    let mut graph = Surface::new(&session);
+    graph.ctx.style_mut(|style| style.animation_time = 0.0);
+    graph.click(&session, "Track diagram");
+    graph.frame(&session, vec![]);
+    let grip = graph.bounds("Resize Keys").center();
+    assert!(
+        graph
+            .drag(&session, grip, grip + egui::vec2(40.0, 136.0))
+            .is_empty()
+    );
+
+    graph.frame(&session, vec![]);
+    graph.frame(
+        &session,
+        vec![
+            egui::Event::PointerMoved(graph.bounds("Keys").center() + egui::vec2(0.0, 220.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -60.0),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    for _ in 0..12 {
+        graph.frame(&session, vec![]);
+    }
+
+    let render = |session: &ProjectSession| {
+        let mut renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+        let mut frames = [[0.0; 2]; 1024];
+        renderer.process_offline(&mut frames).unwrap();
+        (frames, renderer.instrument_automation_value(0, 8))
+    };
+    let (baseline, symmetry_lane) = render(&session);
+    // Keeping the lane at the preset value isolates the audio change caused by CV.
+    assert_eq!(symmetry_lane, Some(0.6));
+    assert!(baseline.iter().any(|frame| frame[0].abs() > 0.001));
+
+    for (control, parameter, base, side, on_plot) in [
+        ("Pickup distance", 9, 0.4_f32, 1.0, false),
+        ("Pickup distance", 9, 0.4, 1.0, true),
+        ("Pickup symmetry", 8, 0.6, -1.0, false),
+        ("Pickup symmetry", 8, 0.6, -1.0, true),
+    ] {
+        graph.frame(&session, vec![]);
+        let target = if on_plot {
+            let plot = graph
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(shape)
+                        if shape.fill == crate::theme::WELL
+                            && (shape.rect.height() - 104.0).abs() < 0.1 =>
+                    {
+                        Some(shape.rect)
+                    }
+                    _ => None,
+                })
+                .expect("visible Keys pickup plot");
+            plot.center() + egui::vec2(side * plot.width() / 4.0, 0.0)
+        } else {
+            graph.bounds(control).center()
+        };
+        let commands = cv_drop(&mut graph, &session, target, "Keys");
+        assert_eq!(commands.len(), 1, "{control}, on pickup plot: {on_plot}");
+        session.apply(session.stamp(), &commands).unwrap();
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["cvLinks"],
+            json!([{"source":3,"targetKind":1,"targetTrack":-1,"device":-1,"param":parameter,
+                "base":f64::from(base)}])
+        );
+        let (modulated, applied_lane) = render(&session);
+        assert_eq!(
+            applied_lane,
+            if parameter == 8 { None } else { symmetry_lane }
+        );
+        let peak_delta = modulated
+            .iter()
+            .flatten()
+            .zip(baseline.iter().flatten())
+            .map(|(wet, dry)| (wet - dry).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            peak_delta > 0.001,
+            "{control} CV peak PCM delta: {peak_delta}"
+        );
+        eprintln!("{control} CV peak PCM delta: {peak_delta} (on plot: {on_plot})");
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &original);
+        assert_eq!(render(&session), (baseline, symmetry_lane));
+    }
 }
 
 #[test]

@@ -86,7 +86,10 @@ impl Lane<'_> {
         selected: Option<[f64; 2]>,
         overridden: bool,
     ) {
-        let painter = ui.painter().with_clip_rect(self.canvas);
+        let mut painter = ui.painter().with_clip_rect(self.canvas);
+        if overridden {
+            painter.multiply_opacity(0.4);
+        }
         if let Some([start, end]) = selected {
             painter.rect_filled(
                 Rect::from_min_max(
@@ -97,8 +100,7 @@ impl Lane<'_> {
                 AMBER.gamma_multiply(0.17),
             );
         }
-        let tone = if overridden { MUTED } else { AMBER };
-        let stroke = Stroke::new(1.5, tone);
+        let stroke = Stroke::new(1.5, AMBER);
         let (Some(first), Some(last)) = (points.first(), points.last()) else {
             painter.hline(self.canvas.x_range(), self.y(bpm), Stroke::new(1.0, MUTED));
             return;
@@ -137,7 +139,7 @@ impl Lane<'_> {
         for &point in points {
             let center = self.position(point);
             if self.canvas.expand(5.0).contains(center) {
-                painter.circle_filled(center, 3.5, tone);
+                painter.circle_filled(center, 3.5, AMBER);
             }
         }
     }

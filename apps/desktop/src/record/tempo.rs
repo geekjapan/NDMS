@@ -8,6 +8,7 @@ use ndms_session::{
     ProjectSession, SessionError, Stamp,
 };
 use ndms_transport::TempoMap;
+use serde_json::Value;
 
 use crate::{Desktop, playback::GraphChange, song::array};
 
@@ -21,6 +22,7 @@ pub(crate) enum Gesture {
 #[derive(Default)]
 pub(crate) struct TempoRecording {
     pub(crate) armed: bool,
+    pub(crate) transport_armed: bool,
     drag: DragPass,
 }
 
@@ -34,8 +36,39 @@ enum DragPass {
 
 struct Pass {
     stamp: Stamp,
+    source: TempoSource,
     values: Vec<Point>,
     last_beat: f64,
+}
+
+struct TempoSource {
+    lane: Option<Value>,
+    bpm: Value,
+    manual_bpm: Option<f64>,
+}
+
+fn tempo_lane(manifest: &Value) -> Option<&Value> {
+    array(&manifest["master"]["automation"])
+        .iter()
+        .find(|lane| AutomationLaneKey::from_lane(lane) == Some(AutomationLaneKey(6, -1, -1)))
+}
+
+impl TempoSource {
+    fn new(session: &ProjectSession) -> Self {
+        let manifest = session.document().manifest();
+        Self {
+            lane: tempo_lane(manifest).cloned(),
+            bpm: manifest["transport"]["bpm"].clone(),
+            manual_bpm: session.manual_tempo_bpm(),
+        }
+    }
+
+    fn matches(&self, session: &ProjectSession) -> bool {
+        let manifest = session.document().manifest();
+        self.lane.as_ref() == tempo_lane(manifest)
+            && self.bpm == manifest["transport"]["bpm"]
+            && self.manual_bpm == session.manual_tempo_bpm()
+    }
 }
 
 impl Pass {
@@ -94,9 +127,7 @@ impl Pass {
         self.sample(end, bpm)?;
         let manifest = session.document().manifest();
         let original = TempoMap::from_manifest(manifest)?;
-        let lane = array(&manifest["master"]["automation"])
-            .iter()
-            .find(|lane| AutomationLaneKey::from_lane(lane) == Some(AutomationLaneKey(6, -1, -1)));
+        let lane = tempo_lane(manifest);
         let mut old = lane
             .map_or(&[][..], |lane| array(&lane["points"]))
             .iter()
@@ -170,6 +201,40 @@ impl Pass {
 }
 
 impl TempoRecording {
+    pub(crate) fn write_armed(&self) -> bool {
+        self.armed || self.transport_armed
+    }
+
+    pub(crate) fn transport_drag_pending(&self) -> bool {
+        self.transport_armed && matches!(self.drag, DragPass::Writing(_))
+    }
+
+    pub(crate) fn finish_transport_drag(
+        &mut self,
+        session: &mut ProjectSession,
+        beat: f64,
+    ) -> Result<bool, SessionError> {
+        if !self.transport_drag_pending() {
+            return Ok(false);
+        }
+        let DragPass::Writing(mut pass) = std::mem::replace(&mut self.drag, DragPass::Cancelled)
+        else {
+            unreachable!();
+        };
+        let stamp = session.stamp();
+        if stamp.generation != pass.stamp.generation || !pass.source.matches(session) {
+            return Err(SessionError::Stale {
+                expected: pass.stamp,
+                current: stamp,
+            });
+        }
+        pass.stamp = stamp;
+        let last_beat = pass.last_beat;
+        let bpm = pass.values.last().unwrap().value;
+        let after = pass.commit(session, beat.max(last_beat), bpm)?;
+        Ok(after != stamp)
+    }
+
     pub(crate) fn in_progress(&self) -> bool {
         !matches!(self.drag, DragPass::Idle)
     }
@@ -193,7 +258,15 @@ impl Desktop {
             return false;
         }
         let Some(gesture) = gesture else {
-            self.tempo_recording.drag = DragPass::Idle;
+            let still_held = ctx.input(|input| {
+                input.focused
+                    && input.pointer.primary_down()
+                    && !input.key_pressed(eframe::egui::Key::Escape)
+            });
+            // A new project revision gives the tempo field a new widget ID.
+            if !self.tempo_recording.transport_drag_pending() || !still_held {
+                self.tempo_recording.drag = DragPass::Idle;
+            }
             return false;
         };
         let Some(workspace) = &mut self.workspace else {
@@ -211,7 +284,7 @@ impl Desktop {
             }
             return false;
         }
-        let active = self.tempo_recording.armed && self.playback.playing;
+        let active = self.tempo_recording.write_armed() && self.playback.playing;
         if !active {
             let bpm = match (drag, gesture) {
                 (DragPass::Idle, Gesture::Set(bpm) | Gesture::Release { bpm, changed: true }) => {
@@ -260,6 +333,7 @@ impl Desktop {
         }
         let mut pass = pass.unwrap_or_else(|| Pass {
             stamp,
+            source: TempoSource::new(&workspace.session),
             values: Vec::new(),
             last_beat: beat,
         });

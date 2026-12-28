@@ -23,7 +23,7 @@ ndms-project = { path = "../project" }
 ndms-racks = { path = "../racks" }
 ndms-session = { path = "../session" }
 ndms-transport = { path = "../transport" }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 

@@ -377,10 +377,28 @@ fn modular_track(workspace: &Workspace, target: ModularTarget) -> Result<TrackId
     Ok(track)
 }
 
+pub(crate) fn device_chain_has_focus(ctx: &Context, bounds: Option<egui::Rect>) -> bool {
+    let Some(focus) = ctx.memory(|memory| memory.focused()) else {
+        return false;
+    };
+    ctx.data(|data| data.get_temp::<Id>(Id::new("palette-chain-focus"))) == Some(focus)
+        || bounds.is_some_and(|bounds| {
+            ctx.read_response(focus).is_some_and(|response| {
+                response.interact_rect.is_positive() && bounds.intersects(response.interact_rect)
+            })
+        })
+}
+
+fn input_focused(input: &egui::InputState) -> bool {
+    input.focused
+        && input.viewport().minimized != Some(true)
+        && !input.events.contains(&egui::Event::WindowFocused(false))
+}
+
 pub(crate) fn shortcut(ctx: &Context) -> bool {
     let chord = Modifiers::COMMAND | Modifiers::SHIFT;
     ctx.input_mut(|input| {
-        if !input.focused {
+        if !input_focused(input) {
             return false;
         }
         let pressed = input.events.iter().any(|event| {
@@ -417,31 +435,73 @@ impl Desktop {
     }
 
     pub(crate) fn toggle_palette(&mut self, ctx: &Context) {
+        self.toggle_palette_from(ctx, None);
+    }
+
+    pub(crate) fn toggle_palette_detached(
+        &mut self,
+        ctx: &Context,
+        track: Option<TrackId>,
+        from_chain: bool,
+    ) {
+        self.toggle_palette_from(
+            ctx,
+            Some(devices::Target {
+                track,
+                anchor: track.filter(|_| from_chain).and_then(|track| {
+                    let workspace = self.workspace.as_ref()?;
+                    self.device_editor.palette_anchor(&workspace.session, track)
+                }),
+            }),
+        );
+    }
+
+    fn toggle_palette_from(&mut self, ctx: &Context, detached_target: Option<devices::Target>) {
         if self.palette.take().is_some() {
-            if let Some(id) = self.palette_return_focus {
+            if self.palette_host == ctx.viewport_id()
+                && let Some(id) = self.palette_return_focus
+            {
                 ctx.memory_mut(|memory| memory.request_focus(id));
             }
         } else if self.palette_available()
             && let Some(workspace) = &self.workspace
         {
+            self.palette_host = ctx.viewport_id();
             self.palette_return_focus = ctx.memory(|memory| memory.focused());
-            let (target, from_chain) = devices::Target::snapshot(self, ctx, workspace);
+            let (target, from_chain) = detached_target.map_or_else(
+                || devices::Target::snapshot(self, ctx, workspace),
+                |target| (target, false),
+            );
             let modular =
-                (self.view == crate::View::Modular && !from_chain).then(|| ModularTarget {
-                    track: workspace.selected_track(),
-                    position: self.studio.palette_canvas_position(
-                        ctx,
-                        workspace.session.stamp(),
-                        workspace.selected_track(),
-                    ),
-                });
+                (self.view == crate::View::Modular && !from_chain && detached_target.is_none())
+                    .then(|| ModularTarget {
+                        track: workspace.selected_track(),
+                        position: self.studio.palette_canvas_position(
+                            ctx,
+                            workspace.session.stamp(),
+                            workspace.selected_track(),
+                        ),
+                    });
             let envelope = self.envelope_context().map(|context| context.target);
             self.palette = Some(Palette::new(workspace, target, modular, envelope));
         }
-        ctx.request_repaint();
+        ctx.request_repaint_of(self.palette_host);
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 
     pub(crate) fn show_palette(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        self.show_palette_with_ime(ctx, actions, self.ime_active || self.ime_input);
+    }
+
+    pub(crate) fn show_palette_with_ime(
+        &mut self,
+        ctx: &Context,
+        actions: &mut Vec<Action>,
+        ime: bool,
+    ) {
+        if self.palette_host != ctx.viewport_id() {
+            return;
+        }
         if self.palette.is_none() {
             // The previous modal layer can still reject widget focus during this frame's layout.
             if let Some(id) = self.palette_return_focus.take()
@@ -459,8 +519,7 @@ impl Desktop {
             return;
         }
         let can_edit = !self.recording.busy();
-        let can_insert =
-            can_edit && !self.device_editing_blocked() && !self.ime_active && !self.ime_input;
+        let can_insert = can_edit && !self.device_editing_blocked() && !ime;
         let user_presets = if can_insert {
             devices::user_presets(&self.browser)
         } else {
@@ -500,7 +559,7 @@ impl Desktop {
                 category: tr("Transport"),
                 name: tr("Discard and retry take"),
                 aliases: "Discard and retry take undo restart retry discard take again redo record over punch retake",
-                enabled: self.recording.can_retry_take() && !self.ime_active && !self.ime_input,
+                enabled: self.recording.can_retry_take() && !ime,
                 shortcut: self.settings.current.label(ctx, Shortcut::RetryTake),
             },
             ResultItem::Command {
@@ -628,6 +687,9 @@ impl Desktop {
                 )
             }
         });
+        if ime || !ctx.input(input_focused) {
+            return;
+        }
         if let Some(action) = modal.inner {
             if !matches!(
                 action,
@@ -726,6 +788,7 @@ impl Desktop {
             .reveal_palette_modulator(track, id, target.position);
         self.palette_usage.record(UsageKey::Modular(kind), true);
         self.palette_undo = Some(UndoNotice {
+            viewport: self.palette_host,
             stamp: workspace.session.stamp(),
             message: format!("Added {name}"),
             expires: ctx.input(|input| input.time) + 5.0,
@@ -1188,8 +1251,7 @@ impl Palette {
                 }
             });
         let item = &hits.get(picked?)?.4;
-        if !item.enabled() || !ui.input(|input| input.focused) || egui::Popup::is_any_open(ui.ctx())
-        {
+        if !item.enabled() || !ui.input(input_focused) || egui::Popup::is_any_open(ui.ctx()) {
             return None;
         }
         match item {

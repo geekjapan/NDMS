@@ -56,11 +56,18 @@ impl Hash for ChildAddress {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::devices_editor) struct ChildOpen {
+    pub(in crate::devices_editor) address: ChildAddress,
+    pub(in crate::devices_editor) mode: PageMode,
+}
+
 type PresetId = Option<&'static str>;
 
 pub(in crate::devices_editor) struct ChildWindow {
     target: Target,
     pub(super) mode: PageMode,
+    pub(super) entry_mode: PageMode,
     // Slot indices have no stable child IDs. External routes can move even when the rack blob stays identical.
     states: VecDeque<(Weak<ProjectDocument>, PresetId)>,
     page: Option<(Weak<ProjectDocument>, Page)>,
@@ -68,10 +75,11 @@ pub(in crate::devices_editor) struct ChildWindow {
 }
 
 impl ChildWindow {
-    pub(super) fn new(target: Target, session: &ProjectSession) -> Self {
+    pub(super) fn new(target: Target, session: &ProjectSession, mode: PageMode) -> Self {
         Self {
             target,
-            mode: PageMode::Gui,
+            mode,
+            entry_mode: mode,
             states: VecDeque::from([(session.document_identity(), None)]),
             page: None,
             pending: None,
@@ -134,17 +142,16 @@ impl ChildWindow {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum PageMode {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::devices_editor) enum PageMode {
     Gui,
     Params,
 }
 
 impl PageMode {
-    pub(super) fn show(&mut self, ui: &mut Ui, language: Language) {
-        for (mode, caption, help) in [
-            (
-                Self::Gui,
+    fn labels(self, language: Language) -> (&'static str, &'static str) {
+        match self {
+            Self::Gui => (
                 "GUI",
                 controls::localized(
                     language,
@@ -152,12 +159,16 @@ impl PageMode {
                     "専用デバイスエディター",
                 ),
             ),
-            (
-                Self::Params,
+            Self::Params => (
                 controls::localized(language, "Params", "パラメーター"),
                 controls::localized(language, "Device parameters", "デバイスパラメーター"),
             ),
-        ] {
+        }
+    }
+
+    pub(super) fn show(&mut self, ui: &mut Ui, language: Language) {
+        for mode in [Self::Gui, Self::Params] {
+            let (caption, help) = mode.labels(language);
             let response = ui.selectable_value(self, mode, caption).on_hover_text(help);
             response.widget_info(|| {
                 egui::WidgetInfo::selected(
@@ -189,16 +200,7 @@ impl Page {
     pub(super) fn has_gui(&self) -> bool {
         self.drum_rack.is_some()
             || self.params.as_ref().is_ok_and(|params| !params.is_empty())
-                && match self.stage {
-                    DeviceKind::Audio => {
-                        crate::devices_editor::effect_panel::has_panel(self.builtin)
-                    }
-                    DeviceKind::Midi => crate::devices_editor::midi_kind(self.builtin).is_some(),
-                    DeviceKind::Instrument => {
-                        self.mosaic_chain.is_some()
-                            || matches!(self.builtin, 0 | 2 | 6 | 8 | 9 | 15 | 16)
-                    }
-                }
+                && (self.mosaic_chain.is_some() || has_dedicated_panel(self.stage, self.builtin))
     }
 
     pub(super) fn mosaic(&self) -> Option<(usize, &[Parameter])> {
@@ -303,6 +305,37 @@ impl Page {
 }
 
 impl ChildAddress {
+    fn mosaic_chain(self, parent: Option<RackKind>, builtin: i32) -> Option<usize> {
+        match self {
+            Self::Rack {
+                outer_chain: None,
+                chain,
+                stage: DeviceKind::Instrument,
+                slot: 0,
+            } if builtin == mosaic::KIND && parent == Some(RackKind::Instrument) => Some(chain),
+            _ => None,
+        }
+    }
+
+    pub(in crate::devices_editor) fn rack_modes(
+        self,
+        parent: RackKind,
+        builtin: i32,
+    ) -> &'static [PageMode] {
+        let Self::Rack { stage, .. } = self else {
+            return &[];
+        };
+        if stage == DeviceKind::Instrument && builtin == 4 {
+            &[PageMode::Gui]
+        } else if has_dedicated_panel(stage, builtin)
+            || self.mosaic_chain(Some(parent), builtin).is_some()
+        {
+            &[PageMode::Gui, PageMode::Params]
+        } else {
+            &[PageMode::Params]
+        }
+    }
+
     fn resolve(self, parent: Card<'_>, context: Chain<'_>) -> Option<Page> {
         let (stage, builtin, location, params, bypass, view, value) = match self {
             Self::Rack {
@@ -420,19 +453,7 @@ impl ChildAddress {
             } if builtin == 4 => Some(chain),
             _ => None,
         };
-        let mosaic_chain = match self {
-            Self::Rack {
-                outer_chain: None,
-                chain,
-                stage: DeviceKind::Instrument,
-                slot: 0,
-            } if builtin == mosaic::KIND
-                && super::super::racks::rack_kind(parent) == Some(RackKind::Instrument) =>
-            {
-                Some(chain)
-            }
-            _ => None,
-        };
+        let mosaic_chain = self.mosaic_chain(super::super::racks::rack_kind(parent), builtin);
         let name = if drum_rack.is_some() {
             "Drum Rack".into()
         } else {
@@ -583,6 +604,39 @@ impl ChildAddress {
     }
 }
 
+fn has_dedicated_panel(stage: DeviceKind, builtin: i32) -> bool {
+    match stage {
+        DeviceKind::Audio => crate::devices_editor::effect_panel::has_panel(builtin),
+        DeviceKind::Midi => crate::devices_editor::midi_kind(builtin).is_some(),
+        DeviceKind::Instrument => matches!(builtin, 0 | 2 | 6 | 8 | 9 | 15 | 16),
+    }
+}
+
+pub(in crate::devices_editor) fn rack_child_open_controls(
+    ui: &mut Ui,
+    name: &str,
+    address: ChildAddress,
+    modes: &[PageMode],
+    dock: Option<super::DockControls>,
+) -> Option<ChildOpen> {
+    let language = dock.map_or(Language::English, |dock| dock.language);
+    ui.horizontal_wrapped(|ui| {
+        let mut open = None;
+        for &mode in modes {
+            let (caption, help) = mode.labels(language);
+            let restore = dock.is_some_and(|dock| {
+                dock.restore.and_then(|target| target.child) == Some(address)
+                    && dock.restore_mode == Some(mode)
+            });
+            if child_open_button(ui, name, caption, help, restore) {
+                open = Some(ChildOpen { address, mode });
+            }
+        }
+        open
+    })
+    .inner
+}
+
 pub(in crate::devices_editor) fn child_pop_out(
     ui: &mut Ui,
     name: &str,
@@ -590,10 +644,21 @@ pub(in crate::devices_editor) fn child_pop_out(
     dock: Option<super::DockControls>,
 ) -> bool {
     let language = dock.map_or(Language::English, |dock| dock.language);
-    let hint = super::pop_out_hint(language);
-    let response = ui
-        .small_button(language.text("Pop out"))
-        .on_hover_text(hint);
+    let restore = dock
+        .and_then(|dock| dock.restore)
+        .and_then(|target| target.child)
+        == Some(child);
+    child_open_button(
+        ui,
+        name,
+        language.text("Pop out"),
+        super::pop_out_hint(language),
+        restore,
+    )
+}
+
+fn child_open_button(ui: &mut Ui, name: &str, caption: &str, hint: &str, restore: bool) -> bool {
+    let response = ui.small_button(caption).on_hover_text(hint);
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::WidgetType::Button,
@@ -601,11 +666,7 @@ pub(in crate::devices_editor) fn child_pop_out(
             format!("{name}: {hint}"),
         )
     });
-    if dock
-        .and_then(|dock| dock.restore)
-        .and_then(|target| target.child)
-        == Some(child)
-    {
+    if restore && response.enabled() {
         response.request_focus();
         response.scroll_to_me(None);
     }

@@ -17,7 +17,7 @@ mod vm;
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use thiserror::Error;
 
 pub use format::{Curve, Kind, Parameter, SourceLocation};
@@ -63,23 +63,60 @@ impl fmt::Display for ProgramDigest {
 #[derive(Clone)]
 pub struct Approval {
     digest: ProgramDigest,
-    active: Arc<AtomicBool>,
+    state: Arc<AtomicU8>,
 }
 
 impl Approval {
+    const ACTIVE: u8 = 0;
+    const OUTGOING: u8 = 1;
+    const RETIRING: u8 = 2;
+    const REVOKED: u8 = 3;
+
     pub fn for_reviewed_digest(digest: ProgramDigest) -> Self {
         Self {
             digest,
-            active: Arc::new(AtomicBool::new(true)),
+            state: Arc::new(AtomicU8::new(Self::ACTIVE)),
         }
     }
 
     pub fn revoke(&self) {
-        self.active.store(false, Ordering::Release);
+        self.state.store(Self::REVOKED, Ordering::Release);
+    }
+
+    /// After the replacement is attached, only its outgoing audio tail may finish.
+    /// This never restores a revoked approval or authorizes another instance.
+    pub fn retire_for_fade(&self) -> bool {
+        self.state.fetch_max(Self::RETIRING, Ordering::AcqRel) < Self::RETIRING
     }
 
     fn active(&self) -> bool {
-        self.active.load(Ordering::Acquire)
+        self.state.load(Ordering::Acquire) < Self::RETIRING
+    }
+
+    fn may_process(&self, outgoing: bool) -> bool {
+        let state = self.state.load(Ordering::Acquire);
+        state < Self::RETIRING || (state == Self::RETIRING && outgoing)
+    }
+
+    fn release_tail(&self) {
+        // A staged graph can be discarded before its host commits the replacement.
+        let _ = self.state.compare_exchange(
+            Self::OUTGOING,
+            Self::ACTIVE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    fn claim_tail(&self) -> bool {
+        self.state
+            .compare_exchange(
+                Self::ACTIVE,
+                Self::OUTGOING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
     }
 }
 

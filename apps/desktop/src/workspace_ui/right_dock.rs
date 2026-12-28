@@ -474,8 +474,12 @@ fn pane(
 ) -> bool {
     let id = egui::Id::new(id);
     ui.interact(rect, id, Sense::hover());
-    let padding = 6.0_f32.min(rect.width().min(rect.height()) / 4.0);
-    let mut pane = ui.new_child(egui::UiBuilder::new().id(id).max_rect(rect.shrink(padding)));
+    let padding = egui::vec2(10.0, 6.0).min(rect.size() * 0.25);
+    let mut pane = ui.new_child(
+        egui::UiBuilder::new()
+            .id(id)
+            .max_rect(rect.shrink2(padding)),
+    );
     pane.set_clip_rect(ui.clip_rect().intersect(rect));
     if pane
         .horizontal(|ui| {

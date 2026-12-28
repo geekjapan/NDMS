@@ -4,18 +4,18 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use ndms_instruments::{
-    Instrument, MOSAIC_SAMPLE_PREFIX, MosaicZoneLayout, REGISTRATIONS, mosaic_zone_layout,
-    with_mosaic_program, with_parameter_value,
+    Instrument, MOSAIC_SAMPLE_PREFIX, MosaicZoneLayout, MosaicZoneSample, REGISTRATIONS,
+    mosaic_zone_layout, read_mosaic_zone_sample, with_mosaic_program, with_parameter_value,
 };
-use ndms_project::PreparedAudio;
+use ndms_project::{PreparedAudio, ProjectDocument};
 use ndms_racks::{Payload, RackKind, RackState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::edit::Candidate;
 use crate::{
-    ClipKind, Command, DeviceId, DeviceKind, EditPreview, ProjectSession, SessionError, Snapshot,
-    Stamp, TrackId, TrackKind,
+    ClipKind, Command, CommandSnapshot, DeviceId, DeviceKind, EditPreview, ProjectSession,
+    SessionError, Snapshot, Stamp, TrackId, TrackKind,
 };
 
 #[path = "mosaic_preset.rs"]
@@ -101,6 +101,71 @@ fn validate_install(program: &str, samples: &[PreparedAudio]) -> Result<(), Sess
     Ok(())
 }
 
+fn track_mosaic_state(
+    document: &ProjectDocument,
+    track: usize,
+) -> Result<Option<Vec<u8>>, SessionError> {
+    let node = &document.manifest()["tracks"][track];
+    if !is_mosaic(node) {
+        return Err(SessionError::InvalidEdit(
+            "track needs a native Mosaic instrument",
+        ));
+    }
+    crate::device::read_native_state_with_limit(
+        document,
+        &node["instrument"],
+        (MAX_PROGRAM_BYTES + 4096) as u64,
+    )
+}
+
+impl CommandSnapshot {
+    /// Read a track zone's sample and markers using the captured document.
+    pub fn mosaic_zone_sample(
+        &self,
+        track: TrackId,
+        zone: usize,
+    ) -> Result<Option<MosaicZoneSample>, SessionError> {
+        let index = self
+            .current
+            .ids
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        let document = &self.current.document;
+        let state = track_mosaic_state(document, index)?;
+        let samples = &document.manifest()["tracks"][index]["instrument"]["mosaicSamples"];
+        Ok(read_mosaic_zone_sample(
+            document,
+            authoring_program(state.as_deref())?,
+            samples,
+            zone,
+        )?)
+    }
+
+    /// Read an Instrument Rack child's zone using the parent rack's sample table.
+    pub fn rack_mosaic_zone_sample(
+        &self,
+        rack: DeviceId,
+        chain: usize,
+        zone: usize,
+    ) -> Result<Option<MosaicZoneSample>, SessionError> {
+        let position = self
+            .current
+            .ids
+            .device_position(rack)
+            .ok_or(SessionError::UnknownDevice(rack))?;
+        let document = &self.current.document;
+        let node = crate::device::node(document.manifest(), position);
+        let state = crate::rack_edit::read_at(document, node, position)?;
+        let text = authoring_program(Some(rack_mosaic_state(&state, chain)?))?;
+        Ok(read_mosaic_zone_sample(
+            document,
+            text,
+            &node["mosaicSamples"],
+            zone,
+        )?)
+    }
+}
+
 impl EditPreview {
     pub fn mosaic_program_summary(&self, track: TrackId) -> Result<String, SessionError> {
         let index = self
@@ -158,18 +223,7 @@ impl ProjectSession {
         let index = self
             .track_index(track)
             .ok_or(SessionError::UnknownTrack(track))?;
-        let document = self.document();
-        let node = &document.manifest()["tracks"][index];
-        if !is_mosaic(node) {
-            return Err(SessionError::InvalidEdit(
-                "track needs a native Mosaic instrument",
-            ));
-        }
-        let state = crate::device::read_native_state_with_limit(
-            document,
-            &node["instrument"],
-            (MAX_PROGRAM_BYTES + 4096) as u64,
-        )?;
+        let state = track_mosaic_state(self.document(), index)?;
         let text = authoring_program(state.as_deref())?;
         Ok(mosaic_zone_layout(text)?)
     }
@@ -357,6 +411,15 @@ pub enum MosaicLoop {
     PingPong = 2,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MosaicSampleMarker {
+    Start,
+    End,
+    LoopStart,
+    LoopEnd,
+}
+
 const INVALID_GROUP: SessionError = SessionError::InvalidEdit("unknown Mosaic group");
 const INVALID_ZONE: SessionError = SessionError::InvalidEdit("unknown Mosaic zone");
 
@@ -370,6 +433,11 @@ pub enum MosaicEdit {
     Zone {
         index: usize,
         changes: Option<MosaicZoneEdit>,
+    },
+    ZoneSampleMarker {
+        index: usize,
+        marker: MosaicSampleMarker,
+        frame: Option<u32>,
     },
     ZoneStackBounds {
         index: usize,
@@ -412,6 +480,30 @@ impl MosaicEdit {
                 } else {
                     records.remove("zone", *index);
                 }
+            }
+            Self::ZoneSampleMarker {
+                index,
+                marker,
+                frame,
+            } => {
+                let mut fields = records.fields("zone", *index).ok_or(INVALID_ZONE)?;
+                let (key, default) = match marker {
+                    MosaicSampleMarker::Start => ("s", 0),
+                    MosaicSampleMarker::End => ("e", -1),
+                    MosaicSampleMarker::LoopStart => ("ls", -1),
+                    MosaicSampleMarker::LoopEnd => ("le", -1),
+                };
+                if matches!(
+                    marker,
+                    MosaicSampleMarker::End | MosaicSampleMarker::LoopEnd
+                ) && *frame == Some(0)
+                {
+                    return Err(SessionError::InvalidEdit(
+                        "Mosaic end marker must be positive",
+                    ));
+                }
+                fields.set(key, frame.map_or(default, i64::from));
+                records.replace_or_add("zone", *index, fields);
             }
             Self::ZoneStackBounds {
                 index,

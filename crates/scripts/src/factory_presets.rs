@@ -16,14 +16,17 @@ use crate::{
 };
 
 const UNKNOWN: &str = "Unknown factory preset.";
+const UNKNOWN_USER: &str = "Unknown approved preset reference.";
+pub(crate) const APPLY_USER: (&str, &[&str]) = ("apply_user_preset", &["path", "targetTrackId"]);
 const MATCHING: &str = "Preset needs a matching built-in device.";
 
-pub(crate) enum FactoryRequest<'a> {
+pub(crate) enum PresetRequest<'a> {
     Append { id: &'a str, track: i64 },
     InPlace { id: &'a str, track: u32, index: i32 },
+    User { path: &'a str, track: i64 },
 }
 
-impl<'a> FactoryRequest<'a> {
+impl<'a> PresetRequest<'a> {
     pub(crate) fn from_edit(edit: &'a Edit) -> Option<Self> {
         Some(match edit {
             Edit::ApplyFactoryPreset {
@@ -42,6 +45,13 @@ impl<'a> FactoryRequest<'a> {
                 track: *track_id,
                 index: *device_index,
             },
+            Edit::ApplyUserPreset {
+                path,
+                target_track_id,
+            } => Self::User {
+                path,
+                track: *target_track_id,
+            },
             _ => return None,
         })
     }
@@ -51,25 +61,35 @@ impl<'a> FactoryRequest<'a> {
         project: &mut ProjectView,
         arrangement: &mut Arrangement,
         reserve: impl FnOnce() -> Option<u32>,
+        user_patch: impl FnOnce(&str) -> Option<PresetPatch>,
     ) -> Result<StagedPreset, &'static str> {
-        let id = match self {
-            Self::Append { id, .. } | Self::InPlace { id, .. } => id,
-        };
-        let Some(preset) = (id.len() <= 128)
-            .then(|| factory_catalog().iter().find(|preset| preset.id == id))
-            .flatten()
-        else {
-            return Ok(StagedPreset::Warning(UNKNOWN));
-        };
         let in_place = matches!(self, Self::InPlace { .. });
-        let patch = preset.patch(in_place).ok_or(UNKNOWN)?;
-        let (track, index, target) = match self {
-            Self::Append { .. } if patch.kind == DeviceKind::Instrument => {
-                let Some(track) = reserve() else {
-                    return Err("factory preset track creation exceeds its limit");
+        let (preset, patch) = match self {
+            Self::Append { id, .. } | Self::InPlace { id, .. } => {
+                let Some(preset) = (id.len() <= 128)
+                    .then(|| factory_catalog().iter().find(|preset| preset.id == id))
+                    .flatten()
+                else {
+                    return Ok(StagedPreset::Warning(UNKNOWN));
                 };
-                // The factory instrument groups use the same slugs as the session registry.
-                let (name, _) = preset.id.split_once('/').expect("factory preset group");
+                (Some(preset), preset.patch(in_place).ok_or(UNKNOWN)?)
+            }
+            Self::User { path, .. } => {
+                let Some(patch) = user_patch(path) else {
+                    return Ok(StagedPreset::Warning(UNKNOWN_USER));
+                };
+                (None, patch)
+            }
+        };
+        let (track, index, target) = match self {
+            Self::Append { .. } | Self::User { .. } if patch.kind == DeviceKind::Instrument => {
+                let Some(track) = reserve() else {
+                    return Err("preset track creation exceeds its limit");
+                };
+                let name = match preset {
+                    Some(preset) => preset.id.split_once('/').expect("factory preset group").0,
+                    None => patch.instrument_track_name().ok_or(UNKNOWN_USER)?,
+                };
                 project.add_track(
                     track,
                     TrackKind::Instrument,
@@ -79,7 +99,7 @@ impl<'a> FactoryRequest<'a> {
                 arrangement.add_track(track, TrackKind::Instrument);
                 (track, 0, StagedTarget::New { track, name })
             }
-            Self::Append { track, .. } => {
+            Self::Append { track, .. } | Self::User { track, .. } => {
                 let Some(track) = u32::try_from(track).ok().filter(|&track| track != 0) else {
                     return Ok(StagedPreset::Warning("Select a track first."));
                 };
@@ -124,7 +144,7 @@ impl<'a> FactoryRequest<'a> {
                     StagedTarget::InPlace {
                         track,
                         index,
-                        preset,
+                        preset: preset.expect("in-place factory preset"),
                     },
                 )
             }
@@ -155,7 +175,7 @@ impl<'a> FactoryRequest<'a> {
                 *slot = f64::from(value);
             }
         }
-        if in_place {
+        if let StagedTarget::InPlace { preset, .. } = &target {
             device.preset_tag = Some(PresetTag::new(
                 preset.id.clone(),
                 preset.name().into(),
@@ -209,7 +229,7 @@ impl StagedPreset {
         let (target, tag) = match target {
             StagedTarget::New { track, name } => {
                 let reservation = reservation.ok_or(ScriptError::Input(
-                    "factory preset track creation exceeds its limit",
+                    "preset track creation exceeds its limit",
                 ))?;
                 let id = reservation.id();
                 commands.push(Command::CreateReservedTrack {

@@ -809,6 +809,7 @@ mod tests {
                     library: Default::default(),
                     save_name: None,
                     feedback: None,
+                    replacement: None,
                     draft: Some(Draft {
                         stamp,
                         source: source.to_owned(),

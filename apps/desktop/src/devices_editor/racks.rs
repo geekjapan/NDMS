@@ -13,7 +13,7 @@ use super::{
     Card, Chain, device_name, kind,
     parameters::{Parameter, parameter_groups, parameters},
     registered_slug,
-    window::{ChildAddress as WindowChild, DockControls},
+    window::{ChildAddress as WindowChild, ChildOpen, DockControls, rack_child_open_controls},
 };
 use crate::theme;
 
@@ -109,7 +109,7 @@ impl RackInspector {
         card: Card<'_>,
         commands: &mut Vec<Command>,
         mut surface: RackSurface<'_>,
-    ) -> Option<WindowChild> {
+    ) -> Option<ChildOpen> {
         let mut open = None;
         let key = CacheKey {
             stamp: chain.session.stamp(),
@@ -143,7 +143,10 @@ impl RackInspector {
                 {
                     edit.hosted = hosted;
                 }
-                details.show(ui, &mut edit, None, surface.dock, &mut open);
+                let dock = surface
+                    .dock
+                    .or_else(|| Some(DockControls::window(chain.language)));
+                details.show(ui, &mut edit, None, dock, &mut open);
             }
             Some((_, Err(error))) => {
                 ui.label(egui::RichText::new(error).color(theme::WARNING));
@@ -164,8 +167,8 @@ impl RackInspector {
         card: Card<'_>,
         outer_chain: usize,
         commands: &mut Vec<Command>,
-        surface: RackSurface<'_>,
-    ) -> Option<WindowChild> {
+        mut surface: RackSurface<'_>,
+    ) -> Option<ChildOpen> {
         let key = CacheKey {
             stamp: chain.session.stamp(),
             device: card.id,
@@ -178,6 +181,14 @@ impl RackInspector {
                     .devices
                     .iter()
                     .find_map(|child| child.rack.as_ref())?;
+                #[cfg(any(
+                    target_os = "macos",
+                    all(
+                        any(windows, target_os = "linux"),
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    )
+                ))]
+                let hosted = surface.hosted.take();
                 let mut root = RackEditor::new(
                     card,
                     chain.session,
@@ -186,6 +197,16 @@ impl RackInspector {
                     &mut self.confirmation,
                     &surface,
                 );
+                #[cfg(any(
+                    target_os = "macos",
+                    all(
+                        any(windows, target_os = "linux"),
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    )
+                ))]
+                {
+                    root.hosted = hosted;
+                }
                 let mut open = None;
                 super::clipboard::show_notice(ui, chain.session);
                 nested.show(
@@ -272,7 +293,7 @@ struct ChildDetails {
     may_activate: bool,
     plugin: Option<ndms_plugins::PluginId>,
     sidechain_kind: Option<i32>,
-    can_detach: bool,
+    editor_builtin: Option<i32>,
     can_copy: bool,
 }
 
@@ -336,7 +357,7 @@ impl RackDetails {
         edit: &mut RackEditor<'_>,
         outer_chain: Option<usize>,
         dock: Option<DockControls>,
-        open: &mut Option<WindowChild>,
+        open: &mut Option<ChildOpen>,
     ) {
         if self.controls.kind == RackKind::Drum {
             authoring::drum::show(ui, self, edit, outer_chain, dock, open);
@@ -393,7 +414,7 @@ impl RackDetails {
         edit: &mut RackEditor<'_>,
         outer_chain: Option<usize>,
         dock: Option<DockControls>,
-        open: &mut Option<WindowChild>,
+        open: &mut Option<ChildOpen>,
     ) {
         let chain = &self.chains[index];
         for (slot, child) in chain.devices.iter().enumerate() {
@@ -403,17 +424,6 @@ impl RackDetails {
                     return;
                 };
                 let mut body = |ui: &mut Ui, edit: &mut RackEditor<'_>| {
-                    let target = WindowChild::Rack {
-                        outer_chain,
-                        chain: index,
-                        stage: address.kind,
-                        slot: address.slot,
-                    };
-                    if child.can_detach
-                        && super::window::child_pop_out(ui, &child.name, target, dock)
-                    {
-                        *open = Some(target);
-                    }
                     if address.kind != DeviceKind::Instrument {
                         child_actions(ui, index, address, child, edit);
                     }
@@ -421,13 +431,8 @@ impl RackDetails {
                         edit.sidechain(ui, index, address.slot, kind);
                     }
                     if let Some(plugin) = child.plugin {
-                        if self.controls.kind == RackKind::Audio {
-                            edit.show_hosted(ui, index, address.slot, plugin, child.bypassed);
-                        } else {
-                            ui.label(theme::secondary(
-                                "Plug-in processing is unavailable in this rack.",
-                            ));
-                        }
+                        let slot = (address.kind == DeviceKind::Audio).then_some(address.slot);
+                        edit.show_hosted(ui, index, slot, plugin, child.bypassed);
                     }
                     match &child.parameters {
                         Ok(params) => {
@@ -462,6 +467,23 @@ impl RackDetails {
                         edit,
                         body,
                     );
+                }
+                let location = WindowChild::Rack {
+                    outer_chain,
+                    chain: index,
+                    stage: address.kind,
+                    slot: address.slot,
+                };
+                if let Some(builtin) = child.editor_builtin
+                    && let Some(request) = rack_child_open_controls(
+                        ui,
+                        &child.name,
+                        location,
+                        location.rack_modes(self.controls.kind, builtin),
+                        dock,
+                    )
+                {
+                    *open = Some(request);
                 }
             });
         }
@@ -583,21 +605,26 @@ fn child_device(child: &Child, address: ChildAddress) -> ChildDetails {
     if child.bypassed {
         name.push_str(" · Bypassed");
     }
-    let plugin = (stage == DeviceKind::Audio && child.kind == -1)
+    let plugin = (matches!(stage, DeviceKind::Audio | DeviceKind::Instrument) && child.kind == -1)
         .then(|| child.plugin_id.parse().ok())
         .flatten();
-    let parameters =
-        if stage == DeviceKind::Audio && !child.plugin_id.is_empty() && plugin.is_none() {
-            Err("Unsupported plug-in. Saved state is retained.".into())
-        } else if child.plugin_id.is_empty() && rack.is_none() {
-            child_parameters(child, stage)
-        } else {
-            Ok(Vec::new())
-        };
+    let parameters = if matches!(stage, DeviceKind::Audio | DeviceKind::Instrument)
+        && !child.plugin_id.is_empty()
+        && plugin.is_none()
+    {
+        Err("Unsupported plug-in. Saved state is retained.".into())
+    } else if child.plugin_id.is_empty() && rack.is_none() {
+        child_parameters(child, stage)
+    } else {
+        Ok(Vec::new())
+    };
+    let drum_gui = stage == DeviceKind::Instrument
+        && child.kind == 4
+        && rack.is_some_and(|rack| rack.kind == RackKind::Drum);
     let can_detach = child.plugin_id.is_empty()
         && match stage {
             DeviceKind::Instrument => {
-                rack.is_some()
+                drum_gui
                     || ndms_instruments::REGISTRATIONS
                         .iter()
                         .any(|entry| entry.kind == child.kind)
@@ -606,6 +633,7 @@ fn child_device(child: &Child, address: ChildAddress) -> ChildDetails {
         };
     let address = (can_detach
         || stage != DeviceKind::Instrument
+        || !child.plugin_id.is_empty()
         || rack.is_some()
         || parameters
             .as_ref()
@@ -627,7 +655,7 @@ fn child_device(child: &Child, address: ChildAddress) -> ChildDetails {
         .then_some(child.kind),
         may_activate,
         plugin,
-        can_detach,
+        editor_builtin: can_detach.then_some(child.kind),
         can_copy: child.plugin_id.is_empty()
             && !matches!(
                 (stage, child.kind),

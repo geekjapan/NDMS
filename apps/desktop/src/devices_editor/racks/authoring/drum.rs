@@ -9,8 +9,8 @@ use ndms_session::{DeviceId, FactoryKitDestination, ProjectSession, RackEdit, St
 
 use super::{RackEditor, chain_limit, edit_name, scalar};
 use crate::devices_editor::factory_kits::{self, Target};
-use crate::devices_editor::racks::{ChainDetails, RackDetails, WindowChild, collapse_title};
-use crate::devices_editor::window::DockControls;
+use crate::devices_editor::racks::{ChainDetails, RackDetails, collapse_title};
+use crate::devices_editor::window::{ChildOpen, DockControls};
 use crate::theme;
 
 pub(super) const FIRST_NOTE: u8 = 36;
@@ -104,7 +104,7 @@ pub(in crate::devices_editor::racks) fn show(
     edit: &mut RackEditor<'_>,
     outer_chain: Option<usize>,
     dock: Option<DockControls>,
-    open: &mut Option<WindowChild>,
+    open: &mut Option<ChildOpen>,
 ) {
     let address = outer_chain.map_or(RackAddress::Instrument, RackAddress::Drum);
     let readback = edit

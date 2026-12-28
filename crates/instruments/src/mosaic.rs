@@ -21,7 +21,8 @@ use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params
 
 use self::program::{LoopMode, Program};
 pub use self::program::{
-    MOSAIC_SAMPLE_PREFIX, MosaicReadback, MosaicSourceKey, MosaicZoneAsset, MosaicZoneLayout,
+    MOSAIC_SAMPLE_PREFIX, MosaicReadback, MosaicSourceKey, MosaicWaveformSource, MosaicZoneAsset,
+    MosaicZoneLayout, MosaicZoneSample,
 };
 
 pub fn read_mosaic_program(
@@ -37,6 +38,16 @@ pub fn mosaic_program_summary(text: &str) -> Result<String, InstrumentError> {
 
 pub fn mosaic_zone_layout(text: &str) -> Result<Vec<MosaicZoneLayout>, InstrumentError> {
     Program::layout(text)
+}
+
+/// Resolve just the selected zone for waveform analysis.
+pub fn read_mosaic_zone_sample(
+    document: &ProjectDocument,
+    text: &str,
+    sample_references: &Value,
+    zone: usize,
+) -> Result<Option<MosaicZoneSample>, InstrumentError> {
+    Program::zone_sample(document, text, sample_references, zone)
 }
 
 const SCOPE_ZONES: usize = 16;

@@ -69,8 +69,8 @@ fn session(app: &Desktop) -> &ProjectSession {
     &app.workspace.as_ref().unwrap().session
 }
 
-fn frame(app: &mut Desktop, ctx: &Context, time: f64, events: Vec<Event>) {
-    let _ = ctx.run(
+fn frame(app: &mut Desktop, ctx: &Context, time: f64, events: Vec<Event>) -> egui::FullOutput {
+    ctx.run(
         RawInput {
             events,
             time: Some(time),
@@ -105,7 +105,7 @@ fn frame(app: &mut Desktop, ctx: &Context, time: f64, events: Vec<Event>) {
                 app.dispatch(action, ctx);
             }
         },
-    );
+    )
 }
 
 fn pointer(pos: Pos2, pressed: bool) -> Event {
@@ -292,6 +292,206 @@ fn f1136_sampler_keeps_trimmed_warp_pcm_markers_and_tempo_in_one_undo() {
     app.dispatch(Action::Undo, &ctx);
     assert_eq!(session(&app).document().manifest(), &before);
     assert!(!session(&app).can_undo());
+}
+
+fn load_trim_waveform(workspace: &mut Workspace) {
+    let sample = "samples/input.wav";
+    let audio = Audio::read(&workspace.session.document().resolve_sample(sample).unwrap()).unwrap();
+    workspace.assets.waveforms.insert(
+        sample.into(),
+        Ok(std::sync::Arc::new(crate::song::Waveform::from_audio(
+            audio,
+        ))),
+    );
+    workspace.refresh();
+}
+
+#[test]
+fn f2129_narrow_unfaded_mid_edge_still_trims_instead_of_writing_a_release() {
+    for height in [ROW, 49.0, 54.0, 30.0, 47.0, 128.0] {
+        let ctx = Context::default();
+        let (_temp, mut app) = project_with(&ctx, |manifest| {
+            let clips = manifest["tracks"][0]["audioClips"].as_array_mut().unwrap();
+            clips.truncate(1);
+            clips[0]["lengthFrames"] = json!(6000);
+            clips[0]["reversed"] = json!(false);
+        });
+        let track = session(&app).track_id(0).unwrap();
+        let arrangement = &mut app.workspace.as_mut().unwrap().arrangement;
+        arrangement.sizing.set_heights(&[track], height);
+        arrangement.pixels_per_beat = 28.;
+        arrangement.grid_settings.snap = false;
+        load_trim_waveform(app.workspace.as_mut().unwrap());
+        let before = session(&app).document().manifest().clone();
+        frame(&mut app, &ctx, 0., vec![]);
+        let start = pos2(
+            8. + HEADER + 1.5 * 28. - 1.,
+            8. + OVERVIEW + RULER + height / 2.,
+        );
+        let end = start - vec2(8., 0.);
+        frame(
+            &mut app,
+            &ctx,
+            0.25,
+            vec![Event::PointerMoved(start), pointer(start, true)],
+        );
+        frame(&mut app, &ctx, 0.5, vec![Event::PointerMoved(end)]);
+        frame(&mut app, &ctx, 0.75, vec![pointer(end, false)]);
+        let clip = &session(&app).document().manifest()["tracks"][0]["audioClips"][0];
+        assert!(clip["adsr"].is_null(), "{height}: {clip}");
+        assert!(
+            clip["lengthFrames"].as_u64().unwrap() < 6000,
+            "{height}: {clip}"
+        );
+        assert_eq!(clip["sourceOffsetFrames"], 6000);
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &before);
+    }
+}
+
+#[test]
+fn f2129_split_fade_corners_preview_cancel_and_commit_one_undo_per_drag() {
+    for (zoom, full_length) in [(28.0, false), (28.0, true), (112.0, false)] {
+        let ctx = Context::default();
+        let (_temp, mut app) = project_with(&ctx, |manifest| {
+            manifest["tracks"][0]["audioClips"]
+                .as_array_mut()
+                .unwrap()
+                .truncate(1);
+        });
+        let workspace = app.workspace.as_mut().unwrap();
+        workspace.arrangement.pixels_per_beat = zoom;
+        load_trim_waveform(workspace);
+        let s = session(&app);
+        let clip = s
+            .clip_id(s.track_id(0).unwrap(), ndms_session::ClipKind::Audio, 0)
+            .unwrap();
+        app.dispatch(
+            Action::PanelCommands(
+                s.stamp(),
+                vec![Command::SplitAudioClipAtBeat {
+                    clip,
+                    beat: 1.5,
+                    fade_at_cut: true,
+                }],
+            ),
+            &ctx,
+        );
+        let before = session(&app).document().manifest().clone();
+        let cut_x = 8. + HEADER + 1.5 * zoom as f32;
+        let content_y = 8. + OVERVIEW + RULER + 33.;
+        let mut time = 0.0;
+        let mut draw = |app: &mut Desktop, events| {
+            time += 0.25;
+            frame(app, &ctx, time, events)
+        };
+        draw(&mut app, vec![]);
+        for (index, stage, direction) in [(0, "release", -1.0), (1, "attack", 1.0)] {
+            let stamp = session(&app).stamp();
+            let original_clip = &before["tracks"][0]["audioClips"][index];
+            assert_eq!(original_clip["adsr"][stage], 0.008);
+            let hover = pos2(cut_x + direction * 4., content_y);
+            let corner = |output: &egui::FullOutput, hot: bool| {
+                output
+                    .shapes
+                    .iter()
+                    .filter_map(|painted| {
+                        let egui::Shape::Rect(square) = &painted.shape else {
+                            return None;
+                        };
+                        let point = square.rect.center();
+                        ((square.rect.size() - vec2(7., 7.)).length_sq() < 1e-4
+                            && (point.x - cut_x) * direction > 0.
+                            && painted.clip_rect.contains(point)
+                            && (!hot || square.fill == themed(AMBER)))
+                        .then_some(point)
+                    })
+                    .min_by(|a, b| (a.x - cut_x).abs().total_cmp(&(b.x - cut_x).abs()))
+                    .unwrap_or_else(|| panic!("missing {stage} square at scale {zoom}"))
+            };
+            let grab = corner(&draw(&mut app, vec![Event::PointerMoved(hover)]), false);
+            let longer = grab + vec2(direction * 8., 0.);
+            let mut regrab = longer;
+            for cancel in [true, false] {
+                draw(
+                    &mut app,
+                    vec![Event::PointerMoved(grab), pointer(grab, true)],
+                );
+                let draft = draw(&mut app, vec![Event::PointerMoved(longer)]);
+                let preview = corner(&draft, true);
+                assert!(
+                    (preview.x - longer.x).abs() < 0.01,
+                    "{stage}, zoom {zoom}, cap {full_length}, cancel {cancel}: {grab:?} -> {longer:?}, painted {preview:?}"
+                );
+                assert_eq!(session(&app).stamp(), stamp);
+                assert_eq!(session(&app).document().manifest(), &before);
+                if cancel {
+                    draw(
+                        &mut app,
+                        vec![Event::Key {
+                            key: Key::Escape,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: Modifiers::NONE,
+                        }],
+                    );
+                }
+                let release = if !cancel && full_length {
+                    let far = grab + vec2(direction * zoom as f32, 0.);
+                    regrab = corner(&draw(&mut app, vec![Event::PointerMoved(far)]), true);
+                    far
+                } else {
+                    longer
+                };
+                draw(&mut app, vec![pointer(release, false)]);
+                if cancel {
+                    assert_eq!(session(&app).stamp(), stamp);
+                    assert_eq!(session(&app).document().manifest(), &before);
+                }
+            }
+            let s = session(&app);
+            let extended = s.document().manifest().clone();
+            let clip = &extended["tracks"][0]["audioClips"][index];
+            let duration = clip["adsr"][stage].as_f64().unwrap();
+            if full_length {
+                assert_eq!(duration, 0.5);
+            } else {
+                assert!((0.008..0.5).contains(&duration));
+            }
+            let mut expected = before.clone();
+            expected["tracks"][0]["audioClips"][index]["adsr"][stage] = clip["adsr"][stage].clone();
+            assert_eq!(extended, expected);
+            assert_eq!(s.stamp().revision, stamp.revision + 1);
+
+            let short = grab - vec2(direction * 10., 0.);
+            draw(
+                &mut app,
+                vec![Event::PointerMoved(regrab), pointer(regrab, true)],
+            );
+            draw(&mut app, vec![Event::PointerMoved(short)]);
+            draw(&mut app, vec![pointer(short, false)]);
+            let s = session(&app);
+            assert_eq!(s.stamp().revision, stamp.revision + 2);
+            let mut cleared = before.clone();
+            cleared["tracks"][0]["audioClips"][index]
+                .as_object_mut()
+                .unwrap()
+                .remove("adsr");
+            assert_eq!(s.document().manifest(), &cleared);
+            let trim = pos2(cut_x + direction * 2., grab.y - 14.);
+            assert_eq!(
+                draw(&mut app, vec![Event::PointerMoved(trim)])
+                    .platform_output
+                    .cursor_icon,
+                egui::CursorIcon::ResizeHorizontal
+            );
+            app.dispatch(Action::Undo, &ctx);
+            assert_eq!(session(&app).document().manifest(), &extended);
+            app.dispatch(Action::Undo, &ctx);
+            assert_eq!(session(&app).document().manifest(), &before);
+        }
+    }
 }
 
 #[test]

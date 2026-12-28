@@ -37,9 +37,10 @@ pub use aurora::{aurora_table_hash, authoring as aurora_authoring};
 pub use grain::GRAIN_SCOPE_VALUES;
 pub use mosaic::sfz as mosaic_sfz;
 pub use mosaic::{
-    MOSAIC_SAMPLE_PREFIX, MosaicActivity, MosaicReadback, MosaicSourceKey, MosaicZoneAsset,
-    MosaicZoneLayout, mosaic_program_summary, mosaic_program_text, mosaic_zone_layout,
-    read_mosaic_program, with_mosaic_program,
+    MOSAIC_SAMPLE_PREFIX, MosaicActivity, MosaicReadback, MosaicSourceKey, MosaicWaveformSource,
+    MosaicZoneAsset, MosaicZoneLayout, MosaicZoneSample, mosaic_program_summary,
+    mosaic_program_text, mosaic_zone_layout, read_mosaic_program, read_mosaic_zone_sample,
+    with_mosaic_program,
 };
 pub use pendulum::{
     PENDULUM_RESET_PHASE, PENDULUM_SCOPE_VALUES, PendulumBall, PendulumSnapshot, PendulumWall,
@@ -132,7 +133,7 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
         (5, "bend" | "cutoff")
         | (6, "fil1freq")
         | (12, "bank" | "bank_switch" | "volume")
-        | (16, "dist" | "tremdepth" | "pedal") => Some(id),
+        | (16, "sym" | "dist" | "tremdepth" | "pedal") => Some(id),
         (18, _) if twin_authoring::twin_automation_parameter_supported(index) => Some(id),
         _ => None,
     }

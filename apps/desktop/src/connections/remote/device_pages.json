@@ -1,0 +1,228 @@
+{
+  "license": "AGPL-3.0-only",
+  "copyright": "Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.",
+  "source": "Nota ea4778c2 DevicePages.json and native instrument parameter IDs",
+  "types": {
+    "builtin:inst:synth": [
+      {"name": "Main", "params": ["cutoff", "resonance", "filenv", "glide", "attack", "decay", "sustain", "release"]},
+      {"name": "Osc", "params": ["wave", "pulsewidth", "detune", "octave", "unison", "spread", "gain", "pan"]}
+    ],
+    "builtin:inst:sampler": [
+      {"name": "Main", "params": ["cutoff", "resonance", "envamount", "transpose", "attack", "decay", "sustain", "release"]},
+      {"name": "Sample", "params": ["start", "end", "loopstart", "loopend", "loopxfade", "detune", "gain", "volume"]},
+      {"name": "Mod", "params": ["lforate", "lfopitch", "lfocutoff", "lfovol", "penvdec", "penvamt", "filterdrive", "spread"]}
+    ],
+    "builtin:inst:physical": [
+      {"name": "Main", "params": ["malletstiff", "malletcolor", "r1decay", "r1material", "r1bright", "r1inharm", "resmix", "volume"]},
+      {"name": "Noise", "params": ["noisevol", "noisefreq", "noisereso", "noisea", "noised", "noises", "noiser", "malletnoise"]},
+      {"name": "Res 2", "params": ["r2decay", "r2material", "r2bright", "r2inharm", "r2ratio", "r2tune", "tune", "fine"]}
+    ],
+    "builtin:inst:aurora": [
+      {"name": "Main", "params": ["cutoff", "resonance", "position", "osc2position", "attack", "decay", "sustain", "release"]},
+      {"name": "Osc", "params": ["warp", "osc2warp", "osc1level", "osc2level", "sublevel", "unison", "unidetune", "gain"]},
+      {"name": "Mod", "params": ["env2attack", "env2decay", "env2sustain", "env2release", "lfo1rate", "lfo1depth", "lfo2rate", "lfo2depth"]},
+      {"name": "Tone", "params": ["fxdrive", "fxchorus", "fxchorusrate", "fxreverb", "fil1env", "fil1lfo", "fil1key", "modwheel"]}
+    ],
+    "builtin:inst:volt": [
+      {"name": "Main", "params": ["fil1freq", "fil1reso", "fil1env", "drive", "attack", "decay", "sustain", "release"]},
+      {"name": "Osc", "params": ["osc1wave", "osc2wave", "osc1level", "osc2level", "osc2detune", "noise", "unison", "glide"]},
+      {"name": "Filter", "params": ["fattack", "fdecay", "fsustain", "frelease", "fil2freq", "fil2reso", "velfilter", "velamp"]},
+      {"name": "LFO", "params": ["lfo1rate", "lfo1depth", "lfo2rate", "lfo2depth", "vibrate", "vibamt", "fil1lfo", "volume"]}
+    ],
+    "builtin:inst:bass": [
+      {"name": "Main", "params": ["filfreq", "filreso", "filenv", "fildrive", "attack", "decay", "sustain", "release"]},
+      {"name": "Tone", "params": ["oscshape", "oscpw", "sublevel", "osclevel", "fattack", "fdecay", "fsustain", "glide"]}
+    ],
+    "builtin:inst:pendulum": [
+      {"name": "Main", "params": ["rate", "balls", "spread", "tone", "bright", "fm", "decay", "volume"]},
+      {"name": "Voice", "params": ["wave", "notelen", "attack", "release", "detune", "panspread", "humanize", "motion"]}
+    ],
+    "builtin:inst:operator": [
+      {"name": "Main", "params": ["algo", "feedback", "fmdepth", "filfreq", "filreso", "glide", "veltofm", "volume"]},
+      {"name": "Operators", "params": ["alevel", "blevel", "clevel", "dlevel", "acoarse", "bcoarse", "ccoarse", "dcoarse"]},
+      {"name": "Env A · B", "params": ["aatk", "adec", "asus", "arel", "batk", "bdec", "bsus", "brel"]},
+      {"name": "Env C · D", "params": ["catk", "cdec", "csus", "crel", "datk", "ddec", "dsus", "drel"]}
+    ],
+    "builtin:inst:grain": [
+      {"name": "Main", "params": ["position", "scan", "spray", "grainsize", "density", "filfreq", "filreso", "drywet"]},
+      {"name": "Pitch · Env", "params": ["coarse", "fine", "spread", "posrand", "attack", "decay", "sustain", "release"]}
+    ],
+    "builtin:inst:flux": [
+      {"name": "Main", "params": ["vecx", "vecy", "motion", "motrate", "filter", "env", "space", "gain"]},
+      {"name": "More", "params": ["listen", "target", "age", "glide", "tune"]}
+    ],
+    "builtin:inst:rhythm": [
+      {"name": "Levels", "params": ["v0_level", "v1_level", "v2_level", "v3_level", "v4_level", "v5_level", "v6_level", "v7_level"]},
+      {"name": "Tune", "params": ["v0_tune", "v1_tune", "v2_tune", "v3_tune", "v4_tune", "v5_tune", "v6_tune", "v7_tune"]},
+      {"name": "Decay", "params": ["v0_decay", "v1_decay", "v2_decay", "v3_decay", "v4_decay", "v5_decay", "v6_decay", "v7_decay"]},
+      {"name": "Perform", "params": ["swing", "humanize", "accent", "volume", "v0_punch", "v1_punch", "v0_drive", "v1_drive"]}
+    ],
+    "builtin:inst:monolith": [
+      {"name": "Main", "params": ["cutoff", "emph", "contour", "glide", "fattack", "fdecay", "fsustain", "volume"]},
+      {"name": "Mixer", "params": ["mix1lvl", "mix2lvl", "mix3lvl", "noiselvl", "o2tune", "o3tune", "aattack", "adecay"]}
+    ],
+    "builtin:inst:pentad": [
+      {"name": "Main", "params": ["cutoff", "reso", "fenvamt", "glide", "aattack", "adecay", "asustain", "arelease"]},
+      {"name": "Filter", "params": ["fattack", "fdecay", "fsustain", "frelease", "mixa", "mixb", "mixnoise", "lforate"]}
+    ],
+    "builtin:inst:consort": [
+      {"name": "Main", "params": ["cutoff", "reso", "fenvamt", "mixdrive", "aattack", "adecay", "asustain", "arelease"]},
+      {"name": "Mixer", "params": ["mix1", "mix2", "mix3", "mix4", "fattack", "fdecay", "fsustain", "frelease"]},
+      {"name": "Effects", "params": ["lforate", "lfocut", "dlytime", "dlyfb", "dlymix", "volume", "glide", "drift"]}
+    ],
+    "builtin:inst:keys": [
+      {"name": "Main", "params": ["hard", "decay", "bright", "dist", "drive", "tremrate", "tremdepth", "volume"]},
+      {"name": "Tone", "params": ["bass", "treble", "phaserrate", "phaserdepth", "chorusmix", "damper", "age", "noise"]}
+    ],
+    "builtin:inst:mosaic": [
+      {"name": "Main", "params": ["cutoff", "resonance", "envamount", "transpose", "attack", "decay", "sustain", "release"]},
+      {"name": "Voice", "params": ["detune", "glide", "volume", "pan", "relvol", "rellen", "velamount", "keytrack"]}
+    ],
+    "builtin:inst:external-midi": [
+      {"name": "External", "params": [null, null, null, null, null, null, null, null]}
+    ],
+    "builtin:inst:twin": [
+      {"name": "Main", "params": ["lo.morph", "padx", "pady", "padz", "lo.macro1", "lo.macro2", "lo.macro3", "lo.macro4"]},
+      {"name": "Macros", "params": ["lo.macro5", "lo.macro6", "lo.macro7", "lo.macro8", "lo.vol", "lo.glide", "arp.gate", "seq.rate"]},
+      {"name": "Lower A", "params": ["lo.a.mmcut", "lo.a.mmres", "lo.a.ldcut", "lo.a.ldres", "lo.a.aenva", "lo.a.aenvd", "lo.a.aenvs", "lo.a.aenvr"]}
+    ],
+    "builtin:fx:eq-8": [
+      {"name": "Bands 1–4", "params": ["1 Freq", "1 Gain", "2 Freq", "2 Gain", "3 Freq", "3 Gain", "4 Freq", "4 Gain"]},
+      {"name": "Bands 5–8", "params": ["5 Freq", "5 Gain", "6 Freq", "6 Gain", "7 Freq", "7 Gain", "8 Freq", "8 Gain"]},
+      {"name": "Q", "params": ["1 Q", "2 Q", "3 Q", "4 Q", "5 Q", "6 Q", "7 Q", "8 Q"]}
+    ],
+    "builtin:fx:compressor": [
+      {"name": "Main", "params": ["Thresh", "Ratio", "Attack", "Release", "Makeup", "Knee", "Mix", "Range"]},
+      {"name": "Sidechain", "params": ["SC HP", "SC LP", "SC Gain", "SC Q", "Hold", "Lookahead"]}
+    ],
+    "builtin:fx:reverb": [
+      {"name": "Main", "params": ["Decay", "Size", "Pre-Delay", "HF Damp", "Low Cut", "High Cut", "Width", "Dry/Wet"]},
+      {"name": "More", "params": ["Diffusion", "Mod Rate", "Mod Depth", "Early Refl", "Dry Level", "Output"]}
+    ],
+    "builtin:fx:delay": [
+      {"name": "Main", "params": ["Time L", "Time R", "Feedback", "Dry/Wet", "Low Cut", "High Cut", "Wow Depth", "Width"]},
+      {"name": "More", "params": ["Div L", "Div R", "Spread", "Wow Rate", "Diffuse", "Dry Level", "Output"]}
+    ],
+    "builtin:fx:utility": [
+      {"name": "Main", "params": ["Gain", "Balance", "Width", "Mono Freq", "Mono Slope", "TP Ceiling"]}
+    ],
+    "builtin:fx:valve": [
+      {"name": "Main", "params": ["Gain", "Bass", "Middle", "Treble", "Presence", "Mix", "Output", "Gate"]},
+      {"name": "Cabinet", "params": ["Mid Freq", "Mic Distance", "Mic Position", "Low Cut", "High Cut"]}
+    ],
+    "builtin:fx:auto-filter": [
+      {"name": "Main", "params": ["Freq", "Res", "Morph", "Drive", "Env Amt", "LFO Amt", "LFO Rate", "Dry/Wet"]},
+      {"name": "Mod", "params": ["Env Attack", "Env Release", "LFO Offset", "Mod Smooth", "Gain"]}
+    ],
+    "builtin:fx:vintage": [
+      {"name": "Main", "params": ["Drive", "Tone", "Wow", "Flutter", "Noise", "Crackle", "Wear", "Mix"]},
+      {"name": "More", "params": ["Wow Rate", "Flutter Rate", "Tone Low", "Tone High", "Stereo Drift", "Output"]}
+    ],
+    "builtin:fx:orbit": [
+      {"name": "Main", "params": ["Rate", "Amount", "Shape", "Phase", "Mix"]}
+    ],
+    "builtin:fx:auto-shift": [
+      {"name": "Main", "params": ["Amount", "Speed", "Shift", "Mix", "Formant", "Fine", "Human", "Formant Shift"]}
+    ],
+    "builtin:fx:beat-repeat": [
+      {"name": "Main", "params": ["Interval", "Offset", "Grid", "Variation", "Chance", "Gate", "Decay", "Mix"]},
+      {"name": "Pitch · Filter", "params": ["Pitch", "Pitch Decay", "Volume", "Filter Freq", "Filter Width"]}
+    ],
+    "builtin:fx:crush": [
+      {"name": "Main", "params": ["Bits", "Rate", "Drive", "Jitter", "Post Filter", "Noise Floor", "Dry/Wet", "Output"]}
+    ],
+    "builtin:fx:dynamic-eq-8": [
+      {"name": "Bands 1–2", "params": ["1 Freq", "1 Gain", "1 Thr", "1 Rng", "2 Freq", "2 Gain", "2 Thr", "2 Rng"]},
+      {"name": "Bands 3–4", "params": ["3 Freq", "3 Gain", "3 Thr", "3 Rng", "4 Freq", "4 Gain", "4 Thr", "4 Rng"]},
+      {"name": "Bands 5–6", "params": ["5 Freq", "5 Gain", "5 Thr", "5 Rng", "6 Freq", "6 Gain", "6 Thr", "6 Rng"]},
+      {"name": "Bands 7–8", "params": ["7 Freq", "7 Gain", "7 Thr", "7 Rng", "8 Freq", "8 Gain", "8 Thr", "8 Rng"]}
+    ],
+    "builtin:fx:ceiling": [
+      {"name": "Main", "params": ["Ceiling", "Gain", "Release", "Lookahead", "SC HP"]}
+    ],
+    "builtin:fx:strata": [
+      {"name": "Main", "params": ["Feedback", "InputGain", "Speed"]}
+    ],
+    "builtin:fx:eq-3": [
+      {"name": "Main", "params": ["Low", "Mid", "High", "Low Freq", "High Freq", "Gain"]}
+    ],
+    "builtin:fx:forge": [
+      {"name": "Main", "params": ["Amount", "Tone", "Bias", "Width", "Wet", "Output", "LFO Drive", "LFO Rate"]},
+      {"name": "Stages", "params": ["S1 Drive", "S2 Drive", "S3 Drive", "S1 Out", "S2 Out", "S3 Out", "Env Tone"]}
+    ],
+    "builtin:fx:level": [
+      {"name": "Main", "params": ["Target", "Trim", "Max Gain", "Ceiling"]}
+    ],
+    "builtin:fx:shutter": [
+      {"name": "Main", "params": ["Threshold", "Return", "Attack", "Hold", "Release", "Floor", "Pattern Depth", "Pattern Rate"]},
+      {"name": "Pattern", "params": ["Pattern Smooth", "Pattern Swing", "Pattern Complexity", "Det HP", "Det LP", "Lookahead"]}
+    ],
+    "builtin:fx:chamber": [
+      {"name": "Main", "params": ["Blend", "Algo Decay", "Algo Size", "Algo Predelay", "Algo Damping", "Shimmer Amount", "Width", "Dry/Wet"]},
+      {"name": "More", "params": ["IR Decay", "IR Size", "Conv Predelay", "Mod Rate", "Mod Depth", "EQ Low Cut", "EQ High Cut", "Duck Amount"]}
+    ],
+    "builtin:fx:prism": [
+      {"name": "Main", "params": ["Amount", "Mix", "Output", "Crossover Low", "Crossover High", "Low Gain", "Mid Gain", "High Gain"]},
+      {"name": "Thresholds", "params": ["Low Above Thresh", "Mid Above Thresh", "High Above Thresh", "Low Above Ratio", "Mid Above Ratio", "High Above Ratio", "Low Below Thresh", "Mid Below Thresh"]}
+    ],
+    "builtin:fx:lens": [
+      {"name": "Display", "params": ["Spectrum Tilt", "Spectrum Smooth", "Scale Top", "Scale Range", "Scope Time/Div", "Scope Volt/Div", "Waterfall Gain", "Waterfall Speed"]}
+    ],
+    "builtin:fx:flanger": [
+      {"name": "Main", "params": ["Rate", "Delay", "Depth", "Feedback", "Mix", "Stereo"]}
+    ],
+    "builtin:fx:phaser": [
+      {"name": "Main", "params": ["Rate", "Center", "Depth", "Feedback", "Mix", "Stereo", "Stages"]}
+    ],
+    "builtin:fx:chorus": [
+      {"name": "Main", "params": ["Rate", "Amount", "Feedback", "Width", "Warmth", "Offset", "HPF", "Mix"]}
+    ],
+    "builtin:fx:vocoder": [
+      {"name": "Main", "params": ["Formant", "Q", "Attack", "Release", "Tilt", "Pitch", "Unvoiced", "Mix"]},
+      {"name": "Bands", "params": ["Bands", "Low", "High", "Mod gain", "Gain"]}
+    ],
+    "builtin:fx:color": [
+      {"name": "Main", "params": ["Amount", "Resonance", "Decay", "Low", "High", "Output", "Mix"]},
+      {"name": "Spectral", "params": ["Pre", "Post", "Morph", "Gate threshold", "Mute low", "Mute high"]}
+    ],
+    "builtin:fx:shifter": [
+      {"name": "Main", "params": ["Mode", "Coarse", "Fine", "Frequency", "Fine Hz", "Wide", "Window", "Dry/Wet"]},
+      {"name": "Delay", "params": ["Delay", "Delay sync", "Time", "Division", "Feedback", "Tone", "Drive", "Gain"]},
+      {"name": "LFO", "params": ["Waveform", "Sync", "Rate", "Beat", "LFO amount", "LFO Hz", "Duty", "Offset"]},
+      {"name": "Stereo", "params": ["Phase", "Spin mode", "Spin", "Width", "MIDI", "Glide", "PB"]},
+      {"name": "Envelope", "params": ["Envelope", "Attack", "Release", "Env amount", "Env Hz"]}
+    ],
+    "builtin:fx:fusion": [
+      {"name": "Main", "params": ["Morph", "X-fade", "Detail", "Gamma", "Formant shift", "Transient amount", "Output", "Dry/wet"]},
+      {"name": "Shape", "params": ["Crest", "Bleed", "Bleed release", "Ring", "Transient length", "Transient sensitivity", "A gain", "AUX gain"]},
+      {"name": "Mix", "params": ["Morph level", "Input A level", "AUX level", "Morph low cut", "Morph high cut", "Input A low cut", "AUX low cut", "Limiter"]}
+    ],
+    "builtin:midi:arp": [
+      {"name": "Main", "params": ["Rate", "Gate", "Octaves", "Swing", "Transpose", "FreeRate"]}
+    ],
+    "builtin:midi:chord": [
+      {"name": "Main", "params": ["Voice 1", "Voice 2", "Voice 3", "Voice 4", "Voice 5", "Voice 6", "Strum", "Spread"]}
+    ],
+    "builtin:midi:scale": [
+      {"name": "Main", "params": ["Root", "Scale", "Transpose", "Range Low", "Range High"]}
+    ],
+    "builtin:midi:length": [
+      {"name": "Main", "params": ["Gate", "Ms", "Percent", "Vel to Len", "Key to Len", "Random"]}
+    ],
+    "builtin:midi:velocity": [
+      {"name": "Main", "params": ["Drive", "Fixed", "Out Low", "Out High", "Random"]}
+    ],
+    "builtin:midi:random": [
+      {"name": "Main", "params": ["Chance", "Note Range", "Vel Amt", "Time Amt", "Oct Amt", "Skip", "Rate", "Dist"]}
+    ],
+    "rack:inst": [
+      {"name": "Macros", "params": ["macro:1", "macro:2", "macro:3", "macro:4", "macro:5", "macro:6", "macro:7", "macro:8"]}
+    ],
+    "rack:audio": [
+      {"name": "Macros", "params": ["macro:1", "macro:2", "macro:3", "macro:4", "macro:5", "macro:6", "macro:7", "macro:8"]}
+    ],
+    "rack:midi": [
+      {"name": "Macros", "params": ["macro:1", "macro:2", "macro:3", "macro:4", "macro:5", "macro:6", "macro:7", "macro:8"]}
+    ]
+  }
+}

@@ -524,6 +524,23 @@ impl HostedEffect for RackPlugin {
 }
 
 impl HostedInstrument for RackPlugin {
+    fn can_continue_from(&self, previous: &dyn HostedInstrument) -> bool {
+        (previous as &dyn std::any::Any)
+            .downcast_ref::<Self>()
+            .is_some_and(|old| self.processor.can_continue_live_from(&old.processor))
+    }
+
+    fn continue_from(&mut self, previous: &mut dyn HostedInstrument) {
+        let old = (previous as &mut dyn std::any::Any)
+            .downcast_mut::<Self>()
+            .expect("validated rack host continuation");
+        HostedProcessor::move_live_from(&mut self.processor, &mut old.processor);
+    }
+
+    fn is_prepared_live(&self) -> bool {
+        self.processor.is_prepared_live()
+    }
+
     fn identifier(&self) -> &str {
         &self.identifier
     }

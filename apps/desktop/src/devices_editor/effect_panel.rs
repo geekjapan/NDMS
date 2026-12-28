@@ -95,6 +95,11 @@ fn renderer(kind: u32) -> Option<fn(&mut Ui, &mut Panel<'_>)> {
     })
 }
 
+pub(super) enum View {
+    Compact(bool),
+    Xl(f32),
+}
+
 pub(super) fn show(
     ui: &mut Ui,
     card: Card<'_>,
@@ -102,7 +107,7 @@ pub(super) fn show(
     params: &[Parameter],
     commands: &mut Vec<Command>,
     live: Option<(f64, &EffectObserver)>,
-    modular_small: Option<bool>,
+    view: Option<View>,
 ) -> Option<Request> {
     let kind = kind(card).and_then(|code| u32::try_from(code).ok())?;
     let draw = renderer(kind)?;
@@ -126,12 +131,19 @@ pub(super) fn show(
         observer: live.map(|(_, observer)| observer),
         lfo: live.and_then(|(_, observer)| observer.lfo_readback()),
     };
+    let modular_small = match view {
+        Some(View::Compact(small)) => Some(small),
+        Some(View::Xl(_)) => Some(false),
+        None => None,
+    };
     let compact = is_compact(card, modular_small);
     ui.push_id(("effect-panel", kind, stamp.generation, card.id), |ui| {
         let response = ui
             .scope(|ui| {
                 if kind == 19 {
                     shutter::show(ui, &mut panel, modular_small);
+                } else if let (7, Some(View::Xl(height))) = (kind, view.as_ref()) {
+                    auto_filter::show_at_height(ui, &mut panel, Some(*height));
                 } else if let Some(draw) = compact::layout(kind).filter(|_| compact) {
                     ui.push_id("compact", |ui| {
                         ui.set_max_width(ui.available_width().min(260.0));

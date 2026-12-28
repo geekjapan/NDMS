@@ -12,8 +12,7 @@ pub(super) fn transport(
     piano_roll: bool,
     actions: &mut Vec<Action>,
 ) {
-    let ime = ime_for_frame(ctx);
-    let Some(prefs) = prefs.filter(|_| !ime && accepts_shortcuts(ctx)) else {
+    let Some(prefs) = prefs.filter(|_| accepts_shortcuts(ctx)) else {
         return;
     };
     ctx.input_mut(|input| {
@@ -84,7 +83,7 @@ fn ime_id(viewport: egui::ViewportId) -> Id {
     Id::new(("ndms.detached-ime", viewport))
 }
 
-fn ime_for_frame(ctx: &Context) -> bool {
+pub(super) fn ime_for_frame(ctx: &Context) -> bool {
     let id = ime_id(ctx.viewport_id());
     let (mut composing, _) = ctx
         .data(|data| data.get_temp::<(bool, bool)>(id))

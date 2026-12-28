@@ -5,6 +5,9 @@
 use super::{HEIGHT, WIDTH};
 use crate::controls::{ControlBinding, ControlDevice, DisplayDevice, DisplayReadback};
 
+mod dedicated;
+use dedicated::Dedicated;
+
 const TOP: usize = 9;
 const BOTTOM: usize = HEIGHT - 2;
 const MID: usize = (TOP + BOTTOM) / 2;
@@ -17,6 +20,13 @@ pub(in crate::controls) enum Picture {
         resonance: f64,
         morph: f64,
         envelope: Option<[f64; 4]>,
+    },
+    VoltFilter {
+        cutoff: f64,
+        resonance: f64,
+        mode: u8,
+        steep: bool,
+        envelope: [f64; 4],
     },
     BandPass {
         low: f64,
@@ -46,6 +56,7 @@ pub(in crate::controls) enum Picture {
         feedback: f64,
     },
     Eq([Option<[f64; 4]>; 8]),
+    Dedicated(Dedicated),
     Notes {
         notes: [Option<f64>; 12],
         length: f64,
@@ -57,6 +68,7 @@ impl Picture {
         kind: DisplayDevice,
         device: &ControlDevice,
         page: usize,
+        authored_pages: usize,
     ) -> Option<Self> {
         let param = |names: &[&str]| {
             names.iter().find_map(|name| {
@@ -74,11 +86,17 @@ impl Picture {
         let raw = |name: &str, fallback| {
             param(&[name]).map_or(fallback, |knob| match knob.binding {
                 ControlBinding::DeviceParameter { min, max, .. } => {
-                    min + (max - min) * knob.normalized
+                    min + (max - min) * knob.normalized.clamp(0.0, 1.0)
                 }
                 ControlBinding::RackMacro { .. } => knob.normalized,
             })
         };
+        if page < authored_pages
+            && let Some(preview) =
+                Dedicated::for_device(kind, page, |name, fallback| n(&[name], fallback), raw)
+        {
+            return Some(Self::Dedicated(preview));
+        }
         let env = || {
             Some([
                 opt(&[
@@ -129,6 +147,7 @@ impl Picture {
                         "a_release",
                         "env1release",
                         "arelease",
+                        "adecay",
                     ],
                     0.25,
                 ),
@@ -168,6 +187,19 @@ impl Picture {
             length,
         };
         Some(match (kind, page) {
+            (DisplayDevice::Audio("eq" | "dynamic-eq"), _) => Self::Eq(std::array::from_fn(|i| {
+                let band = i + 1;
+                if raw(&format!("{band} On"), 0.0) < 0.5 {
+                    return None;
+                }
+                Some([
+                    frequency(raw(&format!("{band} Freq"), 1000.0)),
+                    raw(&format!("{band} Gain"), 0.0),
+                    raw(&format!("{band} Q"), 0.7).clamp(0.025, 40.0),
+                    raw(&format!("{band} Type"), 2.0),
+                ])
+            })),
+            _ if page >= authored_pages => return None,
             (DisplayDevice::Audio("auto-filter"), 0) => filter(
                 n(&["Freq"], 0.55),
                 n(&["Res"], 0.1),
@@ -207,20 +239,68 @@ impl Picture {
                     feedback: n(&["Feedback"], 0.38),
                 }
             }
-            (DisplayDevice::Audio("eq" | "dynamic-eq"), _) => Self::Eq(std::array::from_fn(|i| {
-                let band = i + 1;
-                if raw(&format!("{band} On"), 0.0) < 0.5 {
-                    return None;
+            (DisplayDevice::Audio("amp"), 1) => {
+                let mut bands = [None; 8];
+                bands[0] = Some([
+                    log_frequency(n(&["Low Cut"], 0.0), 20.0, 300.0),
+                    0.0,
+                    0.7,
+                    0.0,
+                ]);
+                bands[1] = Some([
+                    log_frequency(n(&["High Cut"], 1.0), 2000.0, 20_000.0),
+                    0.0,
+                    0.7,
+                    4.0,
+                ]);
+                bands[2] = Some([
+                    log_frequency(n(&["Mid Freq"], 0.5), 200.0, 2000.0),
+                    (n(&["Middle"], 0.5) - 0.5) * 18.0,
+                    0.8,
+                    2.0,
+                ]);
+                bands[3] = Some([
+                    frequency(4000.0),
+                    -n(&["Mic Distance"], 0.0) * 12.0,
+                    0.7,
+                    3.0,
+                ]);
+                Self::Eq(bands)
+            }
+            (DisplayDevice::Audio("eq3"), 0) => {
+                let mut bands = [None; 8];
+                let low = frequency(50.0 * 40_f64.powf(n(&["Low Freq"], 0.44)));
+                let high = frequency(200.0 * 90_f64.powf(n(&["High Freq"], 0.45)));
+                let gain = |name| (n(&[name], 0.8) - 0.8) * 60.0;
+                bands[0] = Some([low, gain("Low"), 0.7, 1.0]);
+                bands[1] = Some([(low + high) * 0.5, gain("Mid"), 0.5, 2.0]);
+                bands[2] = Some([high, gain("High"), 0.7, 3.0]);
+                Self::Eq(bands)
+            }
+            (DisplayDevice::Audio("chamber"), 1) => Self::BandPass {
+                low: log_frequency(n(&["EQ Low Cut"], 0.0), 20.0, 2000.0),
+                high: log_frequency(n(&["EQ High Cut"], 1.0), 1000.0, 20_000.0),
+            },
+            (DisplayDevice::Audio("beat-repeat"), 1) => {
+                let center = n(&["Filter Freq"], 0.5);
+                let half = n(&["Filter Width"], 0.5) * 0.35 + 0.025;
+                Self::BandPass {
+                    low: (center - half).max(0.0),
+                    high: (center + half).min(1.0),
                 }
-                Some([
-                    frequency(raw(&format!("{band} Freq"), 1000.0)),
-                    raw(&format!("{band} Gain"), 0.0),
-                    raw(&format!("{band} Q"), 0.7).clamp(0.025, 40.0),
-                    raw(&format!("{band} Type"), 2.0),
-                ])
-            })),
+            }
+            (DisplayDevice::Audio("vintage"), 1) => Self::Sweep {
+                rate: n(&["Wow Rate"], 0.3),
+                depth: n(&["Wow"], 0.3),
+                shape: 0.0,
+            },
+            (DisplayDevice::Audio("shifter"), 2) => Self::Sweep {
+                rate: n(&["Rate"], 0.5),
+                depth: n(&["LFO amount"], 0.15),
+                shape: 0.0,
+            },
             (DisplayDevice::Audio("auto-filter" | "reverb" | "delay"), 1)
-            | (DisplayDevice::Audio("chorus" | "flanger" | "phaser" | "auto-pan"), 0) => sweep(),
+            | (DisplayDevice::Audio("chorus" | "flanger" | "auto-pan"), 0) => sweep(),
             (DisplayDevice::Instrument(_), 0) => {
                 let cutoff = opt(&[
                     "cutoff",
@@ -232,6 +312,7 @@ impl Picture {
                     "Filter Freq",
                     "Filter 1 Freq",
                     "filter_freq",
+                    "filfreq",
                 ]);
                 if let Some(cutoff) = cutoff {
                     filter(
@@ -244,6 +325,8 @@ impl Picture {
                                 "filterreso",
                                 "Filter Resonance",
                                 "Filter Reso",
+                                "filreso",
+                                "emph",
                             ],
                             0.1,
                         ),
@@ -254,7 +337,49 @@ impl Picture {
                     Self::Envelope(env()?)
                 }
             }
-            (DisplayDevice::Instrument("synth" | "volt" | "bass"), 1) => Self::Sweep {
+            (DisplayDevice::Instrument("twin"), 2) => filter(
+                n(&["lo.a.mmcut"], 1.0),
+                n(&["lo.a.mmres"], 0.0),
+                n(&["lo.a.mmmode"], 0.0),
+                Some([
+                    n(&["lo.a.aenva"], 0.0),
+                    n(&["lo.a.aenvd"], 0.4),
+                    n(&["lo.a.aenvs"], 1.0),
+                    n(&["lo.a.aenvr"], 0.25),
+                ]),
+            ),
+            (DisplayDevice::Instrument("grain"), 1) => Self::Envelope(env()?),
+            (DisplayDevice::Instrument("volt"), 2) => Self::VoltFilter {
+                cutoff: log_frequency(n(&["fil2freq"], 0.7), 20.0, 18_000.0),
+                resonance: n(&["fil2reso"], 0.15),
+                mode: (3.0 * n(&["fil2type"], 0.0)).round() as u8,
+                steep: n(&["fil2slope"], 0.0) >= 0.5,
+                envelope: [
+                    n(&["fattack"], 0.02),
+                    n(&["fdecay"], 0.4),
+                    n(&["fsustain"], 0.25),
+                    n(&["frelease"], 0.3),
+                ],
+            },
+            (DisplayDevice::Instrument("volt"), 3) => sweep(),
+            (DisplayDevice::Instrument("aurora"), 3) => filter(
+                n(&["cutoff"], 0.55),
+                n(&["resonance"], 0.1),
+                n(&["fil1type"], 0.0),
+                None,
+            ),
+            (DisplayDevice::Instrument("keys"), 1) => {
+                let mut bands = [None; 8];
+                bands[0] = Some([frequency(120.0), (n(&["bass"], 0.5) - 0.5) * 24.0, 0.7, 1.0]);
+                bands[1] = Some([
+                    frequency(3000.0),
+                    (n(&["treble"], 0.5) - 0.5) * 24.0,
+                    0.7,
+                    3.0,
+                ]);
+                Self::Eq(bands)
+            }
+            (DisplayDevice::Instrument("synth" | "volt"), 1) => Self::Sweep {
                 rate: 0.25,
                 depth: 1.0,
                 shape: n(&["Wave", "Osc1 Wave", "osc1wave", "Osc Shape"], 0.0),
@@ -277,13 +402,6 @@ impl Picture {
                 }),
                 0.0,
             ),
-            (DisplayDevice::Midi("arpeggiator" | "note-length"), 0) => note(
-                std::array::from_fn(|index| {
-                    (index < raw("Octaves", 1.0).max(1.0) as usize)
-                        .then_some(0.25 + index as f64 / 12.0)
-                }),
-                n(&["Gate", "Percent"], 0.5),
-            ),
             _ => return None,
         })
     }
@@ -293,7 +411,11 @@ impl Picture {
             (self, reading),
             (Self::Transfer { .. }, DisplayReadback::GainReduction(_))
                 | (Self::Tail { .. }, DisplayReadback::ReverbTail(_))
-                | (Self::Notes { .. }, DisplayReadback::MidiNotes { .. })
+                | (
+                    Self::Notes { .. }
+                        | Self::Dedicated(Dedicated::Arp { .. } | Dedicated::Length { .. }),
+                    DisplayReadback::MidiNotes { .. }
+                )
         )
     }
 
@@ -322,6 +444,31 @@ impl Picture {
                 if let Some(envelope) = envelope {
                     adsr(dots, 66, WIDTH - 1, envelope);
                 }
+            }
+            Self::VoltFilter {
+                cutoff,
+                resonance,
+                mode,
+                steep,
+                envelope,
+            } => {
+                adsr(dots, 0, 74, envelope);
+                line(dots, [78, TOP], [78, BOTTOM], 2);
+                curve(dots, 81, WIDTH, 9, |x| {
+                    let ratio = 1000_f64.powf(x - cutoff);
+                    let q = 0.5 + resonance * 11.0;
+                    let real = 1.0 - ratio * ratio;
+                    let imag = ratio / q;
+                    let numerator = match mode {
+                        1 => ratio * ratio,
+                        2 => imag,
+                        3 => real.abs(),
+                        _ => 1.0,
+                    };
+                    let magnitude = numerator / real.hypot(imag);
+                    let db = 20.0 * magnitude.max(1e-5).log10();
+                    (42.0 + if steep && mode != 3 { 2.0 * db } else { db }) / 60.0
+                });
             }
             Self::BandPass { low, high } => curve(dots, 0, WIDTH, 13, |x| {
                 0.15 + 0.7 / ((1.0 + ((low - x) * 28.0).exp()) * (1.0 + ((x - high) * 28.0).exp()))
@@ -414,6 +561,7 @@ impl Picture {
                     0.5 + db / 60.0
                 });
             }
+            Self::Dedicated(ref preview) => preview.draw(dots),
             Self::Notes { notes, length } => {
                 line(dots, [0, BOTTOM], [WIDTH - 1, BOTTOM], 2);
                 for (i, value) in notes
@@ -430,6 +578,10 @@ impl Picture {
             }
         }
     }
+}
+
+fn log_frequency(normalized: f64, low: f64, high: f64) -> f64 {
+    frequency(low * (high / low).powf(normalized))
 }
 
 fn frequency(hz: f64) -> f64 {

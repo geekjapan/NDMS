@@ -62,6 +62,10 @@ impl LiveMidiEvent {
         self.addressed_controller && self.event == event
     }
 
+    pub(crate) fn is_explicit_panic(self, event: MidiEvent) -> bool {
+        !self.replayed && event.kind == MidiEventKind::AllNotesOff && self.event == event
+    }
+
     pub(crate) fn excludes_rack_event(self, chain: usize, event: &MidiEvent) -> bool {
         self.excluded_rack_chains & (1 << chain) != 0
             && self.event.track == event.track
@@ -420,7 +424,7 @@ impl LiveMidi {
         self.engaged
     }
 
-    pub(crate) fn continue_observation_from(&mut self, previous: &mut Self, track: usize) {
+    pub(crate) fn continue_input_observation_from(&mut self, previous: &mut Self, track: usize) {
         self.pressed[track]
             .continue_from(&mut previous.pressed[track], &self.receipts.pressed[track]);
         for (slot, old) in self.receipts.values[track]
@@ -429,6 +433,10 @@ impl LiveMidi {
         {
             slot.store(old.load(Relaxed), Relaxed);
         }
+    }
+
+    pub(crate) fn continue_observation_from(&mut self, previous: &mut Self, track: usize) {
+        self.continue_input_observation_from(previous, track);
         let (Some(next), Some(old)) = (&mut self.instruments, &mut previous.instruments) else {
             return;
         };

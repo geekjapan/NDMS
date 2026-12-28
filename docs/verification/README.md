@@ -27,7 +27,29 @@
 
 [Apple Low Pass の試験](https://github.com/geekjapan/NDMS/blob/a8bc9abe26d16d46befc30ce18a472d9b8946a50/apps/plugin-host/tests/stock_au.rs) で、DMG 内のスキャナーとホストを指定した。スキャン、サンプルレート、状態の保存と復元、パラメーターの適用、無効な状態の拒否、オフライン用の設定を使えない場合の処理が各 6 件成功した。編集窓の試験は実施していない。
 
-**P30.09 は未達。** 両版ともフォント 4 件とスキル資料 142 件が一致した。`dispatch 0.2.0` の告知ファイルが未収録で、残る依存の告知も配布条件の確認が必要。ビルド来歴、対応ソースの提供、公開更新先の証拠が残る。署名・公証、クリーン環境での初回起動、実機での録音と再生、Intel Mac での実行、下限 OS は未確認。DMG は公開していない。
+**この版の P30.09 は未達。** 両版ともフォント 4 件とスキル資料 142 件が一致した。`dispatch 0.2.0` の告知ファイルが未収録で、残る依存の告知も配布条件の確認が必要。ビルド来歴、対応ソースの提供、公開更新先の証拠が残る。署名・公証、クリーン環境での初回起動、実機での録音と再生、Intel Mac での実行、下限 OS は未確認。DMG は公開していない。
+
+## 同じソースから作った DMG と AppImage
+
+[1136b3d](https://github.com/geekjapan/NDMS/commit/1136b3dfed340c8fb800a421dd9f3ec6f880fbbc) のクリーンな Git アーカイブから、Rust 1.95.0 で [5 本の実行ファイルをビルド](https://github.com/geekjapan/NDMS/blob/1136b3dfed340c8fb800a421dd9f3ec6f880fbbc/tools/package/source_build.py)した。4 構成で同梱したソースは 2,434 ファイル。アーカイブの SHA-256 は `0e578b0325f154a52ad80d47da3e6f0157d326a3b2bd0c36a48e034a109931ec` で一致した。
+
+| 配布物 | 目録のファイル | Cargo 依存 | 告知ファイル | 配布物の SHA-256 |
+|---|---:|---:|---:|---|
+| macOS arm64 DMG | 564 | 318 | 554 | `47d500195ededdf5eedeaf8c49ea61323124960a2f7f624fc29b2f096ae73bb0` |
+| macOS x86_64 DMG | 566 | 319 | 556 | `c88df417cbc56c1d45764ed44bc9de8e38900cd24703795537296731f7d2e602` |
+| Linux aarch64 AppImage | 673 | 379 | 660 | `1b4c2f56de9849347d14de6777360b13d8033fb4cd9d1f44aaeaef11a2b23caa` |
+| Linux x86_64 AppImage | 675 | 380 | 662 | `8e36e43cf54e11f4b079ade6d6f64bdfba465a7be31248fdfee97b337027b9c7` |
+
+- Mac は DMG を読み取り専用でマウントした。arm64 は Apple Silicon、x86_64 は Rosetta で CLI とデスクトップの版を確認し、試験後にマウントを解除した。前節の AU の実績は別の版による。
+- Linux はネットワークと音声機器を切り離したコンテナの一般ユーザーで、AppImage を展開実行した。x86_64 の起動にはエミュレーションを使用。両方で Xvfb 上の起動と終了、合成 VST2 と VST3 の編集窓、インパルスの WAV への書き出しを確認した。5 本の実行ファイルが要求した GLIBC シンボルの最高バージョンは 2.35。FUSE による起動と実機録音は未確認。
+- 4 構成とも [v39 の基準曲](../../tests/reference)を 2 回別名保存し、履歴の親を復元した。原本は不変。原本、最新版、復元版をそれぞれ 128、64、512 フレーム単位で 8,192 フレーム書き出し、固定版の PCM と比べた最大絶対差はすべて 0。
+- 最初の Linux 集計では、未解決項目のキーに個別の配布条件名を期待したため、検証用スクリプトの表明が失敗した。保存したレポートで分類と内訳を再照合した。展開したままの `squashfs-root` を対象とした最初の履歴検査ではディレクトリ名の検査で停止した。同じ展開内容を所定の `NDMS.AppDir` に複製して再実施した。
+
+**P30.09 は未達。** [照合ツール](../../tools/package/check_distribution.py)は 4 構成で終了コード 2 を返した。フォント 4 件、スキル資料 142 件、ビルド時に記録した実行ファイル 5 本が一致した。Mac の [dispatch 置換実装](../../crates/dispatch-main/NOTICE)を含め、告知ファイルがない依存は 0 件。各告知の内容、依存を含む対応ソースの提供、公開更新先の確認が残る。Windows のインストーラー 2 構成は未検査。署名・公証や一般公開は行っていない。
+
+### Linux の Nix パッケージ
+
+[Nix の試験記録](https://github.com/geekjapan/NDMS/issues/31#issuecomment-8152022340)も参照。aarch64 は [3507472](https://github.com/geekjapan/NDMS/commit/350747245589ac7988c0117bde2d93e1a8e1a5dc)、x86_64 は Mac 専用試験と録音試験の合成入力の選択が異なる先行ツリーでビルドした。両環境でパッケージと `checks.<system>.project` を実行し、履歴復元と基準音の照合に成功した。Xvfb で起動・終了、WAV 出力、合成 VST2・VST3 の編集窓も確認した。これらは上の AppImage と版が異なる。
 
 ## 工程ごとの到達点
 
@@ -64,7 +86,7 @@
 | [P27](https://github.com/geekjapan/NDMS/issues/28) | [4b405bf](https://github.com/geekjapan/NDMS/commit/4b405bffa2a327d06c688af1371cdc91a8ea41f0) | [ローカル検索](../analysis.md)で 1,910 節を索引化。実モデルによる 2 項目の編集を一度で取り消せた。 | 初回索引作成には約 56 秒。実画面での全操作と実曲での品質評価。 |
 | [P28](https://github.com/geekjapan/NDMS/issues/29) | [f84b227](https://github.com/geekjapan/NDMS/commit/f84b22738a631e441521f60627e86ebae6e5406e) | [Linux](linux.md) arm64 と [Windows](windows.md) x64 用のバイナリで VST2・VST3 の編集、保存、再承認、出力と子プロセス終了を確認。 | Windows 版は Wine 上で実行。Windows 実機、MSVC、各 OS の物理入出力と抜き差しは未確認。 |
 | [P29](https://github.com/geekjapan/NDMS/issues/30) | [a8bc9ab](https://github.com/geekjapan/NDMS/commit/a8bc9abe26d16d46befc30ce18a472d9b8946a50) | Mac arm64 で C と .NET から元版の全 1,264 関数を実行。構造体 53 件が一致し、元の C# 試験 4,618 項目が両版で合格。 | 拡張 9 件があり公開名は完全一致しない。Mac の比較 4 条件は基準内。他の対象での実行と命令数の照合が残る。 |
-| [P30](https://github.com/geekjapan/NDMS/issues/31) | [8e5b224](https://github.com/geekjapan/NDMS/commit/8e5b224dd0ba1263d6a17ba61cfff81eaffc1631)・[c0c06c3](https://github.com/geekjapan/NDMS/commit/c0c06c3d7225fdf2fc5d135fbde5ca1224d48820) | [両 CPU 向けの DMG](#mac-用-dmg-の照合)で、履歴復元と AU の処理を確認。macOS arm64 の試験用配布物で更新と切り戻しを確認。Linux 2 構成で起動、終了、自作 VST の状態復元を確認。 | 告知の不足、6 構成の実機、署名・公証、実際の配布経路での更新。 |
+| [P30](https://github.com/geekjapan/NDMS/issues/31) | [1136b3d](https://github.com/geekjapan/NDMS/commit/1136b3dfed340c8fb800a421dd9f3ec6f880fbbc) | [Mac と Linux の 4 構成](#同じソースから作った-dmg-と-appimage)でソース、実行ファイル、履歴復元と基準音を照合。Mac arm64 の試験用配布物で更新と切り戻しも確認。 | Windows セットアップ 2 構成、6 構成の実機、署名・公証、告知の内容、対応ソース、公開更新経路。 |
 
 ## 編集、保存、復元
 
@@ -346,6 +368,6 @@ P09、P11、P12 は各 90 万ブロックの PCM が一致した。両版で別�
 
 ### 承認済みスクリプト
 
-[fa033b6](https://github.com/geekjapan/NDMS/commit/fa033b61fe4bc630aae433ee31155258c4ade62c) の [JavaScript の登録](../../tools/reference/scripting/inventory.py)を照合した。固定版の静的登録 341 件のうち、読み取り 67 件、変更 153 件、破壊的操作 23 件、補助 2 件の計 245 件で名前と操作区分が一致した。グローバル関数 17 件も名前が一致した。残りの静的登録 96 件と利用者定義ツールの JavaScript からの呼び出しは未対応。`load_mosaic_preset` はローカルで実行する場合に限る。`get_session_selection` はローカルの選択範囲、`find_similar_samples` は明示的に共有したカタログが必要になる。静的な照合だけでは、引数や実行結果の一致は判定できない。
+[JavaScript の登録](../../tools/reference/scripting/inventory.py)を照合した。固定版の静的登録 341 件のうち、読み取り 88 件、変更 166 件、破壊的操作 23 件、補助 2 件の計 279 件で名前と操作区分が一致した。グローバル関数 17 件も名前が一致した。残りの静的登録は 62 件。[利用者定義ツール](../../apps/script-host/tests/user_tools.rs)は実行ごとに許可されたものを JavaScript から呼び出せる。動的な登録は静的な件数に含めていない。`load_mosaic_preset` はローカルで実行する場合に限る。`get_session_selection` はローカルの選択範囲、`find_similar_samples` は明示的に共有したカタログが必要になる。静的な照合だけでは、引数や実行結果の一致は判定できない。
 
 ドラムのチョークとチューニングは固定版と同じ範囲に補正する。Twin は新規トラックの作成、パターン編集、複数クリップへの変換と Undo を実ワーカーで検査した。読み込む既存の Twin は直下の内蔵音源 8 件まで。変換直後のクリップやオートメーションの再取得、保存済みモーションの長さが変わる一部の操作には再実行が必要になる。

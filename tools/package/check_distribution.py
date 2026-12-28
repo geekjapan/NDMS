@@ -13,6 +13,7 @@ import tempfile
 sys.dont_write_bytecode = True
 
 from inventory import collect, collect_notices, release_version, sha256, source
+from native import text
 from package import BUNDLE_ID, MANIFEST, TARGETS, file_inventory, file_names, layout, verify_package
 from update import check_manifest
 from source_build import ARCHIVE, verify_build
@@ -52,9 +53,20 @@ def reconcile(target, stage, manifest_digest, repo):
         cargo = collect(repo, target, reference, font_sources=fonts)
         if cargo != document["cargo_normal_and_build_dependencies"]:
             raise ValueError("Packaged Cargo dependency and notice inventory differs from source checkout")
-        for key, paths in collect_notices(repo, reference).items():
-            if paths != document[key]:
+        # Older schema-1 builds predate the bundled faces. Decide from the verified checkout,
+        # never from keys the manifest could omit.
+        has_fonts = (repo / "apps/desktop/fonts").exists() or bool(text(
+            "git", "ls-tree", "--name-only", checkout["checkout_commit"], "--", "apps/desktop/fonts",
+            cwd=repo,
+        ).strip())
+        bundled = collect_notices(repo, reference, include_desktop_fonts=has_fonts)
+        if not has_fonts and ("bundled_font_notices" in document or "bundled_desktop_fonts" in document):
+            raise ValueError("Unexpected desktop font inventory for this source checkout")
+        for key, expected in bundled.items():
+            if expected != document[key]:
                 raise ValueError(f"Packaged notice inventory differs from source checkout: {key}")
+        for name, digest in bundled.get("bundled_desktop_fonts", {}).items():
+            fonts[name] = (repo / name, digest)
         notices = file_inventory(reference, reference / MANIFEST)
         for name, digest in notices.items():
             path = (resources / name).relative_to(stage).as_posix()

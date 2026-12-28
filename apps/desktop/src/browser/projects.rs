@@ -23,6 +23,11 @@ use serde::{Deserialize, Serialize};
 use super::{BrowserState, Request, library::normalize, results};
 use crate::{files, theme, workspace_ui::time_ruler::time_text};
 
+mod actions;
+mod trash;
+use actions::ProjectRevision;
+pub(crate) use actions::{ProjectAction, ProjectTarget};
+
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -55,14 +60,16 @@ impl Sources {
             .filter(|path| bundle_name(path))
             .cloned()
             .collect();
-        if let Some(root) = &self.folder
-            && let Ok(entries) = immediate_children(root)
-        {
-            paths.extend(
-                entries
-                    .take_while(|_| !cancelled.load(Ordering::Relaxed))
-                    .filter(|path| bundle_name(path)),
-            );
+        if let Some(root) = &self.folder {
+            for directory in [root.clone(), trash::folder(root)] {
+                if let Ok(entries) = immediate_children(&directory) {
+                    paths.extend(
+                        entries
+                            .take_while(|_| !cancelled.load(Ordering::Relaxed))
+                            .filter(|path| bundle_name(path)),
+                    );
+                }
+            }
         }
         paths
     }
@@ -78,7 +85,9 @@ pub(super) struct Projects {
     query: String,
     sources: Sources,
     interactive: bool,
+    show_trash: bool,
     open: Option<PathBuf>,
+    action: Option<ProjectAction>,
     refresh_at: Option<Instant>,
     worker: Option<Job>,
     rows: Arc<Cache>,
@@ -110,6 +119,11 @@ impl BrowserState {
 
     pub(crate) fn take_project_open(&mut self) -> Option<PathBuf> {
         self.projects.open.take()
+    }
+
+    pub(crate) fn project_location_changed(&mut self, path: &Path) {
+        Arc::make_mut(&mut self.projects.rows).remove(path);
+        self.refresh_projects();
     }
 
     pub(crate) fn refresh_projects(&mut self) {
@@ -178,9 +192,13 @@ impl BrowserState {
                 ui.add(egui::Label::new(theme::secondary(&text)).truncate())
                     .on_hover_text(text);
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.preferences.projects_sort, SortOrder::Date, "Date");
                 ui.selectable_value(&mut self.preferences.projects_sort, SortOrder::Name, "Name");
+                let show = self.projects.show_trash;
+                if ui.selectable_label(show, "Project Trash").clicked() {
+                    self.projects.show_trash = !show;
+                }
             });
         });
         self.dirty |= sort != self.preferences.projects_sort;
@@ -204,22 +222,28 @@ impl BrowserState {
         let mut rows: Vec<_> = state
             .rows
             .iter()
-            .filter(|(path, _)| state.sources.contains(path))
+            .filter(|(path, entry)| {
+                let original = entry.trashed.then(|| trash::original_path(path)).flatten();
+                state.sources.contains(original.as_deref().unwrap_or(path))
+                    && entry.trashed == state.show_trash
+            })
             .filter_map(|(path, entry)| {
                 let title = files::title(path);
                 let name = normalize(&title);
                 let detail = entry.detail();
                 (query.is_empty() || name.contains(query) || normalize(&detail).contains(query))
-                    .then_some((name, path, entry.stamp.modified, title, detail))
+                    .then_some((name, path, entry.stamp.modified, title, detail, entry))
             })
             .collect();
-        rows.sort_by(|(a, a_path, a_date, _, _), (b, b_path, b_date, _, _)| {
-            let date = match self.preferences.projects_sort {
-                SortOrder::Date => b_date.cmp(a_date),
-                SortOrder::Name => std::cmp::Ordering::Equal,
-            };
-            date.then_with(|| a.cmp(b)).then_with(|| a_path.cmp(b_path))
-        });
+        rows.sort_by(
+            |(a, a_path, a_date, _, _, _), (b, b_path, b_date, _, _, _)| {
+                let date = match self.preferences.projects_sort {
+                    SortOrder::Date => b_date.cmp(a_date),
+                    SortOrder::Name => std::cmp::Ordering::Equal,
+                };
+                date.then_with(|| a.cmp(b)).then_with(|| a_path.cmp(b_path))
+            },
+        );
 
         results::count(ui, count_rect, rows.len(), "Matching projects");
         let reading = state.worker.is_some();
@@ -241,6 +265,11 @@ impl BrowserState {
                     )
                 } else if !query.is_empty() {
                     results::NO_MATCHES
+                } else if state.show_trash {
+                    (
+                        "Project Trash is empty",
+                        "Projects moved to NDMS Trash can be restored here.",
+                    )
                 } else {
                     (
                         "No projects yet",
@@ -249,11 +278,12 @@ impl BrowserState {
                 };
                 results::empty(ui, viewport.height(), message);
             }
-            for (_, path, _, title, detail) in rows {
+            for (_, path, _, title, detail, entry) in rows {
                 let is_open = path == current;
+                let restorable = state.show_trash;
                 let response = ui
                     .push_id(path, |ui| {
-                        ui.add_enabled_ui(state.interactive && !is_open, |ui| {
+                        ui.add_enabled_ui(state.interactive && !is_open && !restorable, |ui| {
                             ui.horizontal(|ui| {
                                 if is_open {
                                     ui.label(theme::secondary("●").color(theme::AMBER))
@@ -274,8 +304,94 @@ impl BrowserState {
                         detail.clone()
                     });
                 });
-                ui.add(egui::Label::new(theme::secondary(&detail)).truncate())
+                let details = ui
+                    .add(
+                        egui::Label::new(theme::secondary(&detail))
+                            .truncate()
+                            .sense(egui::Sense::click()),
+                    )
                     .on_hover_text(detail);
+                if entry.recovery_issue && ui.small_button("Copy recovery path").clicked() {
+                    ui.ctx().copy_text(path.display().to_string());
+                }
+                if state.interactive
+                    && let Some(revision) = entry.revision
+                {
+                    let show_menu = |ui: &mut Ui| {
+                        let target = || ProjectTarget {
+                            path: path.clone(),
+                            revision,
+                            trashed: entry.trashed,
+                        };
+                        if !restorable
+                            && ui
+                                .add_enabled(!is_open, egui::Button::new("Open"))
+                                .clicked()
+                        {
+                            state.action = Some(ProjectAction::Open(target()));
+                            ui.close();
+                        }
+                        let reveal = format!("Show in {}", crate::file_reveal::manager_name());
+                        if ui.button(reveal).clicked() {
+                            state.action = Some(ProjectAction::Reveal(target()));
+                            ui.close();
+                        }
+                        ui.separator();
+                        let label = if restorable {
+                            "Restore to original location"
+                        } else {
+                            "Move to Trash…"
+                        };
+                        if ui
+                            .add_enabled(
+                                !is_open
+                                    && revision.owned()
+                                    && (restorable && !entry.recovery_issue
+                                        || (!restorable
+                                            && path.parent() == state.sources.folder.as_deref()
+                                            && entry.summary.is_some())),
+                                egui::Button::new(label),
+                            )
+                            .clicked()
+                        {
+                            let action = if restorable {
+                                ProjectAction::Restore(target())
+                            } else {
+                                ProjectAction::Trash(target())
+                            };
+                            state.action = Some(action);
+                            ui.close();
+                        }
+                    };
+                    let row = if is_open || restorable {
+                        let menu_area = ui.interact(
+                            response.rect,
+                            response.id.with("current-project-menu"),
+                            egui::Sense::click(),
+                        );
+                        menu_area.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                true,
+                                "Project actions",
+                            )
+                        });
+                        menu_area.union(details)
+                    } else {
+                        response.union(details)
+                    };
+                    let mut menu = egui::Popup::context_menu(&row)
+                        .id(row.id.with(revision))
+                        .anchor(&row);
+                    if row.has_focus()
+                        && ui.input_mut(|input| {
+                            input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10)
+                        })
+                    {
+                        menu = menu.open_memory(egui::SetOpenCommand::Bool(true));
+                    }
+                    menu.show(show_menu);
+                }
                 if response.clicked() {
                     state.open = Some(path.clone());
                 }
@@ -370,7 +486,7 @@ fn save_cache(path: &Path, cache: &Cache) -> io::Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]
 struct Stamp {
     modified: SystemTime,
     size: u64,
@@ -390,10 +506,19 @@ struct Entry {
     stamp: Stamp,
     summary: Option<Summary>,
     samples: BTreeMap<PathBuf, Option<Stamp>>,
+    #[serde(default)]
+    revision: Option<ProjectRevision>,
+    #[serde(default)]
+    trashed: bool,
+    #[serde(default)]
+    recovery_issue: bool,
 }
 
 impl Entry {
     fn detail(&self) -> String {
+        if self.recovery_issue {
+            return "Working copy needs review. Recover the bundle manually.".into();
+        }
         let mut parts = Vec::new();
         if let Some(date) = ndms_history::format_project_modified_date(self.stamp.modified) {
             parts.push(date);
@@ -432,10 +557,34 @@ fn read_projects(sources: &Sources, previous: &Cache, cancelled: &AtomicBool) ->
         .into_iter()
         .take_while(|_| !cancelled.load(Ordering::Relaxed))
         .filter_map(|path| {
-            let (manifest, bundle) = manifest_file(&path).ok()?;
-            let stamp = Stamp::from_metadata(manifest.metadata().ok()?)?;
+            let original = trash::original_path(&path)
+                .filter(|original| original.parent() == sources.folder.as_deref());
+            let (manifest, bundle) = match manifest_file(&path) {
+                Ok((manifest, bundle)) => (Some(manifest), bundle),
+                Err(_) if original.is_some() => (None, open_directory(&path).ok()?),
+                Err(_) => return None,
+            };
+            let stamp =
+                Stamp::from_metadata(manifest.as_ref().unwrap_or(&bundle).metadata().ok()?)?;
+            let revision = manifest
+                .as_ref()
+                .and_then(|manifest| ProjectRevision::read(&bundle, manifest));
+            let recovery = original
+                .as_ref()
+                .and_then(|_| trash::recovery(&path, &bundle, revision));
+            let trashed = recovery.is_some();
+            if (!trashed && manifest.is_none())
+                || !sources.contains(if trashed { original.as_deref()? } else { &path })
+            {
+                return None;
+            }
+            let recovery_issue = recovery == Some(trash::Recovery::ReviewRequired);
             let cached = previous.get(&path).filter(|entry| {
                 entry.stamp == stamp
+                    && entry.revision == revision
+                    && entry.trashed == trashed
+                    && entry.recovery_issue
+                        == (recovery_issue || trashed && entry.summary.is_none())
                     && entry.samples.iter().all(|(relative, previous)| {
                         let stamp = bundle_file(&bundle, relative)
                             .ok()
@@ -445,11 +594,16 @@ fn read_projects(sources: &Sources, previous: &Cache, cancelled: &AtomicBool) ->
             });
             let entry = cached.cloned().unwrap_or_else(|| {
                 let mut samples = BTreeMap::new();
-                let summary = read_summary(manifest, stamp, &bundle, &mut samples, cancelled);
+                let summary = manifest.and_then(|manifest| {
+                    read_summary(manifest, stamp, &bundle, &mut samples, cancelled)
+                });
                 Entry {
                     stamp,
+                    recovery_issue: recovery_issue || trashed && summary.is_none(),
                     summary,
                     samples,
+                    revision,
+                    trashed,
                 }
             });
             Some((path, entry))
@@ -609,6 +763,12 @@ fn bundle_file(bundle: &File, path: &Path) -> io::Result<File> {
         directory = Some(openat(parent, name, flags | OFlags::DIRECTORY, Mode::empty())?.into());
     }
     Err(io::ErrorKind::InvalidInput.into())
+}
+
+#[cfg(windows)]
+fn open_directory(path: &Path) -> io::Result<File> {
+    let mut handles = ndms_project::windows_files::lock_directory(path, false)?;
+    Ok(handles.pop().expect("opened directory handle"))
 }
 
 #[cfg(windows)]

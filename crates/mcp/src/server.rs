@@ -179,6 +179,9 @@ impl McpServer {
             host.catalog_changed();
         }
         host.user_presets = entries.map(|v| Arc::new(crate::presets::UserPresets::new(v)));
+        if host.user_presets.is_none() {
+            host.set_script_user_preset_edits(None);
+        }
     }
 
     /// Permit MCP clients to propose drafts for local owner review.
@@ -668,6 +671,17 @@ impl McpServer {
             .set_script_plugin_edits(generation);
     }
 
+    /// Separately allow approved local scripts to apply published Browser presets.
+    pub fn share_user_preset_edits_with_scripts(&mut self, generation: Option<u64>) {
+        let generation =
+            generation.filter(|_| self.has_toolset("scripting") && self.has_toolset("library"));
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .set_script_user_preset_edits(generation);
+    }
+
     /// Capture only the views shared for this project and enabled in the server toolsets.
     pub fn script_live_publication(
         &self,
@@ -927,6 +941,17 @@ impl McpServer {
             .update(|gates| std::mem::replace(&mut gates.export, enabled) != enabled);
     }
 
+    /// Also share hosted effect parameter metadata and lane creation with direct local scripts.
+    pub fn share_hosted_automation_with_scripts(&mut self, generation: Option<u64>) {
+        let generation =
+            generation.filter(|_| self.has_toolset("arrangement") && self.has_toolset("scripting"));
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .set_script_hosted_automation(generation);
+    }
+
     /// Publish explicit automation grants, scoped to the delivered owner revision.
     pub fn set_automation_tools(
         &mut self,
@@ -941,10 +966,11 @@ impl McpServer {
                 hosted,
             },
         );
-        let mut catalogs = self.catalogs.lock().expect("MCP catalog lock");
-        if catalogs.host.automation.as_deref() != next.as_ref() {
-            catalogs.host.automation = next.map(Arc::new);
-        }
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .set_automation(next);
     }
 
     /// Share only already-approved plug-in metadata for one project. Catalog indices are retired

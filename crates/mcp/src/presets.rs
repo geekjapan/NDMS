@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use crate::tools;
 
 const UNKNOWN: &str = "Unknown factory preset.";
+const UNKNOWN_USER: &str = "Unknown approved preset reference.";
 pub const USER_PRESET_LIMIT: usize = 512;
 
 pub(crate) fn factory_listing() -> Value {
@@ -146,7 +147,7 @@ impl UserPresets {
                 .iter()
                 .enumerate()
                 .map(|(index, preset)| json!({
-                    "path": format!("preset-{}-{index}", self.generation),
+                    "path": self.reference(index),
                     "displayName": preset.display_name,
                     "type": match preset.patch.kind {
                         DeviceKind::Instrument => "builtin-instrument",
@@ -158,23 +159,33 @@ impl UserPresets {
         )
     }
 
+    fn reference(&self, index: usize) -> String {
+        format!("preset-{}-{index}", self.generation)
+    }
+
+    pub(crate) fn script_patches(&self) -> std::collections::BTreeMap<String, PresetPatch> {
+        self.entries
+            .iter()
+            .enumerate()
+            .map(|(index, preset)| (self.reference(index), preset.patch.clone()))
+            .collect()
+    }
+
+    pub(crate) fn patch(&self, path: &str) -> Option<&PresetPatch> {
+        let (_, index) = path.strip_prefix("preset-")?.split_once('-')?;
+        let index = index.parse::<usize>().ok()?;
+        let preset = self.entries.get(index)?;
+        (path == self.reference(index)).then_some(&preset.patch)
+    }
+
     pub fn apply(&self, args: &Value, session: &mut ProjectSession, stamp: Stamp) -> Value {
-        let Some(index) = args["path"]
-            .as_str()
-            .and_then(|path| path.strip_prefix("preset-"))
-            .and_then(|path| path.split_once('-'))
-            .filter(|(generation, _)| generation.parse::<u64>().ok() == Some(self.generation))
-            .and_then(|(_, index)| index.parse::<usize>().ok())
-        else {
-            return json!("Unknown approved preset reference.");
+        let Some(patch) = args["path"].as_str().and_then(|path| self.patch(path)) else {
+            return json!(UNKNOWN_USER);
         };
-        let Some(preset) = self.entries.get(index) else {
-            return json!("Unknown approved preset reference.");
-        };
-        let Some(target) = append_target(preset.patch.kind, args) else {
+        let Some(target) = append_target(patch.kind, args) else {
             return json!("Select a track first.");
         };
-        apply(session, stamp, target, preset.patch.clone(), None)
+        apply(session, stamp, target, patch.clone(), None)
     }
 }
 

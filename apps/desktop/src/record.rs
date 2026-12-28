@@ -433,6 +433,15 @@ impl Desktop {
     pub(crate) fn recording_action(&mut self, action: RecordingAction, ctx: &Context) {
         let action = match action {
             RecordingAction::Toggle => {
+                if self.tempo_recording.transport_armed {
+                    self.finish_transport_automation(ctx);
+                    return;
+                }
+                if !self.recording.busy() && self.transport_automation_only() {
+                    self.tempo_recording.transport_armed = true;
+                    ctx.request_repaint();
+                    return;
+                }
                 self.recording.reveal();
                 match self.recording.phase {
                     _ if !self.recording.joined_slots.is_empty() => RecordingAction::Stop,
@@ -558,6 +567,21 @@ impl Desktop {
         self.settings.set_midi_inventory(midi);
     }
 
+    fn transport_automation_only(&mut self) -> bool {
+        let Some(workspace) = &self.workspace else {
+            return false;
+        };
+        !(self.recording.settings.session_slots
+            || crate::song::array(&workspace.session.document().manifest()["tracks"])
+                .iter()
+                .any(|track| track["armed"] == true)
+            || self.playback.playing
+                && self
+                    .playback
+                    .slot_start_clock(&workspace.session)
+                    .is_some_and(|clock| clock.session_slots_active))
+    }
+
     fn authorize_recording(&mut self, ctx: &Context, intent: Intent) -> Result<(), String> {
         if self.playback.connecting_output() {
             return Err("Wait for the audio output connection before recording.".into());
@@ -600,9 +624,12 @@ impl Desktop {
             }
         };
         if !hardware {
-            return self.start_intent(stamp, intent);
+            self.start_intent(stamp, intent)?;
+            self.tempo_recording.transport_armed = false;
+            return Ok(());
         }
         let receive = self.request_recording_permission(ctx)?;
+        self.tempo_recording.transport_armed = false;
         self.recording.phase = Phase::Authorizing(receive, stamp, intent);
         Ok(())
     }

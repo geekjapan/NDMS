@@ -3,6 +3,7 @@
 #[cfg(all(windows, target_pointer_width = "64"))]
 mod asio;
 mod automation;
+mod custom_replacement;
 pub(crate) mod cv_monitors;
 mod device_actions;
 mod dsp_monitor;
@@ -54,7 +55,7 @@ use eframe::egui::{self, Context, RichText, Ui};
 ))]
 use ndms_engine::{
     HostedContinuation, HostedNode, HostedOfflineRenderer, PreparedHostedInsert,
-    PreparedOfflineHostedInsert, PreparedOfflineRackEffect,
+    PreparedOfflineHostedInsert, PreparedOfflineRackEffect, PreparedOfflineRackInstrument,
 };
 use ndms_engine::{
     HybridCounters, HybridObserver, MixerLevel, MixerMeterReader, Renderer, StereoMaster,
@@ -111,7 +112,7 @@ struct PreparedGraph {
 
 struct GraphBindings {
     target: GraphStamp,
-    custom_audio_approval: bool,
+    change: GraphChange,
     duration: u64,
     workers: Vec<HostedWorker>,
     disk_observer: Option<StreamingObserver>,
@@ -171,6 +172,7 @@ pub(crate) enum GraphChange {
     PreserveRender,
     Routing,
     CustomAudioApproval,
+    CustomReplacement,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -206,7 +208,7 @@ struct HostedBinding {
     owner: HostedOwner,
     id: PluginId,
     state: Option<String>,
-    rack: Option<ndms_session::RackEffectPosition>,
+    rack: Option<ndms_session::RackHostedPosition>,
     #[cfg(any(
         unix,
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
@@ -796,6 +798,8 @@ pub struct Playback {
     selecting_mapped_output: bool,
     hosted_permissions: Vec<Consent>,
     custom_permissions: custom_devices::Approvals,
+    custom_replacement: Option<custom_devices::ApprovedReplacement>,
+    custom_replacement_notice: Option<Result<custom_devices::Notice, String>>,
     custom_audio_attach: Vec<Arc<ndms_engine::custom::CustomTelemetry>>,
     edit_after_custom_audio_attach: Option<GraphChange>,
     custom_audio_attach_error: Option<String>,
@@ -865,16 +869,31 @@ impl HostedPlan {
                 binding.track == Some(track)
                     && binding.slot == Some(rack)
                     && binding.id == plugin
-                    && binding
-                        .rack
-                        .as_ref()
-                        .is_some_and(|leaf| leaf.chain == chain && leaf.slot == slot)
+                    && binding.rack.as_ref().is_some_and(|leaf| {
+                        leaf.address.drum.is_none()
+                            && leaf.address.chain == chain
+                            && leaf.address.slot == Some(slot)
+                    })
             })
         })?;
         if self.custom.has_unapproved_track_device(track, row) {
             return Err("Approve active Custom DSP before freezing this track.");
         }
         Ok(())
+    }
+
+    pub(crate) fn includes_export_rack_hosts(&self, hosts: &[crate::song::ExportRackHost]) -> bool {
+        hosts.iter().all(|required| {
+            self.inserts.iter().any(|binding| {
+                binding.track == Some(required.track)
+                    && binding.slot.is_none()
+                    && binding.id == required.plugin
+                    && binding
+                        .rack
+                        .as_ref()
+                        .is_some_and(|leaf| leaf.address == required.address)
+            })
+        })
     }
 
     pub fn is_active(&self) -> bool {
@@ -947,13 +966,12 @@ impl HostedPlan {
     ) -> Result<PreparedGraph, String> {
         let document = &self.custom.prepare_document(document)?;
         if !self.is_active() {
-            return Renderer::prepare_with_sources(
+            return Renderer::prepare_with_loading_hosted_sources(
                 document,
                 rate,
-                [],
+                Vec::new(),
                 self.custom.programs(),
                 self.policy,
-                &BTreeMap::new(),
             )
             .map(|renderer| PreparedGraph {
                 renderer,
@@ -1022,13 +1040,28 @@ impl HostedPlan {
             let control = Arc::new(Mutex::new(control));
             let node = binding.track.map_or(HostedNode::Master, HostedNode::Track);
             let insert = match (binding.rack_address(), binding.slot) {
-                (Some(address), slot) => PreparedHostedInsert::new_rack_effect(
-                    node,
-                    slot,
-                    address,
-                    effect,
-                    control.clone(),
-                ),
+                (Some(address), rack_slot) => match address.slot {
+                    Some(slot) => PreparedHostedInsert::new_rack_effect(
+                        node,
+                        rack_slot,
+                        ndms_racks::HostedEffectAddress {
+                            drum: address.drum,
+                            chain: address.chain,
+                            slot,
+                        },
+                        effect,
+                        control.clone(),
+                    ),
+                    None => PreparedHostedInsert::new_rack_instrument(
+                        binding.track.expect("rack instrument belongs to a track"),
+                        ndms_racks::HostedInstrumentAddress {
+                            drum: address.drum,
+                            chain: address.chain,
+                        },
+                        effect,
+                        control.clone(),
+                    ),
+                },
                 (None, Some(slot)) => {
                     PreparedHostedInsert::new(node, slot, effect, control.clone())
                 }
@@ -1047,7 +1080,7 @@ impl HostedPlan {
             });
             inserts.push(insert);
         }
-        Renderer::prepare_with_hosted_sources(
+        Renderer::prepare_with_loading_hosted_sources(
             document,
             rate,
             inserts,
@@ -1103,6 +1136,7 @@ impl HostedPlan {
         let worker = installed_worker("ndms-plugin-host").map_err(make_error)?;
         let mut inserts = Vec::with_capacity(self.inserts.len());
         let mut rack_effects = Vec::new();
+        let mut rack_instruments = Vec::new();
         for binding in &self.inserts {
             if cancelled.load(Ordering::Acquire) {
                 return Err(ndms_export::ExportError::Cancelled);
@@ -1119,15 +1153,32 @@ impl HostedPlan {
                     .map_err(|error| make_error(error.to_string()))?;
             }
             if let Some(address) = binding.rack_address() {
-                rack_effects.push(
-                    PreparedOfflineRackEffect::new(
-                        binding.track.map_or(HostedNode::Master, HostedNode::Track),
-                        binding.slot,
-                        address,
-                        host,
-                    )
-                    .map_err(|error| make_error(error.to_string()))?,
-                );
+                match address.slot {
+                    Some(slot) => rack_effects.push(
+                        PreparedOfflineRackEffect::new(
+                            binding.track.map_or(HostedNode::Master, HostedNode::Track),
+                            binding.slot,
+                            ndms_racks::HostedEffectAddress {
+                                drum: address.drum,
+                                chain: address.chain,
+                                slot,
+                            },
+                            host,
+                        )
+                        .map_err(|error| make_error(error.to_string()))?,
+                    ),
+                    None => rack_instruments.push(
+                        PreparedOfflineRackInstrument::new(
+                            binding.track.expect("rack instrument belongs to a track"),
+                            ndms_racks::HostedInstrumentAddress {
+                                drum: address.drum,
+                                chain: address.chain,
+                            },
+                            host,
+                        )
+                        .map_err(|error| make_error(error.to_string()))?,
+                    ),
+                }
                 continue;
             }
             let insert = match binding.slot {
@@ -1144,11 +1195,12 @@ impl HostedPlan {
             inserts.push(insert.map_err(|error| make_error(error.to_string()))?);
         }
         let document = self.custom.prepare_document(document).map_err(make_error)?;
-        HostedOfflineRenderer::prepare_with_rack_effects(
+        HostedOfflineRenderer::prepare_with_rack_plugins(
             &document,
             rate,
             inserts,
             rack_effects,
+            rack_instruments,
             &self.custom.programs().for_offline(),
             self.policy,
         )
@@ -1280,7 +1332,7 @@ enum HostedTarget<'a> {
         slot: Option<usize>,
         effect: &'a serde_json::Value,
     },
-    Rack(ndms_session::RackEffectPosition),
+    Rack(ndms_session::RackHostedPosition),
 }
 
 fn resolve_consent<'a>(session: &'a ProjectSession, consent: &Consent) -> Option<HostedTarget<'a>> {
@@ -1309,7 +1361,7 @@ fn resolve_consent<'a>(session: &'a ProjectSession, consent: &Consent) -> Option
             rack,
             device,
         } => session
-            .hosted_rack_effect(track, rack, device, consent.id)
+            .hosted_rack_child(track, rack, device, consent.id)
             .map(HostedTarget::Rack),
     }
 }
@@ -1608,7 +1660,7 @@ impl Playback {
                         if leaf.bypassed {
                             return None;
                         }
-                        (Some(leaf.track), Some(leaf.rack_slot), None, Some(leaf))
+                        (Some(leaf.track), leaf.rack_slot, None, Some(leaf))
                     }
                     HostedTarget::Insert {
                         track,
@@ -1755,6 +1807,21 @@ impl Playback {
         let document = Playback::live_recording_document(session)?;
         let master = StereoMaster::with_gate(self.stereo_gate.clone());
         let prepared = negotiation.and_then(|negotiation| {
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            let mut renderer = Renderer::prepare_with_loading_hosted_sources(
+                document.as_ref(),
+                negotiation.config().sample_rate,
+                Vec::new(),
+                &Default::default(),
+                plan.policy,
+            )?;
+            #[cfg(not(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            )))]
             let mut renderer =
                 Renderer::prepare(document.as_ref(), negotiation.config().sample_rate)?;
             renderer.silence_master_monitor_inputs(Self::master_monitor_inputs(session));
@@ -1861,6 +1928,13 @@ impl Playback {
         route: OutputRoute,
         start_at: Option<f64>,
     ) -> Result<(), String> {
+        if self
+            .cancel_custom_replacement("The audio output changed before the device could switch.")
+        {
+            let selecting_mapped_output = self.selecting_mapped_output;
+            self.custom_permissions_changed(Some(session));
+            self.selecting_mapped_output = selecting_mapped_output;
+        }
         let config = negotiation.config();
         let previous = if self
             .snapshot
@@ -1963,6 +2037,7 @@ impl Playback {
         {
             self.midi_input = Default::default();
         }
+        self.cancel_custom_replacement("The audio output changed before the device could switch.");
         self.hosted_install = None;
         self.custom_audio_attach.clear();
         self.edit_after_custom_audio_attach = None;
@@ -2219,6 +2294,7 @@ impl Playback {
         self.mapped_output = None;
         self.selecting_mapped_output = false;
         self.external_midi.playing(false);
+        self.cancel_custom_replacement("The audio output changed before the device could switch.");
         self.output = None;
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         {
@@ -2340,8 +2416,17 @@ impl Playback {
         session: &ProjectSession,
         mut change: GraphChange,
     ) -> bool {
+        if self.cancel_custom_replacement("The project changed before the device could switch.") {
+            self.custom_permissions_changed(Some(session));
+        }
         self.cancel_mapped_session();
         self.custom_permissions.refresh(session);
+        if change == GraphChange::CustomReplacement {
+            if self.graph_target == Some(stamp(session)) {
+                return true;
+            }
+            change = GraphChange::Replace;
+        }
         if matches!(
             change,
             GraphChange::Presentation | GraphChange::PreserveRender
@@ -2370,7 +2455,7 @@ impl Playback {
         }
         if !self.connecting_output()
             && let Some((receipt, bindings)) = &self.hosted_install
-            && bindings.custom_audio_approval
+            && bindings.change == GraphChange::CustomAudioApproval
         {
             if receipt.withdraw() {
                 self.hosted_install = None;
@@ -2580,7 +2665,8 @@ impl Playback {
     ) {
         // An invalidated stream may never deliver another callback. Its replacement cannot wait.
         if !self.connecting_output()
-            && let Some((receipt, _)) = &self.hosted_install
+            && let Some((receipt, bindings)) = &self.hosted_install
+            && bindings.change != GraphChange::CustomReplacement
         {
             let Some(outcome) = receipt.outcome() else {
                 ctx.request_repaint_after(Duration::from_millis(10));
@@ -2589,7 +2675,7 @@ impl Playback {
             let (_, bindings) = self.hosted_install.take().expect("checked pending attach");
             match outcome {
                 ndms_realtime::HostedAttachOutcome::Applied => {
-                    if bindings.custom_audio_approval {
+                    if bindings.change == GraphChange::CustomAudioApproval {
                         self.custom_permissions
                             .finish_live_audio(&self.custom_audio_attach);
                         self.custom_audio_attach.clear();
@@ -2601,7 +2687,7 @@ impl Playback {
                 }
                 ndms_realtime::HostedAttachOutcome::Rejected
                 | ndms_realtime::HostedAttachOutcome::Closed => {
-                    if bindings.custom_audio_approval {
+                    if bindings.change == GraphChange::CustomAudioApproval {
                         self.custom_audio_attach.clear();
                         if self.pending.is_none() && self.edit_after_custom_audio_attach.is_none() {
                             self.custom_attach_failed(
@@ -2764,7 +2850,7 @@ impl Playback {
                     }
                     let bindings = GraphBindings {
                         target,
-                        custom_audio_approval,
+                        change,
                         duration,
                         workers,
                         disk_observer,
@@ -2792,8 +2878,8 @@ impl Playback {
                             | GraphChange::PreserveRender => {
                                 control.publish_routing_edit(target, renderer)
                             }
-                            GraphChange::CustomAudioApproval => {
-                                unreachable!("custom audio approval requires an attach request")
+                            GraphChange::CustomAudioApproval | GraphChange::CustomReplacement => {
+                                unreachable!("custom audio changes require an attach request")
                             }
                             GraphChange::SessionGates => {
                                 control.publish_session_gates(target, renderer)
@@ -2954,18 +3040,21 @@ impl Playback {
         }
         let hold_hosted_attach =
             recording.transport || recording.strata || self.arrangement_bus_recording;
+        self.poll_custom_replacement(ctx, session, hold_hosted_attach);
         self.poll_graph(ctx, session, tempo, hold_hosted_attach);
         if self.hosted_install.is_none()
             && let Some(change) = self.edit_after_custom_audio_attach.take()
         {
             self.update_graph_for_change(ctx, session, change);
         }
-        self.poll_custom_audio_approval(ctx, session, hold_hosted_attach);
-        #[cfg(any(
-            unix,
-            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-        ))]
-        self.poll_hosted_loads(ctx, session, hold_hosted_attach);
+        if self.custom_replacement.is_none() {
+            self.poll_custom_audio_approval(ctx, session, hold_hosted_attach);
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            self.poll_hosted_loads(ctx, session, hold_hosted_attach);
+        }
         self.slot_recording_started_transport &= recording.transport;
 
         let Some(output) = &mut self.output else {
@@ -3340,6 +3429,10 @@ impl Playback {
         if !self.hosted_loads.is_empty() {
             return false;
         }
+        self.installed_hosted_workers_ready(session)
+    }
+
+    fn installed_hosted_workers_ready(&self, session: &ProjectSession) -> bool {
         !self.hosted_workers.is_empty()
             && self.studio_ready(session)
             && self.snapshot.is_some_and(|snapshot| {
@@ -3642,9 +3735,8 @@ impl Playback {
                 ui.label(RichText::new(reason).color(WARNING));
             }
         }
-        let frames = |value: Option<u32>| {
-            value.map_or("Unknown".to_owned(), |frames| format!("{frames} frames"))
-        };
+        let buffer = status.callback_frames.or(cfg.buffer_frames);
+        let latency = status.latency_frames.or(cfg.latency_frames);
         if let Some(observer) = &self.disk_observer {
             let stats = observer.stats();
             ui.label(format!(
@@ -3688,14 +3780,8 @@ impl Playback {
                             cfg.pair.right + 1
                         ),
                     ),
-                    (
-                        "Buffer",
-                        frames(status.callback_frames.or(cfg.buffer_frames)),
-                    ),
-                    (
-                        "Reported latency",
-                        frames(status.latency_frames.or(cfg.latency_frames)),
-                    ),
+                    ("Buffer", frame_duration(buffer, cfg.sample_rate)),
+                    ("Reported latency", frame_duration(latency, cfg.sample_rate)),
                     ("Format", cfg.sample_format.clone()),
                     (
                         "Callbacks / errors",
@@ -3704,6 +3790,14 @@ impl Playback {
                 ] {
                     ui.label(secondary(label));
                     ui.label(digits(value, 11.0));
+                    ui.end_row();
+                }
+                if let Some(input) = self.asio_input()
+                    && let Some(total) =
+                        round_trip_frames(input.config.latency_frames, latency, buffer)
+                {
+                    ui.label(secondary("ASIO round trip"));
+                    ui.label(digits(frame_duration(Some(total), cfg.sample_rate), 11.0));
                     ui.end_row();
                 }
             });
@@ -3747,8 +3841,31 @@ fn prepare_graph(
     previous: Vec<HostedWorker>,
     destination: GraphDestination,
 ) -> Result<GraphRequest, String> {
+    prepare_graph_document(
+        ctx,
+        (
+            session,
+            Playback::live_recording_document(session)?.into_owned(),
+        ),
+        plan,
+        rate,
+        callback_frames,
+        previous,
+        destination,
+    )
+}
+
+fn prepare_graph_document(
+    ctx: &Context,
+    (session, document): (&ProjectSession, ProjectDocument),
+    plan: impl Into<LiveHostedPlan>,
+    rate: u32,
+    callback_frames: Option<u32>,
+    previous: Vec<HostedWorker>,
+    destination: GraphDestination,
+) -> Result<GraphRequest, String> {
     let plan = plan.into();
-    let document = plan.project(Playback::live_recording_document(session)?.into_owned())?;
+    let document = plan.project(document)?;
     let silent_inputs = Playback::master_monitor_inputs(session);
     let hardware_routes = Playback::hardware_monitor_routes(session);
     let target = stamp(session);
@@ -3968,6 +4085,36 @@ fn stamp(session: &ProjectSession) -> GraphStamp {
         generation: stamp.generation,
         revision: stamp.revision,
     }
+}
+
+fn round_trip_frames(input: Option<u32>, output: Option<u32>, buffer: Option<u32>) -> Option<u32> {
+    input
+        .filter(|&n| n > 0)?
+        .checked_add(output.filter(|&n| n > 0).or(buffer).filter(|&n| n > 0)?)
+}
+
+fn frame_duration(frames: Option<u32>, rate: u32) -> String {
+    match frames {
+        None => "Unknown".into(),
+        Some(n) if rate == 0 => format!("{n} frames"),
+        Some(n) => format!("{n} frames · {:.1} ms", frame_ms(n, rate)),
+    }
+}
+
+fn frame_ms(frames: u32, rate: u32) -> f64 {
+    f64::from(frames) * 1000.0 / f64::from(rate)
+}
+
+#[test]
+fn f1984_audio_settings_use_negotiated_rate_and_asio_latencies() {
+    assert_eq!(frame_duration(Some(128), 48_000), "128 frames · 2.7 ms");
+    assert_eq!(frame_duration(Some(128), 44_100), "128 frames · 2.9 ms");
+    assert_eq!(frame_duration(None, 48_000), "Unknown");
+    assert_eq!(frame_duration(Some(128), 0), "128 frames");
+    assert_eq!(round_trip_frames(Some(32), Some(64), Some(128)), Some(96));
+    assert_eq!(round_trip_frames(Some(32), Some(0), Some(128)), Some(160));
+    assert_eq!(round_trip_frames(Some(0), Some(64), Some(128)), None);
+    assert_eq!(round_trip_frames(Some(32), None, None), None);
 }
 
 fn sample_rate(rate: u32) -> String {
@@ -5093,8 +5240,13 @@ mod hosted_tests {
             for (sample, dry) in wet.frames[512].iter().zip(reference.frames[512]) {
                 assert!((sample - dry * 0.25).abs() < 1.0e-6);
             }
-            let mut graph =
-                plan.prepare_live(session.document(), 48_000, Some(128), Vec::new(), &cancel)?;
+            let mut graph = plan.clone().prepare_live(
+                session.document(),
+                48_000,
+                Some(128),
+                Vec::new(),
+                &cancel,
+            )?;
             assert_eq!(graph.renderer.hosted_telemetry().inserts, 1);
             assert_eq!(
                 graph.renderer.hosted_telemetry().minimum_pipeline_frames,
@@ -5108,6 +5260,50 @@ mod hosted_tests {
             for (sample, dry) in output[32].iter().zip(reference.frames[512]) {
                 assert!((sample - dry * 0.25).abs() < 1.0e-6);
             }
+
+            drop(graph);
+            let output = Output::negotiate_silent();
+            let config = output.config();
+            let graph = plan.prepare_live(
+                session.document(),
+                config.sample_rate,
+                config.buffer_frames,
+                Vec::new(),
+                &cancel,
+            )?;
+            let target = stamp(&session);
+            playback.hosted_workers = graph.workers;
+            playback.graph_target = Some(target);
+            playback.output = Some(output.open_prepared(graph.renderer, target)?);
+            let until = Instant::now() + Duration::from_secs(3);
+            while !playback.studio_ready(&session) {
+                assert!(Instant::now() < until);
+                playback.snapshot = Some(playback.output.as_mut().unwrap().control().snapshot());
+                std::thread::yield_now();
+            }
+            assert_eq!(playback.mcp_hosted_automation(&session).len(), 1);
+            playback
+                .snapshot
+                .as_mut()
+                .unwrap()
+                .hosted_callback_exceeds_pipeline = true;
+            assert!(playback.mcp_hosted_automation(&session).is_empty());
+            playback
+                .snapshot
+                .as_mut()
+                .unwrap()
+                .hosted_callback_exceeds_pipeline = false;
+            playback.snapshot.as_mut().unwrap().hosted_insert_count += 1;
+            assert!(playback.mcp_hosted_automation(&session).is_empty());
+            playback.snapshot.as_mut().unwrap().hosted_insert_count -= 1;
+            hosted_loading::tests::fail_sibling_load(&mut playback);
+            assert!(!playback.hosted_graph_ready(&session));
+            assert_eq!(playback.mcp_hosted_automation(&session).len(), 1);
+            session.apply(
+                session.stamp(),
+                &[Command::SetMasterVolume { volume: 0.77 }],
+            )?;
+            assert!(playback.mcp_hosted_automation(&session).is_empty());
 
             let reopened = ProjectSession::new(session.document().clone());
             assert!(!playback.hosted_plan(&reopened)?.is_active());

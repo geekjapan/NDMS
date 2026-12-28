@@ -107,7 +107,7 @@ impl<'a> RackEditor<'a> {
         &mut self,
         ui: &mut Ui,
         chain: usize,
-        slot: usize,
+        slot: Option<usize>,
         plugin: ndms_plugins::PluginId,
         bypassed: bool,
     ) {
@@ -118,9 +118,7 @@ impl<'a> RackEditor<'a> {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         ))]
-        if let Some(hosted) = self.hosted.as_deref_mut()
-            && let Ok(rack_slot) = usize::try_from(self.host)
-        {
+        if let Some(hosted) = self.hosted.as_deref_mut() {
             hosted.show_rack_effect(
                 ui,
                 self.session,
@@ -128,9 +126,12 @@ impl<'a> RackEditor<'a> {
                     stamp: self.stamp,
                     track: self.track,
                     rack: self.rack,
-                    rack_slot,
-                    chain,
-                    slot,
+                    rack_slot: usize::try_from(self.host).ok(),
+                    address: ndms_session::RackHostedAddress {
+                        drum: self.outer_chain,
+                        chain,
+                        slot,
+                    },
                     plugin,
                     enabled: false,
                 },
@@ -233,7 +234,7 @@ impl<'a> RackEditor<'a> {
                     any(target_arch = "x86_64", target_arch = "aarch64")
                 )
             ))]
-            hosted: None,
+            hosted: self.hosted.as_deref_mut(),
             plugins: &[],
             plugin_visibility: self.plugin_visibility,
             stamp: self.stamp,

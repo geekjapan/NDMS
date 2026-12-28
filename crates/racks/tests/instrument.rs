@@ -318,3 +318,215 @@ fn children_move_and_copy_with_independent_macro_slots() {
     assert!(rack.duplicate_child(0, true, 4, 0).is_err());
     assert_eq!(rack, before);
 }
+
+#[test]
+fn f1669_hosted_drum_attachment_does_not_allocate_or_replay_released_notes() {
+    use ndms_racks::{HostedInstrument, HostedInstrumentAddress, RackHosts};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    };
+
+    struct PadWorker(Arc<AtomicU32>);
+    impl HostedInstrument for PadWorker {
+        fn identifier(&self) -> &str {
+            "vst2:0000002a"
+        }
+        fn process(
+            &mut self,
+            frames: &mut [[f32; 2]],
+            events: &[MidiEvent],
+            _: ProcessContext<'_>,
+        ) {
+            for event in events {
+                if let MidiEventKind::NoteOn {
+                    note_id, pitch: 64, ..
+                } = event.kind
+                {
+                    self.0.fetch_or(1 << note_id, Ordering::Relaxed);
+                    frames.fill([0.25; 2]);
+                }
+            }
+        }
+        fn latency_frames(&self) -> usize {
+            0
+        }
+        fn reset(&mut self) {}
+        fn is_prepared_live(&self) -> bool {
+            true
+        }
+    }
+
+    let mut drum = RackState::empty(RackKind::Drum);
+    drum.chains.push(Chain {
+        instrument: Child {
+            plugin_id: "vst2:0000002a".into(),
+            ..Child::default()
+        },
+        trigger: 61,
+        tune: 3,
+        ..Chain::default()
+    });
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.chains.push(Chain {
+        instrument: Child {
+            kind: 4,
+            payload: Payload::Rack(Box::new(drum)),
+            ..Child::default()
+        },
+        ..Chain::default()
+    });
+    let project = ProjectDocument::new();
+    let tempo = TempoMap::constant(120.0).unwrap();
+    let prepare = |hosts| {
+        InstrumentRack::prepare_with_hosted(
+            &project,
+            &rack,
+            ndms_effects::PrepareSpec {
+                sample_rate: RATE,
+                max_block: 64,
+            },
+            &tempo,
+            Some(0),
+            hosts,
+        )
+        .unwrap()
+    };
+    let mut previous = prepare(RackHosts {
+        allow_unavailable: true,
+        ..Default::default()
+    });
+    let played = Arc::new(AtomicU32::new(0));
+    let mut hosts = RackHosts::default();
+    hosts.instruments.insert(
+        HostedInstrumentAddress {
+            drum: Some(0),
+            chain: 0,
+        },
+        Box::new(PadWorker(played.clone())),
+    );
+    let mut next = prepare(hosts);
+    let note = |at, note_id, velocity| {
+        midi(
+            at,
+            MidiEventKind::NoteOn {
+                note_id,
+                pitch: 61,
+                velocity,
+            },
+        )
+    };
+    let events = [note(0, 1, 1.0), note(1, 1, 0.0), note(2, 2, 1.0)];
+    let mut frames = [[1.0; 2]; 64];
+    no_allocations(|| previous.process(&mut frames, &events, context(0)));
+    assert_eq!(frames, [[0.0; 2]; 64]);
+    no_allocations(|| {
+        assert!(next.can_attach_hosted_from(&previous));
+        next.continue_hosted_from(&mut previous);
+        next.process(&mut frames, &[], context(64));
+    });
+    assert_eq!(played.load(Ordering::Relaxed), 1 << 2);
+    assert!(frames.iter().any(|frame| frame[0] != 0.0));
+    played.store(0, Ordering::Relaxed);
+    no_allocations(|| next.process(&mut frames, &[], context(128)));
+    assert_eq!(played.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn f1669_pending_drum_group_replays_only_the_pad_that_survived_choke() {
+    use ndms_racks::{HostedInstrument, HostedInstrumentAddress, RackHosts};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct PadWorker(Arc<AtomicUsize>);
+    impl HostedInstrument for PadWorker {
+        fn identifier(&self) -> &str {
+            "vst2:0000002a"
+        }
+        fn process(&mut self, _: &mut [[f32; 2]], events: &[MidiEvent], _: ProcessContext<'_>) {
+            let attacks = events.iter().filter(|event| {
+                matches!(event.kind, MidiEventKind::NoteOn { velocity, .. } if velocity > 0.0)
+            }).count();
+            self.0.fetch_add(attacks, Ordering::Relaxed);
+        }
+        fn latency_frames(&self) -> usize {
+            0
+        }
+        fn reset(&mut self) {}
+        fn is_prepared_live(&self) -> bool {
+            true
+        }
+    }
+
+    let mut drum = RackState::empty(RackKind::Drum);
+    drum.chains = [60, 61]
+        .map(|trigger| Chain {
+            instrument: Child {
+                plugin_id: "vst2:0000002a".into(),
+                ..Child::default()
+            },
+            trigger,
+            choke_group: 1,
+            ..Chain::default()
+        })
+        .to_vec();
+    let mut root = RackState::empty(RackKind::Instrument);
+    root.chains.push(Chain {
+        instrument: Child {
+            kind: 4,
+            payload: Payload::Rack(Box::new(drum)),
+            ..Child::default()
+        },
+        ..Chain::default()
+    });
+    let project = ProjectDocument::new();
+    let tempo = TempoMap::constant(120.0).unwrap();
+    let prepare = |hosts| {
+        InstrumentRack::prepare_with_hosted(
+            &project,
+            &root,
+            ndms_effects::PrepareSpec {
+                sample_rate: RATE,
+                max_block: 64,
+            },
+            &tempo,
+            Some(0),
+            hosts,
+        )
+        .unwrap()
+    };
+    let mut pending = prepare(RackHosts {
+        allow_unavailable: true,
+        ..Default::default()
+    });
+    let [first, second] = std::array::from_fn(|_| Arc::new(AtomicUsize::new(0)));
+    let mut hosts = RackHosts::default();
+    for (chain, worker) in [Arc::clone(&first), Arc::clone(&second)]
+        .into_iter()
+        .enumerate()
+    {
+        hosts.instruments.insert(
+            HostedInstrumentAddress {
+                drum: Some(0),
+                chain,
+            },
+            Box::new(PadWorker(worker)),
+        );
+    }
+    let mut ready = prepare(hosts);
+    let mut frames = [[1.0; 2]; 64];
+    no_allocations(|| {
+        pending.process(&mut frames, &[note(1, 60, 100)], context(0));
+        pending.process(&mut frames, &[note(2, 61, 100)], context(64));
+    });
+    assert_eq!(frames, [[0.0; 2]; 64]);
+    no_allocations(|| {
+        assert!(ready.can_attach_hosted_from(&pending));
+        ready.continue_hosted_from(&mut pending);
+        ready.process(&mut frames, &[], context(128));
+    });
+    assert_eq!(first.load(Ordering::Relaxed), 0);
+    assert_eq!(second.load(Ordering::Relaxed), 1);
+}

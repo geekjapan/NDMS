@@ -19,6 +19,22 @@ pub struct ApprovedHostedAutomation {
     parameters: std::sync::Arc<[(u32, String)]>,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ScriptAutomation {
+    stamp: Stamp,
+    effects: Vec<ScriptEffect>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct ScriptEffect {
+    effect: HostedEffect,
+    track: u32,
+    slot: usize,
+    plugin: PluginId,
+    name: String,
+    parameters: std::sync::Arc<[(u32, String)]>,
+}
+
 impl ApprovedHostedAutomation {
     pub fn new(
         effect: HostedEffect,
@@ -44,6 +60,23 @@ impl ApprovedHostedAutomation {
             sample_rate,
             sample_offsets,
             parameters: parameters.into(),
+        })
+    }
+
+    fn for_script(&self, session: &ProjectSession) -> Option<ScriptEffect> {
+        let (track, slot, node) = session.hosted_effect(self.effect, self.plugin)?;
+        let track = u32::try_from(track.map_or(0, u64::from)).ok()?;
+        (node["bypassed"] != true
+            && node["sidechainSource"]
+                .as_i64()
+                .is_none_or(|source| source < 0))
+        .then(|| ScriptEffect {
+            effect: self.effect,
+            track,
+            slot,
+            plugin: self.plugin,
+            name: self.name.clone(),
+            parameters: self.parameters.clone(),
         })
     }
 
@@ -97,6 +130,21 @@ pub(crate) struct AutomationPublication {
 }
 
 impl AutomationPublication {
+    pub(crate) fn for_scripts(&self, session: &ProjectSession) -> Option<ScriptAutomation> {
+        if self.stamp != session.stamp() {
+            return None;
+        }
+        let effects: Vec<_> = self
+            .hosted
+            .iter()
+            .filter_map(|entry| entry.for_script(session))
+            .collect();
+        (!effects.is_empty()).then_some(ScriptAutomation {
+            stamp: self.stamp,
+            effects,
+        })
+    }
+
     pub(crate) fn enabled(&self, name: &str) -> bool {
         match name {
             "reenable_automation" => self.reenable,

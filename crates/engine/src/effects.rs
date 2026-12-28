@@ -803,6 +803,15 @@ impl Effects {
         });
     }
 
+    pub(crate) fn replacement_count(&self) -> usize {
+        self.tracks
+            .iter()
+            .chain([&self.master])
+            .flatten()
+            .filter(|item| matches!(item, Some(Insert::Custom(device)) if device.replacing()))
+            .count()
+    }
+
     pub(crate) fn can_attach_hosted_from(&self, previous: &Self) -> bool {
         self.tracks.len() == previous.tracks.len()
             && self
@@ -838,9 +847,13 @@ impl Effects {
                             ))]
                             (Some(Insert::Hosted(_)), _) | (_, Some(Insert::Hosted(_))) => false,
                             (Some(Insert::Custom(next)), Some(Insert::Custom(old))) => {
-                                next.has_same_grant(old)
+                                next.can_attach_from(old)
                             }
-                            (Some(Insert::Custom(next)), None) => next.latency_frames() == 0,
+                            (Some(Insert::Custom(next)), None) => {
+                                !next.replacing()
+                                    && next.is_approved()
+                                    && next.latency_frames() == 0
+                            }
                             (Some(next), Some(old)) => {
                                 std::mem::discriminant(next) == std::mem::discriminant(old)
                             }
@@ -885,17 +898,38 @@ impl Effects {
         }
     }
 
-    pub(crate) fn fade_in_custom_approvals(&mut self, previous: &Self) {
+    pub(crate) fn fade_in_custom_approvals(&mut self, previous: &mut Self) {
         let next = self.tracks.iter_mut().chain([&mut self.master]);
-        let old = previous.tracks.iter().chain([&previous.master]);
+        let old = previous.tracks.iter_mut().chain([&mut previous.master]);
         for (next, old) in next
             .zip(old)
             .flat_map(|(next, old)| next.iter_mut().zip(old))
         {
-            if let (Some(Insert::Custom(next)), None) = (next, old) {
-                next.fade_in_after_approval();
+            match (next, old) {
+                (Some(Insert::Custom(next)), None) => next.fade_in_after_approval(),
+                (Some(Insert::Custom(next)), Some(Insert::Custom(old)))
+                    if !next.has_same_grant(old) =>
+                {
+                    next.fade_from(old)
+                }
+                _ => {}
             }
         }
+    }
+
+    pub(crate) fn take_retired_custom_fade(
+        &mut self,
+        playing: bool,
+        pending: &mut bool,
+    ) -> Option<Box<dyn Send>> {
+        self.tracks
+            .iter_mut()
+            .chain([&mut self.master])
+            .flatten()
+            .find_map(|insert| match insert {
+                Some(Insert::Custom(custom)) => custom.take_retired_fade(playing, pending),
+                _ => None,
+            })
     }
 
     pub(crate) fn continue_unchanged(&mut self, previous: &mut Self) {

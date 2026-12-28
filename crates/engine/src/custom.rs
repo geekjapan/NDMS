@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use ndms_custom::{Instance, Kind, Program, ProgramDigest, SavedState};
+use ndms_custom::{Approval, Instance, Kind, Parameter, Program, ProgramDigest, SavedState};
 use ndms_effects::{ProcessContext as AudioContext, Processor};
-use ndms_midi::MidiEvent;
+use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -42,7 +42,10 @@ pub struct CustomSample {
 /// Authoritative grants supplied by the trusted host. A manifest reference only selects
 /// a supplied instance and cannot construct a grant.
 #[derive(Clone, Default)]
-pub struct CustomPrograms(HashMap<u64, Entry>);
+pub struct CustomPrograms {
+    entries: HashMap<u64, Entry>,
+    predecessor: Option<(u64, Approval)>,
+}
 
 #[derive(Clone)]
 struct Entry {
@@ -82,10 +85,19 @@ impl CustomPrograms {
         telemetry: Arc<CustomTelemetry>,
         verified_samples: bool,
     ) -> Result<(), CustomError> {
-        if instance == 0 || (self.0.len() == MAX_INSTANCES && !self.0.contains_key(&instance)) {
+        if self
+            .predecessor
+            .as_ref()
+            .is_some_and(|(id, _)| *id == instance)
+        {
+            return Err(CustomError::Invalid("replacement is already staged"));
+        }
+        if instance == 0
+            || (self.entries.len() == MAX_INSTANCES && !self.entries.contains_key(&instance))
+        {
             return Err(CustomError::Invalid("instance identifier or capacity"));
         }
-        self.0.insert(
+        self.entries.insert(
             instance,
             Entry {
                 program,
@@ -98,18 +110,39 @@ impl CustomPrograms {
     }
 
     pub fn remove(&mut self, instance: u64) {
-        self.0.remove(&instance);
+        self.entries.remove(&instance);
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.entries.is_empty()
+    }
+
+    /// Pin the outgoing grant for one staged live edit. Identical program bytes alone
+    /// do not authorize a swap against a later approval of the same device.
+    pub fn expect_predecessor(&mut self, instance: u64, old: &Approval) -> Result<(), CustomError> {
+        if self.predecessor.is_some()
+            || !self
+                .entries
+                .get(&instance)
+                .is_some_and(|entry| entry.program.kind() != Kind::Midi)
+        {
+            return Err(CustomError::Invalid("invalid replacement target"));
+        }
+        self.predecessor = Some((instance, old.clone()));
+        Ok(())
+    }
+
+    pub(crate) fn expects_replacement(&self) -> bool {
+        self.predecessor.is_some()
     }
 
     /// Retain the exact approval tokens and source assets while giving an offline
     /// graph independent diagnostics and a separate Clear request.
     pub fn for_offline(&self) -> Self {
-        Self(
-            self.0
+        Self {
+            predecessor: None,
+            entries: self
+                .entries
                 .iter()
                 .map(|(&id, entry)| {
                     (
@@ -123,7 +156,7 @@ impl CustomPrograms {
                     )
                 })
                 .collect(),
-        )
+        }
     }
 
     pub fn prepare(
@@ -137,7 +170,7 @@ impl CustomPrograms {
         let Some(id) = row[INSTANCE_FIELD].as_u64() else {
             return Ok(None);
         };
-        let Some(entry) = self.0.get(&id) else {
+        let Some(entry) = self.entries.get(&id) else {
             return Ok(None);
         };
         let Some(digest) = row[DIGEST_FIELD].as_str().and_then(parse_digest) else {
@@ -204,8 +237,18 @@ impl CustomPrograms {
             }
         }
 
+        let scratch_len = if kind == Kind::Midi { 0 } else { max_block };
         Ok(Some(CustomDevice {
-            runtime,
+            id,
+            predecessor: self
+                .predecessor
+                .as_ref()
+                .filter(|(target, _)| *target == id)
+                .map(|(_, old)| old.clone()),
+            runtime: Some(Box::new(runtime)),
+            fading: None,
+            current_scratch: vec![[0.0; 2]; scratch_len],
+            fade_scratch: vec![[0.0; 2]; scratch_len],
             rate,
             telemetry: entry.telemetry.clone(),
             seen_reset: 0,
@@ -330,8 +373,19 @@ impl CustomTelemetry {
     }
 }
 
+// The fading program owns its own DSP state and approval until callback retirement.
+struct Fade {
+    runtime: Box<Instance>,
+    remaining: usize,
+}
+
 pub struct CustomDevice {
-    runtime: Instance,
+    id: u64,
+    predecessor: Option<Approval>,
+    runtime: Option<Box<Instance>>,
+    fading: Option<Fade>,
+    current_scratch: Vec<[f32; 2]>,
+    fade_scratch: Vec<[f32; 2]>,
     rate: f64,
     telemetry: Arc<CustomTelemetry>,
     seen_reset: u64,
@@ -342,21 +396,101 @@ pub struct CustomDevice {
 impl CustomDevice {
     pub(crate) fn has_same_grant(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.telemetry, &other.telemetry)
-            && self.runtime.has_same_approval(&other.runtime)
+            && matches!((&self.runtime, &other.runtime), (Some(next), Some(old))
+                if next.has_same_approval(old))
+    }
+
+    pub(crate) fn is_approved(&self) -> bool {
+        self.runtime.as_deref().is_some_and(Instance::is_approved)
+    }
+
+    pub(crate) fn replacing(&self) -> bool {
+        self.predecessor.is_some()
+    }
+
+    pub(crate) fn can_attach_from(&self, old: &Self) -> bool {
+        if let Some(expected) = &self.predecessor
+            && (!old
+                .runtime
+                .as_ref()
+                .is_some_and(|instance| instance.uses_approval(expected))
+                || self
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|instance| instance.uses_approval(expected)))
+        {
+            return false;
+        }
+        self.is_approved()
+            && (self.has_same_grant(old)
+                || (old.is_approved()
+                    && self.id == old.id
+                    && self.latency_frames() == old.latency_frames()))
     }
 
     pub(crate) fn fade_in_after_approval(&mut self) {
-        self.runtime.fade_in_after_approval();
+        if let Some(runtime) = &mut self.runtime {
+            runtime.fade_in_after_approval();
+        }
+    }
+
+    pub(crate) fn fade_from(&mut self, old: &mut Self) {
+        if self.fading.is_none()
+            && !old.faulted()
+            && self.can_attach_from(old)
+            && old.runtime.as_mut().is_some_and(|runtime| {
+                (runtime.kind() == Kind::Audio || runtime.active_voices() != 0)
+                    && runtime.begin_output_fade()
+            })
+        {
+            self.fading = old.runtime.take().map(|runtime| Fade {
+                runtime,
+                remaining: self.fade_length(),
+            });
+        }
+    }
+
+    pub(crate) fn continue_channel_expression_from(&mut self, old: &Self) {
+        if let (Some(next), Some(old)) = (&mut self.runtime, &old.runtime) {
+            next.continue_channel_expression_from(old);
+        }
+    }
+
+    fn fade_length(&self) -> usize {
+        ((self.rate * 0.010) as usize).max(1)
+    }
+
+    fn cancel_fade(&mut self) {
+        if let Some(fade) = &mut self.fading {
+            fade.remaining = 0;
+        }
+    }
+
+    pub(crate) fn take_retired_fade(
+        &mut self,
+        playing: bool,
+        pending: &mut bool,
+    ) -> Option<Box<dyn Send>> {
+        let fade = self.fading.as_ref()?;
+        if !playing || fade.remaining == 0 || !fade.runtime.is_approved() || !self.is_approved() {
+            return self.fading.take().map(|fade| fade.runtime as Box<dyn Send>);
+        }
+        *pending = true;
+        None
+    }
+
+    fn parameters(&self) -> &[Parameter] {
+        self.runtime.as_deref().map_or(&[], Instance::parameters)
     }
 
     pub(crate) fn normalized_parameter(&self, slot: u32) -> Option<f32> {
         let id = self
-            .runtime
             .parameters()
             .iter()
             .find(|param| u32::from(param.slot) == slot)?
             .id;
         self.runtime
+            .as_ref()?
             .saved_state()
             .values()
             .iter()
@@ -364,20 +498,23 @@ impl CustomDevice {
     }
 
     pub fn faulted(&self) -> bool {
-        self.last_error || self.runtime.is_faulted()
+        self.last_error || self.runtime.as_deref().is_some_and(Instance::is_faulted)
     }
 
     pub fn latency_frames(&self) -> usize {
-        self.runtime.latency_frames() as usize
+        self.runtime.as_deref().map_or(0, Instance::latency_frames) as usize
     }
 
     pub fn tail_frames(&self) -> u64 {
-        self.runtime.tail_frames()
+        self.runtime.as_deref().map_or(0, Instance::tail_frames)
     }
 
     pub fn reset(&mut self) {
         self.last_error = false;
-        self.runtime.reset();
+        self.cancel_fade();
+        if let Some(runtime) = &mut self.runtime {
+            runtime.reset();
+        }
         self.telemetry.voices.store(0, Ordering::Relaxed);
     }
 
@@ -385,7 +522,9 @@ impl CustomDevice {
         let requested = self.telemetry.reset.load(Ordering::Relaxed);
         if requested != self.seen_reset {
             self.seen_reset = requested;
-            self.runtime.reset();
+            if let Some(runtime) = &mut self.runtime {
+                runtime.reset();
+            }
         }
         Instant::now()
     }
@@ -403,10 +542,11 @@ impl CustomDevice {
         } else {
             0.0
         };
-        for (i, cursor) in self.tap_cursors.iter_mut().enumerate() {
-            *cursor = self
-                .runtime
-                .visit_tap(i, *cursor, |value| self.telemetry.taps[i].write(value));
+        if let Some(runtime) = &self.runtime {
+            for (i, cursor) in self.tap_cursors.iter_mut().enumerate() {
+                *cursor =
+                    runtime.visit_tap(i, *cursor, |value| self.telemetry.taps[i].write(value));
+            }
         }
         let old = self.telemetry.load();
         self.telemetry
@@ -420,9 +560,23 @@ impl CustomDevice {
         context: ProcessContext,
     ) -> Result<(), CustomError> {
         let started = self.before();
-        let result = self.runtime.process_instrument(frames, events, context);
+        let result = self.render_with_fade(frames, Kind::Instrument, |runtime, output, fading| {
+            // A single in-range panic silences all old voices, which receive no new notes.
+            let events = if fading {
+                events
+                    .iter()
+                    .find(|event| {
+                        (event.frame_offset as usize) < output.len()
+                            && event.kind == MidiEventKind::AllNotesOff
+                    })
+                    .map_or(&[][..], std::slice::from_ref)
+            } else {
+                events
+            };
+            runtime.process_instrument(output, events, context)
+        });
         let voices = if result.is_ok() {
-            self.runtime.active_voices() as u32
+            self.runtime.as_deref().map_or(0, Instance::active_voices) as u32
         } else {
             0
         };
@@ -439,25 +593,108 @@ impl CustomDevice {
         emit: impl FnMut(MidiEvent),
     ) -> Result<(), CustomError> {
         let started = self.before();
-        let result = self.runtime.process_midi(frames, events, context, emit);
+        let result = self
+            .runtime
+            .as_mut()
+            .ok_or(ndms_custom::Error::Unapproved)?
+            .process_midi(frames, events, context, emit);
         self.after(started, &result, frames, context.beat);
         result.map_err(Into::into)
+    }
+
+    fn render_with_fade(
+        &mut self,
+        frames: &mut [[f32; 2]],
+        kind: Kind,
+        mut render: impl FnMut(&mut Instance, &mut [[f32; 2]], bool) -> Result<(), ndms_custom::Error>,
+    ) -> Result<(), ndms_custom::Error> {
+        let length = self.fade_length() as f64;
+        let Some(runtime) = &mut self.runtime else {
+            if kind == Kind::Instrument {
+                frames.fill([0.0; 2]);
+            }
+            return Err(ndms_custom::Error::Unapproved);
+        };
+        let Some(fade) = &mut self.fading else {
+            return render(runtime, frames, false);
+        };
+        let count = frames.len().min(fade.remaining);
+        if count == 0 || frames.len() > self.current_scratch.len() {
+            fade.remaining = 0;
+            return render(runtime, frames, false);
+        }
+
+        // Keep the dry input or silence unpublished until both renders have completed.
+        let current = &mut self.current_scratch[..frames.len()];
+        let previous = &mut self.fade_scratch[..count];
+        if kind == Kind::Audio {
+            current.copy_from_slice(frames);
+            previous.copy_from_slice(&frames[..count]);
+        } else {
+            frames.fill([0.0; 2]);
+        }
+
+        let result = render(runtime, current, false);
+        let mixed = result.is_ok()
+            && runtime.is_approved()
+            && render(&mut fade.runtime, previous, true).is_ok()
+            && Self::mix_fade(current, previous, kind, fade.remaining, length);
+        let publish_fade = mixed && fade.runtime.is_approved();
+        if !runtime.is_approved() {
+            fade.remaining = 0;
+            return Err(ndms_custom::Error::Unapproved);
+        }
+        if publish_fade {
+            frames[..count].copy_from_slice(previous);
+            frames[count..].copy_from_slice(&current[count..]);
+            fade.remaining -= count;
+        } else {
+            fade.remaining = 0;
+            if result.is_ok() {
+                frames.copy_from_slice(current);
+            }
+        }
+        result
+    }
+
+    fn mix_fade(
+        current: &[[f32; 2]],
+        previous: &mut [[f32; 2]],
+        kind: Kind,
+        remaining: usize,
+        length: f64,
+    ) -> bool {
+        for (index, (current, previous)) in current.iter().zip(previous).enumerate() {
+            let old_gain = (remaining - index) as f64 / length;
+            let new_gain = if kind == Kind::Audio {
+                1.0 - old_gain
+            } else {
+                1.0
+            };
+            for (current, previous) in current.iter().zip(previous) {
+                *previous =
+                    (f64::from(*current) * new_gain + f64::from(*previous) * old_gain) as f32;
+                if !previous.is_finite() {
+                    return false;
+                }
+            }
+        }
+        true
     }
 }
 
 impl Processor for CustomDevice {
     fn process(&mut self, frames: &mut [[f32; 2]], context: AudioContext<'_>) {
         let started = self.before();
-        let result = self.runtime.process_audio(
-            frames,
-            None,
-            ProcessContext {
-                start_frame: context.start_frame,
-                beat: context.beat,
-                bpm: context.bpm,
-                playing: true,
-            },
-        );
+        let context = ProcessContext {
+            start_frame: context.start_frame,
+            beat: context.beat,
+            bpm: context.bpm,
+            playing: true,
+        };
+        let result = self.render_with_fade(frames, Kind::Audio, |runtime, output, _| {
+            runtime.process_audio(output, None, context)
+        });
         self.after(started, &result, frames.len(), context.beat);
     }
 
@@ -466,8 +703,7 @@ impl Processor for CustomDevice {
     }
 
     fn parameter_count(&self) -> u32 {
-        self.runtime
-            .parameters()
+        self.parameters()
             .iter()
             .map(|p| u32::from(p.slot) + 1)
             .max()
@@ -475,23 +711,21 @@ impl Processor for CustomDevice {
     }
 
     fn parameter_index(&self, key: &str) -> Option<u32> {
-        self.runtime
-            .parameters()
+        self.parameters()
             .iter()
             .find(|p| p.name.eq_ignore_ascii_case(key))
             .map(|p| u32::from(p.slot))
     }
 
     fn supports_parameter(&self, index: u32) -> bool {
-        self.runtime
-            .parameters()
-            .iter()
-            .any(|p| u32::from(p.slot) == index)
+        self.parameters().iter().any(|p| u32::from(p.slot) == index)
     }
 
     fn set_parameter(&mut self, index: u32, value: f32) {
-        if let Ok(index) = u8::try_from(index) {
-            let _ = self.runtime.set_parameter(index, value);
+        if let Ok(index) = u8::try_from(index)
+            && let Some(runtime) = &mut self.runtime
+        {
+            let _ = runtime.set_parameter(index, value);
         }
     }
 
@@ -503,3 +737,7 @@ impl Processor for CustomDevice {
         self.tail_frames()
     }
 }
+
+#[cfg(test)]
+#[path = "custom/revocation_tests.rs"]
+mod revocation_tests;

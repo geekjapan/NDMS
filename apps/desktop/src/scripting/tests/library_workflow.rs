@@ -804,3 +804,228 @@ fn reopened_updates_bind_the_version_to_either_side_of_the_source_rename() {
     assert!(final_meta.get("ndmsPendingUpdate").is_none());
     assert_eq!(final_meta["draft"]["source"], "// do not import this");
 }
+
+fn project_review_fixture() -> (tempfile::TempDir, PathBuf, PathBuf, ProjectSession) {
+    let source = "// synthetic\r\n".repeat(PAGE_BYTES / 12);
+    let (root, first, mut session) = fixture(source.as_bytes());
+    let second = first.with_file_name("second.js");
+    fs::write(&second, source.as_bytes()).unwrap();
+    let mut manifest = session.document().manifest().clone();
+    manifest["scripting"]["items"]
+        .as_array_mut()
+        .unwrap()
+        .extend([
+            json!({"file": "scripting/second.js", "kind": "tool", "name": "Second"}),
+            json!({"file": "scripting/disabled.js", "kind": "script", "enabled": false}),
+        ]);
+    session.replace(session.document().with_manifest(manifest).unwrap());
+    (root, first, second, session)
+}
+
+fn grouped_approve_disabled(view: &mut View, session: &mut ProjectSession) -> bool {
+    view.frame(session, None)
+        .into_iter()
+        .find_map(|(_, node)| {
+            (node.label() == Some("Approve all reviewed scripts")).then(|| node.is_disabled())
+        })
+        .expect("grouped approval button")
+}
+
+fn review_group_sources(view: &mut View, session: &mut ProjectSession) {
+    view.click(session, "Review project scripts");
+    assert!(grouped_approve_disabled(view, session));
+    assert!(
+        view.frame(session, None).into_iter().any(|(_, node)| {
+            node.label() == Some("Mark source reviewed") && node.is_disabled()
+        }),
+        "the first page cannot acknowledge a multi-page source"
+    );
+    view.click(session, "Next");
+    view.click(session, "Mark source reviewed");
+    assert!(view.frame(session, None).into_iter().any(|(_, node)| {
+        node.label() == Some("Approve selected scripts") && !node.is_disabled()
+    }));
+    view.click(session, "Next script");
+    view.click(session, "Next");
+    view.click(session, "Mark source reviewed");
+    assert!(!grouped_approve_disabled(view, session));
+}
+
+fn finish_group_verification(view: &mut View, session: &mut ProjectSession) {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while view.panel.project_trust.is_verifying() {
+        assert!(Instant::now() < deadline);
+        assert!(!view.panel.poll(session, &view.ctx));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn f2352_grouped_review_approves_only_acknowledged_project_sources() {
+    let (root, first, second, mut session) = project_review_fixture();
+    let mut view = View::new(root.path());
+    let fingerprint = review_session_script(&session, 0).unwrap().fingerprint();
+    let stamp = session.stamp();
+    let manifest = session.document().manifest().clone();
+
+    view.click(&mut session, "Review project scripts");
+    assert!(
+        view.panel
+            .begin_project_approval(&session, &view.ctx, |_| panic!("unreviewed source"))
+            .is_err()
+    );
+    view.click(&mut session, "Keep off");
+    view.send(&mut session, Intent::Review(0)).unwrap();
+    assert!(view.panel.review.as_ref().unwrap().approval.is_none());
+
+    review_group_sources(&mut view, &mut session);
+    let first_host = ScriptHost::new(&first).unwrap();
+    let second_host = ScriptHost::new(&second).unwrap();
+    let hosts = vec![first_host.clone(), second_host.clone()];
+    let (release, verified) = mpsc::channel();
+    view.panel
+        .begin_project_approval(&session, &view.ctx, move |count| {
+            assert_eq!(count, hosts.len());
+            verified.recv_timeout(Duration::from_secs(4)).unwrap();
+            Ok(hosts)
+        })
+        .unwrap();
+    assert!(!first_host.is_approved(fingerprint));
+    assert!(!second_host.is_approved(fingerprint));
+    release.send(()).unwrap();
+    finish_group_verification(&mut view, &mut session);
+    assert!(first_host.is_approved(fingerprint));
+    assert!(second_host.is_approved(fingerprint));
+    let review = view.panel.review.as_ref().unwrap();
+    assert_eq!(review.bundle.project_index(), Some(0));
+    assert!(review.approval.is_some());
+    assert!(review.inspection.is_none());
+    view.click(&mut session, "Revoke approval");
+    assert!(!first_host.is_approved(fingerprint));
+    assert!(
+        second_host.is_approved(fingerprint),
+        "identical bytes have separate grants"
+    );
+    view.click(&mut session, "Reload");
+    assert!(view.panel.review.as_ref().unwrap().approval.is_none());
+    for index in [1, 0, 1] {
+        view.send(&mut session, Intent::Review(index)).unwrap();
+        let review = view.panel.review.as_ref().unwrap();
+        assert_eq!(review.approval.is_some(), index == 1);
+        assert!(review.inspection.is_none());
+    }
+
+    assert!(view.panel.mcp_publications().next().is_none());
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &manifest);
+    assert!(!session.can_undo());
+    session.replace(session.document().clone());
+    view.frame(&mut session, None);
+    assert!(!second_host.is_approved(fingerprint));
+    view.send(&mut session, Intent::Review(1)).unwrap();
+    assert!(view.panel.review.as_ref().unwrap().approval.is_none());
+}
+
+#[test]
+fn f2352_grouped_review_approves_only_the_selected_subset() {
+    let (root, first, second, mut session) = project_review_fixture();
+    let mut view = View::new(root.path());
+    review_group_sources(&mut view, &mut session);
+    view.click(&mut session, "Previous script");
+    view.click(&mut session, "Remove from approval");
+    assert!(view.frame(&mut session, None).into_iter().any(|(_, node)| {
+        node.label() == Some("Approve selected scripts") && !node.is_disabled()
+    }));
+
+    fs::write(&first, b"// unselected source changed").unwrap();
+    let second_host = ScriptHost::new(&second).unwrap();
+    let verified = second_host.clone();
+    view.panel
+        .begin_project_approval(&session, &view.ctx, move |count| {
+            assert_eq!(count, 1);
+            Ok(vec![verified])
+        })
+        .unwrap();
+    finish_group_verification(&mut view, &mut session);
+    view.send(&mut session, Intent::Review(0)).unwrap();
+    assert!(view.panel.review.as_ref().unwrap().approval.is_none());
+    view.send(&mut session, Intent::Review(1)).unwrap();
+    let review = view.panel.review.as_ref().unwrap();
+    assert!(review.approval.is_some());
+    assert!(second_host.is_approved(review.bundle.fingerprint()));
+}
+
+#[test]
+fn f2352_grouped_review_keeps_existing_individual_approval_independent() {
+    let (root, first, second, mut session) = project_review_fixture();
+    let mut view = View::new(root.path());
+    view.frame(&mut session, None);
+    view.send(&mut session, Intent::Review(0)).unwrap();
+    let reviewed = view.panel.review.as_ref().unwrap().bundle.fingerprint();
+    let individual = ScriptHost::new(&first).unwrap();
+    let verified = individual.clone();
+    view.panel
+        .begin_approval(&session, &view.ctx, move || Ok(verified))
+        .unwrap();
+    wait_for_approval(&mut view.panel, &mut session, &view.ctx);
+
+    view.click(&mut session, "Review project scripts");
+    view.click(&mut session, "Next");
+    view.click(&mut session, "Mark source reviewed");
+    assert!(!grouped_approve_disabled(&mut view, &mut session));
+    let grouped = ScriptHost::new(&second).unwrap();
+    let verified = grouped.clone();
+    view.panel
+        .begin_project_approval(&session, &view.ctx, move |count| {
+            assert_eq!(count, 1);
+            Ok(vec![verified])
+        })
+        .unwrap();
+    finish_group_verification(&mut view, &mut session);
+    assert!(individual.is_approved(reviewed));
+    assert!(grouped.is_approved(reviewed));
+    view.click(&mut session, "Revoke approval");
+    view.click(&mut session, "Reload");
+    assert!(!individual.is_approved(reviewed));
+    assert!(view.panel.review.as_ref().unwrap().approval.is_none());
+    assert!(grouped.is_approved(reviewed));
+}
+
+#[test]
+fn f2352_grouped_review_rejects_source_changes_and_io_without_partial_grants() {
+    for missing in [false, true] {
+        let (root, first, second, mut session) = project_review_fixture();
+        let mut view = View::new(root.path());
+        review_group_sources(&mut view, &mut session);
+        let fingerprint = review_session_script(&session, 0).unwrap().fingerprint();
+        let first_host = ScriptHost::new(&first).unwrap();
+        let second_host = ScriptHost::new(&second).unwrap();
+        if missing {
+            fs::remove_file(&second).unwrap();
+            assert!(
+                view.panel
+                    .begin_project_approval(&session, &view.ctx, |_| {
+                        panic!("an unreadable source must fail before sandbox verification")
+                    })
+                    .is_err()
+            );
+        } else {
+            let hosts = vec![first_host.clone(), second_host.clone()];
+            let (release, verified) = mpsc::channel();
+            view.panel
+                .begin_project_approval(&session, &view.ctx, move |_| {
+                    verified.recv_timeout(Duration::from_secs(4)).unwrap();
+                    Ok(hosts)
+                })
+                .unwrap();
+            fs::write(&second, b"// external change").unwrap();
+            release.send(()).unwrap();
+            finish_group_verification(&mut view, &mut session);
+            assert!(matches!(view.panel.feedback, Some(Err(_))));
+        }
+        assert!(!first_host.is_approved(fingerprint));
+        assert!(!second_host.is_approved(fingerprint));
+        view.send(&mut session, Intent::Review(0)).unwrap();
+        assert!(view.panel.review.as_ref().unwrap().approval.is_none());
+    }
+}

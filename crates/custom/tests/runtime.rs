@@ -474,6 +474,71 @@ fn midi_preserves_routes_schedules_release_and_cancels_on_revoke() {
 }
 
 #[test]
+fn f2356_discarding_an_uncommitted_fade_allows_a_retry_but_never_cancels_retirement() {
+    let bytes = include_bytes!("fixtures/gain.ncdp");
+    let token = Approval::for_reviewed_digest(ProgramDigest::of(bytes));
+    let program = Program::load(bytes, Some(token.clone())).unwrap();
+    let mut first = program.prepare(RATE, BLOCK).unwrap();
+    let mut retry = program.prepare(RATE, BLOCK).unwrap();
+    assert!(first.begin_output_fade());
+    assert!(!retry.begin_output_fade());
+    drop(first);
+    assert!(retry.begin_output_fade());
+    assert!(token.retire_for_fade());
+    drop(retry);
+    assert!(matches!(
+        program.prepare(RATE, BLOCK),
+        Err(Error::Unapproved)
+    ));
+}
+
+#[test]
+fn f2356_only_one_outgoing_instance_can_finish_a_bounded_approved_fade() {
+    let bytes = include_bytes!("fixtures/gain.ncdp");
+    for revoke_during_fade in [false, true] {
+        let token = Approval::for_reviewed_digest(ProgramDigest::of(bytes));
+        let program = Program::load(bytes, Some(token.clone())).unwrap();
+        let mut outgoing = program.prepare(RATE, BLOCK).unwrap();
+        let mut other = program.prepare(RATE, BLOCK).unwrap();
+        assert!(realtime(|| outgoing.begin_output_fade()));
+        assert!(!other.begin_output_fade());
+        assert!(token.retire_for_fade());
+        assert!(!token.retire_for_fade());
+        assert!(matches!(
+            program.prepare(RATE, BLOCK),
+            Err(Error::Unapproved)
+        ));
+        assert!(matches!(
+            Program::load(bytes, Some(token.clone())),
+            Err(Error::Unapproved)
+        ));
+        let mut block = [[0.1; 2]; BLOCK];
+        assert_eq!(
+            other.process_audio(&mut block, None, context(0)),
+            Err(Error::Unapproved)
+        );
+        realtime(|| outgoing.process_audio(&mut block, None, context(0))).unwrap();
+        if revoke_during_fade {
+            token.revoke();
+        } else {
+            for start in [128, 256, 384] {
+                let n = BLOCK.min(480 - start);
+                realtime(|| outgoing.process_audio(&mut block[..n], None, context(start))).unwrap();
+            }
+        }
+        outgoing.reset();
+        assert!(!outgoing.begin_output_fade());
+        assert!(!token.retire_for_fade());
+        let original = block;
+        assert_eq!(
+            realtime(|| outgoing.process_audio(&mut block[..1], None, context(480))),
+            Err(Error::Unapproved)
+        );
+        assert_eq!(block, original);
+    }
+}
+
+#[test]
 fn exact_approval_state_and_asset_bounds() {
     let original = include_bytes!("fixtures/gain.ncdp");
     let digest = ProgramDigest::of(original);

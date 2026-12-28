@@ -114,19 +114,45 @@ impl TrackInstrument {
         }
     }
 
-    #[cfg(any(
-        unix,
-        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-    ))]
     pub(crate) fn can_attach_hosted_from(&self, previous: &Self) -> bool {
         match (self, previous) {
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
             (Self::Hosted(next), Self::Hosted(old)) => next.can_continue_live_from(old),
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
             (Self::Hosted(next), Self::Leaf(old)) if !old.has_device() => next.is_prepared_live(),
+            (Self::Rack(next, _), Self::Rack(old, _)) => next.can_attach_hosted_from(old),
+            (Self::Custom(next), Self::Custom(old)) => next.can_attach_from(old),
             _ => std::mem::discriminant(self) == std::mem::discriminant(previous),
         }
     }
 
-    pub(crate) fn continue_hosted_attachment(&mut self, previous: &mut Self) -> bool {
+    pub(crate) fn replaces_custom(&self, previous: &Self) -> bool {
+        matches!((self, previous), (Self::Custom(next), Self::Custom(old))
+            if !next.has_same_grant(old))
+    }
+
+    pub(crate) fn take_retired_custom_fade(
+        &mut self,
+        playing: bool,
+        pending: &mut bool,
+    ) -> Option<Box<dyn Send>> {
+        match self {
+            Self::Custom(custom) => custom.take_retired_fade(playing, pending),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn continue_hosted_attachment(
+        &mut self,
+        previous: &mut Self,
+        playing: bool,
+    ) -> bool {
         match (self, previous) {
             #[cfg(any(
                 unix,
@@ -136,9 +162,21 @@ impl TrackInstrument {
                 crate::hosted::HostedProcessor::move_live_from(next, old);
                 true
             }
-            (Self::Custom(next), Self::Custom(old)) => {
-                std::mem::swap(next, old);
+            (Self::Rack(next, _), Self::Rack(old, _)) => {
+                next.continue_hosted_from(old);
                 true
+            }
+            (Self::Custom(next), Self::Custom(old)) => {
+                if next.has_same_grant(old) {
+                    std::mem::swap(next, old);
+                    true
+                } else {
+                    next.continue_channel_expression_from(old);
+                    if playing {
+                        next.fade_from(old);
+                    }
+                    false
+                }
             }
             (Self::ExternalMidi(next), Self::ExternalMidi(old)) if next.is_none() => {
                 *next = old.take();

@@ -109,6 +109,21 @@ pub struct MosaicZoneAsset {
     pub channels: u16,
 }
 
+/// One selected zone, including its source sample and unmodified program markers.
+#[derive(Debug)]
+pub struct MosaicZoneSample {
+    pub source: MosaicWaveformSource,
+    pub markers: [f64; 4],
+    pub loop_mode: u8,
+}
+
+/// Waveform input with WAV files left on disk for streaming analysis.
+#[derive(Debug)]
+pub enum MosaicWaveformSource {
+    Audio(Arc<Audio>),
+    Wav(PathBuf),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct MosaicReadback {
     files: Arc<[Option<MosaicZoneAsset>]>,
@@ -141,6 +156,60 @@ struct Reference {
     index: i32,
     pre: u64,
     post: u64,
+}
+
+impl Reference {
+    fn name<'a>(&'a self, samples: &'a Value) -> Result<&'a str, InstrumentError> {
+        if let Some(slot) = self.reference.strip_prefix(MOSAIC_SAMPLE_PREFIX) {
+            let slot: usize = slot
+                .parse()
+                .map_err(|_| InstrumentError::Invalid("Mosaic bundle sample index"))?;
+            samples
+                .get(slot)
+                .and_then(|sample| sample["sample"].as_str())
+                .ok_or(InstrumentError::Invalid("Mosaic bundle sample reference"))
+        } else {
+            Ok(self
+                .reference
+                .strip_prefix("samples:")
+                .unwrap_or(&self.reference))
+        }
+    }
+
+    fn resolve_path(
+        &self,
+        doc: &ProjectDocument,
+        reference: &str,
+        fonts: &mut BTreeMap<PathBuf, SoundFont>,
+    ) -> Result<Option<PathBuf>, InstrumentError> {
+        let absolute = Path::new(reference);
+        let imported = (self.index >= 0)
+            .then(|| doc.imported_soundfont(absolute))
+            .flatten();
+        match (doc.resolve_sample(reference), imported) {
+            (Ok(path), _) => Ok(Some(path)),
+            (Err(_), Some(font)) => {
+                let canonical = font.path().to_owned();
+                if !fonts.contains_key(&canonical) {
+                    let Some(file) = font.reopen(absolute) else {
+                        return Ok(None);
+                    };
+                    fonts.insert(canonical.clone(), SoundFont::read(file)?);
+                }
+                Ok(Some(canonical))
+            }
+            (Err(ProjectError::MissingSample(_) | ProjectError::UnsafeReference(_)), None)
+                if absolute.is_absolute()
+                    && !reference.contains(['\\', '\0'])
+                    && !absolute
+                        .components()
+                        .any(|part| part == std::path::Component::ParentDir) =>
+            {
+                Ok(None)
+            }
+            (Err(error), None) => Err(error.into()),
+        }
+    }
 }
 
 pub const MOSAIC_SAMPLE_PREFIX: &str = "bundleSample:";
@@ -330,29 +399,67 @@ impl Program {
         text: &str,
         sample_references: &Value,
     ) -> Result<Self, InstrumentError> {
-        let (mut program, references) = Self::parse(text)?;
+        let (program, references) = Self::parse(text)?;
+        program.load(doc, references, sample_references)
+    }
+
+    pub(super) fn zone_sample(
+        doc: &ProjectDocument,
+        text: &str,
+        sample_references: &Value,
+        index: usize,
+    ) -> Result<Option<MosaicZoneSample>, InstrumentError> {
+        let (program, mut references) = Self::parse(text)?;
+        let zone = *program
+            .zones
+            .get(index)
+            .ok_or(InstrumentError::Invalid("unknown Mosaic zone"))?;
+        let reference = references.swap_remove(zone.file);
+        let source = if reference.index < 0 {
+            let name = reference.name(sample_references)?;
+            if name.starts_with("data:") {
+                return Ok(None);
+            }
+            if let Some(asset) = doc.prepared_audio(Path::new(name)) {
+                Some(MosaicWaveformSource::Audio(Arc::clone(asset.audio())))
+            } else {
+                reference
+                    .resolve_path(doc, name, &mut BTreeMap::new())?
+                    .map(MosaicWaveformSource::Wav)
+            }
+        } else {
+            let selected = Self {
+                zones: vec![Zone { file: 0, ..zone }],
+                ..Self::default()
+            };
+            let selected = selected.load(doc, vec![reference], sample_references)?;
+            selected
+                .readback
+                .zone(0)
+                .map(|asset| MosaicWaveformSource::Audio(Arc::clone(&asset.audio)))
+        };
+        Ok(source.map(|source| MosaicZoneSample {
+            source,
+            markers: [zone.start, zone.end, zone.loop_start, zone.loop_end],
+            loop_mode: zone.loop_mode as u8,
+        }))
+    }
+
+    fn load(
+        mut self,
+        doc: &ProjectDocument,
+        references: Vec<Reference>,
+        sample_references: &Value,
+    ) -> Result<Self, InstrumentError> {
         let mut sources = BTreeMap::<MosaicSourceKey, (Arc<Audio>, u16)>::new();
         let mut fonts = BTreeMap::new();
         let mut files = Vec::with_capacity(references.len());
         let mut shares = BTreeMap::new();
-        for Reference {
-            reference,
-            index,
-            pre,
-            post,
-        } in references
-        {
-            let reference = if let Some(slot) = reference.strip_prefix(MOSAIC_SAMPLE_PREFIX) {
-                let slot: usize = slot
-                    .parse()
-                    .map_err(|_| InstrumentError::Invalid("Mosaic bundle sample index"))?;
-                sample_references
-                    .get(slot)
-                    .and_then(|sample| sample["sample"].as_str())
-                    .ok_or(InstrumentError::Invalid("Mosaic bundle sample reference"))?
-            } else {
-                reference.strip_prefix("samples:").unwrap_or(&reference)
-            };
+        for source in references {
+            let Reference {
+                index, pre, post, ..
+            } = source;
+            let reference = source.name(sample_references)?;
             if reference.starts_with("data:") {
                 files.push(None);
                 continue;
@@ -368,36 +475,9 @@ impl Program {
                     None,
                 )
             } else {
-                let absolute = Path::new(reference);
-                let imported = (index >= 0)
-                    .then(|| doc.imported_soundfont(absolute))
-                    .flatten();
-                let path = match (doc.resolve_sample(reference), imported) {
-                    (Ok(path), _) => path,
-                    (Err(_), Some(font)) => {
-                        let canonical = font.path().to_owned();
-                        if !fonts.contains_key(&canonical) {
-                            let Some(file) = font.reopen(absolute) else {
-                                files.push(None);
-                                continue;
-                            };
-                            fonts.insert(canonical.clone(), SoundFont::read(file)?);
-                        }
-                        canonical
-                    }
-                    (
-                        Err(ProjectError::MissingSample(_) | ProjectError::UnsafeReference(_)),
-                        None,
-                    ) if absolute.is_absolute()
-                        && !reference.contains(['\\', '\0'])
-                        && !absolute
-                            .components()
-                            .any(|part| part == std::path::Component::ParentDir) =>
-                    {
-                        files.push(None);
-                        continue;
-                    }
-                    (Err(error), None) => return Err(error.into()),
+                let Some(path) = source.resolve_path(doc, reference, &mut fonts)? else {
+                    files.push(None);
+                    continue;
                 };
                 let metadata = if index >= 0
                     && let Some(font) = fonts.get(&path)
@@ -466,14 +546,14 @@ impl Program {
         let pcm_bytes = files.iter().flatten().fold(0_u64, |total, file| {
             total.saturating_add(file.audio.frames.len() as u64 * u64::from(file.channels) * 4)
         });
-        program.readback = MosaicReadback {
+        self.readback = MosaicReadback {
             missing: files.iter().filter(|file| file.is_none()).count(),
             files: files.into(),
-            zones: program.zones.iter().map(|zone| zone.file).collect(),
+            zones: self.zones.iter().map(|zone| zone.file).collect(),
             disk_bytes,
             pcm_bytes,
         };
-        Ok(program)
+        Ok(self)
     }
 }
 

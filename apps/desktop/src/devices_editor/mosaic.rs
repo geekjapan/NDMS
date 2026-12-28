@@ -15,6 +15,7 @@ use crate::{editor::note_name, mixer, theme};
 mod map;
 #[cfg(test)]
 mod tests;
+mod waveform;
 
 pub(super) const KIND: i32 = 17;
 
@@ -49,6 +50,7 @@ type ZoneCache = ((Stamp, Target), Result<Vec<MosaicZoneLayout>, String>);
 #[derive(Default)]
 pub(super) struct Editor {
     cached: Option<ZoneCache>,
+    waveform: waveform::Editor,
 }
 
 #[derive(Clone, Default)]
@@ -207,6 +209,8 @@ impl Editor {
                             }));
                         }
                     });
+                    self.waveform
+                        .show(ui, session, (stamp, target, selected), commands);
                 });
             }
             ui.data_mut(|data| data.insert_temp(id, selection));

@@ -49,6 +49,15 @@ impl LibraryDirectory {
         self.identity
     }
 
+    pub fn check_handle(&self, directory: &File) -> io::Result<()> {
+        if identity(directory)? != self.identity {
+            return Err(io::Error::other(
+                "The directory no longer matches the opened handle",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn check_current(&self) -> io::Result<()> {
         if Self::open(&self.path, false)?.identity != self.identity {
             return Err(io::Error::other("The script library directory changed"));

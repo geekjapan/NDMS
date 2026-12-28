@@ -15,8 +15,14 @@ use crate::{
     wire::{Edit, MAX_TRACKS},
 };
 
+mod automation;
+
 pub(crate) const OPERATIONS: &[(&str, &[&str])] = &[
     ("add_plugin_effect", &["trackId", "catalogIndex"]),
+    (
+        "add_plugin_param_automation",
+        &["trackId", "deviceIndex", "paramId"],
+    ),
     ("add_plugin_instrument", &["catalogIndex"]),
     ("set_track_instrument_plugin", &["trackId", "catalogIndex"]),
 ];
@@ -41,10 +47,14 @@ struct SharedCatalog {
     #[serde(default)]
     plugin_project_edits: bool,
     plugins: Option<Vec<SharedRow>>,
+    plugin_automation: Option<automation::Publication>,
 }
 
 #[derive(Default)]
-pub(crate) struct Catalog(Vec<Entry>);
+pub(crate) struct Catalog {
+    entries: Vec<Entry>,
+    pub(crate) automation: Option<automation::Publication>,
+}
 
 impl Catalog {
     pub(crate) fn decode(snapshot: Option<&str>) -> Result<Self, &'static str> {
@@ -54,7 +64,10 @@ impl Catalog {
         let invalid = "invalid shared plug-in catalog";
         let snapshot: SharedCatalog = serde_json::from_str(snapshot).map_err(|_| invalid)?;
         if !snapshot.plugin_project_edits {
-            return Ok(Self::default());
+            return Ok(Self {
+                automation: snapshot.plugin_automation,
+                ..Self::default()
+            });
         }
         let entries = snapshot
             .plugins
@@ -79,13 +92,30 @@ impl Catalog {
                 })
             })
             .collect::<Result<_, _>>()?;
-        Ok(Self(entries))
+        Ok(Self {
+            entries,
+            automation: snapshot.plugin_automation,
+        })
+    }
+
+    pub(crate) fn current_automation(
+        &self,
+        stamp: ndms_session::Stamp,
+    ) -> Option<&automation::Publication> {
+        self.automation
+            .as_ref()
+            .filter(|publication| publication.stamp == stamp)
     }
 
     #[cfg(feature = "worker")]
     pub(crate) fn enables(&self, operation: &str) -> bool {
+        if operation == "add_plugin_param_automation" {
+            return self.automation.is_some();
+        }
         let instrument = operation != "add_plugin_effect";
-        self.0.iter().any(|entry| entry.instrument == instrument)
+        self.entries
+            .iter()
+            .any(|entry| entry.instrument == instrument)
     }
 }
 
@@ -137,7 +167,7 @@ impl Action {
     ) -> Result<Option<Staged>, &'static str> {
         let instrument = !matches!(self.target, Target::Effect(_));
         let Some(entry) = catalog
-            .0
+            .entries
             .iter()
             .find(|entry| entry.index == self.index && entry.instrument == instrument)
         else {

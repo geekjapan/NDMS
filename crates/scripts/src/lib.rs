@@ -869,6 +869,7 @@ impl ScriptHost {
                     tempo_automated: session.tempo_automated(),
                     key: session.document().project_key(),
                     master_devices,
+                    master_layout_changed: false,
                     racks,
                     rack_chains,
                     rack_layouts,
@@ -903,6 +904,7 @@ impl ScriptHost {
             version_publication: None,
             appearance_publication: None,
             live_publication: None,
+            user_preset_resolver: None,
             sample_publication: None,
             source_publication: None,
         })
@@ -950,6 +952,16 @@ impl ScriptHost {
             None
         };
         check()?;
+        let plugin_catalog =
+            plugin_edits::Catalog::decode(run.request.project.shared_live.as_deref())
+                .map_err(ScriptError::Input)?;
+        if plugin_catalog.automation.is_some()
+            && plugin_catalog.current_automation(run.stamp).is_none()
+        {
+            return Err(ScriptError::Input(
+                "hosted automation is not shared for this revision",
+            ));
+        }
         let outcome = process::evaluate(&self.executable, &run.request, check)?;
         let output = outcome.map_err(|failure| {
             failure.into_error(javascript_line_breaks(&run.request.source).count() + 1)
@@ -959,9 +971,6 @@ impl ScriptHost {
         }
         let (destructive_operations, validate_clip_edits) =
             validate_edit_access(&run.request, &output)?;
-        let plugin_catalog =
-            plugin_edits::Catalog::decode(run.request.project.shared_live.as_deref())
-                .map_err(ScriptError::Input)?;
         let mut arrangement = run.request.arrangement;
         let mut project = run.request.project;
         let mut ids = run.ids;
@@ -976,7 +985,21 @@ impl ScriptHost {
                 return Err(ScriptError::Input("MIDI previews cannot make changes"));
             }
             project.sidechains.observe_edit(&edit);
-            if let Some(action) = plugin_edits::Action::from_edit(&edit) {
+            if matches!(edit, wire::Edit::AddPluginParamAutomation { .. }) {
+                let grant = plugin_catalog
+                    .current_automation(run.stamp)
+                    .filter(|_| run.live_publication.is_some())
+                    .ok_or(ScriptError::Input(
+                        "hosted automation is not shared for this revision",
+                    ))?;
+                let (_, target) = grant
+                    .stage(&mut project, &edit)
+                    .map_err(ScriptError::Input)?
+                    .ok_or(ScriptError::Input("invalid hosted automation target"))?;
+                let target =
+                    target.ok_or(ScriptError::Input("duplicate staged hosted automation"))?;
+                commands.push(Command::AddAutomationLane { target });
+            } else if let Some(action) = plugin_edits::Action::from_edit(&edit) {
                 if run.live_publication.is_none() {
                     return Err(ScriptError::Input("plug-in catalog is not shared"));
                 }
@@ -1056,14 +1079,24 @@ impl ScriptHost {
                     preset: preset?,
                 });
                 loaded_mosaic_preset = true;
-            } else if let Some(request) = factory_presets::FactoryRequest::from_edit(&edit) {
+            } else if let Some(request) = factory_presets::PresetRequest::from_edit(&edit) {
+                if matches!(request, factory_presets::PresetRequest::User { .. })
+                    && run.user_preset_resolver.is_none()
+                {
+                    return Err(ScriptError::Input("user preset edits are not approved"));
+                }
                 let mut reservation = None;
                 let staged = request
-                    .stage(&mut project, &mut arrangement, || {
-                        let (id, reserved) = reserved.next()?;
-                        reservation = Some(reserved);
-                        Some(id)
-                    })
+                    .stage(
+                        &mut project,
+                        &mut arrangement,
+                        || {
+                            let (id, reserved) = reserved.next()?;
+                            reservation = Some(reserved);
+                            Some(id)
+                        },
+                        |reference| (run.user_preset_resolver.as_deref()?)(reference),
+                    )
                     .map_err(ScriptError::Input)?;
                 staged.append_commands(&mut ids, reservation, &mut commands)?;
             } else if let Some((track, destination)) = sample_info::import::stage_destination(
@@ -1766,7 +1799,10 @@ fn validate_edit_access(
         let operation = edit.destructive_operation();
         let requires_change = edit.requires_change_tool();
         let grant = provenance.next_if(|grant| grant.index == index);
-        if plugin_edits::Action::from_edit(edit).is_some()
+        if (matches!(
+            edit,
+            wire::Edit::ApplyUserPreset { .. } | wire::Edit::AddPluginParamAutomation { .. }
+        ) || plugin_edits::Action::from_edit(edit).is_some())
             && (!matches!(request.mode, RunMode::Run)
                 || request.project.shared_live.is_none()
                 || !direct_change
@@ -1855,6 +1891,7 @@ pub struct ScriptRun {
     version_publication: Option<project_history::PublicationCheck>,
     appearance_publication: Option<theme::PublicationCheck>,
     live_publication: Option<Box<live::PublicationCheck>>,
+    user_preset_resolver: Option<Box<live::UserPresetResolver>>,
     sample_publication: Option<sample_info::publication::PublicationCheck>,
     source_publication: Option<source_reads::PublicationCheck>,
 }

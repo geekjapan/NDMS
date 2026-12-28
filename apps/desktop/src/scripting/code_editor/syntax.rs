@@ -1,13 +1,39 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+// Syntax weights follow Nota DAW at ea4778c2. Copyright (c) 2026 Nota DAW Team and contributors.
 
 use std::{borrow::Cow, ops::Range};
 
 use eframe::egui::{
-    Color32, TextStyle, Ui,
+    Color32, FontFamily, FontId, TextStyle, Ui,
     text::{LayoutJob, TextFormat},
 };
 
 use crate::theme;
+
+pub(super) struct EditorFonts {
+    pub regular: FontId,
+    semibold: FontId,
+}
+
+impl EditorFonts {
+    pub(super) fn resolve(ui: &Ui) -> Self {
+        let mono = TextStyle::Monospace.resolve(ui.style());
+        ui.fonts(|fonts| {
+            let resolve = |name: &'static str| {
+                let family = FontFamily::Name(name.into());
+                if fonts.definitions().families.contains_key(&family) {
+                    FontId::new(mono.size, family)
+                } else {
+                    mono.clone()
+                }
+            };
+            Self {
+                regular: resolve(theme::SCRIPT_REGULAR),
+                semibold: resolve(theme::SCRIPT_SEMIBOLD),
+            }
+        })
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ink {
@@ -38,19 +64,22 @@ impl Ink {
 }
 
 pub(super) fn job(
-    ui: &Ui,
+    fonts: &EditorFonts,
+    dark: bool,
     source: &str,
     range: Range<usize>,
     display: impl Fn(&str) -> Cow<'_, str>,
 ) -> LayoutJob {
-    let font_id = TextStyle::Monospace.resolve(ui.style());
-    let dark = ui.visuals().dark_mode;
     let mut job = LayoutJob::default();
     let mut append = |start: usize, end: usize, ink: Ink| {
         let start = start.max(range.start);
         let end = end.min(range.end);
         if start < end {
-            let format = TextFormat::simple(font_id.clone(), ink.color(dark));
+            let font = match ink {
+                Ink::Keyword | Ink::Nota => &fonts.semibold,
+                _ => &fonts.regular,
+            };
+            let format = TextFormat::simple(font.clone(), ink.color(dark));
             job.append(&display(&source[start..end]), 0.0, format);
         }
     };
@@ -71,7 +100,7 @@ pub(super) fn job(
     job
 }
 
-// shortcut: this matches the editor's lexical colors without parsing expressions, upgrade if
+// shortcut: this matches the editor's lexical styling without parsing expressions, upgrade if
 // regex literals or template substitutions need their own highlighting.
 fn token(source: &str) -> (usize, Ink) {
     let first = source.chars().next().unwrap();

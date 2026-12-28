@@ -91,6 +91,11 @@ pub(crate) fn reveal_folder(path: &Path) -> Result<(), String> {
     launch(command_for(path, true)?)
 }
 
+pub(crate) fn reveal_project(path: &Path) -> Result<(), String> {
+    let command = command_for_location(path, true, true)?;
+    launch(command)
+}
+
 fn launch(mut command: Command) -> Result<(), String> {
     let mut child = command
         .spawn()
@@ -104,6 +109,10 @@ fn command(path: &Path) -> Result<Command, String> {
 }
 
 fn command_for(path: &Path, folder: bool) -> Result<Command, String> {
+    command_for_location(path, folder, !folder)
+}
+
+fn command_for_location(path: &Path, folder: bool, select: bool) -> Result<Command, String> {
     let kind = if folder { "folder" } else { "file" };
     if !path.is_absolute()
         || !path.canonicalize().is_ok_and(|resolved| resolved == path)
@@ -120,7 +129,7 @@ fn command_for(path: &Path, folder: bool) -> Result<Command, String> {
     #[cfg(target_os = "macos")]
     return Ok({
         let mut open = Command::new("/usr/bin/open");
-        if !folder {
+        if select {
             open.arg("-R");
         }
         open.arg(path);
@@ -129,10 +138,10 @@ fn command_for(path: &Path, folder: bool) -> Result<Command, String> {
     #[cfg(target_os = "linux")]
     return Ok({
         let mut open = Command::new("xdg-open");
-        open.arg(if folder {
-            path
+        open.arg(if select {
+            path.parent().ok_or("The location has no parent.")?
         } else {
-            path.parent().expect("absolute file has a parent")
+            path
         });
         open
     });
@@ -152,10 +161,10 @@ fn command_for(path: &Path, folder: bool) -> Result<Command, String> {
         // Explorer parses its comma-separated options itself.
         let windows = std::env::var_os("SystemRoot").ok_or("Windows directory unavailable.")?;
         let mut open = Command::new(std::path::PathBuf::from(windows).join("explorer.exe"));
-        if folder {
-            open.arg(path);
-        } else {
+        if select {
             open.raw_arg(format!(r#"/select,"{path}""#));
+        } else {
+            open.arg(path);
         }
         open
     });

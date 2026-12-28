@@ -1573,3 +1573,188 @@ fn f0463_cross_section_clipboard_pastes_supported_sections_into_existing_rack_ch
     assert_eq!(session.rack_state(rack).unwrap(), state);
     assert!(!session.can_undo());
 }
+
+#[cfg(any(
+    target_os = "macos",
+    all(
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+#[test]
+fn f1669_detached_drum_card_routes_loading_controls_to_its_pad_instrument() {
+    use crate::playback::hosted_loading::{Action, Status};
+    use egui::accesskit::{Action as UiAction, ActionRequest, TreeUpdate};
+    use ndms_plugins::PluginId;
+    use ndms_racks::{Chain as RackChain, Payload};
+    use ndms_session::RackHostedAddress;
+
+    let plugin = PluginId::Vst2(42);
+    let mut drum = RackState::empty(RackKind::Drum);
+    drum.chains.push(RackChain {
+        instrument: Child {
+            plugin_id: plugin.to_string(),
+            ..Child::default()
+        },
+        trigger: 36,
+        ..RackChain::default()
+    });
+    let mut root = RackState::empty(RackKind::Instrument);
+    root.chains.push(RackChain {
+        instrument: Child {
+            kind: 4,
+            payload: Payload::Rack(Box::new(drum)),
+            ..Child::default()
+        },
+        ..RackChain::default()
+    });
+    let (doc, reference) = ProjectDocument::new()
+        .with_plugin_state(&root.encode().unwrap())
+        .unwrap();
+    let doc = doc
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "tracks": [{"type": 1, "instrument": {"kind": 3, "state": reference}}]
+        }))
+        .unwrap();
+    let mut session = ProjectSession::new(doc);
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let stamp = session
+        .apply(
+            session.stamp(),
+            &[Command::EditNestedDrumRack {
+                rack,
+                outer_chain: 0,
+                edit: RackEdit::ActivateHostedChild {
+                    chain: 0,
+                    slot: None,
+                    plugin_id: plugin,
+                },
+            }],
+        )
+        .unwrap();
+    let device = session
+        .rack_hosted_id(
+            rack,
+            RackHostedAddress {
+                drum: Some(0),
+                chain: 0,
+                slot: None,
+            },
+        )
+        .unwrap();
+
+    let mut hosted = super::super::plugins::PluginInspector::default();
+    hosted.rack_approved.insert(device, None);
+    let mut inspector = RackInspector {
+        loaded: Some((
+            CacheKey {
+                stamp,
+                device: rack,
+            },
+            Ok(RackDetails::from_state(&root)),
+        )),
+        ..Default::default()
+    };
+    let ctx = test_context();
+    ctx.enable_accesskit();
+    let mut time = 0.0;
+    let mut paint = |hosted: &mut super::super::plugins::PluginInspector, events| {
+        time += 0.5;
+        let tracks = session.document().manifest()["tracks"].as_array().unwrap();
+        let node = &tracks[0];
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(300.0, 900.0),
+                )),
+                events,
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut commands = Vec::new();
+                    inspector.show_detached_drum(
+                        ui,
+                        Chain {
+                            session: &session,
+                            track,
+                            tracks,
+                            node,
+                            len: 1,
+                            language: Default::default(),
+                        },
+                        Card {
+                            id: rack,
+                            stage: DeviceKind::Instrument,
+                            slot: 0,
+                            value: &node["instrument"],
+                        },
+                        0,
+                        &mut commands,
+                        RackSurface {
+                            dock: None,
+                            meters: None,
+                            drum_audition: false,
+                            plugins: &[],
+                            plugin_visibility: &Default::default(),
+                            hosted: Some(hosted),
+                        },
+                    );
+                    assert!(commands.is_empty());
+                });
+            },
+        )
+        .platform_output
+        .accesskit_update
+        .unwrap()
+    };
+    let click = |tree: &TreeUpdate, label: &str| {
+        let target = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.label().or(node.value()) == Some(label)
+                    && node.supports_action(UiAction::Click)
+            })
+            .unwrap_or_else(|| panic!("no click action for {label}"))
+            .0;
+        vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: UiAction::Click,
+            target,
+            data: None,
+        })]
+    };
+    for label in ["Chain", &plugin.to_string()] {
+        let tree = paint(&mut hosted, vec![]);
+        paint(&mut hosted, click(&tree, label));
+    }
+    hosted
+        .playback_loads
+        .insert((track, device), Status::TimedOut);
+    let tree = paint(&mut hosted, vec![]);
+    assert!(tree.nodes.iter().any(|(_, node)| {
+        node.label() == Some("Instrument is silent until it loads.")
+            || node.value() == Some("Instrument is silent until it loads.")
+    }));
+    for label in ["Keep waiting", "Give up", "Try again"] {
+        if label == "Try again" {
+            hosted
+                .playback_loads
+                .insert((track, device), Status::Failed("Synthetic failure".into()));
+        }
+        let tree = paint(&mut hosted, vec![]);
+        paint(&mut hosted, click(&tree, label));
+        let action = hosted.playback_load_action.take().unwrap();
+        assert_eq!((action.0, action.1, action.2), (stamp, track, device));
+        assert!(matches!(
+            (label, action.3),
+            ("Keep waiting", Action::KeepWaiting)
+                | ("Give up", Action::GiveUp)
+                | ("Try again", Action::Retry)
+        ));
+    }
+}

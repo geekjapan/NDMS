@@ -116,7 +116,7 @@ fn buffer_label(language: Language, rate: Option<u32>, frames: Option<u32>) -> S
     };
     match rate {
         Some(rate) if rate > 0 => {
-            let latency = f64::from(frames) * 1000.0 / f64::from(rate);
+            let latency = frame_ms(frames, rate);
             format!("{frames}    {latency:.1} ms")
         }
         _ => frames.to_string(),

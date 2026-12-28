@@ -5,8 +5,10 @@ pub(crate) mod import;
 pub(crate) mod library;
 mod package;
 mod remembered;
+mod replacement;
 mod review_targets;
 mod source_share;
+pub(crate) use replacement::{ApprovedReplacement, ReplacementReview, source_edit};
 pub(crate) use review_targets::{ReviewLocation, ReviewTarget};
 pub(crate) use source_share::ReviewedAudioSource;
 
@@ -100,6 +102,13 @@ pub(crate) enum Action {
         stamp: Stamp,
         review: Arc<Review>,
     },
+    ReviewReplacement {
+        stamp: Stamp,
+        device: Device,
+        source: String,
+        samples: Arc<[(u8, Vec<u8>)]>,
+    },
+    ReplaceLive(Box<ReplacementReview>),
     Revoke {
         stamp: Stamp,
         device: Target,
@@ -123,6 +132,15 @@ pub(crate) enum Notice {
         device: Target,
         telemetry: Arc<CustomTelemetry>,
         remembered: bool,
+    },
+    ReplacementReviewed(Box<ReplacementReview>),
+    ReplacementQueued(Target),
+    ReplacementApplied {
+        stamp: Stamp,
+        review: Arc<Review>,
+        telemetry: Arc<CustomTelemetry>,
+        remembered: bool,
+        library: library::CardLibrary,
     },
     Revoked(Target),
     Exported(Device),
@@ -153,10 +171,12 @@ struct BundleIdentity {
 }
 
 struct Consent {
+    instance: u64,
     key: Key,
     review: Arc<Review>,
     program: Program,
-    token: Approval,
+    token: Option<Approval>,
+    outgoing_tail: Option<Approval>,
     samples: [Option<CustomSample>; 8],
     source_lease: Arc<()>,
     source_stamp: Stamp,
@@ -166,7 +186,18 @@ struct Consent {
 
 impl Drop for Consent {
     fn drop(&mut self) {
-        self.token.revoke();
+        if let Some(token) = &self.token {
+            token.revoke();
+        }
+        self.revoke_tail();
+    }
+}
+
+impl Consent {
+    fn revoke_tail(&mut self) {
+        if let Some(token) = self.outgoing_tail.take() {
+            token.revoke();
+        }
     }
 }
 
@@ -179,6 +210,7 @@ pub(crate) struct Reviews<'a> {
 #[derive(Default)]
 pub(crate) struct Approvals {
     active: BTreeMap<GrantKey, Consent>,
+    next_instance: u64,
     // Old render graphs may retain samples after the corresponding grant is revoked.
     resident_samples: Vec<std::sync::Weak<[f32]>>,
     remembered: Remembered,
@@ -269,6 +301,9 @@ impl Approvals {
         self.active.retain(|target, grant| {
             matches!(target, GrantKey::Master(_)) || !self.remembered.keys.contains(&grant.key)
         });
+        for grant in self.active.values_mut() {
+            grant.revoke_tail();
+        }
         self.remembered.keys.clear();
         self.remembered.changed = true;
         self.active.len() != before
@@ -322,8 +357,14 @@ impl Approvals {
                             .is_some_and(|key| key.binding == binding)
                         {
                             let device = Device { track, id, stage };
-                            let review =
-                                Review::from_bundle(session, device.into(), row, stored, kind);
+                            let review = Review::from_bundle(
+                                session.stamp().generation,
+                                session.document(),
+                                device.into(),
+                                row,
+                                stored,
+                                kind,
+                            );
                             if let Ok(key) = review.key()
                                 && self.remembered.keys.contains(&key)
                             {
@@ -342,6 +383,7 @@ impl Approvals {
                 return false;
             }
             if grant.source_stamp != session.stamp() {
+                grant.revoke_tail();
                 grant.source_stamp = session.stamp();
                 grant.source_lease = Arc::new(());
             }
@@ -361,8 +403,10 @@ impl Approvals {
             | Action::Library { stamp, .. }
             | Action::Approve { stamp, .. }
             | Action::Remember { stamp, .. }
+            | Action::ReviewReplacement { stamp, .. }
             | Action::Revoke { stamp, .. }
             | Action::ClearFault { stamp, .. } => *stamp,
+            Action::ReplaceLive(..) => return Err("Live replacement requires playback.".into()),
         };
         if stamp != session.stamp() {
             return Err("The project changed. Open the current device before continuing.".into());
@@ -437,6 +481,16 @@ impl Approvals {
                         && self.remembered.keys.contains(&key),
                 })
             }
+            Action::ReviewReplacement {
+                device,
+                source,
+                samples,
+                ..
+            } => {
+                let review = self.review_replacement(session, device, &source, &samples)?;
+                Ok(Notice::ReplacementReviewed(Box::new(review)))
+            }
+            Action::ReplaceLive(..) => unreachable!("handled before dispatch"),
             Action::Revoke { device, .. } => {
                 let active = self.active.remove(&device.key());
                 if matches!(device, Target::Master(_)) {
@@ -501,6 +555,26 @@ impl Approvals {
         if let Some(telemetry) = self.telemetry(&review, session.stamp()) {
             return Ok(telemetry.clone());
         }
+        let instance = self
+            .next_instance
+            .checked_add(1)
+            .ok_or("Custom DSP instance IDs are exhausted.")?;
+        let consent =
+            self.build_consent(session.document(), session.stamp(), instance, review, key)?;
+        self.next_instance = instance;
+        let telemetry = consent.telemetry.clone();
+        self.active.insert(consent.review.target.key(), consent);
+        Ok(telemetry)
+    }
+
+    fn build_consent(
+        &mut self,
+        document: &ProjectDocument,
+        stamp: Stamp,
+        instance: u64,
+        review: Arc<Review>,
+        key: Key,
+    ) -> Result<Consent, String> {
         self.release_unused_samples();
         let used: usize = self
             .resident_samples
@@ -510,32 +584,25 @@ impl Approvals {
             .sum();
         // Two fully loaded instruments can overlap their replacements during graph handoff.
         const BUDGET: usize = ndms_custom::MAX_SAMPLE_PCM_BYTES * 4;
-        let samples = bundle::samples(
-            session.document(),
-            &review.samples,
-            BUDGET.saturating_sub(used),
-        )?;
-        self.resident_samples
-            .extend(samples.iter().flatten().map(|s| Arc::downgrade(&s.data)));
+        let samples = bundle::samples(document, &review.samples, BUDGET.saturating_sub(used))?;
         let token = Approval::for_reviewed_digest(ProgramDigest::from_bytes(key.program));
         let program =
             Program::load(&review.bytes, Some(token.clone())).map_err(|error| error.to_string())?;
-        let telemetry = Arc::new(CustomTelemetry::default());
-        self.active.insert(
-            review.target.key(),
-            Consent {
-                key,
-                review,
-                program,
-                token,
-                samples,
-                source_lease: Arc::new(()),
-                source_stamp: session.stamp(),
-                deferred_live_audio: false,
-                telemetry: telemetry.clone(),
-            },
-        );
-        Ok(telemetry)
+        self.resident_samples
+            .extend(samples.iter().flatten().map(|s| Arc::downgrade(&s.data)));
+        Ok(Consent {
+            instance,
+            key,
+            review,
+            program,
+            token: Some(token),
+            outgoing_tail: None,
+            samples,
+            source_lease: Arc::new(()),
+            source_stamp: stamp,
+            deferred_live_audio: false,
+            telemetry: Arc::new(CustomTelemetry::default()),
+        })
     }
 
     pub(crate) fn reviews(&mut self, session: &ProjectSession) -> Reviews<'_> {
@@ -610,11 +677,12 @@ impl Approvals {
     pub(crate) fn reset_live_audio_deferral(&mut self) {
         for grant in self.active.values_mut() {
             grant.deferred_live_audio = false;
+            grant.revoke_tail();
         }
     }
 
     pub(crate) fn live_plan(&self, session: &ProjectSession) -> Result<Plan, String> {
-        self.prepare_selected_plan(session, false)(session.document())
+        self.prepare_selected_plan(session, false, None)(session.document())
     }
 
     pub(crate) fn plan(&self, session: &ProjectSession) -> Result<Plan, String> {
@@ -625,20 +693,25 @@ impl Approvals {
         &self,
         session: &ProjectSession,
     ) -> impl FnOnce(&ProjectDocument) -> Result<Plan, String> + use<> {
-        self.prepare_selected_plan(session, true)
+        self.prepare_selected_plan(session, true, None)
     }
 
     fn prepare_selected_plan(
         &self,
         session: &ProjectSession,
         include_deferred: bool,
+        replacement: Option<&Consent>,
     ) -> impl FnOnce(&ProjectDocument) -> Result<Plan, String> + use<> {
         let generation = session.stamp().generation;
         let grants: Vec<_> = self
             .active
             .values()
-            .enumerate()
-            .filter_map(|(index, grant)| {
+            .filter_map(|grant| {
+                let successor = replacement
+                    .filter(|replacement| replacement.review.target == grant.review.target);
+                let predecessor =
+                    successor.map(|_| grant.token.as_ref().expect("active approval").clone());
+                let grant = successor.unwrap_or(grant);
                 if grant.review.generation != generation
                     || (!include_deferred && grant.deferred_live_audio)
                 {
@@ -646,12 +719,13 @@ impl Approvals {
                 }
                 let (row, _) = resolve(session, grant.review.target)?;
                 Some((
-                    index as u64 + 1,
+                    grant.instance,
                     row,
                     grant.review.clone(),
                     grant.program.clone(),
                     grant.samples.clone(),
                     grant.telemetry.clone(),
+                    predecessor,
                 ))
             })
             .collect();
@@ -660,8 +734,13 @@ impl Approvals {
                 needed: contains_custom(document),
                 ..Plan::default()
             };
-            for (instance, row, review, program, samples, telemetry) in grants {
+            for (instance, row, review, program, samples, telemetry, predecessor) in grants {
                 let Some(stored) = review.stored_at(document, row) else {
+                    if predecessor.is_some() {
+                        return Err(
+                            "The reviewed replacement could not be bound to this graph.".into()
+                        );
+                    }
                     continue;
                 };
                 let state = SavedState::from_parts(
@@ -682,6 +761,11 @@ impl Approvals {
                 plan.programs
                     .register_verified(instance, program, samples, telemetry)
                     .map_err(|error| error.to_string())?;
+                if let Some(predecessor) = predecessor {
+                    plan.programs
+                        .expect_predecessor(instance, &predecessor)
+                        .map_err(|error| error.to_string())?;
+                }
             }
             Ok(plan)
         }
@@ -770,11 +854,19 @@ impl Review {
             Target::Track(device) => kind(device.stage, row).expect("resolved custom kind"),
             Target::Master(_) => Kind::Audio,
         };
-        Ok(Self::from_bundle(session, target, row, stored, expected))
+        Ok(Self::from_bundle(
+            session.stamp().generation,
+            session.document(),
+            target,
+            row,
+            stored,
+            expected,
+        ))
     }
 
     fn from_bundle(
-        session: &ProjectSession,
+        generation: u64,
+        document: &ProjectDocument,
         target: Target,
         row: &Value,
         stored: bundle::Stored,
@@ -812,9 +904,7 @@ impl Review {
                 .map(|(name, fingerprint)| {
                     if fingerprint == [0; 32] {
                         name
-                    } else if let Some(seconds) =
-                        bundle::sample_seconds(session.document(), fingerprint)
-                    {
+                    } else if let Some(seconds) = bundle::sample_seconds(document, fingerprint) {
                         format!("{name} · {seconds:.2} s")
                     } else {
                         format!("{name} · Missing or invalid WAV")
@@ -830,9 +920,8 @@ impl Review {
             source,
             validation,
             samples,
-            generation: session.stamp().generation,
-            master_chain: matches!(target, Target::Master(_))
-                .then(|| master_chain(session.document())),
+            generation,
+            master_chain: matches!(target, Target::Master(_)).then(|| master_chain(document)),
             identity: stored.identity,
             bytes,
             state: stored.state,

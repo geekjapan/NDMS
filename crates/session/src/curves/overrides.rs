@@ -381,6 +381,12 @@ impl ProjectSession {
         Ok(resumed.len())
     }
 
+    /// Return manual takeover state for the track's volume and pan lanes, in that order.
+    pub fn track_mix_overrides(&self, track: TrackId) -> [bool; 2] {
+        [ManualTarget::Volume(track), ManualTarget::Pan(track)]
+            .map(|target| self.manual_automation.contains(&target))
+    }
+
     pub fn has_automation_overrides(&self) -> bool {
         self.automation_override_count() != 0
     }

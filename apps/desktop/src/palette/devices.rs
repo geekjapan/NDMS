@@ -304,7 +304,7 @@ impl ItemId {
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub(super) struct Target {
     pub(super) track: Option<TrackId>,
-    anchor: Option<DeviceId>,
+    pub(super) anchor: Option<DeviceId>,
 }
 
 impl Target {
@@ -312,15 +312,10 @@ impl Target {
         let frame = ctx.cumulative_frame_nr();
         let dock =
             ctx.data(|data| data.get_temp::<(u64, egui::Rect)>(Id::new("palette-device-dock")));
-        let focus = ctx.memory(|memory| memory.focused());
-        let chain_focus = ctx.data(|data| data.get_temp::<Id>(Id::new("palette-chain-focus")));
-        let from_chain = focus.is_some() && focus == chain_focus
-            || dock.is_some_and(|(drawn, bounds)| {
-                frame.saturating_sub(drawn) <= 1
-                    && focus
-                        .and_then(|id| ctx.read_response(id))
-                        .is_some_and(|response| bounds.intersects(response.interact_rect))
-            });
+        let bounds = dock
+            .filter(|(drawn, _)| frame.saturating_sub(*drawn) <= 1)
+            .map(|(_, bounds)| bounds);
+        let from_chain = super::device_chain_has_focus(ctx, bounds);
         let track = if !from_chain
             && app.view == View::Session
             && let Some(crate::studio::SessionSelection::Slot { track, .. }) =
@@ -711,6 +706,7 @@ impl Insert {
 }
 
 pub(crate) struct UndoNotice {
+    pub(super) viewport: egui::ViewportId,
     pub(super) stamp: Stamp,
     pub(super) message: String,
     pub(super) expires: f64,
@@ -723,9 +719,8 @@ impl Desktop {
         }) || !self.palette_available()
             || self.recording.busy()
             || self.device_editing_blocked()
-            || !ctx.input(|input| input.focused)
-            || self.ime_active
-            || self.ime_input
+            || !ctx.input_for(self.palette_host, super::input_focused)
+            || self.palette_host == egui::ViewportId::ROOT && (self.ime_active || self.ime_input)
         {
             return;
         }
@@ -791,9 +786,10 @@ impl Desktop {
         );
         if stamp != insert.stamp {
             self.palette_undo = Some(UndoNotice {
+                viewport: self.palette_host,
                 stamp,
                 message,
-                expires: ctx.input(|input| input.time) + 5.0,
+                expires: ctx.input_for(self.palette_host, |input| input.time) + 5.0,
             });
         }
         if insert.mode.keep_open {
@@ -803,7 +799,7 @@ impl Desktop {
                     anchor: device,
                 };
                 palette.focus_search = true;
-                ctx.request_repaint();
+                ctx.request_repaint_of(self.palette_host);
             }
         } else if self.palette.is_some() {
             self.toggle_palette(ctx);
@@ -829,6 +825,9 @@ impl Desktop {
         let Some(notice) = &self.palette_undo else {
             return;
         };
+        if notice.viewport != ctx.viewport_id() {
+            return;
+        }
         let remaining = notice.expires - ctx.input(|input| input.time);
         if remaining <= 0.0
             || self

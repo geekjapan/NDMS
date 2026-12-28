@@ -573,6 +573,7 @@ impl Keys {
 impl VoiceEngine for Keys {
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
         match PARAMETERS.get(index).map(|param| param.id) {
+            Some("sym") => self.params.sym = value,
             Some("dist") => self.params.dist = value,
             Some("tremdepth") => {
                 self.params.tremdepth = value;

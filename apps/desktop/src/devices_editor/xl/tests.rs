@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use eframe::egui::{
+    self, Context, Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, Rect,
+    accesskit::{Action, ActionRequest},
+    vec2,
+};
+use ndms_project::ProjectDocument;
+use ndms_session::{Command, DeviceKind, ProjectSession, TrackId};
+
+use crate::{
+    devices_editor::{DeviceEditor, tests as editor},
+    settings::Language,
+    theme::WELL,
+};
+
+struct Dock {
+    ctx: Context,
+    editor: DeviceEditor,
+    size: egui::Vec2,
+}
+
+impl Dock {
+    fn new() -> Self {
+        let ctx = editor::test_context();
+        ctx.enable_accesskit();
+        ctx.set_embed_viewports(true);
+        Self {
+            ctx,
+            editor: DeviceEditor::default(),
+            size: vec2(1050.0, 1100.0),
+        }
+    }
+
+    fn draw(
+        &mut self,
+        song: &ProjectSession,
+        track: TrackId,
+        events: Vec<Event>,
+    ) -> (FullOutput, Vec<Command>) {
+        let mut commands = Vec::new();
+        let output = self.ctx.run(
+            RawInput {
+                events,
+                time: Some(self.ctx.input(|input| input.time) + 0.1),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+                ..Default::default()
+            },
+            |ctx| {
+                commands.clear();
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    self.editor
+                        .show_dock(ui, song, Some(track), Language::English, &mut commands);
+                });
+                self.editor.show_window(
+                    ctx,
+                    song,
+                    Language::English,
+                    false,
+                    &mut commands,
+                    |_, _| {},
+                );
+            },
+        );
+        assert!(
+            output
+                .viewport_output
+                .keys()
+                .all(|id| *id == egui::ViewportId::ROOT)
+        );
+        (output, commands)
+    }
+}
+
+fn click(output: &FullOutput, label: &str) -> Event {
+    click_above(output, label, f64::INFINITY)
+}
+
+fn click_above(output: &FullOutput, label: &str, limit: f64) -> Event {
+    let target = output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .filter_map(|(id, node)| {
+            (node.supports_action(Action::Click)
+                && node.label().is_some_and(|text| text.ends_with(label)))
+            .then(|| node.bounds().map(|bounds| (id, bounds.y0)))
+            .flatten()
+        })
+        .filter(|(_, y)| *y < limit)
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .unwrap_or_else(|| panic!("missing {label}"))
+        .0;
+    Event::AccessKitActionRequest(ActionRequest {
+        action: Action::Click,
+        target: *target,
+        data: None,
+    })
+}
+
+fn plots(output: &FullOutput) -> Vec<Rect> {
+    output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect) if rect.fill == WELL => Some(rect.rect),
+            _ => None,
+        })
+        .collect()
+}
+
+fn pointer(at: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+fn session() -> ProjectSession {
+    ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion": 39,
+                "tracks": [
+                    {"type": 0, "devices": [{"builtinKind": 7}, {"builtinKind": 7}]},
+                    {"type": 0, "devices": [{"builtinKind": 7}]}
+                ]
+            }))
+            .unwrap(),
+    )
+}
+
+fn view(song: &ProjectSession, slot: usize) -> f64 {
+    song.document().manifest()["tracks"][0]["devices"][slot]["params"][26]
+        .as_f64()
+        .unwrap_or(0.0)
+}
+
+#[test]
+fn f1376_xl_dock_moves_the_graph_and_preserves_edits_and_preset_view() {
+    let mut song = session();
+    let track = song.track_id(0).unwrap();
+    let device = song.device_id(track, DeviceKind::Audio, 1).unwrap();
+    let mut dock = Dock::new();
+    dock.editor.select_one(Some(device));
+
+    let (large, _) = dock.draw(&song, track, vec![]);
+    let [l] = &plots(&large)[..] else {
+        panic!("expected one L graph")
+    };
+    let activate = click(&large, "XL device view");
+    let (_, edits) = dock.draw(&song, track, vec![activate]);
+    song.apply(song.stamp(), &edits).unwrap();
+    assert_eq!(view(&song, 1), 2.0);
+
+    let (expanded, no_edits) = dock.draw(&song, track, vec![]);
+    assert!(no_edits.is_empty());
+    let [xl] = plots(&expanded)[..] else {
+        panic!("expected one XL graph")
+    };
+    assert!(xl.width() > l.width() + 100.0 && xl.height() > l.height() + 50.0);
+    let chain = editor::text_position(&expanded.shapes, "Audio Effects");
+    assert!(xl.bottom() < chain.y);
+    assert!(editor::find_text_position(&expanded.shapes, "Show XL editor above").is_some());
+    let after_size = song.document().manifest().clone();
+
+    let start = xl.center();
+    let end = start + vec2(-xl.width() * 0.2, -20.0);
+    assert!(
+        dock.draw(
+            &song,
+            track,
+            vec![Event::PointerMoved(start), pointer(start, true)]
+        )
+        .1
+        .is_empty()
+    );
+    assert!(
+        dock.draw(&song, track, vec![Event::PointerMoved(end)])
+            .1
+            .is_empty()
+    );
+    let (_, edits) = dock.draw(&song, track, vec![pointer(end, false)]);
+    assert!(edits.iter().any(|edit| matches!(
+        edit,
+        Command::SetDeviceParameter { device: target, index: 0, value }
+            if *target == device && *value < 0.5
+    )));
+    song.apply(song.stamp(), &edits).unwrap();
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(*song.document().manifest(), after_size);
+
+    let (expanded, _) = dock.draw(&song, track, vec![]);
+    let next = click(&expanded, "Next preset");
+    let (_, edits) = dock.draw(&song, track, vec![next]);
+    assert!(matches!(&edits[..], [Command::ApplyDevicePreset { .. }]));
+    song.apply(song.stamp(), &edits).unwrap();
+    assert_eq!(view(&song, 1), 2.0);
+
+    let mut reopened = Dock::new();
+    reopened.size = vec2(240.0, 350.0);
+    let reopened_song = ProjectSession::new(song.document().clone());
+    let reopened_track = reopened_song.track_id(0).unwrap();
+    let (narrow, edits) = reopened.draw(&reopened_song, reopened_track, vec![]);
+    assert!(edits.is_empty());
+    let [graph] = plots(&narrow)[..] else {
+        panic!("expected one narrow XL graph")
+    };
+    assert!(graph.width() > 100.0 && graph.right() <= reopened.size.x);
+    let close = click(&narrow, "Close XL");
+    let (_, edits) = reopened.draw(&reopened_song, reopened_track, vec![close]);
+    assert!(matches!(
+        &edits[..],
+        [Command::SetDeviceParameter {
+            index: 26,
+            value: 0.0,
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn f1376_xl_dock_replaces_its_owner_and_can_pop_out() {
+    let mut song = session();
+    let track = song.track_id(0).unwrap();
+    let first = song.device_id(track, DeviceKind::Audio, 0).unwrap();
+    song.apply(
+        song.stamp(),
+        &[Command::SetDeviceParameter {
+            device: first,
+            index: 26,
+            value: 2.0,
+        }],
+    )
+    .unwrap();
+
+    let mut dock = Dock::new();
+    let (first_xl, _) = dock.draw(&song, track, vec![]);
+    let other = click(&first_xl, "XL device view");
+    let (_, edits) = dock.draw(&song, track, vec![other]);
+    song.apply(song.stamp(), &edits).unwrap();
+    assert_eq!([view(&song, 0), view(&song, 1)], [0.0, 2.0]);
+    song.undo(song.stamp()).unwrap();
+    assert_eq!([view(&song, 0), view(&song, 1)], [2.0, 0.0]);
+    song.redo(song.stamp()).unwrap();
+
+    let (elsewhere, _) = dock.draw(&song, song.track_id(1).unwrap(), vec![]);
+    assert!(editor::find_text_position(&elsewhere.shapes, "Close XL").is_none());
+    let (expanded, _) = dock.draw(&song, track, vec![]);
+    let [graph] = plots(&expanded)[..] else {
+        panic!("expected the new owner's XL graph")
+    };
+    let pop_out = click_above(
+        &expanded,
+        "Open this device in a separate window",
+        f64::from(graph.top()),
+    );
+    let (_, edits) = dock.draw(&song, track, vec![pop_out]);
+    assert!(matches!(
+        &edits[..],
+        [Command::SetDeviceParameter {
+            index: 26,
+            value: 0.0,
+            ..
+        }]
+    ));
+    song.apply(song.stamp(), &edits).unwrap();
+    assert_eq!(view(&song, 1), 0.0);
+    dock.draw(&song, track, vec![]);
+    let (detached, edits) = dock.draw(&song, track, vec![]);
+    assert!(edits.is_empty());
+    assert!(editor::find_text_position(&detached.shapes, "Envelope").is_some());
+    assert!(editor::find_text_position(&detached.shapes, "Show XL editor above").is_none());
+}

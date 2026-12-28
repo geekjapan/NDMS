@@ -29,6 +29,18 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::with_sample(
+            Audio {
+                sample_rate: 48_000,
+                frames: (0..4800)
+                    .map(|i| [((i % 64) as f32 - 32.0) * 0.01; 2])
+                    .collect(),
+            },
+            1,
+        )
+    }
+
+    fn with_sample(audio: Audio, channels: u16) -> Self {
         let document = ProjectDocument::new()
             .with_manifest(json!({
                 "formatVersion":39,
@@ -40,16 +52,7 @@ impl Harness {
             .unwrap();
         let mut session = ProjectSession::new(document);
         let track = session.track_id(0).unwrap();
-        let sample = PreparedAudio::stage(
-            Arc::new(Audio {
-                sample_rate: 48_000,
-                frames: (0..4800)
-                    .map(|i| [((i % 64) as f32 - 32.0) * 0.01; 2])
-                    .collect(),
-            }),
-            1,
-        )
-        .unwrap();
+        let sample = PreparedAudio::stage(Arc::new(audio), channels).unwrap();
         let (preview, _) = session
             .preview_mosaic_program(
                 session.stamp(),
@@ -61,6 +64,11 @@ impl Harness {
             )
             .unwrap();
         session.commit_preview(preview).unwrap();
+        Self::with_session(session)
+    }
+
+    fn with_session(session: ProjectSession) -> Self {
+        let track = session.track_id(0).unwrap();
         let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
         let editor = DeviceEditor {
             selected: Some(device),
@@ -430,4 +438,190 @@ fn mosaic_map_numeric_edit_and_live_scope_reach_the_card() {
         Shape::Rect(rect) if rect.fill == theme::color(theme::WELL) && rect.rect.height() == 47.0))
     );
     assert!(crate::devices_editor::tests::find_text_position(&mini.shapes, "Key low").is_none());
+}
+
+#[test]
+fn mosaic_waveform_edits_four_markers_with_undo_and_persistence() {
+    use std::time::{Duration, Instant};
+
+    use ndms_session::MosaicLoop;
+
+    fn wave(h: &mut Harness) -> Rect {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let output = h.render();
+            if let Some(rect) = output.shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Rect(shape)
+                    if shape.fill == theme::color(theme::WELL) && shape.rect.height() == 96.0 =>
+                {
+                    Some(shape.rect.shrink(7.0))
+                }
+                _ => None,
+            }) {
+                assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                    Shape::LineSegment { points, stroke } if stroke.color == theme::color(theme::MUTED)
+                        && rect.contains(points[0]) && points[0].y != points[1].y)));
+                let tree = output.platform_output.accesskit_update.unwrap();
+                for name in ["Sample start", "Sample end", "Loop start", "Loop end"] {
+                    assert!(
+                        tree.nodes
+                            .iter()
+                            .any(|(_, node)| node.label() == Some(name)),
+                        "{name}"
+                    );
+                }
+                return rect;
+            }
+            assert!(Instant::now() < deadline, "Mosaic waveform did not load");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    let mut h = Harness::new();
+    h.session
+        .apply(
+            h.session.stamp(),
+            &[Command::EditMosaic {
+                track: h.track,
+                edit: MosaicEdit::Zone {
+                    index: 0,
+                    changes: Some(MosaicZoneEdit {
+                        loop_mode: Some(MosaicLoop::Forward),
+                        ..Default::default()
+                    }),
+                },
+            }],
+        )
+        .unwrap();
+    let read = |session: &ProjectSession, zone| {
+        session
+            .command_snapshot()
+            .mosaic_zone_sample(session.track_id(0).unwrap(), zone)
+            .unwrap()
+            .unwrap()
+            .markers
+    };
+    let defaults = [0.0, -1.0, -1.0, -1.0];
+    let mut expected = defaults;
+    assert_eq!(read(&h.session, 0), defaults);
+
+    for (index, (edge, offset, y, value)) in [
+        (0.0, 0.125, 0.25, 600.0),
+        (1.0, -0.125, 0.25, 4200.0),
+        (0.125, 0.125, 0.75, 1200.0),
+        (0.875, -0.125, 0.75, 3600.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let plot = wave(&mut h);
+        let from = pos2(
+            egui::lerp(plot.x_range(), edge),
+            egui::lerp(plot.y_range(), y),
+        );
+        let before = h.session.stamp();
+        let preview = h.drag(from, vec2(plot.width() * offset, 0.0));
+        let marker_x = from.x + plot.width() * offset;
+        assert!(preview.shapes.iter().any(|shape| matches!(&shape.shape,
+            Shape::LineSegment { points, stroke }
+                if stroke.width == 1.5 && (points[0].x - marker_x).abs() < 0.01
+                    && points[0].x == points[1].x && (points[0].y - points[1].y).abs() == plot.height())));
+        expected[index] = value;
+        assert_eq!(h.session.stamp().revision, before.revision + 1);
+        assert_eq!(read(&h.session, 0), expected);
+        assert_eq!(read(&h.session, 1), defaults);
+    }
+
+    let plot = wave(&mut h);
+    let start = pos2(egui::lerp(plot.x_range(), 0.125), plot.top() + 10.0);
+    let end = start + vec2(20.0, 0.0);
+    assert!(
+        h.frame(vec![Event::PointerMoved(start), button(start, true)])
+            .1
+            .is_empty()
+    );
+    assert!(h.frame(vec![Event::PointerMoved(end)]).1.is_empty());
+    h.session
+        .apply(
+            h.session.stamp(),
+            &[Command::SetPan {
+                track: h.track,
+                value: 0.1,
+            }],
+        )
+        .unwrap();
+    assert!(h.frame(vec![button(end, false)]).1.is_empty());
+    assert_eq!(read(&h.session, 0), expected);
+    h.session.undo(h.session.stamp()).unwrap();
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(read(&h.session, 0), [600.0, 4200.0, 1200.0, -1.0]);
+    h.session.redo(h.session.stamp()).unwrap();
+    assert_eq!(read(&h.session, 0), expected);
+
+    let folder = tempfile::tempdir().unwrap();
+    let bundle = folder.path().join("Mosaic waveform.nota");
+    ndms_storage::save_as(h.session.document(), &bundle).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+    assert_eq!(read(&reopened, 0), expected);
+    assert_eq!(read(&reopened, 1), defaults);
+}
+
+#[test]
+fn mosaic_waveform_edits_large_stereo_sample_after_reopen() {
+    use std::time::{Duration, Instant};
+
+    use eframe::egui::accesskit::{Action, ActionData, ActionRequest};
+
+    let frames = 9_000_000;
+    let mut pcm = vec![[0.0, 0.0]; frames];
+    pcm[frames - 1] = [-0.75, 0.5];
+    let h = Harness::with_sample(
+        Audio {
+            sample_rate: 48_000,
+            frames: pcm,
+        },
+        2,
+    );
+
+    let folder = tempfile::tempdir().unwrap();
+    let bundle = folder.path().join("Large Mosaic waveform.nota");
+    ndms_storage::save_as(h.session.document(), &bundle).unwrap();
+    drop(h);
+    let reopened = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+    let mut h = Harness::with_session(reopened);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let field = loop {
+        let output = h.render();
+        let tree = output.platform_output.accesskit_update.unwrap();
+        if let Some((field, node)) = tree.nodes.iter().find(|(_, node)| {
+            node.label() == Some("Sample end") && node.supports_action(Action::SetValue)
+        }) {
+            assert_eq!(node.numeric_value(), Some(frames as f64));
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                Shape::LineSegment { points, stroke } if stroke.color == theme::color(theme::MUTED)
+                    && (points[0].y - points[1].y).abs() > 45.0)));
+            break *field;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "reopened stereo waveform did not load"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let end = (frames - 128) as f64;
+    let (_, commands) = h.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+        target: field,
+        action: Action::SetValue,
+        data: Some(ActionData::NumericValue(end)),
+    })]);
+    assert_eq!(commands.len(), 1);
+    h.session.apply(h.session.stamp(), &commands).unwrap();
+    let markers = h
+        .session
+        .command_snapshot()
+        .mosaic_zone_sample(h.track, 0)
+        .unwrap()
+        .unwrap()
+        .markers;
+    assert_eq!(markers, [0.0, end, -1.0, -1.0]);
 }

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Approved snapshots for a single local script invocation.
 
-use std::borrow::Cow;
 use std::sync::{Arc, Mutex, Weak};
+use std::{borrow::Cow, collections::BTreeMap};
 
-use ndms_session::ProjectSession;
+use ndms_session::{ProjectSession, preset::PresetPatch};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -34,8 +34,10 @@ pub struct LiveReadPublication {
     scenes: Option<usize>,
     fonts: Option<Arc<[String]>>,
     presets: Option<Arc<crate::presets::UserPresets>>,
+    user_preset_edits_granted: bool,
     plugins: Option<Arc<crate::plugin_tools::PluginPublication>>,
     plugin_project_edit_granted: bool,
+    plugin_automation: Option<crate::automation_controls::ScriptAutomation>,
     downloads: Option<(Arc<crate::DownloadCatalog>, Toolsets)>,
     models: Option<Value>,
 }
@@ -79,6 +81,15 @@ impl LiveReadPublication {
             .as_ref()
             .filter(|p| shared && tools.includes("plugins") && p.generation == stamp.generation)
             .cloned();
+        let plugin_automation = host
+            .automation
+            .as_ref()
+            .filter(|_| {
+                host.script_hosted_automation == Some(stamp.generation)
+                    && tools.includes("arrangement")
+                    && tools.includes("scripting")
+            })
+            .and_then(|grant| grant.for_scripts(session));
         let downloads = host
             .catalog
             .as_ref()
@@ -111,6 +122,7 @@ impl LiveReadPublication {
             && fonts.is_none()
             && presets.is_none()
             && plugins.is_none()
+            && plugin_automation.is_none()
             && downloads.is_none()
             && models.is_none()
         {
@@ -124,8 +136,10 @@ impl LiveReadPublication {
             edit_lease: Arc::downgrade(&state.host.midi_edit_lease),
             fonts,
             presets,
+            user_preset_edits_granted: host.script_user_preset_edits == Some(stamp.generation),
             plugins,
             plugin_project_edit_granted: host.script_plugin_edits == Some(stamp.generation),
+            plugin_automation,
             downloads,
             models,
             meters,
@@ -152,32 +166,68 @@ impl LiveReadPublication {
     }
 
     pub fn snapshot(&self) -> Result<String, String> {
-        self.encode(false)
+        self.encode(false, false, usize::MAX)
     }
 
-    /// Include only owner-approved project inserts and replacements for a direct local run.
+    /// Include owner-approved plug-in project edits for a direct local run.
     pub fn snapshot_with_plugin_project_edits(&self, max_bytes: usize) -> Result<String, String> {
-        let snapshot = self.encode(true)?;
+        let snapshot = self.encode(true, false, max_bytes)?;
         if snapshot.len() > max_bytes {
-            return self.encode(false);
+            return self.snapshot();
         }
         Ok(snapshot)
     }
 
-    fn encode(&self, include_plugin_edits: bool) -> Result<String, String> {
+    /// Include separately approved catalog edits for a direct local run.
+    pub fn snapshot_with_catalog_project_edits(
+        &self,
+        max_bytes: usize,
+    ) -> Result<(String, bool), String> {
+        if self.user_preset_edits_granted && self.presets.is_some() {
+            let snapshot = self.encode(true, true, max_bytes)?;
+            if snapshot.len() <= max_bytes {
+                return Ok((snapshot, true));
+            }
+        }
+        self.snapshot_with_plugin_project_edits(max_bytes)
+            .map(|snapshot| (snapshot, false))
+    }
+
+    /// Resolve a worker's opaque reference against the current host publication.
+    pub fn user_preset_patch(&self, reference: &str) -> Option<PresetPatch> {
+        (self.user_preset_edits_granted && self.is_current()).then_some(())?;
+        self.presets.as_ref()?.patch(reference).cloned()
+    }
+
+    fn encode(
+        &self,
+        include_plugin_edits: bool,
+        include_user_preset_edits: bool,
+        max_bytes: usize,
+    ) -> Result<String, String> {
         if !self.is_current() {
             return Err("Live engine data is no longer shared".into());
         }
-        serde_json::to_string(&LiveReadSnapshot {
+        let mut view = LiveReadSnapshot {
             outputs: self.output.as_ref().map(|(port, _)| port.listing()),
             controller: self.controller.clone(),
             fonts: self.fonts.as_deref().map(|names| json!(names)),
             presets: self.presets.as_ref().map(|p| p.listing()),
+            user_preset_edits: self
+                .presets
+                .as_ref()
+                .filter(|_| include_user_preset_edits && self.user_preset_edits_granted)
+                .map(|p| p.script_patches()),
             plugins: self.plugins.as_ref().map(|p| p.listing()),
             plugin_project_edits: (include_plugin_edits
                 && self.plugin_project_edit_granted
                 && self.plugins.is_some())
             .then_some(true),
+            plugin_automation: self
+                .plugin_automation
+                .as_ref()
+                .filter(|_| include_plugin_edits)
+                .cloned(),
             downloads: self
                 .downloads
                 .as_ref()
@@ -194,8 +244,41 @@ impl LiveReadPublication {
                 .diagnostics
                 .and_then(|v| v.cpu_load)
                 .map(|cpu| json!(cpu)),
-        })
-        .map_err(|e| e.to_string())
+        };
+        // Stop at the run budget before a large table can displace independent grants.
+        if view.plugin_automation.is_some() {
+            let mut out = LimitedSnapshot {
+                bytes: Vec::new(),
+                limit: max_bytes,
+            };
+            match serde_json::to_writer(&mut out, &view) {
+                Ok(()) => return String::from_utf8(out.bytes).map_err(|e| e.to_string()),
+                Err(e) if e.io_error_kind() == Some(std::io::ErrorKind::WriteZero) => {
+                    view.plugin_automation = None;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        serde_json::to_string(&view).map_err(|e| e.to_string())
+    }
+}
+
+struct LimitedSnapshot {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl std::io::Write for LimitedSnapshot {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > self.limit - self.bytes.len() {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -211,14 +294,22 @@ pub struct LiveReadSnapshot {
     cpu: Option<Value>,
     fonts: Option<Value>,
     presets: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_preset_edits: Option<BTreeMap<String, PresetPatch>>,
     plugins: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     plugin_project_edits: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plugin_automation: Option<crate::automation_controls::ScriptAutomation>,
     models: Option<Value>,
     downloads: Option<crate::host_request::ScriptDownloads>,
 }
 
 impl LiveReadSnapshot {
+    pub fn take_user_preset_edits(&mut self) -> Option<BTreeMap<String, PresetPatch>> {
+        self.user_preset_edits.take()
+    }
+
     fn view(&self, name: &str) -> Option<&Value> {
         match name {
             "list_midi_outputs" => self.outputs.as_ref(),
@@ -440,6 +531,116 @@ mod tests {
     }
 
     #[test]
+    fn hosted_automation_for_scripts_requires_its_own_current_grant() {
+        use crate::{ApprovedHostedAutomation, automation_controls::AutomationPublication};
+        use ndms_session::{Command, DeviceKind, HostedEffect, PluginId};
+
+        let document = ProjectDocument::new();
+        let mut manifest = document.manifest().clone();
+        let plugin = PluginId::Vst2(55);
+        manifest["tracks"] = json!([
+            {"type":0,"devices":[{"builtinKind":-1,"pluginId":plugin,"bypassed":false}]},
+            {"type":0,"devices":[{"builtinKind":-1,"pluginId":plugin,"bypassed":true}]},
+        ]);
+        let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+        let track = session.track_id(0).unwrap();
+        let effect =
+            |track| HostedEffect::Track(session.device_id(track, DeviceKind::Audio, 0).unwrap());
+        let entry = |effect| {
+            ApprovedHostedAutomation::new(
+                effect,
+                plugin,
+                "Synthetic effect".into(),
+                48_000,
+                true,
+                vec![(4, "Mix".into())],
+            )
+            .unwrap()
+        };
+        let stamp = session.stamp();
+        let published = AutomationPublication {
+            stamp,
+            reenable: false,
+            hosted: vec![
+                entry(effect(track)),
+                entry(effect(session.track_id(1).unwrap())),
+            ],
+        };
+        let owner = Arc::new(Mutex::new(LocalCatalogs::default()));
+        let capture = |session: &ProjectSession, tools| {
+            LiveReadPublication::capture(&owner, session, tools, None)
+        };
+        let share = |generation| {
+            owner
+                .lock()
+                .unwrap()
+                .host
+                .set_script_hosted_automation(generation)
+        };
+        let publish = |grant| owner.lock().unwrap().host.set_automation(grant);
+        let tools = Toolsets::default();
+        publish(Some(published.clone()));
+        assert!(capture(&session, tools).is_none());
+        share(Some(stamp.generation));
+        assert!(capture(&session, Toolsets::parse("arrangement").unwrap()).is_none());
+        let live = capture(&session, tools).unwrap();
+        let read_only = live.snapshot().unwrap();
+        assert!(!read_only.contains("plugin_automation"));
+        assert_eq!(
+            live.snapshot_with_plugin_project_edits(read_only.len())
+                .unwrap(),
+            read_only
+        );
+        let direct: Value =
+            serde_json::from_str(&live.snapshot_with_plugin_project_edits(usize::MAX).unwrap())
+                .unwrap();
+        assert_eq!(
+            direct["plugin_automation"],
+            json!({
+                "stamp": stamp, "effects": [{
+                    "track":track,"slot":0,"effect":effect(track),"plugin":plugin,
+                    "name":"Synthetic effect","parameters":[[4,"Mix"]],
+                }],
+            })
+        );
+        publish(Some(published.clone()));
+        assert!(live.is_current());
+        publish(None);
+        publish(Some(published));
+        assert!(!live.is_current());
+        let renewed = capture(&session, tools).unwrap();
+        share(None);
+        share(Some(stamp.generation));
+        assert!(!renewed.is_current());
+
+        let large = ApprovedHostedAutomation::new(
+            effect(track),
+            plugin,
+            "Large catalog".into(),
+            48_000,
+            true,
+            (0..3072).map(|id| (id, "x".repeat(256))).collect(),
+        )
+        .unwrap();
+        publish(Some(AutomationPublication {
+            stamp,
+            reenable: false,
+            hosted: vec![large],
+        }));
+        let live = capture(&session, tools).unwrap();
+        assert_eq!(live.snapshot().unwrap(), read_only);
+        assert_eq!(
+            live.snapshot_with_catalog_project_edits(768 * 1024)
+                .unwrap(),
+            (read_only, false)
+        );
+        session
+            .apply(stamp, &[Command::SetMasterVolume { volume: 0.66 }])
+            .unwrap();
+        assert!(capture(&session, tools).is_none());
+    }
+
+    #[test]
     fn local_script_plugin_project_edits_follow_the_catalog_lease() {
         use crate::{ApprovedPlugin, PluginPermissions, plugin_tools::PluginPublication};
         use ndms_session::PluginId;
@@ -521,7 +722,7 @@ mod tests {
         publish(generation + 1, 32, true);
         assert!(capture(Toolsets::default()).is_none());
         publish(generation, 33, false);
-        let local_edits = capture(Toolsets::default()).unwrap();
+        let mut local_edits = capture(Toolsets::default()).unwrap();
         let read_only_catalog = {
             let state = owner.lock().unwrap();
             assert!(state.host.enabled("list_plugins"));
@@ -529,6 +730,17 @@ mod tests {
             Arc::clone(state.host.plugins.as_ref().unwrap())
         };
         assert_eq!(direct(&local_edits).unwrap()["plugin_project_edits"], true);
+        let baseline = local_edits
+            .snapshot_with_plugin_project_edits(usize::MAX)
+            .unwrap();
+        local_edits.plugin_automation =
+            Some(serde_json::from_value(json!({"stamp":session.stamp(),"effects":[]})).unwrap());
+        assert_eq!(
+            local_edits
+                .snapshot_with_catalog_project_edits(baseline.len())
+                .unwrap(),
+            (baseline, false)
+        );
 
         publish(generation, 34, false);
         assert!(direct(&local_edits).is_err());
@@ -734,6 +946,99 @@ mod tests {
         disabled.set_user_presets(Some(&presets));
         disabled.share_catalogs_with_scripts(Some(generation));
         assert!(disabled.script_live_publication(&session).is_none());
+    }
+
+    #[test]
+    fn user_preset_edit_publication_is_separate_current_and_opaque() {
+        use ndms_session::DeviceKind;
+
+        let owner = Arc::new(Mutex::new(LocalCatalogs::default()));
+        let session = ProjectSession::new(ProjectDocument::new());
+        let generation = session.stamp().generation;
+        let publication =
+            || LiveReadPublication::capture(&owner, &session, Toolsets::default(), None).unwrap();
+        let values = DeviceKind::Audio.builtin_parameter_defaults(4).unwrap();
+        let preset =
+            crate::UserPreset::new("Fixture Utility".into(), DeviceKind::Audio, 4, &values)
+                .unwrap();
+        let catalog = || {
+            Arc::new(crate::presets::UserPresets::new(std::slice::from_ref(
+                &preset,
+            )))
+        };
+        {
+            let mut state = owner.lock().unwrap();
+            state.host.user_presets = Some(catalog());
+            state.host.set_script_catalogs(Some(generation));
+            state
+                .host
+                .set_script_user_preset_edits(Some(generation + 1));
+        }
+        let read_only = publication();
+        let (raw, offered) = read_only
+            .snapshot_with_catalog_project_edits(usize::MAX)
+            .unwrap();
+        assert!(!offered);
+        let mut snapshot: LiveReadSnapshot = serde_json::from_str(&raw).unwrap();
+        let listing = snapshot
+            .query("list_user_presets", json!({}), |_| false)
+            .unwrap();
+        let reference = listing[0]["path"].as_str().unwrap().to_owned();
+        assert_eq!(listing[0].as_object().unwrap().len(), 3);
+        assert!(snapshot.take_user_preset_edits().is_none());
+        assert!(read_only.user_preset_patch(&reference).is_none());
+
+        owner
+            .lock()
+            .unwrap()
+            .host
+            .set_script_user_preset_edits(Some(generation));
+        let mut edit = publication();
+        assert!(!read_only.is_current());
+        let (raw, offered) = edit
+            .snapshot_with_catalog_project_edits(usize::MAX)
+            .unwrap();
+        assert!(offered);
+        edit.plugin_automation =
+            Some(serde_json::from_value(json!({"stamp":session.stamp(),"effects":[]})).unwrap());
+        assert_eq!(
+            edit.snapshot_with_catalog_project_edits(raw.len()).unwrap(),
+            (raw.clone(), true)
+        );
+        let mut snapshot: LiveReadSnapshot = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            snapshot.take_user_preset_edits().unwrap().get(&reference),
+            edit.user_preset_patch(&reference).as_ref()
+        );
+        assert!(
+            edit.user_preset_patch("/synthetic/foreign.notapreset")
+                .is_none()
+        );
+        assert!(edit.user_preset_patch(&format!("{reference}0")).is_none());
+        let mut normal: LiveReadSnapshot = serde_json::from_str(&edit.snapshot().unwrap()).unwrap();
+        assert!(normal.take_user_preset_edits().is_none());
+        assert!(!edit.snapshot_with_catalog_project_edits(0).unwrap().1);
+
+        {
+            let mut state = owner.lock().unwrap();
+            state.host.user_presets = Some(catalog());
+            state.host.catalog_changed();
+        }
+        assert!(edit.user_preset_patch(&reference).is_none());
+        let replaced = publication();
+        assert!(replaced.user_preset_patch(&reference).is_none());
+
+        owner
+            .lock()
+            .unwrap()
+            .host
+            .set_script_user_preset_edits(None);
+        owner
+            .lock()
+            .unwrap()
+            .host
+            .set_script_user_preset_edits(Some(generation));
+        assert!(!replaced.is_current());
     }
 
     #[cfg(feature = "local-models")]

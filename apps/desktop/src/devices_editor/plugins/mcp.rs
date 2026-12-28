@@ -15,6 +15,14 @@ impl crate::devices_editor::DeviceEditor {
         self.plugins.effect_approval(plugin)
     }
 
+    pub(crate) fn rack_plugin_approval(
+        &self,
+        plugin: PluginId,
+        instrument: bool,
+    ) -> Option<Option<ApprovedBinary>> {
+        self.plugins.rack_approval(plugin, instrument)
+    }
+
     pub(crate) fn approved_instrument_name(&self, generation: u64, id: PluginId) -> Option<String> {
         self.plugins
             .binaries

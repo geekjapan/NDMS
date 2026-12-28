@@ -46,7 +46,7 @@ struct Worn {
 }
 
 pub(super) fn code_family() -> FontFamily {
-    FontFamily::Name("code".into())
+    FontFamily::Name(super::SCRIPT_REGULAR.into())
 }
 
 pub(super) fn current(ctx: &egui::Context) -> Typography {
@@ -88,35 +88,42 @@ fn definitions(ctx: &egui::Context, typography: &Typography) -> FontDefinitions 
     let mut fonts = BASE.get_or_init(super::platform_fonts).clone();
     let look_up = |name| lookup(ctx, name);
     let words = typography.words.as_deref().and_then(look_up);
-    let geist = look_up("Geist");
     let values = typography.values.as_deref().and_then(look_up);
     let classic = typography.classic;
     let display = super::display_family();
     let proportional = FontFamily::Proportional;
     let monospace = FontFamily::Monospace;
-    fonts
-        .families
-        .insert(code_family(), fonts.families[&monospace].clone());
-
-    if let Some(geist) = geist {
-        prepend(&mut fonts, "geist-ui", geist, [&proportional, &display]);
-    }
+    prepend(
+        &mut fonts,
+        "geist-ui",
+        geist(include_bytes!("../../fonts/Geist-Regular.ttf")),
+        [&proportional],
+    );
+    prepend(
+        &mut fonts,
+        "geist-display",
+        geist(include_bytes!("../../fonts/Geist-Medium.ttf")),
+        [&display],
+    );
     if let Some(face) = words {
         prepend(&mut fonts, "skin-words", face, [&proportional, &display]);
     }
-    if classic {
-        if let Some(geist_mono) = look_up("Geist Mono") {
-            prepend(&mut fonts, "geist-values", geist_mono, [&monospace]);
-        }
-    } else {
-        fonts
-            .families
-            .insert(monospace.clone(), fonts.families[&proportional].clone());
-    }
+    let measure = if classic { code_family() } else { proportional };
+    fonts
+        .families
+        .insert(monospace.clone(), fonts.families[&measure].clone());
     if let Some(face) = values {
         prepend(&mut fonts, "skin-values", face, [&monospace]);
     }
     fonts
+}
+
+pub(super) fn geist(bytes: &'static [u8]) -> Arc<FontData> {
+    // Geist's line box is 1300/1000 em. Keep the 1149/1000 em used to size the compact controls.
+    Arc::new(FontData::from_static(bytes).tweak(egui::FontTweak {
+        scale: 1149.0 / 1300.0,
+        ..Default::default()
+    }))
 }
 
 fn prepend<'a>(

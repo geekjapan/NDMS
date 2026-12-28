@@ -48,7 +48,7 @@ pub use mosaic_authoring::{
     factory_mosaic_presets,
 };
 pub use mosaic_authoring::{
-    MosaicEdit, MosaicGroupEdit, MosaicLoop, MosaicRoundRobin, MosaicZoneEdit,
+    MosaicEdit, MosaicGroupEdit, MosaicLoop, MosaicRoundRobin, MosaicSampleMarker, MosaicZoneEdit,
     PreparedMosaicProgram,
 };
 mod note_journal;
@@ -103,7 +103,7 @@ pub use ndms_project::{PatternRow, PatternRowEdit, PatternScale, PatternTrack};
 pub use ndms_racks::MacroMapping as RackMacroMapping;
 pub use program_authoring::{ScriptAsset, ScriptAssetKind};
 pub use properties::Section;
-pub use rack_edit::hosted::RackEffectPosition;
+pub use rack_edit::hosted::{RackEffectPosition, RackHostedAddress, RackHostedPosition};
 pub use rack_edit::parse_rack_midi_note;
 pub use rack_transactions::{
     RackEdit, RackMappingCurve, RackMappingTarget, RackMixParameter, rack_mapping_range,

@@ -9,6 +9,7 @@ pub mod grouping;
 mod hosted;
 mod instrument;
 pub mod links;
+mod loading_midi;
 mod midi;
 mod observation;
 mod state;
@@ -19,6 +20,7 @@ pub use hosted::{
     HostedInstruments, HostedTelemetry, RackHosts,
 };
 pub use instrument::InstrumentRack;
+pub use loading_midi::{LoadingMidi, MAX_LOADING_REPLAY_EVENTS};
 pub use midi::MidiRack;
 pub use observation::RackReadback;
 

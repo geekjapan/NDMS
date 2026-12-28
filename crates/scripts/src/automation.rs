@@ -32,15 +32,78 @@ struct Lane {
     hidden: Option<[i64; 5]>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     removed_with_instrument: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hosted_parameter: Option<HostedParameter>,
     concealed: bool,
     count: usize,
     points: Option<Vec<AutomationBreakpoint>>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct HostedParameter {
+    id: u32,
+    suppressed: bool,
 }
 
 impl AutomationView {
     pub(crate) fn owner(&self, id: u32) -> Result<&Owner, &'static str> {
         self.owners.get(&id).ok_or("unknown trackId")?.as_ref()
             .ok_or("automation lanes are unavailable after structural edits or exceed the snapshot limit")
+    }
+
+    pub(crate) fn stage_hosted(
+        &mut self,
+        track: u32,
+        slot: usize,
+        parameter: u32,
+    ) -> Result<(usize, bool), &'static str> {
+        let key = AutomationLaneKey(3, slot as i64, -1);
+        let owner = self.owner(track)?;
+        let mut matching = owner.lanes.iter().enumerate().filter(|(_, lane)| {
+            matches!(lane.key, Some(AutomationLaneKey(3, device, _)) if device == key.1)
+                && lane
+                    .hosted_parameter
+                    .as_ref()
+                    .is_some_and(|known| known.id == parameter)
+        });
+        if let Some((index, lane)) = matching.next() {
+            if lane
+                .hosted_parameter
+                .as_ref()
+                .is_some_and(|known| known.suppressed)
+            {
+                return Err("automation lane is suppressed");
+            }
+            if matching.next().is_some() {
+                return Err("hosted automation lane is ambiguous");
+            }
+            return Ok((index, false));
+        }
+        if self
+            .owners
+            .values()
+            .filter_map(Option::as_ref)
+            .map(|owner| owner.lanes.len())
+            .sum::<usize>()
+            >= MAX_LANES
+        {
+            return Err("automation lane snapshot limit reached");
+        }
+        let owner = self.owners.get_mut(&track).unwrap().as_mut().unwrap();
+        let index = owner.lanes.len();
+        owner.lanes.push(Lane {
+            key: Some(key),
+            hidden: None,
+            removed_with_instrument: false,
+            hosted_parameter: Some(HostedParameter {
+                id: parameter,
+                suppressed: false,
+            }),
+            concealed: true,
+            count: 0,
+            points: None,
+        });
+        Ok((index, true))
     }
 
     pub(crate) fn add_track(&mut self, id: u32) {
@@ -326,7 +389,32 @@ impl AutomationView {
                 };
                 let mut owner = Owner::default();
                 for (index, lane) in lanes.iter().enumerate() {
-                    let key = AutomationLaneKey::from_lane(lane);
+                    let hosted_parameter = (|| {
+                        if lane["target"].as_i64() != Some(3)
+                            || !lane["chain"].is_null()
+                            || !(lane["slot"].is_null() || lane["slot"].as_i64() == Some(-1))
+                        {
+                            return None;
+                        }
+                        let slot = lane["deviceIndex"].as_i64()?;
+                        let plugin = node["devices"]
+                            .get(usize::try_from(slot).ok()?)?
+                            .get("pluginId")?;
+                        let id = serde_json::from_value::<ndms_session::PluginId>(plugin.clone())
+                            .ok()?
+                            .automation_parameter_number(lane["pluginParamId"].as_str()?)?;
+                        Some((
+                            AutomationLaneKey(3, slot, -1),
+                            HostedParameter {
+                                id,
+                                suppressed: lane["suppressRead"] == true,
+                            },
+                        ))
+                    })();
+                    let key = hosted_parameter
+                        .as_ref()
+                        .map(|(key, _)| *key)
+                        .or_else(|| AutomationLaneKey::from_lane(lane));
                     let hidden = hidden_address(lane, key);
                     let concealed = AutomationLaneKey::concealed(lane)
                         || key.is_some_and(|key| key.owner_range(node, id == 0).is_err());
@@ -345,6 +433,7 @@ impl AutomationView {
                     owner.lanes.push(Lane {
                         key,
                         hidden,
+                        hosted_parameter: hosted_parameter.map(|(_, parameter)| parameter),
                         removed_with_instrument: automation_targets_instrument_slot(lane),
                         concealed,
                         count,
@@ -555,6 +644,7 @@ mod editing {
                         key: Some(key),
                         hidden: None,
                         removed_with_instrument: false,
+                        hosted_parameter: None,
                         concealed: false,
                         count: 0,
                         points: Some(Vec::new()),

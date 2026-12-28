@@ -205,8 +205,15 @@ impl Workspace {
 enum Transition {
     New,
     Open(PathBuf),
-    BrowserOpen { path: PathBuf, known: bool },
-    Checkout { id: String, destination: PathBuf },
+    BrowserOpen {
+        path: PathBuf,
+        known: bool,
+        reviewed: Option<browser::ProjectTarget>,
+    },
+    Checkout {
+        id: String,
+        destination: PathBuf,
+    },
     Restore(PathBuf),
     Quit,
     RestartSettings(settings::Restart),
@@ -235,6 +242,7 @@ struct PendingProjectSave {
 }
 
 enum Modal {
+    TrashBrowserProject(browser::ProjectTarget),
     BrowserDeviceDrop {
         request: browser::device_drop::Request,
         question: &'static str,
@@ -266,6 +274,8 @@ enum Action {
     OpenHelp(workspace_ui::help::Dialog),
     OpenPicker,
     OpenBrowserProject(PathBuf),
+    BrowserProject(browser::ProjectAction),
+    TrashBrowserProject(browser::ProjectTarget),
     LocateClip(ndms_session::Stamp, file_reveal::ClipLocation),
     Save,
     SaveAs {
@@ -549,6 +559,7 @@ struct Desktop {
     scripts_visible: bool,
     palette: Option<palette::Palette>,
     palette_usage: palette::Usage,
+    palette_host: egui::ViewportId,
     palette_return_focus: Option<egui::Id>,
     palette_undo: Option<palette::UndoNotice>,
     detached: bool,
@@ -770,6 +781,7 @@ impl Desktop {
             scripts_visible: false,
             palette: None,
             palette_usage: Default::default(),
+            palette_host: egui::ViewportId::ROOT,
             palette_return_focus: None,
             palette_undo: None,
             detached: false,
@@ -835,6 +847,7 @@ impl Desktop {
             self.modal,
             Some(
                 Modal::Changes(_)
+                    | Modal::TrashBrowserProject(_)
                     | Modal::FlattenTrack(..)
                     | Modal::Export(_)
                     | Modal::ExportFailed { .. }
@@ -978,12 +991,75 @@ impl Desktop {
     }
 
     fn can_open_browser_project(&self, ctx: &Context) -> bool {
+        self.browser_project_controls_available() && !egui::Popup::is_any_open(ctx)
+    }
+
+    fn browser_project_controls_available(&self) -> bool {
         self.modal.is_none()
             && !self.settings.is_open()
             && self.pending_project_save.is_none()
             && !self.exit_approved
             && self.after_export.is_none()
-            && !egui::Popup::is_any_open(ctx)
+    }
+
+    fn browser_project_target(
+        &self,
+        target: &browser::ProjectTarget,
+    ) -> Result<std::fs::File, &'static str> {
+        let original = target.original_path();
+        let source = original.as_deref().unwrap_or(&target.path);
+        let known =
+            self.recent.iter().any(|entry| entry.path == source) || self.path() == Some(source);
+        self.browser.validate_project_target(target, known)
+    }
+
+    fn validate_project_trash(&self, target: &browser::ProjectTarget) -> Result<(), &'static str> {
+        if target.original_path().is_some() {
+            return Err("This project is already in the Trash.");
+        }
+        if self.path().is_some_and(|path| target.is_at(path)) {
+            return Err("Close the current project before moving it to the Trash.");
+        }
+        if !self.browser.project_trash_root_contains(&target.path) {
+            return Err("Choose the project's containing folder as the Projects folder first.");
+        }
+        if self
+            .recovery_offer
+            .as_ref()
+            .and_then(|offer| offer.original_path.as_deref())
+            .is_some_and(|path| target.is_at(path))
+        {
+            return Err("Resolve the recovery offer before moving this project to the Trash.");
+        }
+        if !target.user_owned() {
+            return Err("This project belongs to another user.");
+        }
+        self.browser_project_target(target).map(drop)
+    }
+
+    fn trash_browser_project(&mut self, target: browser::ProjectTarget) {
+        if !self.browser_project_controls_available() {
+            return;
+        }
+        let attempt = self
+            .validate_project_trash(&target)
+            .map_err(std::io::Error::other)
+            .and_then(|()| target.move_to_trash());
+        match attempt {
+            Ok(()) => {
+                self.browser.project_location_changed(&target.path);
+                self.recent.retain(|entry| entry.path != target.path);
+                self.recent_selection = 0;
+                self.status(format!(
+                    "Moved {} to Project Trash.",
+                    files::title(&target.path)
+                ));
+            }
+            Err(error) => {
+                self.browser.refresh_projects();
+                self.error("Could not move the project to the Trash", error);
+            }
+        }
     }
 
     fn finish_open_project(&mut self, project: startup::Project, ctx: &Context) {
@@ -1008,8 +1084,16 @@ impl Desktop {
                 self.replace(project_template::new(), ctx);
                 self.status("New project");
             }
-            Transition::BrowserOpen { path, known } => {
-                if self.browser.can_open_project(&path, known) {
+            Transition::BrowserOpen {
+                path,
+                known,
+                reviewed,
+            } => {
+                let allowed = reviewed.as_ref().map_or_else(
+                    || self.browser.can_open_project(&path, known),
+                    |target| self.browser_project_target(target).is_ok(),
+                );
+                if allowed {
                     self.perform(Transition::Open(path), ctx);
                 } else {
                     self.error("Could not open project", "The project location changed.");
@@ -1587,12 +1671,13 @@ impl Desktop {
             return;
         };
         let session = &mut workspace.session;
+        let (rack_kind, rack_slot) = request
+            .rack_slot
+            .map_or((ndms_session::DeviceKind::Instrument, 0), |slot| {
+                (ndms_session::DeviceKind::Audio, slot)
+            });
         if session.stamp() != request.stamp
-            || session.device_id(
-                request.track,
-                ndms_session::DeviceKind::Audio,
-                request.rack_slot,
-            ) != Some(request.rack)
+            || session.device_id(request.track, rack_kind, rack_slot) != Some(request.rack)
         {
             self.error(
                 "Could not change rack plug-in approval",
@@ -1600,8 +1685,10 @@ impl Desktop {
             );
             return;
         }
-        if request.enabled {
-            let current = self.device_editor.master_effect_approval(request.plugin);
+        let activation = if request.enabled {
+            let current = self
+                .device_editor
+                .rack_plugin_approval(request.plugin, request.address.slot.is_none());
             if !current.is_some_and(|current| match (&binary, current) {
                 (None, None) => true,
                 (Some(chosen), Some(current)) => chosen.same_approval(&current),
@@ -1609,29 +1696,32 @@ impl Desktop {
             }) {
                 self.error(
                     "Could not change rack plug-in approval",
-                    "Review the effect binary again.",
+                    "Review the plug-in binary again.",
                 );
                 return;
             }
-            let command = Command::EditRack {
-                rack: request.rack,
-                edit: ndms_session::RackEdit::ActivateHostedEffect {
-                    chain: request.chain,
-                    slot: request.slot,
-                    plugin_id: request.plugin,
-                },
-            };
-            match session.apply(request.stamp, &[command]) {
-                Ok(stamp) => request.stamp = stamp,
+            let command = request.activation_command();
+            let before = request.stamp;
+            match session.apply(before, std::slice::from_ref(&command)) {
+                Ok(stamp) => {
+                    request.stamp = stamp;
+                    Some((before, command))
+                }
                 Err(error) => {
                     self.error("Could not activate rack plug-in", error);
                     return;
                 }
             }
-        }
-        let device = session.rack_effect_id(request.rack, request.chain, request.slot);
+        } else {
+            None
+        };
+        let device = session.rack_hosted_id(request.rack, request.address);
         match self.playback.set_rack_hosted(session, request, binary) {
             Ok(released) => {
+                if let Some((before, command)) = activation {
+                    self.device_editor
+                        .finish_child_window_edit(session, before, &[command]);
+                }
                 self.cancel_freeze();
                 if request.enabled {
                     self.revision_changed(ctx);
@@ -1640,14 +1730,28 @@ impl Desktop {
                         self.device_editor.revoke_rack_plugin_editor(device);
                     }
                     if released {
-                        self.tempo_recording.cancel();
-                        self.finish_parameter_recording(ctx);
-                        self.status("Rack plug-in approval revoked. Audio output stopped.");
+                        self.finish_revoked_output(
+                            ctx,
+                            "Rack plug-in approval revoked. Audio output stopped.",
+                        );
                     }
                 }
                 ctx.request_repaint();
             }
             Err(error) => self.error("Could not change rack plug-in approval", error),
+        }
+    }
+
+    fn finish_revoked_output(&mut self, ctx: &Context, message: &str) {
+        if !self.tempo_recording.transport_armed {
+            self.tempo_recording.cancel();
+        }
+        if !self.finish_transport_automation(ctx)
+            && let Some(notice) = &mut self.notice
+        {
+            notice.message = format!("{message} {}", notice.message);
+        } else {
+            self.status(message);
         }
     }
 
@@ -1974,8 +2078,11 @@ impl Desktop {
             let before = workspace.session.stamp();
             let scripts = &mut self.mcp.scripts;
             let mut host_requests = Vec::new();
-            let automation_recording = parameter_recording.pending(before);
+            let automation_recording =
+                parameter_recording.pending(before) || tempo_recording.transport_drag_pending();
             let mut reduced_automation = false;
+            let mut tempo_changed = false;
+            let mut automation_error = None;
             let automation_clock_ready = !self.settings.is_open()
                 && !self.recording.busy()
                 && self.freeze.is_none()
@@ -1991,7 +2098,7 @@ impl Desktop {
                     let command = match command {
                         ndms_mcp::ProjectOwnerCommand::Transport(command) => command,
                         ndms_mcp::ProjectOwnerCommand::DeviceParameters(edit) => {
-                            let writing = tempo_recording.armed && playback.playing;
+                            let writing = tempo_recording.write_armed() && playback.playing;
                             if writing
                                 && !(automation_clock_ready
                                     && playback.parameter_write_available(session))
@@ -2015,16 +2122,32 @@ impl Desktop {
                         }
                         TransportCommand::Play => playback.play(ctx, session, tempo, end_beat)?,
                         TransportCommand::Stop | TransportCommand::Seek { .. } => {
-                            let (_, reduced) = parameter_recording
-                                .finish(session, playback.beat)
-                                .map_err(|error| error.to_string())?;
-                            reduced_automation |= reduced;
-                            if tempo_recording.armed {
+                            let tempo =
+                                tempo_recording.finish_transport_drag(session, playback.beat);
+                            tempo_changed |= matches!(tempo, Ok(true));
+                            match parameter_recording.finish(session, playback.beat) {
+                                Ok((_, reduced)) => reduced_automation |= reduced,
+                                Err(error) if matches!(command, TransportCommand::Stop) => {
+                                    automation_error = Some(("Could not record automation", error));
+                                }
+                                Err(error) => return Err(error.to_string()),
+                            }
+                            if tempo_recording.write_armed() {
                                 self.midi_monitor.end_automation_pass();
                             }
                             tempo_recording.cancel();
+                            if let Err(error) = tempo {
+                                let reason = error.to_string();
+                                automation_error = Some(("Could not record tempo", error));
+                                if matches!(command, TransportCommand::Seek { .. }) {
+                                    return Err(reason);
+                                }
+                            }
                             match command {
-                                TransportCommand::Stop => playback.stop(),
+                                TransportCommand::Stop => {
+                                    tempo_recording.transport_armed = false;
+                                    playback.stop();
+                                }
                                 TransportCommand::Seek { beat } => playback.seek(beat),
                                 TransportCommand::Play => unreachable!(),
                             }
@@ -2043,9 +2166,16 @@ impl Desktop {
             );
             scripts.finish(&mut workspace.session);
             if workspace.session.stamp() != before {
-                self.revision_changed(ctx);
+                let change = if tempo_changed {
+                    GraphChange::Tempo
+                } else {
+                    GraphChange::Replace
+                };
+                self.revision_changed_for_graph(ctx, change);
             }
-            if reduced_automation {
+            if let Some((task, error)) = automation_error {
+                self.error(task, error);
+            } else if reduced_automation {
                 self.status(record::parameters::AUTOMATION_POINTS_REDUCED);
             }
             for request in host_requests {
@@ -2382,6 +2512,19 @@ impl Desktop {
             .session;
         use custom_devices::{Action, Notice, library::Card};
 
+        if let Action::ReplaceLive(reviewed) = action {
+            if self.device_editing_blocked()
+                || self.pending_project_save.is_some()
+                || self.recording.busy()
+                || self.strata_busy()
+            {
+                return Err("Finish the current operation before switching the device.".into());
+            }
+            let device = reviewed.successor.target;
+            self.playback
+                .begin_custom_replacement(ctx, session, reviewed)?;
+            return Ok(Some(Notice::ReplacementQueued(device)));
+        }
         if let Action::LoadSample {
             stamp,
             device,
@@ -2462,7 +2605,9 @@ impl Desktop {
             return;
         }
         let stops_transport = matches!(action, Action::Stop | Action::PlayStop | Action::PlayPause);
-        if stops_transport || matches!(action, Action::Seek(_)) {
+        if (stops_transport || matches!(action, Action::Seek(_)))
+            && !self.tempo_recording.transport_armed
+        {
             self.tempo_recording.cancel();
         }
         if self.recording.slot_take_in_progress() && stops_transport {
@@ -2584,11 +2729,74 @@ impl Desktop {
                 if self.can_open_browser_project(ctx) && self.path() != Some(path.as_path()) {
                     let known = self.recent.iter().any(|entry| entry.path == path);
                     if self.browser.can_open_project(&path, known) {
-                        self.request_transition(Transition::BrowserOpen { path, known }, ctx);
+                        self.request_transition(
+                            Transition::BrowserOpen {
+                                path,
+                                known,
+                                reviewed: None,
+                            },
+                            ctx,
+                        );
                     } else {
                         self.error("Could not open project", "The project location changed.");
                     }
                 }
+            }
+            Action::BrowserProject(action) if self.browser_project_controls_available() => {
+                use browser::ProjectAction;
+
+                match action {
+                    ProjectAction::Open(target) => {
+                        if let Err(error) = self.browser_project_target(&target) {
+                            self.error("Could not open project", error);
+                        } else if !self.path().is_some_and(|path| target.is_at(path)) {
+                            self.request_transition(
+                                Transition::BrowserOpen {
+                                    path: target.path.clone(),
+                                    known: false,
+                                    reviewed: Some(target),
+                                },
+                                ctx,
+                            );
+                        }
+                    }
+                    ProjectAction::Reveal(target) => {
+                        let result = self
+                            .browser_project_target(&target)
+                            .map_err(str::to_owned)
+                            .and_then(|_| file_reveal::reveal_project(&target.path));
+                        if let Err(error) = result {
+                            self.error("Could not show the project", error);
+                        }
+                    }
+                    ProjectAction::Restore(target) => {
+                        let result = self
+                            .browser_project_target(&target)
+                            .map_err(std::io::Error::other)
+                            .and_then(|bundle| {
+                                drop(bundle);
+                                target.restore()
+                            });
+                        match result {
+                            Ok(()) => {
+                                self.browser.project_location_changed(&target.path);
+                                self.status(format!("Restored {}.", files::title(&target.path)));
+                            }
+                            Err(error) => self.error("Could not restore the project", error),
+                        }
+                    }
+                    ProjectAction::Trash(target) => match self.validate_project_trash(&target) {
+                        Ok(()) => {
+                            self.modal = Some(Modal::TrashBrowserProject(target));
+                            ctx.request_repaint();
+                        }
+                        Err(error) => self.error("Could not move the project to the Trash", error),
+                    },
+                }
+            }
+            Action::BrowserProject(_) => {}
+            Action::TrashBrowserProject(target) => {
+                self.trash_browser_project(target);
             }
             Action::OpenPicker => {
                 if self.pending_project_save.is_none()
@@ -2841,16 +3049,10 @@ impl Desktop {
                             if enabled {
                                 self.playback.hosted_approved(ctx, &workspace.session);
                             } else if released_output {
-                                self.tempo_recording.cancel();
-                                let message =
-                                    "Master plug-in approval revoked. Audio output stopped.";
-                                if !self.finish_parameter_recording(ctx)
-                                    && let Some(notice) = &mut self.notice
-                                {
-                                    notice.message = format!("{message} {}", notice.message);
-                                } else {
-                                    self.status(message);
-                                }
+                                self.finish_revoked_output(
+                                    ctx,
+                                    "Master plug-in approval revoked. Audio output stopped.",
+                                );
                             }
                         }
                         Err(error) => self.error("Could not change master plug-in approval", error),
@@ -3013,7 +3215,7 @@ impl Desktop {
                     return;
                 }
                 if self.playback.playing {
-                    self.finish_parameter_recording(ctx);
+                    self.finish_transport_automation(ctx);
                     if let (Action::PlayPause, Some(workspace)) = (&action, &self.workspace) {
                         self.playback.pause(&workspace.song.tempo);
                     } else {
@@ -3046,7 +3248,7 @@ impl Desktop {
                 }
             }
             Action::Stop => {
-                self.finish_parameter_recording(ctx);
+                self.finish_transport_automation(ctx);
                 self.playback.stop();
             }
             Action::Seek(beat) => {
@@ -3122,11 +3324,13 @@ impl Desktop {
             }
             Action::ToggleTempoRecording => {
                 if !self.recording.busy() && self.modal.is_none() && !self.settings.is_open() {
-                    if self.tempo_recording.armed && !self.finish_parameter_recording(ctx) {
-                        return;
+                    if !self.tempo_recording.transport_armed {
+                        if self.tempo_recording.armed && !self.finish_parameter_recording(ctx) {
+                            return;
+                        }
+                        self.tempo_recording.cancel();
                     }
                     self.tempo_recording.armed = !self.tempo_recording.armed;
-                    self.tempo_recording.cancel();
                     ctx.request_repaint();
                 }
             }
@@ -3526,7 +3730,10 @@ impl Desktop {
         }
     }
 
-    fn poll_panels(&mut self, ctx: &Context) {
+    fn poll_browser(
+        &mut self,
+        ctx: &Context,
+    ) -> Option<(ndms_session::Stamp, Result<bool, String>)> {
         let preview_available = self.browser_visible
             && !self.clip_maximized
             && !self.recording.busy()
@@ -3544,7 +3751,7 @@ impl Desktop {
         self.assistant
             .sync_manual_search(self.recording.capturing());
         if self.pending_project_save.is_some() {
-            return;
+            return None;
         }
         if !self.scripts_visible
             || self.modal.is_some()
@@ -3558,11 +3765,9 @@ impl Desktop {
             || self.recording.capturing()
             || self.strata_busy()
         {
-            return;
+            return None;
         }
-        let Some(workspace) = &mut self.workspace else {
-            return;
-        };
+        let workspace = self.workspace.as_mut()?;
         let previous = workspace.session.stamp();
         let track = workspace.selected_track();
         let import = self
@@ -3575,6 +3780,16 @@ impl Desktop {
         if preview_available {
             self.browser.pump_previews(ctx, &mut self.playback);
         }
+        Some((previous, import))
+    }
+
+    fn poll_panels(&mut self, ctx: &Context) {
+        let browser = self.poll_browser(ctx);
+        // Browser actions can withdraw a preset without changing the project stamp.
+        self.sync_script_views();
+        let (Some((previous, import)), Some(workspace)) = (browser, &mut self.workspace) else {
+            return;
+        };
         self.scripts.selection_changed(ctx, workspace);
         self.scripts.poll_with_transport(
             &mut workspace.session,
@@ -3788,6 +4003,15 @@ impl Desktop {
         {
             self.playback.withdraw_device_action();
         }
+        if self.device_editing_blocked()
+            || self.pending_project_save.is_some()
+            || self.recording.busy()
+            || self.strata_busy()
+        {
+            self.playback.interrupt_custom_replacement(
+                self.workspace.as_ref().map(|workspace| &workspace.session),
+            );
+        }
         let was_playing = self.playback.playing;
         let recording = playback::RecordingActivity {
             transport: self.recording.holds_transport(),
@@ -3807,12 +4031,32 @@ impl Desktop {
                 recording,
                 |launch| self.scripts.launched(ctx, launch),
             );
-            if previous != workspace.session.stamp() {
-                self.revision_changed(ctx);
+            let mut replacement = self.playback.take_custom_replacement_notice();
+            if let Some(Ok(custom_devices::Notice::ReplacementApplied {
+                review, library, ..
+            })) = &mut replacement
+                && self.browser.saved_devices.available()
+                && let Ok(card) = self.browser.saved_devices.card(review)
+            {
+                *library = card;
+            }
+            let current = workspace.session.stamp();
+            if previous != current {
+                if matches!(
+                    replacement,
+                    Some(Ok(custom_devices::Notice::ReplacementApplied { stamp, .. })) if stamp == current
+                ) {
+                    self.revision_changed_for_graph(ctx, GraphChange::CustomReplacement);
+                } else {
+                    self.revision_changed(ctx);
+                }
+            }
+            if let Some(result) = replacement {
+                self.device_editor.finish_custom_replacement(result);
             }
         }
         if was_playing && !self.playback.playing {
-            self.finish_parameter_recording(ctx);
+            self.finish_transport_automation(ctx);
         }
         self.recording.sync_asio_input(self.playback.asio_input());
         // A gamepad can still have timestamped input waiting in the desktop poll.
@@ -3844,7 +4088,7 @@ impl Desktop {
         }
         // Record queued controller moves before a remote Stop or Seek closes the pass.
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        if (self.tempo_recording.armed && self.playback.playing
+        if (self.tempo_recording.write_armed() && self.playback.playing
             || self.recording.arrangement_captures_parameters())
             && (self.mcp.server.is_some() || self.remote.running())
         {
@@ -4591,7 +4835,6 @@ impl eframe::App for Desktop {
             }
         }
         self.hold_parameter_latches();
-        self.sync_script_views();
         self.poll_panels(ctx);
         self.tick_project_save(ctx);
         if let Some(workspace) = &self.workspace {

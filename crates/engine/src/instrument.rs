@@ -339,8 +339,9 @@ pub(crate) struct SessionClip {
 #[path = "midi_routes.rs"]
 mod midi_routes;
 pub(crate) mod offline;
-pub(crate) use midi_routes::{LoadingMidi, SourceWire};
-use midi_routes::{MAX_LOADING_REPLAY_EVENTS, MidiRoutes};
+use midi_routes::MidiRoutes;
+pub(crate) use midi_routes::SourceWire;
+use ndms_racks::{LoadingMidi, MAX_LOADING_REPLAY_EVENTS};
 
 #[derive(Clone, Copy)]
 pub struct RoutedMidiEvent {
@@ -1025,11 +1026,21 @@ impl MidiRender {
     }
 
     pub(crate) fn continue_track_notes(&mut self, previous: &mut Self, track: usize) {
+        self.continue_route_notes(previous, track);
+        self.live
+            .continue_observation_from(&mut previous.live, track);
+    }
+
+    pub(crate) fn continue_replaced_track_notes(&mut self, previous: &mut Self, track: usize) {
+        self.continue_route_notes(previous, track);
+        self.live
+            .continue_input_observation_from(&mut previous.live, track);
+    }
+
+    fn continue_route_notes(&mut self, previous: &mut Self, track: usize) {
         if let (Some(next), Some(old)) = (&mut self.routes, &mut previous.routes) {
             next.continue_notes_from(old, track);
         }
-        self.live
-            .continue_observation_from(&mut previous.live, track);
     }
 
     pub(crate) fn continue_unchanged_schedule(&mut self, previous: &mut Self) {
@@ -1405,6 +1416,7 @@ impl MidiRender {
                         ),
                         instrument.instrument.output_manages_note_releases(),
                     ),
+                    instrument.instrument.custom_device().is_some(),
                 )?;
                 if capture_controllers {
                     for &event in events.iter().filter(|event| {

@@ -202,6 +202,14 @@ fn controls(kind: DeviceKind, builtin: i32) -> Option<Vec<Control>> {
 }
 
 impl PresetPatch {
+    pub fn instrument_track_name(&self) -> Option<&'static str> {
+        (self.kind == DeviceKind::Instrument).then_some(())?;
+        ndms_instruments::REGISTRATIONS
+            .iter()
+            .find(|entry| entry.kind == self.builtin_kind)
+            .map(|entry| entry.slug)
+    }
+
     pub fn with_aurora_tables(mut self, tables: PresetTables) -> Option<Self> {
         if self.kind != DeviceKind::Instrument || self.builtin_kind != AURORA {
             return None;
@@ -505,11 +513,7 @@ pub(super) fn apply(
     patch.validate()?;
     let (track, index) = match target {
         PresetTarget::NewTrack if kind == DeviceKind::Instrument => {
-            let name = ndms_instruments::REGISTRATIONS
-                .iter()
-                .find(|entry| entry.kind == builtin)
-                .ok_or(UNSUPPORTED)?
-                .slug;
+            let name = patch.instrument_track_name().ok_or(UNSUPPORTED)?;
             edit.create_track(TrackKind::Instrument, name)?;
             let track = edit.ids.0.len() - 1;
             insert(edit, track, kind, builtin, 0)?;

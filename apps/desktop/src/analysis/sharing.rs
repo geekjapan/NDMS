@@ -200,7 +200,7 @@ impl AnalysisPanel {
         if instruments {
             ui.checkbox(
                 &mut self.sharing.sample_metadata,
-                "Share metadata for approved instrument samples",
+                "Share metadata for approved instrument samples, including detected root notes",
             );
         }
         if (instruments || server.has_toolset("session") || server.has_toolset("devices"))

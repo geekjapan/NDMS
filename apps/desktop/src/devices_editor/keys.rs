@@ -93,6 +93,18 @@ pub(super) fn show(
         let plot = bounds.shrink(PADDING);
         let response =
             response.on_hover_text("Drag horizontally for symmetry and vertically for distance");
+        super::parameters::cv_control_region(
+            ui,
+            &response,
+            sym,
+            Rect::from_min_max(plot.min, egui::pos2(plot.center().x, plot.bottom())),
+        );
+        super::parameters::cv_control_region(
+            ui,
+            &response,
+            dist,
+            Rect::from_min_max(egui::pos2(plot.center().x, plot.top()), plot.max),
+        );
         let id = ui.id().with("pickup-drag");
         let frame = ui.ctx().cumulative_frame_nr();
         let primary = PointerButton::Primary;
@@ -174,10 +186,14 @@ pub(super) fn show(
                 (sym, symmetry, "Pickup symmetry"),
                 (dist, distance, "Pickup distance"),
             ] {
-                if let Some(value) = mixer::number(ui, value, 0.0..=1.0, 0.004, 3, label) {
+                let (changed, control) =
+                    mixer::number_response(ui, value, 0.0..=1.0, 0.004, 3, label);
+                super::parameters::cv_control(ui, &control, index);
+                let caption = ui.label(label);
+                super::parameters::cv_control(ui, &caption, index);
+                if let Some(value) = changed {
                     edit(index, value);
                 }
-                ui.label(label);
             }
         });
     });

@@ -76,7 +76,10 @@ impl SessionView {
                         ui,
                         &self.session,
                         &self.runtime,
-                        TRACK_MENU,
+                        TrackMenu {
+                            language: self.preferences.language,
+                            ..TRACK_MENU
+                        },
                         SessionLayout {
                             orientation: self.preferences.session_grid,
                             inspector: self.preferences.session_inspector,
@@ -660,6 +663,26 @@ fn f2112_right_session_headers_keep_narrow_tracks_and_launch_controls_reachable(
         .bounds()
         .unwrap();
     assert!(header.y1 <= launch.y0 && header.x1 > launch.x0 && header.x0 < launch.x1);
+    assert_eq!(header.x0, launch.x0);
+
+    let point = length_position(&mut view, "Launch Held note on Bass in scene 1");
+    view.frame(length_pointer(point, true, egui::Modifiers::NONE));
+    let (input, _) = view.frame(length_pointer(point, false, egui::Modifiers::NONE));
+    assert_eq!(
+        input.playback,
+        Some(StudioPlayback::LaunchSlot { track, scene: 0 })
+    );
+
+    view.width = 620.0;
+    view.preferences.language = crate::settings::Language::Japanese;
+    let (_, tree) = view.frame(vec![]);
+    let header = control(&tree, "Audio").1.bounds().unwrap();
+    let launch = control(&tree, "Launch Take on Audio in scene 2")
+        .1
+        .bounds()
+        .unwrap();
+    assert_eq!(header.x0, launch.x0);
+    assert!(header.y1 <= launch.y0 && header.x1 <= f64::from(view.width));
 }
 
 fn length_view() -> (SessionView, TrackId) {

@@ -173,6 +173,10 @@ pub(crate) enum Edit {
         #[serde(rename = "folder")]
         _folder: Option<String>,
     },
+    ApplyUserPreset {
+        path: String,
+        target_track_id: i64,
+    },
     ApplyFactoryPreset {
         id: String,
         #[serde(default)]
@@ -212,6 +216,11 @@ pub(crate) enum Edit {
     AddPluginEffect {
         track_id: u32,
         catalog_index: i32,
+    },
+    AddPluginParamAutomation {
+        track_id: i64,
+        device_index: i64,
+        param_id: String,
     },
     AddPluginInstrument {
         catalog_index: i32,
@@ -1741,6 +1750,7 @@ pub(crate) fn operation_fields(operation: &str) -> Option<&'static [&'static str
         .chain(crate::theme::READ_OPERATIONS)
         .chain(crate::live::READ_OPERATIONS)
         .chain(crate::plugin_edits::OPERATIONS)
+        .chain([&crate::factory_presets::APPLY_USER])
         .chain(crate::source_reads::READ_OPERATIONS)
         .find(|(name, _)| *name == operation)
         .map(|(_, fields)| *fields)
@@ -1793,6 +1803,7 @@ impl Edit {
         matches!(
             self,
             Self::LoadMosaicPreset { .. }
+                | Self::ApplyUserPreset { .. }
                 | Self::ApplyFactoryPreset { .. }
                 | Self::ApplyFactoryPresetInPlace { .. }
                 | Self::AddSamplerTrack(_)
@@ -1813,6 +1824,7 @@ impl Edit {
                 | Self::SetDeviceSidechain { .. }
                 | Self::SetInstrumentSidechain { .. }
                 | Self::SetTrackInstrument { .. }
+                | Self::AddPluginParamAutomation { .. }
                 | Self::AddPluginEffect { .. }
                 | Self::AddPluginInstrument { .. }
                 | Self::SetTrackInstrumentPlugin { .. }
@@ -2086,11 +2098,14 @@ impl Edit {
                 unreachable!("handled factory kit edit")
             }
             Self::SetTrackInstrument { .. } => unreachable!("handled track instrument edit"),
+            Self::AddPluginParamAutomation { .. } => unreachable!("handled hosted automation"),
             Self::AddPluginEffect { .. }
             | Self::AddPluginInstrument { .. }
             | Self::SetTrackInstrumentPlugin { .. } => unreachable!("handled catalog plug-in edit"),
             Self::LoadMosaicPreset { .. } => unreachable!("handled factory Mosaic preset"),
-            Self::ApplyFactoryPreset { .. } | Self::ApplyFactoryPresetInPlace { .. } => {
+            Self::ApplyUserPreset { .. }
+            | Self::ApplyFactoryPreset { .. }
+            | Self::ApplyFactoryPresetInPlace { .. } => {
                 unreachable!("handled factory preset edit")
             }
             Self::GroupDevices { .. } | Self::UngroupRack { .. } => {

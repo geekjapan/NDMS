@@ -20,7 +20,7 @@ const TARGET: usize = 21;
 const TARGETS: [&str; 3] = ["Cutoff", "Resonance", "Both"];
 
 pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
-    response_graph(ui, panel);
+    response_graph(ui, panel, 120.0);
     ui.horizontal_wrapped(|ui| {
         controls.number(
             ui,
@@ -37,10 +37,14 @@ pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
 }
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
+    show_at_height(ui, panel, None);
+}
+
+pub(super) fn show_at_height(ui: &mut Ui, panel: &mut Panel<'_>, height: Option<f32>) {
     match tabs(ui, &["Filter", "Envelope", "LFO"]) {
-        1 => envelope(ui, panel),
-        2 => lfo(ui, panel),
-        _ => response(ui, panel),
+        1 => envelope(ui, panel, height.unwrap_or(116.0)),
+        2 => lfo(ui, panel, height.unwrap_or(116.0)),
+        _ => response(ui, panel, height.unwrap_or(120.0)),
     }
 }
 
@@ -99,8 +103,8 @@ impl Response {
     }
 }
 
-fn response(ui: &mut Ui, panel: &mut Panel<'_>) {
-    response_graph(ui, panel);
+fn response(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
+    response_graph(ui, panel, height);
     ui.horizontal_wrapped(|ui| select(ui, panel, 2, &["LP", "BP", "HP", "Notch"]));
     ui.horizontal_wrapped(|ui| {
         select(ui, panel, 3, &["12 dB/oct", "24 dB/oct"]);
@@ -110,10 +114,10 @@ fn response(ui: &mut Ui, panel: &mut Panel<'_>) {
     target(ui, panel, "Modulation");
 }
 
-fn response_graph(ui: &mut Ui, panel: &mut Panel<'_>) {
+fn response_graph(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
     if let Some(plot) = panel.plot(
         ui,
-        120.0,
+        height,
         "Drag ↔ cutoff · ↕ resonance · double-click to reset",
     ) {
         let mut base = Response {
@@ -262,9 +266,9 @@ fn graph_grid(painter: &egui::Painter, rect: Rect, columns: usize) {
     }
 }
 
-fn envelope(ui: &mut Ui, panel: &mut Panel<'_>) {
+fn envelope(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
     target(ui, panel, "Envelope →");
-    let Some(plot) = panel.plot(ui, 116.0, "Drag ↕ envelope amount · double-click to reset")
+    let Some(plot) = panel.plot(ui, height, "Drag ↕ envelope amount · double-click to reset")
     else {
         return;
     };
@@ -414,11 +418,11 @@ impl LfoPreview {
     }
 }
 
-fn lfo(ui: &mut Ui, panel: &mut Panel<'_>) {
+fn lfo(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
     target(ui, panel, "LFO →");
     let Some(plot) = panel.plot(
         ui,
-        116.0,
+        height,
         "Drag ↔ start phase · ↕ LFO amount · double-click to reset",
     ) else {
         return;

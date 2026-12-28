@@ -793,9 +793,12 @@ fn rack_editor_case(case: RackEditorCase) {
         stamp: session.stamp(),
         track,
         rack,
-        rack_slot: 1,
-        chain: 0,
-        slot: 0,
+        rack_slot: Some(1),
+        address: ndms_session::RackHostedAddress {
+            drum: None,
+            chain: 0,
+            slot: Some(0),
+        },
         plugin: APPROVED,
         enabled: true,
     };
@@ -853,7 +856,7 @@ fn rack_editor_case(case: RackEditorCase) {
             })],
         )
         .unwrap();
-    request.slot = 1;
+    request.address.slot = Some(1);
     request.stamp = session.stamp();
     let saved_points = fixture.session().document().manifest()["tracks"][1]["automation"].clone();
     assert_eq!(saved_points[0]["slot"], 1);

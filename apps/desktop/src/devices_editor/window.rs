@@ -14,9 +14,10 @@ use super::{
 };
 
 mod child;
-use child::PageMode;
 pub(super) mod controls;
-pub(super) use child::{ChildAddress, ChildWindow, child_pop_out};
+pub(super) use child::{
+    ChildAddress, ChildOpen, ChildWindow, PageMode, child_pop_out, rack_child_open_controls,
+};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct Target {
@@ -59,7 +60,7 @@ pub(super) enum EditorLocation {
         target: Target,
         focus_dock: bool,
     },
-    Returning(Target),
+    Returning(Target, Option<PageMode>),
 }
 
 impl EditorLocation {
@@ -72,6 +73,7 @@ impl EditorLocation {
 pub(super) struct DockControls {
     language: Language,
     restore: Option<Target>,
+    restore_mode: Option<PageMode>,
 }
 
 impl DockControls {
@@ -84,10 +86,11 @@ impl DockControls {
         self
     }
 
-    fn window(language: Language) -> Self {
+    pub(super) fn window(language: Language) -> Self {
         Self {
             language,
             restore: None,
+            restore_mode: None,
         }
     }
 }
@@ -131,7 +134,7 @@ impl DeviceEditor {
         commands: &mut Vec<Command>,
         root_dock: bool,
     ) {
-        let restore = match self.location {
+        let (restore, restore_mode) = match self.location {
             EditorLocation::Opening(_) | EditorLocation::Detached { .. } => {
                 ui.label(theme::secondary(match language {
                     Language::English => "Device editor is open in a separate window.",
@@ -139,11 +142,11 @@ impl DeviceEditor {
                 }));
                 return;
             }
-            EditorLocation::Returning(target) => {
+            EditorLocation::Returning(target, mode) => {
                 self.location = EditorLocation::Docked;
-                (track == Some(target.track)).then_some(target)
+                ((track == Some(target.track)).then_some(target), mode)
             }
-            EditorLocation::Docked => None,
+            EditorLocation::Docked => (None, None),
         };
         if root_dock {
             let frame = ui.ctx().cumulative_frame_nr();
@@ -159,7 +162,11 @@ impl DeviceEditor {
             track,
             language,
             commands,
-            Some(DockControls { language, restore }),
+            Some(DockControls {
+                language,
+                restore,
+                restore_mode,
+            }),
         );
     }
 
@@ -169,7 +176,7 @@ impl DeviceEditor {
         card: Card<'_>,
         chain: Chain<'_>,
         dock: DockControls,
-    ) {
+    ) -> bool {
         let target = Target::new(card, chain, None);
         let help = pop_out_hint(dock.language);
         let button = ui
@@ -186,9 +193,11 @@ impl DeviceEditor {
             button.request_focus();
             button.scroll_to_me(None);
         }
-        if button.clicked() {
+        let clicked = button.clicked();
+        if clicked {
             self.open_detached(ui.ctx(), target, None);
         }
+        clicked
     }
 
     pub(super) fn open_child(
@@ -196,10 +205,14 @@ impl DeviceEditor {
         ctx: &Context,
         parent: Card<'_>,
         chain: Chain<'_>,
-        child: ChildAddress,
+        ChildOpen { address, mode }: ChildOpen,
     ) {
-        let target = Target::new(parent, chain, Some(child));
-        self.open_detached(ctx, target, Some(ChildWindow::new(target, chain.session)));
+        let target = Target::new(parent, chain, Some(address));
+        self.open_detached(
+            ctx,
+            target,
+            Some(ChildWindow::new(target, chain.session, mode)),
+        );
     }
 
     fn open_detached(&mut self, ctx: &Context, target: Target, child: Option<ChildWindow>) {
@@ -236,7 +249,7 @@ impl DeviceEditor {
         }
         let (target, focus_dock) = match self.location {
             EditorLocation::Docked => return,
-            EditorLocation::Returning(_) => {
+            EditorLocation::Returning(..) => {
                 self.location = EditorLocation::Docked;
                 return;
             }
@@ -329,6 +342,14 @@ impl DeviceEditor {
             });
         let mut preset_id = child_page.and_then(|(_, preset)| preset);
         let mut child_commands = Vec::new();
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        let mut rack_activation = None;
         let mut open = true;
         let mut restore = false;
         let mut dock = false;
@@ -468,7 +489,15 @@ impl DeviceEditor {
                                 ui.set_max_width(if mini { 260.0 } else { 700.0 });
                             }
                             if let Some(outer_chain) = page.drum_rack {
-                                if let Some(address) = self.racks.show_detached_drum(
+                                #[cfg(any(
+                                    target_os = "macos",
+                                    all(
+                                        any(windows, target_os = "linux"),
+                                        any(target_arch = "x86_64", target_arch = "aarch64")
+                                    )
+                                ))]
+                                let queued = self.plugins.rack_request.take();
+                                let open = self.racks.show_detached_drum(
                                     ui,
                                     chain,
                                     card,
@@ -490,10 +519,26 @@ impl DeviceEditor {
                                                 )
                                             )
                                         ))]
-                                        hosted: None,
+                                        hosted: Some(&mut self.plugins),
                                     },
-                                ) {
-                                    self.open_child(ui.ctx(), card, chain, address);
+                                );
+                                #[cfg(any(
+                                    target_os = "macos",
+                                    all(
+                                        any(windows, target_os = "linux"),
+                                        any(target_arch = "x86_64", target_arch = "aarch64")
+                                    )
+                                ))]
+                                {
+                                    if let Some((request, _)) = &self.plugins.rack_request {
+                                        rack_activation =
+                                            request.enabled.then(|| request.activation_command());
+                                    } else {
+                                        self.plugins.rack_request = queued;
+                                    }
+                                }
+                                if let Some(open) = open {
+                                    self.open_child(ui.ctx(), card, chain, open);
                                 }
                             } else if mode == PageMode::Gui
                                 && let Some((index, params)) = page.mosaic()
@@ -570,12 +615,25 @@ impl DeviceEditor {
         if !open || dock {
             self.close_window();
             if restore && !blocked {
-                self.location = EditorLocation::Returning(target);
+                self.location =
+                    EditorLocation::Returning(target, child.as_ref().map(|child| child.entry_mode));
             }
             ctx.request_repaint();
         } else {
             if let Some(child) = &mut child {
                 child.mode = mode;
+                #[cfg(any(
+                    target_os = "macos",
+                    all(
+                        any(windows, target_os = "linux"),
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    )
+                ))]
+                if child_commands.is_empty()
+                    && let Some(command) = rack_activation
+                {
+                    child.expect_edit(session.stamp(), &[command], preset_id);
+                }
                 child.expect_edit(session.stamp(), &child_commands, preset_id);
                 commands.extend(child_commands);
             }

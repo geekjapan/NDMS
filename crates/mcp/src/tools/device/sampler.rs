@@ -7,12 +7,13 @@ use ndms_project::PreparedAudio;
 use ndms_session::{ProjectSession, SampleInstrumentKind};
 
 use crate::host_request::HostPublications;
+use crate::sample_load::SharedSample;
 
 use super::{Command, DeviceKind, Resolved, Value, json};
 
 const SLUG: &str = "nota-sampler";
 const GUIDE: &str = "Sample readouts, positions in seconds, and waveform tools require owner-shared metadata for a sample loaded with an approved load_sampler_sample or add_sampler_track request. Raw controls are normalized from 0 to 1.";
-const SET_GUIDE: &str = "Numbers clamp to the supported range. Sustain and volume at or below -99 dB mute. Setting envOctaves enables envToCutoff unless explicitly set. detectRoot requires the original file name, which is unavailable.";
+const SET_GUIDE: &str = "Numbers clamp to the supported range. Sustain and volume at or below -99 dB mute. Setting envOctaves enables envToCutoff unless explicitly set. detectRoot requires a note detected on the owner-approved sample and shared metadata. An explicit root wins.";
 
 const LOOPS: [&str; 4] = ["Off", "Fwd", "Ping", "Rev"];
 const FILTERS: [&str; 4] = ["Off", "LP", "HP", "BP"];
@@ -151,17 +152,17 @@ pub(super) fn sample<'a>(
     target: &Resolved<'_>,
     session: &'a ProjectSession,
     host: &HostPublications,
-) -> Option<&'a PreparedAudio> {
+) -> Option<SharedSample<'a>> {
     if !supports(target) {
         return None;
     }
-    let (asset, _) = crate::sample_load::approved_sample(
+    let (sample, _) = crate::sample_load::approved_sample(
         session,
         host,
         target.address.track,
         SampleInstrumentKind::Sampler,
     )?;
-    (asset.audio().frames.len() <= PreparedAudio::MAX_VERIFIED_FRAMES).then_some(asset)
+    (sample.asset.audio().frames.len() <= PreparedAudio::MAX_VERIFIED_FRAMES).then_some(sample)
 }
 
 fn duration(asset: &PreparedAudio) -> f64 {
@@ -282,8 +283,9 @@ pub(super) fn changes(
     parameters: &[Value],
     input: &Value,
     raw: &Value,
-    asset: Option<&PreparedAudio>,
+    sample: Option<SharedSample<'_>>,
 ) -> Result<Vec<Command>, String> {
+    let asset = sample.map(|sample| sample.asset);
     let mut edits = Vec::new();
     let mut root = None;
     if !input.is_null() {
@@ -298,6 +300,7 @@ pub(super) fn changes(
         let mut reverse = None;
         let mut env_to_cutoff = None;
         let (mut trim_silence, mut snap_to_zero) = (false, false);
+        let mut detect_root = false;
         for (key, value) in fields {
             let error = |message: &str| format!("values.{key}: {message}");
             if let Some(&(_, id, scale, _, _)) = NUMBERS.iter().find(|entry| entry.0 == key) {
@@ -344,11 +347,7 @@ pub(super) fn changes(
                 "reverse" => reverse = Some(boolean()?),
                 "trimSilence" => trim_silence = boolean()?,
                 "snapToZero" => snap_to_zero = boolean()?,
-                "detectRoot" => {
-                    if boolean()? {
-                        return Err(error("the original sample file name is unavailable"));
-                    }
-                }
+                "detectRoot" => detect_root = boolean()?,
                 "root" => root = Some(root_note(value).ok_or_else(|| error(MIDI_ROOT))?),
                 "filter" => {
                     let value = label()?;
@@ -384,6 +383,11 @@ pub(super) fn changes(
             env_to_cutoff.or_else(|| changes.contains_key("envamount").then_some(true))
         {
             changes.insert("envcutoff", f64::from(u8::from(value)));
+        }
+        if detect_root && root.is_none() {
+            root = Some(sample.and_then(|sample| sample.detected_root).ok_or(
+                "values.detectRoot: no owner-shared note detected in the original sample file name",
+            )?);
         }
         if trim_silence || snap_to_zero {
             let audio = asset.map(PreparedAudio::audio).filter(|audio| audio.frames.len() >= 2)
@@ -455,8 +459,12 @@ pub(super) fn state(
     view: &mut Value,
     target: &Resolved<'_>,
     parameters: &[Value],
-    asset: Option<&PreparedAudio>,
+    sample: Option<SharedSample<'_>>,
 ) {
+    let asset = sample.map(|sample| sample.asset);
+    let detected = sample
+        .and_then(|sample| sample.detected_root)
+        .map(note_name);
     let duration = asset.map_or(0., duration);
     let get = |id| {
         parameters[index(parameters, id)]["value"]
@@ -512,7 +520,7 @@ pub(super) fn state(
     view["readouts"] = json!({
         "summary":summary,"guide":GUIDE,"hasSample":asset.is_some(),"sampleName":"",
         "durationSec":rounded(duration,3),"channels":asset.map_or(0,PreparedAudio::channels),
-        "sampleRate":asset.map_or(0,|asset| asset.audio().sample_rate),"detectedRoot":"—",
+        "sampleRate":asset.map_or(0,|asset| asset.audio().sample_rate),"detectedRoot":detected.as_deref().unwrap_or("—"),
         "soundStartSec":rounded(sound_start*duration,3),"soundEndSec":rounded(sound_end*duration,3),
         "values":values,"live":null
     });
@@ -568,6 +576,21 @@ mod tests {
             &HostPublications::default(),
             |session, edit| edit.commit(session, None, |_| false),
         )
+    }
+
+    #[test]
+    fn sampler_profile_explicit_root_wins_even_without_detected_metadata() {
+        let (mut session, track) = session();
+        let device = json!({"track":track,"chain":"instrument"});
+        let original = read(&session, &device, true);
+        let changed = edit(
+            &mut session,
+            json!({"device":device,"values":{"detectRoot":true,"root":47}}),
+        )
+        .unwrap();
+        assert_eq!(changed["readouts"]["values"]["rootMidi"], 47);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(read(&session, &device, true), original);
     }
 
     #[test]
@@ -755,7 +778,7 @@ mod tests {
             owner_stamp: Arc::new(Mutex::new(Some(stamp))),
             reply,
         }
-        .commit_sample_load(session, asset, None)
+        .commit_sample_load(session, asset, Some(63))
         .unwrap();
         assert_eq!(result.try_recv().unwrap()["result"]["isError"], false);
         Arc::into_inner(catalogs).unwrap().into_inner().unwrap()
@@ -943,6 +966,7 @@ mod tests {
                     let readout = &result["readouts"];
                     assert_eq!(readout["hasSample"], false);
                     assert_eq!(readout["channels"], 0);
+                    assert_eq!(readout["detectedRoot"], "—");
                     assert_eq!(readout["sampleRate"], 0);
                     assert_eq!(readout["durationSec"], 0.);
                     assert_eq!(readout["soundStartSec"], 0.);
@@ -954,6 +978,7 @@ mod tests {
                     json!({"trimSilence":true}),
                     json!({"endSec":0.8}),
                     json!({"snapToZero":true}),
+                    json!({"detectRoot":true}),
                 ] {
                     let denied = call(
                         session,
@@ -1030,6 +1055,17 @@ mod tests {
         assert_eq!(original["readouts"]["channels"], 1);
         assert_eq!(original["readouts"]["sampleRate"], 8000);
         assert_eq!(original["readouts"]["sampleName"], "");
+        assert_eq!(original["readouts"]["detectedRoot"], "D#4");
+        assert_eq!(original["readouts"]["values"]["rootMidi"], 60);
+        for (values, expected) in [
+            (json!({"detectRoot":true}), 63),
+            (json!({"detectRoot":true,"root":47}), 47),
+        ] {
+            let changed = edit(&mut session, json!({"device":device,"values":values})).unwrap();
+            assert_eq!(changed["readouts"]["values"]["rootMidi"], expected);
+            session.undo(session.stamp()).unwrap();
+            assert_eq!(read(&mut session, &device, true), original);
+        }
         assert_eq!(original["readouts"]["soundStartSec"], 0.25);
         assert_eq!(original["readouts"]["soundEndSec"], 0.75);
 

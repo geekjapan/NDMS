@@ -29,6 +29,9 @@ pub(crate) struct ProjectView {
     pub tempo_automated: bool,
     pub key: Option<ndms_project::ProjectKey>,
     pub master_devices: DeviceChain,
+    // Master effects have positional IDs. Regrouping can move an identical effect into that slot.
+    #[serde(skip)]
+    pub(crate) master_layout_changed: bool,
     pub racks: std::collections::BTreeMap<u32, crate::rack::RackKind>,
     pub rack_chains: std::collections::BTreeMap<u32, crate::rack::RackChains>,
     pub rack_layouts: std::collections::BTreeMap<u32, ndms_session::rack_layout::RackLayout>,

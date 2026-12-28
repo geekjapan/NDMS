@@ -282,3 +282,89 @@ fn same_stamp_attach_keeps_a_held_master_midi_key_until_note_off() {
     next.process(&mut [[0.0; 2]; 256]);
     assert_eq!(mask(), 0);
 }
+
+#[test]
+fn routed_custom_replacement_distinguishes_source_release_from_destination_panic() {
+    use ndms_custom::{Approval, Program, ProgramDigest, compiler};
+    use ndms_engine::custom::{CustomPrograms, DIGEST_FIELD, INSTANCE_FIELD};
+
+    let prepare = |level: f32| {
+        let bytes = compiler::compile(&format!(
+            "export default device({{ kind: 'instrument', voice: {{
+                process() {{ return [note.gate * {level}, note.gate * {level}]; }}
+            }} }});"
+        ))
+        .unwrap();
+        let digest = ProgramDigest::of(&bytes);
+        let approval = Approval::for_reviewed_digest(digest);
+        let program = Program::load(&bytes, Some(approval)).unwrap();
+        let mut programs = CustomPrograms::default();
+        programs
+            .register(1, program, Default::default(), Default::default())
+            .unwrap();
+        let source = json!({ "type": 1, "volume": 0, "instrument": {"kind": 0} });
+        let document = ProjectDocument::new().with_manifest(json!({
+            "formatVersion": 39,
+            "tracks": [
+                { "type": 1, "volume": 1.0, "pan": 0.0, "midiFromTracks": [1, 2],
+                    "instrument": { "kind": 20, INSTANCE_FIELD: 1, DIGEST_FIELD: digest.to_string() } },
+                source, source,
+            ],
+        })).unwrap();
+        Renderer::prepare_with_custom(&document, 48_000, &programs).unwrap()
+    };
+    let all_notes_off = |track| {
+        LiveMidiEvent::new(MidiWireEvent {
+            frame_offset: 0,
+            track,
+            channel: 0,
+            role: 0,
+            kind: LiveMidiKind::AllNotesOff,
+        })
+    };
+
+    let mut old = prepare(0.125);
+    let mut next = prepare(0.25);
+    let mut block = [[0.0; 2]; 64];
+    old.queue_live_midi(&[key(1, 60, true), key(2, 64, true)])
+        .unwrap();
+    old.process(&mut block);
+    let scale = std::f32::consts::FRAC_1_SQRT_2;
+    let displaced = 0.25 * scale;
+    assert!((block[0][0] - displaced).abs() < 1e-6);
+    next.queue_live_midi(&[key(1, 61, true), key(2, 65, true)])
+        .unwrap();
+
+    HEAP_OPS.set(Some(0));
+    assert!(next.continue_hosted_attach_from(&mut old, true));
+    next.process(&mut block);
+    assert!((block[0][0] - (displaced + 0.5 * scale)).abs() < 1e-6);
+    next.queue_live_midi(&[all_notes_off(1)]).unwrap();
+    next.process(&mut block);
+    let remaining = displaced * (1.0 - 64.0 / 480.0) + 0.25 * scale;
+    assert!(
+        (block[0][0] - remaining).abs() < 1e-6,
+        "{:?} expected {remaining}",
+        block[0]
+    );
+
+    next.queue_live_midi(&[all_notes_off(0)]).unwrap();
+    next.process(&mut block);
+    assert_eq!(block, [[0.0; 2]; 64]);
+
+    // Once the outgoing tail is gone, a destination panic still includes every route.
+    for _ in 0..8 {
+        next.process(&mut block);
+    }
+    next.queue_live_midi(&[key(1, 62, true), key(2, 67, true)])
+        .unwrap();
+    next.process(&mut block);
+    assert!((block[0][0] - 0.5 * scale).abs() < 1e-6);
+    next.queue_live_midi(&[all_notes_off(1)]).unwrap();
+    next.process(&mut block);
+    assert!((block[0][0] - 0.25 * scale).abs() < 1e-6);
+    next.queue_live_midi(&[all_notes_off(0)]).unwrap();
+    next.process(&mut block);
+    assert_eq!(HEAP_OPS.replace(None), Some(0));
+    assert_eq!(block, [[0.0; 2]; 64]);
+}

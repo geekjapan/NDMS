@@ -24,6 +24,7 @@ mod code_editor;
 mod event_watch;
 mod library;
 mod midi_runs;
+mod project_trust;
 mod samples;
 mod scene_capture;
 mod source_reads;
@@ -41,6 +42,7 @@ static NEXT_CONFIRMATION: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct ScriptPanel {
     scope: Option<(u64, PathBuf)>,
     review: Option<Review>,
+    project_trust: project_trust::ProjectTrust,
     kept: Vec<Arc<ScriptPublication>>,
     script_calls: Vec<Arc<CallableTool>>,
     pending_approval: Option<PendingApproval>,
@@ -146,6 +148,9 @@ enum Intent {
     RemoveDraft,
     Review(usize),
     ReviewLibrary(library::Entry),
+    ReviewProject,
+    ApproveProject,
+    KeepProjectScriptsOff,
     Approve,
     Revoke,
     Inspect,
@@ -288,25 +293,34 @@ impl Pending {
                     })
                     .and_then(|run| match inputs.live {
                         Some(publication) => {
-                            let snapshot = if direct_run {
-                                publication.snapshot_with_plugin_project_edits(
+                            let (snapshot, preset_edits) = if direct_run {
+                                publication.snapshot_with_catalog_project_edits(
                                     ndms_scripts::MAX_SHARED_LIVE_SNAPSHOT_BYTES,
                                 )
                             } else {
-                                publication.snapshot()
+                                publication.snapshot().map(|snapshot| (snapshot, false))
                             }
                             .map_err(|_| {
                                 ScriptError::Input("live engine data is no longer shared")
                             })?;
                             let output = publication.editable_midi_output();
-                            run.with_shared_live(snapshot, move |edits_output| {
-                                if edits_output {
-                                    publication.editable_midi_output().is_some()
-                                } else {
-                                    publication.is_current()
-                                }
-                            })?
-                            .with_midi_output(output)
+                            let publication = Arc::new(publication);
+                            let preset_source = preset_edits.then(|| Arc::clone(&publication));
+                            let run = run
+                                .with_shared_live(snapshot, move |edits_output| {
+                                    if edits_output {
+                                        publication.editable_midi_output().is_some()
+                                    } else {
+                                        publication.is_current()
+                                    }
+                                })?
+                                .with_midi_output(output)?;
+                            match preset_source {
+                                Some(source) => run.with_user_preset_edits(move |reference| {
+                                    source.user_preset_patch(reference)
+                                }),
+                                None => Ok(run),
+                            }
                         }
                         None => Ok(run),
                     })
@@ -437,6 +451,56 @@ impl Review {
         }
     }
 
+    fn show_source(&mut self, ui: &mut Ui) {
+        ui.label(theme::digits(display_source(self.bundle.reference()), 12.0));
+        ui.label(theme::digits(
+            format!("SHA-256  {}", self.bundle.fingerprint()),
+            11.0,
+        ));
+        let source = self.bundle.source();
+        let pages = source.len().max(1).div_ceil(PAGE_BYTES);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::secondary(format!(
+                "{} bytes · Escaped UTF-8 · Page {} of {pages}",
+                source.len(),
+                self.page + 1,
+            )));
+            if ui
+                .add_enabled(self.page > 0, theme::quiet_button("Previous"))
+                .clicked()
+            {
+                self.page -= 1;
+            }
+            if ui
+                .add_enabled(self.page + 1 < pages, theme::quiet_button("Next"))
+                .clicked()
+            {
+                self.page += 1;
+            }
+        });
+        let start = code_page_start(source, self.page);
+        let end = code_page_start(source, self.page + 1);
+        let first_line = ndms_scripts::javascript_line_breaks(&source[..start]).count() + 1;
+        let frame = ui.ctx().cumulative_frame_nr();
+        let (error_line, reveal) = self.source_error.as_mut().map_or((None, false), |error| {
+            (
+                Some(error.line),
+                *error.first_frame.get_or_insert(frame) == frame,
+            )
+        });
+        theme::panel(theme::WELL, 8, 6).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ScrollArea::vertical()
+                .id_salt((self.bundle.fingerprint().to_string(), self.page))
+                .animated(!reveal)
+                .max_height(152.0)
+                .show(ui, |ui| {
+                    ui.set_min_height(92.0);
+                    code_editor::review(ui, source, start..end, first_line, error_line, reveal);
+                });
+        });
+    }
+
     fn mark_source_error(&mut self, line: usize) -> bool {
         let source = self.bundle.source();
         let offset = if line == 1 {
@@ -531,6 +595,22 @@ pub(crate) fn installed_worker() -> Result<PathBuf, String> {
         return Err("Install ndms-script-host alongside the desktop executable.".into());
     }
     Ok(executable)
+}
+
+fn spawn_approval_check<T: Send + 'static>(
+    ctx: &Context,
+    verify_worker: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<mpsc::Receiver<Result<T, String>>, String> {
+    let (sender, result) = mpsc::channel();
+    let wake = ctx.clone();
+    std::thread::Builder::new()
+        .name("ndms-script-approval".into())
+        .spawn(move || {
+            let _ = sender.send(verify_worker());
+            wake.request_repaint();
+        })
+        .map_err(|error| error.to_string())?;
+    Ok(result)
 }
 
 fn code_page_start(source: &str, page: usize) -> usize {
@@ -806,6 +886,7 @@ impl ScriptPanel {
     }
 
     pub(crate) fn suspend_interaction(&mut self) {
+        self.project_trust.close();
         self.stop_event_watch();
         self.confirmation = None;
         if let Some(review) = &mut self.review
@@ -822,6 +903,7 @@ impl ScriptPanel {
     }
 
     pub(crate) fn revoke_review(&mut self) {
+        self.project_trust.close();
         self.cancel_midi_tools();
         self.stop_event_watch();
         self.confirmation = None;
@@ -900,6 +982,15 @@ impl ScriptPanel {
         shared_custom_device: Option<DeviceId>,
     ) -> Option<ScriptAction> {
         self.sync_project(session);
+        if self.project_trust.is_open() {
+            return self
+                .project_trust
+                .show(ui, session.stamp())
+                .map(|intent| ScriptAction {
+                    stamp: session.stamp(),
+                    intent,
+                });
+        }
         if !self.kept.is_empty() {
             let mut withdraw = None;
             ui.label(theme::secondary(
@@ -978,11 +1069,17 @@ impl ScriptPanel {
         });
         self.library.show(ui, busy, &mut intent);
         ui.label(theme::secondary(
-            "Review and approve an embedded script before running it. Approval ends with this review unless you keep the tool on local MCP.",
+            "Approve the source before running an embedded script. Individual approval ends with its review unless you keep the tool on local MCP.",
         ));
         if scripts.is_empty() {
             ui.label("This project has no embedded scripts.");
         } else {
+            if ui
+                .add_enabled(!busy, theme::quiet_button("Review project scripts"))
+                .clicked()
+            {
+                intent = Some(Intent::ReviewProject);
+            }
             theme::panel(theme::WELL, 8, 4).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ScrollArea::vertical()
@@ -1040,57 +1137,7 @@ impl ScriptPanel {
             });
         }
         if let Some(review) = &mut self.review {
-            ui.label(theme::digits(
-                display_source(review.bundle.reference()),
-                12.0,
-            ));
-            ui.label(theme::digits(
-                format!("SHA-256  {}", review.bundle.fingerprint()),
-                11.0,
-            ));
-            let source = review.bundle.source();
-            let pages = source.len().max(1).div_ceil(PAGE_BYTES);
-            ui.horizontal(|ui| {
-                ui.label(theme::secondary(format!(
-                    "{} bytes · Escaped UTF-8 · Page {} of {pages}",
-                    source.len(),
-                    review.page + 1,
-                )));
-                if ui
-                    .add_enabled(review.page > 0, theme::quiet_button("Previous"))
-                    .clicked()
-                {
-                    review.page -= 1;
-                }
-                if ui
-                    .add_enabled(review.page + 1 < pages, theme::quiet_button("Next"))
-                    .clicked()
-                {
-                    review.page += 1;
-                }
-            });
-            let start = code_page_start(source, review.page);
-            let end = code_page_start(source, review.page + 1);
-            let first_line = ndms_scripts::javascript_line_breaks(&source[..start]).count() + 1;
-            let frame = ui.ctx().cumulative_frame_nr();
-            let (error_line, reveal) =
-                review.source_error.as_mut().map_or((None, false), |error| {
-                    (
-                        Some(error.line),
-                        *error.first_frame.get_or_insert(frame) == frame,
-                    )
-                });
-            theme::panel(theme::WELL, 8, 6).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ScrollArea::vertical()
-                    .id_salt((review.bundle.fingerprint().to_string(), review.page))
-                    .animated(!reveal)
-                    .max_height(152.0)
-                    .show(ui, |ui| {
-                        ui.set_min_height(92.0);
-                        code_editor::review(ui, source, start..end, first_line, error_line, reveal);
-                    });
-            });
+            review.show_source(ui);
             let enabled = review.bundle.enabled()
                 && review.validation_error.is_none()
                 && review.bundle.project_index().is_none_or(|index| {
@@ -1475,6 +1522,7 @@ impl ScriptPanel {
                 && !matches!(
                     action.intent,
                     Intent::Cancel
+                        | Intent::KeepProjectScriptsOff
                         | Intent::Revoke
                         | Intent::Unpublish
                         | Intent::SetCallable(_, false)
@@ -1538,6 +1586,20 @@ impl ScriptPanel {
             | Intent::RemoveDraft => {
                 self.author(intent, session)?;
             }
+            Intent::ReviewProject => self.review_project(session)?,
+            Intent::ApproveProject => self.begin_project_approval(session, ctx, |count| {
+                let worker = installed_worker()?;
+                let hosts = (0..count)
+                    .map(|_| ScriptHost::new(&worker).map_err(|error| error.to_string()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                hosts
+                    .first()
+                    .ok_or("There are no reviewed scripts to approve.")?
+                    .verify_sandbox()
+                    .map_err(|error| error.to_string())?;
+                Ok(hosts)
+            })?,
+            Intent::KeepProjectScriptsOff => self.project_trust.close(),
             Intent::Review(_) | Intent::ReviewLibrary(_) => {
                 if self.draft.is_some()
                     || self.pending.is_some()
@@ -1548,10 +1610,22 @@ impl ScriptPanel {
                         "Stop the current run or event watch before reviewing a script.".into(),
                     );
                 }
+                if let Some(review) = &mut self.review
+                    && self.project_trust.approval(&review.bundle).is_some()
+                {
+                    review.approval = None;
+                }
                 self.revoke_review();
                 self.review = None;
                 self.review = Some(match intent {
-                    Intent::Review(index) => Review::load(session, index, &self.script_calls)?,
+                    Intent::Review(index) => {
+                        self.project_trust.recheck(session, index);
+                        let mut review = Review::load(session, index, &self.script_calls)?;
+                        if review.validation_error.is_none() {
+                            review.approval = self.project_trust.approval(&review.bundle);
+                        }
+                        review
+                    }
                     Intent::ReviewLibrary(entry) => {
                         Review::new(self.library.review(session, &entry)?, &[])
                     }
@@ -1559,10 +1633,11 @@ impl ScriptPanel {
                 });
             }
             Intent::Revoke => {
-                if let Some(review) = &self.review
-                    && review.approval.is_some()
-                {
-                    Self::withdraw_kept(&mut self.kept, &mut self.script_calls, &review.bundle);
+                if let Some(review) = &self.review {
+                    self.project_trust.revoke(&review.bundle);
+                    if review.approval.is_some() {
+                        Self::withdraw_kept(&mut self.kept, &mut self.script_calls, &review.bundle);
+                    }
                 }
                 self.revoke_review();
             }
@@ -1868,15 +1943,7 @@ impl ScriptPanel {
         if review.approval.is_some() {
             return Err("These bytes are already approved.".into());
         }
-        let (sender, result) = mpsc::channel();
-        let wake = ctx.clone();
-        std::thread::Builder::new()
-            .name("ndms-script-approval".into())
-            .spawn(move || {
-                let _ = sender.send(verify_worker());
-                wake.request_repaint();
-            })
-            .map_err(|error| error.to_string())?;
+        let result = spawn_approval_check(ctx, verify_worker)?;
         self.pending_approval = Some(PendingApproval {
             stamp: session.stamp(),
             cancelled: false,
@@ -1921,6 +1988,7 @@ impl ScriptPanel {
             || self.pending.is_some()
             || self.confirmation.is_some()
             || self.watch.is_some()
+            || self.project_trust.is_verifying()
     }
 
     fn verified_review(&mut self, session: &ProjectSession) -> Result<&mut Review, String> {
@@ -1948,6 +2016,7 @@ impl ScriptPanel {
     ) -> bool {
         self.sync_project(session);
         self.poll_approval(session, ctx);
+        self.poll_project_approval(session, ctx);
         let stamp = session.stamp();
         let project_changed = self.last_polled.replace(stamp) != Some(stamp);
         if let Some(review) = &mut self.review

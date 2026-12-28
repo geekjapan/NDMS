@@ -224,7 +224,7 @@ pub(crate) fn show_with_stereo(
     let track_values = |track: &Track, index: usize| {
         curves.get(index).map_or_else(
             || track_faders::Values::base(track),
-            |curves| curves.at(beat, track),
+            |curves| curves.at(beat, track, session.track_mix_overrides(track.id)),
         )
     };
     let show_strips = |ui: &mut Ui, input: &mut MixerInput| {
@@ -2002,6 +2002,72 @@ mod tests {
             assert_eq!(dock.session().document().manifest(), project.manifest());
             assert!(!dock.session().can_undo());
         }
+    }
+
+    #[test]
+    fn f1033_muted_track_controls_follow_the_software_playback_clock() {
+        use std::time::{Duration, Instant};
+
+        let project = automation_ramp();
+        let mut manifest = project.manifest().clone();
+        manifest["tracks"][0]["mute"] = json!(true);
+        let project = project.with_manifest(manifest).unwrap();
+        let mut dock = Dock::new(project.clone(), vec2(1020.0, 780.0));
+
+        let workspace = dock.app.workspace.as_ref().unwrap();
+        let stamp = workspace.session.stamp();
+        dock.app
+            .playback
+            .connect_recording_test_clock(&workspace.session);
+        dock.app.playback.seek(2.0);
+        dock.app.playback.play_recording_test_clock();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while dock.app.playback.beat <= 2.0 {
+            let workspace = dock.app.workspace.as_mut().unwrap();
+            dock.app.playback.tick(
+                &dock.ctx,
+                &mut workspace.session,
+                &workspace.song.tempo,
+                4.0,
+                Default::default(),
+                |_| {},
+            );
+            assert_eq!(dock.app.playback.error, None);
+            assert!(
+                Instant::now() < deadline,
+                "software playback clock did not advance"
+            );
+            if dock.app.playback.beat <= 2.0 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        let check = |frame: &egui::FullOutput, gain: f64, pan: f64| {
+            assert_eq!(
+                control(frame, "Mute Keys").1.toggled(),
+                Some(accesskit::Toggled::True)
+            );
+            for (label, expected) in [
+                ("Keys gain, linear multiplier", gain),
+                ("Keys pan, left to right", pan),
+            ] {
+                let actual = control(frame, label).1.numeric_value().unwrap();
+                assert!(
+                    (actual - expected).abs() < 0.000_001,
+                    "{label}: {actual} != {expected}"
+                );
+            }
+        };
+        let beat = dock.app.playback.beat;
+        assert!(dock.app.playback.playing && beat < 4.0);
+        check(&dock.frame(vec![]), 0.25 + beat * 0.25, -0.5 + beat * 0.25);
+        dock.app.dispatch(crate::Action::PlayPause, &dock.ctx);
+        assert!(!dock.app.playback.playing);
+        dock.app.dispatch(crate::Action::Seek(1.0), &dock.ctx);
+        check(&dock.frame(vec![]), 0.5, -0.25);
+        assert_eq!(dock.session().stamp(), stamp);
+        assert_eq!(dock.session().document().manifest(), project.manifest());
+        assert!(!dock.session().can_undo());
     }
 
     #[test]

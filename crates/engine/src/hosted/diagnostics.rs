@@ -824,6 +824,244 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RackNotes {
+        Live,
+        Arrangement,
+        Session,
+    }
+
+    #[test]
+    fn f1669_rack_attachment_replays_held_notes_only_on_the_new_drum_worker() {
+        for schedule in [RackNotes::Live, RackNotes::Arrangement, RackNotes::Session] {
+            assert_rack_attachment_replays_held_notes(schedule);
+        }
+    }
+
+    fn assert_rack_attachment_replays_held_notes(schedule: RackNotes) {
+        use super::super::{
+            Binding, PluginInfo,
+            rack::{Target, bind_realtime},
+        };
+        use crate::{LiveMidiEvent, Renderer, StreamingPolicy};
+        use ndms_plugins::{ParameterTiming, PluginDescriptor, PluginId};
+        use ndms_project::ProjectDocument;
+        use ndms_racks::{Chain, Child, HostedEffectAddress, Payload, RackKind, RackState};
+        use serde_json::json;
+
+        const RATE: u32 = 48_000;
+        let id = PluginId::Vst2(42);
+        let leaf = || Child {
+            plugin_id: id.to_string(),
+            ..Child::default()
+        };
+        let mut drum = RackState::empty(RackKind::Drum);
+        drum.chains.push(Chain {
+            instrument: leaf(),
+            effects: vec![leaf()],
+            trigger: 61,
+            tune: 3,
+            ..Chain::default()
+        });
+        let mut rack = RackState::empty(RackKind::Instrument);
+        rack.chains = vec![
+            Chain {
+                instrument: leaf(),
+                ..Chain::default()
+            },
+            Chain {
+                instrument: Child {
+                    kind: 4,
+                    payload: Payload::Rack(Box::new(drum)),
+                    ..Child::default()
+                },
+                ..Chain::default()
+            },
+        ];
+        let (doc, reference) = ProjectDocument::new()
+            .with_plugin_state(&rack.encode().unwrap())
+            .unwrap();
+        let mut track = json!({"type":1, "instrument":{"kind":3,"state":reference}});
+        let notes =
+            [60, 61].map(|pitch| json!({"pitch":pitch,"start":0,"length":0.01,"velocity":1.0}));
+        match schedule {
+            RackNotes::Live => {}
+            RackNotes::Arrangement => {
+                track["midiClips"] = json!([{
+                    "startBeat":0,"lengthBeats":1,"active":true,"notes":notes,
+                }]);
+            }
+            RackNotes::Session => {
+                track["sessionSlots"] = json!([{
+                    "scene":0,"lengthBeats":1,"loop":true,"notes":notes,
+                }]);
+            }
+        }
+        let doc = doc
+            .with_manifest(json!({"formatVersion":39, "tempo":120, "tracks":[track]}))
+            .unwrap();
+        let clock = Arc::new(HostedClock::prepare(&doc, f64::from(RATE)).unwrap());
+        let info = |instrument| PluginInfo {
+            descriptor: PluginDescriptor {
+                instrument,
+                id,
+                name: "Synthetic worker".into(),
+                vendor: None,
+                category: None,
+                version: 1,
+            },
+            sample_rate: f64::from(RATE),
+            latency_frames: 0,
+            parameter_timing: ParameterTiming::SampleOffset,
+            supports_offline_info: false,
+            instrument,
+            parameters: vec![],
+        };
+        let synthetic = |instrument| TraceSink {
+            plugin_info: Some(info(instrument)),
+            ..Default::default()
+        };
+        let first = synthetic(true);
+        let pad = synthetic(true);
+        let effect = synthetic(false);
+        let first_address = Target::Instrument(HostedInstrumentAddress {
+            drum: None,
+            chain: 0,
+        });
+        let identity = Arc::new(());
+        let bind = |inserts: &mut HostedInserts, target, host, identity| {
+            bind_realtime(
+                inserts,
+                &doc,
+                &clock,
+                Binding {
+                    insert: EffectId {
+                        node: NodeId::Track(0),
+                        slot: None,
+                    },
+                    plugin: id,
+                    rate: f64::from(RATE),
+                    latency: BLOCK_FRAMES,
+                },
+                target,
+                host,
+                Some(identity),
+            )
+            .unwrap();
+        };
+        let prepare = |mut hosts: HostedInserts| {
+            hosts.allow_unavailable_rack_children = true;
+            Renderer::prepare_hosted(
+                &doc,
+                RATE,
+                hosts,
+                &Default::default(),
+                StreamingPolicy::Memory,
+                [],
+            )
+            .unwrap()
+        };
+        let mut dry = prepare(HostedInserts::default());
+        let mut first_hosts = HostedInserts::default();
+        bind(
+            &mut first_hosts,
+            first_address,
+            Host::Trace(first.clone()),
+            identity.clone(),
+        );
+        let mut previous = prepare(first_hosts);
+        assert!(previous.continue_hosted_attach_from(&mut dry, false));
+        let press = |pitch| {
+            LiveMidiEvent::new(event(
+                0,
+                MidiEventKind::NoteOn {
+                    note_id: (1 << 63) + u64::from(pitch),
+                    pitch,
+                    velocity: 1.0,
+                },
+            ))
+        };
+        let mut block = [[0.0; 2]; BLOCK_FRAMES];
+        match schedule {
+            RackNotes::Live => {
+                previous.queue_live_midi(&[press(60), press(61)]).unwrap();
+                previous.process_live_preview(&mut block, None);
+            }
+            RackNotes::Arrangement => previous.process(&mut block),
+            RackNotes::Session => {
+                previous.queue_slot_immediate(0, 0).unwrap();
+                previous.process(&mut block);
+                assert_eq!(previous.active_slot(0), Some(0));
+            }
+        }
+        assert_eq!(block, [[0.0; 2]; BLOCK_FRAMES]);
+
+        let mut both = HostedInserts::default();
+        bind(
+            &mut both,
+            first_address,
+            Host::Pending(Arc::new(info(true))),
+            identity.clone(),
+        );
+        bind(
+            &mut both,
+            Target::Instrument(HostedInstrumentAddress {
+                drum: Some(1),
+                chain: 0,
+            }),
+            Host::Trace(pad.clone()),
+            Arc::new(()),
+        );
+        bind(
+            &mut both,
+            Target::Effect(HostedEffectAddress {
+                drum: Some(1),
+                chain: 0,
+                slot: 0,
+            }),
+            Host::Trace(effect.clone()),
+            Arc::new(()),
+        );
+        let mut next = prepare(both);
+        assert!(next.continue_hosted_attach_from(&mut previous, schedule != RackNotes::Live));
+        if schedule == RackNotes::Live {
+            next.process_live_preview(&mut block, None);
+            next.queue_live_midi(&[LiveMidiEvent::new(event(
+                0,
+                MidiEventKind::NoteOff {
+                    note_id: (1 << 63) + 61,
+                    pitch: 61,
+                    velocity: 0,
+                },
+            ))])
+            .unwrap();
+            next.process_live_preview(&mut block, None);
+        } else {
+            for _ in 0..4 {
+                next.process(&mut block);
+            }
+        }
+        let attacks = first
+            .blocks()
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .filter(|event| event.data[0] == 0x90)
+            .map(|event| event.data)
+            .collect::<Vec<_>>();
+        assert_eq!(attacks, [[0x90, 60, 127], [0x90, 61, 127]], "{schedule:?}");
+        let pad_keys = pad
+            .blocks()
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .filter(|event| matches!(event.data[0], 0x90 | 0x80))
+            .map(|event| event.data)
+            .collect::<Vec<_>>();
+        assert_eq!(pad_keys, [[0x90, 64, 127], [0x80, 64, 0]], "{schedule:?}");
+        assert!(!effect.blocks().unwrap().is_empty());
+    }
+
     #[test]
     fn hosted_attach_replays_only_keys_still_held_on_the_loading_track() {
         use crate::{LiveMidiEvent, Renderer, StreamingPolicy};

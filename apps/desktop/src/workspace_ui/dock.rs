@@ -46,6 +46,7 @@ pub(crate) struct Sizes {
     pub(super) browser: Option<f32>,
     pub(super) mixer: Option<f32>,
     pub(super) clip: Option<f32>,
+    pub(super) devices_xl: Option<f32>,
     pub(super) scripts_split: Option<f32>,
     pub(super) assistant_shown: bool,
     pub(super) right_dock: Option<f32>,
@@ -57,6 +58,7 @@ pub(super) enum Edge {
     RightDock { scripts: bool },
     Mixer,
     Clip(super::detail::Tab),
+    DevicesXl,
 }
 
 impl Edge {
@@ -69,6 +71,11 @@ impl Edge {
             }
             Self::Mixer => (220.0, MIXER_MIN_HEIGHT, cap),
             Self::Clip(tab) => (tab.default_height(), super::detail::Tab::MIN_HEIGHT, cap),
+            Self::DevicesXl => (
+                crate::devices_editor::DeviceEditor::XL_DOCK_HEIGHT,
+                super::detail::Tab::MIN_HEIGHT,
+                cap,
+            ),
         };
         let max = max.max(0.0);
         let fit = |size: f32| size.clamp(min.min(max), max);
@@ -85,7 +92,7 @@ impl Edge {
                     Self::Browser(BrowserSide::Right) | Self::RightDock { .. } => {
                         rect.right() - pointer.x
                     }
-                    Self::Mixer | Self::Clip(_) => rect.bottom() - pointer.y,
+                    Self::Mixer | Self::Clip(_) | Self::DevicesXl => rect.bottom() - pointer.y,
                 }));
             }
         }
@@ -101,6 +108,7 @@ impl Edge {
             Self::RightDock { .. } => "resize-scripts-assistant-dock",
             Self::Mixer => "resize-mixer-dock",
             Self::Clip(_) => "resize-clip-dock",
+            Self::DevicesXl => "resize-devices-xl-dock",
         })
     }
 
@@ -117,7 +125,7 @@ impl Edge {
                 rect.min.x = rect.max.x - radius * 2.0;
                 (CursorIcon::ResizeHorizontal, false)
             }
-            Self::Mixer | Self::Clip(_) => {
+            Self::Mixer | Self::Clip(_) | Self::DevicesXl => {
                 rect.max.y -= size - radius;
                 rect.min.y = rect.max.y - radius * 2.0;
                 (CursorIcon::ResizeVertical, true)

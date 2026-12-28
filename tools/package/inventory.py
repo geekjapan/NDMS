@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 from native import text
 
 PACKAGES = ("ndms-cli", "ndms-desktop", "ndms-plugin-host", "ndms-script-host")
+DESKTOP_FONTS = ("Geist-Regular.ttf", "Geist-Medium.ttf", "GeistMono-Regular.ttf", "GeistMono-SemiBold.ttf")
 SIGNALSMITH_NOTICES = ("README.md", "signalsmith-linear/LICENSE.txt", "signalsmith-stretch/LICENSE.txt")
 NOTICE_NAME = re.compile(
     r"(?:^|[-_.])(?:licen[cs]es?|copying|notices?|authors|copyright|ofl|ufl|unlicense)(?:$|[-_.])", re.I
@@ -49,7 +50,7 @@ def source(repo):
     }
 
 
-def collect_notices(repo, resources):
+def collect_notices(repo, resources, *, include_desktop_fonts=True):
     def stage(source, directory, names):
         target = resources / "notices" / directory
         target.mkdir(parents=True, exist_ok=True)
@@ -58,12 +59,19 @@ def collect_notices(repo, resources):
             shutil.copyfile(repo / source / name, target / name)
         return [(target / name).relative_to(resources).as_posix() for name in names]
 
-    return {
+    notices = {
         "vendored_native_notices": stage("crates/clip/vendor", "signalsmith", SIGNALSMITH_NOTICES),
         "bundled_skill_notices": stage(
             "crates/mcp/resources/skills", "skills", ("NOTICE.md", "CC-BY-4.0.txt")
         ),
     }
+    if include_desktop_fonts:
+        notices["bundled_font_notices"] = stage("apps/desktop/fonts", "geist", ("OFL.txt",))
+        notices["bundled_desktop_fonts"] = {
+            f"apps/desktop/fonts/{name}": sha256(repo / "apps/desktop/fonts" / name)
+            for name in DESKTOP_FONTS
+        }
+    return notices
 
 
 def collect(repo, triple, resources, *, font_sources=None):

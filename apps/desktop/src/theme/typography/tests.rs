@@ -15,12 +15,12 @@ fn mock_fonts(ctx: &egui::Context) {
             !name.contains('/'),
             "font paths must not reach the resolver"
         );
-        let key = match name {
-            "Example Words" => "Hack",
-            "Example Values" => "Ubuntu-Light",
+        let bytes: &'static [u8] = match name {
+            "Example Words" => include_bytes!("../../../fonts/GeistMono-Regular.ttf"),
+            "Example Values" => include_bytes!("../../../fonts/Geist-Regular.ttf"),
             _ => return None,
         };
-        Some(FontDefinitions::default().font_data[key].clone())
+        Some(geist(bytes))
     };
     ctx.data_mut(|data| data.insert_temp(Id::NULL, lookup));
 }
@@ -68,6 +68,26 @@ fn skin(font: serde_json::Value) -> ThemeDraft {
 }
 
 #[test]
+fn f1908_stock_faces_are_bundled_without_any_installed_font_lookup() {
+    let ctx = egui::Context::default();
+    let lookup: Lookup = |_| panic!("stock appearance must not probe for installed fonts");
+    ctx.data_mut(|data| data.insert_temp(Id::NULL, lookup));
+    for classic in [false, true] {
+        let fonts = definitions(&ctx, &Typography::stock(classic));
+        let face = |family| fonts.font_data[&fonts.families[&family][0]].font.as_ref();
+        let geist = include_bytes!("../../../fonts/Geist-Regular.ttf").as_slice();
+        let mono = include_bytes!("../../../fonts/GeistMono-Regular.ttf").as_slice();
+        assert!(face(FontFamily::Proportional) == geist);
+        assert!(
+            face(theme::display_family())
+                == include_bytes!("../../../fonts/Geist-Medium.ttf").as_slice()
+        );
+        assert!(face(FontFamily::Monospace) == if classic { mono } else { geist });
+        assert!(face(code_family()) == mono);
+    }
+}
+
+#[test]
 fn classic_changes_readouts_in_every_viewport_and_keeps_words_and_code() {
     let ctx = egui::Context::default();
     theme::install_offscreen(&ctx, false);
@@ -75,7 +95,7 @@ fn classic_changes_readouts_in_every_viewport_and_keeps_words_and_code() {
     let editor = ViewportId::from_hash_of("detached-editor");
     let [words, heading, value, code] = widths(&ctx, root);
     assert_eq!(words, value);
-    assert_eq!(words, heading);
+    assert_ne!(words, heading);
     assert_ne!(words, code);
     theme::apply(&ctx, true);
     assert_eq!(widths(&ctx, editor), [words, heading, code, code]);
@@ -90,7 +110,7 @@ fn skin_fonts_apply_to_labels_headings_and_values_and_revert_live() {
     mock_fonts(&ctx);
     theme::install_offscreen(&ctx, false);
     let root = ViewportId::ROOT;
-    let builtin @ [words, _, _, code] = widths(&ctx, root);
+    let builtin @ [words, heading, _, code] = widths(&ctx, root);
     let custom = skin(json!({"family":"Example Words", "values":"Example Values"}));
     let preview = theme::SkinPreview::apply(&ctx, AppearanceLook::New, &custom, true).unwrap();
     assert_eq!(widths(&ctx, root), [code, code, words, code]);
@@ -118,7 +138,7 @@ fn skin_fonts_apply_to_labels_headings_and_values_and_revert_live() {
     assert!(!theme::SkinPreview::applicable(AppearanceLook::New, &path));
     let active =
         theme::SkinPreview::wear_user(&ctx, AppearanceLook::Classic, &values_only, true).unwrap();
-    assert_eq!(widths(&ctx, root), [words, words, words, code]);
+    assert_eq!(widths(&ctx, root), [words, heading, words, code]);
     drop(active);
-    assert_eq!(widths(&ctx, root), [words, words, code, code]);
+    assert_eq!(widths(&ctx, root), [words, heading, code, code]);
 }

@@ -3,7 +3,7 @@
 use super::*;
 use crate::{Action, Desktop, Modal, PendingProjectSave, SaveDestination, Transition};
 use eframe::egui::{
-    Event, FullOutput, RawInput, Rect,
+    Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, Rect,
     accesskit::{Action as AxAction, ActionRequest, Node, NodeId},
     pos2, vec2,
 };
@@ -36,26 +36,41 @@ fn bundle(root: &Path, name: &str, bpm: u64, modified: u64) -> PathBuf {
 }
 
 fn frame(app: &mut Desktop, ctx: &Context, click: Option<NodeId>) -> FullOutput {
+    run_frame(
+        app,
+        ctx,
+        click.into_iter().map(click_event).collect(),
+        |app, action, ctx| {
+            app.dispatch(action, ctx);
+        },
+    )
+}
+
+fn click_event(target: NodeId) -> Event {
+    Event::AccessKitActionRequest(ActionRequest {
+        target,
+        action: AxAction::Click,
+        data: None,
+    })
+}
+
+fn run_frame(
+    app: &mut Desktop,
+    ctx: &Context,
+    events: Vec<Event>,
+    mut dispatch: impl FnMut(&mut Desktop, Action, &Context),
+) -> FullOutput {
     ctx.run(
         RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1440.0, 900.0))),
-            events: click
-                .into_iter()
-                .map(|target| {
-                    Event::AccessKitActionRequest(ActionRequest {
-                        target,
-                        action: AxAction::Click,
-                        data: None,
-                    })
-                })
-                .collect(),
+            events,
             ..Default::default()
         },
         |ctx| {
             let mut actions = Vec::new();
             app.draw(ctx, &mut actions);
             for action in actions {
-                app.dispatch(action, ctx);
+                dispatch(app, action, ctx);
             }
             app.poll_panels(ctx);
         },
@@ -117,11 +132,15 @@ fn wait(app: &mut Desktop, ctx: &Context, label: &str) -> FullOutput {
 }
 
 fn top(output: &FullOutput, label: &str) -> f32 {
-    fn find(shape: &egui::Shape, label: &str) -> Option<f32> {
+    row_rect(output, label).top()
+}
+
+fn row_rect(output: &FullOutput, label: &str) -> Rect {
+    fn find(shape: &egui::Shape, label: &str) -> Option<Rect> {
         match shape {
             egui::Shape::Text(text) if !text.galley.elided && text.galley.text() == label => {
                 let rect = text.visual_bounding_rect();
-                (rect.left() < 210.0 && rect.top() > 90.0).then_some(rect.top())
+                (rect.left() < 210.0 && rect.top() > 90.0).then_some(rect)
             }
             egui::Shape::Vec(group) => group.iter().find_map(|shape| find(shape, label)),
             _ => None,
@@ -356,4 +375,444 @@ fn audio_length_reloads_when_bundle_wav_changes_and_ignores_external_samples() {
     fs::rename(replacement, sample).unwrap();
     let edited = read_projects(&sources, &first, &cancel);
     assert!(edited[&path].detail().ends_with("0:03 · 1 track"));
+}
+
+fn right_click(app: &mut Desktop, ctx: &Context, pos: Pos2) -> FullOutput {
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Secondary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let mut run = |events| {
+        run_frame(app, ctx, events, |app, action, ctx| {
+            app.dispatch(action, ctx);
+        })
+    };
+    run(vec![Event::PointerMoved(pos), button(true)]);
+    run(vec![button(false)]);
+    run(vec![])
+}
+
+#[test]
+fn f1839_project_menu_routes_open_reveal_and_confirmed_recoverable_trash() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let folder = root.join("Selected");
+    fs::create_dir(&folder).unwrap();
+    let current = bundle(&root, "Active", 120, 1_000_000_000);
+    let target = bundle(&folder, "Proof ' $(literal)", 128, 1_100_000_000);
+    let open = bundle(&folder, "Open fixture", 96, 1_110_000_000);
+    let saved_version = target.join(".history/version-fixture");
+    fs::create_dir_all(saved_version.parent().unwrap()).unwrap();
+    fs::write(&saved_version, b"recoverable synthetic version").unwrap();
+
+    let ctx = Context::default();
+    let mut app = desktop(&ctx, &root.join("State"), &current, vec![target.clone()]);
+    app.browser.set_projects_folder(&folder).unwrap();
+    let files = frame(&mut app, &ctx, None);
+    click(&mut app, &ctx, &files, "Projects");
+
+    let rows = wait(&mut app, &ctx, "Open fixture");
+    let menu = right_click(&mut app, &ctx, row_rect(&rows, "Active").center());
+    assert!(node(&menu, "Open").unwrap().1.is_disabled());
+    assert!(node(&menu, "Move to Trash…").unwrap().1.is_disabled());
+    let reveal = format!("Show in {}", crate::file_reveal::manager_name());
+    let reveal_id = node(&menu, &reveal).unwrap().0;
+    let mut revealed = None;
+    run_frame(
+        &mut app,
+        &ctx,
+        vec![click_event(reveal_id)],
+        |app, action, ctx| match action {
+            Action::BrowserProject(ProjectAction::Reveal(target)) => {
+                assert!(app.browser_project_target(&target).is_ok());
+                revealed = Some(target.path);
+            }
+            other => app.dispatch(other, ctx),
+        },
+    );
+    assert_eq!(revealed.as_deref(), Some(current.as_path()));
+
+    let rows = wait(&mut app, &ctx, "Open fixture");
+    let menu = right_click(&mut app, &ctx, row_rect(&rows, "Open fixture").center());
+    click(&mut app, &ctx, &menu, "Open");
+    assert_eq!(app.path(), Some(open.as_path()));
+
+    let title = files::title(&target);
+    let rows = wait(&mut app, &ctx, &title);
+    let menu = right_click(&mut app, &ctx, row_rect(&rows, &title).center());
+    click(&mut app, &ctx, &menu, "Move to Trash…");
+    let modal = wait(&mut app, &ctx, "Move project to Trash?");
+    assert!(node(&modal, &target.display().to_string()).is_some());
+    click(&mut app, &ctx, &modal, "Cancel");
+    assert!(app.modal.is_none());
+    assert!(target.exists());
+
+    let rows = wait(&mut app, &ctx, &title);
+    let menu = right_click(&mut app, &ctx, row_rect(&rows, &title).center());
+    click(&mut app, &ctx, &menu, "Move to Trash…");
+    let modal = wait(&mut app, &ctx, "Move project to Trash?");
+    let trashed = trash::stored_path(&target).unwrap();
+    click(&mut app, &ctx, &modal, "Move to Trash");
+    assert!(!app.recent.iter().any(|entry| entry.path == target));
+    let after = frame(&mut app, &ctx, None);
+    assert!(node(&after, &title).is_none());
+    assert!(current.exists() && open.exists() && !target.exists());
+    assert_eq!(
+        fs::read(trashed.join(".history/version-fixture")).unwrap(),
+        b"recoverable synthetic version"
+    );
+    click(&mut app, &ctx, &after, "Project Trash");
+    let rows = wait(&mut app, &ctx, &title);
+    let menu = right_click(&mut app, &ctx, row_rect(&rows, &title).center());
+    click(&mut app, &ctx, &menu, "Restore to original location");
+    assert!(!trashed.exists());
+    assert!(ProjectDocument::open(&target).is_ok());
+}
+
+#[test]
+fn f1839_project_trash_refuses_changed_active_and_unowned_targets() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let folder = root.join("Selected");
+    fs::create_dir(&folder).unwrap();
+    let current = bundle(&root, "Active", 120, 1_000_000_000);
+    let target = bundle(&folder, "Reviewed", 128, 1_100_000_000);
+    let ctx = Context::default();
+    let mut app = desktop(&ctx, &root.join("State"), &current, vec![]);
+    app.browser.set_projects_folder(&folder).unwrap();
+    app.trash_browser_project(snapshot(&current));
+    assert!(current.exists());
+
+    let outside = bundle(&root, "Outside", 119, 1_100_000_001);
+    app.trash_browser_project(snapshot(&outside));
+    assert!(outside.exists());
+
+    let prior = snapshot(&target);
+    fs::write(target.join("project.json"), b"changed while confirming").unwrap();
+    app.trash_browser_project(prior);
+    assert!(target.exists());
+
+    let prior = snapshot(&target);
+    let saved = root.join("Retained.nota");
+    fs::rename(&target, &saved).unwrap();
+    app.trash_browser_project(prior);
+    assert!(saved.exists());
+
+    #[cfg(unix)]
+    {
+        let prior = snapshot(&saved);
+        std::os::unix::fs::symlink(&saved, &target).unwrap();
+        app.trash_browser_project(ProjectTarget {
+            path: target.clone(),
+            ..prior
+        });
+        assert!(target.is_symlink() && saved.exists());
+    }
+}
+
+fn snapshot(path: &Path) -> ProjectTarget {
+    let (manifest, bundle) = manifest_file(path).unwrap();
+    let revision = ProjectRevision::read(&bundle, &manifest).unwrap();
+    ProjectTarget {
+        path: path.to_owned(),
+        revision,
+        trashed: trash::original_path(path).is_some()
+            && trash::recovery(path, &bundle, Some(revision)).is_some(),
+    }
+}
+
+#[test]
+fn f1839_local_project_trash_restores_the_original_path_without_overwriting() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let folder = root.join("Selected");
+    fs::create_dir(&folder).unwrap();
+    let current = bundle(&root, "Active", 120, 1_000_000_000);
+    let original = bundle(&folder, "Keep all", 100, 1_100_000_000);
+    let retained = b"synthetic recovery data";
+    fs::create_dir(original.join(".history")).unwrap();
+    fs::write(original.join(".history/retained.dat"), retained).unwrap();
+    let trashed = trash::stored_path(&original).unwrap();
+
+    trash::store(&snapshot(&original)).unwrap();
+    assert!(!original.exists());
+    assert_eq!(
+        fs::read(trashed.join(".history/retained.dat")).unwrap(),
+        retained
+    );
+
+    bundle(&folder, "Keep all", 160, 1_200_000_000);
+    let replacement = fs::read(original.join("project.json")).unwrap();
+    assert!(trash::store(&snapshot(&original)).is_err());
+    assert!(snapshot(&trashed).restore().is_err());
+    assert_eq!(
+        fs::read(original.join("project.json")).unwrap(),
+        replacement
+    );
+    assert_eq!(
+        fs::read(trashed.join(".history/retained.dat")).unwrap(),
+        retained
+    );
+
+    let stale = snapshot(&trashed);
+    fs::write(trashed.join("project.json"), &replacement).unwrap();
+    assert!(stale.restore().is_err());
+    let reviewed = snapshot(&trashed);
+    let aside = root.join("Replacement.nota");
+    fs::rename(&original, &aside).unwrap();
+    assert_eq!(fs::read(aside.join("project.json")).unwrap(), replacement);
+
+    let ctx = Context::default();
+    let mut app = desktop(&ctx, &root.join("State"), &current, vec![]);
+    app.browser.set_projects_folder(&folder).unwrap();
+    let initial = frame(&mut app, &ctx, None);
+    click(&mut app, &ctx, &initial, "Projects");
+    let rows = wait(&mut app, &ctx, "Project Trash");
+    click(&mut app, &ctx, &rows, "Project Trash");
+    let rows = wait(&mut app, &ctx, "Keep all");
+    let menu = right_click(&mut app, &ctx, row_rect(&rows, "Keep all").center());
+    assert!(node(&menu, "Move to Trash…").is_none());
+    click(&mut app, &ctx, &menu, "Restore to original location");
+    assert!(!trashed.exists());
+    assert_eq!(
+        fs::read(original.join(".history/retained.dat")).unwrap(),
+        retained
+    );
+    assert_eq!(fs::read(aside.join("project.json")).unwrap(), replacement);
+    assert!(app.browser_project_target(&reviewed).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn f1839_project_trash_handoff_rolls_back_leaf_and_parent_replacements() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let folder = root.join("Projects");
+    fs::create_dir(&folder).unwrap();
+    let target = bundle(&folder, "Retry", 128, 1_100_000_000);
+    let replacement = bundle(&root, "Replacement", 76, 1_100_000_001);
+    let replacement_bytes = fs::read(replacement.join("project.json")).unwrap();
+    let original_bytes = fs::read(target.join("project.json")).unwrap();
+    let saved = root.join("Saved.nota");
+    let stored = trash::stored_path(&target).unwrap();
+
+    let result = trash::relocate_unix(&snapshot(&target), &stored, true, |from, name, to| {
+        fs::rename(&target, &saved)?;
+        fs::rename(&replacement, &target)?;
+        trash::rename_bundle(from, name, to)
+    });
+    assert!(result.is_err());
+    assert!(!stored.exists());
+    assert_eq!(
+        fs::read(saved.join("project.json")).unwrap(),
+        original_bytes
+    );
+    assert_eq!(
+        fs::read(target.join("project.json")).unwrap(),
+        replacement_bytes
+    );
+
+    let aside = root.join("Detached Projects");
+    let result = trash::relocate_unix(&snapshot(&target), &stored, true, |from, name, to| {
+        fs::rename(&folder, &aside)?;
+        fs::create_dir(&folder)?;
+        bundle(&folder, "Retry", 91, 1_100_000_002);
+        trash::rename_bundle(from, name, to)
+    });
+    assert!(result.is_err());
+    assert!(!stored.exists());
+    assert_eq!(
+        fs::read(aside.join("Retry.nota/project.json")).unwrap(),
+        replacement_bytes
+    );
+    assert!(target.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn f1839_project_trash_handoff_retains_a_late_destination_and_a_blocked_rollback() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let target = bundle(&root, "Collision", 95, 1_100_000_000);
+    let stored = trash::stored_path(&target).unwrap();
+    let result = trash::relocate_unix(&snapshot(&target), &stored, true, |from, name, to| {
+        bundle(stored.parent().unwrap(), "Collision", 137, 1_100_000_001);
+        trash::rename_bundle(from, name, to)
+    });
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    assert!(target.exists() && stored.exists());
+
+    let target = bundle(&root, "Rollback", 95, 1_100_000_000);
+    let retained = root.join("Retained.nota");
+    let stored = trash::stored_path(&target).unwrap();
+    let result = trash::relocate_unix(&snapshot(&target), &stored, true, |from, name, to| {
+        fs::rename(&target, &retained)?;
+        bundle(&root, "Rollback", 78, 1_100_000_001);
+        trash::rename_bundle(from, name, to)?;
+        bundle(&root, "Rollback", 137, 1_100_000_002);
+        Ok(())
+    });
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("Could not put the moved data back")
+    );
+    let bpm = |path: &Path| {
+        ProjectDocument::open(path).unwrap().manifest()["transport"]["bpm"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!((bpm(&target), bpm(&stored), bpm(&retained)), (137, 78, 95));
+    assert!(!snapshot(&stored).trashed);
+}
+
+#[test]
+fn f1839_unrecorded_bundle_inside_trash_named_folder_remains_an_ordinary_project() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let folder = trash::folder(&root);
+    fs::create_dir(&folder).unwrap();
+    let original = bundle(&folder, "Opened normally", 128, 1_100_000_000);
+    let sources = Sources {
+        known: vec![original.clone()],
+        folder: Some(root),
+    };
+    let rows = read_projects(&sources, &Cache::new(), &AtomicBool::default());
+    assert!(!rows[&original].trashed);
+    assert!(snapshot(&original).original_path().is_none());
+    assert!(snapshot(&original).restore().is_err());
+    assert!(original.exists());
+}
+
+#[test]
+fn f1839_project_menu_dismisses_when_the_reviewed_revision_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let folder = root.join("Selected");
+    fs::create_dir(&folder).unwrap();
+    let current = bundle(&root, "Active", 120, 1_000_000_000);
+    let target = bundle(&folder, "Reviewed", 128, 1_100_000_000);
+    let ctx = Context::default();
+    let mut app = desktop(&ctx, &root.join("State"), &current, vec![]);
+    app.browser.set_projects_folder(&folder).unwrap();
+    let files = frame(&mut app, &ctx, None);
+    click(&mut app, &ctx, &files, "Projects");
+    let rows = wait(&mut app, &ctx, "Reviewed");
+    let menu = right_click(&mut app, &ctx, row_rect(&rows, "Reviewed").center());
+    let old_action = node(&menu, "Move to Trash…").unwrap().0;
+    let retained = root.join("Retained.nota");
+    fs::rename(&target, &retained).unwrap();
+    bundle(&folder, "Reviewed", 171, 1_200_000_000);
+    app.browser.refresh_projects();
+    let revision = snapshot(&target).revision;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let frame = frame(&mut app, &ctx, None);
+        if app
+            .browser
+            .projects
+            .rows
+            .get(&target)
+            .and_then(|row| row.revision)
+            == Some(revision)
+        {
+            assert!(node(&frame, "Move to Trash…").is_none());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "replacement revision was not refreshed"
+        );
+    }
+    frame(&mut app, &ctx, Some(old_action));
+    assert!(app.modal.is_none());
+    assert!(target.exists() && retained.exists());
+}
+
+#[test]
+fn f1839_project_trash_ignores_incomplete_staging_and_publishes_only_the_basename() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let project = bundle(&root, "Recover me", 95, 1_100_000_000);
+    let trash_dir = trash::folder(&root);
+    ndms_storage::private::create_dir(&trash_dir).unwrap();
+    let mut partial =
+        ndms_storage::private::create_file(&trash_dir.join(".ndms-stage-interrupted")).unwrap();
+    std::io::Write::write_all(&mut partial, b"Recover").unwrap();
+    drop(partial);
+
+    let (_manifest, handle) = manifest_file(&project).unwrap();
+    let receipt = trash_dir.join(ProjectRevision::receipt_name(&handle).unwrap());
+    drop(handle);
+    assert!(!receipt.exists());
+    trash::store(&snapshot(&project)).unwrap();
+    let stored = trash::stored_path(&project).unwrap();
+    assert_eq!(fs::read(receipt).unwrap(), b"Recover me.nota");
+    assert_eq!(
+        fs::read(trash_dir.join(".ndms-stage-interrupted")).unwrap(),
+        b"Recover"
+    );
+    snapshot(&stored).restore().unwrap();
+    assert!(project.exists() && !stored.exists());
+}
+
+#[test]
+fn f1839_project_trash_survives_parent_rename_and_manifest_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let folder = root.join("Projects");
+    fs::create_dir(&folder).unwrap();
+    let target = bundle(&folder, "Keep all", 100, 1_100_000_000);
+    trash::store(&snapshot(&target)).unwrap();
+
+    let renamed = root.join("Renamed projects");
+    fs::rename(&folder, &renamed).unwrap();
+    let target = renamed.join("Keep all.nota");
+    let stored = trash::stored_path(&target).unwrap();
+    let manifest = stored.join("project.json");
+    let old_manifest = stored.join("retained.json");
+    fs::rename(&manifest, &old_manifest).unwrap();
+    let sources = Sources {
+        folder: Some(renamed),
+        ..Default::default()
+    };
+    let rows = read_projects(&sources, &Cache::new(), &AtomicBool::default());
+    assert!(rows[&stored].trashed && rows[&stored].recovery_issue);
+    assert!(
+        rows[&stored]
+            .detail()
+            .contains("Recover the bundle manually")
+    );
+
+    fs::write(&manifest, b"invalid manifest").unwrap();
+    let rows = read_projects(&sources, &rows, &AtomicBool::default());
+    assert!(rows[&stored].trashed && rows[&stored].recovery_issue);
+    assert!(snapshot(&stored).restore().is_err());
+    assert!(stored.exists() && !target.exists());
+
+    fs::write(&manifest, fs::read(old_manifest).unwrap()).unwrap();
+    let rows = read_projects(&sources, &rows, &AtomicBool::default());
+    assert!(rows[&stored].trashed && !rows[&stored].recovery_issue);
+    snapshot(&stored).restore().unwrap();
+    assert!(target.exists() && !stored.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn f1839_project_trash_rejects_existing_shared_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let target = bundle(&root, "Private fixture", 100, 1_100_000_000);
+    let trash_dir = trash::folder(&root);
+    fs::create_dir(&trash_dir).unwrap();
+    fs::set_permissions(&trash_dir, fs::Permissions::from_mode(0o777)).unwrap();
+    let result = trash::store(&snapshot(&target));
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert!(target.exists());
+    assert!(fs::read_dir(trash_dir).unwrap().next().is_none());
 }

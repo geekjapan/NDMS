@@ -137,6 +137,11 @@ impl Lanes {
                 let mut changes = None;
                 for (index, &cc) in preferences.controllers.iter().enumerate() {
                     ui.push_id(cc, |ui| {
+                        // Keep the selector below the resize grip reachable in a short dock.
+                        if height < ui.spacing().interact_size.y + ui.spacing().item_spacing.y + 6.0
+                        {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                        }
                         let (height, folded) = resize_height(
                             ui,
                             cc,

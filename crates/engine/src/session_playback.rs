@@ -486,6 +486,10 @@ impl Renderer {
         use crate::rack::TrackInstrument;
 
         let hosted_attach = matches!(replacement, ReplacementVoices::HostedAttach { .. });
+        let fade_displaced = matches!(
+            replacement,
+            ReplacementVoices::HostedAttach { playing: true }
+        );
         let chase_replacement_voices = matches!(
             replacement,
             ReplacementVoices::Chase | ReplacementVoices::HostedAttach { playing: true }
@@ -504,10 +508,11 @@ impl Renderer {
                 _ => false,
             };
             let native_chain = next.chain.is_native() && old.chain.is_native();
+            let replaces_custom = hosted_attach && next.instrument.replaces_custom(&old.instrument);
             let continued_voice = same_external_route
                 || if hosted_attach {
                     next.instrument
-                        .continue_hosted_attachment(&mut old.instrument)
+                        .continue_hosted_attachment(&mut old.instrument, fade_displaced)
                 } else {
                     keep_native_voices
                         && native_chain
@@ -528,17 +533,21 @@ impl Renderer {
                 all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
             )))]
             let joins_from_loading = false;
-            if hosted_attach && (continued_voice || joins_from_loading) {
+            if hosted_attach && (continued_voice || joins_from_loading || replaces_custom) {
                 next.chain.continue_hosted_attachment(&mut old.chain);
                 std::mem::swap(&mut next.loading_midi, &mut old.loading_midi);
             } else if native_chain && (continued_voice || !chase_replacement_voices) {
                 next.chain.continue_midi_routing_from(&mut old.chain);
             }
-            if continued_voice || joins_from_loading {
-                // A later cable change chases already-sounding notes from the source wire.
+            if continued_voice || joins_from_loading || replaces_custom {
+                // Keep the wire's accepted presses and their later release ownership.
                 std::mem::swap(&mut next.wire, &mut old.wire);
                 if let (Some(midi), Some(previous_midi)) = (&mut self.midi, &mut previous.midi) {
-                    midi.continue_track_notes(previous_midi, track);
+                    if replaces_custom {
+                        midi.continue_replaced_track_notes(previous_midi, track);
+                    } else {
+                        midi.continue_track_notes(previous_midi, track);
+                    }
                 }
             } else if chase_replacement_voices && let Some(midi) = &mut self.midi {
                 if hosted_attach {
@@ -562,10 +571,6 @@ impl Renderer {
         if !self.effects.can_attach_hosted_from(&previous.effects) {
             return false;
         }
-        #[cfg(any(
-            unix,
-            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-        ))]
         if !self
             .tracks
             .iter()
@@ -589,7 +594,7 @@ impl Renderer {
         }
     }
 
-    /// Continue a same-stamp graph that adds prepared hosted workers or approved audio effects.
+    /// Continue a same-stamp graph that attaches prepared hosted or approved custom devices.
     pub fn continue_hosted_attach_from(&mut self, previous: &mut Self, playing: bool) -> bool {
         if !self.can_continue_hosted_attach_from(previous, None) {
             return false;
@@ -605,7 +610,7 @@ impl Renderer {
         self.continue_playhead_from(previous);
         self.continue_live_preview(previous);
         if playing {
-            self.effects.fade_in_custom_approvals(&previous.effects);
+            self.effects.fade_in_custom_approvals(&mut previous.effects);
         }
         self.continue_gate_audio(previous);
         self.effects
@@ -622,6 +627,23 @@ impl Renderer {
             ReplacementVoices::HostedAttach { playing },
         );
         true
+    }
+
+    /// Return one custom DSP runtime for retirement and whether any active fades were visited.
+    pub fn take_retired_custom_fade(&mut self, playing: bool) -> (Option<Box<dyn Send>>, bool) {
+        let mut pending = false;
+        let runtime = self
+            .effects
+            .take_retired_custom_fade(playing, &mut pending)
+            .or_else(|| {
+                self.tracks.iter_mut().find_map(|track| match track {
+                    TrackSource::Instrument(track) => track
+                        .instrument
+                        .take_retired_custom_fade(playing, &mut pending),
+                    _ => None,
+                })
+            });
+        (runtime, pending)
     }
 
     /// Rebind an External MIDI cable edit on the same track layout and sample clock.
