@@ -104,13 +104,7 @@ pub struct TransportView {
     pub position_beats: f64,
 }
 
-/// Commands available only when the app opts into MCP playback control.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum TransportCommand {
-    Play,
-    Stop,
-    Seek { beat: f64 },
-}
+pub use ndms_session::TransportCommand;
 
 /// Actions that must run on the project owner thread.
 pub enum ProjectOwnerCommand {

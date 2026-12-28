@@ -273,6 +273,149 @@ fn mosaic_map_moves_round_robin_preview_once_and_saves_playback_ranges() {
 }
 
 #[test]
+fn mosaic_zone_tone_controls_edit_only_the_selected_layer_and_persist() {
+    use eframe::egui::accesskit::{Action, ActionData, ActionRequest};
+
+    let mut h = Harness::new();
+    let initial = h.zones();
+    for (label, value) in [
+        ("Zone root", 72.0),
+        ("Zone tune (cents)", 25.0),
+        ("Zone gain (dB)", -9.5),
+        ("Zone pan", -1.0),
+    ] {
+        let tree = h.render().platform_output.accesskit_update.unwrap();
+        let (target, _) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label) && node.supports_action(Action::SetValue))
+            .unwrap_or_else(|| panic!("missing accessible control: {label}"));
+        let (_, commands) = h.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+            target: *target,
+            action: Action::SetValue,
+            data: Some(ActionData::NumericValue(value)),
+        })]);
+        assert_eq!(commands.len(), 1);
+        h.session.apply(h.session.stamp(), &commands).unwrap();
+
+        let (_, stale_commands) = h.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+            target: *target,
+            action: Action::SetValue,
+            data: Some(ActionData::NumericValue(value + 1.0)),
+        })]);
+        assert!(stale_commands.is_empty());
+    }
+
+    let edited = h.zones();
+    assert_eq!(
+        edited[0],
+        MosaicZoneLayout {
+            root: 72,
+            tune_cents: 25.0,
+            gain_db: -9.5,
+            pan: -1.0,
+            ..initial[0]
+        }
+    );
+    assert_eq!(edited[1..], initial[1..]);
+    let pcm = rendered_pcm(h.session.document());
+    assert!(pcm.iter().any(|sample| sample[0].abs() > 0.001));
+    assert!(pcm.iter().all(|sample| sample[1].abs() < 0.000001));
+
+    let folder = tempfile::tempdir().unwrap();
+    let bundle = folder.path().join("Mosaic zone tone.nota");
+    ndms_storage::save_as(h.session.document(), &bundle).unwrap();
+    let reopened = ProjectDocument::open(&bundle).unwrap();
+    assert_eq!(rendered_pcm(&reopened), pcm);
+    let reopened = ProjectSession::new(reopened);
+    assert_eq!(
+        reopened
+            .mosaic_zone_layout(reopened.track_id(0).unwrap())
+            .unwrap(),
+        edited,
+    );
+
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(h.zones()[0].pan, initial[0].pan);
+    assert!(
+        rendered_pcm(h.session.document())
+            .iter()
+            .any(|sample| sample[1].abs() > 0.001)
+    );
+    h.session.redo(h.session.stamp()).unwrap();
+    assert_eq!(h.zones(), edited);
+}
+
+#[test]
+fn mosaic_zone_tab_leaves_untouched_values_exactly_as_loaded() {
+    use eframe::egui::accesskit::{Action, ActionRequest};
+
+    let mut unexpected = Vec::new();
+    for (tune, gain, pan) in [(300.0, -55.0, 0.0), (12.345, -3.123, 0.12345)] {
+        let mut h = Harness::new();
+        h.session
+            .apply(
+                h.session.stamp(),
+                &[Command::EditMosaic {
+                    track: h.track,
+                    edit: MosaicEdit::Zone {
+                        index: 0,
+                        changes: Some(MosaicZoneEdit {
+                            tune_cents: Some(tune),
+                            gain_db: Some(gain),
+                            pan: Some(pan),
+                            ..Default::default()
+                        }),
+                    },
+                }],
+            )
+            .unwrap();
+
+        for label in ["Zone tune (cents)", "Zone gain (dB)", "Zone pan"] {
+            let tree = h.render().platform_output.accesskit_update.unwrap();
+            let (target, _) = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.label() == Some(label) && node.supports_action(Action::SetValue)
+                })
+                .unwrap_or_else(|| panic!("missing accessible control: {label}"));
+            let (focused, commands) = h.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+                target: *target,
+                action: Action::Focus,
+                data: None,
+            })]);
+            assert!(commands.is_empty());
+            assert_eq!(
+                focused.platform_output.accesskit_update.unwrap().focus,
+                *target
+            );
+            let (_, mut commands) = h.frame(vec![Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]);
+            let (after, trailing) = h.frame(vec![]);
+            assert_ne!(
+                after.platform_output.accesskit_update.unwrap().focus,
+                *target
+            );
+            commands.extend(trailing);
+            if !commands.is_empty() {
+                unexpected.push((tune, gain, pan, label, commands));
+            }
+        }
+    }
+
+    assert!(
+        unexpected.is_empty(),
+        "Tab committed untouched values: {unexpected:?}"
+    );
+}
+
+#[test]
 fn mosaic_map_resizes_each_edge_and_drops_a_stale_drag() {
     let mut h = Harness::new();
     let zones = h.zones();

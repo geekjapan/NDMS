@@ -556,3 +556,93 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         assert_eq!(ctx.style().visuals, preset);
     }
 }
+
+#[test]
+fn f1916_mcp_try_on_paints_active_controls_and_accented_labels() {
+    use eframe::egui::{Modifiers, PointerButton};
+    use ndms_mcp::ThemeDraft;
+
+    let ctx = Context::default();
+    theme::install_offscreen(&ctx, false);
+    let mut app = sample_desktop(false, ThemePreviewSurface::TopBar);
+    let frame = |events| {
+        let mut button = Rect::NOTHING;
+        let output = ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    button = ui.button("Hold").rect;
+                    ui.add(theme::primary_button("Apply"));
+                });
+            },
+        );
+        (output, button)
+    };
+    let ink = |output: &FullOutput, color| {
+        painted(output, |shape| {
+            matches!(shape, Shape::Text(t)
+                if t.galley.text() == "Apply"
+                    && t.override_text_color.unwrap_or(t.galley.job.sections[0].format.color) == color)
+        })
+    };
+    let active = Color32::from_rgb(0x11, 0x43, 0x72);
+    let accent_ink = Color32::from_rgb(0x2a, 0x01, 0x28);
+    let stock = frame(vec![]).0;
+    assert!(ink(&stock, Color32::BLACK));
+
+    let mut draft = theme::templates().studio.data().clone();
+    draft["colors"]["SurfaceActive"] = json!("#114372");
+    draft["colors"]["TextOnAccent"] = json!("#2A0128");
+    let draft = ThemeDraft::parse(&draft.to_string()).unwrap();
+    assert!(app.settings.try_mcp_theme(&ctx, &draft));
+
+    let (trial, button) = frame(vec![]);
+    let button_has_fill = |output: &FullOutput, fill| {
+        painted(
+            output,
+            |shape| matches!(shape, Shape::Rect(r) if r.rect == button && r.fill == fill),
+        )
+    };
+    assert!(ink(&trial, accent_ink));
+    assert!(!button_has_fill(&trial, active));
+
+    let press = |pressed| Event::PointerButton {
+        pos: button.center(),
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let pressed = frame(vec![Event::PointerMoved(button.center()), press(true)]).0;
+    assert!(button_has_fill(&pressed, active));
+    frame(vec![press(false)]);
+
+    app.settings.revert_mcp_theme();
+    let restored = frame(vec![press(true)]).0;
+    assert!(!button_has_fill(&restored, active));
+    assert!(ink(&restored, Color32::BLACK));
+
+    {
+        let _preview = theme::SkinPreview::apply(&ctx, AppearanceLook::New, &draft, false).unwrap();
+        assert!(ink(&frame(vec![press(false)]).0, Color32::BLACK));
+    }
+
+    let mut paired = theme::templates().studio.data().clone();
+    assert_eq!(paired["colors"]["TextOnAccent"], "#000000");
+    assert_eq!(paired["colors"]["SurfaceActive"], "#473122");
+    paired["colors"]["Accent"] = json!("#000038");
+    paired["colors"]["AccentSoft"] = json!("#19364F");
+    let paired = ThemeDraft::parse(&paired.to_string()).unwrap();
+    assert!(app.settings.try_mcp_theme(&ctx, &paired));
+    let paired_trial = frame(vec![press(true)]).0;
+    assert_eq!(
+        (
+            ink(&paired_trial, Color32::BLACK),
+            button_has_fill(&paired_trial, theme::AMBER_WELL),
+        ),
+        (true, true),
+        "keep the supplied ink and pressed fill when their paired accents change"
+    );
+}

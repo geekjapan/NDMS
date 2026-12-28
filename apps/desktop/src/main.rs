@@ -2147,11 +2147,9 @@ impl Desktop {
                         }
                     };
                     match command {
-                        TransportCommand::Play if playback.playing => {}
-                        TransportCommand::Play if !can_play => {
-                            return Err("The project is not ready to play.".into());
+                        TransportCommand::Play => {
+                            playback.request_play(ctx, session, tempo, end_beat, can_play)?
                         }
-                        TransportCommand::Play => playback.play(ctx, session, tempo, end_beat)?,
                         TransportCommand::Stop | TransportCommand::Seek { .. } => {
                             let tempo =
                                 tempo_recording.finish_transport_drag(session, playback.beat);
@@ -3232,6 +3230,28 @@ impl Desktop {
                     return;
                 }
                 self.sync_script_views();
+                if let Some(request) = self.scripts.confirming_transport(&action) {
+                    let allowed = confirmation_allowed
+                        && self.freeze.is_none()
+                        && !self.settings.is_open()
+                        && !self.parameter_recording_pending()
+                        && !self.tempo_recording.write_armed()
+                        && !self.strata_busy()
+                        && (matches!(request, TransportCommand::Stop)
+                            || (!self.playback.preparing && !self.playback.connecting_output()));
+                    let can_play = self.play_ready();
+                    if let Some(workspace) = &mut self.workspace {
+                        self.scripts.resolve_transport(
+                            &action,
+                            workspace,
+                            ctx,
+                            &mut self.playback,
+                            allowed,
+                            can_play,
+                        );
+                    }
+                    return;
+                }
                 if let Some(workspace) = &mut self.workspace {
                     let selected = (self.view == View::Session)
                         .then(|| self.studio.session_selection(&workspace.session))

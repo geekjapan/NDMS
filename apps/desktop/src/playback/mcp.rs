@@ -154,6 +154,7 @@ impl Playback {
             .and_then(|output| enqueue(output.control(), session, action));
         match result {
             Ok(id) => {
+                self.transport_changed();
                 self.studio_requests
                     .insert(id, Some(super::StudioRequest::Mcp(Box::new(request))));
             }

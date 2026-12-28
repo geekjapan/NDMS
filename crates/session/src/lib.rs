@@ -130,6 +130,15 @@ use thiserror::Error;
 
 const UNDO_LIMIT: usize = 128;
 
+/// A live request to the playback owner. Never part of a document or its undo stack.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum TransportCommand {
+    Play,
+    Stop,
+    Seek { beat: f64 },
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AudioImportOptions<'a> {
     pub name: Option<&'a str>,

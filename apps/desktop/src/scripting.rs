@@ -237,6 +237,7 @@ enum CompletionEffect {
     None,
     ProjectEdit,
     VersionAnnotation,
+    Playback,
 }
 
 impl Completion {
@@ -275,6 +276,7 @@ struct PendingApproval {
 
 #[derive(Default)]
 struct RunInputs {
+    playback_epoch: Option<u64>,
     versions: Option<Weak<()>>,
     session: scene_capture::Snapshot,
     appearance: Option<ThemeReadPublication>,
@@ -1408,7 +1410,24 @@ impl ScriptPanel {
                     });
                 }
             } else if let Some(confirmation) = &self.confirmation {
-                let labels = if let Some((step, available)) = confirmation.staged.history_action() {
+                let labels = if let Some(request) = confirmation.staged.transport_action() {
+                    use ndms_session::TransportCommand;
+                    let (message, verb) = match request {
+                        TransportCommand::Play => (
+                            "Start playback? This may connect to an audio device.".into(),
+                            "Play",
+                        ),
+                        TransportCommand::Stop => (
+                            "Stop playback? A second stop returns to beat 0.".into(),
+                            "Stop",
+                        ),
+                        TransportCommand::Seek { beat } => {
+                            (format!("Move the playhead to beat {beat}?"), "Seek")
+                        }
+                    };
+                    ui.label(message);
+                    [verb, "Cancel"]
+                } else if let Some((step, available)) = confirmation.staged.history_action() {
                     let verb = match step {
                         ndms_scripts::HistoryAction::Undo => "Undo",
                         ndms_scripts::HistoryAction::Redo => "Redo",
@@ -1627,6 +1646,7 @@ impl ScriptPanel {
                             "Edits applied. Undo reverts the entire run."
                         }
                         CompletionEffect::VersionAnnotation => "Version annotation applied.",
+                        CompletionEffect::Playback => "Playback request accepted.",
                         CompletionEffect::None
                             if self
                                 .watch
@@ -1690,6 +1710,9 @@ impl ScriptPanel {
         self.dispatch_with_capture(action, session, ctx, transport, |session| {
             let (appearance, live) = shared(session);
             RunInputs {
+                playback_epoch: capture
+                    .as_ref()
+                    .map(|(playback, _)| playback.transport_epoch),
                 shared_custom_source: source_device.and_then(|device| {
                     capture
                         .as_ref()?
@@ -2134,6 +2157,12 @@ impl ScriptPanel {
                         ..capture(session)
                     }
                 };
+                let run = if can_history && let Some(epoch) = inputs.playback_epoch {
+                    run.with_playback_controls(session, epoch)
+                        .map_err(|error| error.to_string())?
+                } else {
+                    run
+                };
                 let run = if let Some(device) = state_device {
                     let publication = inputs
                         .live
@@ -2243,6 +2272,81 @@ impl ScriptPanel {
             return Err(format!("{error} Review the source again."));
         }
         Ok(review)
+    }
+
+    pub(crate) fn confirming_transport(
+        &self,
+        action: &ScriptAction,
+    ) -> Option<ndms_session::TransportCommand> {
+        let Intent::ResolveEdits { id, confirm: true } = action.intent else {
+            return None;
+        };
+        self.confirmation
+            .as_ref()
+            .filter(|pending| pending.id == id)?
+            .staged
+            .transport_action()
+    }
+
+    pub(crate) fn resolve_transport(
+        &mut self,
+        action: &ScriptAction,
+        workspace: &mut crate::Workspace,
+        ctx: &Context,
+        playback: &mut crate::playback::Playback,
+        allowed: bool,
+        can_play: bool,
+    ) {
+        use ndms_session::TransportCommand;
+        let Intent::ResolveEdits { id, confirm: true } = action.intent else {
+            return;
+        };
+        self.feedback = Some((|| {
+            let RunConfirmation { run, staged, .. } = self
+                .confirmation
+                .take_if(|pending| pending.id == id && pending.staged.transport_action().is_some())
+                .ok_or("This playback request is no longer pending.")?;
+            let end = workspace.end_beat();
+            let session = &mut workspace.session;
+            if !allowed || action.stamp != session.stamp() || run.stamp != session.stamp() {
+                return Err(
+                    "Playback request discarded. Review the current project and transport.".into(),
+                );
+            }
+            let host = self
+                .verified_review(session)?
+                .approval
+                .as_ref()
+                .ok_or("Script approval was revoked.")?;
+            let live = ScriptTransport {
+                playing: playback.playing,
+                position_beats: playback.beat,
+                ..Default::default()
+            };
+            host.commit_transport_action(
+                session,
+                staged,
+                &run.cancel,
+                playback.transport_epoch,
+                live,
+                &mut |session, request| {
+                    match request {
+                        TransportCommand::Play => playback
+                            .request_play(ctx, session, &workspace.song.tempo, end, can_play)
+                            .map_err(ScriptError::Rejected)?,
+                        TransportCommand::Stop => playback.stop(),
+                        TransportCommand::Seek { beat } => playback.seek(beat),
+                    }
+                    Ok(())
+                },
+            )
+            .map(|outcome| Completion {
+                outcome,
+                effect: CompletionEffect::Playback,
+            })
+            .map_err(|error| error.to_string())
+        })());
+        ctx.request_repaint();
     }
 
     pub(crate) fn confirming_history(&self, action: &ScriptAction) -> bool {
@@ -2457,6 +2561,7 @@ impl ScriptPanel {
                     });
                     Ok(None)
                 } else if staged.history_action().is_some()
+                    || staged.transport_action().is_some()
                     || !staged.destructive_operations().is_empty()
                 {
                     if !matches!(pending.purpose, Purpose::Run) {

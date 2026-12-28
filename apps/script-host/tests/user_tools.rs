@@ -27,6 +27,7 @@ const SET_TEMPO: &str = r#"export default tool({
     run({ bpm }) {
         if (typeof callerSecret !== "undefined" || nota.read_user_tool || nota.list_versions ||
             nota.draft_user_tool || nota.draft_tool_patch || nota.undo || nota.redo ||
+            nota.play || nota.stop || nota.seek ||
             nota.list().some(t => t.name === "draft_user_tool" || t.name === "draft_tool_patch")) {
             throw new Error("ambient caller state");
         }
@@ -1023,4 +1024,123 @@ fn script_history_can_discover_other_tools_but_not_invoke_them() {
             .is_err()
     );
     assert_eq!(bpm(&session), 138.0);
+}
+
+#[test]
+fn script_transport_is_a_single_confirmed_owner_request() {
+    use ndms_scripts::ScriptTransport;
+    use ndms_session::TransportCommand::{Play, Seek, Stop};
+    for (call, expected) in [
+        ("play()", Play),
+        ("stop({})", Stop),
+        ("seek({beat:2.5})", Seek { beat: 2.5 }),
+        ("seek({beat:-1})", Seek { beat: 0.0 }),
+    ] {
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let tool = put(
+            &mut session,
+            1,
+            ScriptAssetKind::Tool,
+            &format!("tool({{name:'Transport',can:'change',run(){{return nota.{call};}}}});"),
+        );
+        let host = host();
+        host.approve(tool.fingerprint());
+        let stamp = session.stamp();
+        let token = Cancellation::default();
+        let stage = |session: &ProjectSession| {
+            let run = host
+                .prepare_bundle(session, &tool, json!({}))
+                .unwrap()
+                .with_playback_controls(session, 7)
+                .unwrap();
+            host.execute(run, &token).unwrap()
+        };
+        let plain = host.prepare_bundle(&session, &tool, json!({})).unwrap();
+        assert!(host.execute(plain, &token).is_err());
+        let staged = stage(&session);
+        assert_eq!(staged.transport_action(), Some(expected));
+        assert!(host.commit(&mut session, staged, &token).is_err());
+        let mut applied = Vec::new();
+        let mut apply = |session: &ProjectSession, command| {
+            assert_eq!(session.stamp(), stamp);
+            applied.push(command);
+            Ok(())
+        };
+        let live = ScriptTransport::default();
+        for (epoch, now) in [
+            (8, live),
+            (
+                7,
+                ScriptTransport {
+                    playing: true,
+                    ..live
+                },
+            ),
+            (
+                7,
+                ScriptTransport {
+                    position_beats: 1.0,
+                    ..live
+                },
+            ),
+        ] {
+            let staged = stage(&session);
+            assert!(
+                host.commit_transport_action(&mut session, staged, &token, epoch, now, &mut apply)
+                    .is_err()
+            );
+        }
+        let staged = stage(&session);
+        let reply = host
+            .commit_transport_action(&mut session, staged, &token, 7, live, &mut apply)
+            .unwrap();
+        assert!(reply.result.is_null());
+        assert_eq!(session.stamp(), stamp);
+        let revoked = stage(&session);
+        host.revoke(tool.fingerprint());
+        assert!(matches!(
+            host.commit_transport_action(&mut session, revoked, &token, 7, live, &mut apply),
+            Err(ScriptError::Revoked(_))
+        ));
+        assert_eq!(applied, [expected]);
+    }
+}
+
+#[test]
+fn script_transport_rejects_mixed_or_invalid_actions_even_if_caught() {
+    for (access, body) in [
+        ("read", "nota.play()"),
+        ("change", "nota.play(); nota.stop()"),
+        ("change", "nota.play({anything:0})"),
+        ("change", "nota.seek({})"),
+        ("change", "nota.seek({beat:2,extra:1})"),
+        ("change", "nota.seek({beat:NaN})"),
+        ("change", "nota.seek({beat:'5'})"),
+        ("change", "nota.seek({beat:100000001})"),
+        ("change", "nota.seek({beat:2}); nota.set_tempo({bpm:133})"),
+        ("change", "nota.undo(); nota.stop()"),
+        ("destroy", "nota.play(); nota.redo()"),
+        ("change", "nota.seek({get beat(){nota.stop();return 1;}})"),
+    ] {
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let tool = put(
+            &mut session,
+            1,
+            ScriptAssetKind::Tool,
+            &format!("tool({{name:'Invalid',can:'{access}',run(){{try{{{body}}}catch(e){{}}}}}});"),
+        );
+        let host = host();
+        host.approve(tool.fingerprint());
+        let run = host
+            .prepare_bundle(&session, &tool, json!({}))
+            .unwrap()
+            .with_history_actions(&session)
+            .unwrap()
+            .with_playback_controls(&session, 3)
+            .unwrap();
+        assert!(
+            host.execute(run, &Cancellation::default()).is_err(),
+            "{body}"
+        );
+    }
 }

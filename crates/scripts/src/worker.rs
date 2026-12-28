@@ -170,13 +170,13 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
     if let Some(reason) = state.rejected {
         return Err(reason.into());
     }
-    if state.history.is_some()
+    if (state.history.is_some() || state.transport_action.is_some())
         && (!state.edits.is_empty()
             || state.annotation.is_some()
             || state.draft.is_some()
             || state.user_tools.invoked())
     {
-        return Err("undo or redo must be the only action in a run".into());
+        return Err("history or playback must be the only action in a run".into());
     }
     if state.draft.is_some() && (!state.edits.is_empty() || state.annotation.is_some()) {
         return Err("a draft must be the only edit in a run".into());
@@ -189,6 +189,7 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
         annotation: state.annotation.take(),
         draft: state.draft.take(),
         history: state.history.take(),
+        transport_action: state.transport_action.take(),
         granted_edits: std::mem::take(&mut state.granted_edits),
         used_user_tools: state
             .user_tools
@@ -238,6 +239,7 @@ struct Staging {
     edits: Vec<Edit>,
     annotation: Option<crate::VersionAnnotation>,
     history: Option<crate::HistoryAction>,
+    transport_action: Option<ndms_session::TransportCommand>,
     draft: Option<crate::tool_draft::Proposal>,
     granted_edits: Vec<GrantedEdit>,
     arrangement: Arrangement,
@@ -1067,10 +1069,9 @@ fn install_bridge<'js>(
         .filter(|(op, _)| can_draft && (*op != "draft_custom_device" || can_draft_device));
     let annotation = crate::project_history::ANNOTATE_OPERATION;
     let can_annotate = tool_id.is_none() && state.borrow().project.can_annotate_versions;
-    let can_history = tool_id.is_none()
-        && state.borrow().local_run
-        && !can_annotate
-        && state.borrow().project.history_actions.is_some();
+    let direct = tool_id.is_none() && state.borrow().local_run && !can_annotate;
+    let can_history = direct && state.borrow().project.history_actions.is_some();
+    let can_control = direct && state.borrow().project.playback_epoch.is_some();
     let stage = Function::new(ctx.clone(), {
         let state = state.clone();
         let sources = source_snapshot.clone();
@@ -1099,6 +1100,7 @@ fn install_bridge<'js>(
                 .iter()
                 .any(|(name, _)| *name == operation);
             let arguments = if mosaic
+                || matches!(operation.as_str(), "seek" | "play" | "stop")
                 || is_draft
                 || operation == annotation.0
                 || crate::plugin_edits::OPERATIONS
@@ -1140,21 +1142,54 @@ fn install_bridge<'js>(
             })?;
             // Argument getters can stage edits before this bridge call finishes serialization.
             let mut state = state.borrow_mut();
-            if matches!(operation.as_str(), "undo" | "redo") {
-                if !can_history
-                    || !state.allow_edits
+            if matches!(
+                operation.as_str(),
+                "undo" | "redo" | "play" | "stop" | "seek"
+            ) {
+                if !state.allow_edits
                     || state.accepting_declarations
                     || !matches!(
                         state.declaration.as_ref().map(|tool| tool.can),
                         Some(ToolAccess::Change | ToolAccess::Destroy)
                     )
                     || state.history.is_some()
-                    || arguments != "{}"
+                    || state.transport_action.is_some()
+                    || (operation != "seek" && arguments != "{}")
                 {
-                    return Err(state.reject(
-                        &ctx,
-                        "undo or redo requires a single direct change request with no arguments",
-                    ));
+                    return Err(
+                        state.reject(&ctx, "expected a single direct history or playback request")
+                    );
+                }
+                if matches!(operation.as_str(), "play" | "stop" | "seek") {
+                    use ndms_session::TransportCommand;
+                    if !can_control {
+                        return Err(state.reject(&ctx, "playback controls are unavailable"));
+                    }
+                    state.transport_action = Some(match operation.as_str() {
+                        "play" => TransportCommand::Play,
+                        "stop" => TransportCommand::Stop,
+                        _ => {
+                            #[derive(serde::Deserialize)]
+                            #[serde(deny_unknown_fields)]
+                            struct Seek {
+                                beat: f64,
+                            }
+                            let Ok(Seek { beat }) = serde_json::from_str(&arguments) else {
+                                return Err(state.reject(&ctx, "expected a numeric seek beat"));
+                            };
+                            if !beat.is_finite() || beat > 1e8 {
+                                return Err(state.reject(&ctx, "invalid seek position"));
+                            }
+                            TransportCommand::Seek {
+                                beat: beat.max(0.0),
+                            }
+                        }
+                    });
+                    // Reads describe the snapshot until the owner confirms the request.
+                    return Ok(Value::new_null(ctx));
+                }
+                if !can_history {
+                    return Err(state.reject(&ctx, "history controls are unavailable"));
                 }
                 let action = if operation == "undo" {
                     crate::HistoryAction::Undo
@@ -1409,6 +1444,7 @@ fn install_bridge<'js>(
     let available = move |name: &str| {
         (midi_output_edit || !matches!(name, "set_external_midi" | "rebind_midi_output_role"))
             && (can_history || !matches!(name, "undo" | "redo"))
+            && (can_control || !matches!(name, "play" | "stop" | "seek"))
     };
     let plugin_edits: Vec<_> = crate::plugin_edits::OPERATIONS
         .iter()

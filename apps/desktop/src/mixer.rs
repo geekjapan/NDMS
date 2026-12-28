@@ -976,13 +976,13 @@ pub(crate) fn number_response_with_unit(
         let mut value = ui
             .data(|data| data.get_temp::<f64>(key))
             .unwrap_or(original);
-        let entry = unit.map(|unit| {
-            (
-                unit,
-                ui.style()
-                    .number_formatter
-                    .format(value, decimals..=decimals),
-            )
+        let id = ui.next_auto_id();
+        let entering = unit.is_some()
+            || ui.memory(|memory| memory.has_focus(id) || memory.had_focus_last_frame(id));
+        let entry = entering.then(|| {
+            ui.style()
+                .number_formatter
+                .format(value, decimals..=decimals)
         });
         let mut field = egui::DragValue::new(&mut value)
             .range(range)
@@ -990,17 +990,28 @@ pub(crate) fn number_response_with_unit(
             .speed(speed)
             .fixed_decimals(decimals)
             .update_while_editing(false);
-        if let Some((unit, initial)) = entry.as_ref() {
-            let typed = numeric::typed_text(ui, ui.next_auto_id());
+        if let Some(initial) = entry.as_ref() {
+            // DragValue parses its rounded label on blur, even when Tab was the only input.
+            let typed = numeric::typed_text(ui, id);
             field = field.custom_parser(move |text| {
                 if !typed && text == initial {
                     return None;
                 }
-                numeric::parse_parameter_quantity(text, unit)
+                if let Some(unit) = unit {
+                    numeric::parse_parameter_quantity(text, unit)
+                } else {
+                    text.replace(char::is_whitespace, "")
+                        .replace('−', "-")
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|value| value.is_finite())
+                }
             });
         }
         let response = ui.add(field).on_hover_text(format!("Edit {name}"));
-        if let Some((_, initial)) = entry {
+        if unit.is_some()
+            && let Some(initial) = entry
+        {
             let id = response.id;
             let selected = id.with("unit-entry-selected");
             let starting = ui.data(|data| data.get_temp::<bool>(selected)).is_none();

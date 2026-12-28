@@ -796,11 +796,53 @@ fn open_mixed_transfer(ui: &mut Inspector, session: &ProjectSession, source: Tra
 
 #[test]
 fn f0463_mixed_track_move_confirms_and_preserves_order_state_automation_and_sidechain() {
+    use ndms_session::{LaunchMapping, LaunchSource, RackEdit};
+
     use crate::{Action, Desktop, Workspace};
 
     let mut ui = Inspector::new();
     let mut app = Desktop::empty(None, vec![]);
-    app.workspace = Some(Workspace::new(mixed_transfer_fixture(), &ui.ctx, false));
+
+    let mut project = ProjectSession::new(mixed_transfer_fixture());
+    let source = project.track_id(0).unwrap();
+    project
+        .apply(
+            project.stamp(),
+            &[Command::ReplaceBuiltinInstrument {
+                track: source,
+                kind: 3,
+            }],
+        )
+        .unwrap();
+    let rack = project
+        .device_id(source, DeviceKind::Instrument, 0)
+        .unwrap();
+    let mapping = LaunchMapping::new(LaunchSource::Cc {
+        channel: 1,
+        number: 22,
+    });
+    project
+        .apply(
+            project.stamp(),
+            &[
+                Command::EditRack {
+                    rack,
+                    edit: RackEdit::AddChain {
+                        instrument_kind: Some(0),
+                    },
+                },
+                Command::EditRack {
+                    rack,
+                    edit: RackEdit::SetChainMidiMapping {
+                        chain: 0,
+                        solo: false,
+                        mapping: Some(mapping),
+                    },
+                },
+            ],
+        )
+        .unwrap();
+    app.workspace = Some(Workspace::new(project.document().clone(), &ui.ctx, false));
     let session = &app.workspace.as_ref().unwrap().session;
     let source = session.track_id(0).unwrap();
     let destination = session.track_id(1).unwrap();
@@ -813,6 +855,7 @@ fn f0463_mixed_track_move_confirms_and_preserves_order_state_automation_and_side
     ]
     .map(|(stage, old, new)| (stage, new, session.device_id(source, stage, old).unwrap()));
     let before = session.document().manifest().clone();
+    let before_midi = session.document().midi_map_rows().to_vec();
     let stamp = session.stamp();
 
     open_mixed_transfer(&mut ui, session, source);
@@ -864,6 +907,14 @@ fn f0463_mixed_track_move_confirms_and_preserves_order_state_automation_and_side
         assert_eq!(session.device_id(destination, stage, index), Some(id));
     }
     let after = session.document().manifest().clone();
+    let after_midi = session.document().midi_map_rows().to_vec();
+    let rack = session
+        .device_id(destination, DeviceKind::Instrument, 0)
+        .unwrap();
+    assert_eq!(
+        session.rack_midi_mappings().collect::<Vec<_>>(),
+        [(destination, rack, 0, false, mapping)]
+    );
     let row = &after["tracks"][0];
     assert_eq!(row["instrument"], before["tracks"][0]["instrument"]);
     assert_eq!(row["midiEffects"][1], before["tracks"][0]["midiEffects"][0]);
@@ -892,6 +943,23 @@ fn f0463_mixed_track_move_confirms_and_preserves_order_state_automation_and_side
     let save = scratch.path().join("moved-devices.nota");
     ndms_storage::save_as(session.document(), &save).unwrap();
     let reopened = ProjectDocument::open(&save).unwrap();
+    assert_eq!(reopened.midi_map_rows(), after_midi);
+    let reopened_session = ProjectSession::new(reopened.clone());
+    let reopened_rack = reopened_session
+        .device_id(
+            reopened_session.track_id(0).unwrap(),
+            DeviceKind::Instrument,
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        reopened_session
+            .rack_state(reopened_rack)
+            .unwrap()
+            .chains
+            .len(),
+        1
+    );
     for field in [
         "instrument",
         "midiEffects",
@@ -905,10 +973,12 @@ fn f0463_mixed_track_move_confirms_and_preserves_order_state_automation_and_side
     app.dispatch(Action::Undo, &ui.ctx);
     let session = &app.workspace.as_ref().unwrap().session;
     assert_eq!(session.document().manifest(), &before);
+    assert_eq!(session.document().midi_map_rows(), before_midi);
     assert!(!session.can_undo());
     app.dispatch(Action::Redo, &ui.ctx);
     let session = &app.workspace.as_ref().unwrap().session;
     assert_eq!(session.document().manifest(), &after);
+    assert_eq!(session.document().midi_map_rows(), after_midi);
     for (stage, index, id) in moved {
         assert_eq!(session.device_id(destination, stage, index), Some(id));
     }
@@ -975,6 +1045,10 @@ fn f0463_mixed_track_move_rejects_disconnects_of_surviving_listeners() {
     for (track, field, listener) in [
         (1, "devices", json!([{"builtinKind":1,"sidechainSource":0}])),
         (5, "instrument", json!({"kind":11,"sidechainSource":0})),
+        (3, "recordInput", json!(2)),
+        (2, "midiFrom", json!(0)),
+        (2, "midiFromTracks", json!([0])),
+        (3, "mainOutput", json!(0)),
     ] {
         let mut manifest = base.manifest().clone();
         manifest["tracks"][track][field] = listener;
@@ -992,7 +1066,7 @@ fn f0463_mixed_track_move_rejects_disconnects_of_surviving_listeners() {
                     Modifiers::NONE
                 )
                 .is_empty(),
-                "the surviving {field} on track {track} still uses the source key",
+                "the surviving {field} on track {track} still routes through the source",
             );
         }
         assert!(!session.can_undo());

@@ -40,15 +40,20 @@ const ROLES: [(&str, Color32); 20] = [
     ("ReturnB", RETURN_B),
 ];
 
-fn paint_roles() -> [(&'static str, Color32); 13] {
+fn paint_roles(classic: bool) -> [(&'static str, Color32); 15] {
     [
         ("SurfaceAbyss", WELL),
         ("SurfaceCard", PANEL),
+        ("SurfaceActive", super::surface(AMBER_WELL, classic)),
         ("TrackOff", WELL),
         ("GridSubBeat", super::mix(CANVAS, GRID, 0.55)),
         ("GridBeat", super::mix(CANVAS, GRID, 0.80)),
         ("GridBar", GRID),
         ("TextHeading", INK),
+        (
+            "TextOnAccent",
+            super::contrast_ink(super::surface(AMBER, classic)),
+        ),
         ("BorderDefault", LINE),
         ("BorderStrong", SUBTLE),
         ("TrackHeaderSelected", SELECTED),
@@ -149,7 +154,7 @@ fn stock_file(look: AppearanceLook) -> ThemeDraft {
     theme["radius"] = json!({"steps":{"card":card,"field":field}});
     for (name, color) in supported_names()
         .map(|(name, stock)| (name, super::surface(stock, classic)))
-        .chain(paint_roles().map(|(name, color)| (name.to_owned(), color)))
+        .chain(paint_roles(classic).map(|(name, color)| (name.to_owned(), color)))
     {
         theme["colors"][&name] = json!(format!(
             "#{:02X}{:02X}{:02X}",
@@ -230,6 +235,7 @@ impl SkinPreview {
         theme_accent: bool,
     ) -> Self {
         if !theme_accent {
+            patch.role_colors.remove("TextOnAccent");
             let classic = look == AppearanceLook::Classic;
             for stock in [AMBER, AMBER_WELL] {
                 let user = super::worn_surface(stock, classic);
@@ -278,6 +284,10 @@ impl SkinPreview {
         }
         if let Some(border) = patch.role_colors.get("BorderStrong") {
             widgets.hovered.bg_stroke.color = *border;
+        }
+        if let Some(fill) = patch.role_colors.get("SurfaceActive") {
+            widgets.active.bg_fill = *fill;
+            widgets.active.weak_bg_fill = *fill;
         }
         for widget in [
             &mut widgets.noninteractive,
@@ -335,7 +345,7 @@ fn prepare(look: AppearanceLook, theme: &ThemeDraft) -> Option<PalettePatch> {
         return None;
     }
     let supported: BTreeMap<_, _> = supported_names().collect();
-    let paint = paint_roles();
+    let paint = paint_roles(classic);
     let theme_colors = data["colors"].as_object()?;
     let unchanged = |base: &ThemeDraft, name: &str| {
         matches!(
@@ -350,7 +360,14 @@ fn prepare(look: AppearanceLook, theme: &ThemeDraft) -> Option<PalettePatch> {
                 || unchanged(base, name)
         })
     })?;
-    let mut patch = palette_patch(look, theme, |name| !unchanged(base, name))?;
+    let mut patch = palette_patch(look, theme, |name| {
+        !unchanged(base, name)
+            || match name {
+                "TextOnAccent" => !unchanged(base, "Accent"),
+                "SurfaceActive" => !unchanged(base, "AccentSoft"),
+                _ => false,
+            }
+    })?;
     if data["radius"] == base.data()["radius"] {
         // Native controls use their local defaults, even when they share a radius role.
         patch.radii = Radii::from_theme(&Value::Null);
@@ -371,7 +388,7 @@ fn palette_patch(
         colors.insert(stock.to_array(), shade);
         colors.insert(super::surface(stock, classic).to_array(), shade);
     }
-    let role_colors = paint_roles()
+    let role_colors = paint_roles(classic)
         .into_iter()
         .filter(|(role, _)| include(role))
         .map(|(role, _)| Some((role, file_color(&data["colors"], role)?)))

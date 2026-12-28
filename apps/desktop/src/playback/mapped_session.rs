@@ -105,6 +105,7 @@ impl Playback {
                 return Err("Too many mapped launches while the audio graph is loading.".into());
             }
             pending.requests.push((source, action));
+            self.transport_changed();
             return Ok(());
         }
         if self.output.is_some() {

@@ -177,13 +177,34 @@ fn desktop_appearance_http_grants_try_on_and_offscreen_preview() {
     theme["id"] = json!("synthetic");
     theme["kind"] = json!("light");
     theme["radius"] = json!({"scale":1.5,"steps":{"card":11}});
+    theme["colors"]["SurfaceActive"] = json!("#114372");
+    theme["colors"]["TextOnAccent"] = json!("#2A0128");
     let trial = json!({"theme":theme.to_string()});
+    assert_declined(&call(
+        &mut app,
+        &ctx,
+        "try_on_theme",
+        trial.clone(),
+        |app| {
+            if let Some(request) = app.mcp.host.appearance.pending.take() {
+                request.finish(Err(HostRequestError::Denied), stamp);
+            }
+        },
+    ));
+    assert_eq!(
+        ctx.style().visuals.widgets.active.bg_fill,
+        theme::AMBER_WELL
+    );
     assert_eq!(accept(&mut app, "try_on_theme", trial)["wearing"], true);
     let temporary = appearance(&mut app);
     assert_eq!(temporary["worn"], "synthetic");
     assert_eq!(temporary["tryOn"], true);
     assert_eq!(temporary["choice"]["single"], "ndms-studio");
     assert_eq!(ctx.style().visuals.window_corner_radius.nw, 11);
+    assert_eq!(
+        ctx.style().visuals.widgets.active.bg_fill,
+        egui::Color32::from_rgb(0x11, 0x43, 0x72)
+    );
     assert_eq!(ctx.theme(), egui::Theme::Light);
     assert_eq!(
         accept(&mut app, "revert_try_on", json!({})),
@@ -192,6 +213,10 @@ fn desktop_appearance_http_grants_try_on_and_offscreen_preview() {
     assert_eq!(appearance(&mut app)["tryOn"], false);
     assert_eq!(ctx.theme(), egui::Theme::Dark);
     assert_eq!(ctx.style().visuals.window_corner_radius.nw, 8);
+    assert_eq!(
+        ctx.style().visuals.widgets.active.bg_fill,
+        theme::AMBER_WELL
+    );
 
     app.mcp.host.appearance.allow_render = true;
     let rendered = read(

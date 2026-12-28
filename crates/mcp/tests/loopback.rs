@@ -3891,6 +3891,200 @@ fn rhythm_effects_use_stock_metadata_and_transactional_history() {
 }
 
 #[test]
+fn sample_roots_persist_without_reopening_metadata_grants() {
+    use std::{fs, sync::Arc};
+
+    use ndms_mcp::{ApprovedSample, ApprovedSampleCatalog, SampleKind, TempoSource};
+    use ndms_project::PreparedAudio;
+    use ndms_session::SampleInstrumentKind;
+
+    let name = "Sample 1";
+    let private_name = "Pulse_F#3.wav";
+    let reference = "ndms-sample:root-fixture";
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("instruments,library").unwrap()).unwrap();
+    server
+        .set_sample_catalog(Some(
+            ApprovedSampleCatalog::new(
+                vec![ApprovedSample {
+                    id: "root-fixture".into(),
+                    name: name.into(),
+                    kind: SampleKind::OneShot,
+                    bpm: 0.,
+                    key: None,
+                    duration_sec: 0.001,
+                    bpm_source: TempoSource::Unknown,
+                    timbre: None,
+                }],
+                0,
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+    let approved = [reference.to_owned()];
+    server
+        .set_sample_load_publication(session.stamp(), true, &approved)
+        .unwrap();
+    server.poll(&mut session);
+
+    let asset = PreparedAudio::stage(
+        Arc::new(ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.125; 2]; 48],
+        }),
+        1,
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join(private_name);
+    fs::copy(asset.path(), &source).unwrap();
+    let source = source.to_str().unwrap();
+    let client = Client(server.local_addr());
+    let (before_reopen, approvals) = thread::scope(|scope| {
+        let call = scope.spawn(|| {
+            let metadata = result(&client.tool("get_sample_info", json!({"path":reference}), None));
+            assert_eq!(metadata["name"], name);
+            assert_eq!(metadata["path"], reference);
+            for tool in ["add_sampler_track", "get_sample_info"] {
+                let denied = client.tool(tool, json!({"path":source}), None);
+                assert_eq!(denied["result"]["isError"], true);
+                assert!(!denied.to_string().contains(private_name));
+            }
+
+            let sampler = result(&client.tool(
+                "add_sampler_track",
+                json!({"path":reference,"detectRoot":true,"rootNote":31}),
+                None,
+            ));
+            let grain = result(&client.tool(
+                "add_grain_track",
+                json!({"path":reference,"rootNote":46}),
+                None,
+            ));
+            let read_root = |tool, track| {
+                result(&client.tool(tool, json!({"trackId":track}), None))["rootNote"].clone()
+            };
+            assert_eq!(read_root("get_sampler_info", &sampler), 54);
+            assert_eq!(read_root("get_grain_info", &grain), 46);
+            assert_eq!(
+                result(&client.tool(
+                    "load_grain_sample",
+                    json!({"trackId":grain,"path":reference,"detectRoot":true}),
+                    None,
+                )),
+                true
+            );
+            assert_eq!(read_root("get_grain_info", &grain), 54);
+            let explicit = client.tool(
+                "set_grain_root",
+                json!({"trackId":grain,"rootNote":49}),
+                None,
+            );
+            assert_eq!(result(&explicit), true);
+            assert_eq!(read_root("get_grain_info", &grain), 49);
+
+            assert_eq!(
+                result(&client.tool("set_sampler_root", json!({"trackId":sampler,"rootNote":43}), None)),
+                true
+            );
+            assert_eq!(read_root("get_sampler_info", &sampler), 43);
+            let detected = client.tool(
+                "set_device_params",
+                json!({"device":{"track":sampler,"chain":"instrument"},"values":{"detectRoot":true}}),
+                None,
+            );
+            assert_eq!(result(&detected)["readouts"]["detectedRoot"], "F#3");
+            assert_eq!(read_root("get_sampler_info", &sampler), 54);
+            recent(&detected).clone()
+        });
+        let mut approvals = 0;
+        let limit = Instant::now() + TIMEOUT;
+        while !call.is_finished() && Instant::now() < limit {
+            server.poll_with_host_requests(
+                &mut session,
+                TransportView::default(),
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |session, request| {
+                    approvals += 1;
+                    // The owner supplies the note detected from the approved filename.
+                    request
+                        .commit_sample_load(session, asset.clone(), Some(54))
+                        .unwrap();
+                },
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        (call.join().unwrap(), approvals)
+    });
+    assert_eq!(approvals, 3);
+
+    let bundle = dir.path().join("Sample roots.nota");
+    // Reopen a portable bundle fixture without adding a storage dependency to MCP.
+    fs::create_dir_all(bundle.join("samples")).unwrap();
+    let sample = ndms_project::sample_reference(&asset.info().digest);
+    fs::copy(asset.path(), bundle.join(&sample)).unwrap();
+    let mut manifest = session.document().manifest().clone();
+    for track in manifest["tracks"].as_array_mut().unwrap() {
+        track["instrument"]["sampler"]["sample"] = json!(sample);
+    }
+    fs::write(bundle.join("project.json"), manifest.to_string()).unwrap();
+    session.replace(ProjectDocument::open(&bundle).unwrap());
+    server
+        .set_sample_load_publication(session.stamp(), true, &approved)
+        .unwrap();
+
+    let sampler = session.track_id(0).unwrap();
+    let grain = session.track_id(1).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let overview = client.tool("get_overview", json!({}), None);
+        assert_ne!(recent(&overview), &before_reopen);
+        for (track, setter, reader) in [
+            (sampler, "set_sampler_root", "get_sampler_info"),
+            (grain, "set_grain_root", "get_grain_info"),
+        ] {
+            let stale = client.tool(
+                setter,
+                json!({"trackId":track,"rootNote":20}),
+                Some(&before_reopen),
+            );
+            assert_eq!(stale["result"]["isError"], true);
+            assert_eq!(recent(&stale), recent(&overview));
+            let denied = client.tool(reader, json!({"trackId":track}), None);
+            assert_eq!(denied["result"]["isError"], true);
+            assert!(!denied.to_string().contains(name));
+        }
+        let device = json!({"track":sampler,"chain":"instrument"});
+        let read = result(&client.tool("get_device_state", json!({"device":device}), None));
+        assert_eq!(read["readouts"]["hasSample"], false);
+        assert_eq!(read["readouts"]["detectedRoot"], "—");
+        let denied = client.tool(
+            "set_device_params",
+            json!({"device":device,"values":{"detectRoot":true}}),
+            Some(recent(&overview)),
+        );
+        assert_eq!(denied["result"]["isError"], true);
+        assert_eq!(recent(&denied), recent(&overview));
+    });
+    for (track, kind, root) in [
+        (sampler, SampleInstrumentKind::Sampler, 54),
+        (grain, SampleInstrumentKind::Grain, 49),
+    ] {
+        let info = session
+            .sample_instrument_info(track, kind)
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.name, name);
+        assert_eq!(info.root, root);
+        assert_eq!(
+            (info.channels, info.frames, info.sample_rate),
+            (1, 48, 48_000)
+        );
+    }
+}
+
+#[test]
 fn sample_token_requests_refuse_unpublished_sources_and_revoked_commits() {
     use std::sync::Arc;
 

@@ -104,7 +104,8 @@ pub fn quiet_button(label: impl Into<String>) -> Button<'static> {
 
 pub fn primary_button(label: impl Into<String>) -> Button<'static> {
     let fill = color(AMBER);
-    Button::new(strong(label, 13.0).color(contrast_ink(fill)))
+    let ink = role_color("TextOnAccent", contrast_ink(fill));
+    Button::new(strong(label, 13.0).color(ink))
         .fill(fill)
         .stroke(Stroke::NONE)
         .min_size(Vec2::new(0.0, 30.0))

@@ -192,38 +192,52 @@ impl Editor {
                 let preview = gesture
                     .filter(|gesture| gesture.index == selected)
                     .map_or(zone, |gesture| gesture.preview);
-                ui.push_id(selected, |ui| {
+                ui.push_id((selected, stamp.revision), |ui| {
                     ui.add_enabled_ui(gesture.is_none(), |ui| {
-                        let mut number = |name, value: u8, lo: u8, hi: u8| {
+                        let mut number = |name, value, range, speed, decimals| {
                             ui.horizontal(|ui| {
-                                let changed = mixer::number(
-                                    ui,
-                                    value.into(),
-                                    lo.into()..=hi.into(),
-                                    0.25,
-                                    0,
-                                    name,
-                                );
+                                let changed =
+                                    mixer::number(ui, value, range, speed, decimals, name);
                                 ui.add(egui::Label::new(name).truncate());
-                                changed.map(|value| value.round() as u8)
+                                changed
                             })
                             .inner
                         };
+                        let mut midi_number = |name, value: u8, lo: u8, hi: u8| {
+                            number(name, value.into(), lo.into()..=hi.into(), 0.25, 0)
+                                .map(|value| value.round() as u8)
+                        };
                         let changes = MosaicZoneEdit {
-                            key_lo: number("Key low", preview.keys[0], 0, preview.keys[1]),
-                            key_hi: number("Key high", preview.keys[1], preview.keys[0], 127),
-                            velocity_lo: number(
+                            key_lo: midi_number("Key low", preview.keys[0], 0, preview.keys[1]),
+                            key_hi: midi_number("Key high", preview.keys[1], preview.keys[0], 127),
+                            velocity_lo: midi_number(
                                 "Velocity low",
                                 preview.velocities[0],
                                 0,
                                 preview.velocities[1],
                             ),
-                            velocity_hi: number(
+                            velocity_hi: midi_number(
                                 "Velocity high",
                                 preview.velocities[1],
                                 preview.velocities[0],
                                 127,
                             ),
+                            root: midi_number("Zone root", zone.root, 0, 127),
+                            tune_cents: number(
+                                "Zone tune (cents)",
+                                zone.tune_cents.into(),
+                                -100.0..=100.0,
+                                0.25,
+                                0,
+                            ),
+                            gain_db: number(
+                                "Zone gain (dB)",
+                                zone.gain_db.into(),
+                                -48.0..=24.0,
+                                0.1,
+                                1,
+                            ),
+                            pan: number("Zone pan", zone.pan.into(), -1.0..=1.0, 0.01, 2),
                             ..Default::default()
                         };
                         if changes != MosaicZoneEdit::default() {
@@ -233,6 +247,8 @@ impl Editor {
                             }));
                         }
                     });
+                });
+                ui.push_id(selected, |ui| {
                     self.waveform
                         .show(ui, session, (stamp, target, selected), commands);
                 });

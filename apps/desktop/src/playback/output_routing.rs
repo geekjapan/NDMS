@@ -134,10 +134,17 @@ impl Playback {
             .output
             .as_mut()
             .filter(|output| output.config().device_id == device);
-        let applied = output
-            .as_mut()
-            .is_some_and(|output| output.set_output_pairs(pairs.main, pairs.cue));
-        if device.starts_with("asio:") && !applied {
+        let previous = output.as_mut().and_then(|output| {
+            let config = output.config();
+            let previous = OutputPairs {
+                main: config.pair,
+                cue: config.cue_pair,
+            };
+            output
+                .set_output_pairs(pairs.main, pairs.cue)
+                .then_some(previous)
+        });
+        if device.starts_with("asio:") && previous.is_none() {
             return false;
         }
         self.output_pairs.insert(device.clone(), pairs);
@@ -149,21 +156,33 @@ impl Playback {
         let Some(output) = output else {
             return true;
         };
-        if !applied {
+        let Some(previous) = previous else {
             return false;
-        }
+        };
         self.output_click
             .get(&device)
             .copied()
             .unwrap_or_default()
             .apply(output, pairs.cue.is_some());
+        self.accept_live_output_pairs(&device, previous, pairs);
+        true
+    }
+
+    fn accept_live_output_pairs(
+        &mut self,
+        device: &str,
+        previous: OutputPairs,
+        pairs: OutputPairs,
+    ) {
         pairs.write(&mut self.route.settings);
         if let Some(mapped_session::ApprovedOutput::Device(route)) = &mut self.mapped_output
-            && route.settings.device_id.as_deref() == Some(&device)
+            && route.settings.device_id.as_deref() == Some(device)
         {
             pairs.write(&mut route.settings);
         }
-        true
+        if previous != pairs {
+            self.transport_changed();
+        }
     }
 
     pub(crate) fn set_click_output(&mut self, device: String, settings: ClickOutput) {
@@ -229,6 +248,10 @@ impl Playback {
         &self,
         mut route: OutputRoute,
     ) -> Result<(OutputRoute, OutputNegotiation), String> {
+        #[cfg(all(test, target_os = "linux"))]
+        if self.test_silent_route {
+            return Err("Synthetic playback uses only its test output.".into());
+        }
         let pairs_device = self.restore_output_pairs(&mut route);
         let negotiated = Output::negotiate(&route.settings).map_err(|error| error.to_string())?;
         Self::verify_pairs_device(pairs_device.as_deref(), &negotiated)?;
@@ -381,6 +404,36 @@ mod tests {
             self.0.insert(key.to_owned(), value);
         }
         fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn script_transport_epoch_tracks_only_applied_live_output_pair_changes() {
+        let mut playback = Playback::default();
+        let device = "test:quad";
+        let original = OutputPairs::default();
+        let cue = OutputPairs {
+            main: original.main,
+            cue: Some(ChannelPair { left: 2, right: 3 }),
+        };
+        let swapped = OutputPairs {
+            main: cue.cue.unwrap(),
+            cue: Some(original.main),
+        };
+        let initial_epoch = playback.transport_epoch;
+        assert!(playback.set_output_pairs(device.into(), cue));
+        assert_eq!(playback.transport_epoch, initial_epoch);
+
+        playback.accept_live_output_pairs(device, original, original);
+        assert_eq!(playback.transport_epoch, initial_epoch);
+        playback.accept_live_output_pairs(device, original, cue);
+        let cue_epoch = playback.transport_epoch;
+        assert_ne!(cue_epoch, initial_epoch);
+        playback.accept_live_output_pairs(device, cue, swapped);
+        let swapped_epoch = playback.transport_epoch;
+        assert_ne!(swapped_epoch, cue_epoch);
+        playback.accept_live_output_pairs(device, swapped, swapped);
+        assert_eq!(playback.transport_epoch, swapped_epoch);
+        assert_eq!(OutputPairs::from(&playback.route.settings), swapped);
     }
 
     #[test]

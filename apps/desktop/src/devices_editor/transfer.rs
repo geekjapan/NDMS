@@ -66,6 +66,11 @@ impl InstrumentTransfer {
                 .map(|(index, track)| (Some(index), track))
                 .chain([(None, &chain.session.document().manifest()["master"])])
         };
+        let disconnects_track_route = !copy
+            && count > 1
+            && chain.tracks.iter().enumerate().any(|(index, track)| {
+                index != source_index && uses_track_route(track, source_index as u64)
+            });
         let destinations = chain
             .tracks
             .iter()
@@ -107,6 +112,8 @@ impl InstrumentTransfer {
                     .any(|member| crate::custom_devices::kind(member.stage, member.value).is_some())
                 {
                     Some("Custom devices cannot be transferred.".into())
+                } else if disconnects_track_route {
+                    Some("The move would disconnect a track route.".into())
                 } else if count > 1
                     && (drops_key(source_index, false)
                         || drops_key(index, true)
@@ -223,6 +230,18 @@ impl InstrumentTransfer {
         }
         None
     }
+}
+
+fn uses_track_route(track: &Value, source: u64) -> bool {
+    track["mainOutput"].as_u64() == Some(source)
+        || track["recordInput"].as_u64() == Some(source + 2)
+        || if track["midiFromTracks"].is_null() {
+            track["midiFrom"].as_u64() == Some(source)
+        } else {
+            crate::song::array(&track["midiFromTracks"])
+                .iter()
+                .any(|input| input.as_u64() == Some(source))
+        }
 }
 
 fn bus_uses_key(bus: &Value, source: usize, part_only: bool, keep_instrument: bool) -> bool {

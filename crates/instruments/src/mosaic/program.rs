@@ -65,12 +65,15 @@ impl Zone {
     }
 }
 
-/// Geometry and identity of a zone in program order, without loading samples.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Editable zone values in program order, without loading samples.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MosaicZoneLayout {
     pub keys: [u8; 2],
     pub velocities: [u8; 2],
     pub root: u8,
+    pub tune_cents: f32,
+    pub gain_db: f32,
+    pub pan: f32,
     pub group: usize,
     pub release: bool,
     pub exclusive: bool,
@@ -358,6 +361,9 @@ impl Program {
                 keys: zone.keys,
                 velocities: zone.velocities,
                 root: zone.root as u8,
+                tune_cents: zone.tune,
+                gain_db: zone.gain_db,
+                pan: zone.pan,
                 group: zone.group,
                 release: zone.release,
                 exclusive: zone.exclusive != 0 || zone.off_by != 0,

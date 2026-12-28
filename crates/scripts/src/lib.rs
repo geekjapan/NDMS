@@ -85,6 +85,7 @@ use thiserror::Error;
 
 use arrangement::Arrangement;
 use listeners::EventPermit;
+use ndms_session::TransportCommand;
 use project_view::{DeviceChain, ProjectView, Track, Transport};
 use wire::{MAX_ARGUMENTS, MAX_EDITS, MAX_SOURCE, MAX_TRACKS, Request, RunMode};
 
@@ -887,6 +888,7 @@ impl ScriptHost {
                     can_annotate_versions: false,
                     draft_id: None,
                     history_actions: None,
+                    playback_epoch: None,
                     shared_appearance: None,
                     shared_live: None,
                     shared_samples: None,
@@ -984,6 +986,23 @@ impl ScriptHost {
                 "version annotation must be the only edit in a run",
             ));
         }
+        if (output.history.is_some() || output.transport_action.is_some())
+            && (!matches!(run.request.mode, RunMode::Run)
+                || run.request.project.can_annotate_versions
+                || !matches!(
+                    output.declaration.as_ref().map(|tool| tool.can),
+                    Some(ToolAccess::Change | ToolAccess::Destroy)
+                )
+                || (output.history.is_some() && output.transport_action.is_some())
+                || !output.edits.is_empty()
+                || output.annotation.is_some()
+                || output.draft.is_some()
+                || !output.granted_edits.is_empty())
+        {
+            return Err(ScriptError::Input(
+                "history or playback must be the only action in a direct change run",
+            ));
+        }
         let history = if let Some(action) = output.history {
             let offered =
                 run.request
@@ -993,22 +1012,23 @@ impl ScriptHost {
                     .ok_or(ScriptError::Input(
                         "history actions were not enabled for this run",
                     ))?;
-            if !matches!(run.request.mode, RunMode::Run)
-                || run.request.project.can_annotate_versions
-                || !matches!(
-                    output.declaration.as_ref().map(|tool| tool.can),
-                    Some(ToolAccess::Change | ToolAccess::Destroy)
-                )
-                || !output.edits.is_empty()
-                || output.annotation.is_some()
-                || output.draft.is_some()
-                || !output.granted_edits.is_empty()
-            {
-                return Err(ScriptError::Input(
-                    "undo or redo must be the only action in a direct change run",
-                ));
-            }
             Some((action, offered.contains(&action)))
+        } else {
+            None
+        };
+        let playback = if let Some(command) = output.transport_action {
+            let project = &run.request.project;
+            if matches!(command, TransportCommand::Seek { beat } if !(0.0..=1e8).contains(&beat)) {
+                return Err(ScriptError::Input("invalid seek position"));
+            }
+            Some(PlaybackRequest {
+                command,
+                epoch: project
+                    .playback_epoch
+                    .ok_or(ScriptError::Input("playback was not enabled for this run"))?,
+                playing: project.transport.playing,
+                beat: project.transport.position_beats,
+            })
         } else {
             None
         };
@@ -1608,6 +1628,7 @@ impl ScriptHost {
             declaration: output.declaration,
             annotation: output.annotation,
             history,
+            playback,
             draft,
             listeners: output.listeners,
             stop_mode: output.stop_mode,
@@ -1669,6 +1690,25 @@ impl ScriptHost {
             cancel,
             Some(transport),
             CommitKind::Confirmed,
+        )
+    }
+
+    /// Issue the reviewed request on the owner thread after rechecking the run's grants.
+    pub fn commit_transport_action(
+        &self,
+        session: &mut ProjectSession,
+        staged: StagedRun,
+        cancel: &Cancellation,
+        epoch: u64,
+        live: ScriptTransport,
+        apply: &mut impl FnMut(&ProjectSession, TransportCommand) -> Result<(), ScriptError>,
+    ) -> Result<RunResult, ScriptError> {
+        self.commit_tool(
+            session,
+            staged,
+            cancel,
+            Some(live),
+            CommitKind::Transport(epoch, apply),
         )
     }
 
@@ -1761,6 +1801,11 @@ impl ScriptHost {
         transport: Option<ScriptTransport>,
         kind: CommitKind<'_>,
     ) -> Result<RunResult, ScriptError> {
+        if staged.playback.is_some() != matches!(kind, CommitKind::Transport(..)) {
+            return Err(ScriptError::Input(
+                "confirm this run's playback request first",
+            ));
+        }
         if staged.history.is_some() != matches!(kind, CommitKind::History) {
             return Err(ScriptError::Input("confirm this run's undo or redo first"));
         }
@@ -1826,6 +1871,19 @@ impl ScriptHost {
         live::check(staged.live_publication.as_deref(), needs_port)?;
         source_reads::check(staged.source_publication.as_deref())?;
         sample_info::publication::check(staged.sample_publication.as_deref())?;
+        if let CommitKind::Transport(epoch, apply) = kind {
+            let request = staged.playback.take().expect("confirmed playback request");
+            let live = transport.expect("current transport");
+            if staged.stamp != session.stamp()
+                || epoch != request.epoch
+                || live.playing != request.playing
+                || (!live.playing && live.position_beats != request.beat)
+            {
+                return Err(ScriptError::Input("playback changed before confirmation"));
+            }
+            apply(session, request.command)?;
+            return Ok(staged.into_result(session.stamp()));
+        }
         if let Some((action, available)) = staged.history {
             if staged.stamp != session.stamp() || available != action.available(session) {
                 return Err(ScriptError::Input(
@@ -1882,10 +1940,14 @@ impl ScriptHost {
     }
 }
 
+type TransportOwner<'a> =
+    dyn FnMut(&ProjectSession, TransportCommand) -> Result<(), ScriptError> + 'a;
+
 enum CommitKind<'a> {
     Regular,
     Confirmed,
     History,
+    Transport(u64, &'a mut TransportOwner<'a>),
     Annotate(&'a mut dyn FnMut(&VersionAnnotation) -> Result<(), ScriptError>),
     Controller(Option<Stamp>),
 }
@@ -2034,6 +2096,24 @@ pub struct ScriptRun {
 }
 
 impl ScriptRun {
+    /// Offer local playback only until the owner's next transport change.
+    pub fn with_playback_controls(
+        mut self,
+        session: &ProjectSession,
+        epoch: u64,
+    ) -> Result<Self, ScriptError> {
+        if self.stamp != session.stamp()
+            || !matches!(self.request.mode, RunMode::Run)
+            || self.request.project.can_annotate_versions
+        {
+            return Err(ScriptError::Input(
+                "playback controls require a current local run",
+            ));
+        }
+        self.request.project.playback_epoch = Some(epoch);
+        Ok(self)
+    }
+
     /// Attach the local owner's active-slot snapshot from this project's revision.
     pub fn with_session_capture(
         mut self,
@@ -2079,6 +2159,13 @@ impl ScriptRun {
     }
 }
 
+struct PlaybackRequest {
+    command: TransportCommand,
+    epoch: u64,
+    playing: bool,
+    beat: f64,
+}
+
 pub struct StagedRun {
     tool_grants: ToolGrants,
     prepared: Option<EditPreview>,
@@ -2096,6 +2183,7 @@ pub struct StagedRun {
     declaration: Option<ToolDeclaration>,
     annotation: Option<VersionAnnotation>,
     history: Option<(HistoryAction, bool)>,
+    playback: Option<PlaybackRequest>,
     draft: Option<EditorDraft>,
     listeners: Vec<ListenerSpec>,
     stop_mode: Option<StopMode>,
@@ -2109,6 +2197,10 @@ pub struct StagedRun {
 impl StagedRun {
     pub fn declaration(&self) -> Option<&ToolDeclaration> {
         self.declaration.as_ref()
+    }
+
+    pub fn transport_action(&self) -> Option<TransportCommand> {
+        self.playback.as_ref().map(|request| request.command)
     }
 
     pub fn history_action(&self) -> Option<(HistoryAction, bool)> {

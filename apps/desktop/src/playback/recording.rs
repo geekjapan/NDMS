@@ -228,6 +228,7 @@ impl Playback {
                 follow_session,
             )
             .map_err(|error| error.to_string())?;
+        self.transport_changed();
         self.arrangement_bus_recording = true;
         Ok(tap)
     }
@@ -331,6 +332,7 @@ impl Playback {
             )
             .map_err(|error| error.to_string())?;
         self.external_midi.playing(true);
+        self.transport_changed();
         self.arrangement_bus_recording = true;
         self.playing = true;
         self.beat = plan.beat;
@@ -359,6 +361,7 @@ impl Playback {
         output.control().seek(frame);
         output.control().play();
         self.external_midi.playing(true);
+        self.transport_changed();
         self.arrangement_bus_recording = true;
         self.playing = true;
         self.beat = beat;
@@ -378,6 +381,7 @@ impl Playback {
     }
 
     pub(crate) fn stop_arrangement_bus(&mut self, frame: u64, beat: f64) {
+        self.transport_changed();
         self.arrangement_bus_recording = false;
         self.external_midi.playing(false);
         if let Some(output) = &mut self.output {
@@ -446,6 +450,7 @@ impl Playback {
     }
 
     pub(crate) fn hold_slot_recording_transport(&mut self) {
+        self.transport_changed();
         self.slot_recording_started_transport = true;
     }
 
@@ -485,6 +490,7 @@ impl Playback {
             )
             .map_err(|error| error.to_string())?;
         self.external_midi.playing(true);
+        self.transport_changed();
         self.slot_recording_started_transport = true;
         self.playing = true;
         self.error = None;
@@ -617,6 +623,7 @@ impl Playback {
             .control()
             .queue_slot_immediate(snapshot.stamp, index, scene)
             .map_err(|error| error.to_string())?;
+        self.transport_changed();
         self.studio_requests.insert(request, None);
         Ok(snapshot.position)
     }

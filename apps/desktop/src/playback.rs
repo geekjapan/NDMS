@@ -74,7 +74,9 @@ use ndms_plugins::{
     PluginInfo, PluginState,
 };
 use ndms_project::ProjectDocument;
-use ndms_realtime::{GraphStamp, SessionEvent, SessionOutcome, SessionRequestId, Snapshot};
+use ndms_realtime::{
+    GraphStamp, SessionEvent, SessionEventKind, SessionOutcome, SessionRequestId, Snapshot,
+};
 use ndms_session::{DeviceId, HostedEffect, ProjectSession, TrackId};
 use ndms_transport::TempoMap;
 
@@ -813,6 +815,9 @@ pub struct Playback {
     pub playing: bool,
     arrangement_bus_recording: bool,
     arrangement_play_anchor: f64,
+    pub(crate) transport_epoch: u64,
+    #[cfg(all(test, target_os = "linux"))]
+    test_silent_route: bool,
     slot_recording_started_transport: bool,
     pub peak: [f32; 2],
     pub error: Option<String>,
@@ -1966,6 +1971,7 @@ impl Playback {
             },
         );
         self.pending = Some(request.inspect_err(|_| self.retire_unconnected_loads())?);
+        self.transport_changed();
         self.graph_target = Some(stamp(session));
         self.preparing = true;
         self.error = None;
@@ -1986,6 +1992,10 @@ impl Playback {
         session: &ProjectSession,
         start_at: Option<f64>,
     ) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            self.test_silent_route = true;
+        }
         self.prepare_open(
             ctx,
             session,
@@ -2030,6 +2040,7 @@ impl Playback {
         {
             self.startup_output_missing = None;
         }
+        self.transport_changed();
         self.dropout_baseline = 0;
         self.dsp_monitor.stream_changed();
         self.piano_preview = Default::default();
@@ -2103,6 +2114,28 @@ impl Playback {
         self.click_sounds_dirty = true;
     }
 
+    // The clock can advance while a script awaits approval. A new launch or route invalidates it.
+    fn transport_changed(&mut self) {
+        self.transport_epoch = self.transport_epoch.wrapping_add(1);
+    }
+
+    pub(crate) fn request_play(
+        &mut self,
+        ctx: &Context,
+        session: &ProjectSession,
+        tempo: &TempoMap,
+        end_beat: f64,
+        ready: bool,
+    ) -> Result<(), String> {
+        if self.playing {
+            return Ok(());
+        }
+        if !ready {
+            return Err("The project is not ready to play.".into());
+        }
+        self.play(ctx, session, tempo, end_beat)
+    }
+
     pub fn play(
         &mut self,
         ctx: &Context,
@@ -2158,6 +2191,7 @@ impl Playback {
     }
 
     fn start_playing(&mut self, tempo: &TempoMap, beat: f64) {
+        self.transport_changed();
         let Some(output) = &mut self.output else {
             return;
         };
@@ -2171,6 +2205,7 @@ impl Playback {
     }
 
     pub fn pause(&mut self, tempo: &TempoMap) {
+        self.transport_changed();
         self.cancel_mapped_session();
         self.routing_release = None;
         self.external_midi.playing(false);
@@ -2237,6 +2272,7 @@ impl Playback {
     }
 
     fn stop_at(&mut self, beat: f64) {
+        self.transport_changed();
         self.cancel_mapped_session();
         self.routing_release = None;
         self.external_midi.playing(false);
@@ -2256,6 +2292,7 @@ impl Playback {
     }
 
     pub fn seek(&mut self, beat: f64) {
+        self.transport_changed();
         self.cancel_mapped_session();
         self.routing_release = None;
         self.beat = beat.clamp(0.0, 1.0e9);
@@ -2290,6 +2327,7 @@ impl Playback {
     }
 
     fn release_output(&mut self) {
+        self.transport_changed();
         self.cancel_mapped_session();
         self.mapped_output = None;
         self.selecting_mapped_output = false;
@@ -3078,7 +3116,9 @@ impl Playback {
             self.handle_asio_failure(ctx, session, tempo, failure, snapshot, recording.transport);
             return;
         }
-        self.snapshot = Some(snapshot);
+        if update_transport_snapshot(&mut self.snapshot, snapshot) {
+            self.transport_epoch = self.transport_epoch.wrapping_add(1);
+        }
         if self
             .routing_release
             .as_ref()
@@ -3496,6 +3536,7 @@ impl Playback {
                 && release.target == expected
             {
                 release.slot = Some((track, scene));
+                self.transport_changed();
                 return Ok(());
             }
             return Err("Wait for a current audio graph before sending Session actions.".into());
@@ -3553,6 +3594,7 @@ impl Playback {
             control.play();
             self.playing = true;
         }
+        self.transport_changed();
         self.error = None;
         Ok(())
     }
@@ -3589,7 +3631,15 @@ impl Playback {
     }
 
     pub fn recording_session_event(&mut self) -> Option<SessionEvent> {
-        self.output.as_mut()?.control().poll_session_event()
+        let event = self.output.as_mut()?.control().poll_session_event()?;
+        self.observe_session_event(event);
+        Some(event)
+    }
+
+    fn observe_session_event(&mut self, event: SessionEvent) {
+        if matches!(event.kind, SessionEventKind::Transition(_)) {
+            self.transport_changed();
+        }
     }
 
     pub fn recording_session_loss(&mut self) -> Option<u64> {
@@ -4053,6 +4103,75 @@ fn poll_studio(
         launches,
         superseded_strata,
     )
+}
+
+fn update_transport_snapshot(previous: &mut Option<Snapshot>, snapshot: Snapshot) -> bool {
+    let active_scene = previous.and_then(|snapshot| snapshot.active_scene);
+    let lost_events =
+        previous.is_some_and(|old| snapshot.session_event_loss > old.session_event_loss);
+    *previous = Some(snapshot);
+    active_scene != snapshot.active_scene || lost_events
+}
+
+#[test]
+fn script_transport_epoch_observes_quantized_session_changes_and_ignores_rolling_beats() {
+    let document = ProjectDocument::new()
+        .with_manifest(serde_json::json!({
+            "formatVersion": 39,
+            "transport": {"bpm": 120},
+            "session": {"launchQuant": 0.01},
+            "sceneCount": 1,
+            "tracks": [{"type": 1, "instrument": {"kind": 0}, "sessionSlots": [
+                {"scene": 0, "lengthBeats": 1, "notes": []}
+            ]}]
+        }))
+        .unwrap();
+    let session = ProjectSession::new(document);
+    let target = stamp(&session);
+    let (mut control, mut audio) = ndms_realtime::connect(
+        Renderer::prepare(session.document(), 48_000).unwrap(),
+        target,
+    );
+    let mut playback = Playback::default();
+    let mut poll = |control: &mut ndms_realtime::Control| {
+        if update_transport_snapshot(&mut playback.snapshot, control.snapshot()) {
+            playback.transport_changed();
+        }
+        while let Some(event) = control.poll_session_event() {
+            playback.observe_session_event(event);
+        }
+        (playback.transport_epoch, playback.snapshot.unwrap())
+    };
+
+    control.play();
+    audio.process(&mut [[0.0; 2]; 1]);
+    let (rolling_epoch, rolling) = poll(&mut control);
+    control.queue_scene(target, 0).unwrap();
+    audio.process(&mut [[0.0; 2]; 100]);
+    let (pending_epoch, pending) = poll(&mut control);
+    assert_eq!(pending_epoch, rolling_epoch);
+    assert!(pending.position > rolling.position);
+    assert_eq!(pending.pending_scene, Some(0));
+    assert_eq!(pending.active_scene, None);
+
+    audio.process(&mut [[0.0; 2]; 200]);
+    let (active_epoch, active) = poll(&mut control);
+    assert_eq!(active.active_scene, Some(0));
+    assert_ne!(active_epoch, pending_epoch);
+    audio.process(&mut [[0.0; 2]; 100]);
+    let (next_epoch, next) = poll(&mut control);
+    assert!(next.session_beat > active.session_beat);
+    assert_eq!(next_epoch, active_epoch);
+
+    control.stop_slot(target, 0).unwrap();
+    audio.process(&mut [[0.0; 2]; 25]);
+    let (stop_pending_epoch, stop_pending) = poll(&mut control);
+    assert_eq!(stop_pending.active_scene, Some(0));
+    assert_eq!(stop_pending_epoch, active_epoch);
+    audio.process(&mut [[0.0; 2]; 100]);
+    let (stopped_epoch, stopped) = poll(&mut control);
+    assert_eq!(stopped.active_scene, Some(0));
+    assert_ne!(stopped_epoch, stop_pending_epoch);
 }
 
 fn request_slot_state(

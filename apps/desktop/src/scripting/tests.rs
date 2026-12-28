@@ -2519,3 +2519,166 @@ fn confirmed_script_undo_keeps_a_playing_session_slot_across_gain_changes() {
     );
     wait(&mut app, true);
 }
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn local_transport_waits_for_consent_and_uses_the_current_output() {
+    use ndms_session::TransportCommand::{Play, Seek, Stop};
+    let (_root, _, session) = fixture(
+        br#"tool({can:"change",run(){
+        const view = nota.get_transport();
+        if (view.playing) return nota.stop();
+        if (view.positionBeats === 0) return nota.seek({beat:2});
+        return nota.play();
+    }});"#,
+    );
+    let mut manifest = session.document().manifest().clone();
+    manifest["tracks"] = json!([{"type":1, "volume":1.0, "instrument":{"kind":0},
+        "sessionSlots":[{"scene":0,"lengthBeats":4.0,"launchMode":0,"notes":[]}]}]);
+    manifest["sceneCount"] = json!(1);
+    let ctx = Context::default();
+    let mut app = crate::Desktop::empty(None, Vec::new());
+    app.show_welcome = false;
+    app.scripts_visible = true;
+    let document = session.document().with_manifest(manifest).unwrap();
+    let mut ws = crate::Workspace::new(document, &ctx, false);
+    ws.assets.validation = Some(Ok(480_000));
+    let stamp = ws.session.stamp();
+    app.playback
+        .prepare_test_output(&ctx, &ws.session, None)
+        .unwrap();
+    let wait = |app: &mut crate::Desktop, ws: &mut crate::Workspace| {
+        let limit = Instant::now() + Duration::from_secs(5);
+        while !app.playback.studio_ready(&ws.session) || app.playback.preparing {
+            assert!(Instant::now() < limit);
+            app.playback.tick(
+                &ctx,
+                &mut ws.session,
+                &ws.song.tempo,
+                64.,
+                Default::default(),
+                |_| {},
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    wait(&mut app, &mut ws);
+    app.workspace = Some(ws);
+    let dispatch = |app: &mut crate::Desktop, intent| {
+        app.dispatch(crate::Action::Script(ScriptAction { stamp, intent }), &ctx);
+    };
+    dispatch(&mut app, Intent::Review(0));
+    dispatch(&mut app, Intent::Approve);
+    wait_for_approval(
+        &mut app.scripts,
+        &mut app.workspace.as_mut().unwrap().session,
+        &ctx,
+    );
+    let request = |app: &mut crate::Desktop, expected| {
+        dispatch(app, Intent::Run);
+        let limit = Instant::now() + Duration::from_secs(5);
+        while app.scripts.pending.is_some() {
+            assert!(Instant::now() < limit);
+            app.scripts
+                .poll(&mut app.workspace.as_mut().unwrap().session, &ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if let Some(Err(error)) = &app.scripts.feedback {
+            panic!("{error}");
+        }
+        let confirmation = app.scripts.confirmation.as_ref().unwrap();
+        assert_eq!(confirmation.staged.transport_action(), Some(expected));
+        confirmation.id
+    };
+    let confirm = |app: &mut crate::Desktop, id| {
+        dispatch(app, Intent::ResolveEdits { id, confirm: true });
+        assert!(app.scripts.confirmation.is_none());
+        match &app.scripts.feedback {
+            Some(Ok(result)) => assert!(matches!(result.effect, CompletionEffect::Playback)),
+            Some(Err(error)) => panic!("{error}"),
+            _ => panic!("missing transport receipt"),
+        }
+    };
+    let seek = Seek { beat: 2.0 };
+    let id = request(&mut app, seek);
+    assert_eq!(app.playback.beat, 0.0);
+    dispatch(&mut app, Intent::ResolveEdits { id, confirm: false });
+    assert_eq!(app.playback.beat, 0.0);
+    let stale = request(&mut app, seek);
+    app.playback.seek(1.);
+    app.playback.seek(0.);
+    dispatch(
+        &mut app,
+        Intent::ResolveEdits {
+            id: stale,
+            confirm: true,
+        },
+    );
+    assert!(matches!(app.scripts.feedback, Some(Err(_))));
+    assert_eq!(app.playback.beat, 0.);
+    let id = request(&mut app, seek);
+    confirm(&mut app, id);
+    assert_eq!(app.playback.beat, 2.);
+    let id = request(&mut app, Play);
+    assert!(!app.playback.playing);
+    app.tempo_recording.armed = true;
+    dispatch(&mut app, Intent::ResolveEdits { id, confirm: true });
+    assert!(matches!(app.scripts.feedback, Some(Err(_))));
+    assert!(!app.playback.playing);
+    app.tempo_recording.armed = false;
+    let stale = request(&mut app, Play);
+    let mut ws = app.workspace.take().unwrap();
+    app.playback
+        .prepare_test_output(&ctx, &ws.session, None)
+        .unwrap();
+    wait(&mut app, &mut ws);
+    app.workspace = Some(ws);
+    dispatch(
+        &mut app,
+        Intent::ResolveEdits {
+            id: stale,
+            confirm: true,
+        },
+    );
+    assert!(
+        matches!(app.scripts.feedback, Some(Err(_))),
+        "play reached the replacement output"
+    );
+    assert!(!app.playback.playing);
+    let id = request(&mut app, Play);
+    confirm(&mut app, id);
+    assert!(app.playback.playing);
+    let stale = request(&mut app, Stop);
+    let session = &app.workspace.as_ref().unwrap().session;
+    app.playback
+        .studio_action(session, crate::studio::StudioPlayback::LaunchScene(0))
+        .unwrap();
+    dispatch(
+        &mut app,
+        Intent::ResolveEdits {
+            id: stale,
+            confirm: true,
+        },
+    );
+    assert!(
+        matches!(app.scripts.feedback, Some(Err(_))),
+        "stop reached another scene"
+    );
+    assert!(app.playback.playing);
+    let session = &app.workspace.as_ref().unwrap().session;
+    app.playback
+        .prepare_test_output(&ctx, session, Some(2.))
+        .unwrap();
+    let id = request(&mut app, Stop);
+    assert!(app.playback.playing && app.playback.connecting_output());
+    confirm(&mut app, id);
+    assert!(!app.playback.connecting_output());
+    assert!(!app.playback.playing);
+    assert_eq!(app.playback.beat, 2.);
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+}
