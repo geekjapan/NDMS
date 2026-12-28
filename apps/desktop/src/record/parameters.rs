@@ -32,6 +32,7 @@ struct Pass {
     last_beat: f64,
     released: bool,
     simplified: bool,
+    hardware_touch: bool,
 }
 
 impl Pass {
@@ -44,6 +45,7 @@ impl Pass {
             last_beat: beat,
             released: false,
             simplified: false,
+            hardware_touch: false,
         }
     }
 
@@ -571,7 +573,14 @@ impl Desktop {
                     return (!taking).then_some(command);
                 };
                 if writing {
-                    self.sample_parameter(stamp, command, true, false);
+                    if !self
+                        .parameter_recording
+                        .latched
+                        .iter()
+                        .any(|pass| pass.target == target && pass.hardware_touch)
+                    {
+                        self.sample_parameter(stamp, command, true, false);
+                    }
                     return None;
                 }
                 (!taking
@@ -582,6 +591,69 @@ impl Desktop {
                         .any(|pass| pass.target == target))
                 .then_some(command)
             })
+            .collect()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(crate) fn sample_hardware_fader(&mut self, stamp: Stamp, command: &Command) -> bool {
+        let Some(session) = self.workspace.as_ref().map(|workspace| &workspace.session) else {
+            return false;
+        };
+        let Some((target, _)) = session.recordable_parameter(command) else {
+            return false;
+        };
+        if !self.parameter_write_available() {
+            return self.recording.arrangement_captures_parameters()
+                || self.parameter_recording.owns(stamp, target);
+        }
+        if self
+            .parameter_recording
+            .latched
+            .iter()
+            .any(|pass| pass.target == target && !pass.hardware_touch)
+        {
+            return true;
+        }
+        self.sample_parameter(stamp, command.clone(), true, false);
+        if let Some(pass) = self
+            .parameter_recording
+            .latched
+            .iter_mut()
+            .find(|pass| pass.target == target && pass.stamp == stamp)
+        {
+            pass.hardware_touch = true;
+        }
+        true
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(crate) fn release_hardware_fader(&mut self, target: AutomationTarget, ctx: &Context) {
+        self.advance_arrangement_parameter_lap();
+        let Some(stamp) = self
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.session.stamp())
+        else {
+            return;
+        };
+        if let Some(index) = self
+            .parameter_recording
+            .latched
+            .iter()
+            .position(|pass| pass.target == target && pass.hardware_touch)
+        {
+            let pass = self.parameter_recording.latched.remove(index);
+            self.commit_parameter_passes(stamp, vec![pass], ctx);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(crate) fn hardware_fader_targets(&self) -> Vec<AutomationTarget> {
+        self.parameter_recording
+            .latched
+            .iter()
+            .filter(|pass| pass.hardware_touch)
+            .map(|pass| pass.target)
             .collect()
     }
 

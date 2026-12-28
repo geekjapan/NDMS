@@ -711,3 +711,63 @@ fn hosted_card_learn_arms_only_a_readable_parameter_and_cancels_by_address() {
     );
     assert!(controller.card_controls(Some(&session)).pending.is_none());
 }
+
+#[test]
+fn f1055_surface_hosted_relative_steps_accumulate_across_ordered_actions_until_readback() {
+    let directory = tempfile::tempdir().unwrap();
+    let session = fixture(directory.path());
+    let address = hosted::Address {
+        device: device(&session),
+        parameter: PARAMETER,
+    };
+    let mut controller = Controller::default();
+    controller.preferences.source = Some(Port {
+        id: 8,
+        name: "Synthetic MCU".into(),
+    });
+    controller.rematch_profile(&Catalog::default());
+    controller.profile_actions_enabled = true;
+    controller.queue_physical_for_test(&session, &[[0xb0, 16, 4], [0x90, 94, 127], [0xb0, 16, 4]]);
+    let knob = |value| {
+        vec![surface::DeviceKnob::Hosted {
+            address,
+            name: "Synthetic parameter".into(),
+            value,
+        }]
+    };
+    let poll = |controller: &mut Controller, budget: &mut usize| {
+        controller
+            .poll_with_hosted(
+                &Context::default(),
+                (Some(&session), session.track_id(0)),
+                (true, false),
+                (None, None),
+                &mut |_, _, _, _| {},
+                Some((&[], budget)),
+            )
+            .1
+    };
+    let mut budget = 3;
+    controller.set_device_knobs(knob(0.5));
+    let edits = poll(&mut controller, &mut budget);
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].normalized, 0.53125);
+    assert!(matches!(
+        controller.profile_action.take(),
+        Some((ProfileAction::Play, _))
+    ));
+    controller.set_device_knobs(knob(0.5));
+    let edits = poll(&mut controller, &mut budget);
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].normalized, 0.5625);
+    controller.set_device_knobs(knob(0.53125));
+    controller.queue_physical_for_test(&session, &[[0xb0, 16, 4]]);
+    let edits = poll(&mut controller, &mut 1);
+    assert_eq!(edits[0].normalized, 0.59375);
+    // A different device, project, or unusable host snapshot drops the prior delta.
+    controller.set_device_knobs(Vec::new());
+    controller.set_device_knobs(knob(0.25));
+    controller.queue_physical_for_test(&session, &[[0xb0, 16, 4]]);
+    let edits = poll(&mut controller, &mut 1);
+    assert_eq!(edits[0].normalized, 0.28125);
+}

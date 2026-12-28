@@ -434,6 +434,7 @@ pub(crate) struct HostPublications {
     pub live_lease: Arc<()>,
     pub midi_edit_lease: Arc<()>,
     pub script_catalogs: Option<u64>,
+    pub script_plugin_edits: Option<u64>,
     pub script_controllers: Option<u64>,
     pub script_output: Option<(u64, crate::SelectedMidiOutput, crate::ScriptMidiAccess)>,
     pub controllers: crate::ControllerGrants,
@@ -476,6 +477,22 @@ pub(crate) struct HostPublications {
 }
 
 impl HostPublications {
+    pub(crate) fn set_script_catalogs(&mut self, generation: Option<u64>) {
+        if self.script_catalogs != generation {
+            self.catalog_changed();
+            self.script_catalogs = generation;
+            self.script_plugin_edits = None;
+        }
+    }
+
+    pub(crate) fn set_script_plugin_edits(&mut self, generation: Option<u64>) {
+        let generation = generation.filter(|&generation| self.script_catalogs == Some(generation));
+        if self.script_plugin_edits != generation {
+            self.live_lease = Arc::default();
+            self.script_plugin_edits = generation;
+        }
+    }
+
     pub(crate) fn catalog_changed(&mut self) {
         if self.script_catalogs.is_some() {
             self.live_lease = Arc::default();

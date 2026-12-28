@@ -290,7 +290,12 @@ impl Desktop {
         {
             actions.push(Action::BrowserDeviceDrop(drop, false));
         }
-        self.playback.show_mixer_meters(mixer_visible);
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        let surface_meters = self.midi_monitor.hardware_surface_meters();
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        let surface_meters = false;
+        self.playback
+            .show_mixer_meters(mixer_visible || surface_meters);
         self.playback
             .show_stereo_meter(mixer_visible && mixer::map_selected(ctx));
         if !mixer_visible {

@@ -111,11 +111,11 @@ impl Inspector {
 
     pub(super) fn take_action(&mut self) -> Option<Action> {
         self.take_action_with_picker(|asset| match asset {
-            Asset::Source(_) => rfd::FileDialog::new()
+            Asset::Source(_) => crate::chooser::FileDialog::new()
                 .set_title("Load a custom DSP file into the draft")
                 .add_filter("Custom DSP", &["js", "notadevice"])
                 .pick_file(),
-            Asset::Sample(_) => rfd::FileDialog::new()
+            Asset::Sample(_) => crate::chooser::FileDialog::new()
                 .set_title("Load a WAV into the custom instrument")
                 .add_filter("WAV", &["wav"])
                 .pick_file(),

@@ -76,7 +76,7 @@ fn compile_lanes(
     let mut lanes = Vec::new();
     let mut ids = BTreeSet::new();
     let mut all_breakpoints = Vec::new();
-    let mut validated_breakpoints = 0_usize;
+    let mut validated_points = 0_usize;
     for lane in owner["automation"].as_array().into_iter().flatten() {
         if lane["deviceIndex"].as_i64().unwrap_or(-1) != address
             || !matches!(lane["target"].as_i64(), Some(2 | 3))
@@ -90,7 +90,7 @@ fn compile_lanes(
         if lane["target"] != 3
             || !lane["chain"].is_null()
             || !lane["slot"].is_null()
-            || validated_breakpoints.checked_add(points.len())? > MAX_POINTS
+            || validated_points.checked_add(points.len())? > MAX_POINTS
         {
             return None;
         }
@@ -119,7 +119,7 @@ fn compile_lanes(
             previous = Some(point.beat);
         }
         breakpoints.dedup();
-        validated_breakpoints += breakpoints.len();
+        validated_points += points.len();
         if !known {
             continue;
         }
@@ -146,4 +146,39 @@ fn compile_lanes(
         }
     }
     Some(lanes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn point_limit_counts_saved_points_before_frame_rounding_and_orphan_filtering() {
+        let points = (0..MAX_POINTS - 1)
+            .map(|i| json!({"beat": (i + 1) as f64, "value": 0.5}))
+            .collect::<Vec<_>>();
+        let mut owner = json!({"automation": [
+            {"target":3,"deviceIndex":0,"pluginParamId":"99","points":[
+                {"beat":0.01,"value":0.0},{"beat":0.1,"value":0.2}
+            ]},
+            {"target":3,"deviceIndex":0,"pluginParamId":"0","points":points}
+        ]});
+        let render = |owner: &Value| {
+            compile_for_render(
+                owner,
+                Some(0),
+                PluginId::Vst2(1),
+                false,
+                |id| id == 0,
+                |beat| beat * 0.5,
+            )
+        };
+        assert!(render(&owner).is_none());
+        owner["automation"][0]["points"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        assert_eq!(render(&owner).unwrap()[0].points.len(), MAX_POINTS - 1);
+    }
 }

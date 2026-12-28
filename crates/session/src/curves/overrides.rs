@@ -142,6 +142,19 @@ impl crate::edit::Candidate<'_> {
 }
 
 impl ProjectSession {
+    /// The touch sensor takes over an existing volume lane without editing the saved fader.
+    pub fn touch_track_volume(
+        &mut self,
+        expected: Stamp,
+        track: TrackId,
+    ) -> Result<Stamp, SessionError> {
+        self.apply_with_overrides(
+            expected,
+            std::iter::once(ManualTarget::Volume(track)),
+            |_| Ok(expected),
+        )
+    }
+
     /// A manual control move takes over an existing curve until explicitly re-enabled.
     pub fn apply_manual(
         &mut self,
@@ -259,7 +272,7 @@ impl ProjectSession {
         })
     }
 
-    fn apply_with_overrides(
+    pub(crate) fn apply_with_overrides(
         &mut self,
         expected: Stamp,
         targets: impl Iterator<Item = ManualTarget>,

@@ -56,6 +56,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                 *master = json!({});
             }
             list(master, "devices")?.push(row);
+            edit.ids.append_master_audio_device();
         }
         MoveDevice { device, index } => {
             let position = position(edit, *device)?;
@@ -1319,6 +1320,14 @@ fn automation_address(lane: &Value) -> Option<Address> {
         4 => Some(Address::Plain(DeviceKind::Midi)),
         _ => None,
     }
+}
+
+/// Whether removing the root instrument deletes this automation lane.
+pub fn automation_targets_instrument_slot(lane: &Value) -> bool {
+    automation_address(lane)
+        .zip(lane["deviceIndex"].as_i64())
+        .and_then(|(address, index)| decode_index(address, index))
+        == Some((DeviceKind::Instrument, 0))
 }
 
 fn decode_index(address: Address, raw: i64) -> Option<(DeviceKind, usize)> {

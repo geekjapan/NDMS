@@ -140,6 +140,28 @@ impl RhythmTrack {
         })
     }
 
+    pub(crate) fn replace_kit(
+        &mut self,
+        kit: ndms_session::FactoryKitRecipe,
+    ) -> Result<Vec<f64>, &'static str> {
+        let previous = self
+            .controls
+            .as_ref()
+            .ok_or("Rhythm controls are unavailable within the script snapshot limit")?;
+        let controls = kit
+            .rhythm_controls(Some(previous))
+            .map_err(|_| "invalid factory Rhythm")?;
+        let parameters = controls
+            .parameters()
+            .iter()
+            .copied()
+            .map(f64::from)
+            .collect();
+        self.controls = Some(controls);
+        self.raw_parameters_edited = false;
+        Ok(parameters)
+    }
+
     fn check_control_access(&self) -> Result<(), &'static str> {
         if self.raw_parameters_edited {
             return Err(
@@ -338,11 +360,19 @@ impl ProjectView {
     pub(crate) fn stage_rhythm_raw_parameters(
         &mut self,
         address: DeviceAddress,
+        raw: &serde_json::Value,
     ) -> Result<(), &'static str> {
         self.check_rhythm_raw_parameters(address)?;
         if address.chain == DeviceKind::Instrument
             && let Some(track) = self.rhythms.get_mut(&address.track)
         {
+            if let Some(controls) = &mut track.controls {
+                let changes: Vec<(usize, f64)> = serde_json::from_value(raw.clone())
+                    .map_err(|_| "invalid Rhythm device parameter edit")?;
+                track.current_bank = controls
+                    .stage_raw_parameters(&changes)
+                    .map_err(|_| "invalid Rhythm device parameter edit")?;
+            }
             track.raw_parameters_edited = true;
         }
         Ok(())

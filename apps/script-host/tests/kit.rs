@@ -45,15 +45,10 @@ fn approved_worker_lists_factory_metadata_and_edits_the_kit_in_one_undo_step() {
     let source = r#"
         tool({can: 'change', run({trackId}) {
             const names = ['list_drum_kits', 'set_pad_choke', 'set_pad_tune', 'set_pad_decay',
-                           'set_kit_swing', 'set_kit_humanize'];
-            const unavailable = ['load_drum_kit'];
+                           'set_kit_swing', 'set_kit_humanize', 'load_drum_kit'];
             const rules = nota.list();
             const catalog = names.map(name => [rules.find(row => row.name === name).safety,
                                                 Object.keys(nota.describe(name).properties).sort()]);
-            const excluded = unavailable.every(name => {
-                if (name in nota || rules.some(row => row.name === name)) return false;
-                try { nota.describe(name); return false; } catch { return true; }
-            });
             let badArgs;
             try { nota.list_drum_kits({path: 'outside'}); } catch (error) {
                 badArgs = [error.name, error.tool];
@@ -69,7 +64,7 @@ fn approved_worker_lists_factory_metadata_and_edits_the_kit_in_one_undo_step() {
                 nota.set_kit_swing({trackId, value: 1.5}),
                 nota.set_kit_humanize({trackId, value: 0.125}),
             ];
-            return { kits, catalog, excluded, badArgs, replies: replies.every(reply => reply === null) };
+            return { kits, catalog, badArgs, replies: replies.every(reply => reply === null) };
         }});
     "#;
     let args = json!({"trackId": track});
@@ -109,9 +104,9 @@ fn approved_worker_lists_factory_metadata_and_edits_the_kit_in_one_undo_step() {
             ["change", ["chain", "trackId", "value"]],
             ["change", ["trackId", "value"]],
             ["change", ["trackId", "value"]],
+            ["change", ["kitId", "trackId"]],
         ])
     );
-    assert_eq!(result.result["excluded"], true);
     assert_eq!(
         result.result["badArgs"],
         json!(["NotaError", "list_drum_kits"])

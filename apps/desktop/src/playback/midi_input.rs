@@ -13,7 +13,7 @@ use ndms_realtime::{Control, GraphStamp, LiveMidiSubmitError};
 use ndms_session::{MidiInputRouting, ProjectSession};
 
 use crate::Desktop;
-use crate::midi_inputs::Subscription;
+use crate::midi_inputs::{Delivery, Subscription};
 use crate::settings::{MpeInputPreferences, Preferences};
 
 use super::{array, stamp};
@@ -96,14 +96,20 @@ impl Inputs {
         let packets_per_port = 1024 / self.ports.len().max(1);
         self.ports.retain(|_, (source, port)| {
             for _ in 0..packets_per_port {
-                match source.poll() {
-                    MidiInputPoll::Event(packet) => {
+                match source.poll_musical() {
+                    Delivery::Midi(MidiInputPoll::Event(packet)) => {
                         if let Err(cause) = port.packet(control, packet) {
                             error = Some(format!("MIDI input event was dropped. {cause}"));
                         }
                     }
-                    MidiInputPoll::Empty => break,
-                    MidiInputPoll::Overrun | MidiInputPoll::Disconnected => {
+                    Delivery::SurfaceClaimed(_) => {
+                        if let Err(cause) = port.release(control) {
+                            error = Some(cause.to_string());
+                        }
+                    }
+                    Delivery::Midi(MidiInputPoll::Empty) => break,
+                    Delivery::SurfaceDisconnected => return false,
+                    Delivery::Midi(MidiInputPoll::Overrun | MidiInputPoll::Disconnected) => {
                         let _ = port.release(control);
                         error =
                             Some("MIDI input was interrupted. Held notes were released.".into());
@@ -371,7 +377,7 @@ fn performance_kind(
 
 impl Desktop {
     pub(crate) fn performance_midi_input(&mut self, ctx: &Context) {
-        self.poll_performance_midi(ctx, Subscription::open);
+        self.poll_performance_midi(ctx, Subscription::open_musical);
     }
 
     fn poll_performance_midi(
@@ -591,6 +597,57 @@ mod tests {
         );
         session.redo(session.stamp()).unwrap();
         assert_notes(&session);
+    }
+
+    #[test]
+    fn f1055_claimed_surface_releases_live_notes_while_the_other_port_keeps_playing() {
+        let (session, mut control, mut audio) = setup();
+        let graph = stamp(&session);
+        let ctx = Context::default();
+        let mut settings = Preferences::default();
+        settings.performance_midi_inputs = BTreeSet::from([-35, 71]);
+        let mut config = bindings(&session, settings.approved_midi_ports(), settings.midi_mpe);
+        let surface = Subscription::synthetic_for_test();
+        let keyboard = Subscription::synthetic_for_test();
+        let mut input = Inputs {
+            ports: [-35, 71]
+                .into_iter()
+                .zip([&surface, &keyboard])
+                .map(|(id, port)| {
+                    (
+                        id,
+                        (
+                            port.musical_peer_for_test(),
+                            Port::new(id, config.remove(&id).unwrap()),
+                        ),
+                    )
+                })
+                .collect(),
+            ..Inputs::default()
+        };
+        let poll = |input: &mut Inputs, control: &mut Control, audio: &mut AudioEndpoint| {
+            assert!(
+                input
+                    .poll(&ctx, Some(control), Some(&session), &settings, |_| {
+                        panic!("test should not open MIDI input")
+                    })
+                    .is_none()
+            );
+            audio.process(&mut [[0.; 2]; 128]);
+        };
+
+        surface.queue_packet_for_test(packet(0x91, 65, 96));
+        keyboard.queue_packet_for_test(packet(0x91, 60, 96));
+        poll(&mut input, &mut control, &mut audio);
+        assert_eq!(control.pressed_pitches(graph, 0), (1 << 60) | (1 << 65));
+        assert_eq!(control.pressed_pitches(graph, 1), 1 << 65);
+
+        surface.set_surface_claim(true);
+        surface.queue_packet_for_test(packet(0x90, 0x5e, 127));
+        keyboard.queue_packet_for_test(packet(0x90, 61, 127));
+        poll(&mut input, &mut control, &mut audio);
+        assert_eq!(control.pressed_pitches(graph, 0), (1 << 60) | (1 << 61));
+        assert_eq!(control.pressed_pitches(graph, 1), 0);
     }
 
     #[test]

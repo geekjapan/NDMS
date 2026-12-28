@@ -273,7 +273,7 @@ impl Editor {
                     Err(error) => self.errors[osc] = Some(error),
                 }
             } else if import
-                && let Some(path) = rfd::FileDialog::new()
+                && let Some(path) = crate::chooser::FileDialog::new()
                     .set_title(if osc == 0 {
                         "Import Oscillator 1 wavetable"
                     } else {

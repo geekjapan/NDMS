@@ -650,11 +650,22 @@ impl McpServer {
     /// Opt in to reading published catalog metadata from approved local scripts for this project.
     pub fn share_catalogs_with_scripts(&mut self, generation: Option<u64>) {
         let generation = generation.filter(|_| self.has_toolset("scripting"));
-        let mut catalogs = self.catalogs.lock().expect("MCP catalog lock");
-        if catalogs.host.script_catalogs != generation {
-            catalogs.host.catalog_changed();
-            catalogs.host.script_catalogs = generation;
-        }
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .set_script_catalogs(generation);
+    }
+
+    /// Separately opt in to edits using the plug-in catalog read grant for this project.
+    pub fn share_plugin_project_edits_with_scripts(&mut self, generation: Option<u64>) {
+        let generation =
+            generation.filter(|_| self.has_toolset("scripting") && self.has_toolset("plugins"));
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .set_script_plugin_edits(generation);
     }
 
     /// Capture only the views shared for this project and enabled in the server toolsets.
@@ -1512,7 +1523,7 @@ impl Drop for McpServer {
             let mut catalogs = self.catalogs.lock().expect("MCP catalog lock");
             catalogs.samples = None;
             catalogs.host.live_lease = Arc::default();
-            catalogs.host.script_catalogs = None;
+            catalogs.host.set_script_catalogs(None);
             catalogs.meters = None;
             catalogs.audio_inputs = None;
             catalogs.diagnostics = None;

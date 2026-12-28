@@ -142,7 +142,7 @@ impl Input {
                 .iter()
                 .map(|route| {
                     (
-                        route["host"].as_i64().unwrap_or(i64::MIN),
+                        route["host"].as_i64().unwrap_or(-2),
                         Key::capture(route, "source", "part", track_at),
                     )
                 })
@@ -197,11 +197,22 @@ impl Input {
         })
     }
 
+    fn set_instrument(&mut self, kind: i64, bypassed: bool) {
+        self.kind = kind;
+        self.flux = kind == 11;
+        self.bypassed = bypassed;
+        self.instrument = Key::whole(None);
+    }
+
     fn keys(&self) -> impl Iterator<Item = Key> + '_ {
         std::iter::once(self.instrument)
             .chain(self.effects.iter().map(|effect| effect.key))
             .chain(self.nested.iter().map(|(_, key)| *key))
     }
+}
+
+fn instrument_host(host: i64) -> bool {
+    matches!(host, -1 | ..=-100_000)
 }
 
 fn items(value: &Value) -> &[Value] {
@@ -269,7 +280,13 @@ impl Sidechains {
         }
     }
 
-    pub(crate) fn replace_instrument(&mut self, id: u32, kind: u32) {
+    pub(crate) fn append_hosted_effect(&mut self, id: u32, node: &Value) {
+        if let Some(input) = self.tracks.get_mut(&id) {
+            input.effects.push(Effect::capture(node, |_| None));
+        }
+    }
+
+    pub(crate) fn replace_instrument(&mut self, id: u32, kind: i64, bypassed: bool) {
         for input in self.tracks.values_mut().chain(self.master.iter_mut()) {
             for key in std::iter::once(&mut input.instrument)
                 .chain(input.effects.iter_mut().map(|effect| &mut effect.key))
@@ -281,11 +298,42 @@ impl Sidechains {
             }
         }
         if let Some(input) = self.tracks.get_mut(&id) {
-            input.kind = i64::from(kind);
-            input.flux = kind == 11;
-            input.bypassed = false;
-            input.instrument = Key::whole(None);
+            input.set_instrument(kind, bypassed);
         }
+    }
+
+    pub(crate) fn set_hosted_instrument(
+        &mut self,
+        id: u32,
+        replaces_existing: bool,
+    ) -> Result<(), &'static str> {
+        if replaces_existing && !self.stale {
+            let uses_part = |key: Key| key.source == Some(id) && key.part >= 0;
+            if self
+                .tracks
+                .values()
+                .any(|input| input.flux && uses_part(input.instrument))
+            {
+                return Err("instrument is a Flux sidechain part source");
+            }
+            if self.tracks.values().chain(self.master.iter()).any(|input| {
+                input
+                    .effects
+                    .iter()
+                    .map(|effect| effect.key)
+                    .chain(input.nested.iter().map(|(_, key)| *key))
+                    .any(uses_part)
+            }) {
+                return Err("instrument is an effect sidechain part source");
+            }
+        }
+        if let Some(input) = self.tracks.get_mut(&id) {
+            if replaces_existing {
+                input.nested.retain(|(host, _)| !instrument_host(*host));
+            }
+            input.set_instrument(-1, true);
+        }
+        Ok(())
     }
 
     pub(crate) fn after_grouping(&mut self, track_id: u32) {
@@ -471,7 +519,6 @@ impl Sidechains {
         if source.frozen || destination.frozen {
             return Err("frozen instruments cannot be transferred");
         }
-        let instrument_host = |host: i64| matches!(host, -1 | ..=-100_000);
         if destination
             .nested
             .iter()
@@ -492,7 +539,7 @@ impl Sidechains {
             cleared |= key.source == Some(target);
             key.remove_source(target);
         }
-        self.replace_instrument(target, kind as u32);
+        self.replace_instrument(target, i64::from(kind as u32), false);
         let destination = self.tracks.get_mut(&target).unwrap();
         destination.instrument = key;
         destination.bypassed = bypassed;

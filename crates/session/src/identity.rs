@@ -33,6 +33,11 @@ identity!(ClipId);
 identity!(NoteId);
 identity!(DeviceId);
 
+impl TrackId {
+    /// The Master audio chain address. Master is outside the project track list.
+    pub const MASTER: Self = Self(0);
+}
+
 impl From<TrackId> for u64 {
     fn from(id: TrackId) -> Self {
         id.0
@@ -56,6 +61,7 @@ impl TrackReservation {
 pub(crate) struct Identities(
     pub Vec<TrackIdentity>,
     pub(crate) std::collections::HashMap<DeviceId, crate::rack_edit::hosted::Identities>,
+    Vec<DeviceId>,
 );
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -91,6 +97,18 @@ pub(crate) struct DevicePosition {
 }
 
 impl Identities {
+    pub(crate) fn master_audio_device_id(&self, index: usize) -> Option<DeviceId> {
+        self.2.get(index).copied()
+    }
+
+    pub(crate) fn master_audio_device_index(&self, device: DeviceId) -> Option<usize> {
+        self.2.iter().position(|id| *id == device)
+    }
+
+    pub(crate) fn append_master_audio_device(&mut self) {
+        self.2.push(DeviceId::new());
+    }
+
     pub fn device_position(&self, id: DeviceId) -> Option<DevicePosition> {
         for (track, identity) in self.0.iter().enumerate() {
             for kind in [DeviceKind::Audio, DeviceKind::Midi, DeviceKind::Instrument] {
@@ -113,6 +131,10 @@ impl Identities {
                 .map(TrackIdentity::from_track)
                 .collect(),
             Default::default(),
+            items(&manifest["master"]["devices"])
+                .iter()
+                .map(|_| DeviceId::new())
+                .collect(),
         )
     }
 

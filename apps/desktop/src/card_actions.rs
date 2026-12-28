@@ -286,7 +286,7 @@ impl Desktop {
             }
             (20, EffectRequest::LoadIr(path)) => {
                 let Some(path) = path.or_else(|| {
-                    rfd::FileDialog::new()
+                    crate::chooser::FileDialog::new()
                         .set_title("Load a Chamber impulse response")
                         .add_filter("Audio", &["wav", "aif", "aiff", "flac", "mp3"])
                         .pick_file()

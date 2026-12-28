@@ -361,7 +361,17 @@ impl MidiOutput {
         endpoint_matches(self.endpoint, self.id)
     }
 
+    /// Immediately send one short, complete MIDI 1.0 SysEx message.
+    pub fn send_sysex(&mut self, message: &[u8]) -> Result<(), IoError> {
+        let (words, count) = sysex_words(message)?;
+        self.send_words(0, &words[..count])
+    }
+
     pub fn send(&mut self, event: MidiEvent) -> Result<(), IoError> {
+        self.send_words(event.host_time, event.words())
+    }
+
+    fn send_words(&mut self, host_time: u64, words: &[u32]) -> Result<(), IoError> {
         if !self.is_present() {
             return Err(IoError::MidiPortUnavailable(self.id));
         }
@@ -369,21 +379,54 @@ impl MidiOutput {
             protocol: MIDIProtocolID::Protocol_1_0,
             numPackets: 1,
             packet: [MIDIEventPacket {
-                timeStamp: event.host_time,
-                wordCount: event.words().len() as u32,
+                timeStamp: host_time,
+                wordCount: words.len() as u32,
                 words: [0; 64],
             }],
         };
-        list.packet[0].words[..event.words().len()].copy_from_slice(event.words());
+        list.packet[0].words[..words.len()].copy_from_slice(words);
         let status =
             unsafe { MIDISendEventList(self.port.0, self.endpoint, NonNull::from(&mut list)) };
         check("send output event", status)
     }
 }
 
+fn sysex_words(message: &[u8]) -> Result<([u32; 22], usize), IoError> {
+    let payload = super::sysex_payload(message)?;
+    let mut words = [0; 22];
+    let count = payload.len().max(1).div_ceil(6);
+    for index in 0..count {
+        let start = index * 6;
+        let bytes = &payload[start..(start + 6).min(payload.len())];
+        let status = match (index == 0, index + 1 == count) {
+            (true, true) => 0,   // complete
+            (true, false) => 1,  // start
+            (false, false) => 2, // continue
+            (false, true) => 3,  // end
+        };
+        let mut packet = [0; 8];
+        packet[0] = 0x30;
+        packet[1] = status << 4 | bytes.len() as u8;
+        packet[2..2 + bytes.len()].copy_from_slice(bytes);
+        words[index * 2] = u32::from_be_bytes(packet[..4].try_into().unwrap());
+        words[index * 2 + 1] = u32::from_be_bytes(packet[4..].try_into().unwrap());
+    }
+    Ok((words, count * 2))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f1055_sysex_encodes_complete_and_segmented_messages() {
+        let (words, count) = sysex_words(&[0xf0, 0, 0, 0x66, 0x14, 0, 0xf7]).unwrap();
+        assert_eq!(&words[..count], &[0x3005_0000, 0x6614_0000]);
+        let (words, count) = sysex_words(&[0xf0, 1, 2, 3, 4, 5, 6, 7, 0xf7]).unwrap();
+        assert_eq!(&words[..count], &[0x3016_0102, 0x0304_0506, 0x3031_0700, 0]);
+        assert!(sysex_words(&[0xf0, 0xff, 0xf7]).is_err());
+        assert!(sysex_words(&[0xf0, 1]).is_err());
+    }
 
     #[test]
     fn coremidi_variable_packet_layout_preserves_events() {

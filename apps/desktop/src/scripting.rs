@@ -275,6 +275,7 @@ impl Pending {
         let (sender, result) = mpsc::channel();
         let wake = ctx.clone();
         let source_diagnostics = matches!(purpose, Purpose::Run | Purpose::Inspect);
+        let direct_run = matches!(purpose, Purpose::Run);
         std::thread::Builder::new()
             .name("ndms-script-control".into())
             .spawn(move || {
@@ -287,7 +288,14 @@ impl Pending {
                     })
                     .and_then(|run| match inputs.live {
                         Some(publication) => {
-                            let snapshot = publication.snapshot().map_err(|_| {
+                            let snapshot = if direct_run {
+                                publication.snapshot_with_plugin_project_edits(
+                                    ndms_scripts::MAX_SHARED_LIVE_SNAPSHOT_BYTES,
+                                )
+                            } else {
+                                publication.snapshot()
+                            }
+                            .map_err(|_| {
                                 ScriptError::Input("live engine data is no longer shared")
                             })?;
                             let output = publication.editable_midi_output();
@@ -957,7 +965,7 @@ impl ScriptPanel {
             if ui
                 .add_enabled(!busy, theme::quiet_button("Import .notatool…"))
                 .clicked()
-                && let Some(path) = rfd::FileDialog::new()
+                && let Some(path) = crate::chooser::FileDialog::new()
                     .set_title("Import a Nota tool")
                     .add_filter("Nota tool", &["notatool"])
                     .pick_file()

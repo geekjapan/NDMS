@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Approved, read-only snapshots for a single local script invocation.
+// Approved snapshots for a single local script invocation.
 
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, Weak};
@@ -35,6 +35,7 @@ pub struct LiveReadPublication {
     fonts: Option<Arc<[String]>>,
     presets: Option<Arc<crate::presets::UserPresets>>,
     plugins: Option<Arc<crate::plugin_tools::PluginPublication>>,
+    plugin_project_edit_granted: bool,
     downloads: Option<(Arc<crate::DownloadCatalog>, Toolsets)>,
     models: Option<Value>,
 }
@@ -124,6 +125,7 @@ impl LiveReadPublication {
             fonts,
             presets,
             plugins,
+            plugin_project_edit_granted: host.script_plugin_edits == Some(stamp.generation),
             downloads,
             models,
             meters,
@@ -150,6 +152,19 @@ impl LiveReadPublication {
     }
 
     pub fn snapshot(&self) -> Result<String, String> {
+        self.encode(false)
+    }
+
+    /// Include only owner-approved project inserts and replacements for a direct local run.
+    pub fn snapshot_with_plugin_project_edits(&self, max_bytes: usize) -> Result<String, String> {
+        let snapshot = self.encode(true)?;
+        if snapshot.len() > max_bytes {
+            return self.encode(false);
+        }
+        Ok(snapshot)
+    }
+
+    fn encode(&self, include_plugin_edits: bool) -> Result<String, String> {
         if !self.is_current() {
             return Err("Live engine data is no longer shared".into());
         }
@@ -159,6 +174,10 @@ impl LiveReadPublication {
             fonts: self.fonts.as_deref().map(|names| json!(names)),
             presets: self.presets.as_ref().map(|p| p.listing()),
             plugins: self.plugins.as_ref().map(|p| p.listing()),
+            plugin_project_edits: (include_plugin_edits
+                && self.plugin_project_edit_granted
+                && self.plugins.is_some())
+            .then_some(true),
             downloads: self
                 .downloads
                 .as_ref()
@@ -193,6 +212,8 @@ pub struct LiveReadSnapshot {
     fonts: Option<Value>,
     presets: Option<Value>,
     plugins: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plugin_project_edits: Option<bool>,
     models: Option<Value>,
     downloads: Option<crate::host_request::ScriptDownloads>,
 }
@@ -416,6 +437,180 @@ mod tests {
         server.set_controller_grants(share);
         assert!(regranted.snapshot().is_err());
         assert!(capture(&server).is_none());
+    }
+
+    #[test]
+    fn local_script_plugin_project_edits_follow_the_catalog_lease() {
+        use crate::{ApprovedPlugin, PluginPermissions, plugin_tools::PluginPublication};
+        use ndms_session::PluginId;
+
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let generation = session.stamp().generation;
+        let owner = Arc::new(Mutex::new(LocalCatalogs::default()));
+        let id = PluginId::Vst2(11);
+        let plugin = ApprovedPlugin::new(id, "Fixture Effect".into(), false, 1).unwrap();
+        let instrument =
+            ApprovedPlugin::new(PluginId::Vst3([1; 16]), "Fixture Keys".into(), true, 1).unwrap();
+        let operations = [
+            "add_plugin_effect",
+            "add_plugin_instrument",
+            "set_track_instrument_plugin",
+        ];
+        let publish = |generation, index, edit_project| {
+            let mut state = owner.lock().unwrap();
+            state.host.catalog_changed();
+            state.host.plugins = Some(Arc::new(PluginPublication::new(
+                generation,
+                vec![plugin.clone(), instrument.clone()],
+                PluginPermissions {
+                    edit_project,
+                    ..Default::default()
+                },
+                index,
+            )));
+        };
+        let capture = |tools| LiveReadPublication::capture(&owner, &session, tools, None);
+        let direct = |view: &LiveReadPublication| {
+            view.snapshot_with_plugin_project_edits(usize::MAX)
+                .and_then(|raw| {
+                    serde_json::from_str::<Value>(&raw).map_err(|error| error.to_string())
+                })
+        };
+
+        publish(generation, 31, true);
+        assert!(capture(Toolsets::default()).is_none());
+        owner
+            .lock()
+            .unwrap()
+            .host
+            .set_script_plugin_edits(Some(generation));
+        owner
+            .lock()
+            .unwrap()
+            .host
+            .set_script_catalogs(Some(generation));
+        assert!(capture(Toolsets::parse("scripting").unwrap()).is_none());
+        let catalog_reads = capture(Toolsets::default()).unwrap();
+        assert!(
+            operations
+                .iter()
+                .all(|name| owner.lock().unwrap().host.enabled(name))
+        );
+        let read_only = direct(&catalog_reads).unwrap();
+        assert_eq!(read_only["plugins"][0]["index"], 31);
+        assert!(read_only.get("plugin_project_edits").is_none());
+
+        owner
+            .lock()
+            .unwrap()
+            .host
+            .set_script_plugin_edits(Some(generation + 1));
+        assert!(
+            direct(&catalog_reads)
+                .unwrap()
+                .get("plugin_project_edits")
+                .is_none()
+        );
+        owner
+            .lock()
+            .unwrap()
+            .host
+            .set_script_plugin_edits(Some(generation));
+        assert!(direct(&catalog_reads).is_err());
+
+        publish(generation + 1, 32, true);
+        assert!(capture(Toolsets::default()).is_none());
+        publish(generation, 33, false);
+        let local_edits = capture(Toolsets::default()).unwrap();
+        let read_only_catalog = {
+            let state = owner.lock().unwrap();
+            assert!(state.host.enabled("list_plugins"));
+            assert!(operations.iter().all(|name| !state.host.enabled(name)));
+            Arc::clone(state.host.plugins.as_ref().unwrap())
+        };
+        assert_eq!(direct(&local_edits).unwrap()["plugin_project_edits"], true);
+
+        publish(generation, 34, false);
+        assert!(direct(&local_edits).is_err());
+        let granted = capture(Toolsets::default()).unwrap();
+        let raw_read_only = granted.snapshot().unwrap();
+        let read_only: Value = serde_json::from_str(&raw_read_only).unwrap();
+        assert!(read_only.get("plugin_project_edits").is_none());
+        let editable = direct(&granted).unwrap();
+        assert_eq!(editable["plugins"], read_only["plugins"]);
+        assert_eq!(editable["plugins"][0]["index"], 34);
+        assert_eq!(editable["plugin_project_edits"], true);
+        assert_eq!(
+            granted
+                .snapshot_with_plugin_project_edits(raw_read_only.len())
+                .unwrap(),
+            raw_read_only
+        );
+
+        owner.lock().unwrap().host.set_script_plugin_edits(None);
+        assert!(!granted.is_current());
+        assert!(direct(&granted).is_err());
+        let after_revoke = capture(Toolsets::default()).unwrap();
+        assert_eq!(direct(&after_revoke).unwrap(), read_only);
+
+        owner
+            .lock()
+            .unwrap()
+            .host
+            .set_script_plugin_edits(Some(generation));
+        let regranted = capture(Toolsets::default()).unwrap();
+        assert_eq!(direct(&regranted).unwrap()["plugin_project_edits"], true);
+        owner.lock().unwrap().host.set_script_catalogs(None);
+        owner
+            .lock()
+            .unwrap()
+            .host
+            .set_script_catalogs(Some(generation));
+        assert!(direct(&regranted).is_err());
+        let restored_reads = capture(Toolsets::default()).unwrap();
+        assert_eq!(direct(&restored_reads).unwrap(), read_only);
+
+        {
+            let mut state = owner.lock().unwrap();
+            state.host.catalog_changed();
+            state.host.set_script_plugin_edits(Some(generation));
+            state.host.plugins = Some(Arc::new(PluginPublication::new(
+                generation,
+                (0..2500u128)
+                    .map(|id| {
+                        ApprovedPlugin::new(
+                            PluginId::Vst3(id.to_le_bytes()),
+                            "K".repeat(128),
+                            true,
+                            1,
+                        )
+                        .unwrap()
+                    })
+                    .collect(),
+                PluginPermissions::default(),
+                40,
+            )));
+        }
+        let large = capture(Toolsets::default()).unwrap();
+        let read_bytes = large.snapshot().unwrap();
+        let edit_bytes = large
+            .snapshot_with_plugin_project_edits(read_bytes.len() + 64)
+            .unwrap();
+        let edit: Value = serde_json::from_str(&edit_bytes).unwrap();
+        assert_eq!(edit["plugin_project_edits"], true);
+        assert_eq!(edit["plugins"].as_array().unwrap().len(), 2500);
+
+        let stamp = session.stamp();
+        for operation in operations {
+            let args = json!({"catalogIndex":if operation == "add_plugin_effect" {33} else {34},"trackId":1});
+            assert_eq!(
+                read_only_catalog
+                    .run(operation, &args, &mut session)
+                    .unwrap_err(),
+                "The owner has not shared this plug-in operation"
+            );
+        }
+        assert_eq!(session.stamp(), stamp);
     }
 
     #[test]

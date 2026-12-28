@@ -120,7 +120,7 @@ impl AxisState {
             deliberate,
             change: ValueChange {
                 normalized: f64::from(value) / 127.0,
-                source: PadControl::Axis(axis as u8).launch_source(),
+                source: Some(PadControl::Axis(axis as u8).launch_source()),
                 edges: Some((pressed(before), pressed(value))),
                 write_continuous: true,
             },
@@ -444,7 +444,7 @@ impl Routing<'_> {
                 self.surface,
                 ValueChange {
                     normalized: if pressed { 1.0 } else { 0.0 },
-                    source: hold.control.launch_source(),
+                    source: Some(hold.control.launch_source()),
                     edges: physical_edge.then_some((!pressed, pressed)),
                     write_continuous: true,
                 },

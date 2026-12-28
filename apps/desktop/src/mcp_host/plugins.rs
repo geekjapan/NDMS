@@ -22,7 +22,7 @@ impl Grants {
         ui.add_enabled_ui(self.share_catalog, |ui| {
             ui.checkbox(
                 &mut self.permissions.edit_project,
-                "Allow catalog plug-in inserts and replacement",
+                "Let MCP clients insert and replace catalog plug-ins",
             );
             ui.checkbox(
                 &mut self.permissions.saved_state,
@@ -33,6 +33,10 @@ impl Grants {
                 "Review native plug-in editor requests",
             );
         });
+    }
+
+    pub(super) fn catalog_shared(&self) -> bool {
+        self.share_catalog
     }
 
     pub(super) fn sync(&self, server: &mut McpServer, editor: &DeviceEditor, stamp: Stamp) {

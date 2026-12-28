@@ -13,8 +13,11 @@
 use std::{fs, io::Write, path::Path};
 
 use ndms_project::{PreparedAudio, ProjectDocument, StreamedAudio};
-use ndms_scripts::{Cancellation, Fingerprint, ScriptHost};
-use ndms_session::{PreparedSampleTarget, ProjectSession, SampleInstrumentKind};
+use ndms_scripts::{Cancellation, Fingerprint, ScriptError, ScriptHost};
+use ndms_session::{
+    BuiltinDeviceEdit, Command, DeviceKind, PreparedSampleTarget, ProjectSession,
+    SampleInstrumentKind, SessionError,
+};
 use serde_json::{Value, json};
 
 fn host() -> ScriptHost {
@@ -29,6 +32,10 @@ fn document(tracks: Value) -> ProjectDocument {
 }
 
 fn audio(channels: u16, rate: u32, frames: usize) -> PreparedAudio {
+    pcm_audio(channels, rate, frames, &[])
+}
+
+fn pcm_audio(channels: u16, rate: u32, frames: usize, first_frame: &[i16]) -> PreparedAudio {
     let bytes = (frames as u32) * u32::from(channels) * 2;
     let mut wav = tempfile::tempfile().unwrap();
     wav.write_all(b"RIFF").unwrap();
@@ -44,7 +51,11 @@ fn audio(channels: u16, rate: u32, frames: usize) -> PreparedAudio {
     wav.write_all(&16_u16.to_le_bytes()).unwrap();
     wav.write_all(b"data").unwrap();
     wav.write_all(&bytes.to_le_bytes()).unwrap();
-    wav.write_all(&vec![0; bytes as usize]).unwrap();
+    for sample in first_frame {
+        wav.write_all(&sample.to_le_bytes()).unwrap();
+    }
+    wav.write_all(&vec![0; bytes as usize - first_frame.len() * 2])
+        .unwrap();
     StreamedAudio::stage_wav(wav).unwrap().decode().unwrap()
 }
 
@@ -291,7 +302,7 @@ fn local_script_searches_and_reads_prepared_sample_receipts() {
                 required:nota.describe('get_sample_info').required,
                 loads:['add_sampler_track','load_sampler_sample','add_grain_track',
                     'load_grain_sample','add_session_audio_file','load_chain_sample',
-                    'load_rhythm_voice_sample'].map(name => typeof nota[name]),
+                    'load_rhythm_voice_sample','load_device_file'].map(name => typeof nota[name]),
             };
         }});
         "#,
@@ -327,7 +338,7 @@ fn local_script_searches_and_reads_prepared_sample_receipts() {
     );
     assert_eq!(result["listed"], json!(["read", "read"]));
     assert_eq!(result["required"], json!(["path"]));
-    assert_eq!(result["loads"], json!(vec!["undefined"; 7]));
+    assert_eq!(result["loads"], json!(vec!["undefined"; 8]));
 }
 
 #[test]
@@ -962,5 +973,305 @@ fn session_audio_import_preserves_the_sample_grant_and_slot_edit_boundary() {
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &original);
     assert_eq!(session.document().sample_files().count(), 0);
+    assert!(!session.can_undo());
+}
+
+fn chamber_import(
+    host: &ScriptHost,
+    session: &ProjectSession,
+    source: &str,
+    current: impl Fn() -> bool + Send + 'static,
+) -> ndms_scripts::ScriptRun {
+    host.approve(Fingerprint::of(source).unwrap());
+    host.prepare(session, source, json!({}))
+        .unwrap()
+        .with_shared_samples(shared_catalog(), current)
+        .unwrap()
+        .with_sample_import("ndms-sample:a1".into(), None, || {
+            Ok(pcm_audio(2, 48_000, 96, &[16_384, 8_192]))
+        })
+        .unwrap()
+}
+
+#[test]
+fn chamber_impulse_response_uses_staged_device_order_and_one_undo() {
+    let host = host();
+    let cancel = Cancellation::default();
+    let mut session = ProjectSession::new(document(json!([{
+        "type":0,"devices":[{"builtinKind":20,"params":[0.5],"bypassed":true}]
+    }])));
+    let original = session.document().manifest().clone();
+    let before = session.stamp();
+    let source = r#"
+        tool({can:'change',run() {
+            const trackId = nota.get_overview().tracks[0].id;
+            const {path} = nota.search_samples({}).samples[0];
+            const added = nota.add_device({trackId,kind:20});
+            nota.move_device({trackId,fromIndex:added,toIndex:0});
+            const mode = index => nota.get_device_state({
+                device:{track:trackId,chain:'audio',index},raw:true
+            }).parameters[6].value;
+            const before = mode(0);
+            const loaded = nota.load_device_file({trackId,deviceIndex:0,path});
+            const rows = nota.list().filter(row => row.name === 'load_device_file');
+            const schema = nota.describe('load_device_file');
+            return {before, loaded, modes:[mode(0),mode(1)],
+                safety:rows.map(row => row.safety), required:schema.required,
+                types:Object.values(schema.properties).map(field => field.type),
+                additional:schema.additionalProperties};
+        }});
+    "#;
+    let staged = host
+        .execute(chamber_import(&host, &session, source, || true), &cancel)
+        .unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    assert_eq!(session.document().staged_plugin_states().count(), 0);
+    let committed = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(
+        committed.result,
+        json!({
+            "before":0, "loaded":true, "modes":[1,0], "safety":["change"],
+            "required":["trackId","deviceIndex","path"], "types":["integer","string","integer"],
+            "additional":false
+        })
+    );
+    assert_eq!(committed.stamp.revision, before.revision + 1);
+    assert_eq!(session.document().staged_plugin_states().count(), 1);
+    assert_eq!(session.document().sample_files().count(), 0);
+    let devices = &session.document().manifest()["tracks"][0]["devices"];
+    assert_eq!(devices[1], original["tracks"][0]["devices"][0]);
+    assert_eq!(devices[0]["params"][6], 1.0);
+    let state = devices[0]["state"].as_str().unwrap();
+    let bytes = fs::read(session.document().resolve_bundle_file(state).unwrap()).unwrap();
+    assert_eq!(
+        &bytes[..24],
+        b"CHMB\x01\x00\x00\x00\x01\x00\x00\x00\x08\x00\x00\x00Sample 1"
+    );
+    assert_eq!(u32::from_le_bytes(bytes[28..32].try_into().unwrap()), 2);
+    assert_eq!(u32::from_le_bytes(bytes[32..36].try_into().unwrap()), 96);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    assert_eq!(session.document().staged_plugin_states().count(), 0);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn chamber_impulse_response_rejects_invalid_or_unapproved_calls_atomically() {
+    let host = host();
+    let cancel = Cancellation::default();
+    let mut session = ProjectSession::new(document(json!([{
+        "type":0,"devices":[{"builtinKind":20},{"builtinKind":4},{"builtinKind":20,"pluginId":"synthetic"}]
+    }])));
+    let source = r#"tool({can:'change',run() {
+        let described = true;
+        try { nota.describe('load_device_file'); } catch { described = false; }
+        return [typeof nota.load_device_file, nota.list().some(row => row.name === 'load_device_file'), described];
+    }});"#;
+    host.approve(Fingerprint::of(source).unwrap());
+    let run = host
+        .prepare(&session, source, json!({}))
+        .unwrap()
+        .with_shared_samples(shared_catalog(), || true)
+        .unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    assert_eq!(
+        host.commit(&mut session, staged, &cancel).unwrap().result,
+        json!(["undefined", false, false])
+    );
+    let stamp = session.stamp();
+    for args in [
+        "{trackId,deviceIndex:0,path:'/synthetic-private.wav'}",
+        "{trackId,deviceIndex:0,path:'ndms-sample:../bad'}",
+        "{trackId,deviceIndex:0,path:'ndms-sample:retired'}",
+        "{trackId,deviceIndex:1,path}",
+        "{trackId,deviceIndex:2,path}",
+        "{trackId,deviceIndex:4,path}",
+        "{trackId,deviceIndex:-1,path}",
+        "{trackId,deviceIndex:0.5,path}",
+        "{trackId,path}",
+        "{deviceIndex:0,path}",
+        "{trackId,deviceIndex:0}",
+        "{trackId,deviceIndex:0,path,rootNote:60}",
+    ] {
+        let source = format!(
+            "tool({{can:'change',run(){{const trackId=nota.get_overview().tracks[0].id;\
+                const path='ndms-sample:a1'; nota.add_device({{trackId,kind:20}});\
+                try{{nota.load_device_file({args})}}catch{{}}}}}});"
+        );
+        let run = chamber_import(&host, &session, &source, || true);
+        assert!(host.execute(run, &cancel).is_err(), "{args}");
+        assert_eq!(session.stamp(), stamp);
+    }
+    assert!(!session.can_undo());
+    assert_eq!(session.document().staged_plugin_states().count(), 0);
+}
+
+#[test]
+fn chamber_impulse_response_rejects_revoked_publication_and_replaced_device() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let host = host();
+    let cancel = Cancellation::default();
+    let mut session = ProjectSession::new(document(json!([{
+        "type":0,"devices":[{"builtinKind":20}]
+    }])));
+    let source = r#"tool({can:'change',run() {
+        const trackId = nota.get_overview().tracks[0].id;
+        return nota.load_device_file({trackId,deviceIndex:0,path:'ndms-sample:a1'});
+    }});"#;
+    let current = Arc::new(AtomicBool::new(true));
+    let lease = current.clone();
+    let run = chamber_import(&host, &session, source, move || {
+        lease.load(Ordering::Acquire)
+    });
+    let staged = host.execute(run, &cancel).unwrap();
+    current.store(false, Ordering::Release);
+    let stamp = session.stamp();
+    assert!(matches!(
+        host.commit(&mut session, staged, &cancel),
+        Err(ScriptError::Input(
+            "sample catalog is no longer shared with this script"
+        ))
+    ));
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
+    assert_eq!(session.document().staged_plugin_states().count(), 0);
+
+    let staged = host
+        .execute(chamber_import(&host, &session, source, || true), &cancel)
+        .unwrap();
+    let track = session.track_id(0).unwrap();
+    let old_device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let replaced = session
+        .apply(
+            stamp,
+            &[
+                Command::RemoveDevice { device: old_device },
+                Command::EditBuiltinDevice {
+                    track,
+                    action: BuiltinDeviceEdit::Append {
+                        chain: DeviceKind::Audio,
+                        kind: 20,
+                    },
+                },
+            ],
+        )
+        .unwrap();
+    let new_device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    assert_ne!(old_device, new_device);
+    assert!(matches!(
+        host.commit(&mut session, staged, &cancel),
+        Err(ScriptError::Session(SessionError::Stale { .. }))
+    ));
+    assert_eq!(session.stamp(), replaced);
+    assert_eq!(session.document().staged_plugin_states().count(), 0);
+    assert!(session.document().manifest()["tracks"][0]["devices"][0]["state"].is_null());
+}
+
+#[test]
+fn chamber_load_and_remove_in_a_confirmed_run_leaves_no_ir() {
+    let host = host();
+    let cancel = Cancellation::default();
+    let mut session = ProjectSession::new(document(json!([{
+        "type":0,"devices":[{"builtinKind":20},{"builtinKind":4}]
+    }])));
+    let original = session.document().manifest().clone();
+    let source = r#"tool({can:'destroy',run() {
+        const trackId = nota.get_overview().tracks[0].id;
+        nota.load_device_file({trackId,deviceIndex:0,path:'ndms-sample:a1'});
+        nota.remove_device({trackId,deviceIndex:0});
+    }});"#;
+    let staged = host
+        .execute(chamber_import(&host, &session, source, || true), &cancel)
+        .unwrap();
+    assert_eq!(staged.destructive_operations(), ["remove_device"]);
+    host.commit_with_destroy_confirmation(&mut session, staged, &cancel)
+        .unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["devices"],
+        json!([{"builtinKind":4}])
+    );
+    assert_eq!(session.document().staged_plugin_states().count(), 0);
+
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    assert_eq!(session.document().staged_plugin_states().count(), 0);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn master_chamber_load_replaces_the_ir_and_undo_restores_each_revision() {
+    let host = host();
+    let cancel = Cancellation::default();
+    let document = document(json!([{"type":0, "devices":[{"builtinKind":20}]}]));
+    let mut manifest = document.manifest().clone();
+    manifest["master"] = json!({"devices":[
+        {"builtinKind":4},
+        {"builtinKind":20,"params":[0.5],"bypassed":true}
+    ]});
+    let mut session = ProjectSession::new(document.with_manifest(manifest.clone()).unwrap());
+    let source = r#"tool({can:'change',run() {
+        const trackId = 0;
+        const {index:deviceIndex} = nota.list_devices({trackId}).find(row => row.builtinKind === 20);
+        return nota.load_device_file({trackId,deviceIndex,path:'ndms-sample:a1'});
+    }});"#;
+    host.approve(Fingerprint::of(source).unwrap());
+    let stage = |session: &ProjectSession, frames| {
+        let run = host
+            .prepare(session, source, json!({}))
+            .unwrap()
+            .with_shared_samples(shared_catalog(), || true)
+            .unwrap()
+            .with_sample_import("ndms-sample:a1".into(), None, move || {
+                Ok(pcm_audio(1, 48_000, frames, &[16_384]))
+            })
+            .unwrap();
+        host.execute(run, &cancel).unwrap()
+    };
+
+    let before = session.stamp();
+    let first = stage(&session, 96);
+    assert_eq!(session.document().manifest(), &manifest);
+    let first = host.commit(&mut session, first, &cancel).unwrap();
+    assert_eq!(first.result, json!(true));
+    assert_eq!(first.stamp.revision, before.revision + 1);
+    let loaded = session.document().manifest().clone();
+    let chamber = &loaded["master"]["devices"][1];
+    assert_eq!(chamber["params"][0], 0.5);
+    assert_eq!(chamber["params"][6], 1.0);
+    assert_eq!(chamber["bypassed"], true);
+    assert_eq!(
+        loaded["master"]["devices"][0],
+        manifest["master"]["devices"][0]
+    );
+    assert_eq!(loaded["tracks"], manifest["tracks"]);
+    let first_state = chamber["state"].as_str().unwrap();
+    assert!(session.document().resolve_bundle_file(first_state).is_ok());
+    assert_eq!(session.document().staged_plugin_states().count(), 1);
+
+    let second = stage(&session, 128);
+    let second = host.commit(&mut session, second, &cancel).unwrap();
+    assert_eq!(second.result, json!(true));
+    assert_eq!(second.stamp.revision, first.stamp.revision + 1);
+    let state = session.document().manifest()["master"]["devices"][1]["state"]
+        .as_str()
+        .unwrap();
+    assert_ne!(state, first_state);
+    let bytes = fs::read(session.document().resolve_bundle_file(state).unwrap()).unwrap();
+    assert_eq!(&bytes[..4], b"CHMB");
+    assert_eq!(u32::from_le_bytes(bytes[32..36].try_into().unwrap()), 128);
+    assert!(session.document().resolve_bundle_file(first_state).is_err());
+    assert_eq!(session.document().staged_plugin_states().count(), 1);
+    assert_eq!(session.document().sample_files().count(), 0);
+
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &loaded);
+    assert!(session.document().resolve_bundle_file(first_state).is_ok());
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &manifest);
+    assert_eq!(session.document().staged_plugin_states().count(), 0);
     assert!(!session.can_undo());
 }

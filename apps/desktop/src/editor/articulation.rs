@@ -335,7 +335,7 @@ impl Panel {
             if ui
                 .add_enabled(error.is_none(), egui::Button::new("Export .notamap…"))
                 .clicked()
-                && let Some(path) = rfd::FileDialog::new()
+                && let Some(path) = crate::chooser::FileDialog::new()
                     .set_file_name("articulation.notamap")
                     .add_filter("Nota articulation map", &["notamap"])
                     .save_file()
@@ -395,7 +395,7 @@ impl Panel {
     }
 
     fn pick_file(&mut self, stamp: Stamp, track: Option<TrackId>) {
-        if let Some(path) = rfd::FileDialog::new()
+        if let Some(path) = crate::chooser::FileDialog::new()
             .add_filter("Articulation maps", PICKER_EXTENSIONS)
             .add_filter("All files", &["*"])
             .pick_file()

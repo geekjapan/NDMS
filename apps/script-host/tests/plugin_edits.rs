@@ -1,0 +1,344 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+#![cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )
+))]
+
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use ndms_project::ProjectDocument;
+use ndms_scripts::{Cancellation, Fingerprint, ScriptError, ScriptHost, StagedRun};
+use ndms_session::{Command, DeviceKind, PluginId, ProjectSession, RackEdit};
+use serde_json::json;
+
+const EFFECT: PluginId = PluginId::Vst2(0x1234);
+const INITIAL: PluginId = PluginId::Vst3([0x33; 16]);
+const REPLACEMENT: PluginId = PluginId::Vst3([0x45; 16]);
+
+fn fixture() -> (ScriptHost, ProjectSession) {
+    let host = ScriptHost::new(Path::new(env!("CARGO_BIN_EXE_ndms-script-host"))).unwrap();
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{
+        "type":1,"name":"Original","instrument":{"kind":12},
+        "devices":[{"builtinKind":4,"bypassed":false}],"volume":0.75,
+        "midiEffects":[{"kind":4}],
+        "midiClips":[{"start":0.0,"length":1.0,"notes":[]}],
+        "automation":[
+            {"target":3,"deviceIndex":-1,"pluginParamId":"retired","points":[]},
+            {"target":0,"points":[]},
+            {"target":1,"points":[]},
+            {"target":2,"deviceIndex":-1,"paramIndex":2,"points":[]},
+            {"target":2,"deviceIndex":0,"paramIndex":0,"points":[]},
+            {"target":4,"deviceIndex":0,"paramIndex":0,"points":[]},
+            {"target":2,"deviceIndex":-1,"paramIndex":0,"chain":0,"slot":0,"points":[]},
+        ],
+    }]);
+    let session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    (host, session)
+}
+
+fn snapshot(editable: bool) -> String {
+    let mut snapshot = json!({"plugins":[
+        {"index":70,"id":EFFECT,"description":"Fixture Effect | VST2 | fx | ? | "},
+        {"index":71,"id":INITIAL,"description":"Fixture Keys | VST3 | inst | ? | "},
+        {"index":72,"id":REPLACEMENT,"description":"Fixture Synth | VST3 | inst | ? | "},
+    ]});
+    if editable {
+        snapshot["plugin_project_edits"] = json!(true);
+    }
+    snapshot.to_string()
+}
+
+fn stage(
+    host: &ScriptHost,
+    session: &ProjectSession,
+    source: &str,
+    live: Option<String>,
+    current: Arc<AtomicBool>,
+    cancel: &Cancellation,
+) -> Result<StagedRun, ScriptError> {
+    host.approve(Fingerprint::of(source).unwrap());
+    let track = session.track_id(0).unwrap();
+    let mut run = host.prepare(session, source, json!({"trackId":track}))?;
+    if let Some(live) = live {
+        run = run.with_shared_live(live, move |_| current.load(Ordering::Acquire))?;
+    }
+    host.execute(run, cancel)
+}
+
+const EDIT: &str = r#"
+tool({can:"change",run({trackId}) {
+  const names = ["add_plugin_effect","add_plugin_instrument","set_track_instrument_plugin"];
+  const definitions = names.map(name => [
+    nota.list().find(tool => tool.name === name).safety,
+    Object.keys(nota.describe(name).properties).sort()
+  ]);
+  const [fx, keys, synth] = nota.list_plugins();
+  const effectIndex = nota.add_plugin_effect({trackId,catalogIndex:nota.find_plugin({identifier:fx.id})});
+  const newId = nota.add_plugin_instrument({catalogIndex:keys.index});
+  const newVolume = nota.add_automation_lane({trackId:newId,target:"volume"});
+  const replaced = nota.set_track_instrument_plugin({trackId:newId,catalogIndex:synth.index});
+  nota.set_automation_points({trackId:newId,laneIndex:newVolume,points:[{beat:0,value:0.8,curve:0}]});
+  const existingReplaced = nota.set_track_instrument_plugin({trackId,catalogIndex:keys.index});
+  const oldLanes = nota.list_automation({trackId}).map(lane=>[lane.index,lane.target]);
+  const newLanes = nota.list_automation({trackId:newId}).map(lane=>[lane.index,lane.target]);
+  const [oldTrack,newTrack] = nota.get_overview().tracks;
+  return {
+    definitions,effectIndex,newId,replaced,existingReplaced,oldLanes,newLanes,
+    current:[oldTrack.instrumentKind,oldTrack.instrumentOff,newTrack.instrumentKind,newTrack.instrumentOff],
+    effects:nota.list_devices({trackId}).slice(1),
+    failedAdd:nota.add_plugin_instrument({catalogIndex:69}),
+    failedEffect:nota.add_plugin_effect({trackId,catalogIndex:keys.index}),
+  };
+}});
+"#;
+
+#[test]
+fn approved_plugin_edits_project_immediately_and_commit_as_one_undo() {
+    let (host, mut session) = fixture();
+    let cancel = Cancellation::default();
+    let before = session.document().manifest().clone();
+    let stamp = session.stamp();
+    let old_track = session.track_id(0);
+    let staged = stage(
+        &host,
+        &session,
+        EDIT,
+        Some(snapshot(true)),
+        Arc::new(AtomicBool::new(true)),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &before);
+    let result = host.commit(&mut session, staged, &cancel).unwrap();
+    let new_id = session.track_id(1).unwrap();
+    assert_eq!(
+        result.result,
+        json!({
+            "definitions":[["change",["catalogIndex","trackId"]],["change",["catalogIndex"]],
+                ["change",["catalogIndex","trackId"]]],
+            "effectIndex":1,"newId":new_id,"replaced":null,"existingReplaced":null,
+            "current":[-1,true,-1,true],
+            "oldLanes":[[0,"volume"],[1,"pan"],[3,"device_param"],[4,"midi_param"]],
+            "newLanes":[[0,"volume"]],
+            "effects":[{"index":1,"name":"Fixture Effect","builtinKind":-1,"bypassed":true}],
+            "failedAdd":0,"failedEffect":-1,
+        })
+    );
+    assert_eq!(session.track_id(0), old_track);
+    let tracks = &session.document().manifest()["tracks"];
+    assert_eq!(tracks[0]["midiClips"], before["tracks"][0]["midiClips"]);
+    assert_eq!(tracks[0]["volume"], 0.75);
+    assert_eq!(tracks[0]["devices"][0], before["tracks"][0]["devices"][0]);
+    assert_eq!(tracks[0]["devices"][1]["pluginId"], json!(EFFECT));
+    assert_eq!(tracks[0]["devices"][1]["bypassed"], true);
+    assert_eq!(tracks[0]["instrument"]["pluginId"], json!(INITIAL));
+    assert_eq!(tracks[1]["instrument"]["pluginId"], json!(REPLACEMENT));
+    assert_eq!(tracks[1]["instrument"]["bypassed"], true);
+    assert_eq!(
+        tracks[0]["automation"].as_array().unwrap().as_slice(),
+        &before["tracks"][0]["automation"].as_array().unwrap()[1..6],
+    );
+    assert_eq!(tracks[1]["automation"][0]["target"], 0);
+    assert_eq!(tracks[1]["automation"][0]["points"][0]["value"], 0.8);
+    session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn hosted_replacement_frees_rack_child_sidechains_for_following_edits() {
+    let (host, session) = fixture();
+    let mut manifest = session.document().manifest().clone();
+    manifest["tracks"] = json!([
+        {"type":1,"name":"Rack","instrument":{"kind":3}},
+        {"type":0,"name":"Compressor","devices":[{"builtinKind":1}]}
+    ]);
+    let mut session = ProjectSession::new(session.document().with_manifest(manifest).unwrap());
+    let rack = session.track_id(0).unwrap();
+    let compressor = session.track_id(1).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[
+                RackEdit::AddChain {
+                    instrument_kind: Some(6),
+                },
+                RackEdit::AddChild {
+                    chain: 0,
+                    kind: DeviceKind::Audio,
+                    builtin_kind: 1,
+                },
+                RackEdit::SetSidechain {
+                    chain: 0,
+                    slot: 0,
+                    source: Some(compressor),
+                    part: None,
+                    tap_pre: None,
+                },
+            ]
+            .map(|edit| Command::EditTrackRack { track: rack, edit }),
+        )
+        .unwrap();
+    let before = session.document().manifest().clone();
+    let cancel = Cancellation::default();
+    let source = r#"
+        tool({can:"change",run({trackId}) {
+            const device = {trackId:nota.get_overview().tracks[1].id, deviceIndex:0};
+            const before = nota.list_sidechain_sources().routesFree;
+            nota.set_track_instrument_plugin({trackId,catalogIndex:72});
+            const afterReplacement = nota.list_sidechain_sources().routesFree;
+            nota.set_device_sidechain({...device,sourceTrackId:trackId});
+            return [before,afterReplacement,nota.list_sidechain_sources().routesFree,
+                nota.get_device_sidechain(device).sourceName];
+        }});
+    "#;
+    let staged = stage(
+        &host,
+        &session,
+        source,
+        Some(snapshot(true)),
+        Arc::new(AtomicBool::new(true)),
+        &cancel,
+    )
+    .unwrap();
+    let result = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(result.result, json!([15, 16, 15, "Rack"]));
+    let tracks = &session.document().manifest()["tracks"];
+    assert_eq!(tracks[0]["nestedSidechains"], json!([]));
+    assert_eq!(tracks[1]["devices"][0]["sidechainSource"], 0);
+    assert_eq!(session.sidechain_routes(), [(0, -1)].into());
+    session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+}
+
+#[test]
+fn hosted_replacement_rejects_existing_part_listeners_during_script_execution() {
+    let (host, session) = fixture();
+    let source = r#"
+        tool({can:"change",run({trackId}) {
+            nota.set_tempo({bpm:144});
+            try { nota.set_track_instrument_plugin({trackId,catalogIndex:72}); } catch {}
+        }});
+    "#;
+    let cancel = Cancellation::default();
+    for (listener, reason) in [
+        (
+            json!({"type":1,"instrument":{"kind":11,"sidechainSource":0,"sidechainPart":0}}),
+            "instrument is a Flux sidechain part source",
+        ),
+        (
+            json!({"type":0,"devices":[{"builtinKind":1,"sidechainSource":0,"sidechainPart":0}]}),
+            "instrument is an effect sidechain part source",
+        ),
+    ] {
+        let mut manifest = session.document().manifest().clone();
+        manifest["tracks"].as_array_mut().unwrap().push(listener);
+        let session = ProjectSession::new(session.document().with_manifest(manifest).unwrap());
+        let before = session.document().manifest().clone();
+        let stamp = session.stamp();
+        let result = stage(
+            &host,
+            &session,
+            source,
+            Some(snapshot(true)),
+            Arc::new(AtomicBool::new(true)),
+            &cancel,
+        );
+        assert!(
+            matches!(result, Err(ScriptError::Rejected(ref detail)) if detail.contains(reason)),
+            "{:?}",
+            result.err()
+        );
+        assert_eq!(session.document().manifest(), &before);
+        assert_eq!(session.stamp(), stamp);
+        assert!(!session.can_undo());
+    }
+}
+
+#[test]
+fn plugin_edits_require_a_current_direct_grant_and_cannot_accept_a_plugin_id_or_path() {
+    let (host, mut session) = fixture();
+    let cancel = Cancellation::default();
+    let live = || Arc::new(AtomicBool::new(true));
+    let offers = r#"
+        tool({can:"change",run(){
+          let schema=false;
+          try {nota.describe("add_plugin_effect");schema=true} catch {}
+          return [typeof nota.list_plugins,typeof nota.add_plugin_effect,
+            nota.list().some(tool=>tool.name==="add_plugin_effect"),schema]
+        }})
+    "#;
+    for (shared, read) in [(None, "undefined"), (Some(snapshot(false)), "function")] {
+        let staged = stage(&host, &session, offers, shared, live(), &cancel).unwrap();
+        assert_eq!(
+            host.commit(&mut session, staged, &cancel).unwrap().result,
+            json!([read, "undefined", false, false])
+        );
+    }
+
+    let before = session.document().manifest().clone();
+    for attempt in [
+        r#"nota.add_plugin_effect({trackId,catalogIndex:70,pluginId:"vst2:FFFFFFFF",path:"fixture.vst3"})"#,
+        r#"nota.set_track_instrument_plugin({trackId,catalogIndex:69})"#,
+        r#"nota.set_device_bypass({trackId,deviceIndex:nota.add_plugin_effect({trackId,catalogIndex:70}),bypassed:false})"#,
+    ] {
+        let source = format!(
+            r#"tool({{can:"change",run({{trackId}}) {{
+                nota.set_tempo({{bpm:144}});
+                try {{{attempt}}} catch {{}}
+            }}}})"#
+        );
+        assert!(
+            stage(
+                &host,
+                &session,
+                &source,
+                Some(snapshot(true)),
+                live(),
+                &cancel
+            )
+            .is_err()
+        );
+        assert_eq!(session.document().manifest(), &before);
+    }
+
+    let current = live();
+    let staged = stage(
+        &host,
+        &session,
+        EDIT,
+        Some(snapshot(true)),
+        current.clone(),
+        &cancel,
+    )
+    .unwrap();
+    current.store(false, Ordering::Release);
+    assert!(host.commit(&mut session, staged, &cancel).is_err());
+    assert_eq!(session.document().manifest(), &before);
+
+    let staged = stage(&host, &session, EDIT, Some(snapshot(true)), live(), &cancel).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetMasterVolume { volume: 0.66 }],
+        )
+        .unwrap();
+    let intervening = session.document().manifest().clone();
+    assert!(host.commit(&mut session, staged, &cancel).is_err());
+    assert_eq!(session.document().manifest(), &intervening);
+}

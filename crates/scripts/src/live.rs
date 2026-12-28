@@ -2,7 +2,7 @@
 
 use crate::{ScriptError, ScriptRun, wire::RunMode};
 
-pub(crate) const MAX_BYTES: usize = crate::wire::MAX_REQUEST / 4;
+pub const MAX_SHARED_LIVE_SNAPSHOT_BYTES: usize = crate::wire::MAX_REQUEST / 4;
 
 pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
     ("get_track_meter", &["trackId"]),
@@ -58,7 +58,9 @@ impl ScriptRun {
         snapshot: String,
         is_current: impl Fn(bool) -> bool + Send + 'static,
     ) -> Result<Self, ScriptError> {
-        if !matches!(self.request.mode, RunMode::Run) || snapshot.len() > MAX_BYTES {
+        if !matches!(self.request.mode, RunMode::Run)
+            || snapshot.len() > MAX_SHARED_LIVE_SNAPSHOT_BYTES
+        {
             return Err(ScriptError::Input(
                 "live engine data is unavailable for this run",
             ));
@@ -137,7 +139,7 @@ mod tests {
             assert!(matches!(run(mode, view()), Err(e) if e == "invalid worker request"));
         }
         assert!(
-            matches!(run(RunMode::Run, Some(" ".repeat(MAX_BYTES + 1))), Err(e) if e == "invalid worker request")
+            matches!(run(RunMode::Run, Some(" ".repeat(MAX_SHARED_LIVE_SNAPSHOT_BYTES + 1))), Err(e) if e == "invalid worker request")
         );
     }
 }

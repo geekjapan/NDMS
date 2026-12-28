@@ -536,7 +536,7 @@ impl Editor {
                     ui.add_sized([100.0, 18.0], egui::Label::new(name).truncate())
                         .on_hover_text(name);
                     if ui.button(tr("Choose…")).clicked()
-                        && let Some(path) = rfd::FileDialog::new()
+                        && let Some(path) = crate::chooser::FileDialog::new()
                             .set_title(tr("Choose audio file"))
                             .add_filter(
                                 "WAV, AIFF, FLAC, MP3",

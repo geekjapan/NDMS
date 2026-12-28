@@ -78,7 +78,8 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
             .shared_live
             .as_ref()
             .is_some_and(|snapshot| {
-                !matches!(request.mode, RunMode::Run) || snapshot.len() > crate::live::MAX_BYTES
+                !matches!(request.mode, RunMode::Run)
+                    || snapshot.len() > crate::live::MAX_SHARED_LIVE_SNAPSHOT_BYTES
             })
         || request
             .project
@@ -214,6 +215,7 @@ struct Staging {
     granted_edits: Vec<GrantedEdit>,
     arrangement: Arrangement,
     project: ProjectView,
+    plugin_catalog: crate::plugin_edits::Catalog,
     new_track_ids: Option<std::vec::IntoIter<u32>>,
     log: Vec<String>,
     log_bytes: usize,
@@ -384,22 +386,34 @@ fn stage_edit<'js>(
             "true".into()
         });
     }
-    if let Some(kit) = crate::factory_kits::KitTrack::from_edit(&edit)
-        .map_err(|reason| state.reject(&ctx, reason))?
-    {
+    if let Some(kit) = crate::factory_kits::KitTrack::from_edit(&edit) {
         if !state.local_run
             || !matches!(
                 state.declaration.as_ref().map(|tool| tool.can),
                 Some(ToolAccess::Change | ToolAccess::Destroy)
             )
         {
-            return Err(state.reject(
-                &ctx,
-                "factory kit creation requires a local change tool run",
-            ));
+            return Err(state.reject(&ctx, "factory kits require a local change tool run"));
         }
-        let Some(track) = state.new_track_ids.as_mut().and_then(Iterator::next) else {
-            return Err(state.reject(&ctx, "track creation exceeds its limit"));
+        use crate::factory_kits::Destination;
+        let kit = match kit {
+            Ok(kit) => kit,
+            Err(Destination::Existing(track)) => {
+                let reply = crate::factory_kits::unknown_kit_reply(&state.project, track)
+                    .map_err(|reason| state.reject(&ctx, reason))?;
+                return ctx.json_parse(serialize(&reply)?);
+            }
+            Err(Destination::New { .. }) => {
+                return Err(state.reject(&ctx, "unknown factory drum kit"));
+            }
+        };
+        let track = match kit.destination {
+            Destination::New { .. } => state
+                .new_track_ids
+                .as_mut()
+                .and_then(Iterator::next)
+                .ok_or_else(|| state.reject(&ctx, "track creation exceeds its limit"))?,
+            Destination::Existing(track) => track,
         };
         let pads = kit
             .stage(
@@ -413,6 +427,31 @@ fn stage_edit<'js>(
         return ctx.json_parse(serialize(
             &serde_json::json!({"trackId":track,"pads":pads,"warning":""}),
         )?);
+    }
+    if let Some(action) = crate::plugin_edits::Action::from_edit(&edit) {
+        if !state.local_run
+            || !matches!(
+                state.declaration.as_ref().map(|tool| tool.can),
+                Some(ToolAccess::Change | ToolAccess::Destroy)
+            )
+        {
+            return Err(state.reject(&ctx, "plug-in edits require a local change tool run"));
+        }
+        let staged = action
+            .stage(
+                &state.plugin_catalog,
+                &mut state.project,
+                &mut state.arrangement,
+                || state.new_track_ids.as_mut().and_then(Iterator::next),
+            )
+            .map_err(|reason| state.reject(&ctx, reason))?;
+        let result = if let Some(staged) = staged {
+            state.edits.push(edit);
+            staged.result()
+        } else {
+            action.unavailable_result()
+        };
+        return ctx.json_parse(serialize(&result)?);
     }
     state.project.sidechains.observe_edit(&edit);
     if let Some(change) =
@@ -893,6 +932,9 @@ fn install_bridge<'js>(
                 }
             }
             let arguments = if mosaic
+                || crate::plugin_edits::OPERATIONS
+                    .iter()
+                    .any(|(name, _)| *name == operation)
                 || crate::rhythm::is_control(&operation)
                 || matches!(
                     operation.as_str(),
@@ -1152,12 +1194,19 @@ fn install_bridge<'js>(
     let available = move |name: &str| {
         midi_output_edit || !matches!(name, "set_external_midi" | "rebind_midi_output_role")
     };
+    let plugin_edits: Vec<_> = crate::plugin_edits::OPERATIONS
+        .iter()
+        .filter(|(name, _)| {
+            local_run && tool_id.is_none() && state.borrow().plugin_catalog.enables(name)
+        })
+        .collect();
     let edits: Vec<_> = EDIT_OPERATIONS
         .iter()
         .filter(|(name, _)| available(name))
         .chain(local_kits)
         .chain(local_run.then_some(&crate::mosaic::LOAD_OPERATION))
         .chain(imports)
+        .chain(plugin_edits.iter().copied())
         .collect();
     let catalog = state.borrow().user_tools.tools.clone();
     let user_operations: Vec<_> = catalog
@@ -1604,6 +1653,10 @@ fn install_bridge<'js>(
             }))?);
         }
         if !available(&name)
+            || (crate::plugin_edits::OPERATIONS
+                .iter()
+                .any(|(operation, _)| *operation == name)
+                && !plugin_edits.iter().any(|(operation, _)| *operation == name))
             || (!local_run && name == crate::mosaic::LOAD_OPERATION.0)
             || (!history_shared && name == "list_versions")
             || (selection.is_none() && name == "get_session_selection")
@@ -1820,7 +1873,9 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
         .any(|(operation, _)| *operation == name)
     {
         let mut tool = catalog.definition(name)?;
-        tool["description"] = if name == "load_rhythm_voice_sample" {
+        tool["description"] = if name == "load_device_file" {
+            "Load the sample approved for this local run as the built-in Chamber's impulse response. Use the opaque path from search_samples. Selects the user impulse response and returns true on success."
+        } else if name == "load_rhythm_voice_sample" {
             "Load the approved sample from search_samples into a Rhythm voice (clamped to 0–7), resetting the sample region and tuning. Returns true."
         } else if name == "load_chain_sample" {
             "Load the approved sample from search_samples into a rack Sampler. The root defaults to MIDI note 60. Returns true."
@@ -1836,7 +1891,11 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
         .any(|(operation, _)| *operation == name)
     {
         let mut tool = catalog.definition(name)?;
-        tool["description"] = "Add an instrument track from a bundled factory kit in an approved local change tool. Returns its track ID, loaded pad or voice count, and warning.".into();
+        tool["description"] = if name == "load_drum_kit" {
+            "Replace the sounds of a Drum Rack or Rhythm with a bundled factory kit in an approved local change tool. Keeps Rhythm patterns. Returns the track ID, loaded pad or voice count, and warning."
+        } else {
+            "Add an instrument track from a bundled factory kit in an approved local change tool. Returns its track ID, loaded pad or voice count, and warning."
+        }.into();
         return Some(tool);
     }
     if name == crate::mosaic::LOAD_OPERATION.0 {
@@ -1922,6 +1981,9 @@ fn execute<'js>(
 ) -> rquickjs::Result<serde_json::Value> {
     {
         let mut state = state.borrow_mut();
+        state.plugin_catalog =
+            crate::plugin_edits::Catalog::decode(request.project.shared_live.as_deref())
+                .map_err(|reason| Exception::throw_type(ctx, reason))?;
         state.arrangement = request.arrangement;
         state.project = request.project;
         state.new_track_ids = request.new_track_ids.map(Vec::into_iter);
@@ -2095,6 +2157,7 @@ fn registered_argument_names_match_their_published_contracts() {
         .chain(project_samples::READ_OPERATIONS)
         .chain(crate::theme::READ_OPERATIONS)
         .chain(crate::live::READ_OPERATIONS)
+        .chain(crate::plugin_edits::OPERATIONS)
         .chain(crate::source_reads::READ_OPERATIONS)
         .chain(crate::factory_kits::OPERATIONS)
         .chain(crate::sample_info::import::OPERATIONS)

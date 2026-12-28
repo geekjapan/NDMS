@@ -153,9 +153,12 @@ impl SampleLoadRequest {
     fn target(&self, session: &ProjectSession, beat: f64) -> Result<PreparedSampleTarget, String> {
         Ok(match self.destination {
             SampleDestination::Chamber { track, index } => PreparedSampleTarget::Chamber {
-                device: session
-                    .device_id(track, DeviceKind::Audio, index)
-                    .ok_or("Unknown Chamber device")?,
+                device: if track == TrackId::MASTER {
+                    session.master_audio_device_id(index)
+                } else {
+                    session.device_id(track, DeviceKind::Audio, index)
+                }
+                .ok_or("Unknown Chamber device")?,
             },
             SampleDestination::SessionAudioSlot { track, scene } => {
                 PreparedSampleTarget::SessionAudioSlot { track, scene, beat }
@@ -568,4 +571,116 @@ pub(crate) fn approved_sample<'a>(
     asset.check_backing().ok()?;
     let sample = session.sample_instrument_info(track, kind).ok()??;
     (&sample.name == approved_name).then_some((asset, sample))
+}
+
+#[cfg(test)]
+#[test]
+fn master_chamber_host_request_requires_current_approval_and_backing() {
+    use std::sync::Mutex;
+
+    use ndms_project::ProjectDocument;
+
+    use crate::{host_request::HostPublications, local_catalog::LocalCatalogs};
+
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["master"] = json!({"devices": [{"builtinKind": 20}, {"builtinKind": 4}]});
+    let mut session = ProjectSession::new(document.with_manifest(manifest.clone()).unwrap());
+    let stamp = session.stamp();
+    let tool = "load_device_file";
+    let reference = "ndms-sample:fixture";
+    let approved = std::collections::BTreeMap::from([(reference.into(), "Sample 1".into())]);
+    let args = |index, path| json!({"trackId":0,"deviceIndex":index,"path":path});
+    assert!(parse(tool, &args(0, "/synthetic-private.wav"), &approved).is_err());
+    assert!(parse(tool, &args(0, reference), &Default::default()).is_err());
+    let asset = || {
+        PreparedAudio::stage(
+            Arc::new(Audio {
+                frames: vec![[0.5; 2]; 96],
+                sample_rate: 48_000,
+            }),
+            1,
+        )
+        .unwrap()
+    };
+    let catalogs = Arc::new(Mutex::new(LocalCatalogs {
+        host: HostPublications {
+            sample_generation: Some(stamp.generation),
+            sample_loads: approved.clone(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    let request = |index| {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        let version = catalogs.lock().unwrap().host.version;
+        (
+            HostRequest {
+                rpc_id: json!(1),
+                tool,
+                action: HostAction::SampleLoad(
+                    parse(tool, &args(index, reference), &approved).unwrap(),
+                ),
+                stamp,
+                version,
+                publications: catalogs.clone(),
+                owner_stamp: Arc::new(Mutex::new(Some(stamp))),
+                reply,
+            },
+            result,
+        )
+    };
+
+    let (wrong_device, mut result) = request(1);
+    assert!(
+        wrong_device
+            .commit_sample_load(&mut session, asset(), None)
+            .is_err()
+    );
+    assert_eq!(result.try_recv().unwrap()["result"]["isError"], true);
+
+    let (revoked, mut result) = request(0);
+    let staged = revoked
+        .prepare_sample_load(&session, None)
+        .unwrap()
+        .prepare(asset())
+        .unwrap();
+    catalogs.lock().unwrap().host.version += 1;
+    assert_eq!(
+        staged.commit(&mut session),
+        Err(HostRequestError::Disconnected)
+    );
+    assert_eq!(result.try_recv().unwrap()["result"]["isError"], true);
+
+    let (invalid_backing, mut result) = request(0);
+    let audio = asset();
+    let path = audio.path().to_path_buf();
+    let staged = invalid_backing
+        .prepare_sample_load(&session, None)
+        .unwrap()
+        .prepare(audio)
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(staged.commit(&mut session), Err(HostRequestError::Failed));
+    assert_eq!(result.try_recv().unwrap()["result"]["isError"], true);
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &manifest);
+    assert_eq!(session.document().staged_plugin_states().count(), 0);
+    assert!(!session.can_undo());
+
+    let (approved, mut result) = request(0);
+    let committed = approved
+        .commit_sample_load(&mut session, asset(), None)
+        .unwrap();
+    assert_eq!(result.try_recv().unwrap()["result"]["isError"], false);
+    assert_eq!(committed.revision, stamp.revision + 1);
+    assert_eq!(
+        session.document().manifest()["master"]["devices"][0]["params"][6],
+        1.0
+    );
+    assert_eq!(session.document().staged_plugin_states().count(), 1);
+    session.undo(committed).unwrap();
+    assert_eq!(session.document().manifest(), &manifest);
+    assert_eq!(session.document().staged_plugin_states().count(), 0);
+    assert!(!session.can_undo());
 }

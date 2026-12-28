@@ -162,7 +162,7 @@ impl Reviews {
         });
         match modal.inner {
             Some(true) => approve(ctx, stamp, settings, request, |filename| {
-                rfd::FileDialog::new()
+                crate::chooser::FileDialog::new()
                     .set_title("Save standalone theme")
                     .set_file_name(filename)
                     .add_filter("Theme JSON", &["json"])

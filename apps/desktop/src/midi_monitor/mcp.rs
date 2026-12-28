@@ -30,6 +30,8 @@ fn kind_name(kind: Kind, uppercase_cc: bool) -> &'static str {
         Kind::Cc if uppercase_cc => "CC",
         Kind::Cc => "Cc",
         Kind::Note => "Note",
+        Kind::PitchBend => "PitchBend",
+        Kind::HuiSwitch => "HuiSwitch",
     }
 }
 
@@ -49,7 +51,7 @@ fn controller_info(
     json!({
         "portUid": uid, "portName": name, "outputUid": "",
         "profileId": profile.map(|profile| profile.0), "profileName": profile.map(|profile| profile.1),
-        "protocol": if profile.is_some() { "generic" } else { "none" },
+        "protocol": runtime.protocol().map_or(if profile.is_some() { "generic" } else { "none" }, super::surface::Protocol::id),
         "stage": match (profile.is_some(), controller.listening_paused) {
             (true, false) => "Active",
             (true, true) => "Matched",
@@ -215,7 +217,16 @@ impl Monitor {
                 let (uid, name, controller) = ports.iter_mut().find(|port| port.0 == *uid).ok_or(Unavailable)?;
                 if let Some(profile) = profile
                     && !matches!(profile.as_str(), "auto" | "none" | MIXER_ID)
-                    && profiles.explicit(profile).is_none()
+                    && profiles.explicit(profile).is_none_or(|profile| profile.protocol.is_some())
+                {
+                    return Err(Unavailable);
+                }
+                let activates_hardware = profile.as_deref() == Some("auto")
+                    && controller.preferences.source.as_ref()
+                        .and_then(|source| profiles.matched(&source.name))
+                        .is_some_and(|profile| profile.protocol.is_some());
+                if activates_hardware
+                    || controller.profile.protocol().is_some() && (profile.is_some() || pickup.is_some())
                 {
                     return Err(Unavailable);
                 }
@@ -312,4 +323,5 @@ fn set_listening(controller: &mut Controller, enabled: bool) {
         controller.profile.reset_pickup();
         controller.clear_profile_activity();
     }
+    controller.sync_surface_claim();
 }

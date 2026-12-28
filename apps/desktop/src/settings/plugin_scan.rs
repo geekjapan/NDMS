@@ -343,7 +343,7 @@ impl Editor {
             if ui
                 .add_enabled(self.scan.is_none(), egui::Button::new(tr("Add folder…")))
                 .clicked()
-                && let Some(path) = rfd::FileDialog::new()
+                && let Some(path) = crate::chooser::FileDialog::new()
                     .set_title(tr("Choose a plug-in scan folder"))
                     .pick_folder()
                 && path.is_absolute()

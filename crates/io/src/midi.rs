@@ -91,6 +91,18 @@ impl MidiEvent {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+fn sysex_payload(message: &[u8]) -> Result<&[u8], IoError> {
+    match message {
+        [0xf0, payload @ .., 0xf7]
+            if payload.len() <= 62 && payload.iter().all(|&byte| byte < 0x80) =>
+        {
+            Ok(payload)
+        }
+        _ => Err(IoError::InvalidMidiEvent),
+    }
+}
+
 fn word_count(first_word: u32) -> usize {
     const MESSAGE_WORDS: [usize; 16] = [1, 1, 1, 2, 2, 4, 1, 1, 2, 2, 2, 3, 3, 4, 4, 4];
     MESSAGE_WORDS[(first_word >> 28) as usize]

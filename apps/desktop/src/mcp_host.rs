@@ -62,6 +62,7 @@ pub(super) struct Grants {
     scene_capture: Option<HostRequest>,
     script_drafts: bool,
     script_catalogs: bool,
+    script_plugin_edits: bool,
     javascript_checks: script_tools::JavaScriptChecks,
     script_project: Option<u64>,
     samples: samples::Reviews,
@@ -146,6 +147,18 @@ impl Grants {
             && crate::devices_editor::DeviceEditor::MCP_PLUGINS_AVAILABLE
         {
             self.plugins.controls(ui);
+            if server.has_toolset("scripting") {
+                ui.add_enabled(
+                    self.script_project.is_some()
+                        && self.script_catalogs
+                        && self.plugins.catalog_shared(),
+                    egui::Checkbox::new(
+                        &mut self.script_plugin_edits,
+                        "Let approved local scripts insert and replace bypassed plug-ins for this project",
+                    ),
+                )
+                .on_disabled_hover_text("Share the approved plug-in catalog and enable catalog reads for local scripts.");
+            }
         }
         if server.has_toolset("library") {
             self.presets.controls(ui);
@@ -170,6 +183,19 @@ impl Grants {
             ui.checkbox(&mut self.allow_export, "Review export requests");
             ui.small("You choose the destination for each approved export.");
         }
+    }
+
+    fn sync_script_plugin_edits(&mut self, server: &mut McpServer, project: Option<u64>) {
+        let eligible = project.filter(|&generation| {
+            self.script_project == Some(generation)
+                && self.script_catalogs
+                && self.plugins.catalog_shared()
+        });
+        if eligible.is_none() {
+            self.script_plugin_edits = false;
+        }
+        server
+            .share_plugin_project_edits_with_scripts(eligible.filter(|_| self.script_plugin_edits));
     }
 
     fn sync(
@@ -325,6 +351,11 @@ impl Desktop {
         // A grant can be withdrawn during drawing, after this frame's MCP poll.
         self.sync_mcp_midi_view();
         if let Some(server) = &mut self.mcp.server {
+            let project = self
+                .workspace
+                .as_ref()
+                .map(|workspace| workspace.session.stamp().generation);
+            self.mcp.host.sync_script_plugin_edits(server, project);
             self.mcp.host.appearance.sync_view(server, &self.settings);
         }
     }
@@ -340,6 +371,7 @@ impl Desktop {
                 server.set_midi_route_view(None);
                 self.mcp.host.script_drafts = false;
                 self.mcp.host.script_catalogs = false;
+                self.mcp.host.script_plugin_edits = false;
                 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
                 {
                     self.mcp.host.controllers.scripts = false;
@@ -347,6 +379,7 @@ impl Desktop {
                 }
             }
             server.share_catalogs_with_scripts(project.filter(|_| self.mcp.host.script_catalogs));
+            self.mcp.host.sync_script_plugin_edits(server, project);
             self.mcp.host.mixer.sync(
                 server,
                 &mut self.playback,

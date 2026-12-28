@@ -301,7 +301,7 @@ impl Draft {
                 }
             }
             if ui.add(theme::quiet_button("Export .notatool…")).clicked()
-                && let Some(path) = rfd::FileDialog::new()
+                && let Some(path) = crate::chooser::FileDialog::new()
                     .set_title("Export a Nota tool")
                     .set_file_name(format!("{}.notatool", self.asset.id))
                     .add_filter("Nota tool", &["notatool"])

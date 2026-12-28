@@ -44,6 +44,20 @@ impl ScriptRhythmControls {
         &self.parameters
     }
 
+    pub fn stage_raw_parameters(&mut self, changes: &[(usize, f64)]) -> Result<u8, SessionError> {
+        if self.parameters.len() != PARAM_COUNT
+            || changes
+                .iter()
+                .any(|&(index, value)| index >= PARAM_COUNT || !(0. ..=1.).contains(&value))
+        {
+            return Err(invalid_state());
+        }
+        for &(index, value) in changes {
+            self.parameters[index] = value as f32;
+        }
+        Ok(super::bank(self.parameters[BANK_PARAM]) as u8)
+    }
+
     pub fn is_sample(&self, voice: u8) -> bool {
         self.sample_sources[usize::from(voice)]
     }

@@ -386,6 +386,17 @@ impl Device {
             hosted: !node["pluginId"].is_null(),
             name: node["name"]
                 .as_str()
+                .or_else(|| {
+                    (!node["pluginId"].is_null())
+                        .then(|| node["pluginName"].as_str())
+                        .flatten()
+                        .filter(|name| {
+                            name.len() <= 128
+                                && !name.contains(|ch: char| {
+                                    ch.is_control() || matches!(ch, '/' | '\\' | '|' | ':')
+                                })
+                        })
+                })
                 .filter(|name| !name.is_empty())
                 .map(|name| name.chars().take(256).collect()),
             bypassed: node["bypassed"].as_bool().unwrap_or(false),
@@ -581,7 +592,6 @@ impl ProjectView {
         named: &Value,
         raw: &mut Value,
     ) -> Result<Value, String> {
-        self.stage_rhythm_raw_parameters(address)?;
         self.stage_twin_raw_parameters(address)?;
         let live = self.transport.playing;
         let device = self.parameter_device_mut(address)?;
@@ -605,6 +615,7 @@ impl ProjectView {
             sample.stage_loop(*value);
         }
         *raw = serde_json::json!(changes);
+        self.stage_rhythm_raw_parameters(address, raw)?;
         Ok(result)
     }
 }

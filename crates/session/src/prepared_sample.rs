@@ -488,10 +488,23 @@ fn load_chamber(
 ) -> Result<TrackId, SessionError> {
     const CHAMBER: u32 = 20;
     const USER_IR_MODE: usize = 6;
-    let position = device::position(candidate, id)?;
-    let row = device::get(candidate, position);
-    if position.kind != DeviceKind::Audio
-        || row["builtinKind"].as_u64() != Some(u64::from(CHAMBER))
+    let (track, index) = if let Some(index) = candidate.ids.master_audio_device_index(id) {
+        (None, index)
+    } else {
+        let position = device::position(candidate, id)?;
+        if position.kind != DeviceKind::Audio {
+            return Err(SessionError::InvalidEdit(
+                "target is not a built-in Chamber effect",
+            ));
+        }
+        (Some(position.track), position.index)
+    };
+    let chain = match track {
+        Some(track) => &candidate.manifest["tracks"][track],
+        None => &candidate.manifest["master"],
+    };
+    let row = &chain["devices"][index];
+    if row["builtinKind"].as_u64() != Some(u64::from(CHAMBER))
         || row["pluginId"].as_str().is_some_and(|id| !id.is_empty())
     {
         return Err(SessionError::InvalidEdit(
@@ -534,11 +547,18 @@ fn load_chamber(
     } else {
         staged["bypassed"] = bypassed;
     }
-    let (document, reference) = candidate.document.with_plugin_state(&state)?;
-    candidate.document = Cow::Owned(document);
-    staged["state"] = json!(reference);
-    *device::get_mut(candidate, position)? = staged;
-    Ok(candidate.ids.0[position.track].id)
+    if let Some(previous) = row["state"].as_str() {
+        candidate.state_prune_candidates.insert(previous.to_owned());
+    }
+    staged["state"] = json!(candidate.stage_tracked_state(&state)?);
+    let chain = match track {
+        Some(track) => &mut candidate.manifest["tracks"][track],
+        None => &mut candidate.manifest["master"],
+    };
+    *crate::edit::list(chain, "devices")?
+        .get_mut(index)
+        .ok_or(SessionError::InvalidEdit("unknown Chamber device"))? = staged;
+    Ok(track.map_or(TrackId::MASTER, |track| candidate.ids.0[track].id))
 }
 
 fn import_audio(

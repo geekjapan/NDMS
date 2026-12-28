@@ -172,6 +172,16 @@ fn encode(timestamp: u64, message: &[u8]) -> Option<MidiEvent> {
     MidiEvent::new(timestamp, &[word]).ok()
 }
 
+fn enqueue(sender: &mut Producer<MidiEvent>, stamp: u64, message: &[u8]) -> bool {
+    // Complete SysEx replies are outside the short-message stream. They do not indicate lost notes.
+    if let [0xf0, payload @ .., 0xf7] = message
+        && payload.iter().all(|&byte| byte < 0x80)
+    {
+        return true;
+    }
+    encode(stamp, message).is_some_and(|event| sender.push(event).is_ok())
+}
+
 fn decode(event: MidiEvent) -> Result<([u8; 3], usize), IoError> {
     let [word] = event.words() else {
         return Err(IoError::MidiUnsupportedMessage);
@@ -221,7 +231,7 @@ impl MidiInput {
                 "NDMS",
                 move |timestamp, message, sender| {
                     let stamp = clock.observe(timestamp, midi_host_time());
-                    if encode(stamp, message).is_none_or(|event| sender.push(event).is_err()) {
+                    if !enqueue(sender, stamp, message) {
                         drop_notice.store(true, Relaxed);
                     }
                 },
@@ -317,11 +327,21 @@ impl MidiOutput {
             return Err(IoError::MidiScheduledOutputUnsupported);
         }
         let (bytes, count) = decode(event)?;
+        self.send_bytes(&bytes[..count])
+    }
+
+    /// Immediately send one short, complete MIDI 1.0 SysEx message.
+    pub fn send_sysex(&mut self, message: &[u8]) -> Result<(), IoError> {
+        super::sysex_payload(message)?;
+        self.send_bytes(message)
+    }
+
+    fn send_bytes(&mut self, bytes: &[u8]) -> Result<(), IoError> {
         if !self.is_present() {
             return Err(IoError::MidiPortUnavailable(self.id));
         }
         self.connection
-            .send(&bytes[..count])
+            .send(bytes)
             .map_err(|error| backend_error("send output event", error))
     }
 }
@@ -345,6 +365,24 @@ mod tests {
         }
         assert!(encode(0, &[0x90, 0x80, 0x7f]).is_none());
         assert!(encode(0, &[0xf0, 0xf7]).is_none());
+    }
+
+    #[test]
+    fn f1055_mcu_reply_does_not_discard_play_or_mask_real_input_loss() {
+        let (mut sender, mut receiver) = RingBuffer::new(1);
+        let play = [0x90, 0x5e, 0x7f];
+        let response = [0xf0, 0, 0, 0x66, 0x14, 0x01, 0x42, 0xf7];
+        assert!(enqueue(&mut sender, 1, &response));
+        assert!(enqueue(&mut sender, 2, &play));
+        assert!(enqueue(&mut sender, 3, &response));
+        assert!(!enqueue(&mut sender, 4, &play));
+        let event = receiver.pop().unwrap();
+        assert_eq!(event.host_time, 2);
+        assert_eq!(decode(event).unwrap(), (play, 3));
+        assert!(receiver.pop().is_err());
+        assert!(!enqueue(&mut sender, 5, &[0xf0, 0, 1]));
+        assert!(!enqueue(&mut sender, 6, &[0xf0, 0x90, 0xf7]));
+        assert!(!enqueue(&mut sender, 7, &[0x90, 0x80, 0]));
     }
 
     #[test]

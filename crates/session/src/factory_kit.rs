@@ -103,8 +103,11 @@ impl FactoryKitRecipe {
         Ok(rack)
     }
 
-    pub fn rhythm_controls(self) -> Result<crate::ScriptRhythmControls, SessionError> {
-        device::rhythm::factory_kit_controls(self.0, &sound::rhythm_pads(self.0))
+    pub fn rhythm_controls(
+        self,
+        previous: Option<&crate::ScriptRhythmControls>,
+    ) -> Result<crate::ScriptRhythmControls, SessionError> {
+        device::rhythm::factory_kit_controls(self.0, &sound::rhythm_pads(self.0), previous)
     }
 
     /// Prepare private backing on the owner worker without publishing to the global kit cache.
@@ -154,21 +157,37 @@ impl PreparedFactoryKit {
         candidate: &mut Candidate<'_>,
         track: TrackId,
     ) -> Result<usize, SessionError> {
+        self.install_on_track(candidate, track, false)
+    }
+
+    pub(crate) fn replace_track(
+        &self,
+        candidate: &mut Candidate<'_>,
+        track: TrackId,
+    ) -> Result<usize, SessionError> {
+        self.install_on_track(candidate, track, true)
+    }
+
+    fn install_on_track(
+        &self,
+        candidate: &mut Candidate<'_>,
+        track: TrackId,
+        preserve_links: bool,
+    ) -> Result<usize, SessionError> {
         let index = candidate.track_index(track)?;
         candidate.clip_track(index, ClipKind::Midi)?;
-        let instrument = &candidate.manifest["tracks"][index]["instrument"];
         let kit = self.recipe.0;
-        match instrument["kind"].as_i64() {
-            Some(4) => {
+        match kind(&candidate.manifest["tracks"][index])? {
+            4 => {
                 let rack = candidate.ids.0[index]
                     .devices(DeviceKind::Instrument)
                     .first()
                     .copied()
                     .ok_or(SessionError::InvalidEdit("Drum Rack device is unavailable"))?;
-                install_rack(candidate, rack, None, kit, &self.samples)?;
+                install_rack(candidate, rack, None, kit, &self.samples, preserve_links)?;
                 Ok(kit.pads.len())
             }
-            Some(12) => {
+            12 => {
                 let pads = sound::rhythm_pads(kit);
                 device::rhythm::install_factory_kit(candidate, index, kit, &pads, &self.samples)?;
                 let selected = pads.into_iter().flatten();
@@ -178,9 +197,7 @@ impl PreparedFactoryKit {
                     .extend(selected.map(|pad| self.samples[pad].clone()));
                 Ok(count)
             }
-            _ => Err(SessionError::InvalidEdit(
-                "factory kits require a native Drum Rack or Rhythm",
-            )),
+            _ => unreachable!("validated factory kit destination"),
         }
     }
 }
@@ -286,13 +303,9 @@ fn render_samples(
     Ok(pads.into())
 }
 
-fn kind(session: &ProjectSession, track: TrackId) -> Result<i32, SessionError> {
-    let index = session
-        .track_index(track)
-        .ok_or(SessionError::UnknownTrack(track))?;
-    let track = &session.document().manifest()["tracks"][index];
+fn kind(track: &serde_json::Value) -> Result<i32, SessionError> {
     let node = &track["instrument"];
-    if track["type"] != 1 || node["pluginId"].as_str().is_some_and(|id| !id.is_empty()) {
+    if track["type"] != 1 || (!node["pluginId"].is_null() && node["pluginId"] != "") {
         return Err(SessionError::InvalidEdit(
             "factory kits require a native Drum Rack or Rhythm",
         ));
@@ -314,7 +327,10 @@ impl ProjectSession {
     ) -> Result<FactoryKitWork, SessionError> {
         self.check_stamp(stamp)?;
         if let FactoryKitDestination::Existing(track) = destination {
-            kind(self, track)?;
+            let index = self
+                .track_index(track)
+                .ok_or(SessionError::UnknownTrack(track))?;
+            kind(&self.document().manifest()["tracks"][index])?;
         }
         Ok(FactoryKitWork {
             snapshot: self.current.clone(),
@@ -399,6 +415,7 @@ impl FactoryKitWork {
                         Some(outer_chain),
                         recipe.0,
                         &prepared.samples,
+                        false,
                     )?;
                     recipe.pad_count()
                 } else {
@@ -423,10 +440,14 @@ fn install_rack(
     outer_chain: Option<usize>,
     kit: &Kit,
     samples: &[PreparedAudio],
+    preserve_links: bool,
 ) -> Result<(), SessionError> {
     let position = device::position(candidate, rack)?;
     let old = device::get(candidate, position);
     let mut root = rack_edit::read_at(&candidate.document, old, position)?;
+    if let Some(previous) = old["state"].as_str() {
+        candidate.state_prune_candidates.insert(previous.to_owned());
+    }
     let (state, host) = if let Some(chain) = outer_chain {
         let Some(child) = root
             .chains
@@ -447,12 +468,18 @@ fn install_rack(
     if state.kind != RackKind::Drum {
         return Err(SessionError::InvalidEdit("expected a native Drum Rack"));
     }
+    let before = preserve_links.then(|| candidate.manifest.clone());
     links::remap_chains(
         &mut candidate.manifest,
         LinkOwner::Track(position.track),
         host,
         &vec![None; state.chains.len()],
     )?;
+    if before.is_some_and(|before| before != candidate.manifest) {
+        return Err(SessionError::InvalidEdit(
+            "factory kit replacement would disconnect rack automation or routing",
+        ));
+    }
     configure_rack(state, kit)?;
     for ((chain, pad), asset) in state.chains.iter_mut().zip(&kit.pads).zip(samples) {
         let audio = asset.audio();

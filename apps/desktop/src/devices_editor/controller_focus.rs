@@ -4,6 +4,8 @@
 use ndms_session::{DeviceKind, ProjectSession, TrackId};
 use serde_json::{Value, json};
 
+use crate::midi_monitor::{DeviceKnob, hosted};
+
 use super::{
     Card, DeviceEditor, builtin_kind, card_name, parameters, rack_kind, registered_slug,
     stage_values,
@@ -21,35 +23,11 @@ impl DeviceEditor {
         else {
             return Value::Null;
         };
-        let node = &session.document().manifest()["tracks"][index];
-        let cards = [DeviceKind::Midi, DeviceKind::Instrument, DeviceKind::Audio]
-            .into_iter()
-            .flat_map(|stage| {
-                stage_values(node, stage)
-                    .iter()
-                    .enumerate()
-                    .filter_map(move |(slot, value)| {
-                        Some(Card {
-                            id: session.device_id(track, stage, slot)?,
-                            stage,
-                            slot,
-                            value,
-                        })
-                    })
-            })
-            .collect::<Vec<_>>();
+        let cards = cards(session, track, index);
         if cards.is_empty() {
             return Value::Null;
         }
-        let current = cards
-            .iter()
-            .position(|card| Some(card.id) == self.selected)
-            .or_else(|| {
-                cards
-                    .iter()
-                    .position(|card| card.stage == DeviceKind::Instrument)
-            })
-            .unwrap_or_default();
+        let current = focused(&cards, self.selected);
         let selected = direction.map_or(current, |direction| {
             current
                 .saturating_add_signed(isize::from(direction))
@@ -102,4 +80,86 @@ impl DeviceEditor {
             "pageName": if params.is_empty() { "" } else { "Main" }, "params": knobs,
         })
     }
+
+    pub(crate) fn hardware_focus_name(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+    ) -> Option<(ndms_session::DeviceId, String)> {
+        let cards = cards(session, track, session.track_index(track)?);
+        cards
+            .get(focused(&cards, self.selected))
+            .map(|card| (card.id, card_name(*card)))
+    }
+
+    pub(crate) fn hardware_knobs(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+        hosted: Option<&hosted::Surface<'_>>,
+    ) -> Vec<DeviceKnob> {
+        let Some(index) = session.track_index(track) else {
+            return Vec::new();
+        };
+        let cards = cards(session, track, index);
+        let Some(card) = cards.get(focused(&cards, self.selected)) else {
+            return Vec::new();
+        };
+        if let Some(surface) =
+            hosted.filter(|surface| surface.device.id == card.id && surface.device.track == track)
+        {
+            return surface
+                .info
+                .parameters
+                .iter()
+                .filter_map(|parameter| {
+                    let address = hosted::Address {
+                        device: surface.device,
+                        parameter: parameter.id,
+                    };
+                    let parameter = surface.parameter(address)?;
+                    Some(DeviceKnob::Hosted {
+                        address,
+                        name: parameter.name.clone(),
+                        value: surface.normalized(parameter)?,
+                    })
+                })
+                .collect();
+        }
+        parameters::automatable_controls(session.document(), card.stage, card.value)
+            .map(|parameter| parameter.surface_knob(card.id))
+            .collect()
+    }
+}
+
+fn cards(session: &ProjectSession, track: TrackId, index: usize) -> Vec<Card<'_>> {
+    let node = &session.document().manifest()["tracks"][index];
+    [DeviceKind::Midi, DeviceKind::Instrument, DeviceKind::Audio]
+        .into_iter()
+        .flat_map(|stage| {
+            stage_values(node, stage)
+                .iter()
+                .enumerate()
+                .filter_map(move |(slot, value)| {
+                    Some(Card {
+                        id: session.device_id(track, stage, slot)?,
+                        stage,
+                        slot,
+                        value,
+                    })
+                })
+        })
+        .collect()
+}
+
+fn focused(cards: &[Card<'_>], selected: Option<ndms_session::DeviceId>) -> usize {
+    cards
+        .iter()
+        .position(|card| Some(card.id) == selected)
+        .or_else(|| {
+            cards
+                .iter()
+                .position(|card| card.stage == DeviceKind::Instrument)
+        })
+        .unwrap_or_default()
 }

@@ -209,6 +209,17 @@ pub(crate) enum Edit {
         track_id: u32,
         role: String,
     },
+    AddPluginEffect {
+        track_id: u32,
+        catalog_index: i32,
+    },
+    AddPluginInstrument {
+        catalog_index: i32,
+    },
+    SetTrackInstrumentPlugin {
+        track_id: u32,
+        catalog_index: i32,
+    },
     SetTrackInstrument {
         track_id: u32,
         #[serde(deserialize_with = "builtin_instrument_kind")]
@@ -265,6 +276,11 @@ pub(crate) enum Edit {
     AddGrainTrack(crate::sample_info::import::Args),
     LoadSamplerSample(crate::sample_info::import::Args),
     LoadGrainSample(crate::sample_info::import::Args),
+    LoadDeviceFile {
+        track_id: u32,
+        device_index: usize,
+        path: String,
+    },
     LoadChainSample {
         track_id: u32,
         chain: usize,
@@ -281,6 +297,10 @@ pub(crate) enum Edit {
         kit_id: String,
     },
     AddRhythmKitTrack {
+        kit_id: String,
+    },
+    LoadDrumKit {
+        track_id: u32,
         kit_id: String,
     },
     AddInstrumentTrack {
@@ -1720,6 +1740,7 @@ pub(crate) fn operation_fields(operation: &str) -> Option<&'static [&'static str
         .chain(READ_OPERATIONS)
         .chain(crate::theme::READ_OPERATIONS)
         .chain(crate::live::READ_OPERATIONS)
+        .chain(crate::plugin_edits::OPERATIONS)
         .chain(crate::source_reads::READ_OPERATIONS)
         .find(|(name, _)| *name == operation)
         .map(|(_, fields)| *fields)
@@ -1778,10 +1799,12 @@ impl Edit {
                 | Self::AddGrainTrack(_)
                 | Self::LoadSamplerSample(_)
                 | Self::LoadGrainSample(_)
+                | Self::LoadDeviceFile { .. }
                 | Self::LoadChainSample { .. }
                 | Self::LoadRhythmVoiceSample { .. }
                 | Self::AddDrumKitTrack { .. }
                 | Self::AddRhythmKitTrack { .. }
+                | Self::LoadDrumKit { .. }
                 | Self::CreateMidiOutputRole { .. }
                 | Self::RenameMidiOutputRole { .. }
                 | Self::SetExternalMidiRole { .. }
@@ -1790,6 +1813,9 @@ impl Edit {
                 | Self::SetDeviceSidechain { .. }
                 | Self::SetInstrumentSidechain { .. }
                 | Self::SetTrackInstrument { .. }
+                | Self::AddPluginEffect { .. }
+                | Self::AddPluginInstrument { .. }
+                | Self::SetTrackInstrumentPlugin { .. }
                 | Self::Mosaic { .. }
                 | Self::GroupDevices { .. }
                 | Self::UngroupRack { .. }
@@ -2050,13 +2076,19 @@ impl Edit {
             | Self::AddGrainTrack(_)
             | Self::LoadSamplerSample(_)
             | Self::LoadGrainSample(_)
+            | Self::LoadDeviceFile { .. }
             | Self::LoadChainSample { .. }
             | Self::LoadRhythmVoiceSample { .. }
             | Self::AddSessionAudioFile { .. } => unreachable!("handled sample assignment"),
-            Self::AddDrumKitTrack { .. } | Self::AddRhythmKitTrack { .. } => {
-                unreachable!("handled factory kit track edit")
+            Self::AddDrumKitTrack { .. }
+            | Self::AddRhythmKitTrack { .. }
+            | Self::LoadDrumKit { .. } => {
+                unreachable!("handled factory kit edit")
             }
             Self::SetTrackInstrument { .. } => unreachable!("handled track instrument edit"),
+            Self::AddPluginEffect { .. }
+            | Self::AddPluginInstrument { .. }
+            | Self::SetTrackInstrumentPlugin { .. } => unreachable!("handled catalog plug-in edit"),
             Self::LoadMosaicPreset { .. } => unreachable!("handled factory Mosaic preset"),
             Self::ApplyFactoryPreset { .. } | Self::ApplyFactoryPresetInPlace { .. } => {
                 unreachable!("handled factory preset edit")

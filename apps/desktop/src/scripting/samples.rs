@@ -90,6 +90,6 @@ pub(super) fn choose(
             }
         });
     if selection.is_some() {
-        ui.small("The next run can place this sample in a vacant Session audio slot or load it into Sampler, Grain, a rack Sampler or a Rhythm voice. The script receives no audio bytes or file paths.");
+        ui.small("The next run can place this sample in a vacant Session audio slot or load it into Sampler, Grain, a rack Sampler, a Rhythm voice or Chamber. The script receives no audio bytes or file paths.");
     }
 }

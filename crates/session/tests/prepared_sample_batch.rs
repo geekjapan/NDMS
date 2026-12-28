@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use ndms_media::Audio;
 use ndms_project::{PreparedAudio, ProjectDocument};
-use ndms_session::{Command, ProjectSession, SampleInstrumentKind, SessionError};
+use ndms_session::{
+    Command, DeviceKind, PreparedSampleTarget, ProjectSession, SampleInstrumentKind, SessionError,
+};
 use serde_json::json;
 
 fn audio(frames: usize) -> PreparedAudio {
@@ -285,4 +287,119 @@ fn prepared_session_audio_saves_only_final_slot_assets() {
         Audio::read_with_channels(&reopened.resolve_sample(reference).unwrap()).unwrap();
     assert_eq!(channels, retained.channels());
     assert_eq!(saved.frames, retained.audio().frames);
+}
+
+#[test]
+fn chamber_replacements_prune_only_unreferenced_ir_and_preserve_undo() {
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{"type":0,"devices":[{"builtinKind":20},{"builtinKind":20}]}]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let assign = |session: &mut ProjectSession, index, frames, name| {
+        let device = session.device_id(track, DeviceKind::Audio, index).unwrap();
+        session
+            .assign_prepared_sample(
+                session.stamp(),
+                PreparedSampleTarget::Chamber { device },
+                audio(frames),
+                60,
+                name,
+            )
+            .unwrap();
+        session.document().manifest()["tracks"][0]["devices"][index]["state"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let states = |session: &ProjectSession| {
+        session
+            .document()
+            .staged_plugin_states()
+            .map(|entry| {
+                let (reference, path) = entry.unwrap();
+                (reference.to_owned(), std::fs::read(path).unwrap())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+
+    let shared = assign(&mut session, 0, 96, "Sample 1");
+    assert_eq!(assign(&mut session, 1, 96, "Sample 1"), shared);
+    let shared_states = states(&session);
+    assert_eq!(shared_states.len(), 1);
+
+    let intermediate = assign(&mut session, 0, 128, "Sample 2");
+    let intermediate_states = states(&session);
+    assert_ne!(intermediate, shared);
+    assert_eq!(intermediate_states.len(), 2);
+    assert_eq!(intermediate_states[&shared], shared_states[&shared]);
+
+    let latest = assign(&mut session, 0, 160, "Sample 3");
+    let latest_states = states(&session);
+    assert_ne!(latest, intermediate);
+    assert_eq!(latest_states.len(), 2);
+    assert_eq!(latest_states[&shared], shared_states[&shared]);
+    assert!(latest_states.contains_key(&latest));
+    assert!(!latest_states.contains_key(&intermediate));
+
+    assert_eq!(assign(&mut session, 1, 160, "Sample 3"), latest);
+    assert_eq!(states(&session).into_keys().collect::<Vec<_>>(), [latest]);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(states(&session), latest_states);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(states(&session), intermediate_states);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(states(&session), shared_states);
+}
+
+#[test]
+fn prepared_master_chamber_is_bound_to_its_session_and_saved_bundle() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    session
+        .apply(
+            session.stamp(),
+            &[Command::AppendMasterBuiltinEffect {
+                kind: 20,
+                preset: None,
+            }],
+        )
+        .unwrap();
+    let stamp = session.stamp();
+    let device = session.master_audio_device_id(0).unwrap();
+    let target = PreparedSampleTarget::Chamber { device };
+    let (committed, track) = session
+        .assign_prepared_sample(stamp, target.clone(), audio(96), 60, "Sample 1")
+        .unwrap();
+    assert_eq!(track, ndms_session::TrackId::MASTER);
+    assert_eq!(session.master_audio_device_id(0), Some(device));
+    let (pending, _) = session
+        .preview_assign_prepared_sample(committed, target, audio(128), 60, "Sample 2")
+        .unwrap();
+    let reference = session.document().manifest()["master"]["devices"][0]["state"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let directory = tempfile::tempdir().unwrap();
+    let bundle = directory.path().join("Master.nota");
+    ndms_storage::save_as(session.document(), &bundle).unwrap();
+    let reopened = ProjectDocument::open(&bundle).unwrap();
+    assert_eq!(
+        reopened.manifest()["master"]["devices"][0]["params"][6],
+        1.0
+    );
+    let state = std::fs::read(reopened.resolve_bundle_file(&reference).unwrap()).unwrap();
+    assert_eq!(&state[..4], b"CHMB");
+
+    session.replace(reopened);
+    assert_ne!(session.master_audio_device_id(0), Some(device));
+    assert!(matches!(
+        session.commit_preview(pending),
+        Err(SessionError::Stale { .. })
+    ));
+    assert_eq!(
+        session.document().manifest()["master"]["devices"][0]["state"],
+        reference
+    );
+    assert!(!session.can_undo());
 }

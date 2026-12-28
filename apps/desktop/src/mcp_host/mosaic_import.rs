@@ -30,7 +30,7 @@ struct Inputs {
 
 impl Inputs {
     fn choose() -> Option<Self> {
-        let source = rfd::FileDialog::new()
+        let source = crate::chooser::FileDialog::new()
             .set_title("Choose an SF2 or SFZ instrument")
             .add_filter("Sample instruments", &["sf2", "sfz"])
             .pick_file()?;
@@ -390,8 +390,8 @@ impl Imports {
                     selection.inputs.dependencies.len()
                 ));
                 if ui.button("Add WAV samples and include files…").clicked() {
-                    let mut picker =
-                        rfd::FileDialog::new().set_title("Choose exact SFZ dependency files");
+                    let mut picker = crate::chooser::FileDialog::new()
+                        .set_title("Choose exact SFZ dependency files");
                     if let Some(root) = selection.inputs.source.parent() {
                         picker = picker.set_directory(root);
                     }

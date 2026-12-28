@@ -216,7 +216,7 @@ impl AssistantPanel {
                 runtime.library.name
             ))
             .clicked()
-            && let Some(folder) = rfd::FileDialog::new()
+            && let Some(folder) = crate::chooser::FileDialog::new()
                 .set_title("Local multilingual-e5-small model and ONNX Runtime")
                 .pick_folder()
         {

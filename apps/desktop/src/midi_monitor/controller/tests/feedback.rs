@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+
+fn session() -> ProjectSession {
+    ProjectSession::new(
+        ndms_project::ProjectDocument::new()
+            .with_manifest(serde_json::json!({"formatVersion":39,"tracks":[{"type":0}]}))
+            .unwrap(),
+    )
+}
+
+fn controller(input_name: &str, output_name: &str, fail_at: Option<usize>) -> Controller {
+    let source = MidiPortInfo {
+        id: 1,
+        name: input_name.into(),
+    };
+    let destination = MidiPortInfo {
+        id: 2,
+        name: output_name.into(),
+    };
+    let mut controller = Controller {
+        input: Some(Subscription::synthetic_for_test()),
+        feedback: Some(Feedback::new(FeedbackOutput::Synthetic(TestOutput {
+            present: true,
+            fail_at,
+            packets: Vec::new(),
+        }))),
+        ..Controller::default()
+    };
+    controller.preferences.source = Some(Port::from(&source));
+    controller.preferences.destination = Some(Port::from(&destination));
+    controller.rematch_profile(&Catalog::default());
+    controller.refresh_minilab_pair(&MidiInventory {
+        backend: None,
+        inputs: vec![source],
+        outputs: vec![destination],
+        error: None,
+    });
+    controller
+}
+
+fn output(controller: &mut Controller) -> &mut TestOutput {
+    let FeedbackOutput::Synthetic(output) = &mut controller.feedback.as_mut().unwrap().output
+    else {
+        panic!("expected synthetic output");
+    };
+    output
+}
+
+#[test]
+fn minilab_sends_learned_feedback_to_an_explicit_non_minilab_destination() {
+    let session = session();
+    let track = session.track_id(0).unwrap();
+    let ctx = Context::default();
+    let cc = Control {
+        kind: Kind::Cc,
+        channel: 2,
+        number: 71,
+    };
+    let note = Control {
+        kind: Kind::Note,
+        channel: 2,
+        number: 38,
+    };
+    for paired in [false, true] {
+        let destination = if paired {
+            "MiniLab 3 MIDI"
+        } else {
+            "LED Test Output"
+        };
+        let mut controller = controller("MiniLab 3 MIDI", destination, None);
+        assert!(controller.profile.is_minilab());
+        assert_eq!(controller.minilab_feedback_enabled(), paired);
+        controller.sync_project(Some(&session));
+        let port = controller.preferences.source.clone().unwrap();
+        for (control, parameter) in [(cc, Parameter::Pan), (note, Parameter::Gain)] {
+            controller
+                .preferences
+                .bind(
+                    port.clone(),
+                    control,
+                    LearnTarget::Selected(parameter),
+                    &session,
+                    None,
+                )
+                .unwrap();
+        }
+        assert!(
+            controller
+                .poll(
+                    &ctx,
+                    Some(&session),
+                    Some(track),
+                    true,
+                    &mut |_, _, _, _| {}
+                )
+                .is_empty()
+        );
+
+        controller.minilab_feedback(Some(minilab::Readback {
+            session: &session,
+            track: Some(track),
+            device: None,
+            device_id: None,
+            knobs: &[],
+            hosted: None,
+            latches: &[],
+            playing: false,
+            recording: false,
+            looping: false,
+        }));
+        if paired {
+            let packets = &output(&mut controller).packets;
+            assert!(!packets.is_empty());
+            assert!(
+                packets
+                    .iter()
+                    .all(|packet| packet.starts_with(&[0xf0, 0, 0x20, 0x6b]))
+            );
+        } else {
+            assert_eq!(
+                output(&mut controller).packets,
+                [[0xb2, 71, 64], [0x92, 38, 85]]
+            );
+            let sent = &controller.feedback.as_ref().unwrap().sent.0;
+            let echo = [
+                (sent[&cc].1, [0xb2, 71, 64]),
+                (sent[&note].1, [0x92, 38, 85]),
+            ];
+            controller.queue_timed_for_test(&session, echo, true);
+            assert!(
+                controller
+                    .poll(
+                        &ctx,
+                        Some(&session),
+                        Some(track),
+                        true,
+                        &mut |_, _, _, _| { panic!("feedback echo was forwarded") }
+                    )
+                    .is_empty()
+            );
+            assert_eq!(output(&mut controller).packets.len(), 2);
+        }
+    }
+}
+
+fn tick(controller: &mut Controller, session: &ProjectSession, now: Instant) {
+    controller.surface_feedback_at(
+        Some(surface::Readback {
+            session,
+            selected: session.track_id(0),
+            playing: false,
+            recording: false,
+            looping: false,
+            position: (0, 0.0),
+            levels: &[],
+            knobs: &[],
+            master_volume: None,
+        }),
+        now,
+    );
+}
+
+#[test]
+fn mcu_feedback_retries_query_and_partial_refresh_at_one_second() {
+    let session = session();
+    let query = [0xf0, 0, 0, 0x66, 0x14, 0, 0xf7];
+    let start = Instant::now();
+    for fail_at in [0, 2] {
+        let mut controller = controller("Synthetic MCU", "Surface Output", Some(fail_at));
+        assert_eq!(controller.profile.protocol(), Some(surface::Protocol::Mcu));
+        controller.surface_track_order = vec![session.track_id(0).unwrap()];
+
+        tick(&mut controller, &session, start);
+        assert!(controller.surface_retrying);
+        assert_eq!(output(&mut controller).packets.len(), fail_at);
+
+        tick(
+            &mut controller,
+            &session,
+            start + Duration::from_millis(999),
+        );
+        assert_eq!(output(&mut controller).packets.len(), fail_at);
+
+        tick(&mut controller, &session, start + Duration::from_secs(1));
+        assert!(!controller.surface_retrying);
+        assert!(controller.error.is_none());
+        let packets = &output(&mut controller).packets;
+        assert_eq!(packets[0], query);
+        assert_eq!(
+            packets
+                .iter()
+                .filter(|packet| packet.as_slice() == query)
+                .count(),
+            1
+        );
+        assert_eq!(packets[1], [0xe0, 0x2a, 0x55]);
+        if fail_at > 0 {
+            assert_eq!(packets[fail_at], packets[1]);
+        }
+    }
+}
+
+#[test]
+fn mcu_feedback_stops_retrying_when_output_is_disabled_or_removed() {
+    let session = session();
+    let start = Instant::now();
+    for removed in [false, true] {
+        let mut controller = controller("Synthetic MCU", "Surface Output", Some(0));
+        tick(&mut controller, &session, start);
+        assert!(controller.surface_retrying);
+        if removed {
+            output(&mut controller).present = false;
+        } else {
+            controller.stop_feedback();
+        }
+        tick(&mut controller, &session, start + Duration::from_secs(1));
+        assert!(!controller.surface_retrying);
+        assert!(controller.feedback.is_none());
+    }
+}

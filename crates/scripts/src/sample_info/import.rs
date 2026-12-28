@@ -2,7 +2,7 @@
 // Sampler/Grain script contracts adapted from Nota DAW Team and contributors (2026).
 
 use ndms_project::PreparedAudio;
-use ndms_session::{PreparedSampleInfo, SampleInstrumentKind, TrackKind};
+use ndms_session::{DeviceKind, PreparedSampleInfo, SampleInstrumentKind, TrackKind};
 use serde::{Deserialize, Serialize};
 
 use super::{SampleInfo, SampleSnapshot};
@@ -10,11 +10,12 @@ use crate::{
     ScriptError, ScriptRun,
     arrangement::Arrangement,
     project_view::ProjectView,
-    wire::{Edit, RunMode},
+    wire::{DeviceAddress, Edit, RunMode},
 };
 
 #[cfg(feature = "worker")]
 pub(crate) const OPERATIONS: &[(&str, &[&str])] = &[
+    ("load_device_file", &["trackId", "deviceIndex", "path"]),
     ("add_session_audio_file", &["trackId", "scene", "path"]),
     (
         "load_chain_sample",
@@ -174,6 +175,10 @@ pub(crate) fn middle_c() -> u8 {
 }
 
 pub(crate) enum SampleDestination {
+    Chamber {
+        index: usize,
+        name: String,
+    },
     Slot {
         scene: usize,
         length: f64,
@@ -197,6 +202,9 @@ impl SampleDestination {
     ) -> ndms_session::Command {
         use ndms_session::Command;
         match self {
+            Self::Chamber { index, name } => {
+                Command::load_chamber_sample(track, index, asset, name)
+            }
             Self::Slot { scene, length } => {
                 Command::add_prepared_session_audio(track, scene, asset, length)
             }
@@ -217,6 +225,43 @@ pub(crate) fn stage_destination(
     used: &mut usize,
 ) -> Result<Option<(u32, SampleDestination)>, &'static str> {
     let (track, destination) = match *edit {
+        Edit::LoadDeviceFile {
+            track_id,
+            device_index,
+            ref path,
+        } => {
+            const CHAMBER: i32 = 20;
+            const USER_IR_MODE: usize = 6;
+            let name = approved_source(project, path, used)?.name.clone();
+            let device = if track_id == 0 {
+                project
+                    .master_devices
+                    .0
+                    .as_mut()
+                    .and_then(|chain| chain.get_mut(device_index))
+            } else {
+                let address = DeviceAddress::flat(track_id, DeviceKind::Audio, device_index);
+                project.parameter_device_mut(address).ok()
+            }
+            .ok_or("unknown Chamber device")?;
+            if device.hosted || device.kind != CHAMBER {
+                return Err("target is not a built-in Chamber effect");
+            }
+            if let Some(mode) = device
+                .parameters
+                .as_mut()
+                .and_then(|p| p.get_mut(USER_IR_MODE))
+            {
+                *mode = 1.0;
+            }
+            (
+                track_id,
+                SampleDestination::Chamber {
+                    index: device_index,
+                    name,
+                },
+            )
+        }
         Edit::AddSessionAudioFile {
             track_id,
             scene,

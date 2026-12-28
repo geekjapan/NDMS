@@ -350,6 +350,9 @@ impl<'a> Candidate<'a> {
             } => {
                 kit.create_reserved_track(self, *reservation, *rhythm)?;
             }
+            LoadFactoryKit { track, kit } => {
+                kit.replace_track(self, *track)?;
+            }
             CreateReservedSampleTrack {
                 reservation,
                 sample,
@@ -359,6 +362,23 @@ impl<'a> Candidate<'a> {
                 sample.install(self, track)?;
             }
             LoadInstrumentSample { track, sample } => sample.install(self, *track)?,
+            LoadChamberSample {
+                track,
+                index,
+                sample,
+            } => {
+                let device = if *track == TrackId::MASTER {
+                    self.ids.master_audio_device_id(*index)
+                } else {
+                    let track = self.track_index(*track)?;
+                    self.ids.0[track]
+                        .devices(DeviceKind::Audio)
+                        .get(*index)
+                        .copied()
+                }
+                .ok_or(SessionError::InvalidEdit("unknown Chamber device"))?;
+                sample.install(self, PreparedSampleTarget::Chamber { device })?;
+            }
             LoadChainSample {
                 track,
                 chain,
@@ -897,8 +917,17 @@ impl<'a> Candidate<'a> {
             } => {
                 crate::rack_transactions::apply(self, *rack, Some(*outer_chain), edit)?;
             }
-            CreateHostedInstrumentTrack { name, plugin_id } => {
-                self.create_track(crate::TrackKind::Instrument, name)?;
+            CreateHostedInstrumentTrack { name, plugin_id }
+            | CreateReservedHostedInstrumentTrack {
+                name, plugin_id, ..
+            } => {
+                let track = match command {
+                    CreateReservedHostedInstrumentTrack { reservation, .. } => {
+                        Some(reservation.id())
+                    }
+                    _ => None,
+                };
+                self.create_track_with_id(crate::TrackKind::Instrument, name, track)?;
                 let track = self.ids.0.last().expect("new instrument track identity").id;
                 crate::hosted::insert_instrument(self, track, *plugin_id, Some(name))?;
             }
@@ -919,6 +948,17 @@ impl<'a> Candidate<'a> {
                 Some(index) => crate::hosted::insert(self, *track, *index, *plugin_id, Some(name))?,
                 None => crate::hosted::insert_instrument(self, *track, *plugin_id, Some(name))?,
             },
+            ReplaceNamedHostedInstrument {
+                track,
+                plugin_id,
+                name,
+            } => {
+                let index = self.track_index(*track)?;
+                if let Some(device) = self.ids.0[index].instrument {
+                    crate::device::apply(self, &RemoveDevice { device })?;
+                }
+                crate::hosted::insert_instrument(self, *track, *plugin_id, Some(name))?;
+            }
             EditTrackBounce { track, edit } => crate::live_freeze::apply(self, *track, *edit)?,
             SetTrackFreeze { track, state } => {
                 let index = self.track_index(*track)?;

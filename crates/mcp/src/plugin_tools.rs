@@ -242,19 +242,15 @@ impl PluginPublication {
                 let plugin = self
                     .entry(args, true)
                     .ok_or("Unknown published instrument plug-in index")?;
-                let track = track_id(args)?;
-                let mut edits = Vec::with_capacity(2);
-                if let Some(device) = session.device_id(track, DeviceKind::Instrument, 0) {
-                    edits.push(Command::RemoveDevice { device });
-                }
-                edits.push(Command::InsertNamedHostedPlugin {
-                    track,
-                    index: None,
-                    plugin_id: plugin.id,
-                    name: plugin.name.clone(),
-                });
                 session
-                    .apply(session.stamp(), &edits)
+                    .apply(
+                        session.stamp(),
+                        &[Command::ReplaceNamedHostedInstrument {
+                            track: track_id(args)?,
+                            plugin_id: plugin.id,
+                            name: plugin.name.clone(),
+                        }],
+                    )
                     .map_err(crate::tools::session_error)?;
                 Ok(Value::Null)
             }

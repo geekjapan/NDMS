@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, path::Path};
 
 use ndms_effects::{ParameterInfo, builtin_parameters};
 use ndms_instruments::factory_kits::Kit;
@@ -27,7 +27,23 @@ pub(crate) fn install_factory_kit(
     let instrument = &candidate.manifest["tracks"][track]["instrument"];
     check_instrument(instrument)?;
     let old = read_bytes(&candidate.document, instrument)?;
-    let state = kit_state(kit, pads, &old)?;
+    let layout = Layout::parse(&old)?;
+    let state = kit_state(
+        kit,
+        pads,
+        &old[layout.selection..layout.sources],
+        params(&old, layout),
+    )?;
+    if let Some(previous) = instrument["state"].as_str() {
+        candidate.state_prune_candidates.insert(previous.to_owned());
+    }
+    candidate.sample_prune_candidates.extend(
+        crate::identity::items(&instrument["voiceSamples"])
+            .iter()
+            .filter_map(|voice| voice["sample"].as_str())
+            .filter(|path| candidate.document.prepared_audio(Path::new(path)).is_some())
+            .map(str::to_owned),
+    );
     let mut backing = Vec::new();
     let mut document = candidate.document.as_ref().clone();
     for (voice, pad) in pads.iter().enumerate() {
@@ -63,19 +79,28 @@ pub(crate) fn install_factory_kit(
 pub(crate) fn factory_kit_controls(
     kit: &Kit,
     pads: &[Option<usize>; VOICES],
+    previous: Option<&ScriptRhythmControls>,
 ) -> Result<ScriptRhythmControls, SessionError> {
-    let state = kit_state(kit, pads, &initial_bytes())?;
+    let old = initial_bytes();
+    let layout = Layout::parse(&old)?;
+    let values = previous.map_or_else(
+        || params(&old, layout),
+        |controls| controls.parameters().to_vec(),
+    );
+    let state = kit_state(kit, pads, &old[layout.selection..layout.sources], values)?;
     script_controls::capture_bytes(&state, [None; VOICES])
 }
 
 fn kit_state(
     kit: &Kit,
     pads: &[Option<usize>; VOICES],
-    old: &[u8],
+    pattern: &[u8],
+    mut values: Vec<f32>,
 ) -> Result<Vec<u8>, SessionError> {
+    if values.len() != super::PARAM_COUNT {
+        return Err(super::invalid_state());
+    }
     let sound = KitSound::new(kit, pads)?;
-    let layout = Layout::parse(old)?;
-    let mut values = params(old, layout);
     let mut kit_tail = b"RFX1".to_vec();
     kit_tail.extend([0; VOICES]);
     kit_tail.extend((kit.id.len() as u32).to_le_bytes());
@@ -156,7 +181,7 @@ fn kit_state(
     }
     let mut state = b"RTH4".to_vec();
     state.extend(values.into_iter().flat_map(f32::to_le_bytes));
-    state.extend_from_slice(&old[layout.selection..layout.sources]);
+    state.extend_from_slice(pattern);
     state.extend(pads.iter().map(|pad| u8::from(pad.is_some())));
     state.extend(tail.encode());
     Ok(state)

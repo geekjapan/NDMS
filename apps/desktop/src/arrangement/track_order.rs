@@ -239,6 +239,18 @@ impl Arrangement {
             .collect()
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(crate) fn hardware_surface_track_order(
+        session: &ProjectSession,
+        song: &Song,
+    ) -> Vec<TrackId> {
+        Outline::new(session, song)
+            .rows
+            .into_iter()
+            .map(|index| song.tracks[index].id)
+            .collect()
+    }
+
     pub(crate) fn headers_focused(&self, ctx: &egui::Context) -> bool {
         self.headers
             .focus

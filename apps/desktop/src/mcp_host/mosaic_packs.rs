@@ -52,7 +52,7 @@ impl Reviews {
         }
         ui.horizontal(|ui| {
             if ui.button("Choose Mosaic Samples folder…").clicked()
-                && let Some(path) = rfd::FileDialog::new()
+                && let Some(path) = crate::chooser::FileDialog::new()
                     .set_title("Select the Samples or NDMS catalog folder")
                     .pick_folder()
             {
@@ -75,7 +75,7 @@ impl Reviews {
         });
         ui.horizontal(|ui| {
             if ui.button("Choose Mosaic Packs folder…").clicked()
-                && let Some(path) = rfd::FileDialog::new()
+                && let Some(path) = crate::chooser::FileDialog::new()
                     .set_title("Select the Mosaic Packs preset folder")
                     .pick_folder()
             {

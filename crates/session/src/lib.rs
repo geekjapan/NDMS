@@ -21,6 +21,8 @@ pub use device::eq::read_eq_annotation_state;
 pub mod device_patch;
 mod edit;
 pub use edit::track_move_order;
+mod fader_history;
+use fader_history::FaderHistory;
 mod factory_kit;
 pub use factory_kit::{
     FactoryKitDestination, FactoryKitPreview, FactoryKitRecipe, FactoryKitRow, FactoryKitWork,
@@ -90,7 +92,10 @@ pub use device::rhythm::{
     RhythmEdit, RhythmFx, RhythmMacro, RhythmMacroDestination, RhythmMacroTarget, RhythmRow,
     RhythmState, RhythmStep, ScriptRhythmControls, ScriptRhythmPattern,
 };
-pub use device::{effect_uses_sidechain, preset, pristine_instrument, replace_instrument_row};
+pub use device::{
+    automation_targets_instrument_slot, effect_uses_sidechain, preset, pristine_instrument,
+    replace_instrument_row,
+};
 pub use hosted::{read_hosted_plugin_state, validate_hosted_automation};
 pub use identity::{ClipId, DeviceId, NoteId, TrackId, TrackReservation};
 pub use ndms_plugins::PluginId;
@@ -220,9 +225,27 @@ struct Snapshot {
 enum History {
     Snapshot(Snapshot),
     NoteStarts(Arc<NoteStarts>),
+    Fader(FaderHistory),
 }
 
 impl History {
+    fn open_fader(&self) -> bool {
+        matches!(self, Self::Fader(edit) if edit.is_open())
+    }
+
+    fn trim(entries: &mut VecDeque<Self>, limit: usize) {
+        let excess = entries
+            .iter()
+            .filter(|entry| !entry.open_fader())
+            .count()
+            .saturating_sub(limit);
+        for _ in 0..excess {
+            if let Some(first) = entries.iter().position(|entry| !entry.open_fader()) {
+                entries.remove(first);
+            }
+        }
+    }
+
     fn map_snapshots<'a>(
         current: &Snapshot,
         entries: impl DoubleEndedIterator<Item = &'a History>,
@@ -236,6 +259,11 @@ impl History {
                 Self::NoteStarts(patch) => {
                     let mut patch = patch.as_ref().clone();
                     Arc::make_mut(&mut snapshot.document).exchange_note_starts(&mut patch)?;
+                }
+                Self::Fader(edit) => {
+                    snapshot = edit.restore(&snapshot)?;
+                    out.push(Self::Fader(edit.clone()));
+                    continue;
                 }
             }
             out.push(map(&snapshot)?);
@@ -472,6 +500,11 @@ impl ProjectSession {
 
     pub fn device_id(&self, track: TrackId, kind: DeviceKind, index: usize) -> Option<DeviceId> {
         self.device_id_at_track_index(self.track_index(track)?, kind, index)
+    }
+
+    /// Resolve a Master audio insert to its identity for this session.
+    pub fn master_audio_device_id(&self, index: usize) -> Option<DeviceId> {
+        self.current.ids.master_audio_device_id(index)
     }
 
     /// Look up a device on an already resolved track row.
@@ -799,9 +832,7 @@ impl ProjectSession {
         let mut undo: VecDeque<_> =
             History::map_snapshots(&self.current, self.undo.iter(), map)?.into();
         undo.push_back(map(&before)?);
-        if undo.len() > UNDO_LIMIT {
-            undo.pop_front();
-        }
+        History::trim(&mut undo, UNDO_LIMIT);
         self.current = Snapshot {
             document: Arc::new(rebase.finish()),
             ids: Arc::new(ids),
@@ -824,7 +855,7 @@ impl ProjectSession {
     }
 
     pub fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
+        !self.redo.is_empty() && !self.undo.iter().any(History::open_fader)
     }
 
     /// Preview a batch against the committed snapshot. Each update starts from that snapshot.
@@ -1091,9 +1122,7 @@ impl ProjectSession {
         let previous = std::mem::replace(&mut self.current, preview.snapshot);
         if preview.record_history && !continuing {
             self.undo.push_back(History::Snapshot(previous));
-            if self.undo.len() > UNDO_LIMIT {
-                self.undo.pop_front();
-            }
+            History::trim(&mut self.undo, UNDO_LIMIT);
             self.redo.clear();
         }
         self.piano_folds.extend(preview.piano_folds);
@@ -1115,9 +1144,7 @@ impl ProjectSession {
             let patch = Arc::new(document.move_note_starts(plan.track, plan.clip, plan.values)?);
             self.saved.updated(document, &patch);
             self.undo.push_back(History::NoteStarts(patch));
-            if self.undo.len() > UNDO_LIMIT {
-                self.undo.pop_front();
-            }
+            History::trim(&mut self.undo, UNDO_LIMIT);
             self.redo.clear();
             self.stamp.revision = revision;
             return Ok(self.stamp);
@@ -1172,16 +1199,26 @@ impl ProjectSession {
                 Ok(())
             }
             History::NoteStarts(patch) => self.exchange_note_starts(patch),
+            History::Fader(edit) => {
+                self.saved.consolidate(&self.current.document)?;
+                edit.exchange(&mut self.current)
+            }
         }
     }
 
     pub fn undo(&mut self, expected: Stamp) -> Result<Stamp, SessionError> {
         self.check_stamp(expected)?;
         let revision = self.next_revision()?;
+        let had_open_faders = self.undo.iter().any(History::open_fader);
         let mut entry = self.undo.pop_back().ok_or(SessionError::NoUndo)?;
         if let Err(error) = self.exchange_history(&mut entry) {
             self.undo.push_back(entry);
             return Err(error);
+        }
+        if had_open_faders {
+            self.finish_manual_faders(|_, _| false);
+            History::trim(&mut self.undo, UNDO_LIMIT - 1);
+            self.redo.clear();
         }
         self.redo.push(entry);
         self.prune_manual_automation();
@@ -1191,6 +1228,9 @@ impl ProjectSession {
 
     pub fn redo(&mut self, expected: Stamp) -> Result<Stamp, SessionError> {
         self.check_stamp(expected)?;
+        if !self.can_redo() {
+            return Err(SessionError::NoRedo);
+        }
         let revision = self.next_revision()?;
         let mut entry = self.redo.pop().ok_or(SessionError::NoRedo)?;
         if let Err(error) = self.exchange_history(&mut entry) {
@@ -1276,6 +1316,7 @@ impl Snapshot {
         for command in commands {
             if let Command::CreateReservedTrack { reservation, .. }
             | Command::CreateReservedInstrumentTrack { reservation, .. }
+            | Command::CreateReservedHostedInstrumentTrack { reservation, .. }
             | Command::CreateReservedFactoryKitTrack { reservation, .. }
             | Command::CreateReservedSampleTrack { reservation, .. }
             | Command::GroupReservedTracks { reservation, .. } = command

@@ -22,7 +22,32 @@ mod controller;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod mcp;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+mod minilab;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod profiles;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+mod surface;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub(crate) use surface::DeviceKnob;
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const COMPANION_STORAGE: (&str, &str) = (
+    "midi-minilab-companion-mappings",
+    "midi-minilab-companion-profile",
+);
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn inventory_without_output(
+    inventory: &ndms_io::MidiInventory,
+    reserved: Option<i32>,
+) -> std::borrow::Cow<'_, ndms_io::MidiInventory> {
+    let Some(reserved) = reserved else {
+        return std::borrow::Cow::Borrowed(inventory);
+    };
+    let mut available = inventory.clone();
+    available.outputs.retain(|port| port.id != reserved);
+    std::borrow::Cow::Owned(available)
+}
 
 #[derive(Default)]
 pub(crate) struct GamepadActivity {
@@ -34,6 +59,12 @@ pub(crate) struct GamepadActivity {
 pub struct Monitor {
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     controller: Controller,
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    companion: Controller,
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pending_other_port: bool,
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    paired_main: Option<mapping::Port>,
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     simulated: std::collections::BTreeMap<String, Controller>,
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -47,20 +78,38 @@ impl Monitor {
     pub(crate) const PACKET_LIMIT: usize = controller::PACKET_LIMIT;
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    pub(crate) fn take_profile_action(&mut self) -> Option<(profiles::ProfileAction, u64)> {
-        self.controller.profile_action.take()
+    pub(crate) fn hardware_surface_meters(&self) -> bool {
+        self.controller.surface_feedback_enabled() || self.companion.surface_feedback_enabled()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(crate) fn take_profile_action(&mut self) -> Option<(profiles::ProfileAction, u64, bool)> {
+        self.controller
+            .profile_action
+            .take()
+            .map(|(action, timestamp)| (action, timestamp, false))
+            .or_else(|| {
+                self.companion
+                    .profile_action
+                    .take()
+                    .map(|(action, timestamp)| (action, timestamp, true))
+            })
     }
 
     pub(crate) fn end_automation_pass(&mut self) {
         // A delayed pre-stop CC must not become a second, manual edit after Stop.
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        self.controller.advance_cutoff();
+        {
+            self.controller.advance_cutoff();
+            self.companion.advance_cutoff();
+        }
     }
 
     pub fn load(_storage: Option<&dyn eframe::Storage>) -> Self {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         return Self {
             controller: Controller::load(_storage),
+            companion: Controller::load_at(_storage, COMPANION_STORAGE.0, COMPANION_STORAGE.1),
             ..Self::default()
         };
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -69,17 +118,27 @@ impl Monitor {
 
     pub fn save(&self, _storage: &mut dyn eframe::Storage) {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        self.controller.save(_storage);
+        {
+            self.controller.save(_storage);
+            self.companion
+                .save_at(_storage, COMPANION_STORAGE.0, COMPANION_STORAGE.1);
+        }
     }
 
     pub(crate) fn project_saved(&mut self, _session: &ProjectSession) {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        self.controller.project_saved(_session);
+        {
+            self.controller.project_saved(_session);
+            self.companion.project_saved(_session);
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn invalidate_device_locations(&mut self, session: &ProjectSession) {
         self.controller
+            .preferences
+            .invalidate_device_locations(session);
+        self.companion
             .preferences
             .invalidate_device_locations(session);
     }
@@ -115,13 +174,16 @@ impl Monitor {
         session: Option<&ProjectSession>,
         selected: Option<TrackId>,
     ) {
-        self.controller.show(ui, inventory, session, selected);
+        let reserved = self.companion.refresh_feedback_destination(inventory);
+        let primary_inventory = inventory_without_output(inventory, reserved);
+        self.controller
+            .show(ui, primary_inventory.as_ref(), session, selected);
         self.controller.rematch_profile(&self.profiles);
         ui.collapsing("Controller profiles", |ui| {
             let mut picked = None;
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Choose profile JSON files…").clicked() {
-                    picked = rfd::FileDialog::new()
+                    picked = crate::chooser::FileDialog::new()
                         .set_title("Choose controller profile files")
                         .add_filter("Controller profiles", &["json"])
                         .pick_files();
@@ -140,21 +202,90 @@ impl Monitor {
                 self.select_profile_files(paths);
             }
             if self.controller.input_connected() {
-                self.profiles
-                    .show_assignment(ui, &mut self.controller.profile);
-                self.controller.rematch_profile(&self.profiles);
+                self.controller.show_profile(ui, &self.profiles);
             }
             for warning in &self.profiles.warnings {
                 ui.label(warning);
             }
         });
+        self.controller.refresh_minilab_pair(inventory);
+        self.show_minilab_companion(ui, inventory, session, selected);
         for (name, controller) in &mut self.simulated {
             ui.collapsing(format!("Test controller · {name}"), |ui| {
-                self.profiles.show_assignment(ui, &mut controller.profile);
+                self.profiles
+                    .show_assignment(ui, &mut controller.profile, false);
                 controller.rematch_profile(&self.profiles);
                 controller.mapping_ui(ui, session, selected);
             });
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    fn show_minilab_companion(
+        &mut self,
+        ui: &mut eframe::egui::Ui,
+        inventory: &ndms_io::MidiInventory,
+        session: Option<&ProjectSession>,
+        selected: Option<TrackId>,
+    ) {
+        self.companion.companion_input = true;
+        let candidate = self
+            .controller
+            .preferences
+            .source
+            .as_ref()
+            .and_then(|main| {
+                let matching = self.controller.profile.active.as_ref()?;
+                (matching.id == profiles::MINILAB_MAIN)
+                    .then(|| profiles::paired_minilab(main, &inventory.inputs))
+                    .flatten()
+            });
+        if self.companion.input_connected() && self.companion.preferences.source != candidate {
+            self.companion.disconnect();
+        }
+        let Some(candidate) = candidate else {
+            self.paired_main = None;
+            return;
+        };
+        self.paired_main
+            .clone_from(&self.controller.preferences.source);
+        let primary_destination = self
+            .controller
+            .preferences
+            .destination
+            .as_ref()
+            .map(|port| port.id);
+        let mut available = inventory_without_output(inventory, primary_destination).into_owned();
+        available.inputs = vec![ndms_io::MidiPortInfo {
+            id: candidate.id,
+            name: candidate.name,
+        }];
+        ui.collapsing("MiniLab 3 transport port", |ui| {
+            ui.push_id("minilab-companion", |ui| {
+                self.companion.show(ui, &available, session, selected);
+                self.companion.rematch_profile(&self.profiles);
+            });
+        });
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    fn update_minilab_pair(&mut self) {
+        self.companion.suppress_mirrored_faders = self.companion.input_connected()
+            && self
+                .companion
+                .profile
+                .active
+                .as_ref()
+                .is_some_and(|profile| profile.id == profiles::MINILAB_MCU)
+            && self.controller.input_connected()
+            && !self.controller.listening_paused
+            && self.controller.preferences.source == self.paired_main
+            && self
+                .controller
+                .profile
+                .active
+                .as_ref()
+                .is_some_and(|profile| profile.id == profiles::MINILAB_MAIN);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -178,6 +309,7 @@ impl Monitor {
             return None;
         }
         self.controller.rematch_profile(&profiles);
+        self.companion.rematch_profile(&profiles);
         for controller in self.simulated.values_mut() {
             controller.rematch_profile(&profiles);
         }
@@ -314,11 +446,108 @@ impl Monitor {
         _editor: &mut crate::devices_editor::DeviceEditor,
         mut incoming: impl FnMut(bool, u8, u8, u8),
     ) -> (
-        Vec<Command>,
+        Vec<mapping::ControlEdit>,
         Vec<session_launch::Edge>,
         Vec<tool_learn::Trigger>,
     ) {
         self.controller.profile_actions_enabled = profile_actions_enabled;
+        self.companion.profile_actions_enabled = profile_actions_enabled;
+        self.companion.companion_input = true;
+        self.update_minilab_pair();
+        use ndms_io::MidiInputPoll::{Empty, Event};
+
+        let (primary, companion) = if *budget == 0 {
+            (Empty, Empty)
+        } else {
+            (self.controller.input_head(), self.companion.input_head())
+        };
+        // Keep FIFO order inside a port. A status at the head has no timestamp.
+        let companion_first = match (primary, companion) {
+            (_, Empty) => false,
+            (Empty, _) => true,
+            (Event(primary), Event(companion)) => companion.host_time < primary.host_time,
+            (Event(_), _) => true,
+            _ => false,
+        };
+        let other = if companion_first { primary } else { companion };
+        self.pending_other_port = other != Empty;
+        let peer = match other {
+            Event(packet) => Some(PeerPacket {
+                timestamp: packet.host_time,
+                companion: !companion_first,
+            }),
+            _ => None,
+        };
+
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        let surface = session
+            .filter(|_| enabled)
+            .and_then(|session| _editor.hosted_midi_surface(session));
+        #[cfg(not(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )))]
+        let surface: Option<hosted::Surface<'_>> = None;
+
+        let (mut commands, mut edits, mut launches, mut tools) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (owner, selected_port, head) in [
+            (&mut self.controller, !companion_first, primary),
+            (&mut self.companion, companion_first, companion),
+        ] {
+            if !selected_port && head != Empty {
+                continue;
+            }
+            let mut idle_budget = 0;
+            let budget = if selected_port {
+                &mut *budget
+            } else {
+                &mut idle_budget
+            };
+            #[cfg(any(
+                target_os = "macos",
+                all(
+                    any(windows, target_os = "linux"),
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            ))]
+            owner.set_device_knobs(
+                session
+                    .zip(selected)
+                    .filter(|_| owner.needs_device_knobs())
+                    .map_or_else(Vec::new, |(session, track)| {
+                        _editor.hardware_knobs(session, track, surface.as_ref())
+                    }),
+            );
+            let intent = (!owner.companion_input)
+                .then(|| hosted::take_intent(ctx))
+                .flatten();
+            let (next_commands, next_edits, next_launches, next_tools) = owner.poll_edits(
+                ctx,
+                (session, selected),
+                (enabled, writing_parameters),
+                (surface.as_ref(), intent),
+                &mut |note, channel, number, value| {
+                    if !companion_first {
+                        incoming(note, channel, number, value);
+                    }
+                },
+                Some((recording, budget, peer.filter(|_| selected_port))),
+            );
+            commands.extend(next_commands);
+            edits.extend(next_edits);
+            launches.extend(next_launches);
+            tools.extend(next_tools);
+        }
         #[cfg(any(
             target_os = "macos",
             all(
@@ -327,25 +556,17 @@ impl Monitor {
             )
         ))]
         {
-            let surface = session
-                .filter(|_| enabled)
-                .and_then(|session| _editor.hosted_midi_surface(session));
-            let (mut commands, edits, launches, tools) = self.controller.poll_with_hosted(
-                ctx,
-                (session, selected),
-                (enabled, writing_parameters),
-                (surface.as_ref(), hosted::take_intent(ctx)),
-                &mut incoming,
-                Some((recording, budget)),
-            );
             if let Some(session) = session.filter(|_| enabled) {
                 _editor.stage_hosted_midi(ctx, session, edits);
             }
-            if self.controller.profile_action.is_none() {
+            if (!self.pending_other_port || *budget == 0)
+                && self.controller.profile_action.is_none()
+                && self.companion.profile_action.is_none()
+            {
                 for controller in self.simulated.values_mut() {
                     commands.extend(
                         controller
-                            .poll_with_hosted(
+                            .poll_edits(
                                 ctx,
                                 (session, selected),
                                 (enabled, writing_parameters),
@@ -357,26 +578,13 @@ impl Monitor {
                     );
                 }
             }
-            (commands, launches, tools)
         }
-        #[cfg(not(any(
-            target_os = "macos",
-            all(
-                any(windows, target_os = "linux"),
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            )
-        )))]
-        {
-            let (commands, _, launches, tools) = self.controller.poll_with_hosted(
-                ctx,
-                (session, selected),
-                (enabled, writing_parameters),
-                (None, None),
-                &mut incoming,
-                Some((recording, budget)),
-            );
-            (commands, launches, tools)
-        }
+        (commands, launches, tools)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(crate) fn pending_other_port(&self) -> bool {
+        self.pending_other_port
     }
 
     #[cfg(any(
@@ -421,15 +629,239 @@ impl Monitor {
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 impl crate::Desktop {
+    pub(crate) fn dispatch_hardware_controller_commands(
+        &mut self,
+        commands: Vec<mapping::ControlEdit>,
+        ctx: &Context,
+    ) {
+        let mut ordinary = Vec::new();
+        let mut latest = [[None; 9]; 2];
+        for mapping::ControlEdit {
+            command,
+            gesture,
+            companion,
+        } in commands
+        {
+            let Some(gesture) = gesture else {
+                ordinary.push(command);
+                continue;
+            };
+            let movement = &mut latest[usize::from(companion)][gesture.strip];
+            let previous = movement
+                .and_then(|(touch, stamp)| (touch == gesture.touch).then_some(stamp))
+                .or(gesture.previous);
+            if !ordinary.is_empty() {
+                self.dispatch(
+                    crate::Action::ControllerCommands(std::mem::take(&mut ordinary)),
+                    ctx,
+                );
+            }
+            let Some(stamp) = self
+                .workspace
+                .as_ref()
+                .map(|workspace| workspace.session.stamp())
+            else {
+                return;
+            };
+            if self.sample_hardware_fader(stamp, &command) {
+                continue;
+            }
+
+            let mut committed = None;
+            self.edit(ctx, |session| {
+                let after = session.apply_manual_fader(stamp, &command, previous)?;
+                committed = (after != stamp).then_some(after);
+                Ok(after)
+            });
+            if let Some(stamp) = committed {
+                *movement = Some((gesture.touch, stamp));
+                let owner = if companion {
+                    &mut self.midi_monitor.companion
+                } else {
+                    &mut self.midi_monitor.controller
+                };
+                owner.surface.committed(gesture, stamp);
+            }
+        }
+        if !ordinary.is_empty() {
+            self.dispatch(crate::Action::ControllerCommands(ordinary), ctx);
+        }
+    }
+
+    pub(crate) fn release_inactive_hardware_faders(&mut self, ctx: &Context) {
+        let inactive = self
+            .hardware_fader_targets()
+            .into_iter()
+            .filter(|&target| {
+                !self.midi_monitor.controller.surface.active_touch(target)
+                    && !self.midi_monitor.companion.surface.active_touch(target)
+            })
+            .collect::<Vec<_>>();
+        for target in inactive {
+            self.release_hardware_fader(target, ctx);
+        }
+        if let Some(workspace) = &mut self.workspace {
+            let monitor = &self.midi_monitor;
+            workspace.session.finish_manual_faders(|target, stamp| {
+                monitor.controller.surface.holds_movement(target, stamp)
+                    || monitor.companion.surface.holds_movement(target, stamp)
+            });
+        }
+    }
+
+    pub(crate) fn sync_hardware_surface_tracks(&mut self) {
+        for controller in [
+            &mut self.midi_monitor.controller,
+            &mut self.midi_monitor.companion,
+        ] {
+            if controller.profile.protocol().is_some() && controller.input_connected() {
+                controller.surface_track_order =
+                    self.workspace.as_ref().map_or_else(Vec::new, |workspace| {
+                        crate::arrangement::Arrangement::hardware_surface_track_order(
+                            &workspace.session,
+                            &workspace.song,
+                        )
+                    });
+            }
+        }
+    }
+
+    pub(crate) fn update_hardware_surface(&mut self, ctx: &Context) {
+        self.update_minilab_output(ctx);
+        for controller in [
+            &mut self.midi_monitor.controller,
+            &mut self.midi_monitor.companion,
+        ] {
+            let knobs = self
+                .workspace
+                .as_ref()
+                .filter(|_| controller.surface_device_mode())
+                .and_then(|workspace| Some((workspace, workspace.selected_track()?)))
+                .map_or_else(Vec::new, |(workspace, track)| {
+                    #[cfg(any(
+                        target_os = "macos",
+                        all(
+                            any(windows, target_os = "linux"),
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        )
+                    ))]
+                    let hosted = self.device_editor.hosted_midi_surface(&workspace.session);
+                    #[cfg(not(any(
+                        target_os = "macos",
+                        all(
+                            any(windows, target_os = "linux"),
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        )
+                    )))]
+                    let hosted = None;
+                    self.device_editor
+                        .hardware_knobs(&workspace.session, track, hosted.as_ref())
+                });
+            let page = controller.device_knob_page(&knobs);
+            let readback = self
+                .workspace
+                .as_ref()
+                .filter(|_| controller.surface_feedback_enabled() && !self.exit_approved)
+                .map(|workspace| {
+                    let meter = &workspace.song.meter;
+                    let beat = self.playback.beat.max(0.0);
+                    let bar = meter.bar_at_beat(beat);
+                    surface::Readback {
+                        session: &workspace.session,
+                        selected: workspace.selected_track(),
+                        playing: self.playback.playing,
+                        recording: self.recording.session_capture()
+                            || self.recording.arrangement_rolling_transport(),
+                        looping: workspace.session.document().manifest()["transport"]["loopOn"]
+                            == true,
+                        position: (u64::from(bar), beat - meter.beat_at_bar(bar)),
+                        levels: self.playback.mixer_meters(&workspace.session).0,
+                        knobs: page,
+                        master_volume: self
+                            .playback
+                            .mixer_master_controls(&workspace.session)
+                            .map(|controls| f64::from(controls[0])),
+                    }
+                });
+            controller.surface_feedback(readback);
+        }
+    }
+
+    fn update_minilab_output(&mut self, ctx: &Context) {
+        let readback = self.workspace.as_ref().filter(|_| {
+            self.midi_monitor.controller.minilab_feedback_enabled() && !self.exit_approved
+        });
+        if let Some(workspace) = readback {
+            let session = &workspace.session;
+            let track = workspace.selected_track();
+            let device =
+                track.and_then(|track| self.device_editor.hardware_focus_name(session, track));
+            #[cfg(any(
+                target_os = "macos",
+                all(
+                    any(windows, target_os = "linux"),
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            ))]
+            let hosted = self.device_editor.hosted_midi_surface(session);
+            #[cfg(not(any(
+                target_os = "macos",
+                all(
+                    any(windows, target_os = "linux"),
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            )))]
+            let hosted = None;
+            let knobs = track.map_or_else(Vec::new, |track| {
+                self.device_editor
+                    .hardware_knobs(session, track, hosted.as_ref())
+            });
+            self.publish_parameter_latches(ctx);
+            let latches = crate::record::parameters::read_latches(ctx, session.stamp());
+            self.midi_monitor
+                .controller
+                .minilab_feedback(Some(minilab::Readback {
+                    session,
+                    track,
+                    device: device.as_ref().map(|(_, name)| name.as_str()),
+                    device_id: device.as_ref().map(|(id, _)| *id),
+                    knobs: &knobs,
+                    hosted: hosted.as_ref(),
+                    latches: &latches,
+                    playing: self.playback.playing,
+                    recording: self.recording.session_capture()
+                        || self.recording.arrangement_rolling_transport(),
+                    looping: session.document().manifest()["transport"]["loopOn"] == true,
+                }));
+        } else {
+            self.midi_monitor.controller.minilab_feedback(None);
+        }
+    }
+
     pub(crate) fn dispatch_ordered_profile_action(
         &mut self,
         ctx: &Context,
         action: profiles::ProfileAction,
         timestamp: u64,
+        companion: bool,
     ) {
+        if let profiles::ProfileAction::TouchFader(target, strip) = action {
+            let monitor = &mut self.midi_monitor;
+            let (owner, peer) = if companion {
+                (&mut monitor.companion, &monitor.controller)
+            } else {
+                (&mut monitor.controller, &monitor.companion)
+            };
+            if peer.surface.active_touch(target) {
+                owner.surface.reject_touch(strip);
+                return;
+            }
+        }
         self.midi_monitor.controller.applying_profile_at = Some(timestamp);
+        self.midi_monitor.companion.applying_profile_at = Some(timestamp);
         self.dispatch_profile_action(ctx, action);
         self.midi_monitor.controller.applying_profile_at = None;
+        self.midi_monitor.companion.applying_profile_at = None;
     }
 
     fn dispatch_profile_action(&mut self, ctx: &Context, action: profiles::ProfileAction) {
@@ -439,6 +871,41 @@ impl crate::Desktop {
             studio::{self, SessionSelection},
         };
         use profiles::ProfileAction::*;
+
+        if let TouchFader(target, _) = action {
+            let ndms_session::AutomationTarget::Volume { track } = target else {
+                return;
+            };
+            let Some(workspace) = &self.workspace else {
+                return;
+            };
+            if !self.controller_launch_available()
+                || self.hardware_fader_targets().contains(&target)
+            {
+                return;
+            }
+            let Some(index) = workspace.session.track_index(track) else {
+                return;
+            };
+            let value = workspace.session.document().manifest()["tracks"][index]["volume"]
+                .as_f64()
+                .unwrap_or(1.0);
+            let stamp = workspace.session.stamp();
+            if !self.sample_hardware_fader(stamp, &Command::SetVolume { track, value })
+                && !self.recording.busy()
+            {
+                self.edit(ctx, |session| session.touch_track_volume(stamp, track));
+            }
+            return;
+        }
+        if let ReleaseFader(target) = action {
+            if !self.midi_monitor.controller.surface.active_touch(target)
+                && !self.midi_monitor.companion.surface.active_touch(target)
+            {
+                self.release_hardware_fader(target, ctx);
+            }
+            return;
+        }
 
         if !self.controller_launch_available()
             || self.recording.busy() && !matches!(action, Stop | Record | ToggleSlot)
@@ -476,7 +943,35 @@ impl crate::Desktop {
                 };
                 Action::Seek(meter.beat_at_bar(target))
             }
-            Track(direction) => {
+            SelectStrip(track) => Action::SelectTrack(track),
+            ArmStrip(track) => {
+                let Some(index) = workspace.session.track_index(track) else {
+                    return;
+                };
+                let value =
+                    workspace.session.document().manifest()["tracks"][index]["armed"] != true;
+                Action::ControllerCommands(vec![Command::SetArmed { track, value }])
+            }
+            MuteStrip(track) | SoloStrip(track) => {
+                let Some(index) = workspace.session.track_index(track) else {
+                    return;
+                };
+                let row = &workspace.session.document().manifest()["tracks"][index];
+                let command = if matches!(action, MuteStrip(_)) {
+                    Command::SetMute {
+                        track,
+                        value: row["mute"] != true,
+                    }
+                } else {
+                    Command::SetSolo {
+                        track,
+                        value: row["solo"] != true,
+                    }
+                };
+                Action::ControllerCommands(vec![command])
+            }
+            SurfaceChannel(_) if self.view != View::Session => return,
+            Track(direction) | SurfaceChannel(direction) => {
                 let (order, selection) = if self.view == View::Session {
                     (
                         self.studio.controller_track_order(ctx, &workspace.session),
@@ -512,7 +1007,9 @@ impl crate::Desktop {
                 let Some(index) = workspace.session.track_index(track) else {
                     return;
                 };
-                self.midi_monitor.controller.profile.follow_track(index);
+                if matches!(action, Track(_)) {
+                    self.midi_monitor.controller.profile.follow_track(index);
+                }
                 self.dispatch(Action::SelectTrack(track), ctx);
                 if let Some(workspace) = self.workspace.as_mut() {
                     workspace.arrangement.reveal_track(track);
@@ -570,6 +1067,35 @@ impl crate::Desktop {
         };
         self.dispatch(action, ctx);
     }
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn f1055_open_companion_output_is_excluded_from_primary_choices() {
+    let port = |id, name: &str| ndms_io::MidiPortInfo {
+        id,
+        name: name.into(),
+    };
+    let inventory = ndms_io::MidiInventory {
+        backend: None,
+        inputs: vec![port(7, "Main input")],
+        outputs: vec![port(7, "Companion out"), port(8, "Main out")],
+        error: None,
+    };
+    let mut monitor = Monitor::default();
+    monitor.companion.preferences.destination = Some(mapping::Port::from(&inventory.outputs[0]));
+
+    let reserved = monitor.companion.refresh_feedback_destination(&inventory);
+    let available = inventory_without_output(&inventory, reserved);
+    assert_eq!(available.outputs.len(), 2);
+
+    let available = inventory_without_output(&inventory, Some(7));
+    assert_eq!(available.inputs[0].id, 7);
+    assert_eq!(available.outputs.len(), 1);
+    assert_eq!(available.outputs[0].id, 8);
 }
 
 #[cfg(all(
@@ -744,7 +1270,7 @@ fn f1055_bundled_transport_and_jog_respect_edges_and_simulator_scope() {
     let catalog = profiles::Catalog::default();
     let mut runtime = Runtime::default();
     let port = "KL Essential 61 mk3 MIDI";
-    assert!(runtime.rematch(&catalog, port));
+    assert!(runtime.rematch(&catalog, port, true));
     let intent = |runtime: &Runtime, cc, value, held| {
         let word = u32::from_be_bytes([0x20, 0xb0, cc, value]);
         let event = ndms_io::MidiEvent::new(0, &[word]).unwrap();
@@ -770,7 +1296,7 @@ fn f1055_bundled_transport_and_jog_respect_edges_and_simulator_scope() {
     );
     assert_eq!(intent(&runtime, 117, 127, true), None);
     assert_eq!(intent(&runtime, 117, 0, true), None);
-    assert!(runtime.rematch(&catalog, "MiniLab 3 MIDI"));
+    assert!(runtime.rematch(&catalog, "MiniLab 3 MIDI", true));
     assert_eq!(
         intent(&runtime, 29, 62, false),
         Some(ProfileAction::Track(-1))
@@ -1225,4 +1751,1168 @@ fn f1055_ordered_keylab_encoder_push_launches_and_stops_selected_clip() {
     poll_keylab_for_test(&mut app, &ctx, &[[0xb0, 117, 127]]);
     wait_for_slot(&mut app, false);
     assert!(app.playback.playing);
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn f1055_surface_touch_undo_survives_poll_boundaries_and_stops_at_release() {
+    use crate::Action;
+
+    let (mut app, ctx) = hardware_for_test(serde_json::json!({
+        "formatVersion": 39,
+        "tracks": [{"type":0,"volume":0.75}, {"type":0,"volume":0.75}],
+    }));
+    fn volume(app: &crate::Desktop) -> f64 {
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["tracks"][0]["volume"]
+            .as_f64()
+            .unwrap()
+    }
+    poll_hardware_for_test(&mut app, &ctx, &[[0x90, 104, 127], [0xe0, 0, 30]], false);
+    assert!((volume(&app) - 3840.0 / 16383.0 * 1.5).abs() < 1e-8);
+    poll_hardware_for_test(&mut app, &ctx, &[[0xe0, 5, 32], [0x90, 104, 0]], false);
+    assert!((volume(&app) - 4101.0 / 16383.0 * 1.5).abs() < 1e-8);
+    poll_hardware_for_test(
+        &mut app,
+        &ctx,
+        &[[0x90, 104, 127], [0xe0, 0, 120], [0x90, 104, 0]],
+        false,
+    );
+    assert!((volume(&app) - 15360.0 / 16383.0 * 1.5).abs() < 1e-8);
+    app.dispatch(Action::Undo, &ctx);
+    assert!((volume(&app) - 4101.0 / 16383.0 * 1.5).abs() < 1e-8);
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(volume(&app), 0.75);
+    assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn f1055_overlapping_fader_touches_keep_independent_undo_steps() {
+    use crate::Action;
+
+    for protocol in [surface::Protocol::Mcu, surface::Protocol::Hui] {
+        let (mut app, ctx) = hardware_for_test(serde_json::json!({
+            "formatVersion": 39,
+            "tracks": [{"type":0,"volume":0.75}, {"type":0,"volume":0.5}],
+        }));
+        let monitor = &mut app.midi_monitor;
+        monitor.controller.preferences.source.as_mut().unwrap().name =
+            format!("Synthetic {}", protocol.id());
+        monitor.controller.rematch_profile(&monitor.profiles);
+        assert_eq!(monitor.controller.profile.protocol(), Some(protocol));
+        let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+        let mix = |app: &crate::Desktop| {
+            let tracks = &app
+                .workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest()["tracks"];
+            (
+                tracks[0]["volume"].as_f64().unwrap(),
+                tracks[1]["volume"].as_f64().unwrap(),
+                tracks[0]["mute"].as_bool().unwrap_or(false),
+            )
+        };
+
+        let touch = |strip: u8, down| match protocol {
+            surface::Protocol::Mcu => vec![[0x90, 104 + strip, if down { 127 } else { 0 }]],
+            surface::Protocol::Hui => {
+                vec![[0xb0, 0x0f, strip], [0xb0, 0x2f, if down { 64 } else { 0 }]]
+            }
+        };
+        let movement = |first: u8, second: u8| match protocol {
+            surface::Protocol::Mcu => vec![[0xe0, 0, first], [0xe1, 0, second]],
+            surface::Protocol::Hui => vec![
+                [0xb0, 0, first],
+                [0xb0, 0x20, 0],
+                [0xb0, 1, second],
+                [0xb0, 0x21, 0],
+            ],
+        };
+        let mut start = touch(0, true);
+        start.extend(touch(1, true));
+        start.extend(movement(20, 32));
+        poll_hardware_for_test(&mut app, &ctx, &start, false);
+        app.dispatch(
+            Action::Commands(vec![Command::SetMute { track, value: true }]),
+            &ctx,
+        );
+        for step in 1..=70 {
+            poll_hardware_for_test(&mut app, &ctx, &movement(20 + step, 32 + step), false);
+        }
+        let mut release = touch(0, false);
+        release.extend(touch(1, false));
+        poll_hardware_for_test(&mut app, &ctx, &release, false);
+
+        let gain = |high: u8| f64::from(high) * 128.0 / 16383.0 * 1.5;
+        let initial = (0.75, 0.5, false);
+        let final_mix = (gain(90), gain(102), true);
+        assert_eq!(mix(&app), final_mix, "{protocol:?}");
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(mix(&app), (gain(90), gain(102), false), "{protocol:?}");
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(mix(&app), (gain(90), initial.1, false), "{protocol:?}");
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(mix(&app), initial, "{protocol:?}");
+        assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(mix(&app), (gain(90), initial.1, false), "{protocol:?}");
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(mix(&app), (gain(90), gain(102), false), "{protocol:?}");
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(mix(&app), final_mix, "{protocol:?}");
+        assert!(!app.workspace.as_ref().unwrap().session.can_redo());
+    }
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn f1055_single_poll_keeps_fader_and_mute_undo_in_packet_order() {
+    use crate::Action;
+
+    for fader_first in [false, true] {
+        let (mut app, ctx) = hardware_for_test(serde_json::json!({
+            "formatVersion": 39,
+            "tracks": [{"type":0,"volume":0.75}],
+        }));
+        let (fader, mute) = ([0xe0, 0, 32], [0x90, 16, 127]);
+        let (first, second) = if fader_first {
+            (fader, mute)
+        } else {
+            (mute, fader)
+        };
+        poll_hardware_for_test(
+            &mut app,
+            &ctx,
+            &[[0x90, 104, 127], first, second, [0x90, 104, 0]],
+            false,
+        );
+        let mix = |app: &crate::Desktop| {
+            let track = &app
+                .workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest()["tracks"][0];
+            (track["volume"].as_f64().unwrap(), track["mute"] == true)
+        };
+        let gain = 4096.0 / 16383.0 * 1.5;
+        assert_eq!(mix(&app), (gain, true));
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(
+            mix(&app),
+            if fader_first {
+                (gain, false)
+            } else {
+                (0.75, true)
+            }
+        );
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(mix(&app), (0.75, false));
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(
+            mix(&app),
+            if fader_first {
+                (gain, false)
+            } else {
+                (0.75, true)
+            }
+        );
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(mix(&app), (gain, true));
+    }
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn f1055_hardware_protocols_are_unavailable_to_remote_simulator() {
+    use ndms_mcp::ControllerAction;
+    let (mut app, ctx) = keylab_for_test(serde_json::json!({
+        "formatVersion":39,"tracks":[{"type":0,"volume":0.75}],
+    }));
+    let session = &app.workspace.as_ref().unwrap().session;
+    let monitor = &mut app.midi_monitor;
+    let port = "Synthetic HUI".to_owned();
+    let injected = ControllerAction::Inject {
+        port: port.clone(),
+        packets: vec![[0xb0, 0, 100], [0xb0, 0x20, 10]],
+    };
+    assert!(monitor.mcp(&injected, session, None).is_ok());
+    let selected = ControllerAction::SetController {
+        uid: format!("test:{port}"),
+        profile: Some("mcu".into()),
+        enabled: None,
+        pickup: None,
+    };
+    assert!(monitor.mcp(&selected, session, None).is_err());
+    assert!(
+        monitor
+            .poll(
+                &ctx,
+                Some(session),
+                session.track_id(0),
+                true,
+                |_, _, _, _| {}
+            )
+            .is_empty()
+    );
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+fn hardware_for_test(manifest: serde_json::Value) -> (crate::Desktop, Context) {
+    let (mut app, ctx) = keylab_for_test(manifest);
+    let monitor = &mut app.midi_monitor;
+    monitor.controller.preferences.source = Some(mapping::Port {
+        id: 1500,
+        name: "Synthetic MCU".into(),
+    });
+    monitor.controller.profile.choice = None;
+    monitor
+        .controller
+        .sync_project(app.workspace.as_ref().map(|workspace| &workspace.session));
+    monitor.controller.rematch_profile(&monitor.profiles);
+    (app, ctx)
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+fn poll_hardware_for_test(
+    app: &mut crate::Desktop,
+    ctx: &Context,
+    packets: &[[u8; 3]],
+    disconnect: bool,
+) {
+    let mut input = packets.to_vec();
+    if !disconnect {
+        input.resize(Monitor::PACKET_LIMIT, [0xb0, 127, 0]);
+    }
+    app.midi_monitor
+        .controller
+        .queue_physical_for_test(&app.workspace.as_ref().unwrap().session, &input);
+    app.poll_midi_controller(ctx);
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn f1055_surface_touch_parameters_close_on_release_and_disconnect() {
+    for disconnect in [false, true] {
+        let (mut app, ctx) = hardware_for_test(serde_json::json!({
+            "formatVersion": 39,
+            "tracks": [{"type":0,"volume":0.75}, {"type":0,"volume":0.75}],
+        }));
+        app.dispatch(crate::Action::ToggleTempoRecording, &ctx);
+        app.playback.playing = true;
+        app.playback.beat = 2.0;
+        poll_hardware_for_test(
+            &mut app,
+            &ctx,
+            &[
+                [0x90, 104, 127],
+                [0xe0, 0, 32],
+                [0x90, 105, 127],
+                [0xe1, 0, 48],
+            ],
+            false,
+        );
+        assert_eq!(app.hardware_fader_targets().len(), 2);
+        app.playback.beat = 3.0;
+        poll_hardware_for_test(
+            &mut app,
+            &ctx,
+            if disconnect {
+                &[[0xe0, 5, 40]]
+            } else {
+                &[[0x90, 104, 0]]
+            },
+            disconnect,
+        );
+        assert_eq!(app.hardware_fader_targets().len(), usize::from(!disconnect));
+        let session = &app.workspace.as_ref().unwrap().session;
+        let tracks = &session.document().manifest()["tracks"];
+        assert_eq!(
+            tracks[0]["automation"][0]["points"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["beat"],
+            3.0
+        );
+        if disconnect {
+            let value = tracks[0]["automation"][0]["points"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["value"]
+                .as_f64()
+                .unwrap();
+            assert!((value - 5125.0 / 16383.0 * 1.5).abs() < 1e-8);
+        } else {
+            assert!(tracks[1]["automation"].is_null());
+            app.playback.beat = 4.0;
+            poll_hardware_for_test(&mut app, &ctx, &[[0x80, 105, 64]], false);
+            let session = &app.workspace.as_ref().unwrap().session;
+            assert_eq!(
+                session.document().manifest()["tracks"][1]["automation"][0]["points"]
+                    .as_array()
+                    .unwrap()
+                    .last()
+                    .unwrap()["beat"],
+                4.0
+            );
+        }
+        assert!(app.hardware_fader_targets().is_empty());
+    }
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn f1055_surface_order_follows_groups_then_returns_and_knobs_follow_modes() {
+    let (mut app, ctx) = hardware_for_test(serde_json::json!({
+        "formatVersion": 39,
+        "tracks": [
+            {"type": 2, "name": "Return", "volume": 0.75},
+            {"type": 3, "name": "Group", "volume": 0.75},
+            {"type": 0, "name": "Unrelated", "volume": 0.75},
+            {"type": 0, "name": "Child", "groupId": 1, "volume": 0.75,
+                "devices": [{"builtinKind": 4, "params": [0.8]}]},
+        ],
+    }));
+    let child = app.workspace.as_ref().unwrap().session.track_id(3).unwrap();
+    poll_hardware_for_test(&mut app, &ctx, &[[0x90, 25, 127], [0xe3, 0, 0]], false);
+    assert_eq!(
+        app.workspace.as_ref().unwrap().selected_track(),
+        Some(child)
+    );
+    assert_eq!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["tracks"][0]["volume"],
+        0.0
+    );
+
+    app.midi_monitor
+        .controller
+        .profile
+        .set_mode(profiles::Mode::Device);
+    poll_hardware_for_test(&mut app, &ctx, &[[0xb0, 16, 4]], false);
+    let tracks = &app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()["tracks"];
+    assert!(tracks[3]["devices"][0]["params"][0].as_f64().unwrap() > 0.8);
+
+    app.midi_monitor
+        .controller
+        .profile
+        .set_mode(profiles::Mode::Send(0));
+    poll_hardware_for_test(&mut app, &ctx, &[[0xb0, 17, 8], [0xb0, 19, 8]], false);
+    let tracks = &app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()["tracks"];
+    assert_eq!(tracks[3]["sends"][0], 0.125);
+    assert!(tracks[0]["sends"][0].is_null());
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn f1055_arturia_companion_runs_transport_and_only_skips_paired_mirrored_faders() {
+    let rows = (0..5)
+        .map(|_| serde_json::json!({"type":0,"volume":0.75}))
+        .collect::<Vec<_>>();
+    let (mut app, ctx) = hardware_for_test(serde_json::json!({"formatVersion":39,"tracks":rows}));
+    let monitor = &mut app.midi_monitor;
+    let main = mapping::Port {
+        id: 7,
+        name: "MiniLab 3 MIDI".into(),
+    };
+    monitor.paired_main = Some(main.clone());
+    monitor.controller.preferences.source = Some(main);
+    monitor.controller.profile.pickup_choice = Some(false);
+    monitor.controller.rematch_profile(&monitor.profiles);
+    monitor.companion.preferences.source = Some(mapping::Port {
+        id: 8,
+        name: "MIDIIN3 (MiniLab3)".into(),
+    });
+    monitor.companion.profile.pickup_choice = Some(false);
+    monitor.companion.rematch_profile(&monitor.profiles);
+    let session = &app.workspace.as_ref().unwrap().session;
+    monitor.controller.sync_project(Some(session));
+    monitor.companion.sync_project(Some(session));
+    let now = ndms_io::midi_host_time();
+    monitor
+        .controller
+        .queue_timed_for_test(session, [(now, [0xb0, 14, 32])], true);
+    monitor.companion.queue_timed_for_test(
+        session,
+        [
+            (now, [0xe0, 127, 127]),
+            (now, [0xe4, 0, 16]),
+            (now, [0x90, 86, 127]),
+        ],
+        true,
+    );
+    app.poll_midi_controller(&ctx);
+    let manifest = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest();
+    let volume = |index: usize| manifest["tracks"][index]["volume"].as_f64().unwrap();
+    assert!((volume(0) - 32.0 / 127.0 * 1.5).abs() < 1e-8);
+    assert!((volume(4) - 2048.0 / 16383.0 * 1.5).abs() < 1e-8);
+    assert_eq!(manifest["transport"]["loopOn"], true);
+
+    let monitor = &mut app.midi_monitor;
+    let session = &app.workspace.as_ref().unwrap().session;
+    monitor.controller.disconnect();
+    monitor.companion.rematch_profile(&monitor.profiles);
+    monitor
+        .companion
+        .queue_physical_for_test(session, &[[0xe0, 0, 64], [0xe0, 0, 30]]);
+    app.poll_midi_controller(&ctx);
+    let manifest = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest();
+    let volume = manifest["tracks"][0]["volume"].as_f64().unwrap();
+    assert!((volume - 3840.0 / 16383.0 * 1.5).abs() < 1e-8);
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn f1055_companion_touch_does_not_own_primary_mapping_to_same_gain() {
+    let (mut app, ctx) = paired_gain_for_test();
+    let poll = |app: &mut crate::Desktop, primary: &[[u8; 3]], companion: &[[u8; 3]]| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        for (controller, packets) in [
+            (&mut app.midi_monitor.controller, primary),
+            (&mut app.midi_monitor.companion, companion),
+        ] {
+            let now = ndms_io::midi_host_time();
+            controller.queue_timed_for_test(
+                session,
+                packets.iter().map(|&packet| (now, packet)),
+                true,
+            );
+        }
+        app.poll_midi_controller(&ctx);
+    };
+    let gain = |app: &crate::Desktop| {
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["tracks"][4]["volume"]
+            .as_f64()
+            .unwrap()
+    };
+    poll(&mut app, &[], &[[0x90, 108, 127], [0xe4, 0, 32]]);
+    assert_eq!(gain(&app), 4096.0 / 16383.0 * 1.5);
+    poll(&mut app, &[[0xb0, 70, 70]], &[[0xe4, 0, 48]]);
+    poll(&mut app, &[], &[[0x90, 108, 0]]);
+    assert_eq!(gain(&app), 6144.0 / 16383.0 * 1.5);
+    for expected in [70.0 / 127.0 * 1.5, 4096.0 / 16383.0 * 1.5, 0.75] {
+        app.dispatch(crate::Action::Undo, &ctx);
+        assert_eq!(gain(&app), expected);
+    }
+    assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+
+    app.dispatch(crate::Action::ToggleTempoRecording, &ctx);
+    app.playback.playing = true;
+    app.playback.beat = 2.0;
+    poll(&mut app, &[], &[[0x90, 108, 127], [0xe4, 0, 32]]);
+    app.playback.beat = 3.0;
+    poll(&mut app, &[[0xb0, 70, 100]], &[[0xe4, 0, 32]]);
+    app.playback.beat = 4.0;
+    poll(&mut app, &[], &[[0x90, 108, 0]]);
+    let points = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()["tracks"][4]["automation"][0]["points"]
+        .as_array()
+        .unwrap();
+    assert_eq!(points.last().unwrap()["beat"], 4.0);
+    assert_eq!(points.last().unwrap()["value"], 4096.0 / 16383.0 * 1.5);
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+fn paired_gain_for_test() -> (crate::Desktop, Context) {
+    let rows = vec![serde_json::json!({"type":0,"volume":0.75}); 5];
+    let (mut app, ctx) = hardware_for_test(serde_json::json!({"formatVersion":39,"tracks":rows}));
+    let monitor = &mut app.midi_monitor;
+    let primary = mapping::Port {
+        id: 7,
+        name: "MiniLab 3 MIDI".into(),
+    };
+    monitor.paired_main = Some(primary.clone());
+    monitor.controller.preferences.source = Some(primary.clone());
+    monitor.controller.profile.pickup_choice = Some(false);
+    monitor.controller.rematch_profile(&monitor.profiles);
+    monitor.companion.preferences.source = Some(mapping::Port {
+        id: 8,
+        name: "MIDIIN3 (MiniLab3)".into(),
+    });
+    monitor.companion.rematch_profile(&monitor.profiles);
+    let session = &app.workspace.as_ref().unwrap().session;
+    monitor.controller.sync_project(Some(session));
+    monitor.companion.sync_project(Some(session));
+    let track = session.track_id(4).unwrap();
+    monitor
+        .controller
+        .preferences
+        .bind(
+            primary,
+            mapping::Control {
+                kind: mapping::Kind::Cc,
+                channel: 0,
+                number: 70,
+            },
+            mapping::LearnTarget::Fixed(track, mapping::Parameter::Gain),
+            session,
+            None,
+        )
+        .unwrap();
+    (app, ctx)
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn f1055_same_poll_gain_ownership_follows_both_port_timestamps() {
+    for (primary_time, companion_connected) in [(2, true), (0, true), (1, true), (4, false)] {
+        let (mut app, ctx) = paired_gain_for_test();
+        app.dispatch(crate::Action::ToggleTempoRecording, &ctx);
+        app.playback.playing = true;
+        app.playback.beat = 2.0;
+        let session = &app.workspace.as_ref().unwrap().session;
+        let track = session.track_id(4).unwrap();
+        let now = ndms_io::midi_host_time();
+        app.midi_monitor.controller.queue_timed_for_test(
+            session,
+            [(now + primary_time, [0xb0, 70, 100])],
+            true,
+        );
+        app.midi_monitor.companion.queue_timed_for_test(
+            session,
+            [(now + 1, [0x90, 108, 127]), (now + 3, [0xe4, 0, 64])],
+            companion_connected,
+        );
+        app.poll_midi_controller(&ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        let target = ndms_session::AutomationTarget::Volume { track };
+        app.publish_parameter_latches(&ctx);
+        let latches = crate::record::parameters::read_latches(&ctx, session.stamp());
+        let hardware_won = primary_time == 2;
+        let gain = if hardware_won {
+            8192.0 / 16383.0 * 1.5
+        } else {
+            100.0 / 127.0 * 1.5
+        };
+        assert_eq!(
+            latches,
+            [(target, gain)],
+            "primary offset {primary_time}, companion connected {companion_connected}"
+        );
+        assert_eq!(app.hardware_fader_targets().contains(&target), hardware_won);
+        if !companion_connected {
+            let points = session.document().manifest()["tracks"][4]["automation"][0]["points"]
+                .as_array()
+                .unwrap();
+            assert_eq!(points.last().unwrap()["value"], 8192.0 / 16383.0 * 1.5);
+        }
+    }
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn f1055_packet_budget_defers_companion_head_without_dropping_it() {
+    let (mut app, ctx) = paired_gain_for_test();
+    let session = &app.workspace.as_ref().unwrap().session;
+    let now = ndms_io::midi_host_time();
+    app.midi_monitor.controller.queue_timed_for_test(
+        session,
+        std::iter::repeat_n((now, [0xb0, 127, 0]), Monitor::PACKET_LIMIT),
+        true,
+    );
+    app.midi_monitor.companion.queue_timed_for_test(
+        session,
+        [
+            (now + 2, [0x90, 108, 127]),
+            (now + 1, [0xe4, 0, 64]),
+            (now + 3, [0x90, 108, 0]),
+        ],
+        true,
+    );
+    let gain = |app: &crate::Desktop| {
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["tracks"][4]["volume"]
+            .as_f64()
+            .unwrap()
+    };
+    app.poll_midi_controller(&ctx);
+    assert_eq!(gain(&app), 0.75);
+    app.poll_midi_controller(&ctx);
+    assert_eq!(gain(&app), 8192.0 / 16383.0 * 1.5);
+    app.dispatch(crate::Action::Undo, &ctx);
+    assert_eq!(gain(&app), 0.75);
+    assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn f1055_vpot_gain_remains_an_ordinary_edit_during_a_touch() {
+    let (mut app, ctx) = hardware_for_test(serde_json::json!({
+        "formatVersion":39,"tracks":[{"type":0,"volume":0.75}],
+    }));
+    app.midi_monitor
+        .controller
+        .profile
+        .set_mode(profiles::Mode::Volume);
+    let gain = |app: &crate::Desktop| {
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["tracks"][0]["volume"]
+            .as_f64()
+            .unwrap()
+    };
+    poll_hardware_for_test(
+        &mut app,
+        &ctx,
+        &[
+            [0x90, 104, 127],
+            [0xe0, 0, 32],
+            [0xb0, 16, 8],
+            [0x90, 104, 0],
+        ],
+        false,
+    );
+    let fader_gain = 4096.0 / 16383.0;
+    assert_eq!(gain(&app), (fader_gain + 8.0 / 128.0) * 1.5);
+    app.dispatch(crate::Action::Undo, &ctx);
+    assert_eq!(gain(&app), fader_gain * 1.5);
+    app.dispatch(crate::Action::Undo, &ctx);
+    assert_eq!(gain(&app), 0.75);
+    assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn f1055_vpot_cannot_hide_a_matching_physical_sample_during_automation() {
+    let (mut app, ctx) = hardware_for_test(serde_json::json!({
+        "formatVersion":39,"tracks":[{"type":0,"volume":1.4}],
+    }));
+    app.midi_monitor
+        .controller
+        .profile
+        .set_mode(profiles::Mode::Volume);
+    app.dispatch(crate::Action::ToggleTempoRecording, &ctx);
+    app.playback.playing = true;
+    app.playback.beat = 2.0;
+    poll_hardware_for_test(&mut app, &ctx, &[[0x90, 104, 127]], false);
+    app.playback.beat = 3.0;
+    poll_hardware_for_test(&mut app, &ctx, &[[0xb0, 16, 16], [0xe0, 127, 127]], false);
+    app.playback.beat = 4.0;
+    poll_hardware_for_test(&mut app, &ctx, &[[0x90, 104, 0]], false);
+    let manifest = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest();
+    let points = manifest["tracks"][0]["automation"][0]["points"]
+        .as_array()
+        .unwrap();
+    assert_eq!(points.last().unwrap()["value"], 1.5);
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn f1055_duplicate_touch_after_bank_shift_cannot_extend_owners_write() {
+    let rows = vec![serde_json::json!({"type":0,"volume":0.75}); 9];
+    let (mut app, ctx) = hardware_for_test(serde_json::json!({"formatVersion":39,"tracks":rows}));
+    app.dispatch(crate::Action::ToggleTempoRecording, &ctx);
+    app.playback.playing = true;
+    app.playback.beat = 2.0;
+    let track = app.workspace.as_ref().unwrap().session.track_id(1).unwrap();
+    poll_hardware_for_test(&mut app, &ctx, &[[0x90, 105, 127], [0xe1, 0, 40]], false);
+    assert_eq!(
+        app.hardware_fader_targets(),
+        vec![ndms_session::AutomationTarget::Volume { track }]
+    );
+    app.playback.beat = 3.0;
+    poll_hardware_for_test(
+        &mut app,
+        &ctx,
+        &[[0x90, 49, 127], [0x90, 104, 127], [0xe0, 0, 110]],
+        false,
+    );
+    app.playback.beat = 4.0;
+    poll_hardware_for_test(&mut app, &ctx, &[[0x90, 105, 0]], false);
+    assert!(app.hardware_fader_targets().is_empty());
+    let points = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()["tracks"][1]["automation"][0]["points"]
+        .as_array()
+        .unwrap();
+    assert_eq!(points.last().unwrap()["beat"], 4.0);
+    assert_eq!(points.last().unwrap()["value"], 5120.0 / 16383.0 * 1.5);
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn f1055_hui_learns_zone_switches_and_preserves_explicit_legacy_cc() {
+    let (mut app, ctx) = hardware_for_test(serde_json::json!({
+        "formatVersion":39,"tracks":[{"type":0,"volume":0.75},{"type":0,"volume":0.75}],
+    }));
+    let session = &app.workspace.as_ref().unwrap().session;
+    let first = session.track_id(0).unwrap();
+    let second = session.track_id(1).unwrap();
+    let monitor = &mut app.midi_monitor;
+    monitor.controller.preferences.source = Some(mapping::Port {
+        id: 9,
+        name: "Synthetic HUI".into(),
+    });
+    monitor.controller.rematch_profile(&monitor.profiles);
+    let controller = &mut monitor.controller;
+    controller.learn_target(mapping::LearnTarget::Fixed(
+        second,
+        mapping::Parameter::Mute,
+    ));
+    poll_hardware_for_test(
+        &mut app,
+        &ctx,
+        &[[0xb0, 0x0f, 0], [0xb0, 0x2f, 0x42], [0xb0, 0x2f, 2]],
+        false,
+    );
+    let session = &app.workspace.as_ref().unwrap().session;
+    let port = app
+        .midi_monitor
+        .controller
+        .preferences
+        .source
+        .clone()
+        .unwrap();
+    assert!(
+        app.midi_monitor
+            .controller
+            .preferences
+            .binding(
+                &port,
+                mapping::Control {
+                    kind: mapping::Kind::HuiSwitch,
+                    channel: 0,
+                    number: 2,
+                },
+                session
+            )
+            .is_some()
+    );
+    assert!(
+        session.document().manifest()["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|track| track["mute"] != true)
+    );
+
+    poll_hardware_for_test(
+        &mut app,
+        &ctx,
+        &[[0xb0, 0x0f, 0], [0xb0, 0x2f, 0x42], [0xb0, 0x2f, 2]],
+        false,
+    );
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.document().manifest()["tracks"][1]["mute"], true);
+    assert_ne!(session.document().manifest()["tracks"][0]["mute"], true);
+    let controller = &mut app.midi_monitor.controller;
+    controller
+        .preferences
+        .bind(
+            port,
+            mapping::Control {
+                kind: mapping::Kind::Cc,
+                channel: 0,
+                number: 0x40,
+            },
+            mapping::LearnTarget::Fixed(second, mapping::Parameter::Gain),
+            session,
+            None,
+        )
+        .unwrap();
+    poll_hardware_for_test(&mut app, &ctx, &[[0xb0, 0x40, 32]], false);
+    let manifest = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest();
+    assert_eq!(manifest["tracks"][0]["volume"], 0.75);
+    assert!((manifest["tracks"][1]["volume"].as_f64().unwrap() - 32.0 / 127.0 * 1.5).abs() < 1e-8);
+
+    app.midi_monitor
+        .controller
+        .learn_target(mapping::LearnTarget::Fixed(first, mapping::Parameter::Gain));
+    poll_hardware_for_test(&mut app, &ctx, &[[0xb0, 0, 64], [0xb0, 0x20, 0]], false);
+    poll_hardware_for_test(&mut app, &ctx, &[[0xb0, 0, 64], [0xb0, 0x20, 1]], false);
+    let manifest = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest();
+    assert!(
+        (manifest["tracks"][0]["volume"].as_f64().unwrap() - 8193.0 / 16383.0 * 1.5).abs() < 1e-8
+    );
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn f1055_touch_starts_a_volume_pass_even_before_the_first_movement() {
+    for move_later in [false, true] {
+        let (mut app, ctx) = hardware_for_test(serde_json::json!({
+            "formatVersion":39,"tracks":[{"type":0,"volume":0.75}],
+        }));
+        app.dispatch(crate::Action::ToggleTempoRecording, &ctx);
+        app.playback.playing = true;
+        app.playback.beat = 2.0;
+        poll_hardware_for_test(&mut app, &ctx, &[[0x90, 104, 127]], false);
+        assert_eq!(app.hardware_fader_targets().len(), 1);
+        if move_later {
+            app.playback.beat = 3.0;
+            poll_hardware_for_test(&mut app, &ctx, &[[0xe0, 0, 32]], false);
+        }
+        app.playback.beat = 4.0;
+        poll_hardware_for_test(&mut app, &ctx, &[[0x90, 104, 0]], false);
+        assert!(app.hardware_fader_targets().is_empty());
+        let session = &app.workspace.as_ref().unwrap().session;
+        let values = session.document().manifest()["tracks"][0]["automation"][0]["points"]
+            .as_array()
+            .unwrap();
+        assert_eq!(values[0]["beat"], 2.0);
+        assert_eq!(values[0]["value"], 0.75);
+        let end = values.last().unwrap();
+        assert_eq!(end["beat"], 4.0);
+        let expected = if move_later {
+            4096.0 / 16383.0 * 1.5
+        } else {
+            0.75
+        };
+        assert!((end["value"].as_f64().unwrap() - expected).abs() < 1e-7);
+    }
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn f1055_master_fader_writes_on_motion_and_finishes_on_release() {
+    use ndms_session::AutomationTarget::MasterVolume;
+
+    let (mut app, ctx) = hardware_for_test(serde_json::json!({
+        "formatVersion": 39,
+        "transport": {"masterVolume": 0.75},
+        "masterVolumeAutomation": [
+            {"beat": 0.0, "value": 0.25},
+            {"beat": 6.0, "value": 0.5},
+        ],
+        "tracks": [{"type": 0}],
+    }));
+    let original = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()
+        .clone();
+    let start = ndms_io::midi_host_time();
+    let poll = |app: &mut crate::Desktop, offset: u64, beat, packet| {
+        app.playback.beat = beat;
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.midi_monitor
+            .controller
+            .queue_timed_for_test(session, [(start + offset, packet)], true);
+        app.poll_midi_controller(&ctx);
+    };
+
+    app.playback.playing = true;
+    poll(&mut app, 0, 0.5, [0x90, 112, 127]);
+    poll(&mut app, 1, 1.0, [0x80, 112, 64]);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.document().manifest(), &original);
+    assert!(!session.can_undo());
+
+    app.dispatch(crate::Action::ToggleTempoRecording, &ctx);
+    poll(&mut app, 2, 1.5, [0x90, 112, 127]);
+    poll(&mut app, 3, 2.0, [0x80, 112, 64]);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.document().manifest(), &original);
+    assert!(!session.can_undo());
+
+    poll(&mut app, 4, 2.5, [0x90, 112, 127]);
+    poll(&mut app, 5, 3.0, [0xe8, 0, 32]);
+    assert_eq!(app.hardware_fader_targets(), [MasterVolume]);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.document().manifest(), &original);
+    poll(&mut app, 6, 4.0, [0xe8, 0, 96]);
+    poll(&mut app, 7, 5.0, [0x80, 112, 64]);
+    assert!(app.hardware_fader_targets().is_empty());
+
+    let session = &app.workspace.as_ref().unwrap().session;
+    let manifest = session.document().manifest();
+    let low = 4096.0 / 16383.0 * 1.5;
+    let high = 12288.0 / 16383.0 * 1.5;
+    assert_eq!(
+        manifest["masterVolumeAutomation"],
+        serde_json::json!([
+            {"beat": 0.0, "value": 0.25},
+            {"beat": 3.0, "value": 0.375},
+            {"beat": 3.0, "value": low},
+            {"beat": 4.0, "value": high},
+            {"beat": 5.0, "value": high},
+            {"beat": 6.0, "value": 0.5},
+        ]),
+    );
+    assert_eq!(manifest["transport"]["masterVolume"], high);
+    app.dispatch(crate::Action::Undo, &ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.document().manifest(), &original);
+    assert!(!session.can_undo());
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn f1055_minilab_main_knobs_control_the_focused_device_with_pickup() {
+    use crate::Action;
+    let (mut app, ctx) = hardware_for_test(serde_json::json!({
+        "formatVersion": 39, "tracks": [
+            {"type":0,"volume":0.75,"devices":[{"builtinKind":4,"params":[0.8]}]},
+            {"type":0,"volume":0.75,"devices":[{"builtinKind":4,"params":[0.2]}]},
+        ],
+    }));
+    let first = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+    let second = app.workspace.as_ref().unwrap().session.track_id(1).unwrap();
+    let monitor = &mut app.midi_monitor;
+    monitor.controller.preferences.source = Some(mapping::Port {
+        id: 71,
+        name: "MiniLab 3 MIDI".into(),
+    });
+    monitor.controller.rematch_profile(&monitor.profiles);
+    monitor.controller.profile.pickup_choice = Some(true);
+    app.dispatch(Action::SelectTrack(first), &ctx);
+    let knob = |app: &crate::Desktop, index: usize| {
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["tracks"][index]["devices"][0]["params"][0]
+            .as_f64()
+            .unwrap()
+    };
+    poll_hardware_for_test(&mut app, &ctx, &[[0xb0, 86, 0]], false);
+    assert!((knob(&app, 0) - 0.8).abs() < 1e-8);
+    poll_hardware_for_test(&mut app, &ctx, &[[0xb0, 86, 127]], false);
+    assert!(knob(&app, 0) > 0.8);
+    assert!((knob(&app, 1) - 0.2).abs() < 1e-8);
+    app.dispatch(Action::SelectTrack(second), &ctx);
+    poll_hardware_for_test(&mut app, &ctx, &[[0xb0, 86, 127]], false);
+    assert!((knob(&app, 1) - 0.2).abs() < 1e-8);
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn f1055_touch_overrides_only_a_nonempty_volume_lane_without_project_edits() {
+    let manifest = serde_json::json!({
+        "formatVersion":39,"tracks":[
+            {"type":0,"automation":[{"target":0,"points":[{"beat":0,"value":0.2}]}]},
+            {"type":0,"automation":[{"target":0,"points":[]}]}
+        ],
+    });
+    let (mut app, ctx) = hardware_for_test(manifest);
+    let original = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()
+        .clone();
+    poll_hardware_for_test(
+        &mut app,
+        &ctx,
+        &[
+            [0x90, 104, 127],
+            [0x90, 105, 127],
+            [0x90, 104, 0],
+            [0x90, 105, 0],
+        ],
+        false,
+    );
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.automation_override_count(), 1);
+    assert_eq!(session.document().manifest(), &original);
+    assert!(app.hardware_fader_targets().is_empty());
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn f1055_minilab_companion_play_does_not_route_to_the_primary_session_mapping() {
+    use ndms_session::{LaunchMapping, LaunchSource, LaunchTarget};
+    let (mut app, ctx) = hardware_for_test(serde_json::json!({
+        "formatVersion":39,"sceneCount":1,"tracks":[{"type":0,"volume":0.75}],
+    }));
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetSessionLaunchMapping {
+                target: LaunchTarget::Scene(0),
+                mapping: Some(LaunchMapping::new(LaunchSource::Note {
+                    channel: 0,
+                    number: 94,
+                })),
+            }],
+        )
+        .unwrap();
+    let monitor = &mut app.midi_monitor;
+    monitor.controller.preferences.source = Some(mapping::Port {
+        id: 90,
+        name: "MiniLab 3 MIDI".into(),
+    });
+    monitor.controller.rematch_profile(&monitor.profiles);
+    monitor.companion.preferences.source = Some(mapping::Port {
+        id: 91,
+        name: "MiniLab 3 MCU/HUI".into(),
+    });
+    monitor.companion.rematch_profile(&monitor.profiles);
+    monitor
+        .companion
+        .queue_physical_for_test(session, &[[0x90, 94, 127]]);
+    let poll = |monitor: &mut Monitor, editor: &mut crate::devices_editor::DeviceEditor| {
+        monitor.poll_hosted(
+            &ctx,
+            (Some(session), session.track_id(0)),
+            (true, false, &[], &mut 8),
+            true,
+            editor,
+            |_, _, _, _| {},
+        )
+    };
+    let (_, launches, _) = poll(monitor, &mut app.device_editor);
+    assert!(launches.is_empty());
+    assert!(matches!(
+        monitor.take_profile_action(),
+        Some((profiles::ProfileAction::Play, _, true))
+    ));
+    monitor.companion.disconnect();
+    monitor
+        .controller
+        .queue_physical_for_test(session, &[[0x90, 94, 127]]);
+    let (_, launches, _) = poll(monitor, &mut app.device_editor);
+    assert_eq!(launches.len(), 1);
 }

@@ -9,7 +9,7 @@ use ndms_midi::{
 };
 use ndms_recording::MidiInput as RecordingMidiInput;
 
-use crate::midi_inputs::Subscription;
+use crate::midi_inputs::{Delivery, Subscription};
 use crate::settings::MpeInputPreferences;
 
 pub(super) struct Plan {
@@ -198,6 +198,26 @@ impl Source {
         output_clock: Option<ndms_io::RecordingClock>,
         arrangement_lead_in: Option<i64>,
     ) -> Result<Self, IoError> {
+        Self::open_with(
+            plan,
+            sink,
+            start_frame,
+            quantized_start,
+            output_clock,
+            arrangement_lead_in,
+            Subscription::open_musical,
+        )
+    }
+
+    fn open_with(
+        plan: Plan,
+        sink: RecordingMidiInput,
+        start_frame: u64,
+        quantized_start: Option<u64>,
+        output_clock: Option<ndms_io::RecordingClock>,
+        arrangement_lead_in: Option<i64>,
+        mut open: impl FnMut(i32) -> Result<Subscription, IoError>,
+    ) -> Result<Self, IoError> {
         let started = InputClock {
             frame: start_frame,
             host_time: ndms_io::midi_host_time(),
@@ -205,7 +225,7 @@ impl Source {
         let mut hardware = Vec::new();
         let mut unavailable = None;
         for (device, tracks) in plan.ports {
-            match Subscription::open(device) {
+            match open(device) {
                 Ok(input) => hardware.push((
                     input,
                     Routes::new(tracks, quantized_start, Some((device, plan.mpe))),
@@ -362,15 +382,27 @@ impl Source {
         let per_port_limit = 4096 / self.hardware.len().max(1);
         for (input, routes) in &mut self.hardware {
             for _ in 0..per_port_limit {
-                let packet = match input.poll() {
-                    MidiInputPoll::Event(packet) => packet,
-                    MidiInputPoll::Empty => break,
-                    MidiInputPoll::Overrun => {
+                let packet = match input.poll_musical() {
+                    Delivery::Midi(MidiInputPoll::Event(packet)) => packet,
+                    Delivery::SurfaceClaimed(host_time) => {
+                        for channel in 0..16 {
+                            capture.event(
+                                &mut self.sink,
+                                routes,
+                                host_time.max(clock.host_time),
+                                channel,
+                                MidiEventKind::AllNotesOff,
+                            )?;
+                        }
+                        continue;
+                    }
+                    Delivery::Midi(MidiInputPoll::Empty) | Delivery::SurfaceDisconnected => break,
+                    Delivery::Midi(MidiInputPoll::Overrun) => {
                         return Err(
                             "MIDI input overflowed. The recorded MIDI is incomplete.".into()
                         );
                     }
-                    MidiInputPoll::Disconnected => {
+                    Delivery::Midi(MidiInputPoll::Disconnected) => {
                         return Err(
                             "MIDI source disconnected. The recorded MIDI is incomplete.".into()
                         );
@@ -616,6 +648,173 @@ mod tests {
             capture_midi_offset(20_000, 20_000, 48_000, true).unwrap(),
             Some(0)
         );
+    }
+
+    fn shared_midi_take(
+        directory: &std::path::Path,
+        companion: &Subscription,
+        keyboard: &Subscription,
+    ) -> (
+        ndms_session::ProjectSession,
+        Source,
+        ndms_recording::Recorder,
+    ) {
+        use ndms_project::ProjectDocument;
+        use ndms_recording::{MidiMode, MidiRoute, RecordingConfig};
+        use ndms_session::ProjectSession;
+
+        let session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(serde_json::json!({
+                    "formatVersion": 39, "transport": {"bpm": 120},
+                    "tracks": [{"type": 1, "armed": true, "instrument": {"kind": 0}}]
+                }))
+                .unwrap(),
+        );
+        let stamp = session.stamp();
+        let (stream, recorder) = ndms_recording::open(
+            directory,
+            RecordingConfig {
+                generation: stamp.generation,
+                sample_rate: 48_000,
+                start_frame: 0,
+                punch_in: None,
+                punch_out: None,
+                loop_frames: None,
+                project_loop: None,
+                audio: vec![],
+                midi: vec![MidiRoute {
+                    track: 0,
+                    mode: MidiMode::Overdub,
+                }],
+                session_slots: false,
+                audio_queue_frames: 16,
+                event_queue_capacity: 16,
+            },
+        )
+        .unwrap();
+        let capture = Source::open_with(
+            Plan {
+                mpe: MpeInputPreferences::default(),
+                ports: vec![(-35, vec![(0, u16::MAX)]), (71, vec![(0, u16::MAX)])],
+                gamepad_tracks: vec![],
+            },
+            stream.midi,
+            0,
+            None,
+            None,
+            None,
+            |id| Ok([companion, keyboard][usize::from(id == 71)].musical_peer_for_test()),
+        )
+        .unwrap();
+        (session, capture, recorder)
+    }
+
+    #[test]
+    fn f1055_capture_ends_held_surface_notes_and_keeps_the_keyboard_take() {
+        let dir = tempfile::tempdir().unwrap();
+        let surface = Subscription::synthetic_for_test();
+        let keyboard = Subscription::synthetic_for_test();
+        let (session, mut capture, recorder) = shared_midi_take(dir.path(), &surface, &keyboard);
+        let stamp = session.stamp();
+        let origin = capture.started.host_time;
+        let rate = 48_000;
+        let send = |port: &Subscription, offset, word| {
+            port.queue_packet_for_test(ndms_io::MidiEvent::new(origin + offset, &[word]).unwrap());
+        };
+        send(&surface, 0, 0x2090_3c7f);
+        send(&keyboard, 0, 0x2090_407f);
+        capture
+            .poll(None, rate, stamp.generation, None, None)
+            .unwrap();
+
+        surface.claim_at_for_test(origin + 20_000_000);
+        send(&surface, 21_000_000, 0x2090_5e7f);
+        send(&keyboard, 40_000_000, 0x2080_4000);
+        capture
+            .poll(None, rate, stamp.generation, None, None)
+            .unwrap();
+        drop(capture);
+
+        let end = ndms_io::midi_host_delta_frames(origin, origin + 80_000_000, rate).unwrap();
+        let take = recorder.finish(end as u64).unwrap();
+        let (saved, _) = take.prepare_for_adoption(&session, stamp).unwrap();
+        let notes = saved.manifest()["tracks"][0]["midiClips"][0]["notes"]
+            .as_array()
+            .unwrap();
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0]["pitch"], 60);
+        assert_eq!(notes[1]["pitch"], 64);
+        let duration = |offset| {
+            let frames = ndms_io::midi_host_delta_frames(origin, origin + offset, rate).unwrap();
+            frames as f64 / 24_000.0
+        };
+        assert!((notes[0]["length"].as_f64().unwrap() - duration(20_000_000)).abs() < 1e-9);
+        assert!((notes[1]["length"].as_f64().unwrap() - duration(40_000_000)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn f1055_capture_survives_loss_of_an_already_claimed_companion() {
+        for (loss, expected_error) in [
+            (
+                MidiInputPoll::Overrun,
+                "MIDI input overflowed. The recorded MIDI is incomplete.",
+            ),
+            (
+                MidiInputPoll::Disconnected,
+                "MIDI source disconnected. The recorded MIDI is incomplete.",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut companion = Subscription::synthetic_for_test();
+            let keyboard = Subscription::synthetic_for_test();
+            companion.set_surface_claim(true);
+            let (session, mut capture, recorder) =
+                shared_midi_take(dir.path(), &companion, &keyboard);
+            let stamp = session.stamp();
+            let origin = capture.started.host_time;
+            let rate = 48_000;
+
+            let play = ndms_io::MidiEvent::new(origin, &[0x2090_5e7f]).unwrap();
+            companion.queue_packet_for_test(play);
+            companion.queue_poll_for_test(loss);
+            if loss == MidiInputPoll::Disconnected {
+                assert_eq!(companion.poll(), MidiInputPoll::Event(play));
+                assert_eq!(companion.poll(), loss);
+                companion.set_surface_claim(false);
+            }
+
+            for (offset, word) in [(0, 0x2090_407f), (40_000_000, 0x2080_4000)] {
+                keyboard.queue_packet_for_test(
+                    ndms_io::MidiEvent::new(origin + offset, &[word]).unwrap(),
+                );
+                capture
+                    .poll(None, rate, stamp.generation, None, None)
+                    .unwrap();
+            }
+            if loss == MidiInputPoll::Overrun {
+                assert_eq!(companion.poll(), loss);
+            }
+
+            keyboard.queue_poll_for_test(loss);
+            assert_eq!(
+                capture.poll(None, rate, stamp.generation, None, None),
+                Err(expected_error.into()),
+            );
+            drop(capture);
+
+            let end = ndms_io::midi_host_delta_frames(origin, origin + 80_000_000, rate).unwrap();
+            let take = recorder.finish(end as u64).unwrap();
+            let (saved, _) = take.prepare_for_adoption(&session, stamp).unwrap();
+            let notes = saved.manifest()["tracks"][0]["midiClips"][0]["notes"]
+                .as_array()
+                .unwrap();
+            assert_eq!(notes.len(), 1);
+            assert_eq!(notes[0]["pitch"], 64);
+            let length =
+                ndms_io::midi_host_delta_frames(origin, origin + 40_000_000, rate).unwrap();
+            assert!((notes[0]["length"].as_f64().unwrap() - length as f64 / 24_000.0).abs() < 1e-9);
+        }
     }
 
     #[test]

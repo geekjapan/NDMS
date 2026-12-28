@@ -2973,8 +2973,11 @@ dependencies = [
 name = "ndms-desktop"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
+ "async-io",
  "base64 0.22.1",
  "eframe",
+ "futures-lite",
  "ndms-analysis",
  "ndms-assistant",
  "ndms-catalog",
@@ -3010,8 +3013,10 @@ dependencies = [
  "serde_json",
  "tempfile",
  "unicode-normalization",
+ "url",
  "windows-sys 0.61.2",
  "winit",
+ "zbus",
 ]
 
 [[package]]

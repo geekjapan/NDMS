@@ -60,7 +60,8 @@ pub fn title(path: &Path) -> String {
 }
 
 pub fn pick_bundle(parent: Option<&Path>, language: Language) -> Option<PathBuf> {
-    let mut dialog = rfd::FileDialog::new().set_title(language.text("Open a Nota project"));
+    let mut dialog =
+        crate::chooser::FileDialog::new().set_title(language.text("Open a Nota project"));
     if let Some(parent) = parent {
         dialog = dialog.set_directory(parent);
     }
@@ -86,7 +87,7 @@ pub fn pick_plugin_binary(format: ndms_plugins::BinaryFormat) -> Option<PathBuf>
         BinaryFormat::Vst2 => "Choose a VST2 plug-in",
         BinaryFormat::Vst3 => "Choose a VST3 plug-in",
     };
-    let dialog = rfd::FileDialog::new().set_title(title);
+    let dialog = crate::chooser::FileDialog::new().set_title(title);
     #[cfg(target_os = "macos")]
     return dialog.pick_file_or_folder();
     #[cfg(not(target_os = "macos"))]
@@ -135,7 +136,7 @@ pub fn choose_destination(
         "mp3" => "Stereo MP3",
         _ => "Export file",
     };
-    let mut dialog = rfd::FileDialog::new()
+    let mut dialog = crate::chooser::FileDialog::new()
         .set_title(title)
         .set_can_create_directories(true)
         .set_file_name(format!("{suggestion}.{extension}"))
@@ -165,8 +166,8 @@ pub fn choose_stems_destination(
     if !valid_folder_name(name) {
         return None;
     }
-    let mut dialog =
-        rfd::FileDialog::new().set_title(language.text("Choose a parent folder for the stems"));
+    let mut dialog = crate::chooser::FileDialog::new()
+        .set_title(language.text("Choose a parent folder for the stems"));
     if let Some(parent) = parent {
         dialog = dialog.set_directory(parent);
     }

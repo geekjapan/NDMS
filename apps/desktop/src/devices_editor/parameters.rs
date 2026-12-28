@@ -84,6 +84,31 @@ impl Parameter {
             .then(|| ((self.value - self.low) / (self.high - self.low)).clamp(0.0, 1.0))
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(super) fn surface_knob(
+        self,
+        device: ndms_session::DeviceId,
+    ) -> crate::midi_monitor::DeviceKnob {
+        crate::midi_monitor::DeviceKnob::Local {
+            device,
+            index: self.index,
+            levels: self.levels(),
+            name: self.name.into_owned(),
+            value: self.value,
+            low: self.low,
+            high: self.high,
+        }
+    }
+
+    fn levels(&self) -> u16 {
+        match self.control {
+            Control::Toggle => 2,
+            Control::Choice(labels) => labels.len() as u16,
+            Control::Number { integral: true } => (self.high - self.low + 1.) as u16,
+            _ => 0,
+        }
+    }
+
     fn show(
         &self,
         ui: &mut Ui,
@@ -473,6 +498,17 @@ pub(crate) fn automation_parameters(
     stage: DeviceKind,
     node: &Value,
 ) -> impl Iterator<Item = (usize, String, f64, u16)> {
+    automatable_controls(document, stage, node).map(|p| {
+        let levels = p.levels();
+        (p.index, p.name.into_owned(), p.value, levels)
+    })
+}
+
+pub(super) fn automatable_controls(
+    document: &ProjectDocument,
+    stage: DeviceKind,
+    node: &Value,
+) -> impl Iterator<Item = Parameter> {
     let support = match stage {
         DeviceKind::Audio => audio_automation_support(document, node).unwrap_or_default(),
         DeviceKind::Midi => builtin_kind(stage, node)
@@ -507,17 +543,8 @@ pub(crate) fn automation_parameters(
         });
         parameters(stage, node, native.as_ref()).unwrap_or_default()
     };
-    params.into_iter().filter_map(move |p| {
-        if !support.contains(&p.index) || p.high <= p.low || !p.snapshot || !p.value.is_finite() {
-            return None;
-        }
-        let levels = match p.control {
-            Control::Toggle => 2,
-            Control::Choice(labels) => u16::try_from(labels.len()).ok()?,
-            Control::Number { integral: true } => (p.high - p.low + 1.) as u16,
-            _ => 0,
-        };
-        Some((p.index, p.name.into_owned(), p.value, levels))
+    params.into_iter().filter(move |p| {
+        support.contains(&p.index) && p.high > p.low && p.snapshot && p.value.is_finite()
     })
 }
 

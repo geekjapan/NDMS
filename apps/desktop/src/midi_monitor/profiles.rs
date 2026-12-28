@@ -12,9 +12,12 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use super::mapping::{Control, Kind};
+use super::surface::Protocol;
 
+mod arturia;
 mod runtime;
-pub(super) use runtime::Runtime;
+pub(super) use arturia::{MINILAB_MAIN, MINILAB_MCU, minilab_main_output, paired_minilab};
+pub(super) use runtime::{Pickup, Runtime, Target};
 
 pub(super) const MIXER_ID: &str = "midi-mixer";
 pub(super) const MIXER_NAME: &str = "MIDI Mixer";
@@ -25,11 +28,12 @@ const MAX_CONTROLS: usize = 128;
 const MAX_PATTERNS: usize = 16;
 
 #[derive(Clone, Copy, Default, PartialEq)]
-enum Mode {
+pub(super) enum Mode {
     #[default]
     Device,
     Volume,
     Pan,
+    Send(u8),
 }
 
 #[derive(Clone, Copy)]
@@ -51,6 +55,13 @@ pub(crate) enum ProfileAction {
     Loop,
     Bar(i8),
     Track(i8),
+    SurfaceChannel(i8),
+    SelectStrip(ndms_session::TrackId),
+    ArmStrip(ndms_session::TrackId),
+    MuteStrip(ndms_session::TrackId),
+    SoloStrip(ndms_session::TrackId),
+    TouchFader(ndms_session::AutomationTarget, usize),
+    ReleaseFader(ndms_session::AutomationTarget),
     Jog(i16),
     ToggleSlot,
     Undo,
@@ -115,6 +126,7 @@ impl PortPattern {
 pub(super) struct Profile {
     pub id: String,
     pub name: String,
+    pub protocol: Option<Protocol>,
     source: String,
     user: bool,
     pickup: bool,
@@ -124,9 +136,32 @@ pub(super) struct Profile {
 
 impl Profile {
     fn matches(&self, lowercase_name: &str) -> bool {
+        match self.id.as_str() {
+            arturia::MINILAB_MCU => return arturia::is_minilab_mcu(lowercase_name),
+            arturia::KEYLAB_MCU => return arturia::is_keylab_mcu(lowercase_name),
+            _ => {}
+        }
         self.patterns
             .iter()
             .any(|pattern| pattern.matches(lowercase_name))
+            || self.protocol.is_some_and(|protocol| {
+                let has_word = |word| {
+                    lowercase_name
+                        .split(|c: char| !c.is_ascii_alphanumeric())
+                        .any(|token| token == word)
+                };
+                if has_word("mcu") && has_word("hui") {
+                    return false;
+                }
+                match protocol {
+                    Protocol::Mcu => {
+                        has_word("mcu")
+                            || lowercase_name.starts_with("x-touch") && !has_word("mini")
+                            || lowercase_name.starts_with("icon ") && !has_word("hui")
+                    }
+                    Protocol::Hui => has_word("hui"),
+                }
+            })
     }
 }
 
@@ -330,6 +365,44 @@ impl Catalog {
         ] {
             catalog.add(bytes, label, false);
         }
+        for (id, name, protocol, pickup, patterns) in [
+            (
+                arturia::MINILAB_MCU,
+                "Arturia MiniLab 3 (MCU)",
+                Protocol::Mcu,
+                true,
+                &[][..],
+            ),
+            (
+                arturia::KEYLAB_MCU,
+                "Arturia KeyLab Essential 61 mk3 (MCU)",
+                Protocol::Mcu,
+                true,
+                &[][..],
+            ),
+            (
+                "generic.mackie-control",
+                "Mackie Control",
+                Protocol::Mcu,
+                false,
+                &["mackie control", "platform m"][..],
+            ),
+            ("hui", "HUI", Protocol::Hui, false, &[][..]),
+        ] {
+            catalog.profiles.push(Arc::new(Profile {
+                id: id.into(),
+                name: name.into(),
+                protocol: Some(protocol),
+                source: "Nota ea4778c2 Mackie Control and HUI protocol codecs".into(),
+                user: false,
+                pickup,
+                patterns: patterns
+                    .iter()
+                    .filter_map(|pattern| PortPattern::parse(pattern))
+                    .collect(),
+                controls: BTreeMap::new(),
+            }));
+        }
         catalog
     }
 
@@ -353,6 +426,11 @@ impl Catalog {
     }
 
     pub fn explicit(&self, id: &str) -> Option<&Arc<Profile>> {
+        let id = if id == "mcu" {
+            "generic.mackie-control"
+        } else {
+            id
+        };
         self.profiles.iter().find(|profile| profile.id == id)
     }
 
@@ -361,7 +439,7 @@ impl Catalog {
         self.profiles.iter().find(|profile| profile.matches(&name))
     }
 
-    pub fn show_assignment(&self, ui: &mut eframe::egui::Ui, runtime: &mut Runtime) {
+    pub fn show_assignment(&self, ui: &mut eframe::egui::Ui, runtime: &mut Runtime, local: bool) {
         ui.horizontal_wrapped(|ui| {
             let active = runtime.active.as_ref().map(|profile| profile.name.as_str());
             let label = match runtime.choice.as_deref() {
@@ -376,7 +454,11 @@ impl Catalog {
                     ui.selectable_value(&mut runtime.choice, None, "Auto");
                     ui.selectable_value(&mut runtime.choice, Some("none".into()), "Plain MIDI");
                     ui.selectable_value(&mut runtime.choice, Some(MIXER_ID.into()), MIXER_NAME);
-                    for profile in &self.profiles {
+                    for profile in self
+                        .profiles
+                        .iter()
+                        .filter(|profile| local || profile.protocol.is_none())
+                    {
                         ui.selectable_value(
                             &mut runtime.choice,
                             Some(profile.id.clone()),
@@ -385,6 +467,20 @@ impl Catalog {
                     }
                 });
             runtime.show_knob_mode(ui);
+            if let Some(protocol) = runtime.protocol() {
+                let mut pickup = runtime.pickup_enabled();
+                if ui
+                    .checkbox(&mut pickup, "Fader pickup")
+                    .on_hover_text("Enable soft takeover for surfaces with non-motorized faders.")
+                    .changed()
+                {
+                    runtime.pickup_choice = Some(pickup);
+                    runtime.reset_pickup();
+                }
+                if protocol == Protocol::Hui {
+                    ui.label("HUI has eight faders.");
+                }
+            }
         });
     }
 
@@ -396,7 +492,7 @@ impl Catalog {
             json!({
                 "id": profile.id, "name": profile.name,
                 "origin": if profile.user { "user" } else { "shipped" },
-                "protocol": "generic", "source": profile.source,
+                "protocol": profile.protocol.map_or("generic", Protocol::id), "source": profile.source,
             })
         }));
         json!({"profiles": profiles, "warnings": self.warnings})
@@ -418,7 +514,17 @@ fn parse(bytes: &[u8], user: bool, warn: &mut impl FnMut(&str)) -> Result<Profil
                 && id.bytes().all(|byte| {
                     byte.is_ascii_lowercase() || byte.is_ascii_digit() || b".-".contains(&byte)
                 })
-                && !matches!(*id, "auto" | "none" | MIXER_ID)
+                && !matches!(
+                    *id,
+                    "auto"
+                        | "none"
+                        | "mcu"
+                        | "hui"
+                        | "generic.mackie-control"
+                        | arturia::MINILAB_MCU
+                        | arturia::KEYLAB_MCU
+                        | MIXER_ID
+                )
         })
         .ok_or("Invalid or reserved profile ID.")?;
     let name = text(&root["name"], 128).ok_or("Expected a profile name.")?;
@@ -501,6 +607,7 @@ fn parse(bytes: &[u8], user: bool, warn: &mut impl FnMut(&str)) -> Result<Profil
     Ok(Profile {
         id: id.into(),
         name: name.into(),
+        protocol: None,
         source: source.unwrap_or_default().into(),
         user,
         pickup: root["pickup"] != false,
@@ -626,7 +733,24 @@ mod tests {
         assert!(catalog.warnings.is_empty());
         assert_eq!(catalog.matched("x-TOUCH mini").unwrap().name, "Local");
         assert_eq!(catalog.matched("Other Mini").unwrap().name, "Overlap");
-        assert_eq!(catalog.response()["profiles"].as_array().unwrap().len(), 6);
+        let response = catalog.response();
+        let profiles = response["profiles"].as_array().unwrap();
+        assert_eq!(profiles.len(), 10);
+        assert_eq!(
+            profiles
+                .iter()
+                .filter(|profile| profile["protocol"] == "generic")
+                .count(),
+            6
+        );
+        assert!(profiles.iter().any(
+            |profile| profile["id"] == "generic.mackie-control" && profile["protocol"] == "mcu"
+        ));
+        assert!(
+            profiles
+                .iter()
+                .any(|profile| profile["id"] == "hui" && profile["protocol"] == "hui")
+        );
         files.select(vec![]);
         let catalog = Catalog::load(&files);
         assert_eq!(
@@ -641,17 +765,28 @@ mod tests {
     fn f1055_launchkey_routes_on_matched_daw_pair_only() -> io::Result<()> {
         let catalog = Catalog::default();
         for port in [
-            "MiniLab 3 MCU/HUI",
-            "MIDIIN3 (MiniLab3)",
-            "KL Essential 61 mk3 MCU/HUI",
+            "Unknown MCU/HUI",
+            "MiniLab 3 MCU/HUI backup",
             "Launchkey MK3 49 LKMK3 MIDI Out",
         ] {
             assert!(catalog.matched(port).is_none(), "{port}");
         }
+        for (port, id) in [
+            ("MiniLab 3 MCU/HUI", arturia::MINILAB_MCU),
+            ("MIDIIN3 (MiniLab3)", arturia::MINILAB_MCU),
+            ("MiniLab3:MiniLab 3 MCU/HUI 42:3", arturia::MINILAB_MCU),
+            ("KL Essential 61 mk3 MCU/HUI", arturia::KEYLAB_MCU),
+            ("KeyLab Essential 61 mk3 MCU/HUI", arturia::KEYLAB_MCU),
+        ] {
+            let profile = catalog.matched(port).unwrap();
+            assert_eq!(profile.id, id, "{port}");
+            assert_eq!(profile.protocol, Some(Protocol::Mcu));
+            assert!(profile.pickup);
+        }
         let mut runtime = Runtime::default();
         let input = "Launchkey MK3 49 LKMK3 DAW Out";
         let output = "Launchkey MK3 49 LKMK3 DAW In";
-        assert!(runtime.rematch(&catalog, input));
+        assert!(runtime.rematch(&catalog, input, true));
         assert!(runtime.launchkey_mode(input, output));
         assert!(!runtime.launchkey_mode(input, "Launchkey MK3 49 LKMK3 MIDI In"));
         assert!(!runtime.launchkey_mode(input, "Launchkey MK3 61 LKMK3 DAW In"));
@@ -677,7 +812,7 @@ mod tests {
             local.warnings,
             ["local.json: Ignored unsupported init field."]
         );
-        assert!(runtime.rematch(&local, input));
+        assert!(runtime.rematch(&local, input, true));
         assert!(!runtime.launchkey_mode(input, output));
         Ok(())
     }

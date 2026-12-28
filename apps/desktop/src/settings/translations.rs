@@ -244,7 +244,7 @@ impl Packs {
             .labelled_by(label.id);
         ui.horizontal_wrapped(|ui| {
             if ui.button(tr("Load file…")).clicked()
-                && let Some(path) = rfd::FileDialog::new()
+                && let Some(path) = crate::chooser::FileDialog::new()
                     .set_title(tr("Load translation file"))
                     .add_filter("JSON", &["json"])
                     .pick_file()

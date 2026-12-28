@@ -99,9 +99,14 @@ def ndms_api(root):
             "let imports = if samples_shared && state.borrow().project.sample_import.is_some()",
             "crate::sample_info::import::OPERATIONS",
             "let edits: Vec<_> = EDIT_OPERATIONS .iter() .filter(|(name, _)| available(name)) .chain(local_kits) "
-            ".chain(local_run.then_some(&crate::mosaic::LOAD_OPERATION)) .chain(imports) .collect()",
+            ".chain(local_run.then_some(&crate::mosaic::LOAD_OPERATION)) .chain(imports) "
+            ".chain(plugin_edits.iter().copied()) .collect()",
+            "let plugin_edits: Vec<_> = crate::plugin_edits::OPERATIONS .iter() .filter(|(name, _)| { "
+            "local_run && tool_id.is_none() && state.borrow().plugin_catalog.enables(name) }) .collect()",
             'midi_output_edit || !matches!(name, "set_external_midi" | "rebind_midi_output_role")',
-            "!available(&name) || (!local_run && name == crate::mosaic::LOAD_OPERATION.0)",
+            "!available(&name) || (crate::plugin_edits::OPERATIONS .iter() .any(|(operation, _)| *operation == name) "
+            "&& !plugin_edits.iter().any(|(operation, _)| *operation == name)) "
+            "|| (!local_run && name == crate::mosaic::LOAD_OPERATION.0)",
             "let catalog = state.borrow().user_tools.tools.clone()",
             "serialize(&(edits, reads, DESTROY_OPERATIONS, user_operations))", "ctx.json_parse(operations)?",
             "crate::theme::READ_OPERATIONS", '"list_themes" => theme_list_available',
@@ -161,7 +166,8 @@ def ndms_api(root):
     mosaic = (source / "mosaic.rs").read_text(encoding="utf-8")
     require(" ".join(mosaic.split()), 'const LOAD_OPERATION: (&str, &[&str]) = ( "load_mosaic_preset", '
             '&["name", "trackId", "folder", "chain"], );')
-    edits = unique([*changes, *destroys, *kits, *imports, "load_mosaic_preset"])
+    plugins = rust_entries((source / "plugin_edits.rs").read_text(encoding="utf-8"), "OPERATIONS")
+    edits = unique([*changes, *destroys, *kits, *imports, *plugins, "load_mosaic_preset"])
     direct = list(DIRECT.finditer(prelude))
     registrations = unique([*(match[1] for match in direct), *computed])
     if edits & (reads | registrations):
@@ -201,6 +207,9 @@ def ndms_api(root):
         entries[name]["requires"] = f"reviewed {target} shared for one local run"
     for name in imports:
         entries[name].update(source="crates/scripts/src/sample_info/import.rs", requires="sample approved for one local run")
+    for name in plugins:
+        entries[name].update(source="crates/scripts/src/plugin_edits.rs",
+                             requires="local run with project edit permission for the owner-shared plugin catalog")
     for name in kits:
         entries[name].update(source="crates/scripts/src/factory_kits.rs", requires="local run with factory kits")
     for name in samples:

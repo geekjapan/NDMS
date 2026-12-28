@@ -5,11 +5,13 @@ use std::collections::BTreeMap;
 
 use eframe::egui::Context;
 use ndms_io::{MidiEvent, MidiPortInfo};
-use ndms_session::{AutomationTarget, Command, DeviceId, LaunchSource, ProjectSession, TrackId};
+use ndms_session::{
+    AutomationTarget, Command, DeviceId, LaunchSource, ProjectSession, Stamp, TrackId,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{gamepad::PadControl, hosted, tool_learn};
+use super::{gamepad::PadControl, hosted, minilab, profiles, tool_learn};
 
 pub(super) mod device;
 
@@ -32,6 +34,8 @@ impl From<&MidiPortInfo> for Port {
 pub(super) enum Kind {
     Cc,
     Note,
+    PitchBend,
+    HuiSwitch,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -48,18 +52,21 @@ impl Control {
                 < match self.kind {
                     Kind::Cc => 120,
                     Kind::Note => 128,
+                    Kind::PitchBend => 1,
+                    Kind::HuiSwitch => 16,
                 }
     }
 
-    pub fn launch_source(self) -> LaunchSource {
+    pub fn launch_source(self) -> Option<LaunchSource> {
         let Self {
             kind,
             channel,
             number,
         } = self;
         match kind {
-            Kind::Cc => LaunchSource::Cc { channel, number },
-            Kind::Note => LaunchSource::Note { channel, number },
+            Kind::Cc => Some(LaunchSource::Cc { channel, number }),
+            Kind::Note => Some(LaunchSource::Note { channel, number }),
+            Kind::PitchBend | Kind::HuiSwitch => None,
         }
     }
 
@@ -67,16 +74,24 @@ impl Control {
         let kind = match self.kind {
             Kind::Cc => "CC",
             Kind::Note => "Note",
+            Kind::PitchBend => return format!("Fader {}", self.channel + 1),
+            Kind::HuiSwitch => return format!("HUI zone {} switch {}", self.channel, self.number),
         };
         format!("{kind} {} · Ch {}", self.number, self.channel + 1)
     }
 
-    pub fn word(self, value: u8) -> u32 {
+    pub fn word(self, value: u8) -> Option<u32> {
         let status = match self.kind {
             Kind::Cc => 0xB0,
             Kind::Note => 0x90,
+            Kind::PitchBend | Kind::HuiSwitch => return None,
         };
-        u32::from_be_bytes([0x20, status | self.channel, self.number, value])
+        Some(u32::from_be_bytes([
+            0x20,
+            status | self.channel,
+            self.number,
+            value,
+        ]))
     }
 }
 
@@ -120,11 +135,11 @@ impl Signal {
     }
 
     pub fn learnable(self) -> bool {
-        self.control.kind == Kind::Cc || self.value > 0.0
+        matches!(self.control.kind, Kind::Cc | Kind::PitchBend) || self.value > 0.0
     }
 
     pub fn pressed(self) -> bool {
-        if self.control.kind == Kind::Note {
+        if matches!(self.control.kind, Kind::Note | Kind::HuiSwitch) {
             self.value > 0.0
         } else {
             self.value >= 0.5
@@ -1013,13 +1028,10 @@ impl Preferences {
         auto_mixer: bool,
         hosted: Option<&hosted::Surface<'_>>,
         edits: &mut Edits,
-    ) {
-        let Some((target, range)) =
-            self.route(port, signal.control, session, selected, auto_mixer, hosted)
-        else {
-            return;
-        };
-        apply(
+    ) -> Option<minilab::Movement> {
+        let (target, range) =
+            self.route(port, signal.control, session, selected, auto_mixer, hosted)?;
+        let applied = apply(
             target,
             range,
             session,
@@ -1031,13 +1043,33 @@ impl Preferences {
             },
             edits,
         );
+        if !applied || !signal.learnable() {
+            return None;
+        }
+        match target {
+            Destination::Track(track, parameter) => Some(minilab::Movement::Mixer(
+                profiles::Target::Track(track, parameter),
+            )),
+            Destination::CueLevel => Some(minilab::Movement::CueLevel),
+            Destination::Device(target) => Some(minilab::Movement::Device(target)),
+            Destination::Hosted(address, parameter) => Some(minilab::Movement::Hosted {
+                address,
+                name: parameter.name.clone(),
+                before: hosted.and_then(|surface| surface.normalized(parameter)),
+                requested: edits
+                    .hosted
+                    .get(&(address.device.id, address.parameter))
+                    .map(|edit| edit.normalized),
+            }),
+            Destination::Tool(_) => None,
+        }
     }
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct ValueChange {
     pub normalized: f64,
-    pub source: LaunchSource,
+    pub source: Option<LaunchSource>,
     pub edges: Option<(bool, bool)>,
     pub write_continuous: bool,
 }
@@ -1113,7 +1145,10 @@ fn apply(
             }
         }
         Destination::Tool(id) => {
-            let button = match change.source {
+            let Some(source) = change.source else {
+                return false;
+            };
+            let button = match source {
                 LaunchSource::Note { .. } => true,
                 LaunchSource::Gamepad(id) => ndms_io::gamepad::BUTTON_IDS.contains(&id),
                 _ => false,
@@ -1124,7 +1159,7 @@ fn apply(
                 edits.tools.push(tool_learn::Trigger {
                     stamp: session.stamp(),
                     id: id.to_owned(),
-                    source: change.source,
+                    source,
                     value: (!button).then_some(value),
                 });
             }
@@ -1157,6 +1192,7 @@ fn apply(
     true
 }
 
+#[derive(Clone, Copy)]
 enum Destination<'a> {
     Track(TrackId, Parameter),
     CueLevel,
@@ -1176,20 +1212,42 @@ pub(super) fn current(
 // Nota's MIDI Cue level shares the track/master scaling, while the Cue fader travels to 2.0.
 const MIDI_CUE_LEVEL_MAX: f64 = 1.5;
 
-fn cue_level(session: &ProjectSession) -> f64 {
+pub(super) fn cue_level(session: &ProjectSession) -> f64 {
     session.document().manifest()["mixer"]["cueVolume"]
         .as_f64()
         .unwrap_or(1.0)
         / MIDI_CUE_LEVEL_MAX
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FaderGesture {
+    pub strip: usize,
+    pub touch: u64,
+    pub previous: Option<Stamp>,
+}
+
+pub(crate) struct ControlEdit {
+    pub(super) command: Command,
+    pub(super) gesture: Option<FaderGesture>,
+    pub(super) companion: bool,
+}
+
+struct SurfaceVolume {
+    track: Option<TrackId>,
+    gesture: Option<FaderGesture>,
+    before: f64,
+    value: f64,
+}
+
 #[derive(Default)]
 pub(super) struct Edits {
     latched: Vec<(AutomationTarget, f64)>,
+    surface_volume: Vec<SurfaceVolume>,
     pub tracks: BTreeMap<(TrackId, Parameter), (f64, f64)>,
     pub master: Option<(f64, f64)>,
     cue_level: Option<(f64, f64)>,
-    devices: BTreeMap<(DeviceId, usize), (f64, f64)>,
+    pub devices: BTreeMap<(DeviceId, usize), (f64, f64)>,
+    pub sends: BTreeMap<(TrackId, u8), (f64, f64)>,
     pub hosted: BTreeMap<(DeviceId, u32), hosted::Edit>,
     pub launches: Vec<super::session_launch::Edge>,
     pub tools: Vec<tool_learn::Trigger>,
@@ -1209,12 +1267,66 @@ impl Edits {
             .find_map(|&(held, value)| (held == target).then_some(value))
     }
 
+    pub(super) fn surface_volume(
+        &mut self,
+        track: Option<TrackId>,
+        gesture: Option<FaderGesture>,
+        base: f64,
+    ) -> &mut f64 {
+        let target = track.map_or(AutomationTarget::MasterVolume, |track| {
+            AutomationTarget::Volume { track }
+        });
+        let last = self
+            .surface_volume
+            .iter()
+            .rposition(|edit| edit.track == track);
+        if let Some(index) = last
+            && self.surface_volume[index].gesture == gesture
+        {
+            return &mut self.surface_volume[index].value;
+        }
+        let latched = self.latched_value(target).map(|value| value / 1.5);
+        let before = if let (Some(gesture), Some(latched)) = (gesture, latched) {
+            // A knob can't advance the last physical sample of a held automation writer.
+            self.surface_volume
+                .iter()
+                .rev()
+                .find_map(|edit| {
+                    (edit.track == track && edit.gesture == Some(gesture)).then_some(edit.value)
+                })
+                .unwrap_or(latched)
+        } else {
+            last.map_or(latched.unwrap_or(base), |index| {
+                self.surface_volume[index].value
+            })
+        };
+        let index = self.surface_volume.len();
+        self.surface_volume.push(SurfaceVolume {
+            track,
+            gesture,
+            before,
+            value: before,
+        });
+        &mut self.surface_volume[index].value
+    }
+
     #[cfg(test)]
     pub fn commands(self) -> Vec<Command> {
         self.commands_for(None)
     }
 
     pub fn commands_for(self, session: Option<&ProjectSession>) -> Vec<Command> {
+        self.control_edits(session, false)
+            .into_iter()
+            .map(|edit| edit.command)
+            .collect()
+    }
+
+    pub(super) fn control_edits(
+        self,
+        session: Option<&ProjectSession>,
+        companion: bool,
+    ) -> Vec<ControlEdit> {
         let latched = &self.latched;
         let should_send = |command: &Command, old: f64, new: f64| {
             if !latched.is_empty()
@@ -1244,6 +1356,13 @@ impl Edits {
                         should_send(&command, old, value).then_some(command)
                     }),
             )
+            .chain(
+                self.sends
+                    .into_iter()
+                    .filter_map(|((track, bus), (old, value))| {
+                        (old != value).then_some(Command::SetSend { track, bus, value })
+                    }),
+            )
             .chain(self.launch_mappings)
             .chain(
                 self.cue_level
@@ -1255,6 +1374,24 @@ impl Edits {
             .chain(self.master.and_then(|(old, new)| {
                 let command = Command::SetMasterVolume { volume: new * 1.5 };
                 should_send(&command, old, new).then_some(command)
+            }))
+            .map(|command| ControlEdit {
+                command,
+                gesture: None,
+                companion,
+            })
+            .chain(self.surface_volume.into_iter().filter_map(|edit| {
+                let value = edit.value * 1.5;
+                let command = edit
+                    .track
+                    .map_or(Command::SetMasterVolume { volume: value }, |track| {
+                        Command::SetVolume { track, value }
+                    });
+                ((edit.value - edit.before).abs() > f64::EPSILON).then_some(ControlEdit {
+                    command,
+                    gesture: edit.gesture,
+                    companion,
+                })
             }))
             .collect()
     }

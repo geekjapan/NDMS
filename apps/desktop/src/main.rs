@@ -4,6 +4,10 @@ mod analysis;
 mod arrangement;
 mod browser;
 mod card_actions;
+#[cfg(target_os = "linux")]
+mod chooser;
+#[cfg(not(target_os = "linux"))]
+use rfd as chooser;
 mod connections;
 mod control_automation;
 mod custom_devices;
@@ -58,6 +62,10 @@ const APP_ID: &str = "ndms.desktop";
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
 
 fn main() -> eframe::Result {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(chooser::CHILD)) {
+        return chooser::run_child();
+    }
     let (mut path, cli_safe_graphics) = match files::initial_path() {
         Ok(args) => args,
         Err(error) => {
@@ -3833,6 +3841,7 @@ impl Desktop {
         loop {
             self.prepare_script_midi_learn(ctx);
             self.publish_parameter_latches(ctx);
+            self.sync_hardware_surface_tracks();
             let workspace = self.workspace.as_ref();
             let stamp = workspace.map(|ws| ws.session.stamp());
             let selected = workspace.and_then(Workspace::selected_track);
@@ -3869,23 +3878,25 @@ impl Desktop {
                     || writing_parameters
                         && self.recording.arrangement_parameter_position().is_some())
             {
-                self.dispatch(Action::ControllerCommands(controls), ctx);
+                self.dispatch_hardware_controller_commands(controls, ctx);
             }
-            if let Some((action, timestamp)) = profile_action
+            if let Some((action, timestamp, companion)) = profile_action
                 && stamp.map(|stamp| stamp.generation)
                     == current_stamp.map(|stamp| stamp.generation)
             {
-                self.dispatch_ordered_profile_action(ctx, action, timestamp);
+                self.dispatch_ordered_profile_action(ctx, action, timestamp, companion);
             }
             if !writing_parameters && let Some(workspace) = &self.workspace {
                 self.scripts
                     .queue_midi_tools(&workspace.session, ctx, tools);
             }
-            if profile_action.is_none() {
+            self.release_inactive_hardware_faders(ctx);
+            if budget == 0 || (profile_action.is_none() && !self.midi_monitor.pending_other_port())
+            {
                 break;
             }
-            // Resolve the remaining packets after the action changes the project's controls.
         }
+        self.update_hardware_surface(ctx);
     }
 
     fn finish_frame_input(&mut self, ctx: &Context, recording_after_typing: bool) {

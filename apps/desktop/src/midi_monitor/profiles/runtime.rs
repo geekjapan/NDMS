@@ -4,26 +4,45 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use ndms_session::{AutomationTarget, ProjectSession, TrackId};
+use ndms_session::{AutomationTarget, DeviceId, ProjectSession, TrackId};
+
+use crate::midi_monitor::hosted;
 
 use super::{Catalog, Encoder, LAUNCHKEY_ID, MIXER_ID, Mode, Profile, ProfileAction, Role};
 use crate::midi_monitor::mapping::{Control, Edits, Parameter, Signal, current, tracks};
+use crate::midi_monitor::surface::Protocol;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Target {
+pub(in crate::midi_monitor) enum Target {
     Track(TrackId, Parameter),
     Master,
+    Device { id: DeviceId, index: usize },
+    Hosted(hosted::Address),
+}
+
+impl Target {
+    pub fn automation(self) -> Option<AutomationTarget> {
+        match self {
+            Self::Master => Some(AutomationTarget::MasterVolume),
+            Self::Track(track, Parameter::Gain) => Some(AutomationTarget::Volume { track }),
+            Self::Device { id, index } => Some(AutomationTarget::Device {
+                device: id,
+                param: index,
+            }),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
-struct Pickup {
+pub(in crate::midi_monitor) struct Pickup {
     target: Option<Target>,
     previous: Option<f64>,
     written: Option<f64>,
 }
 
 impl Pickup {
-    fn accepts(&mut self, target: Target, value: f64, current: f64) -> bool {
+    pub fn accepts(&mut self, target: Target, value: f64, current: f64) -> bool {
         if self.target != Some(target) {
             *self = Self {
                 target: Some(target),
@@ -50,15 +69,17 @@ pub(in crate::midi_monitor) struct Runtime {
     pub pickup_choice: Option<bool>,
     bank: usize,
     mode: Mode,
+    pub surface_page: usize,
     pickup: BTreeMap<Control, Pickup>,
 }
 
 impl Runtime {
-    pub fn rematch(&mut self, catalog: &Catalog, name: &str) -> bool {
+    pub fn rematch(&mut self, catalog: &Catalog, name: &str, local: bool) -> bool {
         let matched = match self.choice.as_deref() {
             None => catalog.matched(name),
             Some(id) => catalog.explicit(id),
-        };
+        }
+        .filter(|profile| local || profile.protocol.is_none());
         match (&self.active, matched) {
             (None, None) => return false,
             (Some(active), Some(matched)) if Arc::ptr_eq(active, matched) => return false,
@@ -67,6 +88,38 @@ impl Runtime {
         self.active = matched.cloned();
         self.reset();
         true
+    }
+
+    pub fn is_minilab(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|profile| profile.id == super::MINILAB_MAIN)
+    }
+
+    pub fn minilab_knob(&self, control: Control) -> Option<usize> {
+        if !self.is_minilab() || self.mode != Mode::Device {
+            return None;
+        }
+        let declaration = self.active.as_ref()?.controls.get(&control)?;
+        match (declaration.role, declaration.encoder) {
+            (Role::Knob(index), Encoder::Absolute) => Some(index),
+            _ => None,
+        }
+    }
+
+    pub fn accepts_pickup(&mut self, signal: Signal, target: Target, current: f64) -> bool {
+        !self.pickup_enabled()
+            || self.pickup.entry(signal.control).or_default().accepts(
+                target,
+                signal.value,
+                current.clamp(0.0, 1.0),
+            )
+    }
+
+    pub fn pickup_readback(&mut self, control: Control, normalized: f64) {
+        if let Some(pickup) = self.pickup.get_mut(&control) {
+            pickup.written = Some(normalized);
+        }
     }
 
     pub fn launchkey_mode(&self, source: &str, destination: &str) -> bool {
@@ -117,6 +170,7 @@ impl Runtime {
 
     pub fn reset(&mut self) {
         self.bank = 0;
+        self.surface_page = 0;
         self.mode = Mode::Device;
         self.pickup.clear();
     }
@@ -126,8 +180,10 @@ impl Runtime {
     }
 
     pub fn pickup_enabled(&self) -> bool {
-        self.pickup_choice != Some(false)
-            && self.active.as_ref().is_some_and(|profile| profile.pickup)
+        self.active.as_ref().is_some_and(|profile| {
+            self.pickup_choice.unwrap_or(profile.pickup)
+                && (profile.protocol.is_some() || profile.pickup)
+        })
     }
 
     pub fn auto_mixer(&self, legacy: bool) -> bool {
@@ -143,34 +199,60 @@ impl Runtime {
         self.bank.min(tracks(session).len().saturating_sub(1))
     }
 
+    pub fn protocol(&self) -> Option<Protocol> {
+        self.active.as_ref()?.protocol
+    }
+
+    pub fn knob_mode(&self) -> Mode {
+        self.mode
+    }
+
+    pub fn step_surface_bank(&mut self, session: &ProjectSession, step: isize) -> bool {
+        let old = self.bank_origin(session);
+        let limit = tracks(session)
+            .len()
+            .saturating_sub(if step.unsigned_abs() >= 8 { 8 } else { 1 });
+        let next = old.saturating_add_signed(step).min(limit);
+        self.bank = if step > 0 { old.max(next) } else { next };
+        old != self.bank
+    }
+
     pub fn mode_label(&self, auto_mixer: bool) -> &'static str {
         match self.mode {
             Mode::Device if auto_mixer => "Volume",
             Mode::Device => "Device",
             Mode::Volume => "Volume",
             Mode::Pan => "Pan",
+            Mode::Send(bus) => ["Send A", "Send B", "Send C", "Send D"][usize::from(bus)],
         }
     }
 
     pub fn show_knob_mode(&mut self, ui: &mut eframe::egui::Ui) {
         if !self.active.as_ref().is_some_and(|profile| {
-            profile
-                .controls
-                .values()
-                .any(|decl| matches!(decl.role, Role::Knob(_)))
+            profile.protocol.is_some()
+                || profile
+                    .controls
+                    .values()
+                    .any(|decl| matches!(decl.role, Role::Knob(_)))
         }) {
             return;
         }
         eframe::egui::ComboBox::from_id_salt("controller-profile-knob-mode")
             .selected_text(self.mode_label(false))
             .show_ui(ui, |ui| {
-                for (mode, label) in [
+                let surface = self.protocol().is_some();
+                let choices = [
                     (Mode::Device, "Device"),
                     (Mode::Volume, "Volume"),
                     (Mode::Pan, "Pan"),
-                ] {
-                    if ui.selectable_label(mode == self.mode, label).clicked() {
-                        self.set_mode(mode);
+                    (Mode::Send(0), "Send A"),
+                    (Mode::Send(1), "Send B"),
+                    (Mode::Send(2), "Send C"),
+                    (Mode::Send(3), "Send D"),
+                ];
+                for (mode, label) in &choices[..if surface { choices.len() } else { 3 }] {
+                    if ui.selectable_label(*mode == self.mode, *label).clicked() {
+                        self.set_mode(*mode);
                     }
                 }
             })
@@ -178,7 +260,7 @@ impl Runtime {
             .on_hover_text("Select Volume or Pan to map knobs to the mixer.");
     }
 
-    fn set_mode(&mut self, mode: Mode) {
+    pub fn set_mode(&mut self, mode: Mode) {
         if self.mode != mode {
             self.mode = mode;
             self.reset_pickup();
@@ -192,18 +274,15 @@ impl Runtime {
         was_pressed: bool,
         edits: &mut Edits,
         target_is_learned: impl Fn(TrackId, Parameter) -> bool,
-    ) {
-        let Some(decl) = self
+    ) -> Option<Target> {
+        let decl = self
             .active
             .as_ref()
             .and_then(|profile| profile.controls.get(&signal.control))
-            .copied()
-        else {
-            return;
-        };
+            .copied()?;
         let steps = decl.encoder.steps(signal.feedback_value());
         if steps == Some(0) {
-            return;
+            return None;
         }
         let pressed = steps.is_some() || (signal.pressed() && !was_pressed);
         let bank = self.bank_origin(session);
@@ -217,40 +296,34 @@ impl Runtime {
                     self.bank = next;
                     self.reset_pickup();
                 }
-                return;
+                return None;
             }
             Role::Mode(mode) if pressed => {
                 self.set_mode(mode);
-                return;
+                return None;
             }
             Role::MasterFader => Target::Master,
             Role::Fader(index) => {
-                let Some(track) = session.track_id(bank + index) else {
-                    return;
-                };
+                let track = session.track_id(bank + index)?;
                 Target::Track(track, Parameter::Gain)
             }
             Role::Knob(index) => {
                 let parameter = match self.mode {
                     Mode::Volume => Parameter::Gain,
                     Mode::Pan => Parameter::Pan,
-                    _ => return,
+                    _ => return None,
                 };
-                let Some(track) = session.track_id(bank + index) else {
-                    return;
-                };
+                let track = session.track_id(bank + index)?;
                 Target::Track(track, parameter)
             }
-            _ => return,
+            _ => return None,
         };
         let position = match target {
             Target::Track(track, parameter) => {
                 if target_is_learned(track, parameter) {
-                    return;
+                    return None;
                 }
-                let Some(current) = current(session, track, parameter) else {
-                    return;
-                };
+                let current = current(session, track, parameter)?;
                 let held = match parameter {
                     Parameter::Gain => edits
                         .latched_value(AutomationTarget::Volume { track })
@@ -265,6 +338,7 @@ impl Runtime {
                     .entry((track, parameter))
                     .or_insert((current, held.unwrap_or(current)))
             }
+            Target::Device { .. } | Target::Hosted(_) => return None,
             Target::Master => {
                 let held = edits
                     .latched_value(AutomationTarget::MasterVolume)
@@ -280,15 +354,10 @@ impl Runtime {
         };
         if let Some(steps) = steps {
             position.1 = (position.1 + f64::from(steps) / 128.0).clamp(0.0, 1.0);
-        } else if !self.pickup_enabled()
-            || self.pickup.entry(signal.control).or_default().accepts(
-                target,
-                signal.value,
-                position.1.clamp(0.0, 1.0),
-            )
-        {
+        } else if self.accepts_pickup(signal, target, position.1) {
             position.1 = signal.value;
         }
+        Some(target)
     }
 }
 
@@ -343,6 +412,7 @@ mod tests {
             active: Some(Arc::new(Profile {
                 id: "record-test".into(),
                 name: "Record test".into(),
+                protocol: None,
                 source: "synthetic".into(),
                 user: false,
                 pickup: false,
@@ -374,7 +444,8 @@ mod tests {
             let mut edits = Edits::default();
             edits.read_latches(&ctx, Some(session));
             let signal =
-                Signal::decode(ndms_io::MidiEvent::new(1, &[control.word(data)]).unwrap()).unwrap();
+                Signal::decode(ndms_io::MidiEvent::new(1, &[control.word(data).unwrap()]).unwrap())
+                    .unwrap();
             runtime.apply(signal, session, false, &mut edits, |_, _| false);
             let commands = edits.commands_for(Some(session));
             assert_eq!(commands.len(), 1, "beat {beat}");

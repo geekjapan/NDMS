@@ -20,6 +20,7 @@ mod midi_roles;
 mod midi_routes;
 mod mosaic;
 mod patch;
+mod plugin_edits;
 pub use patch::{
     MAX_TOOL_PATCH_BLOCKS, MAX_TOOL_PATCH_WIRES, ToolPatchPorts, preview_tool_patch,
     preview_tool_patch_with_tools, tool_patch_block_kinds, tool_patch_ports,
@@ -53,6 +54,7 @@ pub use source_reads::{
     SharedUserToolSource,
 };
 mod live;
+pub use live::MAX_SHARED_LIVE_SNAPSHOT_BYTES;
 mod theme;
 mod track_inputs;
 mod track_instrument;
@@ -957,6 +959,9 @@ impl ScriptHost {
         }
         let (destructive_operations, validate_clip_edits) =
             validate_edit_access(&run.request, &output)?;
+        let plugin_catalog =
+            plugin_edits::Catalog::decode(run.request.project.shared_live.as_deref())
+                .map_err(ScriptError::Input)?;
         let mut arrangement = run.request.arrangement;
         let mut project = run.request.project;
         let mut ids = run.ids;
@@ -971,7 +976,21 @@ impl ScriptHost {
                 return Err(ScriptError::Input("MIDI previews cannot make changes"));
             }
             project.sidechains.observe_edit(&edit);
-            if let Some((edit, _)) = project
+            if let Some(action) = plugin_edits::Action::from_edit(&edit) {
+                if run.live_publication.is_none() {
+                    return Err(ScriptError::Input("plug-in catalog is not shared"));
+                }
+                let mut reservation = None;
+                let staged = action
+                    .stage(&plugin_catalog, &mut project, &mut arrangement, || {
+                        let (id, reserved) = reserved.next()?;
+                        reservation = Some(reserved);
+                        Some(id)
+                    })
+                    .map_err(ScriptError::Input)?
+                    .ok_or(ScriptError::Input("invalid shared plug-in edit"))?;
+                staged.append_commands(&mut ids, reservation, &mut commands)?;
+            } else if let Some((edit, _)) = project
                 .midi_roles
                 .stage(
                     &project.tracks,
@@ -1058,9 +1077,16 @@ impl ScriptHost {
                 let asset = sample
                     .as_ref()
                     .ok_or(ScriptError::Input("sample import requires owner approval"))?;
-                commands.push(
-                    destination.command(track_order::resolve_track(&ids, track)?, asset.clone()),
-                );
+                let track = if track == 0
+                    && matches!(
+                        destination,
+                        sample_info::import::SampleDestination::Chamber { .. }
+                    ) {
+                    TrackId::MASTER
+                } else {
+                    track_order::resolve_track(&ids, track)?
+                };
+                commands.push(destination.command(track, asset.clone()));
             } else if let Some(assignment) =
                 sample_info::import::Assignment::parse(&edit).map_err(ScriptError::Input)?
             {
@@ -1097,28 +1123,43 @@ impl ScriptHost {
                         name,
                     )
                 });
-            } else if let Some(kit) =
-                factory_kits::KitTrack::from_edit(&edit).map_err(ScriptError::Input)?
-            {
+            } else if let Some(kit) = factory_kits::KitTrack::from_edit(&edit) {
                 if !matches!(run.request.mode, RunMode::Run) {
-                    return Err(ScriptError::Input(
-                        "factory kit creation requires a local tool run",
-                    ));
+                    return Err(ScriptError::Input("factory kits require a local tool run"));
                 }
-                let (track, reservation) = reserved
-                    .next()
-                    .ok_or(ScriptError::Input("track creation exceeds its limit"))?;
+                use factory_kits::Destination;
+                let kit = kit.map_err(|_| ScriptError::Input("unknown factory drum kit"))?;
+                let (track, reservation) = match kit.destination {
+                    Destination::New { .. } => {
+                        let (track, reservation) = reserved
+                            .next()
+                            .ok_or(ScriptError::Input("track creation exceeds its limit"))?;
+                        (track, Some(reservation))
+                    }
+                    Destination::Existing(track) => (track, None),
+                };
                 kit.stage(&mut project, &mut arrangement, track, &mut staged_kit_pads)
                     .map_err(ScriptError::Input)?;
                 check()?;
                 let prepared = kit.recipe.prepare(|| check().is_err());
                 check()?;
-                ids.push((track, reservation.id()));
-                commands.push(Command::CreateReservedFactoryKitTrack {
-                    reservation,
-                    rhythm: kit.rhythm,
-                    kit: prepared?,
-                });
+                commands.push(
+                    if let (Destination::New { rhythm }, Some(reservation)) =
+                        (kit.destination, reservation)
+                    {
+                        ids.push((track, reservation.id()));
+                        Command::CreateReservedFactoryKitTrack {
+                            reservation,
+                            rhythm,
+                            kit: prepared?,
+                        }
+                    } else {
+                        Command::LoadFactoryKit {
+                            track: track_order::resolve_track(&ids, track)?,
+                            kit: prepared?,
+                        }
+                    },
+                );
             } else if let Some((kind, name)) = edit.new_track() {
                 let (public_id, reservation) = reserved
                     .next()
@@ -1338,7 +1379,7 @@ impl ScriptHost {
                             .device_parameters(*device, raw)
                             .map_err(ScriptError::Input)?;
                         project
-                            .stage_rhythm_raw_parameters(*device)
+                            .stage_rhythm_raw_parameters(*device, raw)
                             .map_err(ScriptError::Input)?;
                         project
                             .stage_twin_raw_parameters(*device)
@@ -1724,7 +1765,16 @@ fn validate_edit_access(
     for (index, edit) in output.edits.iter().enumerate() {
         let operation = edit.destructive_operation();
         let requires_change = edit.requires_change_tool();
-        if let Some(grant) = provenance.next_if(|grant| grant.index == index) {
+        let grant = provenance.next_if(|grant| grant.index == index);
+        if plugin_edits::Action::from_edit(edit).is_some()
+            && (!matches!(request.mode, RunMode::Run)
+                || request.project.shared_live.is_none()
+                || !direct_change
+                || grant.is_some())
+        {
+            return Err(denied());
+        }
+        if let Some(grant) = grant {
             if !granted_change
                 || !requires_change
                 || operation.is_some()
@@ -1911,6 +1961,72 @@ mod edit_access_tests {
     use super::*;
     use crate::wire::{Edit, GrantedEdit, Output, UserTool};
     use serde_json::json;
+
+    #[test]
+    fn forged_plugin_edits_need_a_direct_current_catalog() {
+        let id = [1; 16];
+        let declaration: ToolDeclaration = serde_json::from_value(json!({"can":"change"})).unwrap();
+        let mut request = Request {
+            mode: RunMode::Run,
+            source: String::new(),
+            arguments: json!({}),
+            project: ProjectView::default(),
+            new_track_ids: None,
+            arrangement: Arrangement::default(),
+            user_tools: vec![UserTool {
+                id,
+                root: false,
+                source: String::new(),
+                declaration: declaration.clone(),
+            }],
+        };
+        let mut output = Output {
+            edits: vec![Edit::AddPluginInstrument { catalog_index: 20 }],
+            declaration: Some(declaration.clone()),
+            ..Output::default()
+        };
+        assert!(validate_edit_access(&request, &output).is_err());
+        request.project.shared_live = Some(
+            json!({"plugin_project_edits":true,"plugins":[{
+                "index":21,"id":ndms_session::PluginId::Vst3([1; 16]),
+                "description":"Fixture Keys | VST3 | inst | ? | ",
+            }]})
+            .to_string(),
+        );
+        request.mode = RunMode::Published {
+            expected: declaration,
+        };
+        assert!(validate_edit_access(&request, &output).is_err());
+        request.mode = RunMode::Run;
+        output.granted_edits.push(GrantedEdit {
+            index: 0,
+            tool_id: id,
+        });
+        assert!(validate_edit_access(&request, &output).is_err());
+
+        let catalog =
+            plugin_edits::Catalog::decode(request.project.shared_live.as_deref()).unwrap();
+        let action = plugin_edits::Action::from_edit(&output.edits[0]).unwrap();
+        assert!(
+            action
+                .stage(
+                    &catalog,
+                    &mut request.project,
+                    &mut request.arrangement,
+                    || { panic!("a retired index cannot reserve a track") }
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(request.project.tracks.is_empty());
+        assert!(
+            serde_json::from_value::<Edit>(json!({
+                "operation":"add_plugin_instrument","catalogIndex":21,
+                "pluginId":ndms_session::PluginId::Vst3([2; 16]),
+            }))
+            .is_err()
+        );
+    }
 
     #[test]
     fn worker_edit_provenance_must_match_a_change_grant_and_its_edit() {

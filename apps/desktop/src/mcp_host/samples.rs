@@ -37,7 +37,11 @@ fn destination(session: &ProjectSession, target: SampleDestination) -> String {
     match target {
         SampleDestination::Chamber { track, index } => format!(
             "Chamber impulse response on {} · device {}",
-            track_name(track),
+            if track == ndms_session::TrackId::MASTER {
+                "Master"
+            } else {
+                track_name(track)
+            },
             index.saturating_add(1)
         ),
         SampleDestination::SessionAudioSlot { track, scene } => {

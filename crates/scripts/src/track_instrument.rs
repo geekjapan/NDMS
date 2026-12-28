@@ -27,8 +27,15 @@ impl ProjectView {
         if track.kind != "instrument" || !track.editable_instrument && track.instrument_kind != -2 {
             return Err("track has no replaceable built-in instrument");
         }
+        self.clear_instrument_view(id);
+        self.sidechains
+            .replace_instrument(id, i64::from(kind), false);
+        self.install_instrument_view(index, kind);
+        Ok(())
+    }
+
+    pub(crate) fn clear_instrument_view(&mut self, id: u32) {
         self.midi_roles.forget_track(id);
-        self.sidechains.replace_instrument(id, kind);
         self.racks.remove(&id);
         self.rack_chains.remove(&id);
         self.rack_layouts.remove(&id);
@@ -37,8 +44,6 @@ impl ProjectView {
         self.twins.remove(&id);
         self.mosaics.remove(&id);
         self.sample_infos.remove(&id);
-        self.install_instrument_view(index, kind);
-        Ok(())
     }
 
     pub(crate) fn install_instrument_view(&mut self, index: usize, kind: u32) {

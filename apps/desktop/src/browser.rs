@@ -2365,7 +2365,7 @@ impl BrowserState {
                 Request::ChooseFile => {
                     if let Some(destination) = self.destination(session, selected_track, start_beat)
                     {
-                        let mut dialog = rfd::FileDialog::new()
+                        let mut dialog = crate::chooser::FileDialog::new()
                             .set_title("Import audio")
                             .add_filter("WAV, AIFF, FLAC and MP3", AUDIO_EXTENSIONS);
                         if let Some(folder) = self.audio_import_directory() {
@@ -2380,14 +2380,15 @@ impl BrowserState {
                     }
                 }
                 Request::Relink => {
-                    let picked = rfd::FileDialog::new()
+                    let picked = crate::chooser::FileDialog::new()
                         .set_title("Relink missing sample")
                         .add_filter("WAV", &["wav"])
                         .pick_file();
                     picked.map_or(Ok(()), |path| self.start_relink(session, path))
                 }
                 Request::ChooseFolder => {
-                    let mut dialog = rfd::FileDialog::new().set_title("Add a sample folder");
+                    let mut dialog =
+                        crate::chooser::FileDialog::new().set_title("Add a sample folder");
                     if let Some(folder) = self.sample_picker_directory() {
                         dialog = dialog.set_directory(folder);
                     }
@@ -2396,7 +2397,8 @@ impl BrowserState {
                         .map_or(Ok(()), |folder| self.approve_folder(ctx, &folder))
                 }
                 Request::ChooseProjectsFolder => {
-                    let mut dialog = rfd::FileDialog::new().set_title("Choose a projects folder");
+                    let mut dialog =
+                        crate::chooser::FileDialog::new().set_title("Choose a projects folder");
                     if let Some(folder) = self.project_picker_directory() {
                         dialog = dialog.set_directory(folder);
                     }
@@ -2423,7 +2425,7 @@ impl BrowserState {
                 Request::DeviceAudition(..) => Ok(()),
                 Request::SavedDevice(action) => {
                     let message = match action {
-                        devices::SavedAction::Import => rfd::FileDialog::new()
+                        devices::SavedAction::Import => crate::chooser::FileDialog::new()
                             .set_title("Import custom device")
                             .add_filter("Custom device", &["notadevice"])
                             .pick_file()

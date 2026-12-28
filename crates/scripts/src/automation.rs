@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use ndms_session::{
     AutomationBreakpoint, AutomationLaneKey, DeviceKind, ProjectSession, TrackId,
+    automation_targets_instrument_slot,
     rack_layout::{RackAddress, automation_address, set_automation_address},
 };
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,8 @@ struct Lane {
     key: Option<AutomationLaneKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hidden: Option<[i64; 5]>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    removed_with_instrument: bool,
     concealed: bool,
     count: usize,
     points: Option<Vec<AutomationBreakpoint>>,
@@ -46,6 +49,19 @@ impl AutomationView {
 
     pub(crate) fn invalidate(&mut self, id: u32) {
         self.owners.insert(id, None);
+    }
+
+    pub(crate) fn remove_instrument_lanes(&mut self, track: u32) {
+        let Some(Some(owner)) = self.owners.get_mut(&track) else {
+            return;
+        };
+        owner.overridden.retain(|key| {
+            !owner
+                .lanes
+                .iter()
+                .any(|lane| lane.removed_with_instrument && lane.key == Some(*key))
+        });
+        owner.lanes.retain(|lane| !lane.removed_with_instrument);
     }
 
     pub(crate) fn after_rack_edit(&mut self, track: u32, edit: &ndms_session::RackEdit) {
@@ -90,8 +106,12 @@ impl AutomationView {
             } else {
                 return true;
             };
+            let address = automation_address(&node);
             if !remap(&mut node) {
                 return false;
+            }
+            if automation_address(&node) != address {
+                lane.removed_with_instrument = automation_targets_instrument_slot(&node);
             }
             lane.key = AutomationLaneKey::from_lane(&node);
             lane.hidden = hidden_address(&node, lane.key);
@@ -325,6 +345,7 @@ impl AutomationView {
                     owner.lanes.push(Lane {
                         key,
                         hidden,
+                        removed_with_instrument: automation_targets_instrument_slot(lane),
                         concealed,
                         count,
                         points,
@@ -533,6 +554,7 @@ mod editing {
                     owner.lanes.push(Lane {
                         key: Some(key),
                         hidden: None,
+                        removed_with_instrument: false,
                         concealed: false,
                         count: 0,
                         points: Some(Vec::new()),

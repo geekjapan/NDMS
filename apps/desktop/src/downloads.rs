@@ -197,7 +197,7 @@ impl Downloads {
     fn show_catalog(&mut self, ui: &mut Ui, ctx: &Context, store: Store) {
         ui.horizontal(|ui| {
             if ui.button("Open local index…").clicked()
-                && let Some(path) = rfd::FileDialog::new()
+                && let Some(path) = crate::chooser::FileDialog::new()
                     .add_filter("Catalog", &["json"])
                     .pick_file()
             {

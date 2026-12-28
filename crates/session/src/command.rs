@@ -376,6 +376,11 @@ pub enum Command {
         kit: crate::PreparedFactoryKit,
     },
     #[serde(skip)]
+    LoadFactoryKit {
+        track: TrackId,
+        kit: crate::PreparedFactoryKit,
+    },
+    #[serde(skip)]
     CreateReservedSampleTrack {
         reservation: TrackReservation,
         sample: InstrumentSample,
@@ -384,6 +389,12 @@ pub enum Command {
     LoadInstrumentSample {
         track: TrackId,
         sample: InstrumentSample,
+    },
+    #[serde(skip)]
+    LoadChamberSample {
+        track: TrackId,
+        index: usize,
+        sample: PreparedDeviceSample,
     },
     #[serde(skip)]
     LoadChainSample {
@@ -1256,6 +1267,12 @@ pub enum Command {
         name: String,
         plugin_id: ndms_plugins::PluginId,
     },
+    #[serde(skip)]
+    CreateReservedHostedInstrumentTrack {
+        reservation: TrackReservation,
+        name: String,
+        plugin_id: ndms_plugins::PluginId,
+    },
     InsertHostedInstrument {
         track: TrackId,
         plugin_id: ndms_plugins::PluginId,
@@ -1270,6 +1287,13 @@ pub enum Command {
     InsertNamedHostedPlugin {
         track: TrackId,
         index: Option<usize>,
+        plugin_id: ndms_plugins::PluginId,
+        name: String,
+    },
+    /// Replace a track's instrument with a fresh, bypassed plug-in.
+    #[serde(skip)]
+    ReplaceNamedHostedInstrument {
+        track: TrackId,
         plugin_id: ndms_plugins::PluginId,
         name: String,
     },
@@ -1317,6 +1341,20 @@ impl Command {
         Self::LoadInstrumentSample {
             track,
             sample: InstrumentSample::new(kind, asset, root, name),
+        }
+    }
+
+    /// Load owner-approved audio into a built-in Chamber on a track or the Master audio chain.
+    pub fn load_chamber_sample(
+        track: TrackId,
+        index: usize,
+        asset: PreparedAudio,
+        name: String,
+    ) -> Self {
+        Self::LoadChamberSample {
+            track,
+            index,
+            sample: PreparedDeviceSample::new(asset, 60, name),
         }
     }
 

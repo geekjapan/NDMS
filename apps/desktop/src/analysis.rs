@@ -230,7 +230,7 @@ impl AnalysisPanel {
                 ui.horizontal(|ui| {
                     if ui.button("Choose model folder…").clicked() {
                         self.open_dialog(ctx, async {
-                            rfd::AsyncFileDialog::new()
+                            crate::chooser::AsyncFileDialog::new()
                                 .set_title("Choose a folder with the pinned ONNX assets")
                                 .pick_folder()
                                 .await
@@ -468,7 +468,7 @@ impl AnalysisPanel {
         };
         if ui.button("Save as new editable project…").clicked() {
             self.open_dialog(ctx, async move {
-                rfd::AsyncFileDialog::new()
+                crate::chooser::AsyncFileDialog::new()
                     .set_title("Save a separate NDMS project")
                     .add_filter("NDMS project", &["nota"])
                     .set_file_name(filename)
@@ -667,8 +667,8 @@ impl Drop for AnalysisPanel {
     }
 }
 
-fn audio_picker(title: &str) -> rfd::AsyncFileDialog {
-    rfd::AsyncFileDialog::new()
+fn audio_picker(title: &str) -> crate::chooser::AsyncFileDialog {
+    crate::chooser::AsyncFileDialog::new()
         .set_title(title)
         .add_filter("Audio", AUDIO_EXTENSIONS)
 }
