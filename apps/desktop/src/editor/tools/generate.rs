@@ -139,7 +139,6 @@ pub(in crate::editor) struct Generate {
     seed: i32,
     stamp: Option<Stamp>,
     scope: Option<BTreeMap<ClipId, Scope>>,
-    other_notes: BTreeMap<ClipId, BTreeSet<NoteId>>,
     note_scope_clip: Option<ClipId>,
     whole_selection: bool,
     preview: Option<Result<Preview, &'static str>>,
@@ -159,7 +158,7 @@ struct ToolTarget<'a> {
 }
 
 struct Preview {
-    active: Option<ClipPreview>,
+    clips: BTreeMap<ClipId, ClipPreview>,
     edits: Vec<Command>,
     counts: Vec<(String, usize, usize)>,
 }
@@ -183,7 +182,6 @@ impl Default for Generate {
             seed: 1,
             stamp: None,
             scope: None,
-            other_notes: BTreeMap::new(),
             note_scope_clip: None,
             whole_selection: false,
             preview: None,
@@ -200,7 +198,6 @@ impl Generate {
     pub(in crate::editor) fn close(&mut self) {
         self.open = false;
         self.tool = None;
-        self.other_notes.clear();
         self.note_scope_clip = None;
         self.whole_selection = false;
         self.cancel();
@@ -226,18 +223,21 @@ impl Generate {
         (!preview.edits.is_empty()).then_some((self.preview_edit, &preview.edits))
     }
 
-    fn active_clip_preview(&self) -> Option<&ClipPreview> {
-        self.preview.as_ref()?.as_ref().ok()?.active.as_ref()
+    fn clip_preview(&self, clip: ClipId) -> Option<&ClipPreview> {
+        self.preview.as_ref()?.as_ref().ok()?.clips.get(&clip)
     }
 
-    pub(in crate::editor) fn hides(&self, id: NoteId) -> bool {
-        self.active_clip_preview()
+    pub(in crate::editor) fn hides(&self, clip: ClipId, id: NoteId) -> bool {
+        self.clip_preview(clip)
             .is_some_and(|preview| preview.hide.contains(&id))
     }
 
     pub(in crate::editor) fn preview_notes(&self) -> impl Iterator<Item = crate::song::Note> + '_ {
-        self.active_clip_preview()
+        self.preview
+            .as_ref()
+            .and_then(|preview| preview.as_ref().ok())
             .into_iter()
+            .flat_map(|preview| preview.clips.values())
             .flat_map(|preview| &preview.visible)
             .map(|note| crate::song::Note {
                 pitch: f32::from(note.pitch),
@@ -246,24 +246,61 @@ impl Generate {
             })
     }
 
-    pub(in crate::editor) fn paint(&self, painter: &egui::Painter, grid: RollGeometry<'_>) {
-        if let Some(preview) = self.active_clip_preview() {
-            for note in &preview.visible {
-                if grid.visible_pitch(note.pitch)
-                    && note.end() >= grid.beat(grid.canvas.left())
-                    && note.start <= grid.beat(grid.canvas.right())
-                {
-                    let rect = grid.note_rect(note.start, note.end(), note.pitch);
-                    paint_note_preview(painter, rect);
-                    let velocity = (rect.width() * note.velocity as f32).max(1.0);
-                    let start = rect.left_bottom() + vec2(1.0, -2.0);
-                    painter.line_segment(
-                        [start, pos2((start.x + velocity).min(rect.right()), start.y)],
-                        Stroke::new(1.0, INK),
-                    );
+    pub(in crate::editor) fn paint_clip(
+        &self,
+        painter: &egui::Painter,
+        grid: RollGeometry<'_>,
+        clips: &crate::editor::ClipSet<'_>,
+        clip: crate::editor::clip_set::OpenClip<'_>,
+    ) {
+        if let Some(preview) = self.clip_preview(clips.source_representative(clip).target.id) {
+            for (offset, bounds) in clips.slices(clip, grid) {
+                for note in &preview.visible {
+                    if let Some(rect) = crate::editor::clip_set::note_rect(
+                        grid,
+                        note.start,
+                        note.end(),
+                        note.pitch,
+                        offset,
+                        &bounds,
+                    ) {
+                        paint_note_preview(painter, rect);
+                        let velocity = (rect.width() * note.velocity as f32).max(1.0);
+                        let start = rect.left_bottom() + vec2(1.0, -2.0);
+                        painter.line_segment(
+                            [start, pos2((start.x + velocity).min(rect.right()), start.y)],
+                            Stroke::new(1.0, INK),
+                        );
+                    }
                 }
             }
         }
+    }
+
+    pub(super) fn quantized_start(&self, beat: f64) -> f64 {
+        let (index, tool) = catalog::TOOLS
+            .iter()
+            .enumerate()
+            .find(|(_, tool)| tool.name == "Quantize")
+            .expect("Quantize tool");
+        let initial;
+        let values = if let Some(values) = self.values.get(&index) {
+            values
+        } else {
+            initial = tool
+                .parameters
+                .iter()
+                .map(|parameter| parameter.initial)
+                .collect::<Vec<_>>();
+            &initial
+        };
+        let settings = Settings {
+            parameters: tool.parameters,
+            values,
+        };
+        let target =
+            transforms::quantize_target(beat, settings.rate("rate"), settings.value("swing"));
+        beat + (target - beat) * settings.value("amount")
     }
 
     fn show(
@@ -290,14 +327,6 @@ impl Generate {
             return false;
         }
         let mut changed = self.tool.is_some() && self.scope.is_none();
-        self.other_notes.retain(|id, notes| {
-            let Some(target) = targets.iter().skip(1).find(|target| target.clip.id == *id) else {
-                return false;
-            };
-            let ids = target.clip.session.note_ids(*id).unwrap_or_default();
-            notes.retain(|note| ids.binary_search(note).is_ok());
-            !notes.is_empty()
-        });
         let show_scope = targets.len() > 1;
         if !show_scope {
             self.whole_selection = false;
@@ -421,22 +450,25 @@ impl Generate {
             side_panel::more(ui, rows, |ui| changed |= options(ui, self));
         }
 
-        let has_selection =
-            !selected.is_empty() || self.other_notes.values().any(|notes| !notes.is_empty());
+        let has_selection = !selected.is_empty();
         let scope: BTreeMap<_, _> = targets
             .iter()
             .filter_map(|target| {
                 let clip = target.clip.id;
-                let notes = if clip == targets[0].clip.id {
-                    Some(&*selected)
-                } else {
-                    self.other_notes.get(&clip)
-                };
                 let notes = if self.whole_selection || !has_selection && clip == targets[0].clip.id
                 {
                     BTreeSet::new()
                 } else {
-                    notes.filter(|notes| !notes.is_empty())?.clone()
+                    let ids = target.clip.session.note_ids(clip).unwrap_or_default();
+                    let notes: BTreeSet<_> = selected
+                        .iter()
+                        .copied()
+                        .filter(|id| ids.binary_search(id).is_ok())
+                        .collect();
+                    if notes.is_empty() {
+                        return None;
+                    }
+                    notes
                 };
                 Some((
                     clip,
@@ -519,7 +551,7 @@ impl Generate {
         &mut self,
         ui: &mut Ui,
         targets: &[ToolTarget<'_>],
-        active_notes: &mut BTreeSet<NoteId>,
+        selected: &mut BTreeSet<NoteId>,
     ) -> bool {
         let mut changed = false;
         ui.collapsing("Clip scope", |ui| {
@@ -558,11 +590,6 @@ impl Generate {
                 });
             let ClipContent::Midi(notes) = &target.clip.content else {
                 return;
-            };
-            let selected = if target.id == targets[0].clip.id {
-                active_notes
-            } else {
-                self.other_notes.entry(target.id).or_default()
             };
             let ids = target.session.note_ids(target.id).unwrap_or_default();
             let row_height = ui.spacing().interact_size.y;
@@ -611,7 +638,7 @@ fn build_batch_preview(
     seed: i32,
 ) -> Result<Preview, &'static str> {
     let mut result = Preview {
-        active: None,
+        clips: BTreeMap::new(),
         edits: Vec::new(),
         counts: Vec::new(),
     };
@@ -634,9 +661,7 @@ fn build_batch_preview(
         result
             .counts
             .push((clip_label(target.clip), preview.before, preview.after));
-        if target.clip.id == targets[0].clip.id {
-            result.active = Some(preview);
-        }
+        result.clips.insert(target.clip.id, preview);
     }
     Ok(result)
 }
@@ -876,46 +901,52 @@ impl Editor {
     pub(in crate::editor) fn show_generate(
         &mut self,
         ui: &mut Ui,
-        target: SelectedClip<'_>,
+        clips: &crate::editor::ClipSet<'_>,
         out: &mut Vec<Command>,
     ) -> bool {
-        let mut sources = BTreeSet::new();
-        let targets: Vec<_> = std::iter::once(target)
-            .chain(self.tool_clips.iter().filter_map(|&(id, selection)| {
-                let candidate = SelectedClip::resolve(target.session, target.song, selection)?;
-                (candidate.id == id
-                    && id != target.id
-                    && matches!(candidate.clip.content, ClipContent::Midi(_)))
-                .then_some(candidate)
-            }))
+        let target = clips.active.target;
+        let targets: Vec<_> = std::iter::once(clips.active)
+            .chain(
+                clips
+                    .clips
+                    .iter()
+                    .copied()
+                    .filter(|clip| clip.target.id != target.id),
+            )
             .filter(|clip| {
-                // A note edit already updates every instance of a linked MIDI source.
-                clip.data["clipSourceId"]
-                    .as_u64()
-                    .filter(|&source| source != 0)
-                    .is_none_or(|source| sources.insert(source))
+                !clip.locked && clips.source_representative(*clip).target.id == clip.target.id
             })
-            .map(|clip| ToolTarget {
-                clip,
+            .map(|open| ToolTarget {
+                clip: open.target,
                 context: ToolContext {
-                    len: source_length(clip),
-                    grid: self.edit_grid(clip).step(clip.clip.start),
+                    len: source_length(open.target),
+                    grid: self.edit_grid(open.target).step(open.target.clip.start),
                     scale: self.scale_highlight,
-                    bpm: clip.song.tempo.bpm_at(clip.clip.start),
+                    bpm: open.target.song.tempo.bpm_at(open.target.clip.start),
                     seed: 1,
                 },
             })
             .collect();
-        let selected_count = self.selected_notes.len();
+        if clips.multi() {
+            self.selected_notes = self
+                .selected_notes
+                .iter()
+                .filter_map(|&id| {
+                    let note = clips.note(id)?;
+                    clips
+                        .source_representative(note.clip)
+                        .ids
+                        .get(note.index)
+                        .copied()
+                })
+                .collect();
+        }
         let started = self
             .tools
             .generate
             .show(ui, &targets, &mut self.selected_notes, out);
-        let focused = self.note.filter(|note| self.selected_notes.contains(note));
-        if focused != self.note || self.selected_notes.len() != selected_count {
-            self.note = focused;
-            self.update_note_index(target);
-        }
+        self.note = self.note.filter(|note| self.selected_notes.contains(note));
+        self.update_note_index(target);
         started
     }
 }

@@ -51,7 +51,7 @@ block2 = "0.6.2"
 coreaudio-rs = { version = "0.14.2", default-features = false, features = ["core_audio", "audio_toolbox"] }
 crossbeam-queue = "0.3.14"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSBundle", "NSString"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSBundle", "NSString"] }
 objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "AVCaptureDevice", "AVMediaFormat", "block2"] }
 mach2 = "0.6"
 objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = ["std", "AUComponent", "AudioUnitProperties", "objc2-core-audio-types"] }

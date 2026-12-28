@@ -9,6 +9,8 @@ use serde_json::json;
 use super::*;
 use crate::{Action, Desktop, Workspace};
 
+#[path = "device_preview_tests.rs"]
+mod device_preview_tests;
 #[path = "factory_preset_tests.rs"]
 mod factory_preset_tests;
 
@@ -323,6 +325,7 @@ fn instrument_double_click_creates_one_track_without_replacing_edited_instrument
                             session: &session,
                             selected_track,
                             plugins: &[],
+                            plugin_visibility: &Default::default(),
                             master_selected: false,
                             blocked,
                         },
@@ -458,6 +461,7 @@ fn device_index_shows_only_eligible_plugin_formats_and_uses_bypassed_insert() {
                         session: &session,
                         selected_track: Some(track),
                         plugins: &plugins,
+                        plugin_visibility: &Default::default(),
                         master_selected: false,
                         blocked: false,
                     },
@@ -531,6 +535,7 @@ fn device_index_collapses_source_sections_and_filters_plugins() {
                         session: &session,
                         selected_track: None,
                         plugins: &plugins,
+                        plugin_visibility: &Default::default(),
                         master_selected: false,
                         blocked: false,
                     },
@@ -901,6 +906,7 @@ fn device_category_chips_combine_with_search_favorites_and_tags_per_tab() {
                                 session: &session,
                                 selected_track: None,
                                 plugins: &plugins,
+                                plugin_visibility: &Default::default(),
                                 master_selected: false,
                                 blocked: false,
                             },
@@ -972,4 +978,100 @@ fn device_category_chips_combine_with_search_favorites_and_tags_per_tab() {
     frame(Vec::new());
     let output = frame(Vec::new());
     assert!(text_position(&output, hint).is_some());
+}
+
+#[test]
+fn f1684_browser_filters_hidden_plugins_and_ignores_a_stale_insertion() {
+    let ctx = context();
+    let mut browser = BrowserState {
+        tab: Tab::AudioEffects,
+        ..Default::default()
+    };
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    session
+        .apply(
+            session.stamp(),
+            &[Command::CreateTrack {
+                kind: TrackKind::Audio,
+                name: "Synthetic track".into(),
+            }],
+        )
+        .unwrap();
+    let track = session.track_id(0).unwrap();
+    let hidden = PluginId::Vst3([150; 16]);
+    let shown = PluginId::Vst2(150);
+    let catalog =
+        [(hidden, "Hidden fixture"), (shown, "Shown fixture")].map(|(id, name)| PluginDescriptor {
+            id,
+            instrument: false,
+            name: name.into(),
+            vendor: Some("Studio Fixture".into()),
+            category: None,
+            version: 1,
+        });
+    session
+        .apply_manual(
+            session.stamp(),
+            &[Command::InsertNamedHostedPlugin {
+                track,
+                index: Some(0),
+                plugin_id: hidden,
+                name: "Existing fixture".into(),
+            }],
+        )
+        .unwrap();
+
+    let profile: crate::settings::Preferences = serde_json::from_value(json!({
+        "plugin_visibility": { "disabled": [hidden.to_string()] }
+    }))
+    .unwrap();
+    let mut frame = |visibility, events| {
+        let mut commands = Vec::new();
+        let output = ctx.run(input(events, 400.0), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                commands = browser.show_with_target(
+                    ui,
+                    BrowserTarget {
+                        session: &session,
+                        selected_track: Some(track),
+                        plugins: &catalog,
+                        plugin_visibility: visibility,
+                        master_selected: false,
+                        blocked: false,
+                    },
+                    0.0,
+                );
+            });
+        });
+        (output, commands)
+    };
+    let all_visible = Default::default();
+    let (output, _) = frame(&all_visible, vec![]);
+    let search = text_position(&output, "Search devices").unwrap();
+    frame(
+        &all_visible,
+        pointer(search, egui::PointerButton::Primary, true),
+    );
+    frame(
+        &all_visible,
+        pointer(search, egui::PointerButton::Primary, false),
+    );
+    let (output, _) = frame(&all_visible, vec![Event::Text("fixture".into())]);
+    assert!(text_position(&output, "Hidden fixture").is_some());
+    let stale_click = click(&output, "Hidden fixture VST3 · Studio Fixture");
+    let (output, commands) = frame(&profile.plugin_visibility, vec![stale_click]);
+    assert!(commands.is_empty());
+    assert!(text_position(&output, "Hidden fixture").is_none());
+    assert!(text_position(&output, "Shown fixture").is_some());
+    let (_, commands) = frame(
+        &profile.plugin_visibility,
+        vec![click(&output, "Shown fixture VST2 · Studio Fixture")],
+    );
+    assert_eq!(commands.len(), 1);
+
+    session.apply_manual(session.stamp(), &commands).unwrap();
+    let devices = &session.document().manifest()["tracks"][0]["devices"];
+    assert_eq!(devices[0]["pluginId"], hidden.to_string());
+    assert_eq!(devices[1]["pluginId"], shown.to_string());
+    assert_eq!(devices[1]["bypassed"], true);
 }

@@ -44,6 +44,7 @@ use crate::playback::{ArrangementCountIn, ArrangementRolling, Playback};
 pub(super) struct Settings {
     pub(super) audio_device: Option<String>,
     pub(super) midi_device: Option<i32>,
+    pub(super) gamepad: bool,
     pub(super) midi_channel: u8,
     pub(super) midi_replace: bool,
     pub(super) delay_in: u32,
@@ -62,6 +63,7 @@ impl Default for Settings {
         Self {
             audio_device: None,
             midi_device: None,
+            gamepad: false,
             midi_channel: 0,
             midi_replace: false,
             delay_in: 0,
@@ -471,6 +473,7 @@ impl Capture {
         let mut bus_tracks = Vec::new();
         let mut midi_routes = Vec::new();
         let mut midi_masks = Vec::new();
+        let mut pad_masks = Vec::new();
         let mut armed_midi = false;
         let midi_uid = settings.midi_device.map(midi_source_uid);
         for (index, track) in tracks.iter().enumerate() {
@@ -489,10 +492,23 @@ impl Capture {
                 },
                 1 => {
                     armed_midi = true;
-                    let mask =
-                        capture_midi_channels(track, midi_uid.as_deref(), settings.midi_channel);
+                    let mask = if settings.gamepad && midi_uid.is_none() {
+                        0
+                    } else {
+                        capture_midi_channels(track, midi_uid.as_deref(), settings.midi_channel)
+                    };
+                    let gamepad_mask = if settings.gamepad {
+                        capture_midi_channels(track, None, 1)
+                    } else {
+                        0
+                    };
                     if mask != 0 {
                         midi_masks.push((index, mask));
+                    }
+                    if gamepad_mask != 0 {
+                        pad_masks.push((index, gamepad_mask));
+                    }
+                    if mask != 0 || gamepad_mask != 0 {
                         midi_routes.push(MidiRoute {
                             track: index,
                             mode: if settings.midi_replace {
@@ -653,10 +669,15 @@ impl Capture {
         let midi_plan = if midi_routes.is_empty() {
             None
         } else {
-            Some((
-                settings.midi_device.ok_or("Select a MIDI source.")?,
-                midi_masks,
-            ))
+            Some(midi::Plan {
+                device: if midi_masks.is_empty() {
+                    None
+                } else {
+                    Some(settings.midi_device.ok_or("Select a MIDI source.")?)
+                },
+                tracks: midi_masks,
+                gamepad_tracks: pad_masks,
+            })
         };
         let config = RecordingConfig {
             generation,
@@ -720,10 +741,9 @@ impl Capture {
         };
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         let midi = midi_plan
-            .map(|(id, tracks)| {
+            .map(|plan| {
                 midi::Source::open(
-                    id,
-                    tracks,
+                    plan,
                     stream.midi,
                     span.start,
                     slot.and(span.punch_in),
@@ -1111,6 +1131,32 @@ impl Capture {
         self.now.saturating_sub(self.span.start) as f64 / f64::from(self.rate)
     }
 
+    pub(super) fn gamepad_start(&self) -> Option<u64> {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        return self.midi.as_ref().and_then(midi::Source::gamepad_start);
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        None
+    }
+
+    pub(super) fn gamepad_notes(
+        &mut self,
+        _sampled_at: u64,
+        _notes: Vec<(u64, ndms_midi::MidiEventKind)>,
+        overrun: bool,
+    ) {
+        if overrun && self.gamepad_start().is_some() {
+            self.report.problem.get_or_insert_with(|| {
+                "Gamepad input overflowed. The recorded MIDI is incomplete.".into()
+            });
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        if let Some(midi) = &mut self.midi
+            && let Err(error) = midi.gamepad_notes(_sampled_at, _notes)
+        {
+            self.report.problem.get_or_insert(error);
+        }
+    }
+
     pub(super) fn stopping(&self) -> bool {
         self.stop.is_some()
     }
@@ -1385,6 +1431,7 @@ impl Capture {
                 self.rate,
                 self.origin.stamp.generation,
                 self.stop.map(|(frame, _)| frame),
+                self.span.punch_out,
             ) {
                 self.report.problem.get_or_insert(error);
             }
@@ -1419,12 +1466,27 @@ impl Capture {
             end.saturating_add(self.delay)
         };
         let raw_input = status.map_or(self.now, |status| status.next_frame);
-        if raw_input >= target && self.now >= end && self.recorder.audio_frames_ready(end) {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        let gamepad_pending = end > self.span.punch_in.unwrap_or(self.span.start)
+            && self
+                .midi
+                .as_ref()
+                .is_some_and(|midi| midi.gamepad_pending_at(end));
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        let gamepad_pending = false;
+        if raw_input >= target
+            && self.now >= end
+            && self.recorder.audio_frames_ready(end)
+            && !gamepad_pending
+        {
             true
         } else if Instant::now() >= timeout {
             self.report.problem.get_or_insert_with(|| {
-                "A recording source did not reach the stop frame. Missing audio is reported in the take."
-                    .into()
+                if gamepad_pending {
+                    "Gamepad input did not reach the stop frame. The recorded MIDI may be incomplete.".into()
+                } else {
+                    "A recording source did not reach the stop frame. Missing audio is reported in the take.".into()
+                }
             });
             true
         } else {
@@ -3301,3 +3363,6 @@ mod midi_routing_tests {
         assert_eq!(capture_midi_channels(&legacy, Some(&selected), 0), 0x8000);
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod gamepad_tests;

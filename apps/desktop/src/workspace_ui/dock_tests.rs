@@ -70,6 +70,27 @@ impl Harness {
         self.frame(vec![pointer(end, false)]);
     }
 
+    fn activate(&mut self, label: &str) {
+        let output = self.frame(Vec::new());
+        let target = output
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find_map(|(id, node)| {
+                (node.label() == Some(label) && node.bounds().is_some()).then_some(id)
+            })
+            .unwrap_or_else(|| panic!("missing {label}"));
+        self.frame(vec![Event::AccessKitActionRequest(
+            accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target,
+                data: None,
+            },
+        )]);
+    }
+
     fn reset(&mut self, edge: &str, inset: Vec2) {
         self.time += 1.0;
         let point = self.edge(edge).center() + inset;
@@ -130,9 +151,10 @@ fn f2011_dock_edges_drag_reset_and_restore_after_the_window_grows() {
     assert!(browser.x > default_browser.x + 130.0);
     assert!(mixer.y < default_mixer.y - 150.0);
 
+    view.size.y = 1120.0;
     view.app.editor_visible = true;
     let default_clip = view.edge(CLIP).center();
-    assert!(rect(&view.frame(Vec::new()), MIXER).is_none());
+    assert!(view.edge(MIXER).bottom() < default_clip.y);
     view.drag(CLIP, vec2(0.0, -160.0), vec2(0.0, 1.0));
     let clip = view.edge(CLIP).center();
     assert!(clip.y < default_clip.y - 150.0);
@@ -149,11 +171,13 @@ fn f2011_dock_edges_drag_reset_and_restore_after_the_window_grows() {
     reopened.size = vec2(1440.0, 900.0);
     assert_eq!(reopened.edge(BROWSER).center().x, browser.x);
     assert_eq!(reopened.edge(MIXER).center().y, mixer.y);
+    reopened.size.y = 1120.0;
     reopened.app.editor_visible = true;
     assert_eq!(reopened.edge(CLIP).center().y, clip.y);
 
     reopened.reset(CLIP, vec2(0.0, 1.0));
     assert_eq!(reopened.edge(CLIP).center().y, default_clip.y);
+    reopened.size.y = 900.0;
     reopened.app.editor_visible = false;
     reopened.reset(MIXER, vec2(0.0, 1.0));
     assert_eq!(reopened.edge(MIXER).center().y, default_mixer.y);
@@ -165,8 +189,12 @@ fn f2011_dock_edges_drag_reset_and_restore_after_the_window_grows() {
 fn f2112_right_browser_and_bottom_stack_preserve_working_edges() {
     let mut view = Harness::new(Preferences::default());
     view.app.editor_visible = true;
+    assert_eq!(view.edge(CLIP).x_range(), 0.0..=view.size.x);
+    view.app.settings.current.dock_placement.detail = DetailPlacement::Center;
     let center_clip = view.edge(CLIP);
     assert!(center_clip.left() > 250.0);
+    assert_eq!(view.edge(MIXER).x_range(), center_clip.x_range());
+    assert!(view.edge(BROWSER).bottom() > center_clip.top());
     let left_rail = rect(&view.frame(Vec::new()), "Track inspector").unwrap();
     assert!(left_rail.right() < 80.0);
     view.app.settings.current.dock_placement.browser = BrowserSide::Right;
@@ -211,4 +239,156 @@ fn f2112_right_browser_and_bottom_stack_preserve_working_edges() {
     assert_eq!(reopened.edge(BROWSER), browser);
     assert_eq!(reopened.edge(CLIP), clip);
     assert_eq!(reopened.edge(MIXER), mixer);
+}
+
+fn paints_tab_text(frame: &FullOutput, label: &str, bounds: Rect) -> bool {
+    frame.shapes.iter().any(|shape| {
+        matches!(&shape.shape, eframe::egui::Shape::Text(text)
+            if text.galley.text() == label && bounds.contains(text.pos))
+    })
+}
+
+#[test]
+fn f1992_detail_tabs_switch_views_and_share_the_saved_editor_height() {
+    let mut app = Harness::new(Preferences::default());
+    app.size.y = 960.0;
+    app.app.editor_visible = true;
+    let clip = app.edge(CLIP);
+    let frame = app.frame(Vec::new());
+    let pattern_tab = rect(&frame, "Pattern").unwrap();
+    assert!(pattern_tab.width() >= 32.0 && pattern_tab.height() >= 24.0);
+    assert!(!paints_tab_text(&frame, "Pattern", pattern_tab));
+
+    app.activate("Pattern");
+    let pattern = app.edge(CLIP);
+    assert_eq!(pattern.top() - clip.top(), 120.0);
+    app.drag(CLIP, vec2(0.0, -72.0), vec2(0.0, 1.0));
+    let dragged = app.edge(CLIP);
+    assert!(dragged.top() < pattern.top() - 60.0);
+    app.activate("Clip");
+    assert_eq!(app.edge(CLIP), dragged);
+
+    app.app.settings.open();
+    app.activate("Text");
+    app.activate("Apply");
+    let frame = app.frame(Vec::new());
+    assert!(paints_tab_text(
+        &frame,
+        "Pattern",
+        rect(&frame, "Pattern").unwrap()
+    ));
+
+    let mut storage = Storage::default();
+    eframe::App::save(&mut app.app, &mut storage);
+    let mut reopened = Harness::new(Preferences::load(Some(&storage)));
+    reopened.app.editor_visible = true;
+    reopened.size = app.size;
+    let frame = reopened.frame(Vec::new());
+    assert!(paints_tab_text(
+        &frame,
+        "Pattern",
+        rect(&frame, "Pattern").unwrap()
+    ));
+    assert_eq!(reopened.edge(CLIP), dragged);
+    reopened.activate("Pattern");
+    assert_eq!(reopened.edge(CLIP), dragged);
+    reopened.reset(CLIP, vec2(0.0, 1.0));
+    assert_eq!(reopened.edge(CLIP), pattern);
+    reopened.activate("Clip");
+    assert_eq!(reopened.edge(CLIP), clip);
+}
+
+fn highlighted_detail(app: &mut Harness) -> Rect {
+    let frame = app.frame(Vec::new());
+    let preview = rect(&frame, "Layout preview").unwrap();
+    let highlight = app.context.style().visuals.selection.stroke;
+    frame
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            eframe::egui::Shape::Rect(tile)
+                if preview.contains_rect(tile.rect) && tile.stroke == highlight =>
+            {
+                Some(tile.rect)
+            }
+            _ => None,
+        })
+        .expect("highlighted detail block in the layout schematic")
+}
+
+#[test]
+fn f2112_settings_preview_and_apply_restore_an_explicit_legacy_center_layout() {
+    let mut storage = Storage::default();
+    eframe::Storage::set_string(
+        &mut storage,
+        "preferences",
+        "(dock_placement:(browser:Right,clip_panel:Right,detail:Center))".into(),
+    );
+    let mut app = Harness::new(Preferences::load(Some(&storage)));
+    app.app.editor_visible = true;
+    let center = app.edge(CLIP);
+    let right_browser = app.edge(BROWSER);
+    assert!(center.right() < right_browser.right());
+    app.app.settings.open();
+    app.activate("Layout");
+    let center_preview = highlighted_detail(&mut app);
+    app.activate("Bottom");
+    let bottom_preview = highlighted_detail(&mut app);
+    assert!(bottom_preview.width() > center_preview.width());
+    assert_eq!(bottom_preview.left(), center_preview.left());
+    assert_eq!(app.edge(CLIP).right(), app.size.x);
+    app.activate("Cancel");
+    assert_eq!(app.edge(CLIP), center);
+
+    app.app.settings.open();
+    app.activate("Layout");
+    app.activate("Bottom");
+    app.activate("Apply");
+    eframe::App::save(&mut app.app, &mut storage);
+    let mut reopened = Harness::new(Preferences::load(Some(&storage)));
+    reopened.app.editor_visible = true;
+    assert_eq!(reopened.edge(CLIP).x_range(), 0.0..=app.size.x);
+    assert_eq!(reopened.edge(BROWSER).center().x, right_browser.center().x);
+    assert!(
+        reopened.app.settings.current.dock_placement.clip_panel
+            == crate::editor::ClipPanelSide::Right
+    );
+}
+
+#[test]
+fn f1992_show_devices_uses_the_bottom_dock_and_keeps_the_inspector_independent() {
+    let mut app = Harness::new(Preferences::default());
+    app.activate("View");
+    app.activate("Show devices");
+    let frame = app.frame(Vec::new());
+    let mixer = rect(&frame, MIXER).unwrap();
+    let close = rect(&frame, "Close dock").unwrap();
+    let clip = rect(&frame, "Clip").unwrap();
+    assert!(rect(&frame, "Inspector").is_some());
+    assert!(mixer.bottom() < close.top());
+    assert!(clip.left() < 200.0);
+    assert!(rect(&frame, CLIP).is_none());
+    app.activate("Clip");
+    assert!(rect(&app.frame(Vec::new()), CLIP).is_some());
+
+    app.size = vec2(650.0, 620.0);
+    let frame = app.frame(Vec::new());
+    let window = Rect::from_min_size(Pos2::ZERO, app.size);
+    for control in ["Clip", "Pattern", "Close dock"] {
+        assert!(
+            window.contains_rect(rect(&frame, control).unwrap()),
+            "{control}"
+        );
+    }
+    assert!(rect(&frame, MIXER).is_none());
+    app.size = vec2(1440.0, 900.0);
+    assert!(rect(&app.frame(Vec::new()), MIXER).is_some());
+
+    app.size = vec2(940.0, 620.0);
+    assert!(rect(&app.frame(Vec::new()), MIXER).is_none());
+    app.activate("Mixer");
+    let frame = app.frame(Vec::new());
+    assert!(rect(&frame, MIXER).is_some());
+    assert!(rect(&frame, "Pop out").is_some());
+    assert!(rect(&frame, CLIP).is_none());
 }

@@ -9,7 +9,7 @@ use eframe::egui::{self, Ui, collapsing_header::CollapsingState};
 use ndms_session::DeviceKind;
 use ndms_session::preset::{FactoryPreset, factory_catalog};
 
-use super::library::normalize;
+use super::{audition::DevicePreview, library::normalize};
 use crate::{theme, workspace_ui::project_focus};
 
 #[derive(Default)]
@@ -112,15 +112,48 @@ impl DevicePresets {
         ui: &mut Ui,
         terms: &[&str],
         enabled: bool,
+        preview_enabled: bool,
+        preview: &mut Option<DevicePreview>,
         mut select: impl FnMut(&FactoryPreset),
     ) -> usize {
         let mut show_leaf = |ui: &mut Ui, preset: &FactoryPreset| {
-            let response = ui
-                .add_enabled(enabled, theme::quiet_button(preset.name()).truncate())
-                .on_disabled_hover_text("Select a track where you can add this device.");
-            if project_focus(ui, response).clicked() {
-                select(preset);
-            }
+            ui.horizontal(|ui| {
+                let can_preview = DevicePreview::supports(preset.kind, preset.builtin_kind);
+                let width = if can_preview {
+                    ui.available_width() - DevicePreview::BUTTON_WIDTH - ui.spacing().item_spacing.x
+                } else {
+                    ui.available_width()
+                };
+                let response = ui
+                    .add_enabled_ui(enabled, |ui| {
+                        ui.add_sized(
+                            [width.max(0.0), 28.0],
+                            theme::quiet_button(preset.name()).truncate(),
+                        )
+                    })
+                    .inner
+                    .on_disabled_hover_text("Select a track where you can add this device.");
+                if project_focus(ui, response).clicked() {
+                    select(preset);
+                }
+                if can_preview {
+                    let checked_patch =
+                        DevicePreview::checks_preset(preset.kind, preset.builtin_kind)
+                            .then(|| preset.patch(false))
+                            .flatten();
+                    let reason = checked_patch
+                        .as_ref()
+                        .and_then(DevicePreview::unavailable_reason);
+                    if DevicePreview::button(ui, preset.name(), preview_enabled, reason)
+                        && let Some(patch) = checked_patch.or_else(|| preset.patch(false))
+                    {
+                        *preview = Some(DevicePreview {
+                            name: preset.name().into(),
+                            patch,
+                        });
+                    }
+                }
+            });
         };
         ui.indent("factory presets", |ui| {
             let mut rows = 0;

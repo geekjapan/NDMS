@@ -317,10 +317,10 @@ fn editing_preferences_open_selected_arrangement_detail_and_persist_keyboard_lab
     let initial = ui.frame(vec![]);
     let track = bounds(control(&initial, "Bus").1).center();
     click(&mut ui, track);
-    assert!(!ui.app.show_inspector);
+    assert!(!paints_text(&ui.frame(vec![]), "Add audio effect", SCREEN));
     click(&mut ui, track);
     let track_details = ui.frame(vec![]);
-    assert!(ui.app.show_inspector);
+    assert!(!ui.app.show_inspector);
     assert!(paints_text(&track_details, "Add audio effect", SCREEN));
     let clip = bounds(control(&track_details, "Phrase").1).center();
     click(&mut ui, clip);

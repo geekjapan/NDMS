@@ -52,6 +52,11 @@ impl fmt::Display for Diagnostic {
 
 impl std::error::Error for Diagnostic {}
 
+/// Reads the optional device name using the DSP parser and literal field rules.
+pub fn device_name(source: &str) -> Result<Option<String>, Diagnostic> {
+    Ok(lower::module_name(&syntax::parse(source)?)?.map(str::to_owned))
+}
+
 /// Compiles a bounded subset of Nota's DSP source into verified NCDP v1 bytes.
 pub fn compile(source: &str) -> Result<Vec<u8>, Diagnostic> {
     compile_with_slots(source, &[])

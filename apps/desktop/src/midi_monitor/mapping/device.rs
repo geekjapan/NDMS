@@ -1,24 +1,81 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // MIDI Learn parameter dispatch adapted from Nota DAW Team and contributors.
 
+use ndms_plugins::PluginId;
 use ndms_session::{DeviceId, DeviceKind, ProjectSession, TrackId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{TrackLocation, tracks};
 use crate::devices_editor::{device_name, learnable_effect_parameters, stage_values};
+use crate::midi_monitor::hosted;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::midi_monitor) struct Target {
     track: TrackId,
     stage: DeviceKind,
     id: DeviceId,
-    kind: i32,
-    pub index: usize,
+    kind: Kind,
+    index: usize,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(untagged)]
+enum Kind {
+    Builtin(i32),
+    Hosted(PluginId),
 }
 
 impl Target {
+    pub fn for_hosted(session: &ProjectSession, address: hosted::Address) -> Option<Self> {
+        let device = address.device;
+        if session.stamp().generation != device.generation {
+            return None;
+        }
+        let (slot, _) = session.hosted_device(device.track, device.id, device.plugin)?;
+        Some(Self {
+            track: device.track,
+            stage: if slot.is_some() {
+                DeviceKind::Audio
+            } else {
+                DeviceKind::Instrument
+            },
+            id: device.id,
+            kind: Kind::Hosted(device.plugin),
+            index: usize::try_from(address.parameter).ok()?,
+        })
+    }
+
+    pub fn hosted(self, session: &ProjectSession) -> Option<hosted::Address> {
+        let Kind::Hosted(plugin) = self.kind else {
+            return None;
+        };
+        self.slot(session)?;
+        Some(hosted::Address {
+            device: hosted::Device {
+                generation: session.stamp().generation,
+                track: self.track,
+                id: self.id,
+                plugin,
+            },
+            parameter: u32::try_from(self.index).ok()?,
+        })
+    }
+
+    pub fn is_hosted(self) -> bool {
+        matches!(self.kind, Kind::Hosted(_))
+    }
+
     fn slot(self, session: &ProjectSession) -> Option<(usize, &Value)> {
+        if let Kind::Hosted(plugin) = self.kind {
+            let (slot, node) = session.hosted_device(self.track, self.id, plugin)?;
+            let expected = if slot.is_some() {
+                DeviceKind::Audio
+            } else {
+                DeviceKind::Instrument
+            };
+            return (self.stage == expected).then_some((slot.unwrap_or(0), node));
+        }
         let track = tracks(session).get(session.track_index(self.track)?)?;
         stage_values(track, self.stage)
             .iter()
@@ -65,16 +122,16 @@ fn parameters(id: DeviceId, stage: DeviceKind, node: &Value) -> impl Iterator<It
     })
 }
 
-fn kind(stage: DeviceKind, node: &Value) -> Option<i32> {
+fn kind(stage: DeviceKind, node: &Value) -> Option<Kind> {
     if !node["pluginId"].is_null() {
-        return None;
+        return Some(Kind::Hosted(node["pluginId"].as_str()?.parse().ok()?));
     }
     let field = match stage {
         DeviceKind::Audio => "builtinKind",
         DeviceKind::Midi => "kind",
         DeviceKind::Instrument => return None,
     };
-    i32::try_from(node[field].as_i64()?).ok()
+    Some(Kind::Builtin(i32::try_from(node[field].as_i64()?).ok()?))
 }
 
 fn name(stage: DeviceKind, kind: i32) -> Option<String> {
@@ -101,7 +158,8 @@ pub(in crate::midi_monitor) fn choices(
     let mut choices = Vec::new();
     for stage in [DeviceKind::Midi, DeviceKind::Audio] {
         for (slot, node) in stage_values(node, stage).iter().enumerate() {
-            let Some((kind, id)) = kind(stage, node).zip(session.device_id(track, stage, slot))
+            let Some((Kind::Builtin(kind), id)) =
+                kind(stage, node).zip(session.device_id(track, stage, slot))
             else {
                 continue;
             };
@@ -113,7 +171,7 @@ pub(in crate::midi_monitor) fn choices(
                     track,
                     stage,
                     id,
-                    kind,
+                    kind: Kind::Builtin(kind),
                     index: p.index,
                 };
                 (target, format!("{} {name} · {}", slot + 1, p.name))
@@ -128,18 +186,27 @@ pub(super) struct Location {
     pub track: TrackLocation,
     project_uid: Option<String>,
     stage: DeviceKind,
-    kind: i32,
+    kind: Kind,
     slot: usize,
     index: usize,
     parameter: String,
-    values: Option<Vec<f64>>,
+    values: Option<Snapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plugin_name: Option<String>,
 }
 
 impl Location {
-    pub fn capture(session: &ProjectSession, target: Target) -> Option<Self> {
+    pub fn capture(
+        session: &ProjectSession,
+        target: Target,
+        hosted_name: Option<&str>,
+    ) -> Option<Self> {
         let (slot, node) = target.slot(session)?;
-        let parameter =
-            parameters(target.id, target.stage, node).find(|p| p.index == target.index)?;
+        let parameter = if target.is_hosted() {
+            hosted_name?.to_owned()
+        } else {
+            target.parameter(session)?.name
+        };
         Some(Self {
             track: TrackLocation::describe(session, target.track)?,
             project_uid: project_uid(session).map(str::to_owned),
@@ -147,12 +214,16 @@ impl Location {
             kind: target.kind,
             slot,
             index: target.index,
-            parameter: parameter.name,
-            values: stored_values(node),
+            parameter,
+            values: snapshot(target.kind, node),
+            plugin_name: node["pluginName"].as_str().map(str::to_owned),
         })
     }
 
-    pub fn invalidate(&mut self) {
+    pub fn invalidate(&mut self, session: &ProjectSession) {
+        // Keep the control reserved after Save As so it cannot fall through to the mixer.
+        self.track.project = super::project_path(session).unwrap_or_default().to_owned();
+        self.project_uid = project_uid(session).map(str::to_owned);
         self.values = None;
     }
 
@@ -162,10 +233,16 @@ impl Location {
     }
 
     pub fn resolve(&self, session: &ProjectSession) -> Option<Target> {
-        if !self.belongs_to(session) {
+        if !self.belongs_to(session)
+            || (matches!(self.kind, Kind::Hosted(_)) && self.project_uid.is_none())
+        {
             return None;
         }
-        let track = self.track.resolve(session)?;
+        self.resolve_target(session)
+    }
+
+    pub fn resolve_target(&self, session: &ProjectSession) -> Option<Target> {
+        let track = self.track.resolve_track(session)?;
         let params = self.values.as_ref()?;
         let node = tracks(session).get(session.track_index(track)?)?;
         // DeviceId is session-local. Reopen only at the verified, unambiguous snapshot.
@@ -174,7 +251,7 @@ impl Location {
             .enumerate()
             .filter(|(_, node)| {
                 kind(self.stage, node) == Some(self.kind)
-                    && stored_values(node).as_ref() == Some(params)
+                    && snapshot(self.kind, node).as_ref() == Some(params)
             });
         let (slot, _) = matches.next()?;
         if slot != self.slot || matches.next().is_some() {
@@ -188,11 +265,24 @@ impl Location {
             kind: self.kind,
             index: self.index,
         };
+        if target.is_hosted() {
+            return target.hosted(session).map(|_| target);
+        }
         (target.parameter(session)?.name == self.parameter).then_some(target)
     }
 
+    pub fn parameter_name(&self) -> &str {
+        &self.parameter
+    }
+
     pub fn label(&self) -> String {
-        let device = name(self.stage, self.kind).unwrap_or_else(|| "Device".into());
+        let device = match self.kind {
+            Kind::Builtin(kind) => name(self.stage, kind).unwrap_or_else(|| "Device".into()),
+            Kind::Hosted(plugin) => self
+                .plugin_name
+                .clone()
+                .unwrap_or_else(|| plugin.to_string()),
+        };
         format!(
             "{} · {} {device} · {}",
             self.track.name,
@@ -206,13 +296,36 @@ fn project_uid(session: &ProjectSession) -> Option<&str> {
     session.document().manifest()["uid"].as_str()
 }
 
-fn stored_values(node: &Value) -> Option<Vec<f64>> {
-    if node["params"].is_null() {
-        return Some(Vec::new());
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(untagged)]
+enum Snapshot {
+    Builtin(Vec<f64>),
+    Hosted { state: Option<String> },
+}
+
+fn snapshot(kind: Kind, node: &Value) -> Option<Snapshot> {
+    match kind {
+        Kind::Hosted(_) => {
+            let state = match &node["state"] {
+                Value::Null => None,
+                Value::String(reference) if reference.starts_with("plugin-states/") => {
+                    Some(reference.clone())
+                }
+                _ => return None,
+            };
+            Some(Snapshot::Hosted { state })
+        }
+        Kind::Builtin(_) => {
+            let values = if node["params"].is_null() {
+                Vec::new()
+            } else {
+                node["params"]
+                    .as_array()?
+                    .iter()
+                    .map(Value::as_f64)
+                    .collect::<Option<_>>()?
+            };
+            Some(Snapshot::Builtin(values))
+        }
     }
-    node["params"]
-        .as_array()?
-        .iter()
-        .map(Value::as_f64)
-        .collect()
 }

@@ -171,7 +171,7 @@ pub(super) struct PresetState {
     name: String,
     apply: Option<(Stamp, Vec<Command>)>,
     capture: Option<Capture>,
-    pub(super) audition: Option<PresetPatch>,
+    pub(super) audition: Option<(u64, PresetPatch)>,
 }
 
 impl PresetState {
@@ -285,7 +285,7 @@ impl PresetState {
                             .on_hover_text("Play a single note through the system default output")
                             .clicked()
                     {
-                        self.audition = Some(patch);
+                        self.audition = Some((session.stamp().generation, patch));
                     }
                     ui.add(theme::quiet_button("Remove preset")).clicked()
                 })

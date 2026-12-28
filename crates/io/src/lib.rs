@@ -10,6 +10,7 @@ mod audition;
 mod core_audio;
 #[cfg(not(target_os = "macos"))]
 mod cpal_audio;
+pub mod gamepad;
 mod input;
 mod midi;
 mod monitor;

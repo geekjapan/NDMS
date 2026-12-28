@@ -544,3 +544,100 @@ fn quit_dialog_waits_for_plugin_state_and_ignores_a_replaced_session() {
         }
     }
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn hosted_midi_held_values_reach_the_editor_before_a_project_snapshot() {
+    let mut fixture = Fixture::new();
+    let editor = fixture.app.device_editor.plugins.editor.as_mut().unwrap();
+    editor.parameters.info = Some(PluginInfo {
+        descriptor: PluginDescriptor {
+            id: APPROVED,
+            name: "Synthetic editor".into(),
+            instrument: false,
+            vendor: None,
+            category: None,
+            version: 1,
+        },
+        sample_rate: 48_000.0,
+        latency_frames: 0,
+        parameter_timing: ndms_plugins::ParameterTiming::BlockStart,
+        supports_offline_info: false,
+        instrument: false,
+        parameters: vec![ndms_plugins::ParameterInfo {
+            id: 98,
+            name: "Synthetic parameter".into(),
+            min: -60.0,
+            max: 20.0,
+            default: -20.0,
+        }],
+    });
+    let device = editor.target.midi_device();
+    let address = hosted::Address {
+        device,
+        parameter: 98,
+    };
+    editor
+        .request
+        .try_send(HostCommand::ReadParameters(vec![98]))
+        .unwrap();
+
+    let session = &fixture.app.workspace.as_ref().unwrap().session;
+    fixture.app.device_editor.stage_hosted_midi(
+        &fixture.ctx,
+        session,
+        vec![
+            hosted::Edit {
+                address,
+                normalized: 0.0,
+            },
+            hosted::Edit {
+                address,
+                normalized: 0.25,
+            },
+            hosted::Edit {
+                address: hosted::Address {
+                    device: hosted::Device {
+                        generation: device.generation + 1,
+                        ..device
+                    },
+                    parameter: 98,
+                },
+                normalized: 1.0,
+            },
+            hosted::Edit {
+                address: hosted::Address {
+                    device,
+                    parameter: 99,
+                },
+                normalized: 1.0,
+            },
+        ],
+    );
+    assert!(
+        fixture
+            .app
+            .device_editor
+            .hosted_midi_surface(session)
+            .is_some()
+    );
+    assert_eq!(saved_state(&fixture.source), None);
+
+    fixture.app.dispatch(Action::Save, &fixture.ctx);
+    fixture.app.tick_project_save(&fixture.ctx);
+    assert!(
+        matches!(fixture.requests.try_recv(), Ok(HostCommand::ReadParameters(ids)) if ids == [98])
+    );
+    fixture.app.tick_project_save(&fixture.ctx);
+    assert!(matches!(
+        fixture.requests.try_recv(),
+        Ok(HostCommand::SetMidiParameters(values)) if values == BTreeMap::from([(98, -40.0)])
+    ));
+    assert_eq!(saved_state(&fixture.source), None);
+    let (_, reply) = fixture.reply_channel();
+    fixture.finish_native_capture(reply, Ok(snapshot(40).changed_since(None, &[])));
+    assert_eq!(
+        saved_state(&fixture.source).as_deref(),
+        Some(snapshot(40).state.as_bytes())
+    );
+}

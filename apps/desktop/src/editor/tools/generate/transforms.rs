@@ -283,6 +283,16 @@ pub(super) fn ornament(mut input: Vec<Note>, s: Settings<'_>, ctx: ToolContext) 
     out
 }
 
+pub(super) fn quantize_target(beat: f64, grid: f64, swing: f64) -> f64 {
+    let index = (beat / grid).round_ties_even();
+    let base = index * grid;
+    if swing.abs() > 1e-6 && index.rem_euclid(2.0) == 1.0 {
+        base + grid * 0.5 * swing
+    } else {
+        base
+    }
+}
+
 pub(super) fn quantize(mut input: Vec<Note>, s: Settings<'_>, ctx: ToolContext) -> Vec<Note> {
     let grid = s.rate("rate");
     let amount = s.value("amount");
@@ -290,23 +300,15 @@ pub(super) fn quantize(mut input: Vec<Note>, s: Settings<'_>, ctx: ToolContext) 
     let humanize = s.value("humanize");
     let ends = s.flag("ends");
     let mut rng = Random::new(ctx.seed, "quantize");
-    let target = |beat: f64| {
-        let index = (beat / grid).round_ties_even();
-        let base = index * grid;
-        if swing.abs() > 1e-6 && index.rem_euclid(2.0) == 1.0 {
-            base + grid * 0.5 * swing
-        } else {
-            base
-        }
-    };
     for note in &mut input {
         let end = note.end();
-        note.start = lerp(note.start, target(note.start), amount);
+        note.start = lerp(note.start, quantize_target(note.start, grid, swing), amount);
         if humanize > 0.0 {
             note.start += rng.signed() * humanize;
         }
         if ends {
-            note.length = (lerp(end, target(end), amount) - note.start).max(TOOL_MIN_LENGTH);
+            note.length = (lerp(end, quantize_target(end, grid, swing), amount) - note.start)
+                .max(TOOL_MIN_LENGTH);
         }
     }
     input

@@ -8,6 +8,7 @@ use std::{
 };
 
 mod appearance;
+pub(crate) mod plugin_visibility;
 mod shortcuts;
 #[cfg(test)]
 mod user_theme_tests;
@@ -343,6 +344,17 @@ impl Language {
             "Layout" => "レイアウト",
             "Browser" => "ブラウザー",
             "Detail panel" => "詳細パネル",
+            "Detail panel tabs" => "詳細パネルのタブ",
+            "Layout preview" => "レイアウトのプレビュー",
+            "Show devices" => "デバイスを表示",
+            "Pattern" => "パターン",
+            "Icons" => "アイコン",
+            "Text" => "テキスト",
+            "Full width" => "全幅",
+            "Under the main view" => "メインビューの下",
+            "Devices are open in the detail panel." => {
+                "デバイスは下部の詳細パネルに表示されています。"
+            }
             "Clip editor panel" => "クリップエディターパネル",
             "Left" => "左",
             "Right" => "右",
@@ -355,6 +367,7 @@ impl Language {
             "Clips" => "クリップ",
             "Follow look" => "外観に合わせる",
             "Solid" => "単色",
+            "Solid waveform" => "塗りつぶし波形",
             "Tinted" => "淡色",
             "Waveform" => "波形",
             "Smooth" => "滑らか",
@@ -493,6 +506,19 @@ impl Language {
             "Catalog" => "カタログ",
             "Installed" => "インストール済み",
             "Built-in skills" => "同梱スキル資料",
+            "Gamepads" => "ゲームパッド",
+            "Gamepad input is available on macOS." => "ゲームパッド入力は macOS で利用できます。",
+            "Enable gamepad input" => "ゲームパッド入力を有効にする",
+            "Apply to enable gamepad monitoring." => {
+                "適用すると接続中のゲームパッドを確認できます。"
+            }
+            "No gamepad connected." => "ゲームパッドが接続されていません。",
+            "Face buttons" => "フェイスボタン",
+            "Bumpers and triggers" => "バンパーとトリガー",
+            "D-pad ↑ / ↓" => "十字キー ↑ / ↓",
+            "D-pad ← / →" => "十字キー ← / →",
+            "Octave ±1" => "オクターブ ±1",
+            "Velocity ±10" => "ベロシティ ±10",
             "Downloads need an NDMS storage folder." => {
                 "ダウンロードには NDMS の保存先が必要です。"
             }
@@ -646,6 +672,29 @@ impl Language {
             "+ Audio" => "+ オーディオ",
             "+ Return" => "+ リターン",
             "Instrument" => "楽器",
+            "Plug-ins" => "プラグイン",
+            "Hidden plug-ins cannot be added. Saved projects can still use them." => {
+                "非表示のプラグインは新規追加できません。保存済みのプロジェクトでは引き続き使えます。"
+            }
+            "Detected plug-ins" => "検出されたプラグイン",
+            "No plug-ins detected." => "プラグインは検出されていません。",
+            "Effect" => "エフェクト",
+            "Unknown vendor" => "提供元不明",
+            "Format priority" => "形式の優先順位",
+            "Move up" => "上に移動",
+            "Move down" => "下に移動",
+            "Review duplicates" => "重複を確認",
+            "No enabled duplicates to hide." => "非表示にできる重複プラグインはありません。",
+            "Hide" => "非表示",
+            "Keep" => "維持",
+            "Hide reviewed duplicates" => "確認した重複を非表示にする",
+            "Reviewed duplicates are hidden in this draft." => {
+                "確認した重複を設定の下書きで非表示にしました。"
+            }
+            "The plug-in list changed. Review the updated list." => {
+                "プラグイン一覧が変わりました。更新した一覧を確認してください。"
+            }
+            "Cancel review" => "重複の確認を取り消す",
             "Audio" => "オーディオ",
             "Return" => "リターン",
             "Recent" => "最近追加した楽器",
@@ -976,9 +1025,12 @@ pub struct Preferences {
     pub piano_roll_label_all_notes: bool,
     pub fade_audio_on_split: bool,
     pub open_detail_on_select: bool,
+    pub(crate) detail_tab_text: bool,
     pub arrangement_show_meter_track: bool,
     pub transport_show_time: bool,
     pub(crate) arm_on_select: bool,
+    pub(crate) gamepad_enabled: bool,
+    pub(crate) gamepad_octave: i8,
     pub(crate) session_grid: SessionGridOrientation,
     pub(crate) session_inspector: bool,
     pub(crate) dock_placement: crate::workspace_ui::dock::Placement,
@@ -992,6 +1044,7 @@ pub struct Preferences {
     pub(crate) clip_grid: crate::edit_grid::GridSettings,
     pub(crate) controller_lanes: crate::editor::ControllerLanePreferences,
     pub(crate) phrase_bars: crate::edit_grid::PhraseBars,
+    pub(crate) plugin_visibility: plugin_visibility::Visibility,
     pub(crate) recent_instruments: Vec<crate::arrangement::add_track::Instrument>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     shortcuts: BTreeMap<Shortcut, KeyboardShortcut>,
@@ -1017,9 +1070,12 @@ impl Default for Preferences {
             piano_roll_label_all_notes: false,
             fade_audio_on_split: true,
             open_detail_on_select: false,
+            detail_tab_text: false,
             arrangement_show_meter_track: false,
             transport_show_time: false,
             arm_on_select: false,
+            gamepad_enabled: false,
+            gamepad_octave: 0,
             session_grid: SessionGridOrientation::default(),
             session_inspector: false,
             dock_placement: Default::default(),
@@ -1032,6 +1088,7 @@ impl Default for Preferences {
             clip_grid: crate::edit_grid::GridSettings::clip_default(),
             controller_lanes: Default::default(),
             phrase_bars: crate::edit_grid::PhraseBars::Off,
+            plugin_visibility: Default::default(),
             recent_instruments: Vec::new(),
             shortcuts: BTreeMap::new(),
             alternate_shortcuts: BTreeMap::new(),
@@ -1041,6 +1098,10 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    pub(crate) fn gamepad_input_enabled(&self) -> bool {
+        cfg!(target_os = "macos") && self.gamepad_enabled
+    }
+
     pub(crate) fn grid_mut(
         &mut self,
         target: crate::edit_grid::GridTarget,
@@ -1055,6 +1116,7 @@ impl Preferences {
         let mut prefs: Self = storage
             .and_then(|s| eframe::get_value(s, "preferences"))
             .unwrap_or_default();
+        prefs.gamepad_octave = prefs.gamepad_octave.clamp(-4, 4);
         prefs.controller_lanes.normalize();
         prefs.appearance.normalize();
         // Profiles from before Fullscreen was registered may have used F11 elsewhere.
@@ -1305,6 +1367,7 @@ fn valid_replacement(command: Shortcut, binding: KeyboardShortcut) -> bool {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConnectionPage {
+    Gamepads,
     Remote,
     Mcp,
 }
@@ -1319,6 +1382,7 @@ enum Page {
     Library,
     Shortcuts,
     AudioEngine,
+    Plugins,
     Connection(ConnectionPage),
 }
 
@@ -1332,6 +1396,8 @@ impl Page {
             Self::Library => "Library",
             Self::Shortcuts => "Shortcuts",
             Self::AudioEngine => "Audio engine",
+            Self::Connection(ConnectionPage::Gamepads) => "Gamepads",
+            Self::Plugins => "Plug-ins",
             Self::Connection(ConnectionPage::Remote) => "Remote",
             Self::Connection(ConnectionPage::Mcp) => "AI control (MCP)",
         }
@@ -1349,6 +1415,13 @@ impl Page {
         let tr = |s: &'static str| lang.text(s);
         match self {
             Page::Appearance => appearance_editor.show(ui, draft),
+            Page::Connection(ConnectionPage::Gamepads) if !cfg!(target_os = "macos") => {
+                ui.label(tr("Gamepad input is available on macOS."));
+            }
+            Page::Connection(page @ ConnectionPage::Gamepads) => {
+                ui.checkbox(&mut draft.gamepad_enabled, tr("Enable gamepad input"));
+                connection_panel(page, ui, lang);
+            }
             Page::Connection(page) => connection_panel(page, ui, lang),
             Page::Layout => draft.dock_placement.show(ui, lang),
             Page::Language => {
@@ -1430,6 +1503,7 @@ impl Page {
                 ui.small(tr("Turning this off keeps existing versions."));
             }
             Page::Shortcuts => shortcut_editor.show(ui, draft),
+            Page::Plugins => unreachable!("Plug-ins use the live catalog"),
         }
     }
 }
@@ -1441,6 +1515,7 @@ pub struct Settings {
     page: Page,
     appearance_editor: appearance::Editor,
     shortcut_editor: shortcuts::Editor,
+    plugin_visibility_editor: plugin_visibility::Editor,
     mcp_preview: Option<theme::SkinPreview>,
     user_skin: Option<theme::SkinPreview>,
     themes_root: Option<PathBuf>,
@@ -1499,6 +1574,7 @@ impl Settings {
         self.draft = Some(self.current.clone());
         self.appearance_editor = appearance::Editor::new(self.themes_root.as_deref());
         self.shortcut_editor = shortcuts::Editor::default();
+        self.plugin_visibility_editor = plugin_visibility::Editor::default();
     }
 
     pub fn preview(&self) -> &Preferences {
@@ -1571,6 +1647,7 @@ impl Settings {
         &mut self,
         ctx: &Context,
         can_change_storage: bool,
+        catalog: &[ndms_plugins::PluginDescriptor],
         mut connection_panel: impl FnMut(ConnectionPage, &mut egui::Ui, Language),
     ) {
         let Some(draft) = self.draft.as_mut() else {
@@ -1590,11 +1667,18 @@ impl Settings {
             let width = (ctx.content_rect().width() - 48.0).clamp(330., 590.);
             ui.set_width(width);
             ui.heading(tr("Settings"));
-            ui.horizontal_top(|ui| {
+            let row = ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(108.);
                     for (group, pages) in [
-                        ("Devices", &[Page::AudioEngine][..]),
+                        (
+                            "Devices",
+                            &[
+                                Page::AudioEngine,
+                                Page::Plugins,
+                                Page::Connection(ConnectionPage::Gamepads),
+                            ][..],
+                        ),
                         (
                             "General",
                             &[
@@ -1623,7 +1707,7 @@ impl Settings {
                         ui.add_space(4.0);
                     }
                 });
-                ui.separator();
+                let (_, divider) = ui.allocate_space(egui::vec2(6.0, 0.0));
                 ui.vertical(|ui| {
                     ui.set_width(width - 132.);
                     ui.heading(tr(self.page.label()));
@@ -1631,23 +1715,40 @@ impl Settings {
                         .id_salt(tr(self.page.label()))
                         .max_height((ctx.content_rect().height() - 168.).clamp(100., 425.))
                         .show(ui, |ui| {
-                            self.page.show(
-                                ui,
-                                draft,
-                                &mut self.appearance_editor,
-                                &mut self.shortcut_editor,
-                                can_change_storage,
-                                &mut connection_panel,
-                            )
+                            if self.page == Page::Plugins {
+                                self.plugin_visibility_editor.show(
+                                    ui,
+                                    lang,
+                                    catalog,
+                                    &mut draft.plugin_visibility,
+                                );
+                            } else {
+                                self.page.show(
+                                    ui,
+                                    draft,
+                                    &mut self.appearance_editor,
+                                    &mut self.shortcut_editor,
+                                    can_change_storage,
+                                    &mut connection_panel,
+                                );
+                            }
                         });
                 });
+                divider.center().x
             });
+            // A vertical Separator would use the previous modal height on every repaint.
+            ui.painter().vline(
+                row.inner,
+                row.response.rect.y_range(),
+                ui.visuals().widgets.noninteractive.bg_stroke,
+            );
             ui.separator();
             ui.horizontal(|ui| {
                 if ui.button(tr("Restore defaults")).clicked() {
                     *draft = Preferences::default();
                     self.appearance_editor.reset_accent();
                     self.shortcut_editor = shortcuts::Editor::default();
+                    self.plugin_visibility_editor = plugin_visibility::Editor::default();
                 }
                 cancel = ui.button(tr("Cancel")).clicked();
                 apply = ui
@@ -1719,6 +1820,20 @@ mod tests {
         let reopened = Preferences::load(Some(&storage));
         assert!(reopened.transport_show_time);
         assert!(reopened.classic);
+    }
+
+    #[test]
+    fn gamepad_preferences_are_opt_in_and_preserve_the_octave() {
+        let mut storage = Store("(classic:true)".into());
+        let mut preferences = Preferences::load(Some(&storage));
+        assert!(!preferences.gamepad_enabled);
+        assert_eq!(preferences.gamepad_octave, 0);
+        preferences.gamepad_enabled = true;
+        preferences.gamepad_octave = -3;
+        eframe::set_value(&mut storage, "preferences", &preferences);
+        let reopened = Preferences::load(Some(&storage));
+        assert!(reopened.gamepad_enabled);
+        assert_eq!(reopened.gamepad_octave, -3);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,7 +14,7 @@ use ndms_scripts::{
     ScriptError, ScriptHost, ScriptInspection, ScriptRun, ScriptTransport, StagedRun, ToolAccess,
     ToolDeclaration, review_session_script,
 };
-use ndms_session::{ProjectSession, Stamp};
+use ndms_session::{DeviceId, ProjectSession, Stamp};
 use serde_json::Value;
 
 use crate::theme;
@@ -22,6 +23,7 @@ mod authoring;
 mod event_watch;
 mod samples;
 mod scene_capture;
+mod source_reads;
 mod versions;
 
 pub(crate) use scene_capture::SceneCapture;
@@ -58,6 +60,16 @@ pub(crate) struct PaletteTool {
     stamp: Stamp,
     index: usize,
     fingerprint: Fingerprint,
+    kept: Option<KeptPaletteTool>,
+}
+
+#[derive(Clone)]
+struct KeptPaletteTool(Weak<ScriptPublication>);
+
+impl PartialEq for KeptPaletteTool {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
 }
 
 impl PaletteTool {
@@ -69,22 +81,33 @@ impl PaletteTool {
             stamp: session.stamp(),
             index: 0,
             fingerprint: Fingerprint::of("// synthetic").unwrap(),
+            kept: None,
         }
     }
 
     pub(crate) fn run(self, arguments: serde_json::Map<String, Value>) -> ScriptAction {
         ScriptAction {
             stamp: self.stamp,
-            intent: Intent::RunPalette {
-                tool: self,
-                arguments,
+            intent: match self.kept {
+                Some(tool) => Intent::RunKeptPalette { tool, arguments },
+                None => Intent::RunPalette {
+                    tool: self,
+                    arguments,
+                },
             },
         }
     }
 }
 
-#[cfg(test)]
 impl ScriptAction {
+    pub(crate) fn requested_source(&self) -> Option<DeviceId> {
+        match self.intent {
+            Intent::RunWithSources(device) => device,
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn synthetic_form_arguments(&self) -> Option<&serde_json::Map<String, Value>> {
         if let Intent::RunPalette { arguments, .. } = &self.intent {
             Some(arguments)
@@ -113,8 +136,13 @@ enum Intent {
     WithdrawKept(Arc<ScriptPublication>),
     ToggleSourceShare,
     Run,
+    RunWithSources(Option<DeviceId>),
     RunPalette {
         tool: PaletteTool,
+        arguments: serde_json::Map<String, Value>,
+    },
+    RunKeptPalette {
+        tool: KeptPaletteTool,
         arguments: serde_json::Map<String, Value>,
     },
     Cancel,
@@ -159,11 +187,11 @@ struct Completion {
     edited: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Purpose {
     Inspect,
     Run,
     ClosedRun,
+    KeptPalette(KeptPaletteTool),
     Event,
 }
 
@@ -184,6 +212,7 @@ struct RunInputs {
     versions: Option<Weak<()>>,
     session: scene_capture::Snapshot,
     appearance: Option<ThemeReadPublication>,
+    shared_custom_source: Option<(ndms_scripts::SharedCustomDeviceSource, Weak<()>)>,
     expected_tool: Option<ToolDeclaration>,
 }
 
@@ -256,7 +285,7 @@ impl Pending {
 impl Drop for Pending {
     fn drop(&mut self) {
         // A watch owns one cancellation token across all its events.
-        if self.purpose != Purpose::Event {
+        if !matches!(self.purpose, Purpose::Event) {
             self.cancel.cancel();
         }
     }
@@ -378,6 +407,24 @@ fn display_source(source: &str) -> String {
     display
 }
 
+impl ScriptPublication {
+    fn palette_bundle(&self, session: &ProjectSession) -> Option<Cow<'_, BundleScript>> {
+        if self.declaration.can == ToolAccess::Destroy
+            || !self.host.is_approved(self.bundle.fingerprint())
+        {
+            return None;
+        }
+        let bundle = match self.bundle.verified_relocation(session).ok()? {
+            Some(bundle) => Cow::Owned(bundle),
+            None => Cow::Borrowed(&self.bundle),
+        };
+        entries(session.document())
+            .get(bundle.index())
+            .is_some_and(authoring::has_editable_id)
+            .then_some(bundle)
+    }
+}
+
 impl ScriptPanel {
     pub(crate) fn reset(&mut self) {
         self.clear_mcp_publication();
@@ -411,7 +458,32 @@ impl ScriptPanel {
         }
     }
 
-    pub(crate) fn palette_tool(&self, session: &ProjectSession) -> Option<PaletteTool> {
+    pub(crate) fn palette_tools(&self, session: &ProjectSession) -> Vec<PaletteTool> {
+        if self.busy() || self.draft.is_some() {
+            return Vec::new();
+        }
+        let reviewed = self.palette_tool(session);
+        let reviewed_index = reviewed.as_ref().map(|tool| tool.index);
+        reviewed
+            .into_iter()
+            .chain(self.kept.iter().filter_map(|publication| {
+                let bundle = publication.palette_bundle(session)?;
+                if reviewed_index == Some(bundle.index()) {
+                    return None;
+                }
+                Some(PaletteTool {
+                    title: display_source(bundle.name()),
+                    declaration: publication.declaration.clone(),
+                    stamp: session.stamp(),
+                    index: bundle.index(),
+                    fingerprint: bundle.fingerprint(),
+                    kept: Some(KeptPaletteTool(Arc::downgrade(publication))),
+                })
+            }))
+            .collect()
+    }
+
+    fn palette_tool(&self, session: &ProjectSession) -> Option<PaletteTool> {
         let review = self.review.as_ref()?;
         let fingerprint = review.bundle.fingerprint();
         let inspection = review.inspection.as_ref()?;
@@ -428,7 +500,21 @@ impl ScriptPanel {
             stamp: session.stamp(),
             index: review.bundle.index(),
             fingerprint,
+            kept: None,
         })
+    }
+
+    fn kept_palette_publication(
+        &self,
+        tool: &KeptPaletteTool,
+        session: &ProjectSession,
+    ) -> Result<(&ScriptPublication, Cow<'_, BundleScript>), String> {
+        let publication = tool.0.upgrade();
+        self.kept
+            .iter()
+            .find(|kept| publication.as_ref().is_some_and(|p| Arc::ptr_eq(kept, p)))
+            .and_then(|kept| Some((kept.as_ref(), kept.palette_bundle(session)?)))
+            .ok_or_else(|| "The kept tool changed or its approval ended.".into())
     }
 
     pub(crate) fn mcp_publications(&self) -> impl Iterator<Item = &Arc<ScriptPublication>> + Clone {
@@ -513,7 +599,7 @@ impl ScriptPanel {
             self.feedback = None;
         }
         if let Some(run) = &mut self.pending
-            && run.purpose == Purpose::Run
+            && matches!(run.purpose, Purpose::Run)
         {
             run.purpose = Purpose::ClosedRun;
         }
@@ -540,6 +626,7 @@ impl ScriptPanel {
         mcp_scripting_available: bool,
         mcp_server: Option<&McpServer>,
         analysis: &crate::analysis::AnalysisPanel,
+        shared_custom_device: Option<DeviceId>,
     ) -> Option<ScriptAction> {
         self.sync_project(session);
         if !self.kept.is_empty() {
@@ -788,6 +875,13 @@ impl ScriptPanel {
                     {
                         intent = Some(Intent::Run);
                     }
+                    if (shared_custom_device.is_some() || source_reads::selected_id(session, review).is_some())
+                        && ui.add_enabled(enabled && !busy, theme::quiet_button("Run with reviewed sources"))
+                            .on_hover_text("This run can read the reviewed script and selected approved Custom audio effect. Draft text stays private.")
+                            .clicked()
+                    {
+                        intent = Some(Intent::RunWithSources(shared_custom_device));
+                    }
                 } else if let Some(approval) = &self.pending_approval {
                     if ui
                         .add_enabled(!approval.cancelled, theme::quiet_button("Cancel approval"))
@@ -809,28 +903,6 @@ impl ScriptPanel {
                     .clicked()
                 {
                     intent = Some(Intent::Approve);
-                }
-                if let Some(pending) = &self.pending
-                    && pending.purpose != Purpose::Event
-                {
-                    let cancelled = pending.cancel.is_cancelled();
-                    if ui
-                        .add_enabled(!cancelled, theme::quiet_button("Cancel run"))
-                        .clicked()
-                    {
-                        intent = Some(Intent::Cancel);
-                    }
-                    ui.spinner();
-                    ui.label(if cancelled {
-                        "Stopping…"
-                    } else if pending.purpose == Purpose::Inspect {
-                        "Inspecting in sandbox…"
-                    } else {
-                        "Running in sandbox…"
-                    });
-                } else if self.pending.is_some() && self.watch.is_none() {
-                    ui.spinner();
-                    ui.label("Stopping event watch…");
                 }
             });
             if let Some(confirmation) = &self.confirmation {
@@ -905,7 +977,7 @@ impl ScriptPanel {
             {
                 if ui
                     .add_enabled(
-                        enabled && !busy && event_watch::has_transport_listener(inspection),
+                        enabled && !busy && event_watch::has_supported_listener(inspection),
                         theme::quiet_button("Start event watch"),
                     )
                     .clicked()
@@ -913,7 +985,7 @@ impl ScriptPanel {
                     intent = Some(Intent::StartWatch);
                 }
                 ui.label(theme::secondary(
-                    "Watches playback start and stop while this panel is open. Restore previews appear here. Keep listeners create undoable edits.",
+                    "Watches playback, meter, tempo, sections, MIDI, selection and Session launches while this panel is open. Restore previews appear here. Keep listeners create undoable edits.",
                 ));
             }
             if review.shareable_declaration().is_some()
@@ -992,6 +1064,32 @@ impl ScriptPanel {
                 });
             });
         }
+        if self.pending.is_some() {
+            ui.horizontal(|ui| {
+                if let Some(pending) = &self.pending
+                    && !matches!(pending.purpose, Purpose::Event)
+                {
+                    let cancelled = pending.cancel.is_cancelled();
+                    if ui
+                        .add_enabled(!cancelled, theme::quiet_button("Cancel run"))
+                        .clicked()
+                    {
+                        intent = Some(Intent::Cancel);
+                    }
+                    ui.spinner();
+                    ui.label(if cancelled {
+                        "Stopping…"
+                    } else if matches!(pending.purpose, Purpose::Inspect) {
+                        "Inspecting in sandbox…"
+                    } else {
+                        "Running in sandbox…"
+                    });
+                } else if self.watch.is_none() {
+                    ui.spinner();
+                    ui.label("Stopping event watch…");
+                }
+            });
+        }
         match &self.feedback {
             Some(Err(error)) => {
                 let end = error.floor_char_boundary(error.len().min(OUTPUT_LIMIT));
@@ -1053,7 +1151,15 @@ impl ScriptPanel {
         capture: Option<(&mut crate::playback::Playback, &mut Option<SceneCapture>)>,
         mcp_server: Option<&McpServer>,
     ) -> bool {
+        let source_device = action.requested_source();
         self.dispatch_with_capture(action, session, ctx, transport, |session| RunInputs {
+            shared_custom_source: source_device.and_then(|device| {
+                capture
+                    .as_ref()?
+                    .0
+                    .reviewed_custom_source(session, device)
+                    .map(|view| view.snapshot())
+            }),
             session: capture
                 .map(|(playback, capture)| SceneCapture::start(capture, playback, session))
                 .unwrap_or_default(),
@@ -1243,11 +1349,55 @@ impl ScriptPanel {
                 host.verify_sandbox().map_err(|error| error.to_string())?;
                 Ok(host)
             })?,
-            Intent::Inspect | Intent::Run | Intent::RunPalette { .. } => {
+            Intent::RunKeptPalette { tool, arguments } => {
+                if self.busy() || self.draft.is_some() {
+                    return Err("Finish the current script operation first.".into());
+                }
+                let (publication, bundle) = self.kept_palette_publication(&tool, session)?;
+                let host = publication.host.clone();
+                let run = host
+                    .prepare_published_tool(
+                        session,
+                        &bundle,
+                        &publication.declaration,
+                        Value::Object(arguments),
+                    )
+                    .and_then(|run| {
+                        run.with_transport(
+                            session,
+                            ScriptTransport {
+                                session_selection: None,
+                                ..transport
+                            },
+                        )
+                    })
+                    .map_err(|error| error.to_string())?;
+                self.pending = Some(Pending::spawn(
+                    session,
+                    ctx,
+                    host,
+                    run,
+                    Cancellation::default(),
+                    Purpose::KeptPalette(tool),
+                    RunInputs::default(),
+                )?);
+            }
+            Intent::Inspect
+            | Intent::Run
+            | Intent::RunWithSources(_)
+            | Intent::RunPalette { .. } => {
                 if self.busy() {
                     return Err("Script approval, execution, or event watch is in progress.".into());
                 }
                 let inspect = matches!(intent, Intent::Inspect);
+                let share = matches!(intent, Intent::RunWithSources(_));
+                let require_device = matches!(intent, Intent::RunWithSources(Some(_)));
+                let has_draft = share
+                    && self
+                        .review
+                        .as_ref()
+                        .and_then(|review| source_reads::selected_id(session, review))
+                        .is_some_and(|id| self.has_mcp_draft(id));
                 let (expected_tool, supplied_arguments) =
                     if let Intent::RunPalette { tool, arguments } = intent {
                         if self.palette_tool(session).as_ref() != Some(&tool) {
@@ -1282,6 +1432,32 @@ impl ScriptPanel {
                 }
                 .and_then(|run| run.with_transport(session, transport))
                 .map_err(|error| error.to_string())?;
+                let mut inputs = if inspect {
+                    RunInputs::default()
+                } else {
+                    RunInputs {
+                        versions: if expected_tool.is_none() {
+                            review.share_versions.as_ref().map(Arc::downgrade)
+                        } else {
+                            None
+                        },
+                        expected_tool,
+                        ..capture(session)
+                    }
+                };
+                let run = if share {
+                    let device = inputs.shared_custom_source.take();
+                    if require_device && device.is_none() {
+                        return Err(
+                            "The selected Custom audio effect approval is no longer current."
+                                .into(),
+                        );
+                    }
+                    source_reads::attach(run, session, review, has_draft, device)
+                        .map_err(|error| error.to_string())?
+                } else {
+                    run
+                };
                 self.pending = Some(Pending::spawn(
                     session,
                     ctx,
@@ -1293,20 +1469,7 @@ impl ScriptPanel {
                     } else {
                         Purpose::Run
                     },
-                    if inspect {
-                        RunInputs::default()
-                    } else {
-                        let versions = if expected_tool.is_none() {
-                            review.share_versions.as_ref().map(Arc::downgrade)
-                        } else {
-                            None
-                        };
-                        RunInputs {
-                            expected_tool,
-                            versions,
-                            ..capture(session)
-                        }
-                    },
+                    inputs,
                 )?);
             }
         }
@@ -1410,13 +1573,6 @@ impl ScriptPanel {
         self.sync_project(session);
         self.poll_approval(session, ctx);
         let stamp = session.stamp();
-        if self
-            .watch
-            .as_ref()
-            .is_some_and(|watch| watch.stamp != stamp)
-        {
-            self.stop_event_watch();
-        }
         if self.last_polled.replace(stamp) != Some(stamp)
             && let Some(review) = &mut self.review
             && review.approval.is_some()
@@ -1424,6 +1580,14 @@ impl ScriptPanel {
         {
             self.revoke_review();
             self.feedback = Some(Err(format!("{error} Review the source again.")));
+            ctx.request_repaint();
+        }
+        if let Some(watch) = &mut self.watch
+            && watch.stamp != stamp
+            && let Err(error) = watch.refresh(session)
+        {
+            self.stop_event_watch();
+            self.feedback = Some(Err(error));
             ctx.request_repaint();
         }
         if let Some(confirmation) = &self.confirmation {
@@ -1449,61 +1613,73 @@ impl ScriptPanel {
             return false;
         };
         let stale = pending.stamp != stamp;
-        if stale {
+        // All invocations of one watch share a cancellation token. Drop only this stale result.
+        if stale && !matches!(pending.purpose, Purpose::Event) {
             pending.cancel.cancel();
             self.feedback
                 .get_or_insert_with(|| Err("Run discarded because the project changed.".into()));
         }
         let result = match pending.result.try_recv() {
-            Ok(result) => result.map_err(|error| error.to_string()),
+            Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return false,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                Err("The script worker stopped unexpectedly.".into())
-            }
+            Err(mpsc::TryRecvError::Disconnected) => Err(ScriptError::Host(std::io::Error::other(
+                "The script worker stopped unexpectedly.",
+            ))),
         };
         let pending = self.pending.take().expect("run is pending");
         if stale {
             ctx.request_repaint();
             return false;
         }
-        if pending.purpose == Purpose::Event {
+        if matches!(pending.purpose, Purpose::Event) {
             let edited = self.finish_event(session, result);
             ctx.request_repaint();
             return edited;
         }
-        let outcome = result.and_then(|staged| {
-            if pending.cancel.is_cancelled() {
-                return Err("Script run cancelled.".into());
-            }
-            let review = self.verified_review(session)?;
-            let host = review
-                .approval
-                .as_ref()
-                .ok_or("Script approval was revoked.")?;
-            if pending.purpose == Purpose::Inspect {
-                review.inspection = Some(
-                    host.finish_inspection(staged, &pending.cancel)
-                        .map_err(|error| error.to_string())?,
-                );
-                Ok(None)
-            } else if !staged.destructive_operations().is_empty() {
-                if pending.purpose != Purpose::Run {
-                    return Err(
-                        "Destructive run discarded. Start a new run to confirm its edits.".into(),
-                    );
+        let outcome = result
+            .map_err(|error| error.to_string())
+            .and_then(|staged| {
+                if pending.cancel.is_cancelled() {
+                    return Err("Script run cancelled.".into());
                 }
-                self.confirmation = Some(DestroyConfirmation {
-                    id: NEXT_CONFIRMATION.fetch_add(1, Ordering::Relaxed),
-                    run: pending,
-                    staged,
-                });
-                Ok(None)
-            } else {
-                host.commit_with_transport(session, staged, &pending.cancel, transport)
-                    .map(Some)
-                    .map_err(|error| error.to_string())
-            }
-        });
+                if let Purpose::KeptPalette(tool) = &pending.purpose {
+                    let (publication, _) = self.kept_palette_publication(tool, session)?;
+                    return publication
+                        .host
+                        .commit(session, staged, &pending.cancel)
+                        .map(Some)
+                        .map_err(|error| error.to_string());
+                }
+                let review = self.verified_review(session)?;
+                let host = review
+                    .approval
+                    .as_ref()
+                    .ok_or("Script approval was revoked.")?;
+                if matches!(pending.purpose, Purpose::Inspect) {
+                    review.inspection = Some(
+                        host.finish_inspection(staged, &pending.cancel)
+                            .map_err(|error| error.to_string())?,
+                    );
+                    Ok(None)
+                } else if !staged.destructive_operations().is_empty() {
+                    if !matches!(pending.purpose, Purpose::Run) {
+                        return Err(
+                            "Destructive run discarded. Start a new run to confirm its edits."
+                                .into(),
+                        );
+                    }
+                    self.confirmation = Some(DestroyConfirmation {
+                        id: NEXT_CONFIRMATION.fetch_add(1, Ordering::Relaxed),
+                        run: pending,
+                        staged,
+                    });
+                    Ok(None)
+                } else {
+                    host.commit_with_transport(session, staged, &pending.cancel, transport)
+                        .map(Some)
+                        .map_err(|error| error.to_string())
+                }
+            });
         let edited = session.stamp() != stamp;
         self.feedback = outcome
             .map(|outcome| outcome.map(|outcome| Completion { outcome, edited }))
@@ -1522,3 +1698,7 @@ pub(crate) use tests::assert_recovered_script_requires_approval;
 mod mcp_tests;
 #[cfg(test)]
 pub(crate) use mcp_tests::http as mcp_test_http;
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "palette/retained_tests.rs"]
+mod retained_palette_tests;

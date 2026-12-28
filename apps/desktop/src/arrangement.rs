@@ -253,6 +253,45 @@ impl Arrangement {
         scope
     }
 
+    pub(crate) fn listener_selection(&self, session: &ProjectSession, song: &Song) -> Value {
+        let tracks: Vec<_> = song
+            .tracks
+            .iter()
+            .filter(|t| {
+                self.headers.selected(t.id) || self.selection.is_some_and(|s| s.track == t.id)
+            })
+            .map(|t| t.id)
+            .collect();
+        let mut clips: Vec<_> = self
+            .selection
+            .into_iter()
+            .chain(
+                self.additional_midi_selections(session, song)
+                    .into_iter()
+                    .map(|(_, s)| s),
+            )
+            .filter_map(|s| {
+                let track = song.track(s.track)?;
+                let index = s.clip?;
+                let (ClipKind::Midi, clip) = clip_location(track, index)? else {
+                    return None;
+                };
+                Some((
+                    track.clips[index].start,
+                    session.track_index(s.track)?,
+                    s.track,
+                    clip,
+                ))
+            })
+            .collect();
+        clips.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let clips: Vec<_> = clips
+            .into_iter()
+            .map(|(_, _, track, clip)| serde_json::json!({"track":track,"clip":clip}))
+            .collect();
+        serde_json::json!({"tracks":tracks,"clips":clips})
+    }
+
     pub(crate) fn additional_midi_selections(
         &self,
         session: &ProjectSession,
@@ -2086,6 +2125,12 @@ impl Arrangement {
                 });
             }
             if matches!(clip.content, ClipContent::Midi(_)) {
+                if !self.additional_midi_selections(session, song).is_empty()
+                    && ui.button("Edit selected clips together").clicked()
+                {
+                    input.selection_detail = Some(SelectionDetail::Open);
+                    ui.close();
+                }
                 if ui.button("Duplicate linked").clicked() {
                     commands.extend(
                         self.selected_scope(session, song)
@@ -2854,13 +2899,13 @@ pub(crate) fn midi_loop(value: &Value) -> Option<ndms_session::ClipLoop> {
     })
 }
 
-struct Occurrence {
-    offset: f64,
-    begin: f64,
-    end: f64,
+pub(crate) struct Occurrence {
+    pub(crate) offset: f64,
+    pub(crate) begin: f64,
+    pub(crate) end: f64,
 }
 
-fn occurrences(
+pub(crate) fn occurrences(
     region: Option<ndms_session::ClipLoop>,
     length: f64,
     first: f64,

@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use eframe::egui::{PointerButton, Response};
 use ndms_session::SessionNote;
 
+use super::clip_set::{OpenClip, Placement, VisibleNote, paint_pitch};
 use super::*;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -94,16 +95,29 @@ struct StrokeGesture {
 enum StrokePath {
     Endpoints,
     Paint { slots: BTreeMap<i64, u8>, seed: u64 },
-    Sweep(BTreeSet<usize>),
+    Sweep(BTreeSet<NoteId>),
     Lasso(Vec<Pos2>),
 }
 
 struct PendingSelection {
     stamp: Stamp,
-    old_count: usize,
-    old_last: Option<NoteId>,
-    new_count: usize,
+    clips: BTreeMap<ClipId, AppendedNotes>,
+}
+
+struct AppendedNotes {
+    old: Vec<NoteId>,
+    count: usize,
     originals: Vec<NoteId>,
+}
+
+impl AppendedNotes {
+    fn new(clip: OpenClip<'_>) -> Self {
+        Self {
+            old: clip.ids.to_vec(),
+            count: 0,
+            originals: Vec::new(),
+        }
+    }
 }
 
 impl Default for Tools {
@@ -294,26 +308,32 @@ impl Tools {
         });
     }
 
-    pub(super) fn committed_selection(&mut self, target: SelectedClip<'_>) -> Option<Vec<NoteId>> {
+    pub(super) fn committed_selection(&mut self, clips: &ClipSet<'_>) -> Option<Vec<NoteId>> {
         let pending = self.pending.take()?;
-        let stamp = target.session.stamp();
-        let ids = target.session.note_ids(target.id)?;
-        let (old, appended) = ids.split_at_checked(pending.old_count)?;
-        if stamp.generation == pending.stamp.generation
-            && pending.stamp.revision.checked_add(1) == Some(stamp.revision)
-            && old.last().copied() == pending.old_last
-            && appended.len() == pending.new_count
+        let stamp = clips.active.target.session.stamp();
+        if stamp.generation != pending.stamp.generation
+            || pending.stamp.revision.checked_add(1) != Some(stamp.revision)
         {
-            Some(
-                pending
-                    .originals
-                    .into_iter()
-                    .chain(appended.iter().copied())
-                    .collect(),
-            )
-        } else {
-            None
+            return None;
         }
+        let mut result = Vec::new();
+        for (id, expected) in pending.clips {
+            let clip = clips
+                .clips
+                .iter()
+                .find(|clip| clip.target.id == id && !clip.locked)?;
+            let (old, appended) = clip.ids.split_at_checked(expected.old.len())?;
+            if old != expected.old || appended.len() != expected.count {
+                return None;
+            }
+            result.extend(expected.originals);
+            result.extend(appended);
+        }
+        Some(result)
+    }
+
+    pub(super) fn quantized_start(&self, beat: f64) -> f64 {
+        self.generate.quantized_start(beat)
     }
 }
 
@@ -327,8 +347,9 @@ impl Editor {
         ui: &Ui,
         response: &Response,
         painter: &egui::Painter,
-        target: SelectedClip<'_>,
+        clips: &ClipSet<'_>,
         grid: RollGeometry<'_>,
+        visible: Option<&[VisibleNote<'_>]>,
         using_secondary: bool,
         out: &mut Vec<Command>,
     ) -> bool {
@@ -340,20 +361,23 @@ impl Editor {
         if !self.tools.active() && tool == Tool::Select && !self.tools.lasso {
             return false;
         }
-        let ClipContent::Midi(notes) = &target.clip.content else {
-            return false;
+        let owned;
+        let visible = if let Some(notes) = visible {
+            notes
+        } else {
+            owned = clips.visible(grid);
+            &owned
         };
-        let ids = target.session.note_ids(target.id).unwrap_or_default();
+        let target = clips.active.target;
         if tool != Tool::Select
             && !self.tools.active()
             && response.secondary_clicked()
             && let Some(pointer) = response
                 .interact_pointer_pos()
                 .filter(|&p| grid.canvas.contains(p))
-            && let Some(index) = note_hit(notes, grid, pointer)
-            && let Some(&note) = ids.get(index)
+            && let Some(hit) = ClipSet::hit(visible, pointer)
         {
-            out.push(Command::DeleteNote { note });
+            out.push(Command::DeleteNote { note: hit.note.id });
             response.request_focus();
             return true;
         }
@@ -361,7 +385,7 @@ impl Editor {
         let mut began = false;
         if !self.tools.active() {
             if self.note_press.is_some()
-                || self.drag.is_some()
+                || self.dragging_notes()
                 || !(response.is_pointer_button_down_on()
                     || response.clicked_by(PointerButton::Primary)
                     || response.drag_stopped_by(PointerButton::Primary))
@@ -384,7 +408,7 @@ impl Editor {
                 return false;
             };
             let path = match tool {
-                Tool::Select | Tool::Draw if note_hit(notes, grid, anchor).is_some() => {
+                Tool::Select | Tool::Draw if ClipSet::hit(visible, anchor).is_some() => {
                     return false;
                 }
                 Tool::Select => StrokePath::Lasso(vec![anchor]),
@@ -409,7 +433,7 @@ impl Editor {
 
         let mut stroke = self.tools.stroke.take().expect("active note tool stroke");
         if began {
-            stroke.advance(stroke.anchor, grid, notes, self.tools.paint_step);
+            stroke.advance(stroke.anchor, grid, visible, self.tools.paint_step);
         }
         let (events, released, down, modifiers) = ui.input(|input| {
             (
@@ -434,42 +458,36 @@ impl Editor {
         });
         for pointer in events {
             if pointer != stroke.last {
-                stroke.advance(pointer, grid, notes, self.tools.paint_step);
+                stroke.advance(pointer, grid, visible, self.tools.paint_step);
             }
         }
-        let old_commands = out.len();
-        let mut originals = Vec::new();
-        let mut appended = 0;
+        let mut edits = Vec::new();
+        let mut appended = BTreeMap::new();
         match &stroke.path {
             StrokePath::Sweep(touched) => {
-                if released {
+                let notes = ClipSet::unique_notes(touched.iter().filter_map(|&id| clips.note(id)));
+                if released || clips.multi() {
                     if stroke.tool == Tool::Erase {
-                        out.extend(touched.iter().rev().filter_map(|&index| {
-                            Some(Command::DeleteNote {
-                                note: *ids.get(index)?,
-                            })
-                        }));
+                        edits.extend(notes.map(|note| Command::DeleteNote { note: note.id }));
                     } else {
-                        let data = array(&target.data["notes"]);
-                        let muted = touched.iter().any(|&index| !is_muted(&data[index]));
-                        out.extend(
-                            touched
-                                .iter()
-                                .copied()
-                                .filter(|&index| is_muted(&data[index]) != muted)
-                                .map(|index| Command::SetNoteMute {
-                                    note: ids[index],
-                                    muted,
-                                }),
-                        );
+                        let muted = touched
+                            .iter()
+                            .filter_map(|&id| clips.note(id))
+                            .any(|note| !is_muted(note.data()));
+                        edits.extend(notes.filter(|note| is_muted(note.data()) != muted).map(
+                            |note| Command::SetNoteMute {
+                                note: note.id,
+                                muted,
+                            },
+                        ));
                     }
-                } else {
-                    for &index in touched {
-                        let note = &notes[index];
-                        paint_note_preview(
-                            painter,
-                            grid.note_rect(note.start, note.end, note.pitch as u8),
-                        );
+                }
+                if !released {
+                    for note in visible
+                        .iter()
+                        .filter(|note| touched.contains(&note.note.id))
+                    {
+                        paint_note_preview(painter, note.rect);
                     }
                 }
             }
@@ -483,14 +501,13 @@ impl Editor {
                         self.clear_notes();
                     }
                     if path.len() >= 3 {
-                        self.selected_notes.extend(notes.iter().zip(ids).filter_map(
-                            |(note, &id)| {
-                                let rect = visible_note(grid, note)?;
-                                lasso_takes(path, rect).then_some(id)
-                            },
-                        ));
+                        self.selected_notes
+                            .extend(visible.iter().filter_map(|note| {
+                                (!note.note.clip.locked && lasso_takes(path, note.rect))
+                                    .then_some(note.note.id)
+                            }));
                     } else if !stroke.modifiers.shift {
-                        out.extend(self.select_grid_note(response, target, grid, stroke.anchor));
+                        edits.extend(self.select_grid_note(response, clips, grid, stroke.anchor));
                     }
                     self.update_note_index(target);
                 }
@@ -500,87 +517,144 @@ impl Editor {
                 let beat = if stroke.modifiers.alt || self.tools.split_pointer {
                     raw
                 } else {
-                    self.snap(target, raw)
+                    self.snap_roll(clips, raw)
                 };
-                if released && (0.0..source_length(target)).contains(&beat) {
+                if released || clips.multi() {
                     let all = stroke.modifiers.shift || self.tools.split_all;
-                    let hit = (!all)
-                        .then(|| note_hit(notes, grid, stroke.anchor))
-                        .flatten();
-                    for (index, (note, &id)) in notes.iter().zip(ids).enumerate() {
-                        if (all || hit == Some(index))
-                            && beat - note.start >= 1.0 / 1024.0
-                            && note.end - beat >= 1.0 / 1024.0
-                        {
-                            out.push(Command::SplitNote { note: id, beat });
-                            originals.push(id);
+                    let hit = ClipSet::hit(visible, stroke.anchor);
+                    let mut sources = BTreeSet::new();
+                    for &clip in &clips.clips {
+                        let Some(local) = clips.local_in_clip(clip, beat) else {
+                            continue;
+                        };
+                        for (index, note) in clip.notes.iter().enumerate() {
+                            let Some(member) = clip.note(index) else {
+                                continue;
+                            };
+                            if (all || hit.is_some_and(|hit| hit.note.id == member.id))
+                                && local - note.start >= 1.0 / 1024.0
+                                && note.end - local >= 1.0 / 1024.0
+                                && clip
+                                    .source
+                                    .is_none_or(|source| sources.insert((source, index)))
+                            {
+                                edits.push(Command::SplitNote {
+                                    note: member.id,
+                                    beat: local,
+                                });
+                                if released {
+                                    let pending = appended
+                                        .entry(clip.target.id)
+                                        .or_insert_with(|| AppendedNotes::new(clip));
+                                    pending.originals.push(member.id);
+                                    pending.count += 1;
+                                }
+                            }
                         }
                     }
-                    appended = originals.len();
-                } else {
+                }
+                if !released {
                     painter.vline(grid.x(beat), grid.canvas.y_range(), Stroke::new(1.0, AMBER));
                 }
             }
             _ => {
-                let placed = self.placed_notes(&stroke, grid, target, modifiers);
-                if released {
-                    let index = target
+                let placed = self.placed_notes(&stroke, grid, clips, modifiers);
+                let mut batches = BTreeMap::<ClipId, (OpenClip<'_>, Vec<SessionNote>)>::new();
+                for (clip, note) in placed {
+                    if !released {
+                        paint_pitch(
+                            painter,
+                            clips,
+                            grid,
+                            clip,
+                            note.start,
+                            note.start + note.length,
+                            note.pitch,
+                        );
+                    }
+                    if released || clips.multi() {
+                        let clip = clips.source_representative(clip);
+                        let notes = &mut batches
+                            .entry(clip.target.id)
+                            .or_insert_with(|| (clip, Vec::new()))
+                            .1;
+                        if clip.source.is_none()
+                            || !notes
+                                .iter()
+                                .any(|old| old.pitch == note.pitch && old.start == note.start)
+                        {
+                            notes.push(note);
+                        }
+                    }
+                }
+                for (id, (clip, notes)) in batches {
+                    if let Some(index) = clip
+                        .target
                         .track
                         .clips
                         .iter()
                         .filter(|clip| matches!(clip.content, ClipContent::Midi(_)))
-                        .position(|clip| std::ptr::eq(clip, target.clip));
-                    if let Some(index) = index.filter(|_| !placed.is_empty()) {
-                        appended = placed.len();
-                        out.push(Command::AppendMidiNotes {
-                            track: target.track.id,
-                            index,
-                            notes: placed,
-                        });
-                    }
-                } else {
-                    for note in placed {
-                        if grid.visible_pitch(note.pitch) {
-                            paint_note_preview(
-                                painter,
-                                grid.note_rect(note.start, note.start + note.length, note.pitch),
-                            );
+                        .position(|candidate| std::ptr::eq(candidate, clip.target.clip))
+                    {
+                        if released {
+                            let pending = appended
+                                .entry(id)
+                                .or_insert_with(|| AppendedNotes::new(clip));
+                            pending.count += notes.len();
                         }
+                        edits.push(Command::AppendMidiNotes {
+                            track: clip.target.track.id,
+                            index,
+                            notes,
+                        });
                     }
                 }
             }
         }
         if released {
             self.anchor = grid.beat(stroke.anchor.x);
-            if appended > 0 && old_commands == 0 {
+            if !appended.is_empty() && out.is_empty() {
                 self.tools.pending = Some(PendingSelection {
                     stamp: stroke.stamp,
-                    old_count: ids.len(),
-                    old_last: ids.last().copied(),
-                    new_count: appended,
-                    originals,
+                    clips: appended,
                 });
             }
+            self.multi_clip.set_preview(stroke.stamp, Vec::new());
+            out.extend(edits);
         } else if down {
+            if clips.multi() {
+                self.multi_clip.set_preview(stroke.stamp, edits);
+            }
             self.tools.stroke = Some(stroke);
         }
         ui.ctx().request_repaint();
         true
     }
 
-    fn placed_notes(
+    fn snap_roll(&self, clips: &ClipSet<'_>, beat: f64) -> f64 {
+        if self.grid_settings.snap {
+            self.edit_grid(clips.active.target)
+                .snap(clips.origin + beat)
+                - clips.origin
+        } else {
+            beat
+        }
+    }
+
+    fn placed_notes<'a>(
         &self,
         stroke: &StrokeGesture,
         grid: RollGeometry<'_>,
-        target: SelectedClip<'_>,
+        clips: &ClipSet<'a>,
         modifiers: Modifiers,
-    ) -> Vec<SessionNote> {
-        let end = source_length(target);
+    ) -> Vec<(OpenClip<'a>, SessionNote)> {
+        let end = clips.length;
+        let target = clips.active.target;
         let snap = |beat: f64| {
             if modifiers.alt {
                 beat
             } else {
-                self.snap(target, beat)
+                self.snap_roll(clips, beat)
             }
         };
         let pitch = |pos: Pos2| grid.pitch(pos.y);
@@ -589,16 +663,21 @@ impl Editor {
         let to = snap(grid.beat(stroke.last.x)).clamp(0.0, end - MIN_LENGTH);
         let keep = self.tools.keep_scale;
         let mut notes = Vec::new();
-        let mut add = |start: f64, pitch: u8, length: f64, velocity: f64| {
-            let remaining = end - start;
-            if start >= 0.0 && remaining >= MIN_LENGTH {
-                notes.push(SessionNote {
-                    pitch: keep_pitch(pitch, keep),
-                    start,
-                    length: length.clamp(MIN_LENGTH, remaining),
-                    velocity,
-                    articulation: 0,
-                });
+        let mut add = |place: Option<Placement<'a>>, pitch: u8, length: f64, velocity: f64| {
+            if let Some(place) = place
+                && place.source_start >= 0.0
+                && place.remaining >= MIN_LENGTH
+            {
+                notes.push((
+                    place.clip,
+                    SessionNote {
+                        pitch: keep_pitch(pitch, keep),
+                        start: place.source_start,
+                        length: length.clamp(MIN_LENGTH, place.remaining),
+                        velocity,
+                        articulation: 0,
+                    },
+                ));
             }
         };
         let velocity = f64::from(self.tools.draw_velocity) / 127.0;
@@ -620,7 +699,7 @@ impl Editor {
                     };
                     previous = Some(keep_pitch(pitch, keep));
                     add(
-                        slot as f64 * self.tools.paint_step,
+                        clips.placement(slot as f64 * self.tools.paint_step),
                         pitch,
                         self.tools.paint_step,
                         f64::from(self.tools.paint_velocity) / 127.0,
@@ -634,22 +713,40 @@ impl Editor {
                     std::mem::swap(&mut left, &mut right);
                 }
                 let step = self.tools.line_step;
-                add(left.0, left.1, step, velocity);
+                add(clips.placement(left.0), left.1, step, velocity);
                 let span = right.0 - left.0;
                 let interior = ((span + 1e-9) / step).floor() as usize;
                 for slot in 1..interior {
                     let offset = slot as f64 * step;
                     let pitch = f64::from(left.1)
                         + (f64::from(right.1) - f64::from(left.1)) * offset / span;
-                    add(left.0 + offset, pitch.round() as u8, step, velocity);
+                    add(
+                        clips.placement(left.0 + offset),
+                        pitch.round() as u8,
+                        step,
+                        velocity,
+                    );
                 }
                 if right != left {
-                    add(right.0, right.1, step, velocity);
+                    add(clips.placement(right.0), right.1, step, velocity);
                 }
             }
             _ => {
                 let moved = stroke.anchor.distance(stroke.last) > 3.0;
                 let start = if moved && modifiers.shift { to } else { from };
+                let placement = if clips.multi() {
+                    if clips.placement(anchor).is_none() {
+                        return Vec::new();
+                    }
+                    let raw = if moved && modifiers.shift {
+                        grid.beat(stroke.last.x)
+                    } else {
+                        anchor
+                    };
+                    clips.placement_near(raw, start)
+                } else {
+                    clips.placement(start)
+                };
                 let root = pitch(if moved && modifiers.shift {
                     stroke.last
                 } else {
@@ -664,7 +761,7 @@ impl Editor {
                 } else {
                     self.tools
                         .draw_step
-                        .unwrap_or_else(|| self.edit_grid(target).step(target.clip.start + start))
+                        .unwrap_or_else(|| self.edit_grid(target).step(clips.origin + start))
                 };
                 let velocity = if moved && modifiers.command {
                     (velocity + f64::from(stroke.anchor.y - stroke.last.y) / 127.0)
@@ -678,7 +775,7 @@ impl Editor {
                         let pitch = keep_pitch(pitch, keep);
                         if !pitches[usize::from(pitch)] {
                             pitches[usize::from(pitch)] = true;
-                            add(start, pitch, length, velocity);
+                            add(placement, pitch, length, velocity);
                         }
                     }
                 }
@@ -689,7 +786,13 @@ impl Editor {
 }
 
 impl StrokeGesture {
-    fn advance(&mut self, pointer: Pos2, grid: RollGeometry<'_>, notes: &[Note], step: f64) {
+    fn advance(
+        &mut self,
+        pointer: Pos2,
+        grid: RollGeometry<'_>,
+        notes: &[VisibleNote<'_>],
+        step: f64,
+    ) {
         if !pointer.x.is_finite() || !pointer.y.is_finite() {
             return;
         }
@@ -724,13 +827,13 @@ impl StrokeGesture {
             }
             StrokePath::Sweep(touched) => {
                 let range = Rect::from_two_pos(self.last, pointer);
-                for (index, note) in notes.iter().enumerate() {
-                    if !touched.contains(&index)
-                        && let Some(rect) = visible_note(grid, note)
-                        && range.intersects(rect)
-                        && segment_hits(self.last, pointer, rect)
+                for note in notes {
+                    if !note.note.clip.locked
+                        && !touched.contains(&note.note.id)
+                        && range.intersects(note.rect)
+                        && segment_hits(self.last, pointer, note.rect)
                     {
-                        touched.insert(index);
+                        touched.insert(note.note.id);
                     }
                 }
             }
@@ -757,23 +860,6 @@ fn velocity(ui: &mut Ui, velocity: &mut u8) {
     let label = ui.label("Velocity");
     ui.add(DragValue::new(velocity).range(1..=127))
         .labelled_by(label.id);
-}
-
-fn visible_note(grid: RollGeometry<'_>, note: &Note) -> Option<Rect> {
-    let pitch = note.pitch as u8;
-    (grid.visible_pitch(pitch)
-        && note.end >= grid.first
-        && note.start <= grid.beat(grid.canvas.right()))
-    .then(|| {
-        grid.note_rect(note.start, note.end, pitch)
-            .intersect(grid.canvas)
-    })
-}
-
-fn note_hit(notes: &[Note], grid: RollGeometry<'_>, pointer: Pos2) -> Option<usize> {
-    notes
-        .iter()
-        .rposition(|note| visible_note(grid, note).is_some_and(|rect| rect.contains(pointer)))
 }
 
 fn segment_hits(a: Pos2, b: Pos2, rect: Rect) -> bool {

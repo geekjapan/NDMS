@@ -146,6 +146,7 @@ mod tests {
             },
             RunMode::Event {
                 event: "stop".into(),
+                target: None,
             },
         ] {
             assert!(

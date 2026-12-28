@@ -35,13 +35,16 @@ mod rhythm;
 mod sample_info;
 mod sample_roots;
 mod sections;
+pub use sections::listener_sections;
 mod sidechains;
+mod source_reads;
 pub use bundle::{
     BundleScript, BundleScriptKind, new_script_id, review_bundle_script, review_session_script,
 };
 pub use declaration::{ParameterKind, ToolAccess, ToolDeclaration, ToolParameter};
 pub use exchange::{ImportedTool, read_nota_tool};
 pub use listeners::{ListenerSession, ListenerSpec, ScriptInspection, StopMode};
+pub use source_reads::{SharedCustomDeviceSource, SharedCustomDeviceState, SharedUserToolSource};
 mod theme;
 mod track_inputs;
 mod track_instrument;
@@ -613,6 +616,7 @@ impl ScriptHost {
                     shared_versions: None,
                     shared_appearance: None,
                     shared_samples: None,
+                    shared_sources: None,
                     sample_import: None,
                     factory_drum_kits: ndms_session::factory_kit_catalog(),
                     automation,
@@ -633,6 +637,7 @@ impl ScriptHost {
             version_publication: None,
             appearance_publication: None,
             sample_publication: None,
+            source_publication: None,
         })
     }
 
@@ -648,6 +653,7 @@ impl ScriptHost {
             }
             project_history::check(run.version_publication.as_deref())?;
             theme::check(run.appearance_publication.as_deref())?;
+            source_reads::check(run.source_publication.as_deref())?;
             sample_info::publication::check(run.sample_publication.as_deref())?;
             check_approval(
                 &self.approvals.lock().unwrap(),
@@ -1147,6 +1153,7 @@ impl ScriptHost {
             version_publication: run.version_publication,
             appearance_publication: run.appearance_publication,
             sample_publication: run.sample_publication,
+            source_publication: run.source_publication,
             mode: run.request.mode,
             cancel: cancel.clone(),
             declaration: output.declaration,
@@ -1262,6 +1269,7 @@ impl ScriptHost {
         let approvals = self.approvals.lock().unwrap();
         check_approval(&approvals, staged.fingerprint, &staged.approval)?;
         theme::check(staged.appearance_publication.as_deref())?;
+        source_reads::check(staged.source_publication.as_deref())?;
         sample_info::publication::check(staged.sample_publication.as_deref())?;
         let stamp = if staged
             .commands
@@ -1349,6 +1357,7 @@ pub struct ScriptRun {
     version_publication: Option<project_history::PublicationCheck>,
     appearance_publication: Option<theme::PublicationCheck>,
     sample_publication: Option<sample_info::publication::PublicationCheck>,
+    source_publication: Option<source_reads::PublicationCheck>,
 }
 
 impl ScriptRun {
@@ -1405,6 +1414,7 @@ pub struct StagedRun {
     version_publication: Option<project_history::PublicationCheck>,
     appearance_publication: Option<theme::PublicationCheck>,
     sample_publication: Option<sample_info::publication::PublicationCheck>,
+    source_publication: Option<source_reads::PublicationCheck>,
     review: Option<BundleScript>,
     mode: RunMode,
     cancel: Cancellation,

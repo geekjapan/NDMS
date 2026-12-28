@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::HashMap;
+
+use eframe::egui::{self, Context};
+use ndms_plugins::{ParameterInfo, PluginId, PluginInfo};
+use ndms_session::{DeviceId, TrackId};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Device {
+    pub generation: u64,
+    pub track: TrackId,
+    pub id: DeviceId,
+    pub plugin: PluginId,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Address {
+    pub device: Device,
+    pub parameter: u32,
+}
+
+pub(crate) struct Edit {
+    pub address: Address,
+    pub normalized: f64,
+}
+
+pub(crate) struct ParameterReading {
+    pub value: f32,
+    pub text: Option<String>,
+}
+
+pub(crate) struct Surface<'a> {
+    pub device: Device,
+    pub info: &'a PluginInfo,
+    pub readings: &'a HashMap<u32, Option<ParameterReading>>,
+}
+
+impl<'a> Surface<'a> {
+    pub fn parameter(&self, address: Address) -> Option<&'a ParameterInfo> {
+        if self.device != address.device || self.info.descriptor.id != self.device.plugin {
+            return None;
+        }
+        let mut matches = self
+            .info
+            .parameters
+            .iter()
+            .filter(|p| p.id == address.parameter);
+        let parameter = matches.next()?;
+        (matches.next().is_none() && writable(parameter)).then_some(parameter)
+    }
+
+    pub fn mapped_parameter(&self, address: Address, name: &str) -> Option<&'a ParameterInfo> {
+        let parameter = self.parameter(address)?;
+        // VST2 indexes can be reused for different parameters.
+        (!matches!(address.device.plugin, PluginId::Vst2(_)) || parameter.name == name)
+            .then_some(parameter)
+    }
+
+    pub fn normalized(&self, parameter: &ParameterInfo) -> Option<f64> {
+        let reading = self.readings.get(&parameter.id)?.as_ref()?.value;
+        reading.is_finite().then(|| {
+            let min = f64::from(parameter.min);
+            ((f64::from(reading) - min) / (f64::from(parameter.max) - min)).clamp(0.0, 1.0)
+        })
+    }
+}
+
+pub(crate) fn writable(parameter: &ParameterInfo) -> bool {
+    parameter.min.is_finite() && parameter.max.is_finite() && parameter.min < parameter.max
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Intent {
+    Learn(Address, String),
+    Cancel(Address),
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct CardControls {
+    pub available: bool,
+    pub pending: Option<Address>,
+    pub error: Option<&'static str>,
+}
+
+pub(super) fn prepare_card(ctx: &Context, controls: CardControls) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new("hosted-midi-card-controls"), controls));
+}
+
+pub(super) fn take_intent(ctx: &Context) -> Option<Intent> {
+    let id = egui::Id::new("hosted-midi-card-intent");
+    ctx.data_mut(|data| {
+        let intent = data.get_temp(id);
+        data.remove::<Intent>(id);
+        intent
+    })
+}
+
+pub(crate) fn card_controls(ui: &mut egui::Ui, address: Address, name: &str, readable: bool) {
+    let controls = ui.data(|data| {
+        data.get_temp::<CardControls>(egui::Id::new("hosted-midi-card-controls"))
+            .unwrap_or_default()
+    });
+    let intent = if controls.pending == Some(address) {
+        ui.label("Move a MIDI control");
+        ui.small_button("Cancel learning")
+            .clicked()
+            .then_some(Intent::Cancel(address))
+    } else {
+        let response = ui
+            .add_enabled(
+                controls.available && readable,
+                egui::Button::new("MIDI Learn").small(),
+            )
+            .on_disabled_hover_text("Connect a MIDI controller and wait for the parameter value.");
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                response.enabled(),
+                format!("MIDI Learn {name}"),
+            )
+        });
+        response
+            .clicked()
+            .then(|| Intent::Learn(address, name.to_owned()))
+    };
+    if let Some(intent) = intent {
+        ui.data_mut(|data| data.insert_temp(egui::Id::new("hosted-midi-card-intent"), intent));
+    }
+}
+
+pub(crate) fn card_status(ui: &mut egui::Ui) {
+    if let Some(error) = ui.data(|data| {
+        data.get_temp::<CardControls>(egui::Id::new("hosted-midi-card-controls"))
+            .and_then(|controls| controls.error)
+    }) {
+        ui.label(crate::theme::secondary(error));
+    }
+}

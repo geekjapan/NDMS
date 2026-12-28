@@ -94,7 +94,11 @@ fn f0641_clip_scope_keeps_tool_and_preview_actions_reachable_in_the_dock() {
             .manifest()["tracks"][0]["midiClips"][clip]["notes"]
     }
 
-    for height in [178.0, 720.0] {
+    for (height, mixer, in_menu) in [
+        (178.0, true, true),
+        (720.0, true, true),
+        (720.0, false, false),
+    ] {
         let mut ui = DesktopWindows::new();
         ui.ctx.style_mut(|style| style.animation_time = 0.0);
         let document = ndms_project::ProjectDocument::new();
@@ -118,6 +122,7 @@ fn f0641_clip_scope_keeps_tool_and_preview_actions_reachable_in_the_dock() {
         ui.app
             .replace(document.with_manifest(manifest).unwrap(), &ui.ctx);
         ui.app.settings.current.dock_sizes.clip = Some(height);
+        ui.app.show_mixer = mixer;
         ui.app.settings.current.open_detail_on_select = false;
         ui.app.editor_visible = false;
         ui.idle(ROOT);
@@ -128,7 +133,7 @@ fn f0641_clip_scope_keeps_tool_and_preview_actions_reachable_in_the_dock() {
         ui.click(ROOT, "Generate");
 
         let overflow = !painted_in_clip(&ui.root, "Clip scope");
-        assert_eq!(overflow, height == 178.0);
+        assert_eq!(overflow, in_menu);
         if overflow {
             pointer_control(&mut ui, "More…", Modifiers::NONE);
         }

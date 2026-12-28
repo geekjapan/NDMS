@@ -163,6 +163,7 @@ fn group_playback_dispatch_cancels_queued_children_and_stops_only_its_members() 
                     &workspace.song.tempo,
                     256.0,
                     false,
+                    |launch| app.scripts.launched(&ctx, launch),
                 );
                 assert_eq!(app.playback.error, None);
                 let runtime = app.playback.studio_runtime(&workspace.session, false);

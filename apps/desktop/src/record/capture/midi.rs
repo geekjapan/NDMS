@@ -1,18 +1,33 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use ndms_io::{InputClock, InputStatus, IoError, MidiInput, MidiInputPoll};
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_recording::MidiInput as RecordingMidiInput;
 
+pub(super) struct Plan {
+    pub device: Option<i32>,
+    pub tracks: Vec<(usize, u16)>,
+    pub gamepad_tracks: Vec<(usize, u16)>,
+}
+
 pub(super) struct Source {
-    input: MidiInput,
+    input: Option<MidiInput>,
     sink: RecordingMidiInput,
-    tracks: Vec<(usize, u16)>,
+    hardware: Routes,
+    gamepad: Routes,
+    gamepad_events: VecDeque<(u64, MidiEventKind)>,
+    gamepad_through: Option<u64>,
+    gamepad_drained_at_stop: bool,
+    gamepad_drained_to: Option<u64>,
     started: InputClock,
     output_clock: Option<ndms_io::RecordingClock>,
     arrangement_lead_in: Option<i64>,
+}
+
+struct Routes {
+    tracks: Vec<(usize, u16)>,
     gate: Option<StartGate>,
 }
 
@@ -45,34 +60,71 @@ impl StartGate {
 
 impl Source {
     pub(super) fn open(
-        id: i32,
-        tracks: Vec<(usize, u16)>,
+        plan: Plan,
         sink: RecordingMidiInput,
         start_frame: u64,
         quantized_start: Option<u64>,
         output_clock: Option<ndms_io::RecordingClock>,
         arrangement_lead_in: Option<i64>,
     ) -> Result<Self, IoError> {
-        let input = MidiInput::open(id)?;
+        let input = plan.device.map(MidiInput::open).transpose()?;
         let started = InputClock {
             frame: start_frame,
             host_time: ndms_io::midi_host_time(),
         };
-        Ok(Self {
-            input,
-            sink,
+        let routes = |tracks| Routes {
             tracks,
-            started,
-            output_clock,
-            arrangement_lead_in,
             gate: quantized_start.map(|frame| StartGate {
                 frame,
                 held: BTreeMap::new(),
             }),
+        };
+        Ok(Self {
+            input,
+            sink,
+            hardware: routes(plan.tracks),
+            gamepad: routes(plan.gamepad_tracks),
+            gamepad_events: VecDeque::new(),
+            gamepad_through: None,
+            gamepad_drained_at_stop: false,
+            gamepad_drained_to: None,
+            started,
+            output_clock,
+            arrangement_lead_in,
         })
     }
 
-    fn clock(&self) -> Option<InputClock> {
+    pub(super) fn gamepad_start(&self) -> Option<u64> {
+        (!self.gamepad.tracks.is_empty() && !self.gamepad_drained_at_stop)
+            .then_some(self.started.host_time)
+    }
+
+    pub(super) fn gamepad_notes(
+        &mut self,
+        sampled_at: u64,
+        notes: Vec<(u64, MidiEventKind)>,
+    ) -> Result<(), String> {
+        if self.gamepad_start().is_none() {
+            return Ok(());
+        }
+        if self.gamepad_events.len() + notes.len() > ndms_engine::LIVE_MIDI_CAPACITY {
+            return Err("Gamepad input overflowed. Recorded notes may be incomplete.".into());
+        }
+        self.gamepad_through = Some(sampled_at);
+        self.gamepad_events.extend(notes);
+        Ok(())
+    }
+
+    pub(super) fn gamepad_pending_at(&self, end: u64) -> bool {
+        self.gamepad_start().is_some() && self.gamepad_drained_to.is_none_or(|frame| frame < end)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn set_gamepad_test_start(&mut self, host_time: u64) {
+        self.started.host_time = host_time;
+    }
+
+    pub(super) fn clock(&self) -> Option<InputClock> {
         let host_time = match &self.output_clock {
             Some(clock) => {
                 if let Some(anchor) = clock.rolling_anchor() {
@@ -107,6 +159,7 @@ impl Source {
         rate: u32,
         generation: u64,
         stop: Option<u64>,
+        punch_out: Option<u64>,
     ) -> Result<(), String> {
         let rolling = self
             .output_clock
@@ -125,78 +178,144 @@ impl Source {
             };
             clock
         };
-        for _ in 0..4096 {
-            let packet = match self.input.poll() {
-                MidiInputPoll::Event(packet) => packet,
-                MidiInputPoll::Empty => break,
-                MidiInputPoll::Overrun => {
-                    return Err("MIDI input overflowed. The recorded MIDI is incomplete.".into());
-                }
-                MidiInputPoll::Disconnected => {
-                    return Err("MIDI source disconnected. The recorded MIDI is incomplete.".into());
-                }
-            };
-            let Some((channel, kind)) = decode(packet.words()[0]) else {
-                continue;
-            };
-            let Some(offset) =
-                capture_midi_offset(clock.host_time, packet.host_time, rate, rolling)
-                    .map_err(|error| error.to_string())?
-            else {
-                continue;
-            };
-            if let Some(lead_in) = self.arrangement_lead_in {
-                if let Some((frame, pickup)) =
-                    arrangement_midi_time(clock.frame, lead_in, offset, stop)
-                {
-                    route_midi(
+        let capture = CaptureTime {
+            clock,
+            rate,
+            generation,
+            stop: stop.into_iter().chain(punch_out).min(),
+            rolling,
+            follows_output: self.output_clock.is_some(),
+            arrangement_lead_in: self.arrangement_lead_in,
+        };
+        if self.gamepad_start().is_some() {
+            while let Some((host_time, kind)) = self.gamepad_events.pop_front() {
+                capture.event(&mut self.sink, &mut self.gamepad, host_time, 0, kind)?;
+            }
+            if let Some(host_time) = self.gamepad_through {
+                let offset = ndms_io::midi_host_delta_frames(clock.host_time, host_time, rate)
+                    .map_err(|error| error.to_string())?;
+                let offset = self.arrangement_lead_in.map_or(offset, |lead_in| {
+                    offset.max(0).saturating_sub(lead_in).max(0)
+                });
+                self.gamepad_drained_to = clock.frame.checked_add_signed(offset);
+            }
+            if let Some(frame) = self.gamepad_drained_to {
+                capture.forward(&mut self.sink, &mut self.gamepad, frame, None);
+                self.gamepad_drained_at_stop = stop.is_some_and(|end| frame >= end);
+            }
+        }
+        if let Some(input) = &mut self.input {
+            for _ in 0..4096 {
+                let packet = match input.poll() {
+                    MidiInputPoll::Event(packet) => packet,
+                    MidiInputPoll::Empty => break,
+                    MidiInputPoll::Overrun => {
+                        return Err(
+                            "MIDI input overflowed. The recorded MIDI is incomplete.".into()
+                        );
+                    }
+                    MidiInputPoll::Disconnected => {
+                        return Err(
+                            "MIDI source disconnected. The recorded MIDI is incomplete.".into()
+                        );
+                    }
+                };
+                if let Some((channel, kind)) = decode(packet.words()[0]) {
+                    capture.event(
                         &mut self.sink,
-                        &self.tracks,
-                        generation,
-                        frame,
-                        pickup,
+                        &mut self.hardware,
+                        packet.host_time,
                         channel,
                         kind,
-                    );
+                    )?;
                 }
-                continue;
-            }
-            if offset < 0 && self.output_clock.is_some() {
-                if let Some(gate) = &mut self.gate {
-                    gate.observe(channel, kind);
-                }
-                continue;
-            }
-            let Some(frame) = clock.frame.checked_add_signed(offset) else {
-                continue;
-            };
-            if frame >= clock.frame {
-                self.forward(generation, frame, stop, Some((channel, kind)));
             }
         }
         let now = status
             .map_or_else(|| self.now(rate), |input| Ok(input.next_frame))
             .map_err(|error| error.to_string())?;
-        self.forward(generation, now, stop, None);
+        capture.forward(&mut self.sink, &mut self.hardware, now, None);
+        Ok(())
+    }
+}
+
+struct CaptureTime {
+    clock: InputClock,
+    rate: u32,
+    generation: u64,
+    stop: Option<u64>,
+    rolling: bool,
+    follows_output: bool,
+    arrangement_lead_in: Option<i64>,
+}
+
+impl CaptureTime {
+    fn event(
+        &self,
+        sink: &mut RecordingMidiInput,
+        routes: &mut Routes,
+        host_time: u64,
+        channel: u8,
+        kind: MidiEventKind,
+    ) -> Result<(), String> {
+        let Some(offset) =
+            capture_midi_offset(self.clock.host_time, host_time, self.rate, self.rolling)
+                .map_err(|error| error.to_string())?
+        else {
+            return Ok(());
+        };
+        if let Some(lead_in) = self.arrangement_lead_in {
+            if let Some((frame, pickup)) =
+                arrangement_midi_time(self.clock.frame, lead_in, offset, self.stop)
+            {
+                route_midi(
+                    sink,
+                    &routes.tracks,
+                    self.generation,
+                    frame,
+                    pickup,
+                    channel,
+                    kind,
+                );
+            }
+            return Ok(());
+        }
+        if offset < 0 && self.follows_output {
+            if let Some(gate) = &mut routes.gate {
+                gate.observe(channel, kind);
+            }
+            return Ok(());
+        }
+        if let Some(frame) = self.clock.frame.checked_add_signed(offset)
+            && frame >= self.clock.frame
+        {
+            self.forward(sink, routes, frame, Some((channel, kind)));
+        }
         Ok(())
     }
 
     fn forward(
-        &mut self,
-        generation: u64,
+        &self,
+        sink: &mut RecordingMidiInput,
+        routes: &mut Routes,
         frame: u64,
-        stop: Option<u64>,
         event: Option<(u8, MidiEventKind)>,
     ) {
-        let sink = &mut self.sink;
-        let tracks = &self.tracks;
         forward(
-            &mut self.gate,
+            &mut routes.gate,
             frame,
-            stop,
+            self.stop,
             event,
             |frame, channel, kind| {
-                route_midi(sink, tracks, generation, frame, None, channel, kind);
+                route_midi(
+                    sink,
+                    &routes.tracks,
+                    self.generation,
+                    frame,
+                    None,
+                    channel,
+                    kind,
+                );
             },
         );
     }

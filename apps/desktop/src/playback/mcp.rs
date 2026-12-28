@@ -112,14 +112,16 @@ impl Playback {
             .and_then(|output| enqueue(output.control(), session, action));
         match result {
             Ok(id) => {
-                self.studio_requests.insert(id, Some(request));
+                self.studio_requests
+                    .insert(id, Some(super::StudioRequest::Mcp(Box::new(request))));
             }
             Err(error) => request.finish(Err(error), current),
         }
     }
 
     pub(crate) fn withdraw_session_requests(&mut self) {
-        self.studio_requests.retain(|_, request| request.is_none());
+        self.studio_requests
+            .retain(|_, request| !matches!(request, Some(super::StudioRequest::Mcp(_))));
     }
 }
 
@@ -226,6 +228,60 @@ mod tests {
     use ndms_engine::Renderer;
     use ndms_project::ProjectDocument;
     use ndms_session::Command;
+
+    #[test]
+    fn listener_receives_only_confirmed_local_session_launches() {
+        use super::super::{StudioPlayback, StudioRequest, poll_studio};
+        let doc=ProjectDocument::new().with_manifest(serde_json::json!({
+            "formatVersion":39,"sceneCount":1,"transport":{"bpm":120},
+            "tracks":[{"type":1,"instrument":{"kind":0},"sessionSlots":[{"scene":0,"lengthBeats":1,"notes":[]}]}]
+        })).unwrap();
+        let mut session = ProjectSession::new(doc);
+        let track = session.track_id(0).unwrap();
+        let renderer = Renderer::prepare(session.document(), 48000).unwrap();
+        let target = stamp(&session);
+        let (mut control, mut audio) = ndms_realtime::connect(renderer, target);
+        let action = StudioPlayback::LaunchSlot { track, scene: 0 };
+        let mut requests = std::collections::HashMap::new();
+        let mut error = None;
+        let mut poll = |control: &mut Control,
+                        session: &mut ProjectSession,
+                        requests: &mut std::collections::HashMap<_, _>| {
+            poll_studio(
+                control,
+                session,
+                requests,
+                &mut None,
+                &mut None,
+                &mut BTreeMap::new(),
+                &mut error,
+            )
+            .1
+        };
+        let first = control.queue_slot(target, 0, 0).unwrap();
+        requests.insert(first, Some(StudioRequest::Local(action)));
+        assert!(poll(&mut control, &mut session, &mut requests).is_empty());
+        let rejected = control.queue_scene(target, 99).unwrap();
+        requests.insert(
+            rejected,
+            Some(StudioRequest::Local(StudioPlayback::LaunchScene(99))),
+        );
+        audio.process(&mut [[0.; 2]; 128]);
+        assert_eq!(poll(&mut control, &mut session, &mut requests), [action]);
+        assert!(requests.is_empty());
+        let stale = control.queue_slot(target, 0, 0).unwrap();
+        requests.insert(stale, Some(StudioRequest::Local(action)));
+        audio.process(&mut [[0.; 2]; 128]);
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SetVolume { track, value: 0.25 }],
+            )
+            .unwrap();
+        assert!(poll(&mut control, &mut session, &mut requests).is_empty());
+        assert!(requests.is_empty());
+        assert!(error.is_some());
+    }
 
     #[test]
     fn session_commands_require_playback_and_read_the_confirmed_slot() {

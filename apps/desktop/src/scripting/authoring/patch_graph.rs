@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Patch document and port conventions adapted from Nota DAW Team and contributors (2026).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::mem;
 use std::sync::LazyLock;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Shape, Stroke, Ui, vec2};
@@ -12,6 +13,8 @@ use ndms_scripts::{
 use serde_json::{Value, json};
 
 use crate::theme;
+
+const HISTORY_LIMIT: usize = 32;
 
 static BLOCK_KINDS: LazyLock<Vec<String>> = LazyLock::new(|| {
     let mut kinds: Vec<_> = tool_patch_block_kinds().collect();
@@ -35,6 +38,14 @@ pub(super) struct Editor {
     field: Option<(&'static str, String)>,
     error: Option<&'static str>,
     preview: Option<Result<String, String>>,
+    undo: VecDeque<Snapshot>,
+    redo: Vec<Snapshot>,
+    focus_area: Option<egui::Id>,
+}
+
+struct Snapshot {
+    source: String,
+    edited: bool,
 }
 
 struct Graph(Value);
@@ -171,18 +182,22 @@ impl Graph {
         Ok(())
     }
 
-    fn set_field(&mut self, id: &str, field: &str, value: Option<Value>) {
+    fn set_field(&mut self, id: &str, field: &str, value: Option<Value>) -> bool {
         let block = self.0["blocks"]
             .as_array_mut()
             .expect("checked blocks")
             .iter_mut()
             .find(|block| block["id"].as_str() == Some(id))
             .expect("selected block");
+        if block["params"].get(field) == value.as_ref() {
+            return false;
+        }
         if let Some(value) = value {
             block["params"][field] = value;
         } else if let Some(params) = block["params"].as_object_mut() {
             params.remove(field);
         }
+        true
     }
 }
 
@@ -197,6 +212,12 @@ fn endpoints(wire: &Value) -> Option<(Endpoint<'_>, Endpoint<'_>)> {
 
 impl Editor {
     pub(super) fn source_changed(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.reset_transient();
+    }
+
+    fn reset_transient(&mut self) {
         self.selected = None;
         self.output = None;
         self.field = None;
@@ -204,7 +225,118 @@ impl Editor {
         self.preview = None;
     }
 
+    fn step(&mut self, source: &mut String, redo: bool) {
+        let snapshot = if redo {
+            self.redo.pop()
+        } else {
+            self.undo.pop_back()
+        };
+        if let Some(snapshot) = snapshot {
+            let current = Snapshot {
+                source: mem::replace(source, snapshot.source),
+                edited: mem::replace(&mut self.edited, snapshot.edited),
+            };
+            if redo {
+                self.undo.push_back(current);
+            } else {
+                self.redo.push(current);
+            }
+            self.reset_transient();
+        }
+    }
+
+    pub(super) fn history_shortcuts(&mut self, ctx: &egui::Context, source: &mut String) {
+        let Some(area) = self.focus_area.and_then(|id| ctx.read_response(id)) else {
+            return;
+        };
+        let Some(focused) = ctx
+            .memory(|memory| memory.focused())
+            .and_then(|id| ctx.read_response(id))
+        else {
+            return;
+        };
+        if focused.layer_id != area.layer_id
+            || !focused.interact_rect.is_positive()
+            || !area.interact_rect.contains_rect(focused.interact_rect)
+        {
+            return;
+        }
+        let handled = ctx.input_mut(|input| {
+            if !input.focused {
+                return false;
+            }
+            let before = input.events.len();
+            input.events.retain(|event| match event {
+                egui::Event::Key {
+                    key,
+                    modifiers,
+                    pressed: true,
+                    ..
+                } if (modifiers.command || modifiers.ctrl) && !modifiers.alt => {
+                    match key {
+                        egui::Key::Z => self.step(source, modifiers.shift),
+                        egui::Key::Y => self.step(source, true),
+                        _ => return true,
+                    }
+                    false
+                }
+                _ => true,
+            });
+            before != input.events.len()
+        });
+        if handled {
+            area.request_focus();
+        }
+    }
+
     pub(super) fn show(&mut self, ui: &mut Ui, source: &mut String, name: &str) {
+        let area = ui
+            .scope_builder(
+                egui::UiBuilder::new().sense(egui::Sense::focusable_noninteractive()),
+                |ui| self.show_graph(ui, source, name),
+            )
+            .response;
+        self.focus_area = Some(area.id);
+        if let Some(pos) = ui.input(|input| {
+            input
+                .pointer
+                .primary_clicked()
+                .then(|| input.pointer.interact_pos())
+                .flatten()
+        }) && area.interact_rect.contains(pos)
+            && ui.ctx().layer_id_at(pos) == Some(area.layer_id)
+            && ui.memory(|memory| memory.focused()).is_none()
+        {
+            area.request_focus();
+        }
+    }
+
+    fn show_graph(&mut self, ui: &mut Ui, source: &mut String, name: &str) {
+        ui.horizontal(|ui| {
+            for (redo, label, enabled, modifiers) in [
+                (
+                    false,
+                    "Undo patch edit",
+                    !self.undo.is_empty(),
+                    egui::Modifiers::COMMAND,
+                ),
+                (
+                    true,
+                    "Redo patch edit",
+                    !self.redo.is_empty(),
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                ),
+            ] {
+                let shortcut = egui::KeyboardShortcut::new(modifiers, egui::Key::Z);
+                if ui
+                    .add_enabled(enabled, egui::Button::new(label))
+                    .on_hover_text(ui.ctx().format_shortcut(&shortcut))
+                    .clicked()
+                {
+                    self.step(source, redo);
+                }
+            }
+        });
         let mut graph = match Graph::parse(source, name) {
             Ok(graph) => graph,
             Err(error) => {
@@ -281,8 +413,14 @@ impl Editor {
         if changed {
             let next = serde_json::to_string_pretty(&graph.0).expect("patch JSON");
             if Fingerprint::of(&next).is_ok() {
-                *source = next;
-                self.edited = true;
+                if self.undo.len() == HISTORY_LIMIT {
+                    self.undo.pop_front();
+                }
+                self.undo.push_back(Snapshot {
+                    source: mem::replace(source, next),
+                    edited: mem::replace(&mut self.edited, true),
+                });
+                self.redo.clear();
                 self.error = None;
                 self.preview = None;
             } else {
@@ -470,9 +608,9 @@ impl Editor {
             });
         }
         if let Some((field, value)) = update {
-            graph.set_field(id, field, value);
             self.field = None;
-            return true;
+            self.error = None;
+            return graph.set_field(id, field, value);
         }
         false
     }

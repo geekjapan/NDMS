@@ -333,6 +333,17 @@ fn optional_text(ui: &mut Ui, label: &str, value: &mut Option<String>) {
 }
 
 impl ScriptPanel {
+    pub(crate) fn patch_graph_history_shortcuts(&mut self, ctx: &egui::Context) {
+        if let Some(draft) = &mut self.draft
+            && draft.asset.kind == ScriptAssetKind::ToolPatch
+            && !draft.patch_graph.raw
+        {
+            draft
+                .patch_graph
+                .history_shortcuts(ctx, &mut draft.asset.source);
+        }
+    }
+
     pub(crate) fn stage_mcp_javascript(
         &mut self,
         session: &ProjectSession,

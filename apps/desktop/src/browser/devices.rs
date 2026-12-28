@@ -12,8 +12,9 @@ use ndms_session::{Command, DeviceKind, ProjectSession, TrackId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{BrowserTarget, factory_presets, library::normalize, tags};
+use super::{BrowserTarget, audition::DevicePreview, factory_presets, library::normalize, tags};
 use crate::devices_editor::{available_devices, device_name, pristine_instrument, stage_values};
+use crate::settings::plugin_visibility::{Format, Visibility, duplicate_key, known_vendor};
 use crate::theme;
 use crate::workspace_ui::project_focus;
 
@@ -106,25 +107,6 @@ struct Page {
     plugins: PluginView,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Format {
-    Vst3,
-    Vst2,
-    AudioUnit,
-}
-
-impl Format {
-    const DEFAULT_PRIORITY: [Self; 3] = [Self::Vst3, Self::Vst2, Self::AudioUnit];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Vst3 => "VST3",
-            Self::Vst2 => "VST2",
-            Self::AudioUnit => "AU",
-        }
-    }
-}
-
 struct PluginView {
     format: Option<Format>,
     vendor: Option<String>,
@@ -146,13 +128,15 @@ impl Default for PluginView {
 }
 
 impl PluginView {
-    fn filters(&mut self, ui: &mut Ui, rows: &[Row]) {
-        let formats: BTreeSet<_> = rows.iter().filter_map(Row::format).collect();
-        let vendors: BTreeMap<_, _> = rows
-            .iter()
-            .filter_map(Row::vendor_label)
-            .map(|label| (normalize(label), label))
-            .collect();
+    fn filters(&mut self, ui: &mut Ui, rows: &[Row], visibility: &Visibility) {
+        let mut formats = BTreeSet::new();
+        let mut vendors = BTreeMap::new();
+        for row in rows.iter().filter(|row| row.enabled(visibility)) {
+            formats.extend(row.format());
+            if let Some(label) = row.vendor_label() {
+                vendors.insert(normalize(label), label);
+            }
+        }
         if self.format.is_some_and(|format| !formats.contains(&format)) {
             self.format = None;
         }
@@ -167,46 +151,48 @@ impl PluginView {
             return;
         }
 
-        let filters = if self.format.is_some() || self.vendor.is_some() {
-            "Plug-in filters (active)"
-        } else {
-            "Plug-in filters"
-        };
-        let menu = ui.menu_button(filters, |ui| {
-            ui.label("Format");
-            ui.selectable_value(&mut self.format, None, "All formats");
-            for format in formats {
-                ui.selectable_value(&mut self.format, Some(format), format.label());
-            }
-            ui.separator();
-            ui.label("Vendor");
-            ui.selectable_value(&mut self.vendor, None, "All vendors");
-            for (key, label) in vendors {
-                ui.selectable_value(&mut self.vendor, Some(key), label);
-            }
-        });
-        project_focus(ui, menu.response);
-        let menu = ui.menu_button("Plug-in view", |ui| {
-            ui.checkbox(&mut self.group_by_vendor, "Group plug-ins by vendor");
-            ui.checkbox(&mut self.show_alternates, "Show alternate formats");
-            ui.menu_button("Format priority", |ui| {
-                for (index, format) in self.priority.into_iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.label(format!("{}. {}", index + 1, format.label()));
-                        if ui
-                            .add_enabled(
-                                index > 0,
-                                Button::new(format!("Move {} up", format.label())),
-                            )
-                            .clicked()
-                        {
-                            self.priority.swap(index, index - 1);
-                        }
-                    });
+        ui.horizontal_wrapped(|ui| {
+            let filters = if self.format.is_some() || self.vendor.is_some() {
+                "Plug-in filters (active)"
+            } else {
+                "Plug-in filters"
+            };
+            let menu = ui.menu_button(filters, |ui| {
+                ui.label("Format");
+                ui.selectable_value(&mut self.format, None, "All formats");
+                for format in formats {
+                    ui.selectable_value(&mut self.format, Some(format), format.label());
+                }
+                ui.separator();
+                ui.label("Vendor");
+                ui.selectable_value(&mut self.vendor, None, "All vendors");
+                for (key, label) in vendors {
+                    ui.selectable_value(&mut self.vendor, Some(key), label);
                 }
             });
+            project_focus(ui, menu.response);
+            let menu = ui.menu_button("Plug-in view", |ui| {
+                ui.checkbox(&mut self.group_by_vendor, "Group plug-ins by vendor");
+                ui.checkbox(&mut self.show_alternates, "Show alternate formats");
+                ui.menu_button("Format priority", |ui| {
+                    for (index, format) in self.priority.into_iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{}. {}", index + 1, format.label()));
+                            if ui
+                                .add_enabled(
+                                    index > 0,
+                                    Button::new(format!("Move {} up", format.label())),
+                                )
+                                .clicked()
+                            {
+                                self.priority.swap(index, index - 1);
+                            }
+                        });
+                    }
+                });
+            });
+            project_focus(ui, menu.response);
         });
-        project_focus(ui, menu.response);
     }
 }
 
@@ -259,28 +245,25 @@ impl Row {
     fn format(&self) -> Option<Format> {
         match self.source {
             Source::Builtin(_) => None,
-            Source::Plugin(PluginId::Vst3(_)) => Some(Format::Vst3),
-            Source::Plugin(PluginId::Vst2(_)) => Some(Format::Vst2),
-            Source::Plugin(PluginId::AppleLowPass) => Some(Format::AudioUnit),
+            Source::Plugin(id) => Some(Format::of(id)),
         }
     }
 
-    fn known_vendor(&self) -> Option<&str> {
-        self.vendor
-            .as_deref()
-            .map(str::trim)
-            .filter(|vendor| !matches!(*vendor, "" | "?"))
+    fn enabled(&self, visibility: &Visibility) -> bool {
+        match self.source {
+            Source::Builtin(_) => true,
+            Source::Plugin(id) => visibility.enabled(id),
+        }
     }
 
     fn vendor_label(&self) -> Option<&str> {
         self.plugin()
-            .then(|| self.known_vendor().unwrap_or("Unknown vendor"))
+            .then(|| known_vendor(self.vendor.as_deref()).unwrap_or("Unknown vendor"))
     }
 
     fn duplicate_key(&self) -> Option<(String, String)> {
-        let name = self.name.trim();
-        (!name.is_empty() && self.plugin()).then_some(())?;
-        Some((name.to_uppercase(), self.known_vendor()?.to_uppercase()))
+        self.plugin().then_some(())?;
+        duplicate_key(&self.name, self.vendor.as_deref())
     }
 
     fn factory(&self, stage: DeviceKind) -> Option<&'static factory_presets::DevicePresets> {
@@ -404,6 +387,7 @@ fn visible_rows(
     page: &Page,
     options: &Preferences,
     terms: &[&str],
+    visibility: &Visibility,
 ) {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     if !page.plugins.show_alternates {
@@ -419,7 +403,7 @@ fn visible_rows(
         });
     }
 
-    rows.retain(|row| row.matches(stage, page, options, terms));
+    rows.retain(|row| row.enabled(visibility) && row.matches(stage, page, options, terms));
     if !groups.is_empty() {
         rows.sort_by_key(|row| {
             page.plugins
@@ -570,7 +554,8 @@ impl State {
         stage: DeviceKind,
         target: &BrowserTarget<'_>,
         options: &mut Preferences,
-    ) -> (bool, Vec<Command>) {
+    ) -> (bool, Vec<Command>, Option<DevicePreview>) {
+        let mut preview = None;
         let release = ui.input(|input| {
             input.events.iter().rev().find_map(|event| match event {
                 egui::Event::PointerButton {
@@ -591,6 +576,9 @@ impl State {
         let mut changed = false;
         let mut commands = Vec::new();
         let mut rows = catalog(stage, target.plugins);
+        if ui.available_height() < 360.0 {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
+        }
         let title_label = ui.label(theme::strong(title, 15.0));
         ui.spacing_mut().interact_size.y = 20.0;
         let count_rect = ui
@@ -625,7 +613,7 @@ impl State {
             })
             .inner;
         if stage != DeviceKind::Midi {
-            ui.horizontal_wrapped(|ui| page.plugins.filters(ui, &rows));
+            page.plugins.filters(ui, &rows, target.plugin_visibility);
         }
         if options.category_chips {
             let has_other = rows.iter().any(|row| row.category == OTHER);
@@ -652,7 +640,14 @@ impl State {
 
         let query = normalize(&page.query);
         let terms: Vec<_> = query.split_whitespace().collect();
-        visible_rows(&mut rows, stage, page, options, &terms);
+        visible_rows(
+            &mut rows,
+            stage,
+            page,
+            options,
+            &terms,
+            target.plugin_visibility,
+        );
 
         let status_rect = ui
             .allocate_space(egui::vec2(
@@ -747,7 +742,27 @@ impl State {
                             &terms[..]
                         };
                         let mut show_device = |ui: &mut Ui| {
-                            let response = device_row(ui, stage, row, options);
+                            let demo = match row.source {
+                                Source::Builtin(kind) if DevicePreview::supports(stage, kind) => {
+                                    Some(kind)
+                                }
+                                _ => None,
+                            };
+                            let response = if let Some(kind) = demo {
+                                ui.horizontal(|ui| {
+                                    let width = ui.available_width()
+                                        - DevicePreview::BUTTON_WIDTH
+                                        - ui.spacing().item_spacing.x;
+                                    let response = device_row(ui, stage, row, options, width);
+                                    if DevicePreview::button(ui, &row.name, !target.blocked, None) {
+                                        preview = DevicePreview::builtin(&row.name, stage, kind);
+                                    }
+                                    response
+                                })
+                                .inner
+                            } else {
+                                device_row(ui, stage, row, options, ui.available_width())
+                            };
                             let activation = if stage != DeviceKind::Instrument {
                                 response.clicked().then_some(false)
                             } else if response.clicked_by(egui::PointerButton::Primary)
@@ -783,7 +798,9 @@ impl State {
                             } else {
                                 None
                             };
-                            if let Some(alt) = activation {
+                            if let Some(alt) =
+                                activation.filter(|_| row.enabled(target.plugin_visibility))
+                            {
                                 self.notice = None;
                                 self.instrument_click = None;
                                 if stage == DeviceKind::Instrument
@@ -814,8 +831,13 @@ impl State {
                         };
                         if let Some(presets) = row.factory(stage) {
                             if presets.device_row(ui, &row.name, !terms.is_empty(), show_device) {
-                                preset_rows +=
-                                    presets.show(ui, device_terms, destination.is_ok(), |preset| {
+                                preset_rows += presets.show(
+                                    ui,
+                                    device_terms,
+                                    destination.is_ok(),
+                                    !target.blocked,
+                                    &mut preview,
+                                    |preset| {
                                         if let Ok(destination) = &destination {
                                             match destination.preset_commands(
                                                 target.session,
@@ -829,7 +851,8 @@ impl State {
                                                 Err(error) => self.notice = Some(error),
                                             }
                                         }
-                                    });
+                                    },
+                                );
                             }
                         } else {
                             show_device(ui);
@@ -901,7 +924,7 @@ impl State {
             }
             changed = true;
         }
-        (changed, commands)
+        (changed, commands, preview)
     }
 
     pub(super) fn clear_notice(&mut self) {
@@ -947,17 +970,23 @@ fn search_field(ui: &mut Ui, title: &str, label: egui::Id, query: &mut String) -
     count
 }
 
-fn device_row(ui: &mut Ui, stage: DeviceKind, row: &Row, options: &Preferences) -> egui::Response {
+fn device_row(
+    ui: &mut Ui,
+    stage: DeviceKind,
+    row: &Row,
+    options: &Preferences,
+    width: f32,
+) -> egui::Response {
     let name = if options.favorites.contains(&row.key) {
         format!("★ {}", row.name)
     } else {
         row.name.clone()
     };
-    let detail = row.known_vendor().map_or_else(
+    let detail = known_vendor(row.vendor.as_deref()).map_or_else(
         || row.detail.to_owned(),
         |vendor| format!("{} · {vendor}", row.detail),
     );
-    let width = ui.available_width();
+    let width = width.max(0.0);
     let mut button = Button::new(RichText::new(&name).size(13.0)).truncate();
     let assigned = options.tags.assigned_tags(&row.key);
     let font = theme::readable(11.0);
@@ -1088,7 +1117,14 @@ mod tests {
         let options = Preferences::default();
         let results = |page: &Page, terms: &[&str]| {
             let mut rows = catalog(DeviceKind::Audio, &descriptors);
-            visible_rows(&mut rows, DeviceKind::Audio, page, &options, terms);
+            visible_rows(
+                &mut rows,
+                DeviceKind::Audio,
+                page,
+                &options,
+                terms,
+                &Visibility::default(),
+            );
             rows
         };
         let ids = |page: &Page, terms: &[&str]| {

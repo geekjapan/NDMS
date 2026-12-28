@@ -419,8 +419,23 @@ impl ProjectSession {
     }
 
     pub fn device_id(&self, track: TrackId, kind: DeviceKind, index: usize) -> Option<DeviceId> {
-        let track = self.track_index(track)?;
-        self.current.ids.0[track].devices(kind).get(index).copied()
+        self.device_id_at_track_index(self.track_index(track)?, kind, index)
+    }
+
+    /// Look up a device on an already resolved track row.
+    pub fn device_id_at_track_index(
+        &self,
+        track_index: usize,
+        kind: DeviceKind,
+        index: usize,
+    ) -> Option<DeviceId> {
+        self.current
+            .ids
+            .0
+            .get(track_index)?
+            .devices(kind)
+            .get(index)
+            .copied()
     }
 
     pub fn rhythm_voice_fx(

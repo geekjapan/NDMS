@@ -21,6 +21,24 @@ const PATCH: &str = r#"{
   "futureData": {"preserve":true}
 }"#;
 
+fn mouse_click_events(node: &egui::accesskit::Node) -> ([egui::Event; 2], [egui::Event; 1]) {
+    let rect = node.bounds().unwrap();
+    let pos = egui::pos2(
+        ((rect.x0 + rect.x1) / 2.0) as f32,
+        ((rect.y0 + rect.y1) / 2.0) as f32,
+    );
+    let button = |pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    (
+        [egui::Event::PointerMoved(pos), button(true)],
+        [button(false)],
+    )
+}
+
 struct Headless {
     ctx: Context,
     panel: ScriptPanel,
@@ -42,7 +60,7 @@ impl Headless {
         app
     }
 
-    fn frame(&mut self, click: Option<NodeId>) -> egui::FullOutput {
+    fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
         let session = &mut self.session;
         let mut action = None;
         let frame = self.ctx.run(
@@ -51,21 +69,14 @@ impl Headless {
                     egui::Pos2::ZERO,
                     egui::vec2(1000.0, 1250.0),
                 )),
-                events: click
-                    .map(|target| {
-                        egui::Event::AccessKitActionRequest(ActionRequest {
-                            action: Action::Click,
-                            target,
-                            data: None,
-                        })
-                    })
-                    .into_iter()
-                    .collect(),
+                events,
                 ..Default::default()
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    action = self.panel.show(ui, session, false, None, &self.analysis);
+                    action = self
+                        .panel
+                        .show(ui, session, false, None, &self.analysis, None);
                 });
             },
         );
@@ -76,21 +87,34 @@ impl Headless {
         frame
     }
 
-    fn click(&mut self, label: &str) {
-        let frame = self.frame(None);
-        let node = frame
+    fn control(&mut self, label: &str) -> (NodeId, egui::accesskit::Node) {
+        self.frame(Vec::new())
             .platform_output
             .accesskit_update
             .unwrap()
             .nodes
             .into_iter()
             .find(|(_, node)| node.label() == Some(label))
-            .unwrap_or_else(|| panic!("missing control {label:?}"));
-        self.frame(Some(node.0));
+            .unwrap_or_else(|| panic!("missing control {label:?}"))
+    }
+
+    fn click(&mut self, label: &str) {
+        let target = self.control(label).0;
+        self.frame(vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Click,
+            target,
+            data: None,
+        })]);
+    }
+
+    fn mouse_click(&mut self, label: &str) {
+        let (down, up) = mouse_click_events(&self.control(label).1);
+        self.frame(down.to_vec());
+        self.frame(up.to_vec());
     }
 
     fn sees(&mut self, text: &str) -> bool {
-        self.frame(None).shapes.iter().any(|shape| {
+        self.frame(Vec::new()).shapes.iter().any(|shape| {
             matches!(&shape.shape, Shape::Text(label) if label.galley.text().contains(text))
         })
     }
@@ -184,4 +208,255 @@ fn opened_patch_proposal_cannot_remove_or_save_after_session_changes() {
     assert!(panel.author(Intent::SaveDraft, &mut session).is_err());
     assert_eq!(review_session_script(&session, 0).unwrap().source(), PATCH);
     assert_eq!(entries(session.document())[0]["description"], "Other edit");
+}
+
+#[test]
+fn graph_history_restores_wires_and_blocks_without_saving_or_crossing_drafts() {
+    let mut app = Headless::new();
+    let before = app.session.stamp();
+    app.panel
+        .stage_mcp_patch(&app.session, None, PATCH, "Create patch")
+        .unwrap();
+    app.click("Review tool patch");
+    app.click("start\nevent.run");
+    app.click("Output fired");
+    app.click("tempo\nop.set_tempo");
+    app.click("Input run");
+    app.click("number\nvalue.number");
+    app.click("Output out");
+    app.click("tempo\nop.set_tempo");
+    app.click("Input bpm");
+    app.click("Show as script");
+    assert!(app.sees("nota.set_tempo({\"bpm\":112})"));
+
+    app.mouse_click("Undo patch edit");
+    assert!(!app.sees("nota.set_tempo({\"bpm\":112})"));
+    app.click("Show as script");
+    assert!(app.sees("missing operation input"));
+    app.click("number\nvalue.number");
+    app.click("Set value");
+    app.click("Apply value");
+    assert!(!app.control("Redo patch edit").1.is_disabled());
+    app.click("start\nevent.run");
+    app.click("Output fired");
+    app.click("tempo\nop.set_tempo");
+    app.click("Input bpm");
+    assert!(app.sees("Connect an event output to an event input"));
+    app.mouse_click("Redo patch edit");
+    assert!(!app.sees("missing operation input"));
+    assert!(!app.sees("Connect start.fired"));
+    app.click("Show as script");
+    assert!(app.sees("nota.set_tempo({\"bpm\":112})"));
+
+    app.click("tempo\nop.set_tempo");
+    app.click("Remove block");
+    assert!(!app.sees("op.set_tempo"));
+    app.click("Undo patch edit");
+    app.click("Show as script");
+    assert!(app.sees("nota.set_tempo({\"bpm\":112})"));
+    app.click("Redo patch edit");
+    assert!(!app.sees("op.set_tempo"));
+    app.click("Undo patch edit");
+    assert_eq!(app.session.stamp(), before);
+
+    app.click("Cancel");
+    let replacement = PATCH.replace("Original", "Replacement");
+    app.panel
+        .stage_mcp_patch(&app.session, None, &replacement, "Replace discarded draft")
+        .unwrap();
+    app.click("Review tool patch");
+    assert!(app.control("Undo patch edit").1.is_disabled());
+    assert!(app.control("Redo patch edit").1.is_disabled());
+    assert_eq!(app.session.stamp(), before);
+    app.click("Save to project");
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        replacement
+    );
+}
+
+#[test]
+fn graph_history_keeps_only_the_latest_32_edits_and_discards_redo_on_a_new_edit() {
+    let mut app = Headless::new();
+    let patch = r#"{"format":"nota.patch","formatVersion":1,"kind":"tool","meta":{"name":"History"},"blocks":[{"id":"start","type":"event.transportStart"}],"wires":[]}"#;
+    app.panel
+        .stage_mcp_patch(&app.session, None, patch, "Create patch")
+        .unwrap();
+    app.click("Review tool patch");
+    for _ in 0..16 {
+        app.click("Add block");
+        app.click("Remove block");
+    }
+    app.click("Add block");
+    for _ in 0..32 {
+        app.click("Undo patch edit");
+    }
+    app.control("block1\nevent.run");
+    assert!(app.control("Undo patch edit").1.is_disabled());
+    assert!(!app.control("Redo patch edit").1.is_disabled());
+
+    app.click("Add block");
+    assert!(app.sees("A patch can have only one On run block"));
+    assert!(!app.control("Redo patch edit").1.is_disabled());
+    app.click("block1\nevent.run");
+    app.click("Remove block");
+    assert!(app.control("Redo patch edit").1.is_disabled());
+    app.click("Undo patch edit");
+    app.control("block1\nevent.run");
+}
+
+#[test]
+fn desktop_routes_patch_shortcuts_by_focus() {
+    use crate::{Desktop, Workspace};
+    use egui::{Event, Key, Modifiers};
+
+    fn frame(
+        ctx: &Context,
+        desktop: &mut Desktop,
+        events: impl IntoIterator<Item = Event>,
+    ) -> egui::FullOutput {
+        let events: Vec<_> = events.into_iter().collect();
+        let mut deferred = Vec::new();
+        let mut actions = Vec::new();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 1100.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                desktop.shortcuts(ctx, &mut deferred);
+                desktop.draw(ctx, &mut actions);
+            },
+        );
+        actions.extend(deferred);
+        for action in actions {
+            desktop.dispatch(action, ctx);
+        }
+        output
+    }
+
+    fn control(
+        ctx: &Context,
+        desktop: &mut Desktop,
+        label: &str,
+    ) -> (NodeId, egui::accesskit::Node) {
+        frame(ctx, desktop, None)
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find(|(_, node)| node.label().or(node.value()) == Some(label))
+            .unwrap_or_else(|| panic!("missing control {label:?}"))
+    }
+
+    fn mouse_click(ctx: &Context, desktop: &mut Desktop, label: &str) {
+        let (down, up) = mouse_click_events(&control(ctx, desktop, label).1);
+        frame(ctx, desktop, down);
+        frame(ctx, desktop, up);
+    }
+
+    fn press(ctx: &Context, desktop: &mut Desktop, label: &str, action: Action) {
+        let target = control(ctx, desktop, label).0;
+        frame(
+            ctx,
+            desktop,
+            Some(Event::AccessKitActionRequest(ActionRequest {
+                action,
+                target,
+                data: None,
+            })),
+        );
+    }
+
+    fn shortcut(ctx: &Context, desktop: &mut Desktop, key: Key, modifiers: Modifiers) {
+        frame(
+            ctx,
+            desktop,
+            Some(Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }),
+        );
+    }
+
+    let ctx = Context::default();
+    theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    ctx.style_mut(|style| style.animation_time = 0.0);
+    let mut desktop = Desktop::empty(None, Vec::new());
+    desktop.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
+    desktop.scripts_visible = true;
+    let session = &mut desktop.workspace.as_mut().unwrap().session;
+    let mut draft = Draft::new();
+    draft.asset.kind = ScriptAssetKind::ToolPatch;
+    draft.asset.name = "Original".into();
+    draft.asset.source = PATCH.into();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::PutScript { asset: draft.asset }],
+        )
+        .unwrap();
+    let before = session.stamp();
+
+    press(&ctx, &mut desktop, "Edit", Action::Click);
+    press(&ctx, &mut desktop, "tempo\nop.set_tempo", Action::Click);
+    mouse_click(&ctx, &mut desktop, "Remove block");
+    shortcut(&ctx, &mut desktop, Key::Z, Modifiers::COMMAND);
+    assert_eq!(desktop.workspace.as_ref().unwrap().session.stamp(), before);
+    press(&ctx, &mut desktop, "tempo\nop.set_tempo", Action::Click);
+    shortcut(
+        &ctx,
+        &mut desktop,
+        Key::Z,
+        Modifiers::COMMAND | Modifiers::SHIFT,
+    );
+    assert_eq!(desktop.workspace.as_ref().unwrap().session.stamp(), before);
+    let graph = frame(&ctx, &mut desktop, None)
+        .platform_output
+        .accesskit_update
+        .unwrap();
+    assert!(
+        !graph
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("tempo\nop.set_tempo"))
+    );
+
+    shortcut(&ctx, &mut desktop, Key::Z, Modifiers::CTRL);
+    press(&ctx, &mut desktop, "tempo\nop.set_tempo", Action::Click);
+    shortcut(&ctx, &mut desktop, Key::Y, Modifiers::CTRL);
+    assert_eq!(desktop.workspace.as_ref().unwrap().session.stamp(), before);
+
+    press(&ctx, &mut desktop, "Original", Action::Focus);
+    frame(&ctx, &mut desktop, Some(Event::Text(" edited".into())));
+    let field = |desktop: &mut Desktop| {
+        frame(&ctx, desktop, None)
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find_map(|(_, node)| {
+                (node.role() == egui::accesskit::Role::TextInput)
+                    .then(|| node.value().unwrap_or_default().to_owned())
+            })
+            .expect("patch name editor")
+    };
+    assert!(field(&mut desktop).contains(" edited"));
+    shortcut(&ctx, &mut desktop, Key::Z, Modifiers::COMMAND);
+    assert_eq!(field(&mut desktop), "Original");
+    assert_eq!(desktop.workspace.as_ref().unwrap().session.stamp(), before);
+
+    mouse_click(&ctx, &mut desktop, "Cancel");
+    shortcut(&ctx, &mut desktop, Key::Z, Modifiers::COMMAND);
+    assert!(entries(desktop.workspace.as_ref().unwrap().session.document()).is_empty());
 }

@@ -29,8 +29,13 @@ pub(crate) enum RunMode {
     CheckSyntax,
     Run,
     Inspect,
-    Published { expected: ToolDeclaration },
-    Event { event: String },
+    Published {
+        expected: ToolDeclaration,
+    },
+    Event {
+        event: String,
+        target: Option<(usize, ListenerSpec)>,
+    },
 }
 
 pub(crate) const WORKER_TIMEOUT: Duration = Duration::from_secs(2);
@@ -1618,6 +1623,7 @@ pub(crate) fn operation_fields(operation: &str) -> Option<&'static [&'static str
         .chain(DESTROY_OPERATIONS)
         .chain(READ_OPERATIONS)
         .chain(crate::theme::READ_OPERATIONS)
+        .chain(crate::source_reads::READ_OPERATIONS)
         .find(|(name, _)| *name == operation)
         .map(|(_, fields)| *fields)
 }

@@ -32,6 +32,7 @@ fn factory_preset_folders_follow_the_device_and_reveal_search_hits() {
                         session: &session,
                         selected_track: Some(track),
                         plugins: &[],
+                        plugin_visibility: &Default::default(),
                         master_selected: false,
                         blocked: false,
                     },

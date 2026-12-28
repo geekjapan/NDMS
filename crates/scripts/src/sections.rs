@@ -23,6 +23,41 @@ struct StoredSection {
     name: Option<String>,
 }
 
+impl StoredSection {
+    fn display_name(&self, index: usize) -> (String, bool) {
+        match self.name.as_deref().filter(|name| !name.trim().is_empty()) {
+            Some(name) => (name.to_owned(), false),
+            None => (format!("Section {}", index + 1), true),
+        }
+    }
+}
+
+pub fn listener_sections(document: &ProjectDocument) -> Result<Vec<Section>, &'static str> {
+    let mut sections = Sections::capture(&document.manifest()["sections"])
+        .0
+        .ok_or(SNAPSHOT_LIMIT)?;
+    sections.retain(|row| row.length.is_some_and(|length| length > 0.0));
+    sections.sort_by(|a, b| {
+        a.start
+            .unwrap_or(0.0)
+            .max(0.0)
+            .total_cmp(&b.start.unwrap_or(0.0).max(0.0))
+    });
+    Ok(sections
+        .into_iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let (name, automatic) = row.display_name(index);
+            Section {
+                start_beat: row.start.unwrap_or(0.0).max(0.0),
+                length_beats: row.length.unwrap_or(0.0),
+                name,
+                automatic,
+            }
+        })
+        .collect())
+}
+
 impl Default for Sections {
     fn default() -> Self {
         Self(Some(Vec::new()))
@@ -64,12 +99,9 @@ impl Sections {
             rows.into_iter()
                 .enumerate()
                 .map(|(index, row)| {
-                    let custom = row.name.as_deref().filter(|name| !name.trim().is_empty());
-                    let name = custom
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| format!("Section {}", index + 1));
+                    let (name, automatic) = row.display_name(index);
                     json!({"startBeat": row.start, "lengthBeats": row.length,
-                        "name": name, "automatic": custom.is_none()})
+                        "name": name, "automatic": automatic})
                 })
                 .collect(),
         ))

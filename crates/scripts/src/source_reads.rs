@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Wire shapes adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
+
+use ndms_session::{DeviceId, Stamp};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+#[cfg(feature = "worker")]
+use serde_json::json;
+
+use crate::{Fingerprint, ScriptError, ScriptRun, wire::RunMode};
+
+pub(crate) const MAX_BYTES: usize = crate::wire::MAX_RESPONSE;
+pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
+    ("list_user_tools", &[]),
+    ("read_user_tool", &["id"]),
+    ("read_custom_device", &["trackId", "deviceIndex"]),
+];
+
+pub(crate) type PublicationCheck = Box<dyn Fn() -> bool + Send>;
+
+pub(crate) fn check(publication: Option<&(dyn Fn() -> bool + Send)>) -> Result<(), ScriptError> {
+    if publication.is_some_and(|is_current| !is_current()) {
+        return Err(ScriptError::Input("reviewed sources are no longer shared"));
+    }
+    Ok(())
+}
+
+/// The single owner-selected tool. Source and declaration must come from the reviewed version.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedUserToolSource {
+    pub id: String,
+    pub name: String,
+    pub slug: String,
+    pub patch: bool,
+    pub has_draft: bool,
+    pub read_only: bool,
+    pub source: String,
+    pub declaration_json: String,
+}
+
+impl SharedUserToolSource {
+    fn valid(&self) -> bool {
+        self.id.len() == 36
+            && uuid::Uuid::parse_str(&self.id).is_ok()
+            && (1..=256).contains(&self.name.len())
+            && (1..=64).contains(&self.slug.len())
+            && self
+                .slug
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            && Fingerprint::of(&self.source).is_ok()
+            && self.declaration_json.len() <= 32 * 1024
+            && serde_json::from_str::<Value>(&self.declaration_json).is_ok_and(|v| v.is_object())
+    }
+}
+
+/// A Custom audio effect's owner-shared view. Unreviewed source must remain absent.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedCustomDeviceSource {
+    pub device: DeviceId,
+    pub source: Option<String>,
+    pub state: SharedCustomDeviceState,
+    pub params: Vec<String>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub enum SharedCustomDeviceState {
+    #[serde(rename = "running")]
+    Running,
+    #[serde(rename = "no program")]
+    NoProgram,
+    #[serde(rename = "untrusted")]
+    Untrusted,
+    #[serde(rename = "stopped by a fault")]
+    Faulted,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SourceSnapshot {
+    tool: Option<SharedUserToolSource>,
+    devices: Vec<SharedCustomDeviceSource>,
+}
+
+impl SourceSnapshot {
+    fn valid(&self) -> bool {
+        self.tool.as_ref().is_none_or(SharedUserToolSource::valid)
+            && self.devices.len() <= 8
+            && self.devices.iter().enumerate().all(|(index, effect)| {
+                self.devices[..index]
+                    .iter()
+                    .all(|other| other.device != effect.device)
+                    && effect.source.as_ref().is_none_or(|source| {
+                        !matches!(effect.state, SharedCustomDeviceState::Untrusted)
+                            && source.len() <= 64 * 1024
+                            && !source.contains('\0')
+                    })
+                    && effect.params.len() <= 64
+                    && effect.params.iter().all(|param| param.len() <= 256)
+            })
+    }
+}
+
+impl ScriptRun {
+    /// Attach reviewed, already available source to an approved local run at the captured revision.
+    pub fn with_shared_sources(
+        mut self,
+        stamp: Stamp,
+        tool: Option<SharedUserToolSource>,
+        devices: Vec<SharedCustomDeviceSource>,
+        is_current: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Self, ScriptError> {
+        if self.stamp != stamp || !matches!(self.request.mode, RunMode::Run) {
+            return Err(ScriptError::Input(
+                "reviewed sources are unavailable for this script run",
+            ));
+        }
+        check(Some(&is_current))?;
+        let view = SourceSnapshot { tool, devices };
+        if !view.valid() {
+            return Err(ScriptError::Input("invalid reviewed source snapshot"));
+        }
+        let available = self
+            .request
+            .project
+            .tracks
+            .iter()
+            .flat_map(|track| track.audio_devices.0.iter().flatten());
+        if view.devices.iter().any(|entry| {
+            !available
+                .clone()
+                .any(|device| custom_audio(device) && device.id == Some(entry.device))
+        }) {
+            return Err(ScriptError::Input(
+                "reviewed source is not for a current Custom audio effect",
+            ));
+        }
+        let snapshot = serde_json::to_string(&view)?;
+        if snapshot.len() > MAX_BYTES {
+            return Err(ScriptError::Input(
+                "reviewed sources exceed the script snapshot limit",
+            ));
+        }
+        self.request.project.shared_sources = Some(snapshot);
+        self.source_publication = Some(Box::new(is_current));
+        Ok(self)
+    }
+}
+
+fn custom_audio(device: &crate::project_view::Device) -> bool {
+    !device.hosted && device.kind == 28
+}
+
+#[cfg(feature = "worker")]
+impl SourceSnapshot {
+    pub(crate) fn decode(snapshot: &str) -> Result<Self, &'static str> {
+        let view: Self =
+            serde_json::from_str(snapshot).map_err(|_| "invalid reviewed source snapshot")?;
+        view.valid()
+            .then_some(view)
+            .ok_or("invalid reviewed source snapshot")
+    }
+
+    pub(crate) fn provides(&self, operation: &str) -> bool {
+        match operation {
+            "list_user_tools" | "read_user_tool" => self.tool.is_some(),
+            "read_custom_device" => !self.devices.is_empty(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn query(
+        &self,
+        operation: &str,
+        args: Value,
+        project: &crate::project_view::ProjectView,
+    ) -> Result<Value, &'static str> {
+        if !args.is_object() {
+            return Err("expected reviewed source query arguments");
+        }
+        match operation {
+            "list_user_tools" | "read_user_tool" => {
+                let tool = self.tool.as_ref().ok_or("No approved user tool source")?;
+                if operation == "list_user_tools" {
+                    if !args.as_object().is_some_and(|fields| fields.is_empty()) {
+                        return Err("expected empty user tool list arguments");
+                    }
+                    return Ok(json!([{
+                        "id": tool.id, "name": tool.name, "slug": tool.slug,
+                        "kind": if tool.patch { "toolPatch" } else { "script" },
+                        "can": if tool.read_only { "read" } else { "change" },
+                        "enabled": true, "trust": "allowed", "hasDraft": tool.has_draft,
+                    }]));
+                }
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct ToolQuery {
+                    id: Option<String>,
+                }
+                let ToolQuery { id } =
+                    serde_json::from_value(args).map_err(|_| "expected optional id")?;
+                if id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .is_some_and(|id| !id.eq_ignore_ascii_case(&tool.id))
+                {
+                    return Err("No approved user tool source for this id");
+                }
+                Ok(json!({
+                    "id": tool.id, "name": tool.name, "source": tool.source,
+                    "draftSource": null, "draftRequest": null, "declarationJson": tool.declaration_json,
+                }))
+            }
+            "read_custom_device" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase", deny_unknown_fields)]
+                struct DeviceQuery {
+                    track_id: u32,
+                    device_index: usize,
+                }
+                let DeviceQuery {
+                    track_id,
+                    device_index,
+                } = serde_json::from_value(args).map_err(|_| "expected trackId and deviceIndex")?;
+                let device = project
+                    .tracks
+                    .iter()
+                    .find(|track| track.id == track_id)
+                    .and_then(|track| track.audio_devices.0.as_ref()?.get(device_index))
+                    .filter(|device| custom_audio(device))
+                    .ok_or("The selected insert is not a Custom audio effect")?;
+                let effect = self
+                    .devices
+                    .iter()
+                    .find(|entry| Some(entry.device) == device.id)
+                    .ok_or("No current approved source for this device")?;
+                Ok(json!({
+                    "trackId": track_id, "deviceIndex": device_index, "source": effect.source,
+                    "draft": null, "state": effect.state, "params": effect.params,
+                }))
+            }
+            _ => Err("unknown reviewed source operation"),
+        }
+    }
+}

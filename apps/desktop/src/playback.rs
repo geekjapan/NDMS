@@ -379,11 +379,16 @@ pub struct Playback {
     snapshot: Option<Snapshot>,
     graph_target: Option<GraphStamp>,
     render_extent: Option<(GraphStamp, u64)>,
-    studio_requests: HashMap<SessionRequestId, Option<ndms_mcp::HostRequest>>,
+    studio_requests: HashMap<SessionRequestId, Option<StudioRequest>>,
     scene_snapshot: Option<scene_capture::Pending>,
     device_action: Option<device_actions::Pending>,
     slots: BTreeMap<usize, SlotState>,
     slot_cursor: usize,
+}
+
+enum StudioRequest {
+    Local(StudioPlayback),
+    Mcp(Box<ndms_mcp::HostRequest>),
 }
 
 struct SlotState {
@@ -811,6 +816,15 @@ impl Playback {
             .retain(|approval| approval.owner != consent.owner);
         self.hosted_permissions.push(consent);
         Ok(())
+    }
+
+    pub(crate) fn reviewed_custom_source<'a>(
+        &'a self,
+        session: &'a ProjectSession,
+        device: ndms_session::DeviceId,
+    ) -> Option<custom_devices::ReviewedAudioSource<'a>> {
+        self.custom_permissions
+            .reviewed_audio_source(session, device)
     }
 
     pub(crate) fn apply_custom_action(
@@ -1793,6 +1807,7 @@ impl Playback {
         tempo: &TempoMap,
         end_beat: f64,
         recording: bool,
+        mut on_launch: impl FnMut(StudioPlayback),
     ) {
         if self.external_midi.graph_dirty && self.output.is_some() && self.pending.is_none() {
             self.external_midi.graph_dirty = false;
@@ -1861,7 +1876,7 @@ impl Playback {
         if let Some(action) = &self.device_action {
             action.cancel_if_stale(output.control(), session);
         }
-        if poll_studio(
+        let (start, launches) = poll_studio(
             output.control(),
             session,
             &mut self.studio_requests,
@@ -1869,7 +1884,11 @@ impl Playback {
             &mut self.scene_snapshot,
             &mut self.slots,
             &mut self.error,
-        ) {
+        );
+        for launch in launches {
+            on_launch(launch);
+        }
+        if start {
             self.external_midi.playing(true);
             self.playing = true;
         }
@@ -1943,14 +1962,7 @@ impl Playback {
             self.playing = false;
             self.peak = [0.0; 2];
         } else if self.playing && playing {
-            let session_active = snapshot.session_slots_active
-                || snapshot.active_scene.is_some()
-                || snapshot.pending_scene.is_some()
-                || self
-                    .slots
-                    .values()
-                    .any(|slot| slot.active.is_some() || slot.pending.is_some())
-                || !self.studio_requests.is_empty();
+            let session_active = self.session_transport_active(&snapshot);
             self.beat = if session_active {
                 snapshot.session_beat
             } else {
@@ -1980,6 +1992,28 @@ impl Playback {
             400
         };
         ctx.request_repaint_after(Duration::from_millis(refresh_ms));
+    }
+
+    fn session_transport_active(&self, snapshot: &Snapshot) -> bool {
+        snapshot.session_slots_active
+            || snapshot.active_scene.is_some()
+            || snapshot.pending_scene.is_some()
+            || self
+                .slots
+                .values()
+                .any(|slot| slot.active.is_some() || slot.pending.is_some())
+            || !self.studio_requests.is_empty()
+    }
+
+    pub(crate) fn listener_session_clock(&self) -> Option<&Snapshot> {
+        self.snapshot.as_ref().filter(|snapshot| {
+            self.playing
+                && snapshot.playing
+                && !snapshot.faulted
+                && !snapshot.closed
+                && !snapshot.render_faulted
+                && self.session_transport_active(snapshot)
+        })
     }
 
     pub fn studio_runtime(
@@ -2183,7 +2217,8 @@ impl Playback {
             StudioPlayback::ReturnToArrangement => control.return_to_arrangement(expected),
         }
         .map_err(|error| error.to_string())?;
-        self.studio_requests.insert(request, None);
+        self.studio_requests
+            .insert(request, Some(StudioRequest::Local(action)));
         if !current.playing && start_on_submit {
             self.external_midi.playing(true);
             control.play();
@@ -2507,12 +2542,13 @@ fn prepare_graph(
 fn poll_studio(
     control: &mut ndms_realtime::Control,
     session: &mut ProjectSession,
-    requests: &mut HashMap<SessionRequestId, Option<ndms_mcp::HostRequest>>,
+    requests: &mut HashMap<SessionRequestId, Option<StudioRequest>>,
     device_action: &mut Option<device_actions::Pending>,
     scene_snapshot: &mut Option<scene_capture::Pending>,
     slots: &mut BTreeMap<usize, SlotState>,
     error: &mut Option<String>,
-) -> bool {
+) -> (bool, Vec<StudioPlayback>) {
+    let mut launches = Vec::new();
     while let Some(receipt) = control.poll_session_receipt() {
         if device_actions::Pending::finish_if_matched(device_action, session, receipt) {
             continue;
@@ -2524,8 +2560,27 @@ fn poll_studio(
         }
         let origin = requests.remove(&receipt.id);
         let requested = origin.is_some();
-        if let Some(Some(request)) = origin {
-            mcp::acknowledge(request, session, receipt.outcome);
+        match origin.flatten() {
+            Some(StudioRequest::Mcp(request)) => {
+                mcp::acknowledge(*request, session, receipt.outcome)
+            }
+            Some(StudioRequest::Local(action))
+                if receipt.stamp == stamp(session)
+                    && matches!(
+                        (action, receipt.outcome),
+                        (
+                            StudioPlayback::LaunchScene(_),
+                            SessionOutcome::Queued { .. }
+                        ) | (
+                            StudioPlayback::LaunchSlot { .. },
+                            SessionOutcome::SlotQueued { .. }
+                                | SessionOutcome::SlotGroupQueued { .. }
+                        )
+                    ) =>
+            {
+                launches.push(action)
+            }
+            _ => (),
         }
         if receipt.stamp != stamp(session) {
             continue;
@@ -2577,7 +2632,7 @@ fn poll_studio(
             _ => {}
         }
     }
-    control.play_after_group_launch(stamp(session))
+    (control.play_after_group_launch(stamp(session)), launches)
 }
 
 fn request_slot_state(

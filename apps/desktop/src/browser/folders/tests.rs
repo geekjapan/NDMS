@@ -46,6 +46,7 @@ impl Browser {
                         session: &self.session,
                         selected_track: None,
                         plugins: &[],
+                        plugin_visibility: &Default::default(),
                         master_selected: false,
                         blocked: false,
                     },

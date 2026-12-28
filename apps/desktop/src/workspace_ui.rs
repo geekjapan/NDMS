@@ -16,6 +16,7 @@ use crate::{Action, Desktop, Inspector, Modal, Transition, View, Workspace, file
 #[cfg(test)]
 mod clip_maximized_tests;
 mod detached_keys;
+mod detail;
 pub(crate) mod dock;
 mod export;
 pub(crate) use export::ExportForm;
@@ -75,9 +76,24 @@ impl Desktop {
         }
     }
 
+    fn detail_docked(&self) -> bool {
+        self.devices_detail_visible
+            || self.editor_visible
+                && self
+                    .workspace
+                    .as_ref()
+                    .is_some_and(|workspace| !workspace.editor.is_floating())
+    }
+
+    fn mixer_fits(detail_docked: bool, height: f32) -> bool {
+        !detail_docked
+            || height >= dock::DETAIL_MAIN_HEIGHT + dock::MIXER_MIN_HEIGHT + detail::Tab::MIN_HEIGHT
+    }
+
     fn can_maximize_clip(&self) -> bool {
         self.view == View::Arrangement
             && self.editor_visible
+            && !self.devices_detail_visible
             && !self.show_welcome
             && self.workspace.as_ref().is_some_and(|workspace| {
                 !workspace.editor.is_floating()
@@ -124,6 +140,7 @@ impl Desktop {
     pub(super) fn grid_target(&self, ctx: &Context) -> Option<GridTarget> {
         let workspace = self.workspace.as_ref()?;
         let clip_ready = self.editor_visible
+            && !self.devices_detail_visible
             && !workspace.editor.is_floating()
             && workspace.editor.grid_available;
         if self.clip_maximized {
@@ -158,23 +175,22 @@ impl Desktop {
             workspace.editor.single_click_adds_note =
                 self.settings.current.piano_roll_single_click_adds_note;
             workspace.editor.label_all_notes = self.settings.current.piano_roll_label_all_notes;
-            let clip_docked = self.editor_visible && !workspace.editor.is_floating();
             self.transport(ctx, actions);
+            let detail_docked = self.detail_docked();
             self.cancel_hidden_automation();
             let full_width_docks =
                 self.settings.preview().dock_placement.detail == dock::DetailPlacement::Bottom;
             let maximized = self.clip_maximized;
-            let mixer_docked = self.show_mixer && !self.detached && !maximized;
-            if maximized {
-                self.clip_dock(ctx, actions);
-            } else if full_width_docks {
-                if clip_docked {
-                    self.clip_dock(ctx, actions);
-                }
-                if mixer_docked {
-                    self.mixer_dock(ctx, actions);
-                    mixer_visible = true;
-                }
+            let mixer_docked = self.show_mixer
+                && !self.detached
+                && !maximized
+                && Self::mixer_fits(detail_docked, ctx.available_rect().height());
+            if maximized || full_width_docks && detail_docked {
+                self.detail_dock(ctx, actions, mixer_docked);
+            }
+            if full_width_docks && mixer_docked {
+                self.mixer_dock(ctx, actions);
+                mixer_visible = true;
             }
             if self.browser_visible && !maximized {
                 let interactive = self.can_open_browser_project(ctx);
@@ -188,9 +204,10 @@ impl Desktop {
                 }
             }
             if !full_width_docks && !maximized {
-                if clip_docked {
-                    self.clip_dock(ctx, actions);
-                } else if mixer_docked {
+                if detail_docked {
+                    self.detail_dock(ctx, actions, mixer_docked);
+                }
+                if mixer_docked {
                     self.mixer_dock(ctx, actions);
                     mixer_visible = true;
                 }
@@ -474,6 +491,23 @@ impl Desktop {
                             ui.close();
                         }
                         ui.add_enabled_ui(self.workspace.is_some() && !self.show_welcome, |ui| {
+                            let mut visible = self.detail_docked();
+                            if ui.checkbox(&mut visible, tr("Detail panel")).changed() {
+                                if visible {
+                                    self.show_selection_detail(crate::arrangement::SelectionDetail::Open, ctx);
+                                    if !self.editor_visible && !self.devices_detail_visible {
+                                        self.show_devices_detail();
+                                    }
+                                } else {
+                                    self.close_detail_dock(ctx);
+                                }
+                                ui.close();
+                            }
+                            if ui.button(tr("Show devices")).clicked() {
+                                self.show_devices_detail();
+                                ctx.request_repaint();
+                                ui.close();
+                            }
                             if ui.checkbox(
                                 &mut self.settings.current.arrangement_show_meter_track,
                                 tr("Time signature track"),
@@ -745,6 +779,7 @@ impl Desktop {
         let tr = |s: &'static str| language.text(s);
         let play_ready = self.play_ready();
         let tap_ready = self.can_tap_tempo() && !egui::Popup::is_any_open(ctx);
+        let detail_docked = self.detail_docked();
         let click_disabled = self.recording.busy()
             || self.settings.is_open()
             || self.modal.is_some()
@@ -772,8 +807,11 @@ impl Desktop {
         .is_empty();
         let overrides = workspace.session.has_automation_overrides();
         let stacked = ctx.available_rect().width() < if overrides { 1840.0 } else { 1640.0 };
+        let height = if stacked { 86.0 } else { 68.0 };
+        let fits = Self::mixer_fits(detail_docked, ctx.available_rect().height() - height);
+        let mut reveal_mixer = false;
         egui::TopBottomPanel::top("transport")
-            .exact_height(if stacked { 86.0 } else { 68.0 })
+            .exact_height(height)
             .frame(panel(
                 worn_surface(BASE, self.settings.preview().classic),
                 15,
@@ -943,12 +981,13 @@ impl Desktop {
                                         self.clip_maximized = false;
                                         ctx.request_repaint();
                                     }
-                                    let mut mixer_visible =
-                                        self.show_mixer && (self.detached || !self.clip_maximized);
+                                    let mut mixer_visible = self.show_mixer
+                                        && (self.detached || !self.clip_maximized && fits);
                                     if ui.toggle_value(&mut mixer_visible, tr("Mixer")).changed() {
                                         self.show_mixer = mixer_visible;
                                         if !self.detached && mixer_visible {
                                             self.clip_maximized = false;
+                                            reveal_mixer = !fits;
                                         }
                                         ctx.request_repaint();
                                     }
@@ -1008,6 +1047,9 @@ impl Desktop {
                         );
                     });
             });
+        if reveal_mixer {
+            self.close_detail_dock(ctx);
+        }
     }
 
     fn timeline(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
@@ -1023,8 +1065,15 @@ impl Desktop {
         let recent = crate::arrangement::add_track::visible(
             &self.settings.current.recent_instruments,
             |id| {
-                self.device_editor
-                    .approved_instrument_name(stamp.generation, id)
+                self.settings
+                    .current
+                    .plugin_visibility
+                    .enabled(id)
+                    .then(|| {
+                        self.device_editor
+                            .approved_instrument_name(stamp.generation, id)
+                    })
+                    .flatten()
             },
         );
         let track_menu = crate::arrangement::add_track::TrackMenu {
@@ -1308,6 +1357,7 @@ impl Desktop {
                         session: &workspace.session,
                         selected_track: workspace.selected_track(),
                         plugins: &plugins,
+                        plugin_visibility: &self.settings.current.plugin_visibility,
                         master_selected: workspace.arrangement.master_selected,
                         blocked,
                     },
@@ -1366,37 +1416,74 @@ impl Desktop {
         }
     }
 
-    fn clip_dock(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
-        self.read_clip_presses(ctx);
+    fn close_detail_dock(&mut self, ctx: &Context) {
+        if !self.devices_detail_visible
+            && let Some(workspace) = &mut self.workspace
+        {
+            self.editor_visible = false;
+            workspace.editor.cancel_gestures();
+        }
+        self.devices_detail_visible = false;
+        self.clip_maximized = false;
+        self.focus_clip_toggle = false;
+        ctx.request_repaint();
+    }
+
+    fn detail_dock(&mut self, ctx: &Context, actions: &mut Vec<Action>, mixer_docked: bool) {
+        use detail::Tab;
+        if !self.devices_detail_visible {
+            self.read_clip_presses(ctx);
+        }
         let language = self.settings.preview().language;
+        let text_tabs = self.settings.preview().detail_tab_text;
         let tr = |s: &'static str| language.text(s);
         let can_toggle = self.can_toggle_clip_maximized(ctx);
         let show_toggle = self.can_maximize_clip();
         let maximized = self.clip_maximized;
+        let blocked = self.device_editing_blocked();
         let toggle_shortcut = self.settings.current.label(ctx, Shortcut::MaximizeClip);
         let workspace = self
             .workspace
-            .as_mut()
-            .expect("clip editor requires a project");
+            .as_ref()
+            .expect("a dock requires a workspace");
+        let clip = workspace.arrangement.selection.and_then(|selection| {
+            workspace
+                .song
+                .track(selection.track)?
+                .clips
+                .get(selection.clip?)
+        });
+        let midi = clip.is_some_and(|clip| matches!(clip.content, ClipContent::Midi(_)));
+        let tab = if self.devices_detail_visible {
+            Tab::Devices
+        } else if midi && workspace.editor.pattern_is_active() {
+            Tab::Pattern
+        } else {
+            Tab::Clip
+        };
+        let clip_available = clip.is_some() && !workspace.editor.is_floating();
         let area = ctx.available_rect();
-        let edge = dock::Edge::Clip;
-        let mixer_space = if self.settings.preview().dock_placement.detail
-            == dock::DetailPlacement::Bottom
-            && self.show_mixer
-            && !self.detached
-        {
+        let edge = dock::Edge::Clip(tab);
+        let mixer_space = if mixer_docked {
             dock::MIXER_MIN_HEIGHT
         } else {
             0.0
         };
+        let available = area.height() - mixer_space;
+        let main = if mixer_docked {
+            dock::DETAIL_MAIN_HEIGHT
+        } else {
+            dock::MAIN_HEIGHT
+        };
+        let cap = (available - main)
+            .max(available.min(Tab::MIN_HEIGHT))
+            .max(0.0);
         let height = if maximized {
             area.height().max(0.0)
+        } else if tab == Tab::Devices {
+            tab.default_height().min(cap)
         } else {
-            edge.size(
-                ctx,
-                &mut self.settings.current.dock_sizes.clip,
-                area.height() - dock::MAIN_HEIGHT - mixer_space,
-            )
+            edge.size(ctx, &mut self.settings.current.dock_sizes.clip, cap)
         };
         egui::TopBottomPanel::bottom(CLIP_DOCK_ID)
             .resizable(false)
@@ -1408,15 +1495,46 @@ impl Desktop {
             ))
             .show(ctx, |panel| {
                 let ui = &mut panel.new_child(egui::UiBuilder::new());
+                let mut next = tab;
+                let mut close = false;
                 ui.horizontal(|ui| {
-                    ui.label(strong(tr("Clip editor"), 16.0));
+                    let width = ui.available_width();
+                    let compact = width < 410.0;
+                    if !compact {
+                        let title = if tab == Tab::Devices {
+                            "Detail panel"
+                        } else {
+                            "Clip editor"
+                        };
+                        ui.label(strong(tr(title), 16.0));
+                    }
+                    next = ui
+                        .push_id("detail-tabs", |ui| {
+                            tab.show(
+                                ui,
+                                language,
+                                text_tabs && width >= 250.0,
+                                midi,
+                                clip_available,
+                            )
+                        })
+                        .inner;
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button(tr("Close dock")).clicked() {
-                            self.editor_visible = false;
-                            self.clip_maximized = false;
-                            workspace.editor.cancel_gestures();
-                            ctx.request_repaint();
-                        }
+                        let close_label = tr("Close dock");
+                        let button = ui
+                            .add(
+                                Button::new(if compact { "×" } else { close_label })
+                                    .min_size(vec2(28.0, 24.0)),
+                            )
+                            .on_hover_text(close_label);
+                        button.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                button.enabled(),
+                                close_label,
+                            )
+                        });
+                        close = button.clicked();
                         if show_toggle {
                             let label = tr(if maximized {
                                 "Restore split view"
@@ -1445,6 +1563,49 @@ impl Desktop {
                         }
                     });
                 });
+                if close {
+                    self.close_detail_dock(ctx);
+                    return;
+                }
+                if next != tab {
+                    if next == Tab::Devices {
+                        self.show_devices_detail();
+                    } else {
+                        self.devices_detail_visible = false;
+                        self.editor_visible = true;
+                        self.workspace
+                            .as_mut()
+                            .unwrap()
+                            .editor
+                            .select_detail_tab(next == Tab::Pattern);
+                    }
+                    ctx.request_repaint();
+                }
+                if next != tab && !maximized {
+                    // The next frame allocates the row for the newly selected tab.
+                    return;
+                }
+                let workspace = self
+                    .workspace
+                    .as_mut()
+                    .expect("a dock requires a workspace");
+                if next == Tab::Devices {
+                    let mut commands = Vec::new();
+                    ui.add_enabled_ui(!blocked, |ui| {
+                        self.device_editor.show_dock(
+                            ui,
+                            &workspace.session,
+                            workspace.selected_track(),
+                            language,
+                            &mut commands,
+                        );
+                    });
+                    if !commands.is_empty() {
+                        actions.push(Action::PanelCommands(workspace.session.stamp(), commands));
+                    }
+                    return;
+                }
+                workspace.editor.dock_tabs = true;
                 workspace.editor.show_time = self.settings.current.transport_show_time;
                 workspace.editor.set_pattern_playing(self.playback.playing);
                 workspace.editor.grid_settings = self.settings.current.clip_grid;
@@ -1537,6 +1698,9 @@ impl Desktop {
                 }
             },
         );
+        if !workspace.editor.is_floating() && self.editor_visible {
+            self.devices_detail_visible = false;
+        }
         self.settings.current.clip_grid = workspace.editor.grid_settings;
         self.settings.current.clip_panel = workspace.editor.clip_panel;
         self.settings.current.piano_roll_label_all_notes = workspace.editor.label_all_notes;
@@ -1555,6 +1719,16 @@ impl Desktop {
             return;
         };
         if self.scripts_visible {
+            let selected_effect =
+                self.device_editor
+                    .selected_for_script(workspace)
+                    .filter(|&device| {
+                        !self.recording.busy()
+                            && self
+                                .playback
+                                .reviewed_custom_source(&workspace.session, device)
+                                .is_some()
+                    });
             let mcp_scripting_available = self.mcp.server.is_some()
                 && self.mcp.toolsets.split(',').any(|group| {
                     let group = group.trim();
@@ -1571,6 +1745,7 @@ impl Desktop {
                         mcp_scripting_available,
                         self.mcp.server.as_ref(),
                         &self.analysis,
+                        selected_effect,
                     ) {
                         actions.push(Action::Script(action));
                     }
@@ -1590,11 +1765,25 @@ impl Desktop {
             .expect("a dock requires a workspace");
         let area = ctx.available_rect();
         let edge = dock::Edge::Mixer;
-        let height = edge.size(
+        // The Arrangement needs room for its toolbars, rulers and a clickable clip row.
+        let main_height = if self.detail_docked() {
+            dock::DETAIL_MAIN_HEIGHT
+        } else {
+            dock::MAIN_HEIGHT
+        };
+        let mut height = edge.size(
             ctx,
             &mut self.settings.current.dock_sizes.mixer,
-            area.height() - dock::MAIN_HEIGHT,
+            area.height() - main_height,
         );
+        if self.browser_visible
+            && self.settings.preview().dock_placement.detail == dock::DetailPlacement::Bottom
+            && self.settings.current.dock_sizes.mixer.is_none()
+            && !self.detail_docked()
+        {
+            // Leave search, filters and the first results visible until the user drags the edge.
+            height = height.min((area.height() - 360.0).max(dock::MIXER_MIN_HEIGHT));
+        }
         egui::TopBottomPanel::bottom("mixer-dock")
             .resizable(false)
             .exact_height(height)
@@ -1850,6 +2039,10 @@ impl Desktop {
                 });
                 ui.separator();
                 if self.inspector == Inspector::Devices {
+                    if self.devices_detail_visible {
+                        ui.label(secondary(tr("Devices are open in the detail panel.")));
+                        return;
+                    }
                     let mut commands = Vec::new();
                     ui.add_enabled_ui(!blocked, |ui| {
                         self.device_editor.show_dock(
@@ -2293,8 +2486,18 @@ impl Desktop {
 
     fn settings_window(&mut self, ctx: &Context, can_switch: bool, actions: &mut Vec<Action>) {
         let session = self.workspace.as_ref().map(|workspace| &workspace.session);
+        if !self.settings.is_open() {
+            return;
+        }
+        let catalog = session
+            .map(|session| {
+                self.device_editor
+                    .browser_plugin_catalog(session.stamp().generation)
+            })
+            .unwrap_or_default();
         self.settings
-            .show(ctx, can_switch, |page, ui, language| match page {
+            .show(ctx, can_switch, &catalog, |page, ui, language| match page {
+                ConnectionPage::Gamepads => self.playback.show_gamepads(ui, language),
                 ConnectionPage::Remote => {
                     if let Some(action) = self.remote.show(ui, session) {
                         actions.push(Action::Remote(action));
@@ -3343,7 +3546,7 @@ mod tests {
                     if app.workspace.as_ref().unwrap().editor.is_floating() {
                         app.floating_clip_editor(ctx, &mut actions);
                     } else {
-                        app.clip_dock(ctx, &mut actions);
+                        app.detail_dock(ctx, &mut actions, false);
                     }
                 },
             );
@@ -3472,7 +3675,7 @@ mod tests {
         let stamp = workspace.session.stamp();
         app.workspace = Some(workspace);
         let mut actions = Vec::new();
-        let mut draw = |ctx: &Context| app.clip_dock(ctx, &mut actions);
+        let mut draw = |ctx: &Context| app.detail_dock(ctx, &mut actions, false);
         let editor = frame(&ctx, vec![], &mut draw);
         let click = egui::Event::AccessKitActionRequest(ActionRequest {
             action: egui::accesskit::Action::Click,
@@ -3639,6 +3842,8 @@ mod ime_tests;
 #[cfg(test)]
 mod project_keyboard_tests;
 
+#[cfg(all(test, target_os = "macos"))]
+mod gamepad_settings_tests;
 #[cfg(test)]
 mod piano_typing_tests;
 

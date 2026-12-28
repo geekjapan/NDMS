@@ -125,21 +125,7 @@ pub(super) fn samples(
         if *fingerprint == [0; 32] {
             continue;
         }
-        let digest = ProgramDigest::from_bytes(*fingerprint);
-        let expected = format!("custom/samples/{digest}.wav");
-        let reference = reference(document, "samples", &digest.to_string(), &expected)?;
-        let data = asset(document, reference, remaining + WAV_HEADER)?;
-        if ProgramDigest::of(&data) != digest {
-            return Err(format!(
-                "{reference}: WAV fingerprint does not match the saved sample."
-            ));
-        }
-        let (rate, pcm) = pcm(&data).ok_or_else(|| {
-            format!(
-                "{reference}: expected finite mono 32-bit float WAV, 8–384 kHz, at most 30 seconds."
-            )
-        })?;
-        remaining -= data.len() - WAV_HEADER;
+        let Sample { rate, pcm, .. } = sample(document, *fingerprint, &mut remaining)?;
         *slot = Some(CustomSample {
             rate,
             channels: 1,
@@ -148,6 +134,35 @@ pub(super) fn samples(
         });
     }
     Ok(result)
+}
+
+pub(super) struct Sample {
+    pub(super) wav: Vec<u8>,
+    rate: u32,
+    pcm: Vec<f32>,
+}
+
+pub(super) fn sample(
+    document: &ProjectDocument,
+    fingerprint: [u8; 32],
+    remaining: &mut usize,
+) -> Result<Sample, String> {
+    let digest = ProgramDigest::from_bytes(fingerprint);
+    let expected = format!("custom/samples/{digest}.wav");
+    let reference = reference(document, "samples", &digest.to_string(), &expected)?;
+    let wav = asset(document, reference, *remaining + WAV_HEADER)?;
+    if ProgramDigest::of(&wav) != digest {
+        return Err(format!(
+            "{reference}: WAV fingerprint does not match the saved sample."
+        ));
+    }
+    let (rate, pcm) = pcm(&wav).ok_or_else(|| {
+        format!(
+            "{reference}: expected finite mono 32-bit float WAV, 8–384 kHz, at most 30 seconds."
+        )
+    })?;
+    *remaining -= wav.len() - WAV_HEADER;
+    Ok(Sample { wav, rate, pcm })
 }
 
 pub(super) fn pcm(bytes: &[u8]) -> Option<(u32, Vec<f32>)> {

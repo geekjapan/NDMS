@@ -12,7 +12,7 @@ use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{msg_send, sel};
 use objc2_foundation::{NSArray, NSString};
 
-use super::{Input, MAX_PADS, Reading};
+use super::{Input, MAX_PADS, Sample};
 
 #[link(name = "GameController", kind = "framework")]
 unsafe extern "C" {}
@@ -63,7 +63,7 @@ impl Pad {
         Retained::as_ptr(&self.controller).addr()
     }
 
-    fn read(&self) -> Reading<'_> {
+    fn read(&self) -> Sample<'_> {
         // Each selector below belongs to GCExtendedGamepad or to its input elements.
         unsafe {
             let profile = &*self.profile;
@@ -92,7 +92,7 @@ impl Pad {
                 msg_send![&*right, xAxis],
                 msg_send![&*right, yAxis],
             ];
-            Reading {
+            Sample {
                 token: self.token(),
                 name: &self.name,
                 buttons: std::array::from_fn(|index| {
@@ -175,7 +175,7 @@ pub(super) fn run(inputs: Arc<Mutex<Input>>, stop: Receiver<()>) {
             }
             let readings = pads.iter().map(Pad::read).collect::<Vec<_>>();
             if let Ok(mut input) = inputs.lock() {
-                input.update(&readings);
+                input.update(&readings, crate::midi_host_time());
             }
         });
         if stop.recv_timeout(SAMPLE_INTERVAL) != Err(RecvTimeoutError::Timeout) {

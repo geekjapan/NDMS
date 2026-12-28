@@ -7,6 +7,26 @@ use crate::{
 };
 
 #[test]
+fn device_name_uses_the_literal_on_the_device_object() {
+    use super::device_name;
+
+    let source = r#"
+        // name: "Comment"
+        export default device({
+            card: { title: "Label", name: "Nested name" },
+            'name': "名前",
+            process(l, r) { return [l, r]; },
+        });
+    "#;
+    assert_eq!(device_name(source).unwrap().as_deref(), Some("名前"));
+    assert_eq!(
+        device_name(&source.replace("'name': \"名前\",", "")).unwrap(),
+        None
+    );
+    assert!(device_name(&source.replace("\"名前\"", "42")).is_err());
+}
+
+#[test]
 fn deterministic_audio_parameters_and_stereo_output_compile_without_approval() {
     let source = r#"
         export default device({

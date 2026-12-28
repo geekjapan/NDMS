@@ -61,9 +61,13 @@ fn session_selection_http_shares_only_the_current_session_view() {
 fn tick(app: &mut Desktop, ctx: &Context) {
     let workspace = app.workspace.as_mut().unwrap();
     let selected = workspace.selected_track();
-    let commands = app
-        .midi_monitor
-        .poll(ctx, Some(&workspace.session), selected, true);
+    let commands = app.midi_monitor.poll(
+        ctx,
+        Some(&workspace.session),
+        selected,
+        true,
+        |_, _, _, _| {},
+    );
     if !commands.is_empty() {
         let stamp = workspace.session.stamp();
         workspace.session.apply(stamp, &commands).unwrap();

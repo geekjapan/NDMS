@@ -45,7 +45,7 @@ fn frame(
         },
         |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                action = panel.show(ui, session, false, None, &Default::default());
+                action = panel.show(ui, session, false, None, &Default::default(), None);
             });
         },
     );

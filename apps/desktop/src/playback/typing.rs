@@ -8,6 +8,8 @@ use ndms_realtime::{Control, GraphStamp, LiveMidiSubmitError};
 use super::{array, stamp};
 use crate::{Desktop, focused_text};
 
+mod gamepad;
+
 const CONTROL: u8 = 255;
 const PIANO_ACTIONS: usize = 17;
 const PIANO_KEYS: usize = 2 * PIANO_ACTIONS;
@@ -79,6 +81,7 @@ pub(super) struct Typing {
     detached_viewport: Option<ViewportId>,
     octave: i8,
     velocity: u8,
+    gamepads: gamepad::Gamepads,
 }
 
 impl Default for Typing {
@@ -92,6 +95,7 @@ impl Default for Typing {
             detached_viewport: None,
             octave: 0,
             velocity: 100,
+            gamepads: gamepad::Gamepads::default(),
         }
     }
 }
@@ -101,6 +105,7 @@ impl Typing {
         if self.stamp == Some(old) {
             self.stamp = Some(next);
         }
+        self.gamepads.advance_fold(old, next);
     }
 
     fn bind(
@@ -147,26 +152,7 @@ impl Typing {
         let (Some(control), Some(graph)) = (control, self.stamp) else {
             return Ok(());
         };
-        // A Pattern row and the typing keyboard can hold the same pitch independently.
-        let note_id =
-            0xc000_0000_0000_0000 | (u64::from(row_track.is_some()) << 7) | u64::from(pitch);
-        let kind = if down {
-            MidiEventKind::NoteOn {
-                note_id,
-                pitch,
-                velocity: ndms_midi::normalized_velocity(if row_track.is_some() {
-                    127
-                } else {
-                    self.velocity
-                }),
-            }
-        } else {
-            MidiEventKind::NoteOff {
-                note_id,
-                pitch,
-                velocity: 0,
-            }
-        };
+        let kind = self.note_kind(row_track, pitch, down);
         let tracks = row_track
             .as_ref()
             .map_or(self.armed.as_slice(), std::slice::from_ref);
@@ -187,6 +173,38 @@ impl Typing {
             control.seek(control.snapshot().position);
         }
         result
+    }
+
+    fn note_kind(&self, row_track: Option<usize>, pitch: u8, down: bool) -> MidiEventKind {
+        // A Pattern row and the typing keyboard can hold the same pitch independently.
+        let note_id =
+            0xc000_0000_0000_0000 | (u64::from(row_track.is_some()) << 7) | u64::from(pitch);
+        if down {
+            MidiEventKind::NoteOn {
+                note_id,
+                pitch,
+                velocity: ndms_midi::normalized_velocity(if row_track.is_some() {
+                    127
+                } else {
+                    self.velocity
+                }),
+            }
+        } else {
+            MidiEventKind::NoteOff {
+                note_id,
+                pitch,
+                velocity: 0,
+            }
+        }
+    }
+
+    fn pitch_held(&self, pitch: u8) -> bool {
+        self.holds.iter().flatten().any(|&p| p == Some(pitch))
+            || self.gamepads.held.values().any(|&p| p == pitch)
+    }
+
+    fn shift_velocity(&mut self, delta: i8) {
+        self.velocity = (i16::from(self.velocity) + i16::from(delta)).clamp(1, 127) as u8;
     }
 
     fn audition(
@@ -217,7 +235,7 @@ impl Typing {
         if !down {
             if let Some(pitch) = self.holds[hand][step].take()
                 && pitch != CONTROL
-                && !self.holds.iter().flatten().any(|&p| p == Some(pitch))
+                && !self.pitch_held(pitch)
             {
                 self.send(control, None, pitch, false)?;
             }
@@ -236,16 +254,16 @@ impl Typing {
                 CONTROL
             }
             15 => {
-                self.velocity = self.velocity.saturating_sub(10).max(1);
+                self.shift_velocity(-10);
                 CONTROL
             }
             16 => {
-                self.velocity = (self.velocity + 10).min(127);
+                self.shift_velocity(10);
                 CONTROL
             }
             note => {
                 let pitch = (60 + self.octave * 12 + note as i8) as u8;
-                if !self.holds.iter().flatten().any(|&p| p == Some(pitch)) {
+                if !self.pitch_held(pitch) {
                     self.send(control, None, pitch, true)?;
                 }
                 pitch
@@ -270,6 +288,7 @@ impl super::Playback {
             .flatten()
             .filter_map(|&pitch| pitch)
             .filter(|&pitch| pitch != CONTROL)
+            .chain(self.typing.gamepads.held.values().copied())
             .fold(0, |mask, pitch| mask | (1 << pitch))
     }
 
@@ -307,29 +326,42 @@ impl Desktop {
             && !self.operation_modal_active()
             && self.pending_project_save.is_none()
             && !self.settings.is_open()
-            && !self.recording.busy()
             && self.after_export.is_none();
-        let ready = self
-            .workspace
-            .as_ref()
-            .filter(|w| available && self.playback.studio_ready(&w.session));
-        let piano_preview = ready.filter(|_| self.export.is_none()).and_then(|w| {
-            if self.arrangement_visible()
-                && let Some(preview) = w.arrangement.automation_preview(w.session.stamp())
-            {
-                return super::piano_preview::Request::automation(&w.session, preview);
-            }
-            if !self.editor_visible && !w.editor.is_floating() {
-                return None;
-            }
-            if let Some(preview) = w.editor.automation_preview(w.session.stamp()) {
-                return super::piano_preview::Request::automation(&w.session, preview);
-            }
-            let (edit, commands) = w.editor.piano_preview(w.session.stamp())?;
-            Some(super::piano_preview::Request::piano(
-                &w.session, edit, commands,
-            ))
+        let keyboard_available = available && !self.recording.busy();
+        let gamepad_enabled = !self.exit_approved && self.settings.current.gamepad_input_enabled();
+        let take = self
+            .recording
+            .gamepad_take()
+            .map(|(path, start)| (path.to_owned(), start));
+        let gamepad_available = gamepad_enabled
+            && available
+            && (!self.recording.busy() || take.is_some())
+            && (detached.is_some()
+                || ctx.input(|input| {
+                    input.focused && !input.events.contains(&Event::WindowFocused(false))
+                }));
+        let ready = self.workspace.as_ref().filter(|w| {
+            (keyboard_available || gamepad_available) && self.playback.studio_ready(&w.session)
         });
+        let piano_preview = ready
+            .filter(|_| keyboard_available && self.export.is_none())
+            .and_then(|w| {
+                if self.arrangement_visible()
+                    && let Some(preview) = w.arrangement.automation_preview(w.session.stamp())
+                {
+                    return super::piano_preview::Request::automation(&w.session, preview);
+                }
+                if !self.editor_visible && !w.editor.is_floating() {
+                    return None;
+                }
+                if let Some(preview) = w.editor.automation_preview(w.session.stamp()) {
+                    return super::piano_preview::Request::automation(&w.session, preview);
+                }
+                let (edit, commands) = w.editor.piano_preview(w.session.stamp())?;
+                Some(super::piano_preview::Request::piano(
+                    &w.session, edit, commands,
+                ))
+            });
         let typing = &mut self.playback.typing;
         let mut control = self.playback.output.as_mut().map(|output| output.control());
         if let Err(error) =
@@ -339,32 +371,63 @@ impl Desktop {
         {
             self.playback.error = Some(error);
         }
-        typing.bind(control.as_deref_mut(), ready.map(|w| &w.session), keys);
-        if let Err(error) = typing.audition(control.as_deref_mut(), ready.and(audition)) {
+        let poll = typing.gamepads.poll(ctx, gamepad_enabled);
+        let graph = ready.map(|w| stamp(&w.session));
+        let route = self
+            .workspace
+            .as_ref()
+            .filter(|_| gamepad_available)
+            .map(|w| gamepad::Route {
+                project: stamp(&w.session),
+                live: graph.is_some(),
+                take: take.as_ref().map(|(path, _)| path.clone()),
+            });
+        let now = gamepad::host_time();
+        let mut output = gamepad::Output {
+            control,
+            take: take.as_ref().map(|(path, start)| (path.as_path(), *start)),
+            notes: Vec::new(),
+            error: None,
+        };
+        let overrun = poll.overrun;
+        let sampled_at = poll.sampled_at;
+        let receiving =
+            typing.gamepad_bind(&mut output, route, typing.keys != Some(keys), &poll, now);
+        typing.bind(
+            output.control.as_deref_mut(),
+            ready.map(|w| &w.session),
+            keys,
+        );
+        if let Err(error) = typing.audition(
+            output.control.as_deref_mut(),
+            ready.filter(|_| keyboard_available).and(audition),
+        ) {
             self.playback.error = Some(format!("Pattern audition was dropped. {error}"));
         }
         let claims = keys.map(|key| key.map(typing_key_token));
-        let editor = self
-            .device_editor
-            .editor_input(ctx, (!typing.armed.is_empty()).then_some(&claims));
-        let local = if available && detached.is_none() && !self.ime_active && !self.ime_input {
-            TypingInput::read(ctx)
-        } else {
-            None
-        };
-        let detached = detached.filter(|_| available);
+        let editor = self.device_editor.editor_input(
+            ctx,
+            (keyboard_available && !typing.armed.is_empty()).then_some(&claims),
+        );
+        let local =
+            if keyboard_available && detached.is_none() && !self.ime_active && !self.ime_input {
+                TypingInput::read(ctx)
+            } else {
+                None
+            };
+        let detached = detached.filter(|_| keyboard_available);
         let viewport = detached.as_ref().map(|input| input.viewport);
         if typing.detached_viewport != viewport {
-            typing.release(control.as_deref_mut(), DETACHED);
+            typing.release(output.control.as_deref_mut(), DETACHED);
             typing.detached_viewport = viewport;
         }
         for (hand, active) in [(LOCAL, local.is_some()), (EDITOR, editor.is_some())] {
             if !active {
-                typing.release(control.as_deref_mut(), hand);
+                typing.release(output.control.as_deref_mut(), hand);
             }
         }
         let mut submit = |hand, step, down| {
-            if let Err(e) = typing.key(control.as_deref_mut(), hand, step, down) {
+            if let Err(e) = typing.key(output.control.as_deref_mut(), hand, step, down) {
                 self.playback.error = Some(format!("Keyboard note was dropped. {e}"));
             }
         };
@@ -383,6 +446,21 @@ impl Desktop {
                     submit(EDITOR, step, event.down);
                 }
             }
+        }
+        typing.gamepad_events(
+            &mut output,
+            receiving,
+            &mut self.settings.current.gamepad_octave,
+            poll,
+            now,
+        );
+        self.recording
+            .record_gamepad_notes(sampled_at.unwrap_or(now), output.notes, overrun);
+        if let Some(error) = output.error {
+            self.playback.error = Some(format!("Gamepad note was dropped. {error}"));
+        } else if overrun {
+            self.playback.error =
+                Some("Gamepad input overflowed. Held notes were released.".into());
         }
         if previous != self.playback.keyboard_pitches() {
             ctx.request_repaint();
@@ -404,7 +482,7 @@ mod tests {
     use ndms_session::ProjectSession;
     use serde_json::json;
 
-    fn setup() -> (Typing, ProjectSession, Control, AudioEndpoint) {
+    pub(super) fn setup() -> (Typing, ProjectSession, Control, AudioEndpoint) {
         let session = ProjectSession::new(
             ProjectDocument::new()
                 .with_manifest(json!({
@@ -559,3 +637,6 @@ mod tests {
         assert_eq!(control.live_midi_stats().rejected, 1);
     }
 }
+
+#[cfg(test)]
+mod gamepad_tests;

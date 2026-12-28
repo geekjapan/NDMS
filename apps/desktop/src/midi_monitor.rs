@@ -4,6 +4,8 @@ use eframe::egui::Context;
 use ndms_session::{Command, ProjectSession, TrackId};
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub(crate) mod hosted;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod mapping;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use controller::*;
@@ -134,22 +136,129 @@ impl Monitor {
         Some(response)
     }
 
+    pub(crate) fn prepare_hosted_card(&self, _ctx: &Context, _session: Option<&ProjectSession>) {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        hosted::prepare_card(_ctx, self.controller.card_controls(_session));
+    }
+
+    pub(crate) fn poll_hosted(
+        &mut self,
+        ctx: &Context,
+        session: Option<&ProjectSession>,
+        selected: Option<TrackId>,
+        enabled: bool,
+        _editor: &mut crate::devices_editor::DeviceEditor,
+        mut incoming: impl FnMut(bool, u8, u8, u8),
+    ) -> Vec<Command> {
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        {
+            let surface = session.and_then(|session| _editor.hosted_midi_surface(session));
+            let (mut commands, edits) = self.controller.poll_with_hosted(
+                ctx,
+                session,
+                selected,
+                enabled,
+                (surface.as_ref(), hosted::take_intent(ctx)),
+                &mut incoming,
+            );
+            if let Some(session) = session.filter(|_| enabled) {
+                _editor.stage_hosted_midi(ctx, session, edits);
+            }
+            for controller in self.simulated.values_mut() {
+                commands.extend(controller.poll(
+                    ctx,
+                    session,
+                    selected,
+                    enabled,
+                    &mut |_, _, _, _| {},
+                ));
+            }
+            commands
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )))]
+        self.poll(ctx, session, selected, enabled, incoming)
+    }
+
+    #[cfg(any(
+        test,
+        not(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))
+    ))]
     pub fn poll(
         &mut self,
         _ctx: &Context,
         _session: Option<&ProjectSession>,
         _selected: Option<TrackId>,
         _enabled: bool,
+        mut _incoming: impl FnMut(bool, u8, u8, u8),
     ) -> Vec<Command> {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         {
-            let mut commands = self.controller.poll(_ctx, _session, _selected, _enabled);
+            let mut commands =
+                self.controller
+                    .poll(_ctx, _session, _selected, _enabled, &mut _incoming);
+            // A remote simulation must not trigger a locally approved listener.
             for controller in self.simulated.values_mut() {
-                commands.extend(controller.poll(_ctx, _session, _selected, _enabled));
+                commands.extend(controller.poll(
+                    _ctx,
+                    _session,
+                    _selected,
+                    _enabled,
+                    &mut |_, _, _, _| {},
+                ));
             }
             commands
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         Vec::new()
     }
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn listeners_receive_enabled_controller_input_and_ignore_simulators() {
+    let ctx = Context::default();
+    let session = ProjectSession::new(ndms_project::ProjectDocument::new());
+    let mut monitor = Monitor::default();
+    let packets = || {
+        let mut test = TestPort::default();
+        test.queued
+            .extend([[0x9f, 60, 95], [0x8f, 60, 42], [0xb0, 7, 41]]);
+        test
+    };
+    monitor.controller.test = Some(packets());
+    monitor.poll(&ctx, Some(&session), None, false, |_, _, _, _| {
+        panic!("disabled")
+    });
+    monitor.controller.test = Some(packets());
+    let simulated = monitor.simulated.entry("example".into()).or_default();
+    simulated.test = Some(packets());
+    let mut messages = Vec::new();
+    monitor.poll(&ctx, Some(&session), None, true, |n, c, k, v| {
+        messages.push((n, c, k, v))
+    });
+    assert_eq!(
+        messages,
+        [(true, 15, 60, 95), (true, 15, 60, 0), (false, 0, 7, 41)]
+    );
 }

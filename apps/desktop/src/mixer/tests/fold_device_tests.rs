@@ -120,7 +120,7 @@ fn mixer_devices_open_the_current_card_without_editing_the_chain() {
             dock.app.workspace.as_ref().unwrap().selected_track(),
             Some(track)
         );
-        assert!(dock.app.inspector == crate::Inspector::Devices);
+        assert!(named(&opened, "Close dock"));
         assert!(named(&opened, "Feedback"));
         if !compact {
             dock.frame(vec![click(&opened, "Add device to Lead")]);

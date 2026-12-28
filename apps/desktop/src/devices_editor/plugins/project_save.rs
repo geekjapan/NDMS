@@ -181,6 +181,12 @@ impl ActiveEditor {
             return Poll::Ready(Err("The plug-in editor changed during save.".into()));
         };
         if capture.reply.is_none() {
+            if !self.parameters.flush_midi(&self.request) {
+                if capture.started.elapsed() < WORKER_TIMEOUT {
+                    return Poll::Pending;
+                }
+                return Poll::Ready(Err("Timed out sending MIDI changes to the plug-in.".into()));
+            }
             let (reply, receiver) = mpsc::sync_channel(1);
             match self
                 .request

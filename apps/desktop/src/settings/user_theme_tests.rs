@@ -64,7 +64,7 @@ fn f1916_appearance_discovers_user_themes_and_previews_with_cancel_and_persisten
             },
             |ctx| {
                 settings.sync_os_appearance(ctx);
-                settings.show(ctx, true, |_, _, _| {});
+                settings.show(ctx, true, &[], |_, _, _| {});
             },
         )
     };

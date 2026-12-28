@@ -18,6 +18,22 @@ pub(super) struct ChainSelection {
 }
 
 impl DeviceEditor {
+    pub(crate) fn selected_for_script(&self, workspace: &crate::Workspace) -> Option<DeviceId> {
+        let track = workspace.selected_track()?;
+        let session = &workspace.session;
+        if self.selection.owner != Some((session.stamp().generation, track)) {
+            return None;
+        }
+        let selected = self.selected?;
+        let row = session.track_index(track)?;
+        let chain = crate::song::array(&session.document().manifest()["tracks"][row]["devices"]);
+        (0..chain.len()).find_map(|slot| {
+            session
+                .device_id_at_track_index(row, DeviceKind::Audio, slot)
+                .filter(|&id| id == selected)
+        })
+    }
+
     pub(super) fn track_selection(&mut self, owner: Option<(u64, TrackId)>) {
         if self.selection.owner.is_some() && self.selection.owner != owner {
             self.select_one(None);

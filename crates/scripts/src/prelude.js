@@ -66,7 +66,7 @@
     }
     return freeze(returns);
   };
-  for (const name of ['list_themes', 'get_theme']) {
+  for (const name of ['list_themes', 'get_theme', 'list_user_tools', 'read_user_tool', 'read_custom_device']) {
     if (reads.some(([operation]) => operation === name)) {
       nota[name] = args => reference(name, args ?? {});
     }

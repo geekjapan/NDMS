@@ -114,6 +114,15 @@ def ndms_api(root):
     )
     kits = rust_entries((source / "factory_kits.rs").read_text(encoding="utf-8"), "OPERATIONS")
     themes = rust_entries((source / "theme.rs").read_text(encoding="utf-8"), "READ_OPERATIONS")
+    source_wire = (source / "source_reads.rs").read_text(encoding="utf-8")
+    shared = rust_entries(source_wire, "READ_OPERATIONS")
+    require(source_wire, '"list_user_tools" | "read_user_tool" => self.tool.is_some()',
+            '"read_custom_device" => !self.devices.is_empty()')
+    require(" ".join(worker.split()),
+            "let source_operations = crate::source_reads::READ_OPERATIONS .iter() .filter(|(name, _)| { "
+            "source_snapshot .as_ref() .is_some_and(|view| view.provides(name)) });",
+            ".chain(source_operations.clone())", "&& !source_tool_names.contains(&name.as_str())",
+            "if let Some(view) = source_snapshot.as_ref().filter(|view| view.provides(&name))")
     sample_wire = (source / "sample_info/library.rs").read_text(encoding="utf-8")
     samples = rust_entries(sample_wire, "READ_OPERATIONS")
     require(sample_wire, 'const SIMILAR: (&str, &[&str]) = ("find_similar_samples", &["path", "count"]);')
@@ -130,7 +139,8 @@ def ndms_api(root):
     require(" ".join(prelude.split()),
             "if (reads.some(([name]) => name === 'get_session_selection')) { "
             "nota.get_session_selection = () => reference('get_session_selection', {}); }")
-    if (computed != unique([*samples, *themes, "find_similar_samples"])
+    if (computed != unique([*samples, *themes, *shared, "find_similar_samples"])
+            or shared != {"list_user_tools", "read_user_tool", "read_custom_device"}
             or themes != {"list_themes", "get_theme"} or "get_session_selection" not in reads):
         raise ValueError("Unrecognized conditional read table")
     reads = unique([*reads, *computed])
@@ -161,6 +171,9 @@ def ndms_api(root):
     entries["get_theme"]["requires"] = "local run with shared built-in theme templates"
     entries["load_mosaic_preset"].update(source="crates/scripts/src/mosaic.rs",
                                          requires="local run with factory Mosaic presets")
+    for name in shared:
+        target = "Custom audio effect" if name == "read_custom_device" else "script"
+        entries[name]["requires"] = f"reviewed {target} shared for one local run"
     for name in imports:
         entries[name].update(source="crates/scripts/src/sample_info/import.rs", requires="sample approved for one local run")
     for name in kits:

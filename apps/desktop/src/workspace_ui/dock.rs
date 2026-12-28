@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use eframe::egui::{
-    Context, CursorIcon, Id, PointerButton, Rect, Sense, Ui, WidgetInfo, WidgetType,
+    Button, Context, CursorIcon, Id, PointerButton, Rect, Sense, StrokeKind, Ui, WidgetInfo,
+    WidgetType, pos2, vec2,
 };
 use serde::{Deserialize, Serialize};
 
 pub(super) const MAIN_HEIGHT: f32 = 170.0;
+pub(super) const DETAIL_MAIN_HEIGHT: f32 = 224.0;
 pub(super) const MIXER_MIN_HEIGHT: f32 = 120.0;
 
 #[derive(Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -17,8 +19,8 @@ pub(crate) enum BrowserSide {
 
 #[derive(Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) enum DetailPlacement {
-    #[default]
     Center,
+    #[default]
     Bottom,
 }
 
@@ -42,7 +44,7 @@ pub(crate) struct Sizes {
 pub(super) enum Edge {
     Browser(BrowserSide),
     Mixer,
-    Clip,
+    Clip(super::detail::Tab),
 }
 
 impl Edge {
@@ -51,11 +53,7 @@ impl Edge {
         let (default, min, max) = match self {
             Self::Browser(_) => (270.0, 190.0, cap.min(480.0)),
             Self::Mixer => (220.0, MIXER_MIN_HEIGHT, cap),
-            Self::Clip => (
-                (ctx.content_rect().height() * 0.34).clamp(178.0, 310.0),
-                178.0,
-                cap,
-            ),
+            Self::Clip(tab) => (tab.default_height(), super::detail::Tab::MIN_HEIGHT, cap),
         };
         let max = max.max(0.0);
         let fit = |size: f32| size.clamp(min.min(max), max);
@@ -70,7 +68,7 @@ impl Edge {
                 *preferred = Some(fit(match self {
                     Self::Browser(BrowserSide::Left) => pointer.x - rect.left(),
                     Self::Browser(BrowserSide::Right) => rect.right() - pointer.x,
-                    Self::Mixer | Self::Clip => rect.bottom() - pointer.y,
+                    Self::Mixer | Self::Clip(_) => rect.bottom() - pointer.y,
                 }));
             }
         }
@@ -84,7 +82,7 @@ impl Edge {
             Self::Browser(BrowserSide::Left) => "resize-browser-left",
             Self::Browser(BrowserSide::Right) => "resize-browser-right",
             Self::Mixer => "resize-mixer-dock",
-            Self::Clip => "resize-clip-dock",
+            Self::Clip(_) => "resize-clip-dock",
         })
     }
 
@@ -101,7 +99,7 @@ impl Edge {
                 rect.min.x = rect.max.x - radius * 2.0;
                 (CursorIcon::ResizeHorizontal, false)
             }
-            Self::Mixer | Self::Clip => {
+            Self::Mixer | Self::Clip(_) => {
                 rect.max.y -= size - radius;
                 rect.min.y = rect.max.y - radius * 2.0;
                 (CursorIcon::ResizeVertical, true)
@@ -132,24 +130,45 @@ impl Edge {
 impl Placement {
     pub(crate) fn show(&mut self, ui: &mut Ui, language: crate::settings::Language) {
         let tr = |label| language.text(label);
-        ui.horizontal(|ui| {
+        let (_, preview) = ui.allocate_space(vec2(ui.available_width(), 120.0));
+        let response = ui.interact(preview, ui.id().with("layout-preview"), Sense::hover());
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Panel, true, tr("Layout preview")));
+        let browser = ui.horizontal_wrapped(|ui| {
             let label = ui.label(tr("Browser"));
             for (side, name) in [(BrowserSide::Left, "Left"), (BrowserSide::Right, "Right")] {
                 ui.selectable_value(&mut self.browser, side, tr(name))
                     .labelled_by(label.id);
             }
         });
-        ui.horizontal(|ui| {
+        let detail = ui.horizontal_wrapped(|ui| {
             let label = ui.label(tr("Detail panel"));
-            for (placement, name) in [
-                (DetailPlacement::Bottom, "Bottom"),
-                (DetailPlacement::Center, "Center"),
+            for (placement, name, hint) in [
+                (DetailPlacement::Bottom, "Bottom", "Full width"),
+                (DetailPlacement::Center, "Center", "Under the main view"),
             ] {
-                ui.selectable_value(&mut self.detail, placement, tr(name))
+                let selected = self.detail == placement;
+                let name = tr(name);
+                let hint = tr(hint);
+                let choice = ui
+                    .add(
+                        Button::selectable(selected, format!("{name}\n{hint}"))
+                            .min_size(vec2(112.0, 40.0)),
+                    )
                     .labelled_by(label.id);
+                choice.widget_info(|| {
+                    WidgetInfo::selected(
+                        WidgetType::SelectableLabel,
+                        choice.enabled(),
+                        selected,
+                        name,
+                    )
+                });
+                if choice.clicked() {
+                    self.detail = placement;
+                }
             }
         });
-        ui.horizontal(|ui| {
+        let editor = ui.horizontal_wrapped(|ui| {
             let label = ui.label(tr("Clip editor panel"));
             for (side, name) in [
                 (crate::editor::ClipPanelSide::Left, "Left"),
@@ -159,6 +178,69 @@ impl Placement {
                     .labelled_by(label.id);
             }
         });
+        let pointer = ui.input(|input| input.pointer.hover_pos());
+        let hover = |rect: Rect| pointer.is_some_and(|point| rect.contains(point));
+        self.preview(
+            ui,
+            preview,
+            hover(browser.response.rect),
+            hover(editor.response.rect) && !hover(detail.response.rect),
+        );
+    }
+
+    fn preview(&self, ui: &Ui, frame: Rect, browser_highlight: bool, editor_highlight: bool) {
+        let painter = ui.painter_at(frame);
+        let visuals = ui.visuals();
+        let edge = visuals.widgets.noninteractive.bg_stroke;
+        painter.rect(
+            frame,
+            6.0,
+            visuals.extreme_bg_color,
+            edge,
+            StrokeKind::Inside,
+        );
+        let body = frame.shrink(8.0);
+        let gap = 3.0;
+        let split_y = body.bottom() - body.height() * 0.3;
+        let browser_width = body.width() * 0.22;
+        let mut main = body;
+        main.max.y = split_y - gap;
+        let mut browser = main;
+        if self.browser == BrowserSide::Left {
+            browser.max.x = body.left() + browser_width;
+            main.min.x = browser.right() + gap;
+        } else {
+            browser.min.x = body.right() - browser_width;
+            main.max.x = browser.left() - gap;
+        }
+        let detail = if self.detail == DetailPlacement::Bottom {
+            Rect::from_min_max(pos2(body.left(), split_y), body.max)
+        } else {
+            browser.max.y = body.bottom();
+            Rect::from_min_max(
+                pos2(main.left(), split_y),
+                pos2(main.right(), body.bottom()),
+            )
+        };
+        let mut editor = detail.shrink(3.0);
+        let editor_width = editor.width() * 0.22;
+        if self.clip_panel == crate::editor::ClipPanelSide::Left {
+            editor.max.x = editor.left() + editor_width;
+        } else {
+            editor.min.x = editor.right() - editor_width;
+        }
+        let tile = |rect, lit| {
+            let (fill, stroke) = if lit {
+                (visuals.selection.bg_fill, visuals.selection.stroke)
+            } else {
+                (visuals.faint_bg_color, edge)
+            };
+            painter.rect(rect, 2.0, fill, stroke, StrokeKind::Inside);
+        };
+        tile(main, false);
+        tile(browser, browser_highlight);
+        tile(detail, !browser_highlight && !editor_highlight);
+        tile(editor, editor_highlight);
     }
 }
 

@@ -8,6 +8,9 @@ use serde_json::json;
 
 use super::*;
 
+#[cfg(target_os = "macos")]
+mod watch;
+
 fn fixture(source: &[u8]) -> (tempfile::TempDir, PathBuf, ProjectSession) {
     let directory = tempfile::tempdir().unwrap();
     let bundle = directory.path().join("synthetic.nota");
@@ -608,7 +611,7 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
         let deadline = Instant::now() + Duration::from_secs(3);
         while panel.pending.is_some() {
             assert!(Instant::now() < deadline, "event worker did not stop");
-            panel.poll_with_transport(session, &ctx, transport(playing, 0.0));
+            panel.poll_with_transport(session, &ctx, transport(playing, 0.0), None);
             std::thread::sleep(Duration::from_millis(1));
         }
     };
@@ -629,10 +632,10 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
     wait(&mut panel, &mut session, false);
     dispatch(&mut panel, &mut session, Intent::StartWatch);
     assert!(panel.watch.is_some());
-    panel.poll_with_transport(&mut session, &ctx, transport(false, 0.0));
+    panel.poll_with_transport(&mut session, &ctx, transport(false, 0.0), None);
     assert!(panel.pending.is_none());
 
-    panel.poll_with_transport(&mut session, &ctx, transport(true, 2.0));
+    panel.poll_with_transport(&mut session, &ctx, transport(true, 2.0), None);
     assert!(panel.pending.is_some());
     wait(&mut panel, &mut session, true);
     assert_eq!(preview(&panel, &session), Some(152.0));
@@ -649,7 +652,7 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
     );
     assert_eq!(session.document().manifest(), &manifest);
 
-    panel.poll_with_transport(&mut session, &ctx, transport(false, 4.0));
+    panel.poll_with_transport(&mut session, &ctx, transport(false, 4.0), None);
     assert!(panel.mix_previews(&session).is_empty());
     assert!(preview(&panel, &session).is_none());
     wait(&mut panel, &mut session, false);
@@ -659,17 +662,17 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
     ));
     assert!(preview(&panel, &session).is_none());
 
-    panel.poll_with_transport(&mut session, &ctx, transport(true, 1.0));
+    panel.poll_with_transport(&mut session, &ctx, transport(true, 1.0), None);
     wait(&mut panel, &mut session, true);
     assert_eq!(preview(&panel, &session), Some(151.0));
     dispatch(&mut panel, &mut session, Intent::StopWatch);
     assert!(panel.watch.is_none());
-    panel.poll_with_transport(&mut session, &ctx, transport(false, 0.0));
+    panel.poll_with_transport(&mut session, &ctx, transport(false, 0.0), None);
     assert!(panel.pending.is_none());
 
     dispatch(&mut panel, &mut session, Intent::StartWatch);
-    panel.poll_with_transport(&mut session, &ctx, transport(false, 0.0));
-    panel.poll_with_transport(&mut session, &ctx, transport(true, 0.0));
+    panel.poll_with_transport(&mut session, &ctx, transport(false, 0.0), None);
+    panel.poll_with_transport(&mut session, &ctx, transport(true, 0.0), None);
     assert!(panel.pending.is_some());
     // Same call as closing the Scripts panel in the Desktop.
     panel.suspend_interaction();
@@ -678,11 +681,11 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
     assert!(panel.feedback.is_none());
 
     dispatch(&mut panel, &mut session, Intent::StartWatch);
-    panel.poll_with_transport(&mut session, &ctx, transport(false, 0.0));
-    panel.poll_with_transport(&mut session, &ctx, transport(true, 7.0));
+    panel.poll_with_transport(&mut session, &ctx, transport(false, 0.0), None);
+    panel.poll_with_transport(&mut session, &ctx, transport(true, 7.0), None);
     assert!(panel.pending.is_some());
-    panel.poll_with_transport(&mut session, &ctx, transport(false, 8.0));
-    panel.poll_with_transport(&mut session, &ctx, transport(true, 9.0));
+    panel.poll_with_transport(&mut session, &ctx, transport(false, 8.0), None);
+    panel.poll_with_transport(&mut session, &ctx, transport(true, 9.0), None);
     wait(&mut panel, &mut session, true);
     assert_eq!(preview(&panel, &session), Some(159.0));
     assert!(matches!(
@@ -690,7 +693,7 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
         Some(Ok(result)) if result.outcome.log == ["[9,true,0,159,true]"]
     ));
 
-    panel.poll_with_transport(&mut session, &ctx, transport(false, 10.0));
+    panel.poll_with_transport(&mut session, &ctx, transport(false, 10.0), None);
     assert!(panel.pending.is_some());
     dispatch(&mut panel, &mut session, Intent::Revoke);
     wait(&mut panel, &mut session, false);
@@ -875,6 +878,7 @@ fn midi_route_batch_rechecks_playback_at_poll_and_confirmation() {
                 &mut session,
                 &ctx,
                 if destructive { stopped } else { playing },
+                None,
             );
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -985,4 +989,46 @@ fn palette_refuses_run_without_current_review_approval_and_inspection() {
     assert!(panel.confirmation.is_none());
     assert_eq!(session.stamp(), stamp);
     assert!(!session.can_undo());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+fn source_share_requires_explicit_scripts_panel_run() {
+    let source = br#"tool({ name: "Source probe", can: "read", run() {
+        return nota.read_user_tool?.() ?? "hidden";
+    }});"#;
+    let (_directory, _, mut session) = fixture(source);
+    let ctx = Context::default();
+    let mut panel = ScriptPanel::default();
+    panel.sync_project(&session);
+    for intent in [Intent::Review(0), Intent::Approve] {
+        panel
+            .handle(intent, &mut session, &ctx, ScriptTransport::default())
+            .unwrap();
+    }
+    wait_for_approval(&mut panel, &mut session, &ctx);
+    let mut run = |intent| {
+        panel
+            .handle(intent, &mut session, &ctx, ScriptTransport::default())
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while panel.pending.is_some() {
+            assert!(Instant::now() < deadline);
+            panel.poll(&mut session, &ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panel.feedback.take()
+    };
+    run(Intent::Inspect);
+    assert_eq!(run(Intent::Run).unwrap().unwrap().outcome.result, "hidden");
+    let shared = run(Intent::RunWithSources(None))
+        .unwrap()
+        .unwrap()
+        .outcome
+        .result;
+    assert_eq!(shared["source"], std::str::from_utf8(source).unwrap());
+    assert_eq!(shared["name"], "Synthetic");
+    assert!(shared["draftSource"].is_null());
+    assert_eq!(run(Intent::Run).unwrap().unwrap().outcome.result, "hidden");
 }

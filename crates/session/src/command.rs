@@ -725,6 +725,14 @@ pub enum Command {
         note: NoteId,
         start: f64,
     },
+    /// Move or copy an unlinked note into another unlinked clip on the same track.
+    #[serde(skip)]
+    TransferMidiNote {
+        note: NoteId,
+        clip: ClipId,
+        start: f64,
+        copy: bool,
+    },
     DeleteNote {
         note: NoteId,
     },

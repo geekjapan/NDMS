@@ -151,6 +151,18 @@ fn card_string(json: &mut String, value: &str) {
     json.push('"');
 }
 
+pub(in crate::compiler) fn module_name(
+    module: &syntax::Module,
+) -> Result<Option<&str>, Diagnostic> {
+    device_name(&object(&module.device)?)
+}
+
+fn device_name<'a>(parts: &[(&str, Part<'a>)]) -> Result<Option<&'a str>, Diagnostic> {
+    part(parts, "name")
+        .map(|name| text(name.field()?))
+        .transpose()
+}
+
 impl<'a> Compiler<'a> {
     pub(super) fn device(
         &mut self,
@@ -185,13 +197,7 @@ impl<'a> Compiler<'a> {
             }
         }
 
-        let name = find("name")
-            .map(Part::field)
-            .transpose()?
-            .map(text)
-            .transpose()?
-            .unwrap_or("Custom")
-            .to_owned();
+        let name = device_name(&parts)?.unwrap_or("Custom").to_owned();
         let card = find("card").map(|part| card(part.field()?)).transpose()?;
         for (name, function) in &module.helpers {
             if self.functions.insert(name.as_str(), function).is_some() {

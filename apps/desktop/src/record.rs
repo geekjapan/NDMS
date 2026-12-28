@@ -169,6 +169,33 @@ impl RecordingState {
         self.open = true;
     }
 
+    pub(crate) fn gamepad_take(&self) -> Option<(&Path, u64)> {
+        match &self.phase {
+            Phase::Capturing(capture) => capture
+                .gamepad_start()
+                .map(|start| (capture.directory(), start)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn record_gamepad_notes(
+        &mut self,
+        sampled_at: u64,
+        notes: Vec<(u64, ndms_midi::MidiEventKind)>,
+        overrun: bool,
+    ) {
+        if let Phase::Capturing(capture) = &mut self.phase {
+            capture.gamepad_notes(sampled_at, notes, overrun);
+        }
+    }
+
+    fn input_settings(&self, preferences: &Preferences) -> Settings {
+        Settings {
+            gamepad: preferences.gamepad_input_enabled(),
+            ..self.settings.clone()
+        }
+    }
+
     pub(crate) fn selected_midi_source(&self) -> Option<(i32, bool)> {
         let id = self.settings.midi_device?;
         let present = self.devices.as_ref().is_some_and(|inventory| {
@@ -294,7 +321,13 @@ impl RecordingState {
                 egui::ScrollArea::vertical()
                     .max_height(460.0)
                     .show(ui, |ui| {
-                        self.draw_content(ui, workspace, playback, actions);
+                        self.draw_content(
+                            ui,
+                            workspace,
+                            playback,
+                            preferences.gamepad_input_enabled(),
+                            actions,
+                        );
                     });
             });
         self.open = open;
@@ -497,6 +530,7 @@ impl Desktop {
             .recovery_root
             .clone()
             .unwrap_or_else(|| std::env::temp_dir().join("ndms-recordings"));
+        let input_settings = self.recording.input_settings(&self.settings.current);
         let origin = Origin::from_session(&workspace.session);
         let capture = if self.recording.settings.session_slots {
             if !self.playback.playing {
@@ -528,7 +562,7 @@ impl Desktop {
                 &root,
                 origin,
                 &workspace.session,
-                &self.recording.settings,
+                &input_settings,
                 self.playback.record_monitor_rate(),
                 capture::Target::Rolling {
                     plan,
@@ -566,7 +600,7 @@ impl Desktop {
                 &root,
                 origin,
                 &workspace.session,
-                &self.recording.settings,
+                &input_settings,
                 monitor_rate,
                 capture::Target::Arrangement {
                     beat,
@@ -886,6 +920,7 @@ impl RecordingState {
         ui: &mut Ui,
         workspace: Option<&Workspace>,
         playback: &Playback,
+        gamepad: bool,
         actions: &mut Vec<Action>,
     ) {
         if let Some(message) = &self.message {
@@ -895,7 +930,7 @@ impl RecordingState {
         match &self.phase {
             Phase::Idle => {
                 if let Some(workspace) = workspace {
-                    self.draw_setup(ui, workspace, playback, actions);
+                    self.draw_setup(ui, workspace, playback, gamepad, actions);
                 }
             }
             Phase::Authorizing(..) => {
@@ -975,6 +1010,7 @@ impl RecordingState {
         ui: &mut Ui,
         workspace: &Workspace,
         playback: &Playback,
+        gamepad: bool,
         actions: &mut Vec<Action>,
     ) {
         let playing = playback.playing;
@@ -1003,7 +1039,7 @@ impl RecordingState {
                 actions.push(Action::Recording(RecordingAction::Refresh));
             }
         });
-        let available = self.draw_devices(ui, playback.asio_input());
+        let available = self.draw_devices(ui, playback.asio_input(), gamepad);
         ui.separator();
         ui.label(strong("Track arming", 16.0));
 
@@ -1070,7 +1106,11 @@ impl RecordingState {
 
         ui.separator();
         if midi_armed {
-            ui.label(secondary("With audio connected, play armed MIDI tracks from the computer keyboard before recording. See Settings for the note keys."));
+            ui.label(secondary(if gamepad {
+                "Gamepad notes are recorded on armed MIDI tracks with All inputs and channel 1 enabled."
+            } else {
+                "With audio connected, play armed MIDI tracks from the computer keyboard before recording. See Settings for the note keys."
+            }));
         }
         if physical_armed {
             ui.collapsing("Physical latency correction", |ui| {
@@ -1128,7 +1168,7 @@ impl RecordingState {
             ))
         {
             Some("Native MIDI recording is unavailable on this platform.")
-        } else if midi_armed && self.settings.midi_device.is_none() {
+        } else if midi_armed && self.settings.midi_device.is_none() && !gamepad {
             Some("Select a MIDI source.")
         } else {
             error.or_else(|| {
@@ -1153,6 +1193,7 @@ impl RecordingState {
         &mut self,
         ui: &mut Ui,
         asio: Option<AsioInput<'a>>,
+        gamepad: bool,
     ) -> Option<InputLayout<'a>> {
         let inventory = self.devices.as_ref();
         if inventory.is_none() {
@@ -1238,20 +1279,29 @@ impl RecordingState {
                 }
             }
         });
-        let Some(inventory) = inventory else {
+        if inventory.is_none() && !gamepad {
             return layout;
-        };
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label("MIDI source");
-            let available = inventory
-                .midi
-                .inputs
+            let ports = inventory.map_or(&[][..], |devices| devices.midi.inputs.as_slice());
+            let available = ports
                 .iter()
                 .find(|port| Some(port.id) == self.settings.midi_device);
             egui::ComboBox::from_id_salt("record_midi_device")
-                .selected_text(available.map_or("Select a source", |port| port.name.as_str()))
+                .selected_text(available.map_or(
+                    if gamepad && self.settings.midi_device.is_none() {
+                        "Gamepad"
+                    } else {
+                        "Select a source"
+                    },
+                    |port| port.name.as_str(),
+                ))
                 .show_ui(ui, |ui| {
-                    for port in &inventory.midi.inputs {
+                    if gamepad {
+                        ui.selectable_value(&mut self.settings.midi_device, None, "Gamepad");
+                    }
+                    for port in ports {
                         ui.selectable_value(
                             &mut self.settings.midi_device,
                             Some(port.id),

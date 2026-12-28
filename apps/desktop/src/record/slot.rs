@@ -225,7 +225,7 @@ impl Desktop {
             &root,
             origin,
             session,
-            &self.recording.settings,
+            &self.recording.input_settings(&self.settings.current),
             self.playback.record_monitor_rate(),
             Target::Slot(plan, clock.clone()),
         )?;

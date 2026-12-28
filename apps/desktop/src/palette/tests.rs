@@ -133,6 +133,7 @@ fn search_opens_existing_randomize_controls_only_for_the_selected_midi_clip() {
         clip: Some(0),
     });
     let stamp = workspace.session.stamp();
+    app.show_devices_detail();
     open(&mut app, &ctx);
     let (nodes, _) = frame(&mut app, &ctx, vec![egui::Event::Text("randomize".into())]);
     assert!(!node(&nodes, randomize).is_disabled());

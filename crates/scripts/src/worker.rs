@@ -74,6 +74,14 @@ fn evaluate(request: Request) -> Outcome {
             .is_some_and(|snapshot| {
                 !matches!(request.mode, RunMode::Run) || snapshot.len() > crate::theme::MAX_BYTES
             })
+        || request
+            .project
+            .shared_sources
+            .as_ref()
+            .is_some_and(|snapshot| {
+                !matches!(request.mode, RunMode::Run)
+                    || snapshot.len() > crate::source_reads::MAX_BYTES
+            })
         || (request.project.sample_import.is_some()
             && (!matches!(request.mode, RunMode::Run) || request.project.shared_samples.is_none()))
         || request.project.tracks.len() > MAX_TRACKS
@@ -956,6 +964,22 @@ fn install_bridge<'js>(
     let theme_file_available = theme_snapshot
         .as_ref()
         .is_some_and(ndms_mcp::ThemeReadSnapshot::has_templates);
+    let source_snapshot = state
+        .borrow_mut()
+        .project
+        .shared_sources
+        .take()
+        .as_deref()
+        .map(crate::source_reads::SourceSnapshot::decode)
+        .transpose()
+        .map_err(|reason| Exception::throw_type(ctx, reason))?;
+    let source_operations = crate::source_reads::READ_OPERATIONS
+        .iter()
+        .filter(|(name, _)| {
+            source_snapshot
+                .as_ref()
+                .is_some_and(|view| view.provides(name))
+        });
     let samples_available = sample_catalog.is_some();
     let sample_operations = if samples_available {
         project_samples::READ_OPERATIONS
@@ -975,6 +999,7 @@ fn install_bridge<'js>(
                     _ => false,
                 }),
         )
+        .chain(source_operations.clone())
         .chain(sample_operations)
         .chain(samples_shared.then_some(&project_samples::SIMILAR))
         .collect();
@@ -1423,12 +1448,17 @@ fn install_bridge<'js>(
             ctx.json_parse(serialize(&result)?)
         }
     })?;
+    let source_tool_names: Vec<_> = source_operations.map(|(name, _)| *name).collect();
     let definition = Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: String| {
         if (!local_run && name == crate::mosaic::LOAD_OPERATION.0)
             || (!history_shared && name == "list_versions")
             || (selection.is_none() && name == "get_session_selection")
             || (!theme_list_available && name == "list_themes")
             || (!theme_file_available && name == "get_theme")
+            || (crate::source_reads::READ_OPERATIONS
+                .iter()
+                .any(|(operation, _)| *operation == name)
+                && !source_tool_names.contains(&name.as_str()))
             || (!samples_available && project_samples::description(&name).is_some())
             || (imports.is_empty()
                 && crate::sample_info::import::OPERATIONS
@@ -1480,6 +1510,12 @@ fn install_bridge<'js>(
                     .query(&name, args)
                     .map_err(|reason| Exception::throw_type(&ctx, &reason))?;
                 return ctx.json_parse(serialize(result)?);
+            }
+            if let Some(view) = source_snapshot.as_ref().filter(|view| view.provides(&name)) {
+                let result = view
+                    .query(&name, args, &state.borrow().project)
+                    .map_err(|reason| Exception::throw_type(&ctx, reason))?;
+                return ctx.json_parse(serialize(&result)?);
             }
             if history_shared && name == "list_versions" {
                 let state = state.borrow();
@@ -1721,12 +1757,21 @@ fn execute<'js>(
                 None
             }
             RunMode::Run => None,
-            RunMode::Event { event } => {
+            RunMode::Event { event, target } => {
+                if let Some((index, expected)) = &target
+                    && (state.listeners.get(*index) != Some(expected)
+                        || !expected.matches(&event, given))
+                {
+                    return Err(state.reject(ctx, "listener changed since inspection"));
+                }
                 let matching: Vec<_> = state
                     .listeners
                     .iter()
                     .enumerate()
-                    .filter(|(_, listener)| listener.matches(&event, given))
+                    .filter(|(index, listener)| match &target {
+                        Some((slot, _)) => slot == index,
+                        None => listener.matches(&event, given),
+                    })
                     .map(|(index, listener)| (index, listener.on_stop))
                     .collect();
                 if matching
@@ -1865,6 +1910,7 @@ fn registered_argument_names_match_their_published_contracts() {
         .chain(READ_OPERATIONS)
         .chain(project_samples::READ_OPERATIONS)
         .chain(crate::theme::READ_OPERATIONS)
+        .chain(crate::source_reads::READ_OPERATIONS)
         .chain(crate::factory_kits::OPERATIONS)
         .chain(crate::sample_info::import::OPERATIONS)
         .chain(DESTROY_OPERATIONS)

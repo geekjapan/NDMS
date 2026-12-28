@@ -598,6 +598,14 @@ impl<'a> Candidate<'a> {
                     },
                 )?;
             }
+            TransferMidiNote {
+                note,
+                clip,
+                start,
+                copy,
+            } => {
+                self.transfer_midi_note(*note, *clip, *start, *copy)?;
+            }
             DeleteNote { note } => {
                 let (position, index) = self.note_position(*note)?;
                 self.edit_notes(position, NoteEdit::Delete { index })?;
@@ -1196,6 +1204,49 @@ impl<'a> Candidate<'a> {
         (1..)
             .find(|id| !used.contains(id))
             .expect("unused project clip source ID")
+    }
+
+    fn transfer_midi_note(
+        &mut self,
+        note: NoteId,
+        clip: ClipId,
+        start: f64,
+        copy: bool,
+    ) -> Result<(), SessionError> {
+        let (source, index) = self.note_position(note)?;
+        let destination = self.clip_position(clip)?;
+        let target = self.clip(destination);
+        if destination.kind != ClipKind::Midi
+            || source == destination
+            || source.track != destination.track
+            || source_id(self.clip(source))?.is_some()
+            || source_id(target)?.is_some()
+            || !self.clip(source)["loop"].is_null()
+            || !target["loop"].is_null()
+        {
+            return Err(SessionError::InvalidEdit("incompatible MIDI clip transfer"));
+        }
+        let original = &self.clip(source)["notes"][index];
+        let length = note_length(original)?;
+        validate_span(start, length)?;
+        let clip_length = target["lengthBeats"]
+            .as_f64()
+            .ok_or(SessionError::MalformedField("lengthBeats"))?;
+        if start + length > clip_length + 1e-9 {
+            return Err(SessionError::InvalidEdit("transfer exceeds the MIDI clip"));
+        }
+        let mut value = original.clone();
+        set_number(&mut value, "start", start, 0.0)?;
+        if !copy {
+            list(self.clip_mut(source)?, "notes")?.remove(index);
+            self.ids.clip_mut(source).notes.remove(index);
+        }
+        let id = if copy { NoteId::new() } else { note };
+        let ids = &mut self.ids.clip_mut(destination).notes;
+        let index = ids.partition_point(|&peer| peer < id);
+        ids.insert(index, id);
+        list(self.clip_mut(destination)?, "notes")?.insert(index, value);
+        Ok(())
     }
 
     fn edit_notes(

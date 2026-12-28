@@ -4,6 +4,8 @@
 
 ## Wine 9 での保存と編集
 
+[094426d](https://github.com/geekjapan/NDMS/commit/094426dd33d66b9f17f4b7746f46a91cae03d076) の x64 GNU 版を Wine で再試験し、基本試験 16 グループが通過した。自作 VST2 と VST3 の編集窓と保存後の再読込も仮想ディスプレイで確認した。Windows 実機のドライバーとインストーラーは未検証。
+
 [cf3e8d9](https://github.com/geekjapan/NDMS/commit/cf3e8d973926562da2cf5cf12ad58243b59f7f8f) の x64 GNU 版で PCM、プラグイン、画面など 15 グループが通過した。UTF-8 ロケールの隔離環境で固定入力を準備し、別名保存、分岐した履歴、旧版の取得、保存先の競合を CLI でも検査した。Windows の実機での結果は未取得。
 
 ノート編集の `p05`、`note_geometry`、`note_journal`、`note_starts` の計 37 件と、別枠の `p05_commit_and_undo_one_thousand_note_moves` が通過した。後者はウォーム測定 20 回の絶対上限を検査した。Wine の所要時間を実機の性能値には使わない。

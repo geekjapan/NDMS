@@ -46,6 +46,7 @@ pub(crate) struct BrowserTarget<'a> {
     pub(crate) session: &'a ProjectSession,
     pub(crate) selected_track: Option<TrackId>,
     pub(crate) plugins: &'a [ndms_plugins::PluginDescriptor],
+    pub(crate) plugin_visibility: &'a crate::settings::plugin_visibility::Visibility,
     pub(crate) master_selected: bool,
     pub(crate) blocked: bool,
 }
@@ -69,6 +70,7 @@ enum Request {
     ChooseProjectsFolder,
     Refresh,
     StopAudition,
+    DeviceAudition(u64, audition::DevicePreview),
     Folder(folders::Action),
     Prepare {
         source: PathBuf,
@@ -372,7 +374,7 @@ impl BrowserState {
         self.pending = None;
         self.midi_open = None;
         self.relink = None;
-        self.audition = None;
+        self.stop_audition();
         self.reload_sample(false);
         self.notice = None;
         self.presets.reset();
@@ -380,10 +382,16 @@ impl BrowserState {
     }
 
     fn select_tab(&mut self, tab: Tab) {
-        if self.tab == Tab::Files && tab != Tab::Files {
-            self.stop_sample_player();
+        if self.tab != tab {
+            match self.tab {
+                Tab::Files => self.stop_sample_player(),
+                Tab::Instruments | Tab::AudioEffects | Tab::MidiEffects => {
+                    self.dismiss_device_audition()
+                }
+                _ => {}
+            }
+            self.tab = tab;
         }
-        self.tab = tab;
     }
 
     pub(crate) fn stop_sample_player(&mut self) {
@@ -401,8 +409,24 @@ impl BrowserState {
 
     pub(crate) fn stop_audition(&mut self) {
         self.stop_sample_player();
-        self.audition = None;
+        if self.audition.take().is_some() {
+            self.notice = None;
+        }
         self.presets.audition = None;
+        self.requests
+            .retain(|request| !matches!(request, Request::DeviceAudition(..)));
+    }
+
+    fn dismiss_device_audition(&mut self) {
+        if self.audition.is_some()
+            || self
+                .requests
+                .iter()
+                .any(|request| matches!(request, Request::DeviceAudition(..)))
+        {
+            self.stop_audition();
+            self.notice = None;
+        }
     }
 
     pub(crate) fn show(
@@ -418,6 +442,7 @@ impl BrowserState {
                 session,
                 selected_track,
                 plugins: &[],
+                plugin_visibility: &Default::default(),
                 master_selected: false,
                 blocked: false,
             },
@@ -460,10 +485,11 @@ impl BrowserState {
                 self.show_rail(ui, right);
                 ui.vertical(|ui| {
                     ui.set_min_width(ui.available_width());
-                    if self.audition.is_some()
-                        && ui.add(theme::quiet_button("Stop preview")).clicked()
-                    {
-                        self.requests.push(Request::StopAudition);
+                    if self.audition.is_some() {
+                        let stop = ui.add(theme::quiet_button("Stop preview"));
+                        if crate::workspace_ui::project_focus(ui, stop).clicked() {
+                            self.requests.push(Request::StopAudition);
+                        }
                     }
                     if let Some(error) = &self.settings_error {
                         ui.label(theme::secondary(error).color(theme::WARNING));
@@ -504,13 +530,21 @@ impl BrowserState {
                                 Tab::AudioEffects => DeviceKind::Audio,
                                 _ => DeviceKind::Midi,
                             };
-                            let (changed, edits) = self.devices.show(
+                            let (changed, edits, preview) = self.devices.show(
                                 ui,
                                 stage,
                                 &target,
                                 &mut self.preferences.devices,
                             );
                             self.dirty |= changed;
+                            if !edits.is_empty() {
+                                self.dismiss_device_audition();
+                            } else if let Some(preview) = preview {
+                                self.requests.push(Request::DeviceAudition(
+                                    session.stamp().generation,
+                                    preview,
+                                ));
+                            }
                             commands = edits;
                         }
                     }
@@ -1439,7 +1473,7 @@ impl BrowserState {
         }
     }
 
-    pub(crate) fn pump_sample_player(
+    pub(crate) fn pump_previews(
         &mut self,
         ctx: &Context,
         playback: &mut crate::playback::Playback,
@@ -1448,6 +1482,42 @@ impl BrowserState {
             self.sample_player
                 .pump(ctx, &self.preferences.sample_player, playback);
         }
+        let _ = self.pump_audition(ctx, |audition, ctx| audition.pump(ctx, playback));
+    }
+
+    fn pump_audition(
+        &mut self,
+        ctx: &Context,
+        update: impl FnOnce(&mut Audition, &Context) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        let Some(audition) = &mut self.audition else {
+            return Ok(());
+        };
+        match update(audition, ctx) {
+            Ok(true) => return Ok(()),
+            Ok(false) => self.notice = None,
+            Err(error) => self.notice = Some(Err(error)),
+        }
+        self.audition = None;
+        ctx.request_repaint();
+        if let Some(Err(error)) = &self.notice {
+            return Err(error.clone());
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn pump_with_audition(
+        &mut self,
+        ctx: &Context,
+        session: &mut ProjectSession,
+        selected_track: Option<TrackId>,
+        start_beat: f64,
+        update: impl FnOnce(&mut Audition, &Context) -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        let changed = self.pump(ctx, session, selected_track, start_beat)?;
+        self.pump_audition(ctx, update)?;
+        Ok(changed)
     }
 
     pub(crate) fn pump(
@@ -1457,22 +1527,23 @@ impl BrowserState {
         selected_track: Option<TrackId>,
         start_beat: f64,
     ) -> Result<bool, String> {
-        self.pump_with_audition(ctx, session, selected_track, start_beat, Audition::pump)
-    }
-
-    fn pump_with_audition(
-        &mut self,
-        ctx: &Context,
-        session: &mut ProjectSession,
-        selected_track: Option<TrackId>,
-        start_beat: f64,
-        pump_audition: impl FnOnce(&mut Audition, &Context) -> Result<bool, String>,
-    ) -> Result<bool, String> {
+        let generation = session.stamp().generation;
+        if self
+            .audition
+            .as_ref()
+            .is_some_and(|audition| audition.generation != generation)
+        {
+            self.audition = None;
+            self.notice = None;
+        }
         let (mut changed, preset_saved) =
             self.presets.pump(session, &mut self.preferences.presets)?;
         self.dirty |= preset_saved;
-        if let Some(patch) = self.presets.audition.take() {
-            self.audition = Some(Audition::preset(ctx, patch)?);
+        if let Some((requested, patch)) = self.presets.audition.take()
+            && requested == generation
+        {
+            self.stop_sample_player();
+            self.audition = Some(Audition::preset(ctx, patch, generation)?);
             self.notice = Some(Ok("Preset audition".into()));
         }
         for request in std::mem::take(&mut self.requests) {
@@ -1518,6 +1589,14 @@ impl BrowserState {
                     self.notice = None;
                     Ok(())
                 }
+                Request::DeviceAudition(requested, preview) if requested == generation => {
+                    self.stop_audition();
+                    Audition::preset(ctx, preview.patch, generation).map(|audition| {
+                        self.audition = Some(audition);
+                        self.notice = Some(Ok(format!("Previewing {}", preview.name)));
+                    })
+                }
+                Request::DeviceAudition(..) => Ok(()),
                 Request::Refresh => {
                     self.notice = None;
                     self.check_existing_folders();
@@ -1646,22 +1725,6 @@ impl BrowserState {
             if let Err(error) = result {
                 self.notice = Some(Err(error.clone()));
                 return Err(error);
-            }
-        }
-        if let Some(audition) = &mut self.audition {
-            match pump_audition(audition, ctx) {
-                Ok(true) => (),
-                Ok(false) => {
-                    self.audition = None;
-                    self.notice = None;
-                }
-                Err(error) => {
-                    self.audition = None;
-                    self.notice = Some(Err(error.clone()));
-                    if !changed {
-                        return Err(error);
-                    }
-                }
             }
         }
         if self.relink.as_ref().is_some_and(|job| job.is_finished()) {

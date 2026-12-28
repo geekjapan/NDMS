@@ -11,6 +11,7 @@ use ndms_io::{
 };
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 
+use super::hosted;
 use super::mapping::{
     Control, Edits, Kind, LearnTarget, Parameter, Port, Preferences, Signal, device, track_name,
 };
@@ -455,12 +456,74 @@ impl Controller {
         session: Option<&ProjectSession>,
         selected: Option<TrackId>,
         enabled: bool,
+        incoming: &mut impl FnMut(bool, u8, u8, u8),
     ) -> Vec<Command> {
+        self.poll_with_hosted(ctx, session, selected, enabled, (None, None), incoming)
+            .0
+    }
+
+    pub(super) fn card_controls(&self, session: Option<&ProjectSession>) -> hosted::CardControls {
+        let pending = match self.pending.as_ref() {
+            Some(LearnTarget::Hosted(target, _)) => {
+                session.and_then(|session| target.hosted(session))
+            }
+            _ => None,
+        };
+        hosted::CardControls {
+            available: self.preferences.source.is_some()
+                && (self.input.is_some() || self.test.is_some())
+                && !self.listening_paused,
+            pending,
+            error: self.learn_error,
+        }
+    }
+
+    pub(super) fn poll_with_hosted(
+        &mut self,
+        ctx: &Context,
+        session: Option<&ProjectSession>,
+        selected: Option<TrackId>,
+        enabled: bool,
+        (surface, intent): (Option<&hosted::Surface<'_>>, Option<hosted::Intent>),
+        incoming: &mut impl FnMut(bool, u8, u8, u8),
+    ) -> (Vec<Command>, Vec<hosted::Edit>) {
         self.sync_project(session);
         let enabled = enabled && !self.listening_paused;
         let session = session.filter(|_| enabled);
         if !enabled {
             self.pending = None;
+        } else if let Some(session) = session {
+            if let Some(surface) = surface {
+                self.preferences.observe_hosted(session, surface);
+            }
+            if let Some(LearnTarget::Hosted(target, name)) = self.pending.as_ref()
+                && target
+                    .hosted(session)
+                    .and_then(|address| surface?.mapped_parameter(address, name))
+                    .is_none()
+            {
+                self.pending = None;
+                self.learn_error =
+                    Some("The plug-in parameter is no longer available for MIDI Learn.");
+            }
+            match intent {
+                Some(hosted::Intent::Learn(address, name))
+                    if self.card_controls(Some(session)).available =>
+                {
+                    if let Some(target) = device::Target::for_hosted(session, address)
+                        && let Some(parameter) =
+                            surface.and_then(|surface| surface.mapped_parameter(address, &name))
+                    {
+                        self.learn_target(LearnTarget::Hosted(target, parameter.name.clone()));
+                    }
+                }
+                Some(hosted::Intent::Cancel(address))
+                    if self.card_controls(Some(session)).pending == Some(address) =>
+                {
+                    self.pending = None;
+                }
+                _ => {}
+            }
         }
         if !enabled || !self.was_enabled {
             self.cutoff = midi_host_time();
@@ -519,6 +582,12 @@ impl Controller {
                         continue;
                     }
                     if enabled {
+                        incoming(
+                            signal.control.kind == Kind::Note,
+                            signal.control.channel,
+                            signal.control.number,
+                            signal.feedback_value(),
+                        );
                         let seen = self.activity.entry(signal.control).or_default();
                         *seen = (
                             signal.feedback_value(),
@@ -533,13 +602,14 @@ impl Controller {
                         if signal.learnable()
                             && let Some(target) = self.pending.take()
                         {
-                            if !self
-                                .preferences
-                                .bind(port.clone(), signal.control, target, session)
-                            {
-                                self.learn_error = Some(
-                                    "MIDI Learn could not assign this target. Save the project before replacing a saved mapping.",
-                                );
+                            if let Err(error) = self.preferences.bind(
+                                port.clone(),
+                                signal.control,
+                                target,
+                                session,
+                                surface,
+                            ) {
+                                self.learn_error = Some(error);
                             }
                         } else if self.profile.active.is_some()
                             && self
@@ -565,6 +635,7 @@ impl Controller {
                                 selected,
                                 was_pressed,
                                 auto_mixer,
+                                surface,
                                 &mut edits,
                             );
                         }
@@ -586,14 +657,16 @@ impl Controller {
                 }
             }
         }
+        let hosted: Vec<_> = std::mem::take(&mut edits.hosted).into_values().collect();
         let commands = edits.commands();
-        if commands.is_empty()
+        let idle = commands.is_empty() && hosted.is_empty();
+        if idle
             && enabled
             && let (Some(feedback), Some(source)) = (&mut self.feedback, &self.preferences.source)
         {
             let values = session.map_or_else(BTreeMap::new, |session| {
                 self.preferences
-                    .feedback(source, session, selected, auto_mixer)
+                    .feedback(source, session, selected, auto_mixer, surface)
             });
             if let Err(error) = feedback
                 .sent
@@ -603,13 +676,13 @@ impl Controller {
                 self.error = Some(format!("MIDI feedback stopped: {error}"));
             }
         }
-        if commands.is_empty()
+        if idle
             && let (Some(test), Some(source), Some(session)) =
                 (&mut self.test, &self.preferences.source, session)
         {
             let values = self
                 .preferences
-                .feedback(source, session, selected, auto_mixer);
+                .feedback(source, session, selected, auto_mixer, surface);
             let _ = test.sent.send(values, |packet| {
                 let [_, status, control, value] = packet.words()[0].to_be_bytes();
                 if test.reply.len() >= 3 * 256 {
@@ -622,7 +695,7 @@ impl Controller {
         if self.input.is_some() {
             ctx.request_repaint_after(Duration::from_millis(40));
         }
-        commands
+        (commands, hosted)
     }
 }
 
@@ -711,6 +784,7 @@ mod tests {
     use super::*;
 
     mod device_learn;
+    mod hosted_learn;
 
     #[derive(Default)]
     struct Storage(BTreeMap<String, String>);
@@ -783,16 +857,20 @@ mod tests {
             Some(track),
             false,
             preferences.auto_mixer,
+            None,
             &mut edits,
         );
         assert_eq!(edits.commands(), [Command::SetVolume { track, value: 1.5 }]);
 
-        preferences.bind(
-            port.clone(),
-            control.control,
-            LearnTarget::Selected(Parameter::Pan),
-            &session,
-        );
+        preferences
+            .bind(
+                port.clone(),
+                control.control,
+                LearnTarget::Selected(Parameter::Pan),
+                &session,
+                None,
+            )
+            .unwrap();
         let mut edits = Edits::default();
         preferences.apply(
             &port,
@@ -801,18 +879,19 @@ mod tests {
             Some(track),
             false,
             preferences.auto_mixer,
+            None,
             &mut edits,
         );
         let commands = edits.commands();
         assert_eq!(commands, [Command::SetPan { track, value: 1.0 }]);
         session.apply(session.stamp(), &commands).unwrap();
         assert_eq!(
-            preferences.feedback(&port, &session, Some(track), true),
+            preferences.feedback(&port, &session, Some(track), true, None),
             BTreeMap::from([(control.control, 127)]),
         );
         session.undo(session.stamp()).unwrap();
         assert_eq!(
-            preferences.feedback(&port, &session, Some(track), true)[&control.control],
+            preferences.feedback(&port, &session, Some(track), true, None)[&control.control],
             64
         );
     }
@@ -832,12 +911,15 @@ mod tests {
         assert!(Signal::decode(MidiEvent::new(1, &[0x20B0_787F]).unwrap()).is_none());
         let port = source();
         let mut preferences = Preferences::default();
-        preferences.bind(
-            port.clone(),
-            press.control,
-            LearnTarget::Fixed(track, Parameter::Mute),
-            &session,
-        );
+        preferences
+            .bind(
+                port.clone(),
+                press.control,
+                LearnTarget::Fixed(track, Parameter::Mute),
+                &session,
+                None,
+            )
+            .unwrap();
 
         let mut edits = Edits::default();
         preferences.apply(
@@ -847,6 +929,7 @@ mod tests {
             None,
             false,
             preferences.auto_mixer,
+            None,
             &mut edits,
         );
         preferences.apply(
@@ -856,6 +939,7 @@ mod tests {
             None,
             true,
             preferences.auto_mixer,
+            None,
             &mut edits,
         );
         preferences.apply(
@@ -865,6 +949,7 @@ mod tests {
             None,
             true,
             preferences.auto_mixer,
+            None,
             &mut edits,
         );
         assert_eq!(edits.commands(), [Command::SetMute { track, value: true }]);
@@ -880,12 +965,16 @@ mod tests {
         let port = source();
         let mut controller = Controller::default();
         controller.preferences.source = Some(port.clone());
-        controller.preferences.bind(
-            port.clone(),
-            signal.control,
-            LearnTarget::Fixed(old_track, Parameter::Gain),
-            &original,
-        );
+        controller
+            .preferences
+            .bind(
+                port.clone(),
+                signal.control,
+                LearnTarget::Fixed(old_track, Parameter::Gain),
+                &original,
+                None,
+            )
+            .unwrap();
         let mut storage = Storage::default();
         controller.save(&mut storage);
 
@@ -904,6 +993,7 @@ mod tests {
                 None,
                 false,
                 controller.preferences.auto_mixer,
+                None,
                 &mut edits,
             );
             edits.commands()

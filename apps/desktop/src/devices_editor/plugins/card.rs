@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::{collections::HashMap, sync::mpsc::SyncSender, time::Instant};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::mpsc::{SyncSender, TrySendError},
+    time::Instant,
+};
 
 use eframe::egui::{self, Ui};
 use ndms_plugins::{ParameterInfo, PluginDescriptor, PluginId, PluginInfo};
 
 use super::{HostCommand, POLL};
-use crate::{mixer, theme};
+use crate::{midi_monitor::hosted, mixer, theme};
+use hosted::ParameterReading;
 
 const CELL_WIDTH: f32 = 104.0;
 const ROWS: usize = 3;
@@ -30,15 +35,11 @@ impl ViewState {
     }
 }
 
-pub(super) struct ParameterReading {
-    pub(super) value: f32,
-    pub(super) text: Option<String>,
-}
-
 #[derive(Default)]
 pub(super) struct ParameterCard {
     pub(super) info: Option<PluginInfo>,
     pub(super) values: HashMap<u32, Option<ParameterReading>>,
+    held_midi: BTreeMap<u32, f32>,
     watched: Vec<u32>,
     last_read: Option<Instant>,
 }
@@ -73,15 +74,66 @@ pub(super) fn info(
 }
 
 impl ParameterCard {
+    pub(super) fn midi_surface(&self, device: hosted::Device) -> Option<hosted::Surface<'_>> {
+        Some(hosted::Surface {
+            device,
+            info: self.info.as_ref()?,
+            readings: &self.values,
+        })
+    }
+
+    pub(super) fn stage_midi(&mut self, device: hosted::Device, edit: hosted::Edit) {
+        let Some(surface) = self.midi_surface(device) else {
+            return;
+        };
+        let Some(parameter) = surface.parameter(edit.address) else {
+            return;
+        };
+        let min = f64::from(parameter.min);
+        let max = f64::from(parameter.max);
+        if (0.0..=1.0).contains(&edit.normalized) {
+            self.held_midi
+                .insert(parameter.id, (min + edit.normalized * (max - min)) as f32);
+        }
+    }
+
+    pub(super) fn has_held_midi(&self) -> bool {
+        !self.held_midi.is_empty()
+    }
+
+    pub(super) fn flush_midi(&mut self, request: &SyncSender<HostCommand>) -> bool {
+        if !self.has_held_midi() {
+            return true;
+        }
+        match request.try_send(HostCommand::SetMidiParameters(std::mem::take(
+            &mut self.held_midi,
+        ))) {
+            Ok(()) => true,
+            Err(
+                TrySendError::Full(HostCommand::SetMidiParameters(values))
+                | TrySendError::Disconnected(HostCommand::SetMidiParameters(values)),
+            ) => {
+                self.held_midi = values;
+                false
+            }
+            Err(_) => unreachable!("sent only a MIDI parameter batch"),
+        }
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
         view: &mut ViewState,
         request: &SyncSender<HostCommand>,
+        learn: Option<hosted::Device>,
     ) {
         let Some(info) = &self.info else {
             return;
         };
+        if learn.is_some() {
+            ui.label(theme::secondary("MIDI Learn changes the loaded editor. Save plug-in settings to apply them to the project."));
+            hosted::card_status(ui);
+        }
         let columns = ((ui.available_width() + ui.spacing().item_spacing.x)
             / (CELL_WIDTH + ui.spacing().item_spacing.x))
             .floor()
@@ -141,15 +193,22 @@ impl ParameterCard {
                     for parameter in row {
                         ui.push_id(parameter.id, |ui| {
                             let reading = self.values.get(&parameter.id);
-                            if let Some(value) = parameter_cell(ui, parameter, reading)
-                                && request
+                            let address = learn.map(|device| hosted::Address {
+                                device,
+                                parameter: parameter.id,
+                            });
+                            if let Some(value) = parameter_cell(ui, parameter, reading, address) {
+                                if request
                                     .try_send(HostCommand::SetParameter {
                                         id: parameter.id,
                                         value,
                                     })
-                                    .is_err()
-                            {
-                                ui.label(theme::secondary("Plug-in is busy. Try again."));
+                                    .is_ok()
+                                {
+                                    self.held_midi.remove(&parameter.id);
+                                } else {
+                                    ui.label(theme::secondary("Plug-in is busy. Try again."));
+                                }
                             }
                         });
                     }
@@ -178,7 +237,8 @@ impl ParameterCard {
 
         let now = Instant::now();
         let ids: Vec<_> = visible.iter().map(|parameter| parameter.id).collect();
-        if (self.watched != ids || self.last_read.is_none_or(|last| now - last >= POLL))
+        if !self.has_held_midi()
+            && (self.watched != ids || self.last_read.is_none_or(|last| now - last >= POLL))
             && request
                 .try_send(HostCommand::ReadParameters(ids.clone()))
                 .is_ok()
@@ -193,11 +253,17 @@ fn parameter_cell(
     ui: &mut Ui,
     parameter: &ParameterInfo,
     reading: Option<&Option<ParameterReading>>,
+    address: Option<hosted::Address>,
 ) -> Option<f32> {
     ui.vertical(|ui| {
         ui.set_width(CELL_WIDTH.min(ui.available_width()));
         ui.add(egui::Label::new(&parameter.name).truncate())
             .on_hover_text(&parameter.name);
+        if let Some(address) = address {
+            let readable =
+                reading.and_then(Option::as_ref).is_some() && hosted::writable(parameter);
+            hosted::card_controls(ui, address, &parameter.name, readable);
+        }
         let reading = match reading {
             Some(Some(reading)) => reading,
             None => {

@@ -6,15 +6,11 @@ use ndms_custom::Kind;
 
 use super::bundle::{SOURCE_LIMIT, open_regular, read_bounded};
 
-mod package;
+use super::package;
 pub(crate) use package::DraftFile;
 
 pub(crate) fn draft(path: &Path, expected: Kind) -> Result<DraftFile, String> {
-    if path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("notadevice"))
-    {
+    if package::has_extension(path) {
         return package::read(path, expected);
     }
     Ok(DraftFile {

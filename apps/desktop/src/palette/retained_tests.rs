@@ -1,0 +1,373 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::fs;
+use std::time::{Duration, Instant};
+
+use egui::accesskit::Node;
+use serde_json::{Map, json};
+
+use super::*;
+use crate::{Action, Desktop, Workspace};
+
+const READ: &str = "Read synthetic tempo";
+const EDIT: &str = "Rename and retime";
+const DESTROY: &str = "Remove synthetic track";
+
+struct PaletteFixture {
+    _directory: tempfile::TempDir,
+    paths: Vec<PathBuf>,
+    desktop: Desktop,
+    ctx: Context,
+}
+
+impl PaletteFixture {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let bundle = directory.path().join("synthetic.nota");
+        fs::create_dir_all(bundle.join("scripting")).unwrap();
+        let mut paths = Vec::new();
+        let mut items = Vec::new();
+        for (index, (title, source)) in [
+            (
+                READ,
+                "tool({name:'ReadTempo',can:'read',run(){return nota.get_transport().bpm;}});",
+            ),
+            (
+                EDIT,
+                r#"tool({name:'RenameRetime',can:'change',
+                params:{bpm:{type:'int',default:146},title:{type:'text',default:'Renamed'}},
+                run({bpm,title}){
+                    const trackId = nota.get_overview().tracks[0].id;
+                    nota.rename_track({trackId,name:title});
+                    nota.set_tempo({bpm});
+                    return {versions:typeof nota.list_versions};
+                }
+            });"#,
+            ),
+            (
+                DESTROY,
+                r#"tool({name:'RemoveTrack',can:'destroy',run(){
+                nota.remove_track({trackId:nota.get_overview().tracks[0].id});
+            }});"#,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("00000000-0000-4000-8000-{index:012}");
+            let file = format!("scripting/{id}.js");
+            let path = bundle.join(&file);
+            fs::write(&path, source).unwrap();
+            paths.push(path);
+            items.push(json!({"id":id,"file":file,"name":title,"kind":"tool"}));
+        }
+        fs::write(
+            bundle.join("project.json"),
+            json!({
+                "formatVersion":38,
+                "tracks":[{"type":1,"name":"Synthetic keys"}],
+                "scripting":{"items":items}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ctx = Context::default();
+        theme::install_offscreen(&ctx, false);
+        ctx.enable_accesskit();
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let mut desktop = Desktop::empty(None, Vec::new());
+        desktop.workspace = Some(Workspace::new(
+            ProjectDocument::open(&bundle).unwrap(),
+            &ctx,
+            false,
+        ));
+        desktop.show_welcome = false;
+        Self {
+            _directory: directory,
+            paths,
+            desktop,
+            ctx,
+        }
+    }
+
+    fn session(&mut self) -> &mut ProjectSession {
+        &mut self.desktop.workspace.as_mut().unwrap().session
+    }
+
+    fn intent(&mut self, intent: Intent) {
+        let stamp = self.session().stamp();
+        self.desktop
+            .dispatch(Action::Script(ScriptAction { stamp, intent }), &self.ctx);
+        self.assert_no_error();
+    }
+
+    fn assert_no_error(&self) {
+        if let Some(Err(error)) = &self.desktop.scripts.feedback {
+            panic!("{error}");
+        }
+    }
+
+    fn settle(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while self.desktop.scripts.pending.is_some()
+            || self.desktop.scripts.pending_approval.is_some()
+        {
+            assert!(Instant::now() < deadline, "script operation did not finish");
+            self.desktop.poll_panels(&self.ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn inspect(&mut self, index: usize) {
+        self.intent(Intent::Review(index));
+        self.intent(Intent::Approve);
+        self.settle();
+        self.assert_no_error();
+        self.intent(Intent::Inspect);
+        self.settle();
+        self.assert_no_error();
+    }
+
+    fn retain(&mut self, index: usize) {
+        self.inspect(index);
+        self.intent(Intent::Publish);
+        self.intent(Intent::KeepPublished);
+    }
+
+    fn frame(&mut self, events: Vec<egui::Event>) -> (Vec<Node>, Vec<Action>) {
+        let mut actions = Vec::new();
+        let output = self.ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 900.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| self.desktop.show_palette(ctx, &mut actions),
+        );
+        (
+            output
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .into_iter()
+                .map(|(_, node)| node)
+                .collect(),
+            actions,
+        )
+    }
+
+    fn search(&mut self, query: &str) -> Vec<Node> {
+        self.desktop.dispatch(Action::TogglePalette, &self.ctx);
+        self.frame(vec![]);
+        self.frame(vec![egui::Event::Text(query.into())]).0
+    }
+
+    fn enter(&mut self) -> Vec<Action> {
+        self.frame(
+            [true, false]
+                .into_iter()
+                .map(|pressed| egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: Some(egui::Key::Enter),
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                })
+                .collect(),
+        )
+        .1
+    }
+
+    fn palette_action(&self, title: &str, arguments: Map<String, Value>) -> Action {
+        let session = &self.desktop.workspace.as_ref().unwrap().session;
+        let tool = self
+            .desktop
+            .scripts
+            .palette_tools(session)
+            .into_iter()
+            .find(|tool| tool.title == title)
+            .unwrap();
+        Action::RunPaletteTool(tool.run(arguments))
+    }
+
+    fn apply(&mut self, actions: Vec<Action>) {
+        assert!(matches!(actions.as_slice(), [Action::RunPaletteTool(_)]));
+        for action in actions {
+            self.desktop.dispatch(action, &self.ctx);
+        }
+        self.settle();
+        self.assert_no_error();
+    }
+
+    fn result(&self) -> &Value {
+        &self
+            .desktop
+            .scripts
+            .feedback
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .outcome
+            .result
+    }
+}
+
+fn has(nodes: &[Node], title: &str) -> bool {
+    let label = format!("{title}   ·   Your tools · Script");
+    nodes.iter().any(|node| node.label() == Some(&label))
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+fn finds_and_runs_multiple_kept_tools_with_arguments_in_one_undo_step() {
+    let mut app = PaletteFixture::new();
+    app.retain(0);
+    app.retain(1);
+    assert!(app.desktop.mcp.server.is_none());
+    assert!(app.desktop.scripts.review.is_none());
+    let before = app.session().document().manifest().clone();
+    let nodes = app.search("your tools");
+    assert!(has(&nodes, READ) && has(&nodes, EDIT));
+    assert!(!has(&nodes, DESTROY));
+    let actions = app.enter();
+    app.apply(actions);
+    assert_eq!(app.result().as_f64(), Some(120.0));
+    assert!(!app.session().can_undo());
+
+    let invalid = app.palette_action(EDIT, Map::from_iter([("bpm".into(), json!("invalid"))]));
+    app.desktop.dispatch(invalid, &app.ctx);
+    assert!(
+        matches!(&app.desktop.scripts.feedback, Some(Err(error)) if error.contains("invalid value"))
+    );
+    assert_eq!(app.session().document().manifest(), &before);
+
+    let nodes = app.search("user_renameretime");
+    assert!(has(&nodes, EDIT));
+    assert!(app.enter().is_empty());
+    let (nodes, _) = app.frame(vec![]);
+    assert!(
+        nodes
+            .iter()
+            .any(|node| node.label() == Some("Run") && !node.is_disabled())
+    );
+    let actions = app.enter();
+    app.apply(actions);
+    assert_eq!(*app.result(), json!({"versions":"undefined"}));
+    let session = app.session();
+    assert_eq!(session.playback_tempo().unwrap().bpm_at(0.0), 146.0);
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["name"],
+        "Renamed"
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+fn stale_forms_and_withdrawn_kept_actions_cannot_edit() {
+    let mut app = PaletteFixture::new();
+    app.retain(0);
+    app.retain(1);
+    let old_stamp = app.palette_action(EDIT, Map::new());
+    let session = app.session();
+    session
+        .apply(
+            session.stamp(),
+            &[ndms_session::Command::SetTempo { bpm: 140.0 }],
+        )
+        .unwrap();
+    app.desktop.dispatch(old_stamp, &app.ctx);
+    assert!(
+        matches!(&app.desktop.scripts.feedback, Some(Err(error)) if error.contains("project changed"))
+    );
+    let session = app.session();
+    session.undo(session.stamp()).unwrap();
+    let before = session.document().manifest().clone();
+
+    let nodes = app.search("your tools");
+    assert!(has(&nodes, READ) && has(&nodes, EDIT));
+    let source = fs::read(&app.paths[0]).unwrap();
+    fs::write(&app.paths[0], b"// Changed before Enter").unwrap();
+    assert!(app.enter().is_empty());
+    let (nodes, _) = app.frame(vec![]);
+    assert!(has(&nodes, EDIT) && !has(&nodes, READ));
+    fs::write(&app.paths[0], source).unwrap();
+    app.desktop.dispatch(Action::TogglePalette, &app.ctx);
+
+    let nodes = app.search(EDIT);
+    assert!(has(&nodes, EDIT));
+    assert!(app.enter().is_empty());
+    let source = fs::read(&app.paths[1]).unwrap();
+    fs::write(&app.paths[1], b"// Changed after review").unwrap();
+    let (nodes, _) = app.frame(vec![]);
+    assert!(
+        nodes
+            .iter()
+            .any(|node| node.label() == Some("Run") && node.is_disabled())
+    );
+    assert!(app.enter().is_empty());
+    app.desktop.dispatch(Action::TogglePalette, &app.ctx);
+    fs::write(&app.paths[1], source).unwrap();
+    let old_action = app.palette_action(EDIT, Map::new());
+    let publication = app.desktop.scripts.kept[1].clone();
+
+    app.desktop
+        .dispatch(app.palette_action(EDIT, Map::new()), &app.ctx);
+    assert!(app.desktop.scripts.pending.is_some());
+    app.intent(Intent::WithdrawKept(publication));
+    app.settle();
+    assert!(matches!(app.desktop.scripts.feedback, Some(Err(_))));
+    assert_eq!(app.session().document().manifest(), &before);
+    let nodes = app.search("your tools");
+    assert!(has(&nodes, READ));
+    assert!(!has(&nodes, EDIT));
+    app.desktop.dispatch(Action::TogglePalette, &app.ctx);
+
+    app.retain(1);
+    app.desktop.dispatch(old_action, &app.ctx);
+    assert!(
+        matches!(&app.desktop.scripts.feedback, Some(Err(error)) if error.contains("approval ended"))
+    );
+    assert_eq!(app.session().document().manifest(), &before);
+    assert!(!app.session().can_undo());
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+fn reviewed_destructive_palette_tool_still_requires_confirmation() {
+    let mut app = PaletteFixture::new();
+    app.retain(0);
+    app.inspect(2);
+    let stamp = app.session().stamp();
+    let nodes = app.search("your tools");
+    assert!(has(&nodes, DESTROY) && has(&nodes, READ));
+    let actions = app.enter();
+    app.apply(actions);
+    assert_eq!(app.session().stamp(), stamp);
+    let confirmation = app.desktop.scripts.confirmation.as_ref().unwrap().id;
+    app.intent(Intent::ResolveDestroy {
+        id: confirmation,
+        confirm: true,
+    });
+    assert_eq!(
+        app.session().document().manifest()["tracks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    let session = app.session();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["name"],
+        "Synthetic keys"
+    );
+    assert!(!session.can_undo());
+}

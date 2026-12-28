@@ -2,9 +2,13 @@
 
 mod bundle;
 pub(crate) mod import;
+mod package;
 mod remembered;
+mod source_share;
+pub(crate) use source_share::ReviewedAudioSource;
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ndms_custom::{Approval, Kind, Program, ProgramDescription, ProgramDigest, SavedState};
@@ -28,11 +32,32 @@ pub(crate) struct Device {
 }
 
 pub(crate) enum Action {
-    Inspect { stamp: Stamp, device: Device },
-    Approve { stamp: Stamp, review: Arc<Review> },
-    Remember { stamp: Stamp, review: Arc<Review> },
-    Revoke { stamp: Stamp, device: Device },
-    ClearFault { stamp: Stamp, device: Device },
+    Inspect {
+        stamp: Stamp,
+        device: Device,
+    },
+    Export {
+        stamp: Stamp,
+        device: Device,
+        path: PathBuf,
+        reviewed: Option<Arc<Review>>,
+    },
+    Approve {
+        stamp: Stamp,
+        review: Arc<Review>,
+    },
+    Remember {
+        stamp: Stamp,
+        review: Arc<Review>,
+    },
+    Revoke {
+        stamp: Stamp,
+        device: Device,
+    },
+    ClearFault {
+        stamp: Stamp,
+        device: Device,
+    },
 }
 
 pub(crate) enum Notice {
@@ -47,6 +72,7 @@ pub(crate) enum Notice {
         remembered: bool,
     },
     Revoked(Device),
+    Exported(Device),
     Forgotten,
     Inactive,
     FaultCleared,
@@ -77,6 +103,8 @@ struct Consent {
     program: Program,
     token: Approval,
     samples: [Option<CustomSample>; 8],
+    source_lease: Arc<()>,
+    source_stamp: Stamp,
     telemetry: Arc<CustomTelemetry>,
 }
 
@@ -213,7 +241,16 @@ impl Approvals {
     }
 
     pub(crate) fn refresh(&mut self, session: &ProjectSession) {
-        self.active.retain(|_, grant| grant.review.matches(session));
+        self.active.retain(|_, grant| {
+            if !grant.review.matches(session) {
+                return false;
+            }
+            if grant.source_stamp != session.stamp() {
+                grant.source_stamp = session.stamp();
+                grant.source_lease = Arc::new(());
+            }
+            true
+        });
     }
 
     pub(crate) fn apply(
@@ -223,6 +260,7 @@ impl Approvals {
     ) -> Result<Notice, String> {
         let stamp = match &action {
             Action::Inspect { stamp, .. }
+            | Action::Export { stamp, .. }
             | Action::Approve { stamp, .. }
             | Action::Remember { stamp, .. }
             | Action::Revoke { stamp, .. }
@@ -248,6 +286,27 @@ impl Approvals {
                     telemetry,
                     remembered,
                 })
+            }
+            Action::Export {
+                device,
+                path,
+                reviewed,
+                ..
+            } => {
+                if !resolve(session, device).is_some_and(|(_, row)| row["pluginId"].is_null()) {
+                    return Err("This custom device was replaced.".into());
+                }
+                let review = Review::read(session, device)?;
+                if reviewed
+                    .is_some_and(|old| old.device != device || old.identity != review.identity)
+                {
+                    return Err(
+                        "The saved inputs changed. Inspect the current device before exporting."
+                            .into(),
+                    );
+                }
+                package::write(&path, session.document(), &review)?;
+                Ok(Notice::Exported(device))
             }
             Action::Approve { review, .. } | Action::Remember { review, .. } => {
                 if !review.matches(session) {
@@ -342,6 +401,8 @@ impl Approvals {
                 program,
                 token,
                 samples,
+                source_lease: Arc::new(()),
+                source_stamp: session.stamp(),
                 telemetry: telemetry.clone(),
             },
         );

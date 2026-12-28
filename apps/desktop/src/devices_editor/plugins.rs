@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use ndms_project::ProjectDocument;
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, TrackId};
 
 use super::{BinarySelection, Card, DeviceEditorEdit, HostedApproval, read_hosted_state};
-use crate::{playback::installed_worker as worker, theme};
+use crate::{midi_monitor::hosted, playback::installed_worker as worker, theme};
 
 mod binaries;
 mod card;
@@ -22,7 +22,8 @@ mod project_save;
 use project_save::{Capture, Snapshot};
 
 use binaries::BinaryInspector;
-use card::{ParameterCard, ParameterReading, ViewState};
+use card::{ParameterCard, ViewState};
+use hosted::ParameterReading;
 
 const APPROVED: PluginId = PluginId::AppleLowPass;
 const WORKER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -86,6 +87,7 @@ enum HostCommand {
     CloseWindow,
     ReadParameters(Vec<u32>),
     SetParameter { id: u32, value: f32 },
+    SetMidiParameters(BTreeMap<u32, f32>),
     Save(Option<Vec<(u32, f32)>>),
     Snapshot(Option<Snapshot>, SyncSender<project_save::SnapshotReply>),
     Close,
@@ -111,7 +113,56 @@ enum HostEvent {
     Failed(String),
 }
 
+impl ActiveEditor {
+    fn midi_enabled(&self) -> bool {
+        self.capture.is_none()
+            && self.mcp.is_none()
+            && matches!(
+                self.phase,
+                Phase::EditorOpen | Phase::EditorClosed | Phase::EditorUnavailable
+            )
+    }
+
+    fn midi_surface(&self) -> Option<hosted::Surface<'_>> {
+        self.midi_enabled().then_some(())?;
+        self.parameters.midi_surface(self.target.midi_device())
+    }
+}
+
 impl super::DeviceEditor {
+    pub(crate) fn hosted_midi_surface(
+        &self,
+        session: &ProjectSession,
+    ) -> Option<hosted::Surface<'_>> {
+        let editor = self.plugins.editor.as_ref()?;
+        editor
+            .target
+            .matches(session, &self.plugins.binaries)
+            .then_some(())?;
+        editor.midi_surface()
+    }
+
+    pub(crate) fn stage_hosted_midi(
+        &mut self,
+        ctx: &Context,
+        session: &ProjectSession,
+        edits: Vec<hosted::Edit>,
+    ) {
+        let Some(editor) = self.plugins.editor.as_mut().filter(|editor| {
+            editor.midi_enabled() && editor.target.matches(session, &self.plugins.binaries)
+        }) else {
+            return;
+        };
+        for edit in edits {
+            editor
+                .parameters
+                .stage_midi(editor.target.midi_device(), edit);
+        }
+        if !editor.parameters.flush_midi(&editor.request) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(10));
+        }
+    }
+
     pub(crate) fn editor_input(
         &mut self,
         ctx: &Context,
@@ -448,10 +499,9 @@ impl PluginInspector {
             return;
         };
         let binary = self.binaries.approved(plugin).cloned();
-        let current = self
-            .editor
-            .as_ref()
-            .filter(|editor| editor.target.device == card.id);
+        let current = self.editor.as_ref().filter(|editor| {
+            editor.target.device == card.id && editor.target.matches(session, &self.binaries)
+        });
         let info = current.and_then(|editor| editor.parameters.info.as_ref());
         let descriptor = info.map(|info| &info.descriptor).or_else(|| {
             self.binaries
@@ -583,7 +633,15 @@ impl PluginInspector {
                         editor.phase = pending;
                         return;
                     }
-                    if ui.button("Save plug-in settings").clicked()
+                    if ui
+                        .add_enabled(
+                            !editor.parameters.has_held_midi(),
+                            egui::Button::new("Save plug-in settings"),
+                        )
+                        .on_disabled_hover_text(
+                            "Waiting for the plug-in to receive the MIDI changes.",
+                        )
+                        .clicked()
                         && editor
                             .request
                             .try_send(HostCommand::Save(
@@ -604,12 +662,24 @@ impl PluginInspector {
                         return;
                     }
                     if view.full {
-                        editor.parameters.show(ui, &mut view, &editor.request);
+                        let learn =
+                            editor.midi_enabled() && editor.target.matches(session, &self.binaries);
+                        editor.parameters.show(
+                            ui,
+                            &mut view,
+                            &editor.request,
+                            learn.then(|| editor.target.midi_device()),
+                        );
                         view.store(ui);
                     }
                 }
             }
         } else {
+            if view.full {
+                ui.label(theme::secondary(
+                    "Load plug-in parameters to use MIDI Learn mappings for this device.",
+                ));
+            }
             let parameters = view.full && ui.button("Load plug-in parameters").clicked();
             let native = supports_native_editor(plugin)
                 && ui
@@ -659,6 +729,15 @@ pub(super) fn plugin_id(card: Card<'_>) -> Option<PluginId> {
 }
 
 impl Target {
+    fn midi_device(&self) -> hosted::Device {
+        hosted::Device {
+            generation: self.generation,
+            track: self.track,
+            id: self.device,
+            plugin: self.plugin,
+        }
+    }
+
     fn from_card(
         session: &ProjectSession,
         track: TrackId,
@@ -904,6 +983,15 @@ fn run_editor(
                 host.set_parameter(id, value)
                     .map_err(|error| error.to_string())?;
                 if !send_parameters(&mut host, [id], event)? {
+                    break;
+                }
+            }
+            Ok(HostCommand::SetMidiParameters(values)) => {
+                for (&id, &value) in &values {
+                    host.set_parameter(id, value)
+                        .map_err(|error| error.to_string())?;
+                }
+                if !send_parameters(&mut host, values.into_keys(), event)? {
                     break;
                 }
             }

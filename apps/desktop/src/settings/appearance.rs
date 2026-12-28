@@ -59,6 +59,13 @@ impl Editor {
                 });
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label(tr("Detail panel tabs"));
+            for (text, caption) in [(false, "Icons"), (true, "Text")] {
+                ui.selectable_value(&mut draft.detail_tab_text, text, tr(caption))
+                    .labelled_by(label.id);
+            }
+        });
         let appearance = &mut draft.appearance;
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Clips"));
@@ -74,7 +81,7 @@ impl Editor {
             ui.label(tr("Waveform"));
             for (style, label) in [
                 (WaveformStyle::Smooth, "Smooth"),
-                (WaveformStyle::Solid, "Solid"),
+                (WaveformStyle::Solid, "Solid waveform"),
                 (WaveformStyle::Bars, "Bars"),
             ] {
                 ui.selectable_value(&mut appearance.waveform_style, style, tr(label));

@@ -45,6 +45,8 @@ pub(crate) struct ProjectView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shared_samples: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) shared_sources: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) sample_import: Option<crate::sample_info::import::Descriptor>,
     pub twins: std::collections::BTreeMap<u32, crate::twin::TwinTrack>,
     pub factory_drum_kits: Vec<ndms_session::FactoryKitRow>,

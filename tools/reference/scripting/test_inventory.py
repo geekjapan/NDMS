@@ -19,7 +19,7 @@ class InventoryTest(unittest.TestCase):
         self.source = self.root / "crates/scripts/src"
         self.source.mkdir(parents=True)
         (self.source / "sample_info").mkdir()
-        for file in ("prelude.js", "wire.rs", "worker.rs", "theme.rs", "factory_kits.rs", "mosaic.rs",
+        for file in ("prelude.js", "wire.rs", "worker.rs", "theme.rs", "source_reads.rs", "factory_kits.rs", "mosaic.rs",
                      "sample_info/library.rs", "sample_info/import.rs"):
             shutil.copyfile(ROOT / "crates/scripts/src" / file, self.source / file)
 
@@ -31,6 +31,10 @@ class InventoryTest(unittest.TestCase):
             self.assertIn("requires", inventory[name])
             self.assertNotIn(name, advertised)
         self.assertEqual(inventory["find_similar_samples"]["requires"], "shared sample catalog")
+        for name in ("list_user_tools", "read_user_tool", "read_custom_device"):
+            self.assertEqual(inventory[name]["kind"], "read")
+            self.assertIn("shared for one local run", inventory[name]["requires"])
+            self.assertNotIn(name, advertised)
         for name in ("add_drum_kit_track", "add_rhythm_kit_track"):
             self.assertEqual(inventory[name]["kind"], "change")
             self.assertEqual(inventory[name]["requires"], "local run with factory kits")
@@ -73,6 +77,8 @@ class InventoryTest(unittest.TestCase):
             ("mosaic.rs", '"load_mosaic_preset"', '"replacement"'),
             ("worker.rs", "samples_shared && state.borrow().project.sample_import.is_some()", "samples_shared"),
             ("worker.rs", '"get_theme" => theme_file_available', '"get_theme" => true'),
+            ("worker.rs", "view.provides(name)", "true"),
+            ("source_reads.rs", "self.tool.is_some()", "true"),
         ):
             with self.subTest(before=before):
                 path = self.source / file

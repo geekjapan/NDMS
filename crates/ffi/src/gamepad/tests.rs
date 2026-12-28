@@ -1,72 +1,30 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::time::Duration;
+use std::ffi::CStr;
+
+use ndms_io::gamepad::Sample;
 
 use super::*;
 use crate::{nota_engine_create, nota_engine_destroy};
-
-fn reading(token: usize, button: Option<usize>, axes: [f32; AXES]) -> Reading<'static> {
-    let mut buttons = [false; BUTTON_IDS.len()];
-    if let Some(button) = button {
-        buttons[button] = true;
-    }
-    Reading {
-        token,
-        name: c"テスト Gamepad",
-        buttons,
-        axes,
-    }
-}
-
-#[test]
-fn sampling_keeps_button_edges_and_latest_axes_after_a_slot_moves() {
-    let mut input = Input::default();
-    input.update(&[
-        reading(10, Some(0), [0.0; AXES]),
-        reading(20, Some(11), [-1.0, 0.10, 1.0, f32::NAN, 0.5, 2.0]),
-    ]);
-    input.update(&[reading(20, Some(11), [-1.0, 0.10, 1.0, f32::NAN, 0.5, 2.0])]);
-    assert_eq!(input.devices.len(), 1);
-    assert_eq!(input.devices[0].axes, [0, 64, 127, 64, 64, 127]);
-    assert_eq!(
-        input.next_event(),
-        Some(NotaGamepadButtonEvent {
-            pressed: 1,
-            button_id: -1003,
-            pad: 0
-        })
-    );
-    assert_eq!(input.next_event(), None);
-
-    input.update(&[reading(20, None, [0.0; AXES])]);
-    assert_eq!(
-        input.next_event(),
-        Some(NotaGamepadButtonEvent {
-            pressed: 0,
-            button_id: -1003,
-            pad: 0
-        })
-    );
-    assert_eq!(input.next_event(), None);
-}
 
 #[test]
 fn ffi_drains_synthetic_gamepad_and_stop_clears_the_engine_state() {
     let engine = nota_engine_create();
     assert!(!engine.is_null());
-    let (ready, wait) = std::sync::mpsc::channel();
     assert!(access(engine, false, false, |engine| {
-        engine.gamepad.start_worker(move |inputs, stop| {
-            inputs
-                .lock()
-                .unwrap()
-                .update(&[reading(9, Some(6), [0.0, -1.0, 1.0, 0.5, 1.0, 0.0])]);
-            ready.send(()).unwrap();
-            let _ = stop.recv();
-        });
+        let mut buttons = [false; 12];
+        buttons[6] = true;
+        engine.gamepad.source.sample(
+            &[Sample {
+                token: 9,
+                name: c"テスト Gamepad",
+                buttons,
+                axes: [0.0, -1.0, 1.0, 0.5, 1.0, 0.0],
+            }],
+            0,
+        );
         true
     }));
-    wait.recv_timeout(Duration::from_secs(5)).unwrap();
 
     assert_eq!(nota_gamepad_count(engine), 1);
     assert_eq!(
@@ -119,4 +77,62 @@ fn ffi_drains_synthetic_gamepad_and_stop_clears_the_engine_state() {
     );
     nota_engine_destroy(engine);
     assert_eq!(nota_gamepad_count(engine), 0);
+}
+
+#[test]
+fn gamepad_ffi_makes_room_for_a_release_after_another_pad_unplugs() {
+    fn sample(token: usize, pressed: bool) -> Sample<'static> {
+        let mut buttons = [false; 12];
+        buttons[0] = pressed;
+        Sample {
+            token,
+            name: c"Synthetic controller",
+            buttons,
+            axes: [0.; AXES],
+        }
+    }
+
+    let engine = nota_engine_create();
+    let samples = |values: &[Sample<'_>], time| {
+        access(engine, false, false, |engine| {
+            engine.gamepad.source.sample(values, time);
+            true
+        })
+    };
+    let mut edge = std::mem::MaybeUninit::uninit();
+    assert!(samples(&[sample(1, false), sample(2, true)], 0));
+    assert_eq!(
+        unsafe { nota_gamepad_poll_events(engine, edge.as_mut_ptr(), 1) },
+        1
+    );
+    assert_eq!(
+        unsafe { edge.assume_init_read() },
+        NotaGamepadButtonEvent {
+            pressed: 1,
+            button_id: 1,
+            pad: 1
+        }
+    );
+    for time in 1..=255 {
+        assert!(samples(&[sample(1, time % 2 == 1), sample(2, true)], time));
+    }
+    assert!(samples(&[sample(2, false)], 256));
+    assert_eq!(nota_gamepad_count(engine), 1);
+    assert_eq!(
+        unsafe { nota_gamepad_poll_events(engine, edge.as_mut_ptr(), 1) },
+        1
+    );
+    assert_eq!(
+        unsafe { edge.assume_init_read() },
+        NotaGamepadButtonEvent {
+            pressed: 0,
+            button_id: 1,
+            pad: 0
+        }
+    );
+    assert_eq!(
+        unsafe { nota_gamepad_poll_events(engine, edge.as_mut_ptr(), 1) },
+        0
+    );
+    nota_engine_destroy(engine);
 }

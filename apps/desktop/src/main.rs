@@ -420,6 +420,7 @@ struct Desktop {
     downloads: downloads::Downloads,
     downloads_visible: bool,
     editor_visible: bool,
+    devices_detail_visible: bool,
     clip_maximized: bool,
     focus_clip_toggle: bool,
     view: View,
@@ -582,6 +583,7 @@ impl Desktop {
             analysis: analysis::AnalysisPanel::default(),
             analysis_visible: false,
             editor_visible: false,
+            devices_detail_visible: false,
             clip_maximized: false,
             focus_clip_toggle: false,
             view: View::Arrangement,
@@ -698,6 +700,7 @@ impl Desktop {
         self.articulation.reset_project();
         self.reset_connections();
         self.editor_visible = false;
+        self.devices_detail_visible = false;
         self.clip_maximized = false;
         self.focus_clip_toggle = false;
         self.view = View::Arrangement;
@@ -1764,19 +1767,34 @@ impl Desktop {
         if !explicit && !self.settings.current.open_detail_on_select {
             return;
         }
-        let Some(workspace) = &self.workspace else {
+        let Some(workspace) = &mut self.workspace else {
             return;
         };
         let Some(selection) = workspace.arrangement.selection else {
             return;
         };
         if selection.clip.is_some() {
+            if explicit {
+                workspace.editor.select_detail_tab(false);
+            }
             self.editor_visible = true;
+            self.devices_detail_visible = false;
         } else if explicit || !self.editor_visible && !workspace.editor.is_floating() {
-            self.show_inspector = true;
-            self.inspector = Inspector::Devices;
+            self.show_devices_detail();
         }
         ctx.request_repaint();
+    }
+
+    fn show_devices_detail(&mut self) {
+        self.devices_detail_visible = true;
+        self.clip_maximized = false;
+        self.focus_clip_toggle = false;
+        if let Some(workspace) = &mut self.workspace
+            && !workspace.editor.is_floating()
+        {
+            self.editor_visible = false;
+            workspace.editor.cancel_gestures();
+        }
     }
 
     fn dispatch(&mut self, action: Action, ctx: &Context) {
@@ -1961,7 +1979,13 @@ impl Desktop {
             Action::ImportMidi(stamp, target, drop) => {
                 self.begin_midi_drop(ctx, stamp, target, drop);
             }
-            Action::OpenClipEditor => self.editor_visible = true,
+            Action::OpenClipEditor => {
+                self.editor_visible = true;
+                self.devices_detail_visible = false;
+                if let Some(workspace) = &mut self.workspace {
+                    workspace.editor.select_detail_tab(false);
+                }
+            }
             Action::ShowSelectionDetail(detail) => self.show_selection_detail(detail, ctx),
             Action::ClipClipboard(action) => {
                 let Some(workspace) = &mut self.workspace else {
@@ -2090,6 +2114,10 @@ impl Desktop {
                         }
                         None => ScriptSessionSelection::None,
                     });
+                    let can_capture = !self.recording.busy()
+                        && action.requested_source().is_none_or(|device| {
+                            self.device_editor.selected_for_script(workspace) == Some(device)
+                        });
                     if self.scripts.dispatch_local(
                         action,
                         &mut workspace.session,
@@ -2100,8 +2128,7 @@ impl Desktop {
                             loop_record_replace: self.recording.loop_record_replace(),
                             session_selection,
                         },
-                        (!self.recording.busy())
-                            .then_some((&mut self.playback, &mut self.script_scene_capture)),
+                        can_capture.then_some((&mut self.playback, &mut self.script_scene_capture)),
                         self.mcp.server.as_ref(),
                     ) {
                         self.revision_changed(ctx);
@@ -2158,8 +2185,15 @@ impl Desktop {
                     return;
                 }
                 let result = arrangement::add_track::commands(&workspace.session, add, |id| {
-                    self.device_editor
-                        .approved_instrument_name(stamp.generation, id)
+                    self.settings
+                        .current
+                        .plugin_visibility
+                        .enabled(id)
+                        .then(|| {
+                            self.device_editor
+                                .approved_instrument_name(stamp.generation, id)
+                        })
+                        .flatten()
                 });
                 let (track, commands) = match result {
                     Ok(result) => result,
@@ -2411,6 +2445,15 @@ impl Desktop {
     }
 
     fn poll_panels(&mut self, ctx: &Context) {
+        let preview_available = self.browser_visible
+            && !self.clip_maximized
+            && !self.recording.busy()
+            && self.pending_project_save.is_none()
+            && self.modal.is_none()
+            && !self.exit_approved;
+        if !preview_available {
+            self.browser.stop_audition();
+        }
         if self.pending_project_save.is_some() {
             return;
         }
@@ -2435,9 +2478,10 @@ impl Desktop {
         let import = self
             .browser
             .pump(ctx, &mut workspace.session, track, self.playback.beat);
-        if self.browser_visible && !self.recording.busy() {
-            self.browser.pump_sample_player(ctx, &mut self.playback);
+        if preview_available {
+            self.browser.pump_previews(ctx, &mut self.playback);
         }
+        self.scripts.selection_changed(ctx, workspace);
         self.scripts.poll_with_transport(
             &mut workspace.session,
             ctx,
@@ -2447,6 +2491,7 @@ impl Desktop {
                 loop_record_replace: self.recording.loop_record_replace(),
                 session_selection: None,
             },
+            self.playback.listener_session_clock(),
         );
         if workspace.session.stamp() != previous {
             self.revision_changed(ctx);
@@ -2636,7 +2681,7 @@ impl Desktop {
         }
     }
 
-    fn tick(&mut self, ctx: &Context) {
+    fn tick(&mut self, ctx: &Context) -> bool {
         if self.modal.is_some()
             || self.recording.busy()
             || self.export.is_some()
@@ -2657,13 +2702,18 @@ impl Desktop {
                 &workspace.song.tempo,
                 end_beat,
                 self.recording.capturing(),
+                |launch| self.scripts.launched(ctx, launch),
             );
             if previous != workspace.session.stamp() {
                 self.revision_changed(ctx);
             }
         }
         self.recording.sync_asio_input(self.playback.asio_input());
-        self.recording_tick(ctx);
+        // A gamepad can still have timestamped input waiting in the desktop poll.
+        let recording_after_typing = self.recording.gamepad_take().is_some();
+        if !recording_after_typing {
+            self.recording_tick(ctx);
+        }
         if !self.recording.session_capture() {
             while let Some(event) = self.playback.recording_session_event() {
                 self.playback.accept_scene_snapshot_event(event);
@@ -2703,6 +2753,14 @@ impl Desktop {
             } else {
                 ctx.request_repaint_after(next.saturating_duration_since(now));
             }
+        }
+        recording_after_typing
+    }
+
+    fn finish_frame_input(&mut self, ctx: &Context, recording_after_typing: bool) {
+        self.typing_input(ctx);
+        if recording_after_typing {
+            self.recording_tick(ctx);
         }
     }
 
@@ -2881,6 +2939,9 @@ impl Desktop {
                 .workspace
                 .as_ref()
                 .is_some_and(|workspace| workspace.arrangement.headers_focused(ctx));
+        if self.scripts_visible && !self.show_welcome && !popup_open && text_active.is_none() {
+            self.scripts.patch_graph_history_shortcuts(ctx);
+        }
         ctx.input_mut(|input| {
             for (id, action) in [
                 (New, Action::Transition(Transition::New)),
@@ -3105,7 +3166,7 @@ impl eframe::App for Desktop {
         #[cfg(not(target_os = "macos"))]
         let menu_requested = false;
         self.defer_quit(ctx, close_requested, menu_requested, &mut deferred);
-        self.tick(ctx);
+        let recording_after_typing = self.tick(ctx);
         if !self.recording.capturing() && !self.exit_approved {
             let session = self.workspace.as_ref().map(|workspace| &workspace.session);
             if let Some(action) = self.device_editor.poll_custom_action() {
@@ -3158,11 +3219,15 @@ impl eframe::App for Desktop {
         let mut actions = Vec::new();
         self.shortcuts(ctx, &mut deferred);
         let drawn = self.workspace.as_ref().map(|w| w.session.stamp());
+        self.midi_monitor.prepare_hosted_card(
+            ctx,
+            self.workspace.as_ref().map(|workspace| &workspace.session),
+        );
         self.draw(ctx, &mut actions);
         if let Some(edit) = self.device_editor.take_compare_edit() {
             actions.push(Action::DeviceEditorEdit(edit));
         }
-        self.typing_input(ctx);
+        self.finish_frame_input(ctx, recording_after_typing);
         actions.extend(deferred);
         for action in actions {
             self.dispatch(action, ctx);
@@ -3178,22 +3243,25 @@ impl eframe::App for Desktop {
         if !self.mcp.host.controllers.simulation_requested() {
             self.midi_monitor.clear_simulator();
         }
-        let controls = self.midi_monitor.poll(
+        let selected = workspace.and_then(Workspace::selected_track);
+        let controls = self.midi_monitor.poll_hosted(
             ctx,
             workspace.map(|ws| &ws.session),
-            workspace.and_then(Workspace::selected_track),
+            selected,
             !self.exit_approved
                 && self.modal.is_none()
                 && self.pending_project_save.is_none()
                 && !self.settings.is_open()
                 && !self.recording.busy()
                 && self.after_export.is_none(),
+            &mut self.device_editor,
+            |note, channel, number, value| {
+                self.scripts
+                    .midi_event(ctx, selected, note, channel, number, value)
+            },
         );
         if !controls.is_empty() {
             self.dispatch(Action::Commands(controls), ctx);
-        }
-        if !self.browser_visible || self.clip_maximized || self.recording.busy() {
-            self.browser.stop_audition();
         }
         self.sync_mcp_appearance_view();
         self.poll_panels(ctx);

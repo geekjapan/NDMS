@@ -272,7 +272,7 @@ impl SettingsPane {
             },
             |ctx| {
                 self.settings.capture(ctx);
-                self.settings.show(ctx, true, |_, _, _| {});
+                self.settings.show(ctx, true, &[], |_, _, _| {});
             },
         );
     }

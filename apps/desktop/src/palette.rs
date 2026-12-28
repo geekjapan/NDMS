@@ -17,6 +17,7 @@ pub(crate) struct Palette {
     target: Option<(Stamp, ClipId)>,
     query: String,
     index: usize,
+    selected_tool: Option<PaletteTool>,
     focus_search: bool,
     form: Option<Form>,
 }
@@ -67,7 +68,15 @@ impl ResultItem<'_> {
 
     fn matches(&self, query: &str) -> bool {
         let (name, description, category) = self.text();
-        let search = format!("{name} {description} {category}").to_lowercase();
+        let search = match self {
+            Self::Tool(tool) => format!(
+                "{name} {description} {category} {} {}",
+                tool.declaration.name,
+                tool.declaration.mcp_name(),
+            ),
+            _ => format!("{name} {description} {category}"),
+        }
+        .to_lowercase();
         query.split_whitespace().all(|word| search.contains(word))
     }
 
@@ -182,9 +191,11 @@ impl Desktop {
             self.toggle_palette(ctx);
             return;
         }
-        let tool = can_edit
-            .then(|| self.scripts.palette_tool(&workspace.session))
-            .flatten();
+        let tools = if can_edit {
+            self.scripts.palette_tools(&workspace.session)
+        } else {
+            Vec::new()
+        };
         if !can_edit && palette.form.take().is_some() {
             palette.focus_search = true;
         }
@@ -192,17 +203,18 @@ impl Desktop {
             ui.set_width((ui.ctx().content_rect().width() - 36.0).clamp(0.0, 484.0));
             ui.heading("Command palette");
             if let Some(form) = &mut palette.form {
-                let outcome = form.show(ui, tool.as_ref(), workspace);
+                let current = tools.iter().find(|tool| **tool == form.tool);
+                let outcome = form.show(ui, current, workspace);
                 if matches!(outcome, FormOutcome::Cancel) {
                     palette.form = None;
                     palette.focus_search = true;
                 }
                 if let FormOutcome::Run(action) = outcome {
-                    return Some(Action::RunPaletteTool(action));
+                    return Some(Action::RunPaletteTool(*action));
                 }
                 None
             } else {
-                palette.search(ui, tool.as_ref(), can_edit.then_some(workspace), commands)
+                palette.search(ui, &tools, can_edit.then_some(workspace), commands)
             }
         });
         if let Some(action) = modal.inner {
@@ -233,8 +245,7 @@ impl Desktop {
             && palette_target(workspace) == Some((stamp, clip))
         {
             workspace.editor.queue_palette_transform(stamp, clip, name);
-            self.editor_visible = true;
-            ctx.request_repaint();
+            self.show_selection_detail(crate::arrangement::SelectionDetail::Open, ctx);
         }
     }
 }
@@ -255,6 +266,7 @@ impl Palette {
             target: palette_target(workspace),
             query: String::new(),
             index: 0,
+            selected_tool: None,
             focus_search: true,
             form: None,
         }
@@ -263,7 +275,7 @@ impl Palette {
     fn search(
         &mut self,
         ui: &mut Ui,
-        tool: Option<&PaletteTool>,
+        tools: &[PaletteTool],
         workspace: Option<&Workspace>,
         commands: [ResultItem<'_>; 3],
     ) -> Option<Action> {
@@ -290,13 +302,14 @@ impl Palette {
         }
         if search.changed() {
             self.index = 0;
+            self.selected_tool = None;
         }
         let query = self.query.to_lowercase();
         let target = self
             .target
             .filter(|target| Some(*target) == workspace.and_then(palette_target));
-        let results: Vec<_> = tool
-            .into_iter()
+        let results: Vec<_> = tools
+            .iter()
             .map(ResultItem::Tool)
             .chain(
                 workspace
@@ -317,15 +330,30 @@ impl Palette {
             .collect();
 
         if results.is_empty() {
+            self.selected_tool = None;
             ui.label("No matching commands");
             return None;
+        }
+        if let Some(selected) = &self.selected_tool
+            && let Some(index) = results
+                .iter()
+                .position(|item| matches!(item, ResultItem::Tool(tool) if *tool == selected))
+        {
+            self.index = index;
         }
         self.index = self
             .index
             .saturating_sub(usize::from(up))
             .saturating_add(usize::from(down))
             .min(results.len() - 1);
+        let selected_tool = match results[self.index] {
+            ResultItem::Tool(tool) => Some(tool),
+            _ => None,
+        };
+        let changed = self.selected_tool.as_ref() != selected_tool;
+        self.selected_tool = selected_tool.cloned();
         let mut picked = (enter
+            && (!changed || search.changed() || up || down)
             && (enter_press || !matches!(results[self.index], ResultItem::Command { .. })))
         .then_some(self.index);
         egui::ScrollArea::vertical()
@@ -398,7 +426,7 @@ struct Form {
 enum FormOutcome {
     Wait,
     Cancel,
-    Run(crate::scripting::ScriptAction),
+    Run(Box<crate::scripting::ScriptAction>),
 }
 
 impl Form {
@@ -498,7 +526,7 @@ impl Form {
             if (run || enter)
                 && let Ok(arguments) = arguments
             {
-                return FormOutcome::Run(self.tool.clone().run(arguments));
+                return FormOutcome::Run(Box::new(self.tool.clone().run(arguments)));
             }
             FormOutcome::Wait
         })

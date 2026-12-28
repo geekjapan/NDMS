@@ -1,0 +1,817 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+
+fn selected_roll(looped: bool, linked: bool) -> Roll {
+    roll_with_clips(looped, linked, |_| [(0, 1), (1, 0)])
+}
+
+fn roll_with_clips(
+    looped: bool,
+    linked: bool,
+    edit: impl FnOnce(&mut Value) -> [(usize, usize); 2],
+) -> Roll {
+    let mut roll = Roll::new();
+    let mut manifest = roll.session.document().manifest().clone();
+    let mut first = json!({
+        "name": "Opening", "startBeat": 2, "lengthBeats": 4,
+        "notes": [
+            {"pitch": 60, "start": 0.5, "length": 0.5, "velocity": 0.8},
+            {"pitch": 62, "start": 3.5, "length": 0.5, "velocity": 0.7,
+             "extension": {"seam": "untouched"}, "mpe": {"pressure": [0.25, 0.5]}}
+        ]
+    });
+    let mut repeat = json!({
+        "name": "Repeat", "startBeat": 6, "lengthBeats": 4,
+        "notes": [{"pitch": 58, "start": 1.25, "length": 0.5, "velocity": 0.7}]
+    });
+    if looped {
+        repeat["loop"] = json!({"begin":1, "end":3, "offset":1, "duration":4});
+    }
+    if linked {
+        repeat["notes"] = first["notes"].clone();
+        first["clipSourceId"] = json!(7);
+        repeat["clipSourceId"] = json!(7);
+    }
+    manifest["tracks"][0]["midiClips"] = json!([first, repeat]);
+    manifest["tracks"][1] = json!({
+        "type": 1, "name": "Other track",
+        "midiClips": [
+            {"name":"Second","startBeat":8,"lengthBeats":3,"notes":[
+                {"pitch":63,"start":0.25,"length":0.5,"velocity":0.7},
+                {"pitch":59,"start":1.25,"length":0.25,"velocity":0.8}
+            ]},
+            {"name":"Untouched","startBeat":12,"lengthBeats":2,"notes":[
+                {"pitch":60,"start":0.5,"length":0.5,"velocity":0.9}
+            ]}
+        ]
+    });
+    let additional = edit(&mut manifest);
+    roll.session = ProjectSession::new(roll.session.document().with_manifest(manifest).unwrap());
+    let song = Song::read(&roll.session, &roll.assets);
+    roll.selection = Selection {
+        track: song.tracks[0].id,
+        clip: Some(0),
+    };
+    roll.editor.tool_clips = additional
+        .into_iter()
+        .map(|(track, index)| {
+            let track = &song.tracks[track];
+            (
+                clip_id(&roll.session, track, index).unwrap(),
+                Selection {
+                    track: track.id,
+                    clip: Some(index),
+                },
+            )
+        })
+        .collect();
+    roll
+}
+
+fn grid(roll: &mut Roll) -> (Rect, Vec<egui::epaint::ClippedShape>) {
+    let (output, commands) = roll.frame(Vec::new());
+    assert!(commands.is_empty());
+    let tree = output.platform_output.accesskit_update.unwrap();
+    let bounds = tree
+        .nodes
+        .iter()
+        .find_map(|(_, node)| {
+            node.label()
+                .filter(|label| label.starts_with("Piano roll, 3 clips"))?;
+            node.bounds()
+        })
+        .expect("the three-clip roll");
+    (
+        Rect::from_min_max(
+            pos2(bounds.x0 as f32 + PIANO_GUTTER, bounds.y0 as f32),
+            pos2(bounds.x1 as f32, bounds.y1 as f32),
+        ),
+        output.shapes,
+    )
+}
+
+fn at(grid: Rect, beat: f32, pitch: u8) -> Pos2 {
+    pos2(
+        grid.left() + beat / 11.0 * grid.width(),
+        grid.top() + (f32::from(64 - pitch) + 0.5) * PITCH_ROW,
+    )
+}
+
+fn key(roll: &mut Roll, key: Key, modifiers: Modifiers) -> Vec<Command> {
+    let event = |pressed| Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers,
+    };
+    roll.frame(vec![event(true), event(false)]).1
+}
+
+#[test]
+fn marquee_selects_on_the_arrangement_axis_and_group_motion_previews_and_undoes_once() {
+    let mut roll = selected_roll(false, false);
+    let before = roll.session.document().manifest().clone();
+    let (grid, shapes) = grid(&mut roll);
+    let first = at(grid, 2.625, 60);
+    let second = at(grid, 8.375, 63);
+    let song = Song::read(&roll.session, &roll.assets);
+    for (pos, track) in [(first, 0), (second, 1)] {
+        let tone = track_color(song.tracks[track].color).gamma_multiply(0.8);
+        assert!(shapes.iter().any(|shape| {
+            matches!(&shape.shape, Shape::Rect(note) if note.fill == tone && note.rect.contains(pos))
+        }));
+    }
+    assert!(roll.click(first, Modifiers::NONE).is_empty());
+    let marquee_start = at(grid, 8.0, 64);
+    let marquee_end = at(grid, 8.95, 62);
+    assert!(
+        roll.button(
+            marquee_start,
+            PointerButton::Primary,
+            true,
+            Modifiers::SHIFT
+        )
+        .is_empty()
+    );
+    assert!(
+        roll.frame(vec![Event::PointerMoved(marquee_end)])
+            .1
+            .is_empty()
+    );
+    assert!(
+        roll.button(marquee_end, PointerButton::Primary, false, Modifiers::SHIFT)
+            .is_empty()
+    );
+
+    let stamp = roll.session.stamp();
+    let dropped = at(grid, 3.125, 61);
+    assert!(
+        roll.button(first, PointerButton::Primary, true, Modifiers::NONE)
+            .is_empty()
+    );
+    assert!(roll.frame(vec![Event::PointerMoved(dropped)]).1.is_empty());
+    let (_, preview) = roll
+        .editor
+        .piano_preview(stamp)
+        .expect("a live group preview");
+    let candidate = roll.session.preview(stamp, preview).unwrap();
+    let expected = candidate.document().manifest().clone();
+    let mut renderer = ndms_engine::Renderer::prepare(roll.session.document(), 48_000).unwrap();
+    let sounding = renderer.observe_instruments().unwrap().unwrap();
+    let graph = ndms_realtime::GraphStamp {
+        generation: stamp.generation,
+        revision: stamp.revision,
+    };
+    let (mut control, mut endpoint) = ndms_realtime::connect(renderer, graph);
+    control
+        .preview_midi(
+            graph,
+            ndms_engine::MidiPreview::prepare(candidate.document(), 48_000.0).unwrap(),
+        )
+        .unwrap();
+    let mut audio = [[0.0; 2]; 128];
+    endpoint.process(&mut audio);
+    control.play();
+    for (track, sample, note) in [(0, 75_000, [1 << 61, 0]), (1, 213_000, [0, 1])] {
+        control.seek(sample);
+        endpoint.process(&mut audio);
+        assert_eq!(sounding.sounding_notes(track), Some(note));
+        assert!(audio.iter().flatten().any(|sample| sample.abs() > 1e-3));
+    }
+    assert_eq!(roll.session.document().manifest(), &before);
+    assert!(!roll.session.can_undo());
+    for (track, local_start, pitch) in [(0, 1.0, 61), (1, 0.75, 64)] {
+        let notes = &expected["tracks"][track]["midiClips"][0]["notes"];
+        assert_eq!(notes[0]["start"], local_start);
+        assert_eq!(notes[0]["pitch"], pitch);
+        assert_eq!(
+            notes[1],
+            before["tracks"][track]["midiClips"][0]["notes"][1]
+        );
+        assert_eq!(
+            expected["tracks"][track]["midiClips"][1],
+            before["tracks"][track]["midiClips"][1]
+        );
+    }
+    let edits = roll.button(dropped, PointerButton::Primary, false, Modifiers::NONE);
+    assert!(roll.editor.piano_preview(stamp).is_none());
+    roll.apply(&edits);
+    assert_eq!(roll.session.document().manifest(), &expected);
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+}
+
+#[test]
+fn seam_move_keeps_identity_and_seam_copy_selects_the_new_note() {
+    let mut roll = selected_roll(false, false);
+    let (grid, _) = grid(&mut roll);
+    let before = roll.session.document().manifest().clone();
+    let source = roll.ids(0)[1];
+    let anchor = at(grid, 5.625, 62);
+    let dropped = at(grid, 6.625, 62);
+    let edits = roll.stroke(&[anchor, dropped]);
+    roll.apply(&edits);
+    assert_eq!(roll.ids(1)[0], source);
+    let mut expected = before["tracks"][0]["midiClips"][0]["notes"][1].clone();
+    expected["start"] = json!(0.5);
+    assert_eq!(roll.notes(1)[0], expected);
+    assert_eq!(roll.notes(0).len(), 1);
+    let edits = key(&mut roll, Key::ArrowUp, Modifiers::NONE);
+    roll.apply(&edits);
+    assert_eq!(roll.notes(1)[0]["pitch"], 63);
+    roll.session.undo(roll.session.stamp()).unwrap();
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+
+    assert!(roll.click(anchor, Modifiers::NONE).is_empty());
+    let edits = key(&mut roll, Key::D, Modifiers::COMMAND);
+    roll.apply(&edits);
+    assert_eq!(roll.ids(0)[1], source);
+    assert_eq!(roll.notes(1)[1]["start"], 0.0);
+    assert_eq!(roll.notes(1)[1]["extension"], expected["extension"]);
+    let edits = key(&mut roll, Key::Delete, Modifiers::NONE);
+    roll.apply(&edits);
+    assert_eq!(roll.session.document().manifest(), &before);
+    roll.session.undo(roll.session.stamp()).unwrap();
+    roll.undo();
+}
+
+#[test]
+fn stale_drag_is_discarded_and_locked_notes_are_excluded_from_select_all() {
+    let mut roll = selected_roll(false, false);
+    let (grid, _) = grid(&mut roll);
+    let stamp = roll.session.stamp();
+    let before = roll.session.document().manifest().clone();
+    let note = at(grid, 2.625, 60);
+    let destination = at(grid, 3.625, 60);
+    assert!(
+        roll.button(note, PointerButton::Primary, true, Modifiers::NONE)
+            .is_empty()
+    );
+    assert!(
+        roll.frame(vec![Event::PointerMoved(destination)])
+            .1
+            .is_empty()
+    );
+    assert!(roll.editor.piano_preview(stamp).is_some());
+    let other = roll.session.track_id(1).unwrap();
+    roll.session
+        .apply(
+            stamp,
+            &[Command::SetVolume {
+                track: other,
+                value: 0.5,
+            }],
+        )
+        .unwrap();
+    assert!(
+        roll.button(destination, PointerButton::Primary, false, Modifiers::NONE)
+            .is_empty()
+    );
+    assert!(roll.editor.piano_preview(roll.session.stamp()).is_none());
+    assert_eq!(
+        roll.session.document().manifest()["tracks"][0],
+        before["tracks"][0]
+    );
+    roll.undo();
+
+    let tree = roll
+        .frame(Vec::new())
+        .0
+        .platform_output
+        .accesskit_update
+        .unwrap();
+    let lock = tree
+        .nodes
+        .iter()
+        .filter_map(|(_, node)| {
+            (node.label() == Some("Lock clip"))
+                .then(|| node.bounds())
+                .flatten()
+        })
+        .min_by(|a, b| a.x0.total_cmp(&b.x0))
+        .unwrap();
+    let lock = pos2(
+        ((lock.x0 + lock.x1) * 0.5) as f32,
+        ((lock.y0 + lock.y1) * 0.5) as f32,
+    );
+    assert!(roll.click(lock, Modifiers::NONE).is_empty());
+    assert!(
+        roll.stroke(&[at(grid, 5.625, 62), at(grid, 6.625, 62)])
+            .is_empty()
+    );
+    assert!(roll.click(note, Modifiers::NONE).is_empty());
+    key(&mut roll, Key::A, Modifiers::COMMAND);
+    let edits = key(&mut roll, Key::Delete, Modifiers::NONE);
+    roll.apply(&edits);
+    assert_eq!(
+        roll.notes(1),
+        array(&before["tracks"][0]["midiClips"][1]["notes"])
+    );
+    assert!(roll.notes(0).is_empty());
+    assert_eq!(
+        roll.session.document().manifest()["tracks"][1]["midiClips"][0]["notes"],
+        json!([])
+    );
+    roll.undo();
+}
+
+#[test]
+fn a_loop_repetition_uses_its_local_beat_and_linked_note_sweeps_apply_once() {
+    let mut roll = selected_roll(true, false);
+    let (canvas, shapes) = grid(&mut roll);
+    let tone =
+        track_color(Song::read(&roll.session, &roll.assets).tracks[0].color).gamma_multiply(0.8);
+    for beat in [7.5, 9.5] {
+        let point = at(canvas, beat, 58);
+        assert!(shapes.iter().any(|shape| {
+            matches!(&shape.shape, Shape::Rect(note) if note.fill == tone && note.rect.contains(point))
+        }));
+    }
+    assert!(roll.control("Repeat").1.is_empty());
+    assert!(roll.frame(Vec::new()).1.is_empty());
+    let before = roll.session.document().manifest().clone();
+    let focus = at(canvas, 7.5, 58);
+    assert!(roll.click(focus, Modifiers::NONE).is_empty());
+    roll.choose(Key::Num2);
+    let place = at(canvas, 6.5, 61);
+    let edits = roll.click(place, Modifiers::NONE);
+    roll.apply(&edits);
+    assert_eq!(roll.notes(1)[1]["start"], 2.5);
+    assert_eq!(roll.notes(1)[1]["pitch"], 61);
+    assert_eq!(
+        roll.session.document().manifest()["tracks"][0]["midiClips"][0],
+        before["tracks"][0]["midiClips"][0]
+    );
+    roll.undo();
+
+    let mut roll = selected_roll(false, true);
+    let (canvas, _) = grid(&mut roll);
+    let first = at(canvas, 2.625, 60);
+    let linked = at(canvas, 6.625, 60);
+    assert!(roll.click(first, Modifiers::NONE).is_empty());
+    roll.choose(Key::Num5);
+    let edits = roll.stroke(&[first, linked]);
+    roll.apply(&edits);
+    assert_eq!(roll.notes(0).len(), 1);
+    assert_eq!(roll.notes(1).len(), 1);
+    assert_eq!(roll.notes(0)[0]["pitch"], 62);
+    assert_eq!(roll.notes(1)[0]["pitch"], 62);
+    roll.undo();
+}
+
+#[test]
+fn quantize_and_clip_transforms_share_canvas_note_selection_across_tracks() {
+    let mut roll = selected_roll(false, false);
+    let (canvas, _) = grid(&mut roll);
+    let before = roll.session.document().manifest().clone();
+    roll.editor.grid_settings.snap = false;
+    let first = at(canvas, 2.625, 60);
+    let second = at(canvas, 8.375, 63);
+    assert!(roll.click(first, Modifiers::NONE).is_empty());
+    assert!(roll.click(second, Modifiers::SHIFT).is_empty());
+    let edits = key(&mut roll, Key::ArrowRight, Modifiers::NONE);
+    roll.apply(&edits);
+    for (track, start) in [(0, 0.625), (1, 0.375)] {
+        assert_eq!(
+            roll.session.document().manifest()["tracks"][track]["midiClips"][0]["notes"][0]["start"],
+            start
+        );
+    }
+    let edits = key(&mut roll, Key::Q, Modifiers::NONE);
+    roll.apply(&edits);
+    for (track, start) in [(0, 0.5), (1, 0.5)] {
+        let notes = &roll.session.document().manifest()["tracks"][track]["midiClips"][0]["notes"];
+        assert_eq!(notes[0]["start"], start);
+        assert_eq!(
+            notes[1],
+            before["tracks"][track]["midiClips"][0]["notes"][1]
+        );
+    }
+    roll.session.undo(roll.session.stamp()).unwrap();
+    roll.undo();
+
+    roll.generate("Span", true);
+    let stamp = roll.session.stamp();
+    let (_, edits) = roll
+        .editor
+        .piano_preview(stamp)
+        .expect("both selected notes are previewed");
+    let preview = roll.session.preview(stamp, edits).unwrap();
+    for (track, duration) in [(0, 3.5), (1, 2.75)] {
+        let clip = &preview.document().manifest()["tracks"][track]["midiClips"][0];
+        assert_eq!(clip["notes"][0]["length"], duration);
+        assert_eq!(
+            clip["notes"][1],
+            before["tracks"][track]["midiClips"][0]["notes"][1]
+        );
+    }
+    let (_, edits) = roll.control("Apply");
+    roll.apply(&edits);
+    assert_eq!(
+        roll.session.document().manifest(),
+        preview.document().manifest()
+    );
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+}
+
+#[test]
+fn a_mute_stroke_previews_and_commits_cross_track_hits_as_one_edit() {
+    let mut roll = selected_roll(false, false);
+    let (canvas, _) = grid(&mut roll);
+    let before = roll.session.document().manifest().clone();
+    let first = at(canvas, 2.625, 60);
+    let second = at(canvas, 8.375, 63);
+    assert!(roll.click(first, Modifiers::NONE).is_empty());
+    roll.choose(Key::Num7);
+    let stamp = roll.session.stamp();
+    assert!(
+        roll.button(first, PointerButton::Primary, true, Modifiers::NONE)
+            .is_empty()
+    );
+    for point in [at(canvas, 2.625, 57), at(canvas, 8.375, 57), second] {
+        assert!(roll.frame(vec![Event::PointerMoved(point)]).1.is_empty());
+    }
+    let (_, edits) = roll
+        .editor
+        .piano_preview(stamp)
+        .expect("mute-stroke audition");
+    let preview = roll.session.preview(stamp, edits).unwrap();
+    let expected = preview.document().manifest();
+    for track in [0, 1] {
+        let notes = &expected["tracks"][track]["midiClips"][0]["notes"];
+        assert_eq!(notes[0]["muted"], true);
+        assert_eq!(
+            notes[1],
+            before["tracks"][track]["midiClips"][0]["notes"][1]
+        );
+        assert_eq!(
+            expected["tracks"][track]["midiClips"][1],
+            before["tracks"][track]["midiClips"][1]
+        );
+    }
+
+    roll.choose(Key::Escape);
+    assert!(roll.editor.piano_preview(stamp).is_none());
+    assert!(
+        roll.button(second, PointerButton::Primary, false, Modifiers::NONE)
+            .is_empty()
+    );
+    assert_eq!(roll.session.document().manifest(), &before);
+    assert!(!roll.session.can_undo());
+    let edits = roll.stroke(&[first, at(canvas, 2.625, 57), at(canvas, 8.375, 57), second]);
+    roll.apply(&edits);
+    assert_eq!(roll.session.document().manifest(), expected);
+    roll.undo();
+}
+
+#[test]
+fn the_arrangement_double_click_opens_selected_clips_in_the_dock_and_detached_editor() {
+    let fixture = selected_roll(false, false);
+    let ctx = Context::default();
+    crate::theme::install_offscreen(&ctx, false);
+    ctx.set_embed_viewports(true);
+    ctx.enable_accesskit();
+    let mut app = crate::Desktop::empty(None, Vec::new());
+    app.workspace = Some(crate::Workspace::new(
+        fixture.session.document().clone(),
+        &ctx,
+        false,
+    ));
+    app.settings.current.open_detail_on_select = false;
+    app.show_mixer = false;
+    let mut tick = 0;
+    let mut frame = |app: &mut crate::Desktop, events, modifiers| {
+        tick += 1;
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0))),
+                time: Some(f64::from(tick) / 60.0),
+                events,
+                modifiers,
+                ..Default::default()
+            },
+            |ctx| {
+                let mut actions = Vec::new();
+                app.shortcuts(ctx, &mut actions);
+                app.draw(ctx, &mut actions);
+                for action in actions {
+                    app.dispatch(action, ctx);
+                }
+            },
+        )
+    };
+    let initial = frame(&mut app, Vec::new(), Modifiers::NONE)
+        .platform_output
+        .accesskit_update
+        .unwrap();
+    let clip = |name| {
+        let bounds = initial
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.label() == Some(name))
+                    .then(|| node.bounds())
+                    .flatten()
+            })
+            .unwrap();
+        pos2(
+            ((bounds.x0 + bounds.x1) * 0.5) as f32,
+            ((bounds.y0 + bounds.y1) * 0.5) as f32,
+        )
+    };
+    let mut click = |app: &mut crate::Desktop, pos, modifiers| {
+        for pressed in [true, false] {
+            frame(
+                app,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers,
+                    },
+                ],
+                modifiers,
+            );
+        }
+    };
+    for (name, modifiers) in [
+        ("Opening", Modifiers::NONE),
+        ("Repeat", Modifiers::SHIFT),
+        ("Second", Modifiers::SHIFT),
+    ] {
+        click(&mut app, clip(name), modifiers);
+    }
+    assert!(!app.editor_visible);
+    click(&mut app, clip("Opening"), Modifiers::NONE);
+    click(&mut app, clip("Opening"), Modifiers::NONE);
+    assert!(app.editor_visible);
+    let dock = frame(&mut app, Vec::new(), Modifiers::NONE)
+        .platform_output
+        .accesskit_update
+        .unwrap();
+    let multi = |tree: &TreeUpdate| {
+        tree.nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Piano roll, 3 clips, 0 notes selected"))
+    };
+    assert!(multi(&dock));
+    let float = dock
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Float"))
+        .unwrap()
+        .0;
+    frame(
+        &mut app,
+        vec![Event::AccessKitActionRequest(ActionRequest {
+            target: float,
+            action: Action::Click,
+            data: None,
+        })],
+        Modifiers::NONE,
+    );
+    let detached = frame(&mut app, Vec::new(), Modifiers::NONE);
+    assert!(app.workspace.as_ref().unwrap().editor.is_floating());
+    assert!(
+        detached
+            .viewport_output
+            .keys()
+            .all(|id| *id == egui::ViewportId::ROOT)
+    );
+    assert!(multi(&detached.platform_output.accesskit_update.unwrap()));
+}
+
+#[test]
+fn seam_uses_the_active_destination_when_clips_overlap() {
+    let mut roll = roll_with_clips(false, false, |manifest| {
+        let clips = manifest["tracks"][0]["midiClips"].as_array_mut().unwrap();
+        clips[1]["startBeat"] = json!(5);
+        clips[1]["lengthBeats"] = json!(6);
+        clips.push(json!({"name":"Overlap", "startBeat":6, "lengthBeats":5, "notes":[]}));
+        [(0, 1), (0, 2)]
+    });
+    let (canvas, _) = grid(&mut roll);
+    assert!(roll.control("Repeat").1.is_empty());
+    let (canvas_after, _) = grid(&mut roll);
+    assert_eq!(canvas_after, canvas);
+    let previous = roll.notes(0)[1].clone();
+    let edits = roll.stroke(&[at(canvas, 5.625, 62), at(canvas, 6.625, 62)]);
+    roll.apply(&edits);
+    assert_eq!(roll.notes(0).len(), 1);
+    assert_eq!(roll.notes(1)[0]["start"], 1.5);
+    assert_eq!(roll.notes(1)[0]["length"], previous["length"]);
+    assert!(roll.notes(2).is_empty());
+    roll.undo();
+}
+
+#[test]
+fn seam_arrow_steps_cross_in_both_directions_with_the_whole_selection() {
+    let mut roll = selected_roll(false, false);
+    roll.editor.grid_settings = serde_json::from_value(json!({"auto":false, "fixed":0})).unwrap();
+    let (canvas, _) = grid(&mut roll);
+    let before = roll.session.document().manifest().clone();
+    let moved = roll.ids(0)[1];
+    assert!(
+        roll.click(at(canvas, 5.625, 62), Modifiers::NONE)
+            .is_empty()
+    );
+    assert!(
+        roll.click(at(canvas, 8.375, 63), Modifiers::SHIFT)
+            .is_empty()
+    );
+    let edits = key(&mut roll, Key::ArrowRight, Modifiers::NONE);
+    roll.apply(&edits);
+    assert_eq!(roll.ids(1)[0], moved);
+    assert_eq!(roll.notes(1)[0]["start"], 0.0);
+    assert_eq!(roll.notes(1)[0]["length"], 0.5);
+    let other = &roll.session.document().manifest()["tracks"][1]["midiClips"][0]["notes"][0];
+    assert_eq!(other["start"], 0.75);
+    assert_eq!(other["length"], 0.5);
+    let edits = key(&mut roll, Key::ArrowLeft, Modifiers::NONE);
+    roll.apply(&edits);
+    assert_eq!(roll.ids(0)[1], moved);
+    assert_eq!(roll.session.document().manifest(), &before);
+    roll.session.undo(roll.session.stamp()).unwrap();
+    roll.undo();
+}
+
+#[test]
+fn draw_uses_the_unsnapped_clip_owner_and_rejects_gaps() {
+    let mut roll = roll_with_clips(false, false, |manifest| {
+        manifest["tracks"][0]["midiClips"][0]["lengthBeats"] = json!(3.95);
+        [(0, 1), (1, 0)]
+    });
+    roll.editor.grid_settings = serde_json::from_value(json!({"auto":false, "fixed":0})).unwrap();
+    let (canvas, _) = grid(&mut roll);
+    assert!(
+        roll.click(at(canvas, 2.625, 60), Modifiers::NONE)
+            .is_empty()
+    );
+    roll.choose(Key::Num2);
+    assert!(roll.click(at(canvas, 5.97, 61), Modifiers::NONE).is_empty());
+    let edits = roll.click(at(canvas, 5.94, 61), Modifiers::NONE);
+    roll.apply(&edits);
+    assert_eq!(roll.notes(0).len(), 3);
+    assert_eq!(roll.notes(1).len(), 1);
+    let start = roll.notes(0)[2]["start"].as_f64().unwrap();
+    let length = roll.notes(0)[2]["length"].as_f64().unwrap();
+    assert!((start - 3.94).abs() < 1e-6);
+    assert!((start + length - 3.95).abs() < 1e-6);
+    roll.undo();
+}
+
+#[test]
+fn quantize_uses_the_loop_occurrence_on_the_arrangement_axis() {
+    let mut roll = roll_with_clips(true, false, |manifest| {
+        let clip = &mut manifest["tracks"][0]["midiClips"][1];
+        clip["loop"] = json!({"begin":0.1,"end":1.1,"offset":0,"duration":4});
+        clip["notes"] = json!([
+            {"pitch":58, "start":0.35, "length":0.25},
+            {"pitch":59, "start":0.411, "length":0.25}
+        ]);
+        [(0, 1), (1, 0)]
+    });
+    let (canvas, _) = grid(&mut roll);
+    assert!(
+        roll.click(at(canvas, 6.25 + 0.03, 58), Modifiers::NONE)
+            .is_empty()
+    );
+    assert!(key(&mut roll, Key::Q, Modifiers::NONE).is_empty());
+    assert!(roll.click(at(canvas, 6.35, 59), Modifiers::NONE).is_empty());
+    let edits = key(&mut roll, Key::Q, Modifiers::NONE);
+    roll.apply(&edits);
+    assert_eq!(roll.notes(1)[0]["start"], 0.35);
+    assert!((roll.notes(1)[1]["start"].as_f64().unwrap() - 0.35).abs() < 1e-9);
+    roll.undo();
+}
+
+#[test]
+fn short_phased_loop_select_all_deletes_only_arranged_source_notes() {
+    let mut roll = roll_with_clips(true, false, |manifest| {
+        let clip = &mut manifest["tracks"][0]["midiClips"][1];
+        clip["lengthBeats"] = json!(1);
+        clip["loop"] = json!({"begin":0,"end":4,"offset":2,"duration":1});
+        clip["notes"] = json!([
+            {"pitch":58,"start":0.5,"length":0.25},
+            {"pitch":59,"start":2.5,"length":0.25},
+            {"pitch":60,"start":3.5,"length":0.25}
+        ]);
+        [(0, 1), (1, 0)]
+    });
+    let original = roll.notes(1).to_vec();
+    let (canvas, _) = grid(&mut roll);
+    assert!(
+        roll.click(at(canvas, 2.625, 60), Modifiers::NONE)
+            .is_empty()
+    );
+    assert!(key(&mut roll, Key::A, Modifiers::COMMAND).is_empty());
+    let edits = key(&mut roll, Key::Delete, Modifiers::NONE);
+    roll.apply(&edits);
+    assert_eq!(roll.notes(1), &[original[0].clone(), original[2].clone()]);
+    roll.undo();
+
+    roll.editor.controller_lanes.roll_open = true;
+    assert!(roll.control("Repeat").1.is_empty());
+    let output = roll.frame(Vec::new()).0;
+    assert!(output.shapes.iter().any(|shape| {
+        matches!(&shape.shape, Shape::Text(text) if text.galley.text().contains("loop’s source controllers"))
+    }));
+    let contains_controller = |output: &egui::FullOutput| {
+        output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| {
+                node.label()
+                    .is_some_and(|label| label.contains("controller lane"))
+            })
+    };
+    assert!(!contains_controller(&output));
+    assert!(roll.control("MPE & CC").1.is_empty());
+    assert!(contains_controller(&roll.frame(Vec::new()).0));
+}
+
+#[test]
+fn changing_the_primary_arrangement_clip_keeps_other_selected_clips_locked() {
+    let mut roll = selected_roll(false, false);
+    grid(&mut roll);
+    let tree = roll
+        .frame(Vec::new())
+        .0
+        .platform_output
+        .accesskit_update
+        .unwrap();
+    let lock = tree
+        .nodes
+        .iter()
+        .filter_map(|(id, node)| {
+            (node.label() == Some("Lock clip"))
+                .then(|| Some((*id, node.bounds()?.x0)))
+                .flatten()
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap()
+        .0;
+    assert!(
+        roll.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+            target: lock,
+            action: Action::Click,
+            data: None,
+        })])
+        .1
+        .is_empty()
+    );
+
+    // Arrangement promotes Repeat to primary and keeps Opening and Second selected.
+    let first = roll
+        .session
+        .clip_id(roll.selection.track, ClipKind::Midi, 0)
+        .unwrap();
+    roll.editor.tool_clips[0] = (first, roll.selection);
+    roll.selection.clip = Some(1);
+    let output = roll.frame(Vec::new()).0;
+    let tree = output.platform_output.accesskit_update.unwrap();
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Unlock clip"))
+    );
+    let grid = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| {
+            node.label()
+                .is_some_and(|label| label.starts_with("Piano roll, 3 clips"))
+        })
+        .unwrap()
+        .0;
+    assert!(
+        roll.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+            target: grid,
+            action: Action::Focus,
+            data: None,
+        })])
+        .1
+        .is_empty()
+    );
+    let before = roll.session.document().manifest().clone();
+    assert!(key(&mut roll, Key::A, Modifiers::COMMAND).is_empty());
+    let edits = key(&mut roll, Key::Delete, Modifiers::NONE);
+    roll.apply(&edits);
+    assert!(roll.notes(0).is_empty());
+    assert!(roll.notes(1).is_empty());
+    assert_eq!(
+        roll.session.document().manifest()["tracks"][1],
+        before["tracks"][1]
+    );
+    roll.undo();
+}

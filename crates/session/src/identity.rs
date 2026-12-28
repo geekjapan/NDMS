@@ -128,7 +128,7 @@ impl Identities {
     pub fn note_position(&self, id: NoteId) -> Option<(ClipPosition, usize)> {
         for (track, identity) in self.0.iter().enumerate() {
             for (index, clip) in identity.midi.iter().enumerate() {
-                // Notes are inserted only at the end and their IDs increase on creation.
+                // The note list and the IDs share this ascending identity order.
                 if let Ok(note) = clip.notes.binary_search(&id) {
                     return Some((
                         ClipPosition {

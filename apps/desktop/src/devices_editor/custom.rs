@@ -17,7 +17,7 @@ mod patch;
 #[derive(Default)]
 pub(super) struct Inspector {
     request: Option<Action>,
-    import: Option<(Stamp, Device, Asset)>,
+    file_request: Option<(Stamp, Device, Asset)>,
     imported_sample: Option<(Stamp, Command)>,
     current: Option<Selection>,
     mcp_draft: Option<(Device, Draft, String)>,
@@ -27,6 +27,7 @@ pub(super) struct Inspector {
 enum Asset {
     Source(Kind),
     Sample(u8),
+    Export,
 }
 
 struct Selection {
@@ -101,17 +102,21 @@ impl Inspector {
     }
 
     pub(super) fn take_action(&mut self) -> Option<Action> {
-        self.take_action_with_picker(|asset| {
-            let picker = rfd::FileDialog::new();
-            match asset {
-                Asset::Source(_) => picker
-                    .set_title("Load a custom DSP file into the draft")
-                    .add_filter("Custom DSP", &["js", "notadevice"]),
-                Asset::Sample(_) => picker
-                    .set_title("Load a WAV into the custom instrument")
-                    .add_filter("WAV", &["wav"]),
-            }
-            .pick_file()
+        self.take_action_with_picker(|asset| match asset {
+            Asset::Source(_) => rfd::FileDialog::new()
+                .set_title("Load a custom DSP file into the draft")
+                .add_filter("Custom DSP", &["js", "notadevice"])
+                .pick_file(),
+            Asset::Sample(_) => rfd::FileDialog::new()
+                .set_title("Load a WAV into the custom instrument")
+                .add_filter("WAV", &["wav"])
+                .pick_file(),
+            Asset::Export => crate::files::choose_destination(
+                "Export custom device",
+                "Custom device",
+                "notadevice",
+                None,
+            ),
         })
     }
 
@@ -119,7 +124,7 @@ impl Inspector {
         &mut self,
         pick: impl FnOnce(Asset) -> Option<PathBuf>,
     ) -> Option<Action> {
-        if let Some((stamp, device, asset)) = self.import.take()
+        if let Some((stamp, device, asset)) = self.file_request.take()
             && let Some(selection) = self
                 .current
                 .as_mut()
@@ -128,6 +133,14 @@ impl Inspector {
             && let Some(path) = pick(asset)
         {
             match asset {
+                Asset::Export => {
+                    return Some(Action::Export {
+                        stamp,
+                        device,
+                        path,
+                        reviewed: selection.review.clone(),
+                    });
+                }
                 Asset::Source(kind) => match crate::custom_devices::import::draft(&path, kind) {
                     Ok(file) => {
                         selection.draft = Some(Draft {
@@ -222,6 +235,9 @@ impl Inspector {
                     "Approval revoked. Live and prepared renders lose access to this program.",
                 ));
             }
+            Ok(Some(Notice::Exported(device))) if current.device == device => {
+                current.feedback = Some(Ok("Custom device exported."));
+            }
             Ok(Some(Notice::Forgotten)) if current.review.is_some() => {
                 let stamp = current.stamp;
                 let device = current.device;
@@ -294,6 +310,13 @@ impl Inspector {
             {
                 self.request = Some(Action::Inspect { stamp, device });
             }
+            if ui
+                .add_enabled(saved, egui::Button::new("Export device…"))
+                .on_hover_text("Export the saved source and its sample slots.")
+                .clicked()
+            {
+                self.file_request = Some((stamp, device, Asset::Export));
+            }
             let review = selection.review.as_ref();
             let editable = !saved
                 || review.is_some()
@@ -356,7 +379,7 @@ impl Inspector {
         }
         if selection.draft.is_some() {
             if ui.button("Load DSP file into draft…").clicked() {
-                self.import = Some((stamp, device, Asset::Source(kind)));
+                self.file_request = Some((stamp, device, Asset::Source(kind)));
             }
             edit_source(ui, selection, kind, commands);
             return;
@@ -429,7 +452,7 @@ impl Inspector {
                             });
                             let slot = slot as u8;
                             if ui.button("Load WAV…").clicked() {
-                                self.import = Some((stamp, device, Asset::Sample(slot)));
+                                self.file_request = Some((stamp, device, Asset::Sample(slot)));
                             }
                             if !empty && ui.button("Remove").clicked() {
                                 commands.push(Command::SetCustomDeviceSample {

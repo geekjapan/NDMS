@@ -4,6 +4,7 @@ use super::*;
 use eframe::egui::accesskit::{Action, ActionRequest, TreeUpdate};
 
 mod multi_clip;
+mod multi_roll;
 mod pitch_expression;
 
 struct Roll {

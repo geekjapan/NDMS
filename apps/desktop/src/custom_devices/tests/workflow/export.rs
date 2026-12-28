@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::fs;
+
+use ndms_custom::Kind;
+use ndms_session::Command;
+use serde_json::{Value, json};
+
+use super::{CASES, DeviceKind, Editor, MemoryStorage, ProgramDigest, device, mono_wav, project};
+use crate::custom_devices::{Action, Approvals, Device, import};
+
+#[test]
+fn f2402_custom_card_writes_saved_device_packages_that_import_as_untrusted_drafts() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let original = root.join("BeforeSave.nota");
+    project(&original);
+    let patch = r#"{
+        "format":"nota.patch", "formatVersion":1, "kind":"audioEffect",
+        "meta":{"name":"Synthetic patch"},
+        "blocks":[{"id":"in","type":"audio.in"},{"id":"out","type":"audio.out"}],
+        "wires":[{"from":"in.out","to":"out.in"}]
+    }"#;
+    let mut editor = Editor::open(&original);
+    let mut programs = Vec::new();
+    let wav = mono_wav();
+    let fingerprint = ProgramDigest::of(&wav).to_string();
+    for (stage, label, _, dsp) in CASES {
+        let (kind, wire, source, name) = match stage {
+            DeviceKind::Audio => (
+                Kind::Audio,
+                "audioEffect",
+                patch.to_owned(),
+                "Synthetic patch",
+            ),
+            DeviceKind::Midi => (Kind::Midi, "midiEffect", dsp.to_owned(), "Untitled device"),
+            DeviceKind::Instrument => (
+                Kind::Instrument,
+                "instrument",
+                dsp.replace("device({", "device({name:'  Tone\\t Bank  ',"),
+                "Tone  Bank",
+            ),
+        };
+        let id = device(editor.session(), stage).id;
+        let mut commands = vec![Command::SetCustomDeviceSource {
+            device: id,
+            source: source.clone(),
+        }];
+        if stage == DeviceKind::Instrument {
+            commands.push(Command::SetCustomDeviceSample {
+                device: id,
+                slot: 2,
+                wav: Some(wav.clone()),
+            });
+        }
+        editor
+            .app
+            .dispatch(crate::Action::Commands(commands), &editor.ctx);
+        programs.push((stage, label, kind, wire, source, name));
+    }
+    let saved = root.join("OnDisk.nota");
+    assert!(editor.app.save_to(&editor.ctx, &saved, false));
+    let saved_manifest = fs::read(saved.join("project.json")).unwrap();
+    let original_history = ndms_history::read_history(&saved).unwrap();
+    assert_eq!(original_history.versions.len(), 1);
+    let mut storage = MemoryStorage::default();
+    let mut editor = Editor::open_with_storage(&saved, Some(&storage));
+    editor.click("Custom Audio Effect");
+    editor.click("Inspect saved source");
+    editor.click("Approve and remember on this computer");
+    editor.frame(vec![]);
+    assert!(editor.approved(DeviceKind::Audio, 0));
+    let trust_key = crate::custom_devices::remembered::STORAGE_KEY;
+    assert!(editor.app.playback.save_custom_approvals(&mut storage));
+    let saved_trust = storage.0[trust_key].clone();
+
+    let track = editor.session().track_id(0).unwrap();
+    for color_index in [1, 2] {
+        editor.app.dispatch(
+            crate::Action::Commands(vec![Command::SetTrackColor { track, color_index }]),
+            &editor.ctx,
+        );
+    }
+    editor.app.dispatch(crate::Action::Undo, &editor.ctx);
+    let stamp = editor.session().stamp();
+    assert!(
+        editor.session().can_undo() && editor.session().can_redo() && editor.session().is_dirty()
+    );
+
+    let target = root.join("Import.nota");
+    project(&target);
+    let mut imported = Editor::open(&target);
+    let mut package_ids = std::collections::BTreeSet::new();
+    for (stage, label, kind, wire, source, name) in programs {
+        let path = root.join(format!("{wire}.notadevice"));
+        assert!(!path.exists());
+        editor.click(label);
+        editor.click("Export device…");
+        assert!(!path.exists());
+        editor.picked_file = Some(path.clone());
+        let shapes = editor.frame(vec![]);
+        assert!(
+            super::text_positions(&shapes, "Custom device exported.")
+                .next()
+                .is_some()
+        );
+        assert_eq!(editor.session().stamp(), stamp);
+        assert_eq!(editor.approved(stage, 0), stage == DeviceKind::Audio);
+        assert!(
+            editor.session().can_undo()
+                && editor.session().can_redo()
+                && editor.session().is_dirty()
+        );
+
+        let contents = fs::read(&path).unwrap();
+        let json: Value = serde_json::from_slice(&contents).unwrap();
+        let id = json["id"].as_str().unwrap();
+        assert!(package_ids.insert(id.to_owned()));
+        let mut expected = json!({
+            "format":"nota.device", "formatVersion":1, "id":id, "kind":wire,
+            "source":source, "name":name, "version":"1", "author":"", "description":"",
+        });
+        let package = import::draft(&path, kind).unwrap();
+        assert_eq!(package.source, source);
+        if stage == DeviceKind::Instrument {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            expected["samples"] = json!([fingerprint, "", fingerprint]);
+            expected["sampleData"] = json!({ (&fingerprint): STANDARD.encode(&wav) });
+            assert_eq!(package.samples, [(0, wav.clone()), (2, wav.clone())]);
+        } else {
+            assert!(package.samples.is_empty());
+        }
+        assert_eq!(json, expected);
+        imported.click(label);
+        imported.click("Inspect saved source");
+        imported.click("Edit source");
+        imported.click("Load DSP file into draft…");
+        imported.picked_file = Some(path);
+        imported.frame(vec![]);
+        if stage == DeviceKind::Audio {
+            imported.click("Patch JSON");
+        }
+        imported.click("Validate draft");
+        let validated = imported.frame(vec![]);
+        assert!(
+            super::text_positions(
+                &validated,
+                "Draft validated. Save it to the project, then review it for playback.",
+            )
+            .next()
+            .is_some()
+        );
+        let before_import = imported.session().stamp();
+        imported.click("Save source");
+        assert_eq!(
+            imported.session().stamp().revision,
+            before_import.revision + 1
+        );
+        imported.frame(vec![]);
+        imported.frame(vec![]);
+        assert!(!imported.approved(stage, 0));
+        let review = super::super::inspect(&mut Approvals::default(), imported.session(), stage);
+        assert_eq!(review.source, source);
+        if stage == DeviceKind::Instrument {
+            let expected = *ProgramDigest::of(&wav).as_bytes();
+            assert_eq!(review.samples[..3], [expected, [0; 32], expected]);
+        }
+    }
+    assert!(!imported.app.playback.has_remembered_custom_approvals());
+    assert_eq!(editor.session().stamp(), stamp);
+    assert!(editor.approved(DeviceKind::Audio, 0));
+    assert!(!editor.app.playback.save_custom_approvals(&mut storage));
+    assert_eq!(storage.0[trust_key], saved_trust);
+    assert!(editor.app.playback.has_remembered_custom_approvals());
+    assert_eq!(
+        fs::read(saved.join("project.json")).unwrap(),
+        saved_manifest
+    );
+    let history = ndms_history::read_history(&saved).unwrap();
+    assert_eq!(history.head, original_history.head);
+    assert_eq!(history.versions.len(), original_history.versions.len());
+}
+
+#[test]
+fn f2402_device_export_refuses_stale_missing_mismatched_and_occupied_inputs() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let project_path = root.join("Invalid.nota");
+    let (mut session, source) = project(&project_path);
+    let audio = device(&session, DeviceKind::Audio);
+    let original_stamp = session.stamp();
+    session
+        .apply(
+            original_stamp,
+            &[Command::SetTrackColor {
+                track: audio.track,
+                color_index: 3,
+            }],
+        )
+        .unwrap();
+    let stamp = session.stamp();
+    let destination = root.join("Refused.notadevice");
+    let mut approvals = Approvals::default();
+    let mut failure =
+        |session: &ndms_session::ProjectSession, target: Device, stamp, path: &std::path::Path| {
+            approvals
+                .apply(
+                    session,
+                    Action::Export {
+                        stamp,
+                        device: target,
+                        path: path.to_owned(),
+                        reviewed: None,
+                    },
+                )
+                .err()
+                .expect("export must be refused")
+        };
+    assert!(failure(&session, audio, original_stamp, &destination).contains("changed"));
+    assert!(
+        failure(
+            &session,
+            Device {
+                stage: DeviceKind::Midi,
+                ..audio
+            },
+            stamp,
+            &destination
+        )
+        .contains("replaced")
+    );
+    assert!(failure(&session, audio, stamp, &root.join("wrong.txt")).contains("destination"));
+    assert!(
+        failure(
+            &session,
+            audio,
+            stamp,
+            std::path::Path::new("relative.notadevice")
+        )
+        .contains("destination")
+    );
+
+    let mut no_source = session.document().manifest().clone();
+    no_source["tracks"][0]["devices"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("state");
+    let unsaved =
+        ndms_session::ProjectSession::new(session.document().with_manifest(no_source).unwrap());
+    assert!(
+        failure(
+            &unsaved,
+            device(&unsaved, DeviceKind::Audio),
+            unsaved.stamp(),
+            &destination
+        )
+        .contains("no saved")
+    );
+    let source = project_path.join(source);
+    let original = fs::read(&source).unwrap();
+    fs::remove_file(&source).unwrap();
+    failure(&session, audio, stamp, &destination);
+    fs::write(
+        &source,
+        "export default device({kind:'midi', onNote(n) { send(n); }});",
+    )
+    .unwrap();
+    assert!(failure(&session, audio, stamp, &destination).contains("declares Midi"));
+    fs::write(
+        &source,
+        "export default device({process(l, r) { return [l, r]; }});",
+    )
+    .unwrap();
+    assert!(failure(&session, audio, stamp, &destination).contains("does not match"));
+    fs::File::options()
+        .write(true)
+        .open(&source)
+        .unwrap()
+        .set_len(262_145)
+        .unwrap();
+    assert!(failure(&session, audio, stamp, &destination).contains("at most"));
+    fs::write(&source, original).unwrap();
+
+    let instrument = device(&session, DeviceKind::Instrument);
+    let wav = mono_wav();
+    let fingerprint = ProgramDigest::of(&wav).to_string();
+    let sample = project_path.join(format!("custom/samples/{fingerprint}.wav"));
+    fs::remove_file(&sample).unwrap();
+    failure(&session, instrument, stamp, &destination);
+    fs::write(&sample, b"mismatched").unwrap();
+    assert!(failure(&session, instrument, stamp, &destination).contains("WAV fingerprint"));
+    fs::write(&sample, &wav).unwrap();
+    let mut external = session.document().manifest().clone();
+    let external_sample = root.join("External.wav");
+    fs::write(&external_sample, &wav).unwrap();
+    external["scripting"]["samples"][0]["file"] = json!(external_sample);
+    let external =
+        ndms_session::ProjectSession::new(session.document().with_manifest(external).unwrap());
+    assert!(
+        failure(
+            &external,
+            device(&external, DeviceKind::Instrument),
+            external.stamp(),
+            &destination
+        )
+        .contains("Unexpected bundle path")
+    );
+    let reviewed = super::super::inspect(&mut Approvals::default(), &session, DeviceKind::Audio);
+    let original = fs::read_to_string(&source).unwrap();
+    fs::write(
+        &source,
+        format!("{original}\n// Text changed after inspection"),
+    )
+    .unwrap();
+    let changed = Approvals::default()
+        .apply(
+            &session,
+            Action::Export {
+                stamp,
+                device: audio,
+                path: destination.clone(),
+                reviewed: Some(reviewed),
+            },
+        )
+        .err()
+        .expect("stale inspection must be refused");
+    assert!(changed.contains("saved inputs changed"));
+    fs::write(&source, original).unwrap();
+    assert!(!destination.exists());
+
+    fs::write(&destination, b"existing file").unwrap();
+    assert!(failure(&session, audio, stamp, &destination).contains("already exists"));
+    assert_eq!(fs::read(&destination).unwrap(), b"existing file");
+    assert_eq!(session.stamp(), stamp);
+    assert!(session.can_undo());
+    assert!(!approvals.has_remembered());
+}

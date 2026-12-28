@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::time::{Duration, Instant};
+
+use super::*;
+
+fn key_click(ctx: &Context, desktop: &mut Desktop, label: &str) -> egui::FullOutput {
+    let output = desktop_draw(ctx, desktop, vec![]);
+    desktop_draw(ctx, desktop, vec![click(&output, label)])
+}
+
+fn search_devices(ctx: &Context, desktop: &mut Desktop, query: &str) -> egui::FullOutput {
+    let output = desktop_draw(ctx, desktop, vec![]);
+    let search = text_position(&output, "Search devices").unwrap();
+    desktop_draw(
+        ctx,
+        desktop,
+        pointer(search, egui::PointerButton::Primary, true),
+    );
+    desktop_draw(
+        ctx,
+        desktop,
+        pointer(search, egui::PointerButton::Primary, false),
+    );
+    desktop_draw(ctx, desktop, vec![Event::Text(query.into())])
+}
+
+fn prepared_audio(ctx: &Context, desktop: &mut Desktop) -> Vec<[f32; 2]> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let session = &mut desktop.workspace.as_mut().unwrap().session;
+    let mut audio = None;
+    while audio.is_none() {
+        let changed = desktop
+            .browser
+            .pump_with_audition(ctx, session, None, 0.0, |audition, _| {
+                audio = audition.render_prepared()?;
+                Ok(true)
+            })
+            .unwrap();
+        assert!(!changed);
+        assert!(Instant::now() < deadline, "preview did not render");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let frames = audio.unwrap().frames;
+    assert!(frames.iter().flatten().all(|sample| sample.is_finite()));
+    assert!(frames.iter().flatten().any(|sample| sample.abs() > 0.001));
+    frames
+}
+
+#[test]
+fn built_in_and_factory_play_buttons_preview_without_editing_and_can_be_stopped() {
+    let ctx = context();
+    ctx.style_mut(|style| style.animation_time = 0.0);
+    let mut desktop = Desktop::empty(None, Vec::new());
+    desktop.browser_visible = true;
+    desktop.show_inspector = false;
+    desktop.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
+    let session = &mut desktop.workspace.as_mut().unwrap().session;
+    session
+        .apply(
+            session.stamp(),
+            &[Command::CreateTrack {
+                kind: TrackKind::Audio,
+                name: "Song".into(),
+            }],
+        )
+        .unwrap();
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(session.stamp(), &[Command::SetVolume { track, value: 0.5 }])
+        .unwrap();
+    session.undo(session.stamp()).unwrap();
+    let stamp = session.stamp();
+    let manifest = session.document().manifest().clone();
+    let track_selection = desktop.workspace.as_ref().unwrap().selected_track();
+    assert_eq!(track_selection, None);
+    desktop.playback.beat = 7.5;
+
+    key_click(&ctx, &mut desktop, "Audio Effects");
+    search_devices(&ctx, &mut desktop, "Master Tilt");
+
+    key_click(&ctx, &mut desktop, "Preview EQ-8");
+    let dry = prepared_audio(&ctx, &mut desktop);
+    key_click(&ctx, &mut desktop, "Preview Master Tilt");
+    let preset = prepared_audio(&ctx, &mut desktop);
+    assert!(
+        dry.iter()
+            .zip(preset)
+            .any(|(base, preset)| (base[0] - preset[0]).abs() > 0.001),
+        "the factory row should render with its own filter settings"
+    );
+
+    let output = desktop_draw(&ctx, &mut desktop, vec![]);
+    desktop_draw(
+        &ctx,
+        &mut desktop,
+        vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
+            action: accesskit::Action::Focus,
+            target: control(&output, "Stop preview", accesskit::Action::Focus).unwrap(),
+            data: None,
+        })],
+    );
+    assert!(crate::workspace_ui::project_control_focused(&ctx));
+    let _ = ctx.run(
+        input(
+            vec![Event::Key {
+                key: egui::Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            1200.0,
+        ),
+        |ctx| {
+            let mut actions = Vec::new();
+            desktop.shortcuts(ctx, &mut actions);
+            desktop.draw(ctx, &mut actions);
+            assert!(
+                !actions
+                    .iter()
+                    .any(|action| matches!(action, Action::PlayStop))
+            );
+        },
+    );
+    let session = &mut desktop.workspace.as_mut().unwrap().session;
+    assert!(
+        !desktop
+            .browser
+            .pump_with_audition(&ctx, session, None, 0.0, |_, _| panic!(
+                "stopped preview pumped"
+            ))
+            .unwrap()
+    );
+    let output = desktop_draw(&ctx, &mut desktop, vec![]);
+    assert!(control(&output, "Stop preview", accesskit::Action::Click).is_none());
+
+    key_click(&ctx, &mut desktop, "Preview EQ-8");
+    key_click(&ctx, &mut desktop, "MIDI Effects");
+    let session = &mut desktop.workspace.as_mut().unwrap().session;
+    assert!(
+        !desktop
+            .browser
+            .pump_with_audition(&ctx, session, None, 0.0, |_, _| panic!(
+                "inactive device tab pumped"
+            ))
+            .unwrap()
+    );
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(*session.document().manifest(), manifest);
+    assert!(session.can_undo() && session.can_redo());
+    assert_eq!(
+        desktop.workspace.as_ref().unwrap().selected_track(),
+        track_selection
+    );
+    assert!(!desktop.playback.playing);
+    assert_eq!(desktop.playback.beat, 7.5);
+}
+
+#[test]
+fn entering_a_modal_or_switching_projects_retires_pending_device_audio() {
+    let ctx = context();
+    let mut desktop = Desktop::empty(None, Vec::new());
+    desktop.browser_visible = true;
+    desktop.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
+    key_click(&ctx, &mut desktop, "MIDI Effects");
+
+    key_click(&ctx, &mut desktop, "Preview Arp");
+    let session = &mut desktop.workspace.as_mut().unwrap().session;
+    desktop.browser.pump(&ctx, session, None, 0.0).unwrap();
+    assert!(desktop.browser.audition.is_some());
+    desktop.modal = Some(crate::Modal::Recovery);
+    desktop.poll_panels(&ctx);
+    desktop.modal = None;
+    assert!(desktop.browser.audition.is_none());
+    desktop.poll_panels(&ctx);
+    assert!(desktop.browser.audition.is_none());
+
+    key_click(&ctx, &mut desktop, "Preview Arp");
+    let session = &mut desktop.workspace.as_mut().unwrap().session;
+    desktop.browser.pump(&ctx, session, None, 0.0).unwrap();
+    assert!(desktop.browser.audition.is_some());
+    // Replace the session without the normal Desktop reset to exercise the generation guard.
+    desktop.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
+    let session = &mut desktop.workspace.as_mut().unwrap().session;
+    desktop.browser.pump(&ctx, session, None, 0.0).unwrap();
+    assert!(desktop.browser.audition.is_none());
+
+    key_click(&ctx, &mut desktop, "Preview Arp");
+    desktop.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
+    let session = &mut desktop.workspace.as_mut().unwrap().session;
+    desktop.browser.pump(&ctx, session, None, 0.0).unwrap();
+    assert!(desktop.browser.audition.is_none());
+    assert!(!desktop.playback.playing);
+}
+
+#[test]
+fn unsupported_factory_previews_explain_why_play_is_disabled() {
+    let ctx = context();
+    let mut desktop = Desktop::empty(None, Vec::new());
+    desktop.browser_visible = true;
+    desktop.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
+    for (tab, label, reason) in [
+        (
+            "Audio Effects",
+            "Stone Hold",
+            "freezes audio already in the effect",
+        ),
+        (
+            "Audio Effects",
+            "Tape Hold",
+            "freezes audio already in the effect",
+        ),
+        ("MIDI Effects", "Hold Drone", "Arp Hold can sustain notes"),
+    ] {
+        key_click(&ctx, &mut desktop, tab);
+        let output = desktop_draw(&ctx, &mut desktop, vec![]);
+        let search = text_position(&output, "Search devices")
+            .or_else(|| text_position(&output, "Stone Hold"))
+            .unwrap();
+        desktop_draw(
+            &ctx,
+            &mut desktop,
+            pointer(search, egui::PointerButton::Primary, true),
+        );
+        desktop_draw(
+            &ctx,
+            &mut desktop,
+            pointer(search, egui::PointerButton::Primary, false),
+        );
+        let command = egui::Modifiers {
+            command: true,
+            ctrl: !cfg!(target_os = "macos"),
+            mac_cmd: cfg!(target_os = "macos"),
+            ..Default::default()
+        };
+        let output = desktop_draw(
+            &ctx,
+            &mut desktop,
+            vec![
+                Event::Key {
+                    key: egui::Key::A,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: command,
+                },
+                Event::Text(label.into()),
+            ],
+        );
+        let preview = format!("Preview {label}");
+        let update = output.platform_output.accesskit_update.unwrap();
+        let (_, node) = update
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(&preview))
+            .unwrap();
+        assert!(node.is_disabled());
+        assert!(node.description().unwrap().contains(reason));
+    }
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+#[test]
+fn device_preview_respects_a_silent_output_and_leaves_the_song_clock_stopped() {
+    let ctx = context();
+    let mut desktop = Desktop::empty(None, Vec::new());
+    desktop.browser_visible = true;
+    desktop.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
+    let workspace = desktop.workspace.as_mut().unwrap();
+    desktop
+        .playback
+        .prepare_test_output(&ctx, &workspace.session, None)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !desktop.playback.studio_ready(&workspace.session) {
+        desktop.playback.tick(
+            &ctx,
+            &mut workspace.session,
+            &workspace.song.tempo,
+            0.0,
+            false,
+            |launch| desktop.scripts.launched(&ctx, launch),
+        );
+        assert!(
+            Instant::now() < deadline,
+            "software-only output did not start"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!desktop.playback.browser_preview_output_available());
+    desktop.playback.beat = 7.5;
+
+    key_click(&ctx, &mut desktop, "MIDI Effects");
+    key_click(&ctx, &mut desktop, "Preview Arp");
+    desktop.poll_panels(&ctx);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while desktop.browser.audition.is_some() {
+        desktop.poll_panels(&ctx);
+        assert!(
+            Instant::now() < deadline,
+            "preview did not report silent output"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        matches!(&desktop.browser.notice, Some(Err(error)) if error.contains("Connect an audio output"))
+    );
+    assert!(!desktop.playback.playing);
+    assert_eq!(desktop.playback.beat, 7.5);
+}

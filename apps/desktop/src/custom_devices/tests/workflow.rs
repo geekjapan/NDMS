@@ -4,6 +4,8 @@ use eframe::egui::{self, Context, Event, Key, Modifiers, Pos2, RawInput, Rect, S
 
 use crate::{Desktop, Transition};
 
+mod export;
+
 use super::{DeviceKind, Notice, ProgramDigest, ProjectSession, RATE, device, mono_wav, project};
 
 const CASES: [(DeviceKind, &str, &str, &str); 3] = [

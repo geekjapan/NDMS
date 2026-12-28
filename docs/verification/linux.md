@@ -4,6 +4,8 @@
 
 ## arm64 の編集・再生試験
 
+[094426d](https://github.com/geekjapan/NDMS/commit/094426dd33d66b9f17f4b7746f46a91cae03d076) の arm64 版で、PCM、ファイル操作、プラグイン、画面などの基本試験 17 グループが通過した。仮想ディスプレイで自作の VST2 と VST3 の編集窓を開き、状態の保存と再読込も確認した。物理デバイスの接続試験は含まない。
+
 [cf3e8d9](https://github.com/geekjapan/NDMS/commit/cf3e8d973926562da2cf5cf12ad58243b59f7f8f) で PCM、プラグイン、画面など 16 グループを再試験した。通信と物理サウンドデバイスを切り離した Debian 12 arm64 で、一般ユーザーによるスクリプトの編集・照会は 65 件通過。隔離ワーカー 19 件、Linux 固有 2 件、スクリプトライブラリ 3 件も個別に実行した。試験の重複があるため、グループ数と合算しない。
 
 ノート編集の `p05`、`note_geometry`、`note_journal`、`note_starts` は計 37 件通過。別枠の `p05_commit_and_undo_one_thousand_note_moves` はリリースビルドで初回と 20 回の計測を行い、全ウォーム測定が確定 20 ms、Undo 後の取得まで 100 ms の上限内だった。固定版との時間比較は Mac の記録を参照。

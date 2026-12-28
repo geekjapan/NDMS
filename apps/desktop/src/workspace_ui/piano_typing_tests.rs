@@ -47,7 +47,7 @@ fn render(ctx: &Context, app: &mut Desktop, input: RawInput) -> FullOutput {
     ctx.run(input, |ctx| {
         let mut actions = Vec::new();
         if !app.workspace.as_ref().unwrap().editor.is_floating() {
-            app.clip_dock(ctx, &mut actions);
+            app.detail_dock(ctx, &mut actions, false);
         }
         app.floating_clip_editor(ctx, &mut actions);
         app.typing_input(ctx);
@@ -192,7 +192,7 @@ fn entering_text_clears_a_held_note_and_prevents_new_notes() {
     let mut text = String::new();
     let mut text_frame = |events| {
         ctx.run(input(true, events), |ctx| {
-            app.clip_dock(ctx, &mut Vec::new());
+            app.detail_dock(ctx, &mut Vec::new(), false);
             egui::Window::new("Search").show(ctx, |ui| {
                 ui.text_edit_singleline(&mut text).request_focus();
             });
@@ -209,4 +209,111 @@ fn entering_text_clears_a_held_note_and_prevents_new_notes() {
     );
     assert!(highlights(&text_frame(vec![])).is_empty());
     assert_eq!(text, "w");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gamepads_highlight_their_exact_notes_and_release_on_disconnect_focus_loss_and_disable() {
+    use ndms_io::gamepad::Sample;
+    let (ctx, mut app) = session();
+    let sample = |token, pressed: &[usize]| {
+        let mut buttons = [false; 12];
+        for &button in pressed {
+            buttons[button] = true;
+        }
+        Sample {
+            token,
+            name: c"Synthetic pad",
+            buttons,
+            axes: [0.0; 6],
+        }
+    };
+    let draw = |app: &mut Desktop, devices: &[Sample<'_>], focused, events, time| {
+        app.playback.sample_gamepads(devices, time);
+        render(&ctx, app, input(focused, events));
+        let output = render(&ctx, app, input(focused, vec![]));
+        let labels = highlights(&output)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        (app.playback.keyboard_pitches(), labels)
+    };
+    assert_eq!(draw(&mut app, &[sample(1, &[0])], true, vec![], 1).0, 0);
+    app.settings.current.gamepad_enabled = true;
+    draw(&mut app, &[sample(1, &[])], true, vec![], 2);
+    let (pitches, highlighted) = draw(
+        &mut app,
+        &[sample(1, &[0]), sample(2, &[4])],
+        true,
+        vec![],
+        3,
+    );
+    assert_eq!(pitches, (1 << 67) | (1 << 60));
+    assert!(highlighted.iter().any(|label| label == "C4"));
+
+    assert_eq!(
+        draw(
+            &mut app,
+            &[sample(1, &[0, 8]), sample(2, &[4])],
+            true,
+            vec![key(Key::A, true)],
+            4,
+        )
+        .0,
+        pitches,
+    );
+    assert_eq!(app.settings.current.gamepad_octave, 1);
+    assert_eq!(
+        draw(
+            &mut app,
+            &[sample(2, &[4]), sample(3, &[1])],
+            true,
+            vec![],
+            5,
+        )
+        .0,
+        pitches | (1 << 74),
+    );
+    assert_eq!(
+        draw(
+            &mut app,
+            &[sample(2, &[4]), sample(3, &[1])],
+            true,
+            vec![key(Key::A, false)],
+            6,
+        )
+        .0,
+        (1 << 74) | (1 << 67),
+    );
+
+    assert_eq!(
+        draw(
+            &mut app,
+            &[sample(2, &[4]), sample(3, &[1])],
+            false,
+            vec![Event::WindowFocused(false)],
+            7,
+        )
+        .0,
+        0,
+    );
+    assert_eq!(
+        draw(
+            &mut app,
+            &[sample(2, &[4]), sample(3, &[1])],
+            true,
+            vec![],
+            8
+        )
+        .0,
+        0,
+    );
+    assert_eq!(
+        draw(&mut app, &[sample(3, &[2])], true, vec![], 9).0,
+        1 << 76
+    );
+
+    app.settings.current.gamepad_enabled = false;
+    assert_eq!(draw(&mut app, &[sample(3, &[2])], true, vec![], 10).0, 0);
+    assert!(app.playback.error.is_none());
 }

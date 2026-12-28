@@ -8,6 +8,8 @@ use ndms_session::{Command, DeviceId, ProjectSession, TrackId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::hosted;
+
 pub(super) mod device;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -178,11 +180,12 @@ impl Parameter {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum LearnTarget {
     Selected(Parameter),
     Fixed(TrackId, Parameter),
     Device(device::Target),
+    Hosted(device::Target, String),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -226,6 +229,10 @@ impl TrackLocation {
         if project_path(session) != Some(&self.project) {
             return None;
         }
+        self.resolve_track(session)
+    }
+
+    fn resolve_track(&self, session: &ProjectSession) -> Option<TrackId> {
         let mut matches = tracks(session).iter().enumerate().filter(|(_, track)| {
             track["type"].as_u64().unwrap_or_default() == self.kind
                 && track["name"].as_str().unwrap_or_default() == self.name
@@ -252,8 +259,46 @@ enum Scope {
         #[serde(skip)]
         target: Option<device::Target>,
         #[serde(skip)]
-        session_only: bool,
+        persistence: DevicePersistence,
+        #[serde(skip)]
+        hosted_missing: bool,
     },
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum DevicePersistence {
+    #[default]
+    Saved,
+    NeedsSave,
+    Unresolved,
+}
+
+impl DevicePersistence {
+    fn for_device(
+        session: &ProjectSession,
+        location: &device::Location,
+        target: device::Target,
+    ) -> Self {
+        if session.is_saved_revision() {
+            if location.resolve(session) == Some(target) {
+                Self::Saved
+            } else {
+                Self::Unresolved
+            }
+        } else if location.resolve_target(session) == Some(target) {
+            Self::NeedsSave
+        } else {
+            Self::Unresolved
+        }
+    }
+
+    fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Saved => None,
+            Self::NeedsSave => Some("Temporary until project is saved"),
+            Self::Unresolved => Some("Session only: target cannot be uniquely restored"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -322,7 +367,7 @@ impl Binding {
         matches!(
             self.scope,
             Scope::Device {
-                session_only: true,
+                persistence: DevicePersistence::NeedsSave | DevicePersistence::Unresolved,
                 ..
             }
         )
@@ -349,18 +394,27 @@ impl Binding {
                     )
                 }),
             Scope::Device {
-                location, target, ..
+                location,
+                target,
+                persistence,
+                hosted_missing,
             } => {
-                let label = location.label();
-                return if session
-                    .zip(*target)
-                    .and_then(|(session, target)| target.parameter(session))
-                    .is_some()
+                let mut label = location.label();
+                if *hosted_missing
+                    || !session.zip(*target).is_some_and(|(session, target)| {
+                        if target.is_hosted() {
+                            target.hosted(session).is_some()
+                        } else {
+                            target.parameter(session).is_some()
+                        }
+                    })
                 {
-                    label
-                } else {
-                    format!("Missing target ({label})")
-                };
+                    label = format!("Missing target ({label})");
+                }
+                if let Some(status) = persistence.label() {
+                    label = format!("{label} · {status}");
+                }
+                return label;
             }
         };
         format!("{track} · {}", self.parameter.label())
@@ -403,7 +457,7 @@ impl Preferences {
             if let Scope::Device { location, .. } = &mut binding.scope
                 && location.belongs_to(session)
             {
-                location.invalidate();
+                location.invalidate(session);
             }
         }
     }
@@ -432,27 +486,57 @@ impl Preferences {
                 Scope::Device {
                     location,
                     target,
-                    session_only,
+                    persistence,
+                    hosted_missing,
                 } => {
                     if changed_project {
+                        *hosted_missing = false;
                         *target = saved.and_then(|session| location.resolve(session));
                         if target.is_none()
-                            && saved.is_some_and(|session| location.belongs_to(session))
+                            && let Some(session) =
+                                saved.filter(|session| location.belongs_to(session))
                         {
-                            location.invalidate();
+                            location.invalidate(session);
                         }
                     }
-                    if let (Some(session), Some(target)) = (saved, *target) {
-                        if let Some(current) = device::Location::capture(session, target)
-                            && current.resolve(session) == Some(target)
-                        {
+                    if let (Some(session), Some(target)) = (session, *target)
+                        && (saved.is_some() || *persistence != DevicePersistence::Saved)
+                    {
+                        if let Some(current) = device::Location::capture(
+                            session,
+                            target,
+                            Some(location.parameter_name()),
+                        ) {
+                            *persistence = DevicePersistence::for_device(session, &current, target);
                             *location = current;
-                            *session_only = false;
-                        } else if location.belongs_to(session) {
-                            location.invalidate();
+                        } else {
+                            if saved.is_some() {
+                                location.invalidate(session);
+                            }
+                            if *persistence != DevicePersistence::Saved {
+                                *persistence = DevicePersistence::Unresolved;
+                            }
                         }
                     }
                 }
+            }
+        }
+    }
+
+    pub fn observe_hosted(&mut self, session: &ProjectSession, surface: &hosted::Surface<'_>) {
+        for binding in &mut self.bindings {
+            if let Scope::Device {
+                location,
+                target: Some(target),
+                hosted_missing,
+                ..
+            } = &mut binding.scope
+                && let Some(address) = target.hosted(session)
+                && address.device == surface.device
+            {
+                *hosted_missing = surface
+                    .mapped_parameter(address, location.parameter_name())
+                    .is_none();
             }
         }
     }
@@ -463,12 +547,13 @@ impl Preferences {
         control: Control,
         target: LearnTarget,
         session: &ProjectSession,
-    ) -> bool {
+        hosted: Option<&hosted::Surface<'_>>,
+    ) -> Result<(), &'static str> {
         let (parameter, scope) = match target {
             LearnTarget::Selected(parameter) => (parameter, Scope::Selected),
             LearnTarget::Fixed(id, parameter) => {
                 if session.track_index(id).is_none() {
-                    return false;
+                    return Err("The track is no longer available for MIDI Learn.");
                 }
                 (
                     parameter,
@@ -478,18 +563,26 @@ impl Preferences {
                     },
                 )
             }
-            LearnTarget::Device(target) => {
-                let Some(location) = device::Location::capture(session, target) else {
-                    return false;
+            LearnTarget::Device(device) | LearnTarget::Hosted(device, _) => {
+                let hosted_name = if let LearnTarget::Hosted(_, name) = &target {
+                    let parameter = device
+                        .hosted(session)
+                        .and_then(|address| hosted?.mapped_parameter(address, name))
+                        .ok_or("The plug-in parameter is no longer available for MIDI Learn.")?;
+                    Some(parameter.name.as_str())
+                } else {
+                    None
                 };
-                let session_only =
-                    !session.is_saved_revision() || location.resolve(session) != Some(target);
+                let location = device::Location::capture(session, device, hosted_name)
+                    .ok_or("The device parameter is no longer available for MIDI Learn.")?;
+                let persistence = DevicePersistence::for_device(session, &location, device);
                 (
                     Parameter::Device,
                     Scope::Device {
                         location,
-                        target: Some(target),
-                        session_only,
+                        target: Some(device),
+                        persistence,
+                        hosted_missing: false,
                     },
                 )
             }
@@ -507,18 +600,22 @@ impl Preferences {
                             _ => false,
                         })
         };
-        if matches!(
-            scope,
-            Scope::Device {
-                session_only: true,
-                ..
-            }
-        ) && self
-            .bindings
-            .iter()
-            .any(|binding| !binding.session_only() && conflicts(binding))
+        if let Scope::Device { persistence, .. } = scope
+            && persistence != DevicePersistence::Saved
+            && self
+                .bindings
+                .iter()
+                .any(|binding| !binding.session_only() && conflicts(binding))
         {
-            return false;
+            return Err(match persistence {
+                DevicePersistence::NeedsSave => {
+                    "Save the project before replacing a saved mapping."
+                }
+                DevicePersistence::Unresolved => {
+                    "MIDI Learn could not replace the saved mapping because the target cannot be uniquely restored."
+                }
+                DevicePersistence::Saved => unreachable!(),
+            });
         }
         self.bindings.retain(|binding| !conflicts(binding));
         self.bindings.push(Binding {
@@ -528,7 +625,7 @@ impl Preferences {
             scope,
             range: MappingRange::default(),
         });
-        true
+        Ok(())
     }
 
     pub fn binding(
@@ -558,17 +655,30 @@ impl Preferences {
         })
     }
 
-    fn route(
+    fn route<'a>(
         &self,
         port: &Port,
         control: Control,
         session: &ProjectSession,
         selected: Option<TrackId>,
         auto_mixer: bool,
-    ) -> Option<(Destination, MappingRange)> {
+        hosted: Option<&hosted::Surface<'a>>,
+    ) -> Option<(Destination<'a>, MappingRange)> {
         if let Some(binding) = self.binding(port, control, session) {
-            let target = match binding.scope {
-                Scope::Device { target, .. } => Destination::Device(target?),
+            let target = match &binding.scope {
+                Scope::Device {
+                    target, location, ..
+                } => {
+                    let target = (*target)?;
+                    if target.is_hosted() {
+                        let address = target.hosted(session)?;
+                        let parameter =
+                            hosted?.mapped_parameter(address, location.parameter_name())?;
+                        Destination::Hosted(address, parameter)
+                    } else {
+                        Destination::Device(target)
+                    }
+                }
                 _ => Destination::Track(binding.track(selected)?, binding.parameter),
             };
             return Some((target, binding.range));
@@ -600,6 +710,7 @@ impl Preferences {
         session: &ProjectSession,
         selected: Option<TrackId>,
         auto_mixer: bool,
+        hosted: Option<&hosted::Surface<'_>>,
     ) -> BTreeMap<Control, u8> {
         let mapped = self.bindings.iter().filter_map(|binding| {
             binding
@@ -614,9 +725,11 @@ impl Preferences {
         mapped
             .chain(auto)
             .filter_map(|control| {
-                let (target, range) = self.route(port, control, session, selected, auto_mixer)?;
+                let (target, range) =
+                    self.route(port, control, session, selected, auto_mixer, hosted)?;
                 let normalized = match target {
                     Destination::Track(track, parameter) => current(session, track, parameter)?,
+                    Destination::Hosted(_, parameter) => hosted?.normalized(parameter)?,
                     Destination::Device(target) => target.parameter(session)?.normalized(),
                 };
                 let value = range.unapply(normalized);
@@ -634,13 +747,27 @@ impl Preferences {
         selected: Option<TrackId>,
         was_pressed: bool,
         auto_mixer: bool,
+        hosted: Option<&hosted::Surface<'_>>,
         edits: &mut Edits,
     ) {
-        let Some((target, range)) = self.route(port, signal.control, session, selected, auto_mixer)
+        let Some((target, range)) =
+            self.route(port, signal.control, session, selected, auto_mixer, hosted)
         else {
             return;
         };
         let (track, parameter) = match target {
+            Destination::Hosted(address, _) => {
+                if signal.learnable() {
+                    edits.hosted.insert(
+                        (address.device.id, address.parameter),
+                        hosted::Edit {
+                            address,
+                            normalized: range.apply(signal.value),
+                        },
+                    );
+                }
+                return;
+            }
             Destination::Device(target) => {
                 if signal.learnable()
                     && let Some(parameter) = target.parameter(session)
@@ -678,9 +805,10 @@ impl Preferences {
     }
 }
 
-enum Destination {
+enum Destination<'a> {
     Track(TrackId, Parameter),
     Device(device::Target),
+    Hosted(hosted::Address, &'a ndms_plugins::ParameterInfo),
 }
 
 pub(super) fn current(
@@ -696,6 +824,7 @@ pub(super) struct Edits {
     pub tracks: BTreeMap<(TrackId, Parameter), (f64, f64)>,
     pub master: Option<(f64, f64)>,
     devices: BTreeMap<(DeviceId, usize), (f64, f64)>,
+    pub hosted: BTreeMap<(DeviceId, u32), hosted::Edit>,
 }
 
 impl Edits {

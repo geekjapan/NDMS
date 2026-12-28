@@ -57,7 +57,13 @@ fn poll(
     enabled: bool,
 ) -> Vec<Command> {
     controller.test.as_mut().unwrap().queued.extend(packets);
-    controller.poll(&Context::default(), Some(session), selected, enabled)
+    controller.poll(
+        &Context::default(),
+        Some(session),
+        selected,
+        enabled,
+        &mut |_, _, _, _| {},
+    )
 }
 
 fn document(session: &ProjectSession) -> &Value {
@@ -536,6 +542,46 @@ fn saving_an_identical_replacement_invalidates_the_deleted_device_locator() {
         )
         .is_empty()
     );
+}
+
+#[test]
+fn save_as_keeps_deleted_device_cc_reserved_in_the_new_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.nota");
+    let destination = dir.path().join("saved.nota");
+    let mut session = project(&source, &[0.0], UID);
+    let mut controller = Controller::default();
+    learn(&mut controller, &session, "1 Utility · Gain", [0xb0, 7, 1]);
+    replace_first_utility(&mut session);
+    session
+        .mark_saved_as(ndms_storage::save_as(session.document(), &destination).unwrap())
+        .unwrap();
+    controller.project_saved(&session);
+    let mut storage = Storage::default();
+    controller.save(&mut storage);
+    let mut loaded = Controller::load(Some(&storage));
+    loaded.test = Some(TestPort::default());
+    let saved = reopen(&destination);
+    loaded.sync_project(Some(&saved));
+    let messages = [[0xb0, 7, 127]];
+    let edits = poll(&mut loaded, &saved, saved.track_id(0), &messages, true);
+    assert!(
+        edits.is_empty(),
+        "deleted assignment fell through to {edits:?}"
+    );
+    assert!(
+        loaded.preferences.bindings[0]
+            .label(Some(&saved))
+            .starts_with("Missing")
+    );
+
+    // An unrelated project still receives the default mixer mapping.
+    let other = project(&dir.path().join("other.nota"), &[0.0], UID);
+    loaded.sync_project(Some(&other));
+    assert!(matches!(
+        &poll(&mut loaded, &other, other.track_id(0), &messages, true)[..],
+        [Command::SetVolume { value: 1.5, .. }]
+    ));
 }
 
 fn replace_first_utility(session: &mut ProjectSession) {

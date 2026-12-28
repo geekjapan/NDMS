@@ -1624,6 +1624,35 @@ mod tests {
     }
 
     #[test]
+    fn script_effect_tracks_selection_while_the_devices_dock_is_closed() {
+        let ctx = test_context();
+        let document = ProjectDocument::new();
+        let mut manifest = document.manifest().clone();
+        manifest["tracks"] = serde_json::json!([
+            {"type":0,"devices":[{"builtinKind":28}]},
+            {"type":0,"devices":[{"builtinKind":28}]}
+        ]);
+        let mut workspace =
+            crate::Workspace::new(document.with_manifest(manifest).unwrap(), &ctx, false);
+        let mut editor = DeviceEditor::default();
+        let first = workspace.session.track_id(0).unwrap();
+        let second = workspace.session.track_id(1).unwrap();
+        let device = workspace
+            .session
+            .device_id(first, DeviceKind::Audio, 0)
+            .unwrap();
+        editor.track_selection(Some((workspace.session.stamp().generation, first)));
+        editor.select_one(Some(device));
+        let select = |track| Some(crate::arrangement::Selection { track, clip: None });
+        workspace.arrangement.selection = select(first);
+        assert_eq!(editor.selected_for_script(&workspace), Some(device));
+        workspace.arrangement.selection = select(second);
+        assert_eq!(editor.selected_for_script(&workspace), None);
+        workspace.arrangement.selection = None;
+        assert_eq!(editor.selected_for_script(&workspace), None);
+    }
+
+    #[test]
     fn narrow_chain_bypass_commits_to_selected_device_and_undo() {
         let ctx = test_context();
         let mut session = ProjectSession::new(ProjectDocument::new());

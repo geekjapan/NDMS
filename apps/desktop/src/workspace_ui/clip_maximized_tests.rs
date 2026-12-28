@@ -148,7 +148,11 @@ fn header_menu_and_shortcut_keep_the_pattern_selection_and_restore_the_split() {
     assert!(node(&maximized, "Keys / First").is_some());
     assert!(node(&maximized, "Play").is_some());
     assert!(node(&maximized, "Compact").is_some());
-    assert!(node(&maximized, "Piano roll").is_some());
+    assert!(node(&maximized, "Clip").is_some());
+    assert_eq!(
+        node(&maximized, "Pattern").unwrap().1.toggled(),
+        Some(accesskit::Toggled::True)
+    );
     assert_eq!(maximized.focus, node(&maximized, RESTORE).unwrap().0);
     assert!(bounds(&maximized, "Clip editor").top() < bounds(&split, "Clip editor").top());
     for label in SPLIT_CONTROLS {

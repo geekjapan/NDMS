@@ -61,6 +61,10 @@ fn mono_wav() -> Vec<u8> {
 }
 
 fn project(root: &Path) -> (ProjectSession, String) {
+    project_with_effect(root, EFFECT)
+}
+
+fn project_with_effect(root: &Path, source: &str) -> (ProjectSession, String) {
     let mut manifest = json!({"formatVersion":39,"scripting":{"devices":[],"samples":[]}});
     let wav = mono_wav();
     let sample = ProgramDigest::of(&wav);
@@ -69,7 +73,7 @@ fn project(root: &Path) -> (ProjectSession, String) {
     manifest["scripting"]["samples"] = json!([{"fingerprint":sample.to_string(),"file":file}]);
     let mut samples = [[0; 32]; 8];
     samples[0] = *sample.as_bytes();
-    let (effect, effect_source) = program(root, &mut manifest, "effect", EFFECT, None);
+    let (effect, effect_source) = program(root, &mut manifest, "effect", source, None);
     let (midi, _) = program(root, &mut manifest, "midi", MIDI, None);
     let (instrument, _) = program(root, &mut manifest, "instrument", INSTRUMENT, Some(samples));
     manifest["tracks"] = json!([{
@@ -608,4 +612,75 @@ fn f0372_freeze_captures_approved_custom_dsp_and_unfreezes_in_place() {
         session.document().manifest()["tracks"][0]["instrument"]["kind"],
         20
     );
+}
+
+#[test]
+fn script_device_snapshot_uses_the_card_parameter_labels() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"export default device({
+        params: {gain: db(0), trim: db(-6), amount: percent(50), curve: choice(["A", "B"], "B"),
+                 active: toggle(true), cutoff: hz(1500), delay: ms(75)},
+        process(l, r) { return [l, r]; }
+    });"#;
+    let (session, _) = project_with_effect(dir.path(), source);
+    let mut approvals = Approvals::default();
+    let effect = approve(&mut approvals, &session, DeviceKind::Audio);
+    let (snapshot, _) = approvals
+        .reviewed_audio_source(&session, effect.id)
+        .unwrap()
+        .snapshot();
+    assert_eq!(
+        snapshot.params,
+        [
+            "gain = 0.0\u{2009}dB",
+            "trim = −6.0\u{2009}dB",
+            "amount = 50\u{2009}%",
+            "curve = B",
+            "active = On",
+            "cutoff = 1.5\u{2009}kHz",
+            "delay = 75.0\u{2009}ms",
+        ]
+    );
+}
+
+#[test]
+fn script_source_snapshot_requires_a_current_audio_approval_and_revokes_its_lease() {
+    let directory = tempfile::tempdir().unwrap();
+    let (session, _) = project(directory.path());
+    let mut approvals = Approvals::default();
+    let effect = device(&session, DeviceKind::Audio);
+    assert!(
+        approvals
+            .reviewed_audio_source(&session, effect.id)
+            .is_none()
+    );
+    let reviewed_midi = approve(&mut approvals, &session, DeviceKind::Midi);
+    assert!(
+        approvals
+            .reviewed_audio_source(&session, reviewed_midi.id)
+            .is_none()
+    );
+    let reviewed_effect = approve(&mut approvals, &session, DeviceKind::Audio);
+    let (snapshot, lease) = approvals
+        .reviewed_audio_source(&session, reviewed_effect.id)
+        .unwrap()
+        .snapshot();
+    assert_eq!(snapshot.source.as_deref(), Some(EFFECT));
+    assert_eq!(snapshot.device, effect.id);
+    assert!(lease.strong_count() > 0);
+    approvals
+        .apply(
+            &session,
+            Action::Revoke {
+                stamp: session.stamp(),
+                device: effect,
+            },
+        )
+        .unwrap();
+    assert!(
+        approvals
+            .reviewed_audio_source(&session, effect.id)
+            .is_none()
+    );
+    assert_eq!(lease.strong_count(), 0);
 }
