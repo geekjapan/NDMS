@@ -80,7 +80,19 @@ python3 -B -m unittest discover -s tools/package -v
 
 ## Nix
 
-Linux の x86_64 または aarch64 に対応した Nixpkgs を指定する。検証に使ったリビジョンは `ff8c1669a92f2e940794464130164ea73ed8c9a6`。`bin/` に実行ファイル 5 本、`share/ndms/` にライセンス、著者、`Cargo.lock`、依存一覧 `notices.json` と取得できた告知を配置する。デスクトップエントリーとアイコンも同梱する。開発シェルは同じネイティブライブラリを使う。[Nixpkgs の Rust パッケージ手順](https://nixos.org/manual/nixpkgs/stable/#rust)
+Linux の x86_64 と aarch64 で、リポジトリのルートから Flakes を使える。Nixpkgs は `ff8c1669a92f2e940794464130164ea73ed8c9a6` に固定している。
+
+```sh
+nix build
+nix run .#cli -- --version
+nix run .
+nix develop
+nix flake check
+```
+
+`nix run .` でデスクトップを起動する。`nix flake check` は実行中のシステム向けにビルドし、デスクトップのバージョンと、CLI から v39 の曲を 2 回別名保存して親の版に戻す操作を確認する。原本の不変と 3 回のレンダリング結果を固定した PCM と照合する。音声機器は開かない。
+
+従来の `nix-build` と `nix-shell` を使う場合は、同じ Nixpkgs のパスを指定する。`bin/` に実行ファイル 5 本、`share/ndms/` にライセンス、著者、`Cargo.lock`、依存一覧 `notices.json` と取得できた告知を配置する。デスクトップエントリーとアイコンも同梱する。開発シェルは同じネイティブライブラリを使う。[Nixpkgs の Rust パッケージ手順](https://nixos.org/manual/nixpkgs/stable/#rust)
 
 ```sh
 nix-build packaging/nix/default.nix -I nixpkgs=/path/to/pinned/nixpkgs -o /path/to/local/ndms-result
