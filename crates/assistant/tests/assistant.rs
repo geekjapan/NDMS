@@ -267,6 +267,76 @@ fn discovers_bounded_local_models_without_chat_data() {
 }
 
 #[test]
+fn explicit_ollama_details_send_only_the_model_name_and_bound_the_response() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let protocol = LocalModelProtocol::Ollama;
+    let cancelled = Cancellation::default();
+    cancelled.cancel();
+    assert!(matches!(
+        protocol.describe_info(address, "org/demo:4b", &cancelled),
+        Err(AssistantError::Cancelled)
+    ));
+    let cancel = Cancellation::default();
+    for (invalid, name) in [
+        ("192.0.2.1:1".parse().unwrap(), "org/demo:4b"),
+        (SocketAddr::from(([127, 0, 0, 1], 0)), "org/demo:4b"),
+        (address, "invalid model"),
+    ] {
+        assert!(matches!(
+            protocol.describe_info(invalid, name, &cancel),
+            Err(AssistantError::InvalidModel)
+        ));
+    }
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    listener.set_nonblocking(false).unwrap();
+
+    let fixture = thread::spawn(move || {
+        for body in [
+            json!({
+                "details": {"quantization_level": "Q4_K_M"},
+                "model_info": {"first.context_length": -1, "llama.context_length": 131072},
+                "modelfile": "/synthetic/private/server/model",
+                "template": "SYNTHETIC_MODEL_TEMPLATE"
+            })
+            .to_string(),
+            " ".repeat(64 * 1024 + 1),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            assert_eq!(
+                read_request_at(&mut stream, "/api/show"),
+                json!({"model": "org/demo:4b"})
+            );
+            write_model_reply(&mut stream, &body);
+        }
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    });
+    let info = protocol
+        .describe_info(address, "org/demo:4b", &cancel)
+        .unwrap();
+    assert_eq!(info.name, "org/demo:4b");
+    assert_eq!(info.context_tokens, Some(131_072));
+    assert_eq!(info.quantization.as_deref(), Some("Q4_K_M"));
+    assert!(info.size_bytes.is_none());
+    assert!(matches!(
+        protocol.describe_info(address, "org/demo:4b", &cancel),
+        Err(AssistantError::Limit(_))
+    ));
+    fixture.join().unwrap();
+}
+
+#[test]
 fn model_discovery_does_not_follow_redirects() {
     let receiver = TcpListener::bind("127.0.0.1:0").unwrap();
     receiver.set_nonblocking(true).unwrap();
@@ -274,12 +344,19 @@ fn model_discovery_does_not_follow_redirects() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let redirect = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        read_discovery_request(&mut stream, "/v1/models");
-        write!(stream, "HTTP/1.1 302 Found\r\nLocation: http://{redirected}/v1/models\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        for path in ["/v1/models", "/api/v0/models"] {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_discovery_request(&mut stream, path);
+            write!(stream, "HTTP/1.1 302 Found\r\nLocation: http://{redirected}{path}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        }
     });
     assert!(matches!(
         LocalModelProtocol::OpenAi.discover(address, &Cancellation::default()),
+        Err(AssistantError::ModelUnavailable)
+    ));
+
+    assert!(matches!(
+        LocalModelProtocol::OpenAi.describe_info(address, "fixture", &Cancellation::default()),
         Err(AssistantError::ModelUnavailable)
     ));
     redirect.join().unwrap();

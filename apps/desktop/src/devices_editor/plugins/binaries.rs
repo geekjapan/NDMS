@@ -622,6 +622,154 @@ mod tests {
     use ndms_project::ProjectDocument;
     use ndms_session::TrackKind;
 
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn f1706_vst_card_picture_requires_consent_and_discards_a_revoked_save() {
+        use super::super::{
+            ActiveEditor, Card, DeviceEditorEdit, DeviceKind, HostCommand, HostEvent,
+            ParameterCard, Phase, PluginInspector, Target,
+        };
+        use egui::accesskit::{Action, ActionRequest, TreeUpdate};
+        use std::sync::atomic::Ordering;
+
+        let mut session = ProjectSession::new(crate::project_template::new());
+        let track = session.track_id(1).unwrap();
+        let plugin = PluginId::Vst2(42);
+        session
+            .apply(
+                session.stamp(),
+                &[Command::InsertHostedPlugin {
+                    track,
+                    index: 0,
+                    plugin_id: plugin,
+                }],
+            )
+            .unwrap();
+        let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let (_, value) = session.hosted_device(track, device, plugin).unwrap();
+        let card = Card {
+            id: device,
+            stage: DeviceKind::Audio,
+            slot: 0,
+            value,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join(if cfg!(windows) { "Gain.dll" } else { "Gain.so" });
+        std::fs::write(&path, b"synthetic binary identity").unwrap();
+        let binary = StagedBinary::stage(BinaryFormat::Vst2, &path)
+            .unwrap()
+            .approve();
+        let (request, commands) = mpsc::sync_channel(1);
+        let (send, events) = mpsc::sync_channel(1);
+        let mut inspector = PluginInspector::default();
+        inspector.binaries.generation = Some(session.stamp().generation);
+        inspector.binaries.approved.insert(
+            plugin,
+            (
+                PluginDescriptor {
+                    id: plugin,
+                    name: "Gain".into(),
+                    vendor: None,
+                    category: None,
+                    version: 1,
+                    instrument: false,
+                },
+                binary.clone(),
+            ),
+        );
+        let parameters = ParameterCard::default();
+        let consent = parameters.picture_consent.clone();
+        inspector.editor = Some(ActiveEditor {
+            target: Target::from_card(&session, track, card, plugin, Some(binary)).unwrap(),
+            request,
+            events,
+            phase: Phase::EditorOpen,
+            preparation: None,
+            capture: None,
+            snapshot: None,
+            mcp: None,
+            parameters,
+            claims: vec![],
+            claim_version: 0,
+            keys: vec![],
+        });
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let draw = |inspector: &mut PluginInspector, events| {
+            assert!(inspector.poll(&ctx, Some(&session)).is_none());
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| inspector.show(ui, &session, track, card, None));
+                },
+            )
+            .platform_output
+            .accesskit_update
+            .unwrap()
+        };
+        let button = |tree: &TreeUpdate, text: &str| {
+            tree.nodes.iter().find_map(|(id, node)| {
+                (node.label() == Some(text) && node.supports_action(Action::Click)).then_some(*id)
+            })
+        };
+        let click = |tree: &TreeUpdate, text: &str| {
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Click,
+                target: button(tree, text).unwrap_or_else(|| panic!("missing {text}")),
+                data: None,
+            })]
+        };
+        let label = "Save a card picture on close";
+        let mut open = draw(&mut inspector, vec![]);
+        assert_eq!(consent.load(Ordering::Acquire), 0);
+        if cfg!(target_os = "linux") {
+            assert!(button(&open, label).is_none());
+            draw(&mut inspector, click(&open, "Close editor"));
+            assert!(matches!(commands.try_recv(), Ok(HostCommand::CloseWindow)));
+            send.send(HostEvent::Window { open: false }).unwrap();
+            let closed = draw(&mut inspector, vec![]);
+            let armed = draw(&mut inspector, click(&closed, label));
+            assert_eq!(consent.load(Ordering::Acquire), 1);
+            draw(&mut inspector, click(&armed, "Open editor"));
+            assert!(matches!(commands.try_recv(), Ok(HostCommand::Reopen)));
+            send.send(HostEvent::Window { open: true }).unwrap();
+            open = draw(&mut inspector, vec![]);
+        } else {
+            open = draw(&mut inspector, click(&open, label));
+        }
+        assert_eq!(consent.load(Ordering::Acquire), 1);
+        draw(&mut inspector, click(&open, label));
+        assert_eq!(consent.load(Ordering::Acquire), 2);
+        let revoked = draw(&mut inspector, vec![]);
+        if cfg!(target_os = "linux") {
+            assert!(button(&revoked, label).is_none());
+        }
+        draw(&mut inspector, click(&revoked, "Save plug-in settings"));
+        assert!(matches!(commands.try_recv(), Ok(HostCommand::Save(_))));
+        send.send(HostEvent::Saved {
+            bytes: vec![42],
+            picture: Some(vec![1, 2, 3]),
+            changed: vec![],
+            close_warning: None,
+        })
+        .unwrap();
+        let Some(DeviceEditorEdit::HostedState { commands, .. }) =
+            inspector.poll(&ctx, Some(&session))
+        else {
+            panic!("expected a saved VST state");
+        };
+        assert!(matches!(
+            commands.as_slice(),
+            [Command::SetHostedPluginState { .. }]
+        ));
+    }
+
     #[test]
     fn f1669_approving_a_rack_child_survives_the_desktop_graph_refresh() {
         use crate::devices_editor::RackHostedRequest;

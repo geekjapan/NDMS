@@ -1071,9 +1071,14 @@ impl PluginInspector {
                     ui.label(theme::secondary("Project Save includes these settings."));
                     let consent = &editor.parameters.picture_consent;
                     let mut keep = consent.load(Ordering::Acquire) % 2 != 0;
-                    if cfg!(any(target_os = "macos", windows))
-                        && matches!(editor.target.saved, SavedState::Insert(_))
-                        && (editor.phase == Phase::EditorOpen || keep)
+                    // X11 requires isolated backing before the editor is mapped.
+                    let can_arm = if cfg!(target_os = "linux") {
+                        editor.phase == Phase::EditorClosed && supports_native_editor(plugin)
+                    } else {
+                        cfg!(any(target_os = "macos", windows)) && editor.phase == Phase::EditorOpen
+                    };
+                    if matches!(editor.target.saved, SavedState::Insert(_))
+                        && (can_arm || keep)
                         && ui.add_enabled(editor.capture.is_none(),
                             egui::Checkbox::new(&mut keep, "Save a card picture on close"))
                             .on_hover_text(concat!(
@@ -1084,6 +1089,13 @@ impl PluginInspector {
                     {
                         // A quick off/on invalidates a pending picture even if the command queue is full.
                         consent.fetch_add(1, Ordering::Release);
+                    }
+                    if cfg!(target_os = "linux")
+                        && editor.phase == Phase::EditorOpen
+                        && !keep
+                        && matches!(editor.target.saved, SavedState::Insert(_))
+                    {
+                        ui.small("To save a card picture on X11, close the editor and enable capture before reopening it.");
                     }
                     let window_command = match editor.phase {
                         Phase::EditorOpen => Some((

@@ -120,7 +120,12 @@ fn reference_results_and_errors_match_the_published_interface() {
         .execute(host.prepare(&session, source, json!({})).unwrap(), &cancel)
         .unwrap();
     let result = host.commit(&mut session, staged, &cancel).unwrap();
-    assert_eq!(result.result.as_array().unwrap().len(), 1403);
+    let presets = result.result.as_array().unwrap();
+    let catalog = ndms_session::preset::factory_catalog();
+    assert_eq!(presets.len(), catalog.len());
+    for (entry, preset) in presets.iter().zip(catalog) {
+        assert_eq!(entry["id"], preset.id);
+    }
 }
 
 #[test]

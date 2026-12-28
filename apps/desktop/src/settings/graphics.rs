@@ -14,6 +14,144 @@ use serde::{Deserialize, Serialize};
 
 use super::Language;
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod mesa {
+    use std::{ffi::OsStr, process::Command};
+
+    use super::Mode;
+
+    const SOFTWARE: &str = "LIBGL_ALWAYS_SOFTWARE";
+    const ORIGINAL: &str = "NDMS_ORIGINAL_LIBGL_ALWAYS_SOFTWARE";
+    const PHASE: &str = "NDMS_MESA_GRAPHICS_PHASE";
+    pub(super) const EMPTY_CONFIG_PANIC: &str =
+        "failed to find a matching configuration for creating glutin config";
+
+    pub(super) fn catch_empty_config(
+        app_started: &mut bool,
+        attempt: impl FnOnce(&mut bool) -> eframe::Result,
+    ) -> eframe::Result {
+        use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
+        match catch_unwind(AssertUnwindSafe(|| attempt(app_started))) {
+            Ok(result) => result,
+            Err(payload) => {
+                let message = payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&str>().copied());
+                if !*app_started && message == Some(EMPTY_CONFIG_PANIC) {
+                    Err(eframe::Error::OpenGL(EMPTY_CONFIG_PANIC.to_owned().into()))
+                } else {
+                    resume_unwind(payload);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn in_software_process() -> bool {
+        std::env::var_os(PHASE).as_deref() == Some(OsStr::new("software"))
+    }
+
+    pub(super) fn request(command: &mut Command, original: Option<&OsStr>) {
+        command.env(PHASE, "software").env(SOFTWARE, "1");
+        if let Some(original) = original {
+            command.env(ORIGINAL, original);
+        } else {
+            command.env_remove(ORIGINAL);
+        }
+    }
+
+    pub(super) fn restore(command: &mut Command, original: Option<&OsStr>) {
+        command.env_remove(PHASE).env_remove(ORIGINAL);
+        if let Some(original) = original {
+            command.env(SOFTWARE, original);
+        } else {
+            command.env_remove(SOFTWARE);
+        }
+    }
+
+    pub(super) fn fallback_phase(mode: Mode) -> &'static str {
+        match mode {
+            Mode::Safe | Mode::SafeFallback => "safe-fallback",
+            Mode::Recovered => "recovered",
+            Mode::Interrupted => "interrupted",
+            Mode::Deferred | Mode::Saved => "deferred",
+        }
+    }
+
+    pub(super) fn fallback_mode(phase: &OsStr) -> Option<Mode> {
+        match phase.to_str()? {
+            "safe-fallback" => Some(Mode::SafeFallback),
+            "recovered" => Some(Mode::Recovered),
+            "interrupted" => Some(Mode::Interrupted),
+            "deferred" => Some(Mode::Deferred),
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn prepare(mut startup: super::Startup) -> super::Startup {
+        use super::Rendering;
+        use std::env;
+
+        let phase = env::var_os(PHASE);
+        if let Some(mode) = phase.as_deref().and_then(fallback_mode) {
+            startup.mode = mode;
+        } else if phase.as_deref() == Some(OsStr::new("software")) {
+            if startup.mode == Mode::Saved && startup.effective().rendering != Rendering::Software {
+                startup.mode = Mode::Deferred;
+            }
+        } else if startup.effective().rendering == Rendering::Software {
+            let original = env::var_os(SOFTWARE);
+            if let Err(error) = reexec(|command| request(command, original.as_deref())) {
+                eprintln!("Could not launch with Mesa software rendering: {error}");
+                startup.mode = if startup.mode == Mode::Safe {
+                    Mode::SafeFallback
+                } else {
+                    Mode::Recovered
+                };
+            }
+        }
+        startup
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn restore_for_automatic(startup: &super::Startup) -> eframe::Result {
+        if startup.effective().rendering != super::Rendering::Software && in_software_process() {
+            // An unwound winit loop may still be marked running. An exec resets it
+            // and lets the driver read the original environment before GL init.
+            reexec(|command| {
+                restore(command, std::env::var_os(ORIGINAL).as_deref());
+                command.env(PHASE, fallback_phase(startup.mode));
+            })
+            .map_err(|error| eframe::Error::AppCreation(error.into()))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn clear_restart_override(command: &mut Command) {
+        if let Some(phase) = std::env::var_os(PHASE) {
+            if phase == "software" {
+                restore(command, std::env::var_os(ORIGINAL).as_deref());
+            } else if fallback_mode(&phase).is_some() {
+                command.env_remove(PHASE);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reexec(configure: impl FnOnce(&mut Command)) -> std::io::Result<()> {
+        use std::{env, os::unix::process::CommandExt};
+
+        let mut command = Command::new(env::current_exe()?);
+        command.args(env::args_os().skip(1));
+        configure(&mut command);
+        Err(command.exec())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Presentation {
@@ -28,6 +166,7 @@ enum Rendering {
     #[default]
     Automatic,
     HardwareAccelerated,
+    Software,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -49,6 +188,7 @@ enum Mode {
     #[default]
     Saved,
     Safe,
+    SafeFallback,
     Recovered,
     Interrupted,
     Deferred,
@@ -60,9 +200,16 @@ pub(crate) struct Startup {
     saved: Options,
     mode: Mode,
     invalid: bool,
+    software_available: bool,
     pending: Option<Rc<Pending>>,
 }
 
+const SOFTWARE_UNAVAILABLE_NOTICE: &str =
+    "Software OpenGL is unavailable on this backend. This run uses automatic OpenGL.";
+const SAFE_FALLBACK_NOTICE: &str =
+    "Safe graphics could not initialize with the software request. This run uses automatic OpenGL.";
+const SOFTWARE_REQUEST_NOTICE: &str =
+    "Software OpenGL was requested. The selected driver may still use hardware acceleration.";
 const RECOVERY_NOTICE: &str =
     "Saved graphics settings failed to initialize. This run uses default graphics settings.";
 const INTERRUPTION_NOTICE: &str = "A previous startup with these graphics settings ended before its first frame was confirmed. This run uses default graphics settings.";
@@ -71,9 +218,14 @@ const DEFERRED_NOTICE: &str =
 
 impl Startup {
     pub(crate) fn load(root: Option<&Path>, safe: bool) -> Self {
+        Self::load_for_backend(root, safe, cfg!(all(target_os = "linux", panic = "unwind")))
+    }
+
+    fn load_for_backend(root: Option<&Path>, safe: bool, software_available: bool) -> Self {
         let mut startup = Self {
             file: root.map(|root| root.join("graphics.json")),
             mode: if safe { Mode::Safe } else { Mode::Saved },
+            software_available,
             ..Self::default()
         };
         if let Some(path) = &startup.file {
@@ -90,7 +242,9 @@ impl Startup {
             }
             // CGL reports an unavailable accelerated pixel format as an error. The
             // pinned EGL/WGL paths can supply an empty iterator to eframe's config picker.
-            if !cfg!(target_os = "macos") && startup.saved.rendering != Rendering::Automatic {
+            if !cfg!(target_os = "macos")
+                && startup.saved.rendering == Rendering::HardwareAccelerated
+            {
                 startup.saved.rendering = Rendering::Automatic;
                 startup.invalid = true;
             }
@@ -105,10 +259,20 @@ impl Startup {
     }
 
     fn effective(&self) -> Options {
-        match self.mode {
+        let mut options = match self.mode {
             Mode::Saved => self.saved,
-            Mode::Safe | Mode::Recovered | Mode::Interrupted | Mode::Deferred => Options::default(),
+            Mode::Safe => Options {
+                rendering: Rendering::Software,
+                ..Options::default()
+            },
+            Mode::SafeFallback | Mode::Recovered | Mode::Interrupted | Mode::Deferred => {
+                Options::default()
+            }
+        };
+        if !self.software_available && options.rendering == Rendering::Software {
+            options.rendering = Rendering::Automatic;
         }
+        options
     }
 
     pub(crate) fn configure(&self, options: &mut eframe::NativeOptions) {
@@ -116,8 +280,10 @@ impl Startup {
         options.renderer = eframe::Renderer::Glow;
         options.vsync = effective.presentation == Presentation::Synchronized;
         options.hardware_acceleration = match effective.rendering {
-            Rendering::Automatic => eframe::HardwareAcceleration::Preferred,
             Rendering::HardwareAccelerated => eframe::HardwareAcceleration::Required,
+            // The Mesa process environment selects software. A glutin Off filter
+            // can discard it because EGL checks the config caveat instead.
+            Rendering::Automatic | Rendering::Software => eframe::HardwareAcceleration::Preferred,
         };
     }
 
@@ -127,22 +293,39 @@ impl Startup {
     ) -> eframe::Result {
         self.prepare_pending();
         let mut app_started = false;
+        #[cfg(target_os = "linux")]
+        let result =
+            if self.effective().rendering == Rendering::Software && mesa::in_software_process() {
+                mesa::catch_empty_config(&mut app_started, |started| attempt(self.clone(), started))
+            } else {
+                attempt(self.clone(), &mut app_started)
+            };
+        #[cfg(not(target_os = "linux"))]
         let result = attempt(self.clone(), &mut app_started);
+        if self.mode == Mode::Safe
+            && self.effective().rendering == Rendering::Software
+            && !app_started
+            && let Err(error) = &result
+            && is_graphics_error(error)
+        {
+            eprintln!("Could not initialize safe graphics: {error}");
+            self.mode = Mode::SafeFallback;
+            return attempt(self, &mut app_started);
+        }
         let Some(pending) = self.pending.take() else {
             return result;
         };
         if !pending.is_active() {
             return result;
         }
-        let Err(
-            error @ (eframe::Error::NoGlutinConfigs(..)
-            | eframe::Error::Glutin(_)
-            | eframe::Error::OpenGL(_)),
-        ) = result
-        else {
+        let Err(error) = result else {
             pending.complete();
             return result;
         };
+        if !is_graphics_error(&error) {
+            pending.complete();
+            return Err(error);
+        }
 
         eprintln!("Could not initialize the saved graphics settings: {error}");
         if let Some(file) = self.failure_file() {
@@ -160,7 +343,7 @@ impl Startup {
     }
 
     fn prepare_pending(&mut self) {
-        if self.effective() == Options::default() {
+        if self.mode != Mode::Saved || self.effective() == Options::default() {
             return;
         }
         let Some(root) = self.file.as_deref().and_then(Path::parent) else {
@@ -224,6 +407,13 @@ impl Startup {
         }
         Ok(())
     }
+}
+
+fn is_graphics_error(error: &eframe::Error) -> bool {
+    matches!(
+        error,
+        eframe::Error::NoGlutinConfigs(..) | eframe::Error::Glutin(_) | eframe::Error::OpenGL(_)
+    )
 }
 
 struct Pending {
@@ -340,6 +530,7 @@ impl Graphics {
             Mode::Recovered => Some(RECOVERY_NOTICE),
             Mode::Interrupted => Some(INTERRUPTION_NOTICE),
             Mode::Deferred => Some(DEFERRED_NOTICE),
+            Mode::SafeFallback => Some(SAFE_FALLBACK_NOTICE),
             Mode::Saved | Mode::Safe => None,
         }
     }
@@ -360,8 +551,11 @@ impl Graphics {
     }
 
     pub(super) fn can_restart(&self, options: Options) -> bool {
-        if self.startup.mode == Mode::Safe {
+        if matches!(self.startup.mode, Mode::Safe | Mode::SafeFallback) {
             return self.startup.file.is_some();
+        }
+        if self.startup.mode == Mode::Saved {
+            return self.startup.file.is_some() && options != self.startup.saved;
         }
         self.startup.file.is_some()
             && self.startup.mode != Mode::Deferred
@@ -391,17 +585,32 @@ impl Graphics {
         } else {
             ui.label(tr("Renderer details unavailable"));
         }
-        if self.startup.mode == Mode::Safe {
+        if !self.startup.software_available
+            && (self.startup.mode == Mode::Safe
+                || (self.startup.mode == Mode::Saved
+                    && self.startup.saved.rendering == Rendering::Software))
+        {
+            ui.small(tr(SOFTWARE_UNAVAILABLE_NOTICE));
+        } else if self.startup.mode == Mode::Safe {
             ui.small(tr(
-                "Safe graphics startup uses default settings for this launch.",
+                "Safe graphics requests software OpenGL for this launch.",
             ));
-        } else if let Some(notice) = self.recovery_notice() {
+        }
+        if self.startup.effective().rendering == Rendering::Software {
+            ui.small(tr(SOFTWARE_REQUEST_NOTICE));
+        }
+        if let Some(notice) = self.recovery_notice() {
             ui.label(tr(notice));
-            ui.small(tr(
-                "Choose new graphics settings and apply them before restarting.",
-            ));
-            if ui.button(tr("Use default graphics settings")).clicked() {
-                *options = Options::default();
+            if matches!(
+                self.startup.mode,
+                Mode::Recovered | Mode::Interrupted | Mode::Deferred
+            ) {
+                ui.small(tr(
+                    "Choose new graphics settings and apply them before restarting.",
+                ));
+                if ui.button(tr("Use default graphics settings")).clicked() {
+                    *options = Options::default();
+                }
             }
         } else if self.startup.invalid {
             ui.small(tr(
@@ -410,22 +619,27 @@ impl Graphics {
         }
         ui.separator();
         ui.strong(tr("Rendering"));
-        if cfg!(target_os = "macos") {
-            ui.add_enabled_ui(self.startup.file.is_some(), |ui| {
-                ui.radio_value(
-                    &mut options.rendering,
-                    Rendering::Automatic,
-                    tr("Automatic OpenGL"),
-                );
+        ui.add_enabled_ui(self.startup.file.is_some(), |ui| {
+            ui.radio_value(
+                &mut options.rendering,
+                Rendering::Automatic,
+                tr("Automatic OpenGL"),
+            );
+            if cfg!(target_os = "macos") {
                 ui.radio_value(
                     &mut options.rendering,
                     Rendering::HardwareAccelerated,
                     tr("Require hardware-accelerated OpenGL"),
                 );
-            });
-        } else {
-            ui.label(tr("Automatic OpenGL"));
-        }
+            }
+            if self.startup.software_available {
+                ui.radio_value(
+                    &mut options.rendering,
+                    Rendering::Software,
+                    tr("Request software OpenGL"),
+                );
+            }
+        });
         ui.small(tr("This build uses OpenGL with system-selected drivers."));
         ui.separator();
         ui.strong(tr("Frame presentation"));
@@ -589,7 +803,7 @@ mod tests {
                 })
                 .is_err()
         );
-        assert_eq!(attempts, 1);
+        assert_eq!(attempts, if cfg!(target_os = "linux") { 2 } else { 1 });
         assert_eq!(fs::read(&receipt).unwrap(), recorded_failure);
 
         let ctx = Context::default();
@@ -612,6 +826,143 @@ mod tests {
         assert!(native(&next).vsync);
         assert_eq!(next.saved, Options::default());
         assert_eq!(next.mode, Mode::Saved);
+    }
+
+    #[test]
+    fn f2119_saved_software_recovers_to_automatic_without_erasing_the_preference() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("graphics.json");
+        let saved = br#"{"rendering":"software","presentation":"immediate"}"#;
+        fs::write(&file, saved).unwrap();
+        let startup = Startup::load_for_backend(Some(root.path()), false, true);
+        let safe = Startup::load_for_backend(None, true, true);
+        assert!(native(&safe).vsync);
+        assert_eq!(safe.effective().rendering, Rendering::Software);
+        assert!(!native(&startup).vsync);
+
+        let mut attempts = Vec::new();
+        startup
+            .launch(|attempt, _| {
+                attempts.push((attempt.effective().rendering, native(&attempt).vsync));
+                if attempt.mode == Mode::Recovered {
+                    Ok(())
+                } else {
+                    Err(rejected_open_gl())
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            attempts,
+            [(Rendering::Software, false), (Rendering::Automatic, true)]
+        );
+        assert_eq!(fs::read(file).unwrap(), saved);
+        let next = Startup::load_for_backend(Some(root.path()), false, true);
+        assert_eq!(next.effective(), Options::default());
+    }
+
+    #[test]
+    fn f2119_safe_software_recovers_from_empty_configs_before_app_creation() {
+        let root = tempfile::tempdir().unwrap();
+        let saved = root.path().join("graphics.json");
+        let pending = root.path().join(Pending::FILE_NAME);
+        fs::write(&saved, br#""immediate""#).unwrap();
+        fs::write(&pending, br#"{"presentation":"immediate"}"#).unwrap();
+
+        let mut attempts = Vec::new();
+        Startup::load_for_backend(Some(root.path()), true, true)
+            .launch(|attempt, app_started| {
+                attempts.push(attempt.effective().rendering);
+                if attempt.mode == Mode::Safe {
+                    mesa::catch_empty_config(app_started, |_| {
+                        panic!("{}", mesa::EMPTY_CONFIG_PANIC);
+                    })
+                } else {
+                    let graphics = Graphics {
+                        startup: attempt,
+                        ..Graphics::default()
+                    };
+                    assert_eq!(graphics.recovery_notice(), Some(SAFE_FALLBACK_NOTICE));
+                    Ok(())
+                }
+            })
+            .unwrap();
+        assert_eq!(attempts, [Rendering::Software, Rendering::Automatic]);
+        assert_eq!(fs::read(&saved).unwrap(), br#""immediate""#);
+        assert_eq!(
+            fs::read(&pending).unwrap(),
+            br#"{"presentation":"immediate"}"#
+        );
+        assert!(!root.path().join("graphics-failed.json").exists());
+    }
+
+    #[test]
+    fn f2119_safe_software_does_not_retry_unrelated_or_post_creation_panics() {
+        use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+
+        for (started, message) in [(false, "unrelated panic"), (true, mesa::EMPTY_CONFIG_PANIC)] {
+            let mut attempts = 0;
+            let panic = catch_unwind(AssertUnwindSafe(|| {
+                Startup::load_for_backend(None, true, true).launch(|_, app_started| {
+                    attempts += 1;
+                    mesa::catch_empty_config(app_started, |app_started| {
+                        *app_started = started;
+                        panic_any(message);
+                    })
+                })
+            }))
+            .unwrap_err();
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&message));
+            assert_eq!(attempts, 1);
+        }
+
+        let mut attempts = 0;
+        let result = Startup::load_for_backend(None, true, true).launch(|_, app_started| {
+            attempts += 1;
+            *app_started = true;
+            Err(rejected_open_gl())
+        });
+        assert!(matches!(result, Err(eframe::Error::OpenGL(_))));
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn f2119_mesa_relaunch_confines_and_restores_its_driver_override() {
+        use std::{ffi::OsStr, process::Command};
+
+        for original in [None, Some(OsStr::new("false")), Some(OsStr::new("1"))] {
+            let mut request = Command::new("ndms-desktop");
+            mesa::request(&mut request, original);
+            let environment = request.get_envs().collect::<Vec<_>>();
+            assert!(
+                environment.contains(&(OsStr::new("LIBGL_ALWAYS_SOFTWARE"), Some(OsStr::new("1"))))
+            );
+            assert!(
+                environment
+                    .contains(&(OsStr::new("NDMS_ORIGINAL_LIBGL_ALWAYS_SOFTWARE"), original))
+            );
+
+            let mut fallback = Command::new("ndms-desktop");
+            mesa::restore(&mut fallback, original);
+            let environment = fallback.get_envs().collect::<Vec<_>>();
+            assert!(environment.contains(&(OsStr::new("LIBGL_ALWAYS_SOFTWARE"), original)));
+            assert!(environment.contains(&(OsStr::new("NDMS_MESA_GRAPHICS_PHASE"), None)));
+            assert!(
+                environment.contains(&(OsStr::new("NDMS_ORIGINAL_LIBGL_ALWAYS_SOFTWARE"), None))
+            );
+        }
+
+        assert_eq!(mesa::fallback_mode(OsStr::new("software")), None);
+        for mode in [
+            Mode::Recovered,
+            Mode::Interrupted,
+            Mode::Deferred,
+            Mode::SafeFallback,
+        ] {
+            assert_eq!(
+                mesa::fallback_mode(OsStr::new(mesa::fallback_phase(mode))),
+                Some(mode)
+            );
+        }
     }
 
     #[test]
@@ -926,23 +1277,50 @@ mod tests {
 
     #[test]
     fn f2119_safe_graphics_can_apply_and_request_a_normal_restart() {
-        let root = tempfile::tempdir().unwrap();
-        let ctx = Context::default();
-        ctx.enable_accesskit();
-        crate::theme::install_offscreen(&ctx, false);
-        let mut settings = Settings::default();
-        settings.graphics.startup = Startup::load(Some(root.path()), true);
-        settings.open_graphics();
+        for software_available in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let ctx = Context::default();
+            ctx.enable_accesskit();
+            crate::theme::install_offscreen(&ctx, false);
+            let mut settings = Settings::default();
+            settings.graphics.startup =
+                Startup::load_for_backend(Some(root.path()), true, software_available);
+            settings.open_graphics();
 
-        let view = settings_frame(&ctx, &mut settings, vec![]);
-        let draft = settings_click(&ctx, &mut settings, &view, "Immediate");
-        settings_click(&ctx, &mut settings, &draft, "Apply and restart");
-        assert_eq!(
-            settings.take_settings_restart(),
-            Some(crate::settings::Restart::Graphics)
-        );
-        assert!(native(&settings.graphics.startup).vsync);
-        assert!(!native(&Startup::load(Some(root.path()), false)).vsync);
+            let view = settings_frame(&ctx, &mut settings, vec![]);
+            let view = if software_available {
+                assert!(settings_nodes(&view).any(|(_, node)| {
+                    node.value().or_else(|| node.label()) == Some(SOFTWARE_REQUEST_NOTICE)
+                }));
+                settings_click(&ctx, &mut settings, &view, "Request software OpenGL")
+            } else {
+                assert!(settings_nodes(&view).any(|(_, node)| {
+                    node.value().or_else(|| node.label()) == Some(SOFTWARE_UNAVAILABLE_NOTICE)
+                }));
+                assert!(
+                    !settings_nodes(&view)
+                        .any(|(_, node)| node.label() == Some("Request software OpenGL"))
+                );
+                view
+            };
+            let draft = settings_click(&ctx, &mut settings, &view, "Immediate");
+            settings_click(&ctx, &mut settings, &draft, "Apply and restart");
+            assert_eq!(
+                settings.take_settings_restart(),
+                Some(crate::settings::Restart::Graphics)
+            );
+            assert!(native(&settings.graphics.startup).vsync);
+            let saved = Startup::load_for_backend(Some(root.path()), false, software_available);
+            assert!(!native(&saved).vsync);
+            assert_eq!(
+                saved.saved.rendering,
+                if software_available {
+                    Rendering::Software
+                } else {
+                    Rendering::Automatic
+                }
+            );
+        }
     }
 
     #[test]

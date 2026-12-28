@@ -4,7 +4,9 @@ use std::net::SocketAddr;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use eframe::egui::{self, Ui};
-use ndms_assistant::{AssistantError, Cancellation, LocalModel, LocalModelProtocol, act_prompt};
+use ndms_assistant::{
+    AssistantError, Cancellation, LocalModel, LocalModelInfo, LocalModelProtocol, act_prompt,
+};
 use ndms_session::{ProjectSession, Stamp, TrackId};
 
 use super::{Mode, history::Turn};
@@ -27,7 +29,7 @@ pub(super) struct LocalPanel {
     address: String,
     name: String,
     discovery: Option<Discovery>,
-    models: Vec<String>,
+    models: Vec<LocalModelInfo>,
     question: String,
     enabled: bool,
     model: Option<LocalModel>,
@@ -44,7 +46,13 @@ pub(super) enum Reply {
 
 struct Discovery {
     cancellation: Cancellation,
-    response: Receiver<Result<Vec<String>, AssistantError>>,
+    response: Receiver<Result<DiscoveryResult, AssistantError>>,
+    details: bool,
+}
+
+enum DiscoveryResult {
+    List(Vec<LocalModelInfo>),
+    Details(LocalModelInfo),
 }
 
 impl Drop for Discovery {
@@ -229,10 +237,10 @@ impl LocalPanel {
                 });
             } else if ui
                 .add_enabled(!recording, theme::quiet_button("List models"))
-                .on_hover_text("Request model names from this socket. No chat or project data is sent.")
+                .on_hover_text("Request model names and available details from this socket. No chat or project data is sent.")
                 .clicked()
             {
-                self.discover();
+                self.discover(false);
             }
             if !self.models.is_empty() {
                 egui::ScrollArea::vertical()
@@ -240,17 +248,44 @@ impl LocalPanel {
                     .max_height(120.0)
                     .show(ui, |ui| {
                         for model in &self.models {
-                            if ui.selectable_label(self.name == *model, model).clicked() {
-                                self.name.clone_from(model);
+                            let selected = self.name == model.name;
+                            if ui
+                                .add(egui::Button::selectable(selected, &model.name).wrap())
+                                .clicked() && !selected
+                            {
+                                self.cancel_details();
+                                self.name.clone_from(&model.name);
                             }
+                            let size = model.size_bytes.map_or_else(|| "unknown".into(), model_size);
+                            let quantization = model.quantization.as_deref().unwrap_or("unknown");
+                            let context = model.context_tokens.map_or_else(
+                                || "unknown".into(),
+                                |tokens| format!("{tokens} tokens"),
+                            );
+                            ui.add(egui::Label::new(theme::secondary(format!(
+                                "Size {size} · Quantization {quantization} · Context {context}"
+                            ))).wrap());
                         }
                     });
             }
             ui.label("Model name");
-            theme::text_edit(
+            if theme::text_edit(
                 ui,
                 egui::TextEdit::singleline(&mut self.name).char_limit(128),
-            );
+            ).changed() {
+                self.cancel_details();
+            }
+            if self.discovery.is_none()
+                && self.models.iter().any(|model| model.name == self.name)
+                && ui.add_enabled(!recording, theme::quiet_button("Get model details"))
+                    .on_hover_text(match self.protocol {
+                        LocalModelProtocol::OpenAi => "Request the LM Studio model list from this socket.",
+                        LocalModelProtocol::Ollama => "Send the selected model name to Ollama for its details.",
+                    })
+                    .clicked()
+            {
+                self.discover(true);
+            }
         });
         if busy {
             ui.label(theme::secondary(
@@ -259,12 +294,27 @@ impl LocalPanel {
         }
     }
 
-    fn discover(&mut self) {
+    fn cancel_details(&self) {
+        if self
+            .discovery
+            .as_ref()
+            .is_some_and(|discovery| discovery.details)
+        {
+            self.cancel_discovery();
+        }
+    }
+
+    fn discover(&mut self, details: bool) {
         let Ok(address) = self.address.trim().parse::<SocketAddr>() else {
             self.status = Some("Enter the server's numeric loopback socket.");
             return;
         };
-        self.models.clear();
+        let name = if details {
+            Some(self.name.clone())
+        } else {
+            self.models.clear();
+            None
+        };
         self.status = None;
         let protocol = self.protocol;
         let cancellation = Cancellation::default();
@@ -273,13 +323,22 @@ impl LocalPanel {
         if std::thread::Builder::new()
             .name("ndms-model-discovery".into())
             .spawn(move || {
-                let _ = send.send(protocol.discover(address, &request));
+                let result = match name {
+                    Some(name) => protocol
+                        .describe_info(address, &name, &request)
+                        .map(DiscoveryResult::Details),
+                    None => protocol
+                        .discover_info(address, &request)
+                        .map(DiscoveryResult::List),
+                };
+                let _ = send.send(result);
             })
             .is_ok()
         {
             self.discovery = Some(Discovery {
                 cancellation,
                 response,
+                details,
             });
         } else {
             self.status = Some("Could not start model discovery. Try again.");
@@ -296,12 +355,13 @@ impl LocalPanel {
             Err(TryRecvError::Disconnected) => Err(AssistantError::ModelUnavailable),
         };
         let cancelled = discovery.cancellation.is_cancelled();
+        let details = discovery.details;
         self.discovery = None;
         if cancelled {
             return;
         }
         self.status = match result {
-            Ok(models) if models.is_empty() => Some(match self.protocol {
+            Ok(DiscoveryResult::List(models)) if models.is_empty() => Some(match self.protocol {
                 LocalModelProtocol::OpenAi => {
                     "No models found. Load a model in your server, then list models again."
                 }
@@ -309,10 +369,24 @@ impl LocalPanel {
                     "No models found. Install a model in Ollama, then list models again."
                 }
             }),
-            Ok(models) => {
+            Ok(DiscoveryResult::List(models)) => {
                 self.models = models;
                 None
             }
+            Ok(DiscoveryResult::Details(info)) => {
+                if let Some(model) = self.models.iter_mut().find(|model| model.name == info.name) {
+                    let has_details = info.size_bytes.is_some()
+                        || info.quantization.is_some()
+                        || info.context_tokens.is_some();
+                    model.size_bytes = info.size_bytes.or(model.size_bytes);
+                    model.quantization = info.quantization.or(model.quantization.take());
+                    model.context_tokens = info.context_tokens.or(model.context_tokens);
+                    (!has_details).then_some("Additional model details are unavailable.")
+                } else {
+                    None
+                }
+            }
+            Err(_) if details => Some("Additional model details are unavailable."),
             Err(AssistantError::InvalidModel) => {
                 Some("Enter the server's numeric loopback socket.")
             }
@@ -499,6 +573,16 @@ impl LocalPanel {
                 None
             }
         }
+    }
+}
+
+fn model_size(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = MIB * 1024;
+    match bytes {
+        GIB.. => format!("{:.1} GiB", bytes as f64 / GIB as f64),
+        MIB.. => format!("{:.1} MiB", bytes as f64 / MIB as f64),
+        _ => format!("{bytes} B"),
     }
 }
 

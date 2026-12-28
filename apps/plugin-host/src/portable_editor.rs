@@ -20,6 +20,8 @@ use crate::backend::PluginBackend;
 pub(crate) struct Parent {
     window: Arc<Window>,
     number: i64,
+    #[cfg(target_os = "linux")]
+    redirected: bool,
 }
 
 impl Parent {
@@ -52,6 +54,8 @@ impl Parent {
         Ok(Self {
             window: Arc::new(window),
             number,
+            #[cfg(target_os = "linux")]
+            redirected: false,
         })
     }
 
@@ -185,8 +189,12 @@ impl Editor {
             let parent = self
                 .view
                 .parent
-                .as_ref()
+                .as_mut()
                 .ok_or(PluginError::Protocol("no editor parent"))?;
+            #[cfg(target_os = "linux")]
+            if self.preview.is_armed() {
+                parent.redirected = crate::editor_preview::x11::redirect(&parent.window).is_some();
+            }
             if let Err(error) = backend.attach_editor(parent) {
                 self.preview.set_enabled(false);
                 self.close(backend);
@@ -249,7 +257,11 @@ impl Editor {
                 #[cfg(windows)]
                 return crate::editor_preview::capture(parent.handle());
                 #[cfg(target_os = "linux")]
-                None
+                if parent.redirected {
+                    crate::editor_preview::x11::capture(&parent.window)
+                } else {
+                    None
+                }
             });
             // Unmap before the worker goes back to waiting for IPC, also on X11.
             parent.window.set_visible(false);

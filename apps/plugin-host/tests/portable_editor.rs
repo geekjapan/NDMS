@@ -308,3 +308,141 @@ fn close_parent(number: i64) {
     // SAFETY: WM_CLOSE carries no pointers, and targets only the fixture's parent.
     assert_ne!(unsafe { PostMessageA(number as _, WM_CLOSE, 0, 0) }, 0);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires private Xvfb and the self-built VST3 editor fixture"]
+fn portable_vst3_preview_captures_only_the_occluded_editor() {
+    use x11rb::{
+        connection::Connection,
+        protocol::xproto::{ConnectionExt, CreateWindowAux, Rectangle, WindowClass},
+    };
+
+    assert_eq!(std::env::var("NDMS_TEST_XVFB").as_deref(), Ok("1"));
+    let fixture =
+        std::env::var_os("NDMS_TEST_VST3_EDITOR").expect("self-built VST3 editor fixture");
+    let worker = std::env::var_os("NDMS_TEST_PLUGIN_HOST")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_ndms-plugin-host").into());
+    let approval = StagedBinary::stage(BinaryFormat::Vst3, Path::new(&fixture))
+        .unwrap()
+        .approve();
+    let id = "vst3:4e444d53544553544741494e56335431".parse().unwrap();
+    let mut host =
+        PluginHost::open_binary_for_editor(Path::new(&worker), id, &approval, 48_000, WAIT)
+            .unwrap();
+
+    host.open_editor().unwrap();
+    host.close_editor().unwrap();
+    assert!(host.take_editor_preview().unwrap().is_none());
+
+    host.open_editor().unwrap();
+    host.set_editor_preview_capture(true).unwrap();
+    host.close_editor().unwrap();
+    assert!(host.take_editor_preview().unwrap().is_none());
+
+    host.set_editor_preview_capture(true).unwrap();
+    host.open_editor().unwrap();
+    let (connection, screen) = x11rb::connect(None).unwrap();
+    let screen = &connection.setup().roots[screen];
+    let until = Instant::now() + WAIT;
+    loop {
+        let (view, _) = host.service_editor(&[]).unwrap();
+        let view = view.unwrap();
+        if (view.width, view.height) == RESIZED {
+            break;
+        }
+        assert!(Instant::now() < until, "fixture did not resize");
+        thread::sleep(Duration::from_millis(10));
+    }
+    // Allow the fixture's native Expose handler to draw its white label.
+    thread::sleep(Duration::from_millis(80));
+    host.service_editor(&[]).unwrap();
+    let cover = connection.generate_id().unwrap();
+    connection
+        .create_window(
+            screen.root_depth,
+            cover,
+            screen.root,
+            0,
+            0,
+            screen.width_in_pixels,
+            screen.height_in_pixels,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            screen.root_visual,
+            &CreateWindowAux::new()
+                .override_redirect(1)
+                .background_pixel(0xff0000),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+    connection.map_window(cover).unwrap().check().unwrap();
+    assert_eq!(
+        connection
+            .translate_coordinates(screen.root, screen.root, 1, 1)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .child,
+        cover
+    );
+    let gc = connection.generate_id().unwrap();
+    connection
+        .create_gc(
+            gc,
+            cover,
+            &x11rb::protocol::xproto::CreateGCAux::new().foreground(0x00ff00),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+    connection
+        .poly_fill_rectangle(
+            cover,
+            gc,
+            &[Rectangle {
+                x: 0,
+                y: 0,
+                width: screen.width_in_pixels / 2,
+                height: screen.height_in_pixels,
+            }],
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+
+    host.close_editor().unwrap();
+    let jpeg = host.take_editor_preview().unwrap().expect("opt-in preview");
+    assert!(jpeg.len() <= ndms_plugins::wire::MAX_EDITOR_PREVIEW_BYTES);
+    assert!(host.take_editor_preview().unwrap().is_none());
+    let pixels = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
+        .unwrap()
+        .into_rgb8();
+    assert_eq!(pixels.dimensions(), RESIZED);
+    assert!(
+        pixels
+            .pixels()
+            .any(|pixel| pixel.0.iter().all(|&channel| channel > 190)),
+        "missing white child label"
+    );
+    assert!(
+        pixels
+            .pixels()
+            .filter(|pixel| {
+                let [red, green, blue] = pixel.0;
+                red.abs_diff(0x22) <= 12 && green.abs_diff(0x33) <= 12 && blue.abs_diff(0x49) <= 12
+            })
+            .count()
+            > (RESIZED.0 * RESIZED.1 / 2) as usize,
+        "missing navy child background"
+    );
+    assert!(
+        pixels.pixels().all(|pixel| {
+            let [red, green, blue] = pixel.0;
+            red.max(green) <= 200 || red.min(green).min(blue) >= 100
+        }),
+        "synthetic occluder pixels escaped into the editor preview"
+    );
+    host.close().unwrap();
+}

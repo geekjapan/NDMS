@@ -20,7 +20,7 @@ const REPLY: &str = r#"{"bpm":170}"#;
 const DEADLINE: Duration = Duration::from_secs(5);
 
 #[test]
-fn explicit_model_discovery_lists_selectable_names_and_discards_stale_responses() {
+fn explicit_model_discovery_lists_metadata_and_discards_stale_responses() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap().to_string();
@@ -38,7 +38,7 @@ fn explicit_model_discovery_lists_selectable_names_and_discards_stale_responses(
                 events,
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(480.0, 640.0),
+                    egui::vec2(360.0, 640.0),
                 )),
                 ..Default::default()
             },
@@ -72,8 +72,23 @@ fn explicit_model_discovery_lists_selectable_names_and_discards_stale_responses(
         &mut panel,
         vec![activate(&empty, "List models", Action::Click)],
     );
-    reply_to_list_request(&listener, r#"{"data":[{"id":"fixture"}]}"#);
+    let metadata = "Size 4.0 GiB · Quantization Q4_K_M · Context 32768 tokens";
+    let unknown = "Size unknown · Quantization unknown · Context unknown";
+    reply_to_list_request(
+        &listener,
+        r#"{"data":[{"id":"fixture","size_bytes":4294967296,"quantization":"Q4_K_M",
+                     "max_context_length":32768},
+                    {"id":"named-only","quantization":"/synthetic/private/path"}]}"#,
+    );
     let listed = wait_for(&mut |events| frame(&mut panel, events), "fixture");
+    assert!(control(&listed, "named-only").is_some());
+    assert!(control(&listed, metadata).is_some());
+    assert!(control(&listed, unknown).is_some());
+    assert!(!nodes(&listed).iter().any(|(_, node)| {
+        node.label()
+            .or(node.value())
+            .is_some_and(|text| text.contains("/synthetic/private/path"))
+    }));
     let chosen = frame(
         &mut panel,
         vec![activate(&listed, "fixture", Action::Click)],
@@ -82,12 +97,76 @@ fn explicit_model_discovery_lists_selectable_names_and_discards_stale_responses(
     assert!(!panel.enabled());
     assert_no_request(&listener);
 
+    frame(
+        &mut panel,
+        vec![activate(&chosen, "Get model details", Action::Click)],
+    );
+    let mut unsupported = accept_request(&listener);
+    read_list_headers(&mut unsupported, "/api/v0/models");
+    write!(
+        unsupported,
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 23\r\nConnection: close\r\n\r\n/synthetic/private/path"
+    )
+    .unwrap();
+    drop(unsupported);
+    let unavailable = wait_for(
+        &mut |events| frame(&mut panel, events),
+        "Additional model details are unavailable.",
+    );
+    assert!(control(&unavailable, metadata).is_some());
+    assert!(control(&unavailable, unknown).is_some());
+    assert_no_request(&listener);
+
+    frame(
+        &mut panel,
+        vec![activate(&unavailable, "Get model details", Action::Click)],
+    );
+    let mut rich = accept_request(&listener);
+    read_list_headers(&mut rich, "/api/v0/models");
+    write_list_response(
+        &mut rich,
+        r#"{"data":[{"id":"fixture","type":"embeddings","quantization":"NO"},
+                  {"id":"fixture","type":"llm","max_context_length":131072,
+                   "path":"/synthetic/private/path"},
+                  {"id":"named-only","type":"llm","quantization":"F16"}]}"#,
+    );
+    let updated_metadata = "Size 4.0 GiB · Quantization Q4_K_M · Context 131072 tokens";
+    let updated = wait_for(&mut |events| frame(&mut panel, events), updated_metadata);
+    assert!(control(&updated, unknown).is_some());
+    assert_no_request(&listener);
+
+    let previous_name = panel.name.clone();
+    frame(
+        &mut panel,
+        vec![activate(&updated, "Get model details", Action::Click)],
+    );
+    let mut stale = accept_request(&listener);
+    read_list_headers(&mut stale, "/api/v0/models");
+    let pending = frame(&mut panel, vec![]);
+    frame(
+        &mut panel,
+        vec![activate(&pending, "named-only", Action::Click)],
+    );
+    assert_eq!(panel.name, "named-only");
+    write_list_response(
+        &mut stale,
+        r#"{"data":[{"id":"fixture","type":"llm","max_context_length":1234}]}"#,
+    );
+    let after_details = wait_for(&mut |events| frame(&mut panel, events), "Get model details");
+    assert!(control(&after_details, updated_metadata).is_some());
+    assert!(control(&after_details, unknown).is_some());
+    assert_no_request(&listener);
+    let chosen = frame(
+        &mut panel,
+        vec![activate(&after_details, &previous_name, Action::Click)],
+    );
+
     let waiting = frame(
         &mut panel,
         vec![activate(&chosen, "List models", Action::Click)],
     );
     let mut in_flight = accept_request(&listener);
-    read_list_headers(&mut in_flight);
+    read_list_headers(&mut in_flight, "/v1/models");
     let edited = frame(
         &mut panel,
         vec![
@@ -97,9 +176,14 @@ fn explicit_model_discovery_lists_selectable_names_and_discards_stale_responses(
     );
     assert_ne!(panel.address, address);
     assert!(control(&edited, "Cancel model discovery").is_none());
-    write_list_response(&mut in_flight, r#"{"data":[{"id":"obsolete"}]}"#);
+    write_list_response(
+        &mut in_flight,
+        r#"{"data":[{"id":"obsolete","quantization":"F16"}]}"#,
+    );
     let after = wait_for(&mut |events| frame(&mut panel, events), "List models");
     assert!(control(&after, "obsolete").is_none());
+    assert!(control(&after, metadata).is_none());
+    assert!(control(&after, "Size unknown · Quantization F16 · Context unknown").is_none());
     assert_eq!(panel.name, "fixture");
     assert!(!panel.enabled());
     assert_no_request(&listener);
@@ -107,15 +191,15 @@ fn explicit_model_discovery_lists_selectable_names_and_discards_stale_responses(
 
 fn reply_to_list_request(listener: &TcpListener, body: &str) {
     let mut stream = accept_request(listener);
-    read_list_headers(&mut stream);
+    read_list_headers(&mut stream, "/v1/models");
     write_list_response(&mut stream, body);
 }
 
-fn read_list_headers(stream: &mut TcpStream) {
+fn read_list_headers(stream: &mut TcpStream, path: &str) {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
-    assert_eq!(line.trim_end(), "GET /v1/models HTTP/1.1");
+    assert_eq!(line.trim_end(), format!("GET {path} HTTP/1.1"));
     loop {
         line.clear();
         assert!(reader.read_line(&mut line).unwrap() > 0);

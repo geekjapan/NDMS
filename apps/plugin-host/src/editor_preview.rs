@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-#[cfg(any(target_os = "macos", windows))]
 use image::{ExtendedColorType, RgbImage, codecs::jpeg::JpegEncoder, imageops::FilterType};
-#[cfg(any(target_os = "macos", windows))]
 use ndms_plugins::wire::MAX_EDITOR_PREVIEW_BYTES;
+
+#[cfg(target_os = "linux")]
+pub(crate) mod x11;
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -30,6 +31,11 @@ impl EditorPreview {
         *self = if enabled { Self::Armed } else { Self::Disabled };
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_armed(&self) -> bool {
+        matches!(self, Self::Armed)
+    }
+
     pub(crate) fn begin(&mut self) {
         if matches!(self, Self::Ready(_)) {
             *self = Self::Disabled;
@@ -52,10 +58,8 @@ impl EditorPreview {
     }
 }
 
-#[cfg(any(target_os = "macos", windows))]
 const MAX_EDGE: u32 = 512;
 
-#[cfg(any(target_os = "macos", windows))]
 fn preview_size(width: u32, height: u32) -> (u32, u32) {
     let edge = width.max(height).max(MAX_EDGE);
     (
@@ -64,7 +68,6 @@ fn preview_size(width: u32, height: u32) -> (u32, u32) {
     )
 }
 
-#[cfg(any(target_os = "macos", windows))]
 fn encode(image: RgbImage) -> Option<Vec<u8>> {
     let (width, height) = preview_size(image.width(), image.height());
     let mut image = if image.dimensions() == (width, height) {
@@ -141,7 +144,6 @@ mod tests {
         preview.capture(|| panic!("previous consent carried after failed capture"));
     }
 
-    #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn preview_jpeg_is_bounded_and_preserves_view_aspect() {
         let mut random = 1u32;

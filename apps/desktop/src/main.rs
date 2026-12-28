@@ -78,8 +78,12 @@ fn main() -> eframe::Result {
     let safe_graphics = cli_safe_graphics
         || std::env::var_os("NDMS_SAFE_GRAPHICS").is_some_and(|value| value == "1");
     let graphics = settings::graphics::Startup::load(graphics_root.as_deref(), safe_graphics);
+    #[cfg(target_os = "linux")]
+    let graphics = settings::graphics::mesa::prepare(graphics);
     let restart = Rc::new(RefCell::new(None));
     graphics.launch(|graphics, app_started| {
+        #[cfg(target_os = "linux")]
+        settings::graphics::mesa::restore_for_automatic(&graphics)?;
         let mut options = eframe::NativeOptions {
             persistence_path: state_root.as_ref().map(|path| path.join("desktop.ron")),
             viewport: window_chrome::MAIN_CHROME.viewport(
@@ -105,8 +109,11 @@ fn main() -> eframe::Result {
     })?;
     if let Some(restart) = restart.take() {
         let result = std::env::current_exe().and_then(|exe| {
-            startup::restart_command(exe, restart.project, cli_safe_graphics, restart.settings)
-                .spawn()
+            let mut command =
+                startup::restart_command(exe, restart.project, cli_safe_graphics, restart.settings);
+            #[cfg(target_os = "linux")]
+            settings::graphics::mesa::clear_restart_override(&mut command);
+            command.spawn()
         });
         if let Err(error) = result {
             eprintln!("Could not restart NDMS: {error}");
