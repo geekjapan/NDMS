@@ -13,6 +13,7 @@ use super::{
     Card, Chain, DeviceEditor, card_name,
     clipboard::{self, Action},
     is_plugin, kind, rack_kind, stage_values, track_name,
+    transfer::{DeviceDrag, effect_transfer_commands},
 };
 
 #[derive(Default)]
@@ -119,25 +120,46 @@ impl DeviceEditor {
         chain: Chain<'_>,
         commands: &mut Vec<Command>,
     ) {
-        if card.stage == DeviceKind::Instrument || !title.enabled() {
+        if !title.enabled()
+            || self.racks.has_confirmation()
+            || self.instrument_transfer.is_some()
+            || ui.input(DeviceDrag::input_interrupted)
+        {
             return;
         }
         let stamp = chain.session.stamp();
-        title.dnd_set_drag_payload(DeviceDrag {
-            stamp,
-            track: chain.track,
-            device: card.id,
-            stage: card.stage,
-        });
-        let Some(drag) = title.dnd_hover_payload::<DeviceDrag>() else {
+        if title.drag_started_by(egui::PointerButton::Primary) {
+            let selected = if self.is_selected(card.id) {
+                chain_cards(chain)
+                    .into_iter()
+                    .filter(|member| self.is_selected(member.id))
+                    .collect()
+            } else {
+                vec![card]
+            };
+            title.dnd_set_drag_payload(DeviceDrag::new(
+                title.id,
+                stamp,
+                chain.track,
+                card.stage,
+                &selected,
+            ));
+        }
+        if card.stage == DeviceKind::Instrument {
+            return;
+        }
+        let Some(drag) = egui::DragAndDrop::payload::<DeviceDrag>(ui.ctx()) else {
             return;
         };
         if drag.stamp != stamp || drag.track != chain.track || drag.stage != card.stage {
             return;
         }
-        let Some(pointer) = ui.input(|input| input.pointer.hover_pos()) else {
+        let Some((pointer, release)) = drag.pointer_in(ui, title.interact_rect) else {
             return;
         };
+        if release.is_none() && !title.contains_pointer() {
+            return;
+        }
         let after = pointer.y > title.rect.center().y;
         let y = if after {
             title.rect.bottom()
@@ -150,23 +172,18 @@ impl DeviceEditor {
             egui::Stroke::new(2.0, ui.visuals().selection.stroke.color),
         );
 
-        if title.dnd_release_payload::<DeviceDrag>().is_some() {
+        if release.is_some() {
+            egui::DragAndDrop::clear_payload(ui.ctx());
             let cards = chain_cards(chain);
-            let group = self.is_selected(drag.device);
-            let chosen = |candidate: &Card<'_>| {
-                if group {
-                    self.is_selected(candidate.id)
-                } else {
-                    candidate.id == drag.device
-                }
-            };
             let mut current: Vec<_> = cards
                 .iter()
                 .filter(|candidate| candidate.stage == card.stage)
                 .copied()
                 .collect();
-            let (moved, mut remaining): (Vec<_>, Vec<_>) =
-                current.iter().copied().partition(chosen);
+            let (moved, mut remaining): (Vec<_>, Vec<_>) = current
+                .iter()
+                .copied()
+                .partition(|candidate| drag.members.contains(&candidate.id));
             let gap = card.slot + usize::from(after);
             let at = gap
                 - moved
@@ -411,7 +428,12 @@ impl DeviceEditor {
                 .collect()
         };
         self.instrument_transfer = Some(super::transfer::InstrumentTransfer::new(
-            card, &selection, chain, copy,
+            card,
+            &selection,
+            chain.session,
+            chain.track,
+            copy,
+            None,
         ));
     }
 
@@ -562,21 +584,12 @@ impl DeviceEditor {
                         continue;
                     }
                     if ui.button(name).clicked() {
-                        for stage in [DeviceKind::Midi, DeviceKind::Audio] {
-                            let offset = stage_values(destination, stage).len();
-                            commands.extend(
-                                selected
-                                    .iter()
-                                    .filter(|member| member.stage == stage)
-                                    .enumerate()
-                                    .map(|(index, member)| Command::MoveDeviceToTrack {
-                                        device: member.id,
-                                        track,
-                                        index: offset + index,
-                                        copy: false,
-                                    }),
-                            );
-                        }
+                        commands.extend(effect_transfer_commands(
+                            &selected,
+                            destination,
+                            track,
+                            false,
+                        ));
                         ui.close();
                     }
                 }
@@ -632,13 +645,6 @@ impl DeviceEditor {
             commands.extend(removal);
         }
     }
-}
-
-struct DeviceDrag {
-    stamp: Stamp,
-    track: TrackId,
-    device: DeviceId,
-    stage: DeviceKind,
 }
 
 fn bypassed(card: Card<'_>) -> bool {

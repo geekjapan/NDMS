@@ -58,6 +58,7 @@ mod selection;
 pub(crate) mod sidechain;
 mod synth;
 mod transfer;
+pub(crate) use transfer::TrackDrop;
 mod twin;
 mod volt;
 pub(crate) use volt::wheel::VoltBendPreview;
@@ -1168,13 +1169,11 @@ impl DeviceEditor {
                     ui.add(
                         Button::new(theme::strong(&name, 13.0))
                             .selected(highlighted)
-                            .sense(
-                                if !in_window && !expanded && card.stage != DeviceKind::Instrument {
-                                    egui::Sense::click_and_drag()
-                                } else {
-                                    egui::Sense::click()
-                                },
-                            )
+                            .sense(if !in_window && !expanded {
+                                egui::Sense::click_and_drag()
+                            } else {
+                                egui::Sense::click()
+                            })
                             .truncate()
                             .min_size(egui::vec2(width, 22.0)),
                     )
@@ -1757,7 +1756,14 @@ impl DeviceEditor {
                     });
                     match instrument_kind {
                         Some(0) => synth::show(ui, card, chain, &params, commands, live, true),
-                        Some(1) => self.sampler.show(ui, card, chain, &params, commands, live),
+                        Some(1) => self.sampler.show(
+                            ui,
+                            card,
+                            chain,
+                            &params,
+                            commands,
+                            sampler::Target::Track { live },
+                        ),
                         Some(aurora::KIND) => {
                             self.aurora.show(
                                 ui,

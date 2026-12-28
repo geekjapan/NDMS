@@ -1,17 +1,48 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::sync::{Arc, Weak};
+
 use eframe::egui;
 use ndms_mcp::{
     ControllerAction, ControllerGrants, HostAction, HostOutcome, HostRequest, HostRequestError,
 };
+use ndms_scripts::{MidiControllerAction, ScriptError, ScriptRun};
+use ndms_session::{ProjectSession, Stamp};
 use serde_json::json;
 
-use crate::{Desktop, View};
+use crate::{
+    Desktop, View,
+    midi_monitor::{Monitor, ScriptControllerSnapshot, ScriptInputScope},
+};
+
+struct ScriptGrant {
+    lease: Arc<()>,
+    remove: bool,
+}
+
+pub(crate) struct ScriptControllerRun {
+    lease: Weak<()>,
+    remove: bool,
+    snapshot: ScriptControllerSnapshot,
+}
+
+impl ScriptControllerRun {
+    pub(crate) fn attach(&self, run: ScriptRun, stamp: Stamp) -> Result<ScriptRun, ScriptError> {
+        run.with_midi_controller_controls(
+            stamp,
+            self.snapshot.scope.uid.clone(),
+            self.remove,
+            self.lease.clone(),
+        )
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Grants {
     share: bool,
     pub(super) scripts: bool,
+    script_scope: Option<ScriptInputScope>,
+    script_controls: Option<ScriptGrant>,
     change: bool,
     remove: bool,
     simulate: bool,
@@ -32,6 +63,26 @@ impl Grants {
             ui.checkbox(&mut self.scripts, "Let approved local scripts read this project's shared MIDI input, recent activity, mappings, profiles and device focus");
         } else {
             self.scripts = false;
+        }
+        if self.share && scripting && self.script_scope.is_some() {
+            let mut change = self.script_controls.is_some();
+            let mut remove = self
+                .script_controls
+                .as_ref()
+                .is_some_and(|grant| grant.remove);
+            ui.checkbox(
+                &mut change,
+                "Let approved local scripts request changes to this MIDI input",
+            );
+            if change {
+                ui.checkbox(
+                    &mut remove,
+                    "Let approved local scripts request clearing its learned mappings",
+                );
+            }
+            self.set_script_controls(change, remove);
+        } else {
+            self.script_controls = None;
         }
         if self.share {
             ui.checkbox(&mut self.change, "Allow MIDI Learn and controller changes");
@@ -54,6 +105,80 @@ impl Grants {
             self.reload_profiles = false;
             self.simulate = false;
         }
+    }
+
+    fn set_script_controls(&mut self, change: bool, remove: bool) {
+        if !change {
+            self.script_controls = None;
+        } else if self
+            .script_controls
+            .as_ref()
+            .is_none_or(|grant| grant.remove != remove)
+        {
+            self.script_controls = Some(ScriptGrant {
+                lease: Arc::new(()),
+                remove,
+            });
+        }
+    }
+
+    fn sync_script_scope(&mut self, scope: Option<ScriptInputScope>) {
+        if !self.share || self.script_scope != scope {
+            self.script_controls = None;
+        }
+        self.script_scope = scope;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_script_controls_fixture(
+        &mut self,
+        monitor: &Monitor,
+        session: &ProjectSession,
+        change: bool,
+        remove: bool,
+    ) {
+        self.share = true;
+        self.sync_script_scope(monitor.script_input_scope(session));
+        self.set_script_controls(change, remove);
+    }
+
+    pub(crate) fn controller_run(
+        &self,
+        monitor: &Monitor,
+        session: &ProjectSession,
+    ) -> Option<ScriptControllerRun> {
+        let grant = self.script_controls.as_ref().filter(|_| self.share)?;
+        let snapshot = monitor.script_controller_snapshot(session)?;
+        if self.script_scope.as_ref() != Some(&snapshot.scope) {
+            return None;
+        }
+        Some(ScriptControllerRun {
+            lease: Arc::downgrade(&grant.lease),
+            remove: grant.remove,
+            snapshot,
+        })
+    }
+
+    pub(crate) fn confirm_script_controller(
+        &self,
+        monitor: &mut Monitor,
+        session: &ProjectSession,
+        run: &ScriptControllerRun,
+        action: &MidiControllerAction,
+    ) -> Result<(), ScriptError> {
+        let grant = self
+            .script_controls
+            .as_ref()
+            .filter(|grant| {
+                self.share
+                    && self.script_scope.as_ref() == Some(&run.snapshot.scope)
+                    && Weak::ptr_eq(&run.lease, &Arc::downgrade(&grant.lease))
+                    && (!matches!(action, MidiControllerAction::ClearMappings) || grant.remove)
+            })
+            .ok_or(ScriptError::Input("MIDI controller permission changed"))?;
+        monitor
+            .apply_script_controller(action, session, &run.snapshot, &grant.lease)
+            .map_err(|_| ScriptError::Input("MIDI controller changed before confirmation"))
     }
 
     fn sync(
@@ -136,19 +261,37 @@ mod tests;
 
 impl Desktop {
     pub(super) fn sync_mcp_controllers(&mut self) {
+        let script_idle = self.script_controller_idle();
+        let grants = &mut self.mcp.host.controllers;
         let (Some(server), Some(workspace)) = (&mut self.mcp.server, &self.workspace) else {
+            grants.sync_script_scope(None);
+            self.midi_monitor.sync_script_learn(None);
             return;
         };
         if !server.has_toolset("controllers") {
+            grants.sync_script_scope(None);
+            self.midi_monitor.sync_script_learn(None);
             return;
         }
-        let grants = &mut self.mcp.host.controllers;
+        let idle = !self.recording.busy() && self.modal.is_none() && self.after_export.is_none();
+        let scope = server
+            .has_toolset("scripting")
+            .then(|| self.midi_monitor.script_input_scope(&workspace.session))
+            .flatten();
+        grants.sync_script_scope(scope);
+        self.midi_monitor.sync_script_learn(
+            grants
+                .script_controls
+                .as_ref()
+                .filter(|_| script_idle)
+                .map(|grant| &grant.lease),
+        );
         if grants.share && !grants.sharing {
             self.midi_monitor.clear_shared_activity();
         }
         let state = grants.sync(
             self.midi_monitor.mcp_input(&workspace.session),
-            !self.recording.busy() && self.modal.is_none() && self.after_export.is_none(),
+            idle,
             test_mode(grants),
             self.midi_monitor.profile_scope(),
         );

@@ -211,6 +211,7 @@ struct Review {
     share_versions: Option<Arc<()>>,
     share_samples: Option<Arc<SamplePublication>>,
     sample_import: Option<samples::Selection>,
+    audition: Option<ndms_io::SamplePreview>,
 }
 
 pub(crate) struct SourceShare<'a> {
@@ -261,6 +262,11 @@ enum Purpose {
     Event,
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+use crate::mcp_host::controllers::ScriptControllerRun;
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+type ScriptControllerRun = ();
+
 struct RunConfirmation {
     id: u64,
     run: Pending,
@@ -277,6 +283,7 @@ struct PendingApproval {
 #[derive(Default)]
 struct RunInputs {
     playback_epoch: Option<u64>,
+    controller: Option<ScriptControllerRun>,
     versions: Option<Weak<()>>,
     session: scene_capture::Snapshot,
     appearance: Option<ThemeReadPublication>,
@@ -287,10 +294,13 @@ struct RunInputs {
 }
 
 struct Pending {
+    sample: Option<samples::Selection>,
     stamp: Stamp,
     cancel: Cancellation,
     purpose: Purpose,
     result: mpsc::Receiver<Result<(StagedRun, Option<versions::Writer>), ScriptError>>,
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    controller: Option<ScriptControllerRun>,
 }
 
 impl Pending {
@@ -326,6 +336,15 @@ impl Pending {
             Purpose::Run | Purpose::Inspect | Purpose::Annotation(_)
         );
         let direct_run = matches!(purpose, Purpose::Run);
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        let controller = inputs.controller;
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        let run = match &controller {
+            Some(controller) => controller
+                .attach(run, stamp)
+                .map_err(|error| error.to_string())?,
+            None => run,
+        };
         std::thread::Builder::new()
             .name("ndms-script-control".into())
             .spawn(move || {
@@ -422,10 +441,13 @@ impl Pending {
             })
             .map_err(|error| error.to_string())?;
         Ok(Self {
+            sample: None,
             stamp: session.stamp(),
             cancel,
             purpose,
             result,
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            controller,
         })
     }
 }
@@ -516,6 +538,7 @@ impl Review {
             share_versions: None,
             share_samples: None,
             sample_import: None,
+            audition: None,
         }
     }
 
@@ -659,6 +682,7 @@ impl Review {
         self.share_versions = None;
         self.share_samples = None;
         self.sample_import = None;
+        self.audition = None;
         if let Some(host) = self.approval.take() {
             host.revoke(self.bundle.fingerprint());
         }
@@ -743,6 +767,14 @@ fn playback_prompt(session: &ProjectSession, action: PlaybackAction) -> (String,
         )
     };
     match action {
+        PlaybackAction::PreviewFile { .. } => (
+            "Play this sample on the active output? This replaces the current sample preview."
+                .into(),
+            "Preview sample",
+        ),
+        PlaybackAction::StopPreview => {
+            ("Stop this script’s sample preview?".into(), "Stop preview")
+        }
         Transport(T::Play) => (
             "Start playback? This may connect to an audio device.".into(),
             "Play",
@@ -834,6 +866,7 @@ impl ScriptPanel {
                 .is_some()
         {
             review.sample_import = None;
+            review.audition = None;
             self.stop_event_watch();
             self.confirmation = None;
             self.feedback = None;
@@ -1036,6 +1069,7 @@ impl ScriptPanel {
             && review.share_samples.take().is_some()
         {
             review.sample_import = None;
+            review.audition = None;
             self.feedback = None;
         }
         if let Some(run) = &mut self.pending {
@@ -1378,6 +1412,7 @@ impl ScriptPanel {
                         .changed()
                     {
                         review.sample_import = None;
+            review.audition = None;
                         review.share_samples = share.then(|| Arc::new(publication));
                         if !share {
                             self.watch = None;
@@ -1386,6 +1421,12 @@ impl ScriptPanel {
                         }
                     }
                     if let Some(scope) = &review.share_samples {
+                        if let Some(voice) = &review.audition
+                            && (voice.position_seconds().is_none()
+                                || ui.button("Stop script preview").clicked())
+                        {
+                            review.audition = None;
+                        }
                         ui.add_enabled_ui(enabled && !busy, |ui| {
                             samples::choose(ui, scope, analysis, &mut review.sample_import);
                         });
@@ -1471,7 +1512,46 @@ impl ScriptPanel {
                     });
                 }
             } else if let Some(confirmation) = &self.confirmation {
-                let labels = if let Some(request) = confirmation.staged.transport_action() {
+                let labels = if let Some(action) = confirmation.staged.midi_controller_action() {
+                    use ndms_scripts::MidiControllerAction::*;
+                    let (message, label) = match action {
+                        ClearActivity => (
+                            "Clear recent activity for the selected MIDI input?",
+                            "Clear activity",
+                        ),
+                        SetLearn(true) => (
+                            "Arm MIDI Learn for the selected input? Choose a target in the MIDI monitor.",
+                            "Arm MIDI Learn",
+                        ),
+                        SetLearn(false) => (
+                            "Disarm MIDI Learn for the selected input?",
+                            "Disarm MIDI Learn",
+                        ),
+                        ClearMappings => (
+                            "Clear the selected input's learned MIDI mappings, including bindings shared across projects? This cannot be undone.",
+                            "Clear mappings",
+                        ),
+                        SetDeviceEnabled { enabled: true, .. } => (
+                            "Resume monitoring the selected MIDI input?",
+                            "Resume monitoring",
+                        ),
+                        SetDeviceEnabled { enabled: false, .. } => (
+                            "Pause monitoring the selected MIDI input?",
+                            "Pause monitoring",
+                        ),
+                    };
+                    if matches!(action, ClearMappings) {
+                        ui.colored_label(theme::DANGER, message);
+                    } else {
+                        ui.label(message);
+                    }
+                    [label, "Cancel"]
+                } else if let Some(request) = confirmation.staged.transport_action() {
+                    if matches!(request, PlaybackAction::PreviewFile { .. })
+                        && let Some(sample) = &confirmation.run.sample
+                    {
+                        ui.strong(sample.label());
+                    }
                     let (message, verb) = playback_prompt(session, request);
                     ui.label(message);
                     [verb, "Cancel"]
@@ -1759,12 +1839,15 @@ impl ScriptPanel {
         ) -> (
             Option<ThemeReadPublication>,
             Option<ndms_mcp::LiveReadPublication>,
+            Option<ScriptControllerRun>,
         ),
     ) -> bool {
         let source_device = action.requested_source();
+        let direct = matches!(action.intent, Intent::Run);
         self.dispatch_with_capture(action, session, ctx, transport, |session| {
-            let (appearance, live) = shared(session);
+            let (appearance, live, controller) = shared(session);
             RunInputs {
+                controller: if direct { controller } else { None },
                 playback_epoch: capture
                     .as_ref()
                     .map(|(playback, _)| playback.transport_epoch),
@@ -2164,6 +2247,7 @@ impl ScriptPanel {
                     .approval
                     .clone()
                     .ok_or("Approve these bytes first.")?;
+                let mut sample = None;
                 let run = if inspect {
                     review.inspection = None;
                     review.publication = None;
@@ -2180,9 +2264,12 @@ impl ScriptPanel {
                         run
                     } else {
                         run.and_then(|run| samples::attach(run, review.share_samples.as_ref()))
-                            .and_then(|run| match review.sample_import.take() {
-                                Some(selection) => selection.attach(run),
-                                None => Ok(run),
+                            .and_then(|run| {
+                                sample = review.sample_import.take();
+                                match &sample {
+                                    Some(selection) => selection.attach(run),
+                                    None => Ok(run),
+                                }
                             })
                     }
                 }
@@ -2239,7 +2326,7 @@ impl ScriptPanel {
                 } else {
                     run
                 };
-                self.pending = Some(Pending::spawn(
+                let mut pending = Pending::spawn(
                     session,
                     ctx,
                     host,
@@ -2247,7 +2334,9 @@ impl ScriptPanel {
                     Cancellation::default(),
                     purpose,
                     inputs,
-                )?);
+                )?;
+                pending.sample = sample;
+                self.pending = Some(pending);
             }
         }
         Ok(())
@@ -2329,6 +2418,64 @@ impl ScriptPanel {
         Ok(review)
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(crate) fn confirming_midi_controller(&self, action: &ScriptAction) -> bool {
+        matches!(action.intent, Intent::ResolveEdits { id, confirm: true }
+            if self.confirmation.as_ref().is_some_and(|pending|
+                pending.id == id && pending.staged.midi_controller_action().is_some()))
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(crate) fn resolve_midi_controller(
+        &mut self,
+        action: &ScriptAction,
+        session: &mut ProjectSession,
+        ctx: &Context,
+        allowed: bool,
+        mut apply: impl FnMut(
+            &ProjectSession,
+            &ScriptControllerRun,
+            &ndms_scripts::MidiControllerAction,
+        ) -> Result<(), ScriptError>,
+    ) {
+        let Intent::ResolveEdits { id, confirm: true } = action.intent else {
+            return;
+        };
+        self.feedback = Some((|| {
+            let RunConfirmation { run, staged, .. } = self
+                .confirmation
+                .take_if(|pending| {
+                    pending.id == id && pending.staged.midi_controller_action().is_some()
+                })
+                .ok_or("This MIDI controller request is no longer pending.")?;
+            if !allowed || action.stamp != session.stamp() || run.stamp != session.stamp() {
+                return Err(
+                    "MIDI controller request discarded. Review the current project and input."
+                        .into(),
+                );
+            }
+            let scope = run
+                .controller
+                .as_ref()
+                .ok_or("MIDI controller permission ended.")?;
+            let host = self
+                .verified_review(session)?
+                .approval
+                .as_ref()
+                .ok_or("Script approval was revoked.")?;
+            let outcome = host
+                .commit_midi_controller_action(
+                    session,
+                    staged,
+                    &run.cancel,
+                    &mut |session, action| apply(session, scope, action),
+                )
+                .map_err(|error| error.to_string())?;
+            Ok(Completion::run(outcome, false))
+        })());
+        ctx.request_repaint();
+    }
+
     pub(crate) fn confirming_transport(&self, action: &ScriptAction) -> Option<PlaybackAction> {
         let Intent::ResolveEdits { id, confirm: true } = action.intent else {
             return None;
@@ -2365,8 +2512,8 @@ impl ScriptPanel {
                     "Playback request discarded. Review the current project and transport.".into(),
                 );
             }
-            let host = self
-                .verified_review(session)?
+            let review = self.verified_review(session)?;
+            let host = review
                 .approval
                 .as_ref()
                 .ok_or("Script approval was revoked.")?;
@@ -2384,6 +2531,14 @@ impl ScriptPanel {
                 live,
                 &mut |session, request| {
                     match request {
+                        PlaybackAction::PreviewFile { .. } => {
+                            let sample = run
+                                .sample
+                                .as_ref()
+                                .ok_or(ScriptError::Input("The selected sample expired."))?;
+                            review.audition = Some(sample.audition(playback)?);
+                        }
+                        PlaybackAction::StopPreview => review.audition = None,
                         PlaybackAction::Session(action) => {
                             let reply = playback
                                 .script_session_action(session, action)
@@ -2636,6 +2791,7 @@ impl ScriptPanel {
                     Ok(None)
                 } else if staged.history_action().is_some()
                     || staged.transport_action().is_some()
+                    || staged.midi_controller_action().is_some()
                     || !staged.destructive_operations().is_empty()
                 {
                     if !matches!(pending.purpose, Purpose::Run) {

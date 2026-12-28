@@ -19,7 +19,7 @@ use crate::{
     devices_editor::{
         aurora, device_name, mosaic,
         parameters::{Parameter, parameter_groups, parameters},
-        registered_slug,
+        registered_slug, sampler,
     },
     settings::Language,
     theme,
@@ -127,6 +127,26 @@ impl ChildWindow {
         }
         let preset = *preset;
         self.pending = None;
+        self.remember_document(session, preset);
+    }
+
+    pub(super) fn tracks_document(&self, document: &ProjectDocument) -> bool {
+        self.states
+            .iter()
+            .any(|(known, _)| std::ptr::eq(known.as_ptr(), document))
+    }
+
+    pub(super) fn finish_sample_assignment(
+        &mut self,
+        session: &ProjectSession,
+        previous: &Weak<ProjectDocument>,
+    ) {
+        if let Some((_, preset)) = self.states.iter().find(|(known, _)| known.ptr_eq(previous)) {
+            self.remember_document(session, *preset);
+        }
+    }
+
+    fn remember_document(&mut self, session: &ProjectSession, preset: PresetId) {
         if self.target.resolve(session).is_none() {
             return;
         }
@@ -187,12 +207,14 @@ impl PageMode {
 enum NativePanel {
     Mosaic(Option<usize>, usize),
     Aurora(Vec<u8>),
+    Sampler(sampler::RackSample),
 }
 
 pub(super) struct Context<'a> {
     pub(super) address: ChildAddress,
     pub(super) chain: Chain<'a>,
     pub(super) parent: Card<'a>,
+    pub(super) sampler_position: Option<f32>,
 }
 
 pub(super) struct Page {
@@ -230,24 +252,31 @@ impl Page {
         context: Context<'_>,
         commands: &mut Vec<Command>,
         aurora: &mut aurora::Editor,
+        sampler: &mut sampler::Editor,
     ) {
         if self.bypass.is_some_and(|(bypassed, _)| bypassed) {
             ui.label(theme::secondary("Bypassed"));
         }
         match &self.params {
             Ok(params) if mode == PageMode::Gui && self.has_gui() => {
-                self.show_gui(ui, context, params, commands, aurora);
+                self.show_gui(ui, context, params, commands, aurora, sampler);
             }
             Ok(params) => {
                 let Context {
                     address,
                     chain,
                     parent,
+                    ..
                 } = context;
                 let params = self.generic.as_deref().unwrap_or(params);
                 ui.push_id(chain.session.stamp().revision, |ui| {
                     parameter_groups(ui, params, None, |index, value| {
-                        address.write(parent, chain, vec![(index, value as f32)], None, commands);
+                        let values = vec![(index, value as f32)];
+                        if matches!(self.panel, Some(NativePanel::Sampler(_))) {
+                            address.write_sampler(parent, None, None, values, commands);
+                        } else {
+                            address.write(parent, chain, values, None, commands);
+                        }
                     });
                     if params.is_empty() {
                         ui.label(theme::secondary("No editable parameters."));
@@ -267,10 +296,12 @@ impl Page {
             address,
             chain,
             parent,
+            sampler_position,
         }: Context<'_>,
         params: &[Parameter],
         commands: &mut Vec<Command>,
         aurora: &mut aurora::Editor,
+        sampler: &mut sampler::Editor,
     ) {
         use crate::devices_editor::{
             consort, effect_panel, keys, midi_kind, midi_panel, operator, pendulum, physical,
@@ -297,6 +328,35 @@ impl Page {
             }
             DeviceKind::Instrument => match self.builtin {
                 0 => synth::show(ui, card, chain, params, &mut edits, None, false),
+                sampler::KIND => {
+                    if let (
+                        Some(NativePanel::Sampler(sample)),
+                        ChildAddress::Rack {
+                            outer_chain,
+                            chain: index,
+                            ..
+                        },
+                    ) = (&self.panel, address)
+                    {
+                        let destination = ndms_session::PreparedSampleTarget::RackSamplerPopup {
+                            rack: parent.id,
+                            outer_chain,
+                            chain: index,
+                        };
+                        sampler.show(
+                            ui,
+                            card,
+                            chain,
+                            params,
+                            &mut edits,
+                            sampler::Target::Rack {
+                                sample,
+                                position: sampler_position,
+                                destination: &destination,
+                            },
+                        );
+                    }
+                }
                 2 => physical::show(ui, card, chain, params, &mut edits, None),
                 aurora::KIND => {
                     if let Some(NativePanel::Aurora(bytes)) = &self.panel {
@@ -319,6 +379,8 @@ impl Page {
             },
         });
         let mut values: Vec<(usize, f32)> = Vec::new();
+        let mut root = None;
+        let mut program = None;
         for edit in edits {
             match edit {
                 Command::SetDeviceParameter {
@@ -347,10 +409,16 @@ impl Page {
                         RackEdit::EditAuroraWavetable { chain, osc, edit },
                     ));
                 }
+                Command::SetSampleRoot { root: note, .. } => root = Some(note),
+                Command::SetSamplerProgram { program: edit, .. } => program = Some(edit),
                 _ => {}
             }
         }
-        address.write(parent, chain, values, None, commands);
+        if matches!(self.panel, Some(NativePanel::Sampler(_))) {
+            address.write_sampler(parent, root, program, values, commands);
+        } else {
+            address.write(parent, chain, values, None, commands);
+        }
     }
 }
 
@@ -382,7 +450,7 @@ impl ChildAddress {
         if stage == DeviceKind::Instrument && builtin == 4 {
             &[PageMode::Gui]
         } else if has_dedicated_panel(stage, builtin)
-            || matches!(builtin, mosaic::KIND | aurora::KIND)
+            || matches!(builtin, mosaic::KIND | aurora::KIND | sampler::KIND)
                 && self.instrument_chain(parent).is_some()
         {
             &[PageMode::Gui, PageMode::Params]
@@ -446,10 +514,15 @@ impl ChildAddress {
                 let mut value = json!({"kind": child.kind, "builtinKind": child.kind, "params": child.params, "bypassed": child.bypassed});
                 let (params, view) =
                     if stage == DeviceKind::Instrument && child.payload.rack().is_none() {
-                        let native = ndms_instruments::parameter_values(
-                            child.kind,
-                            child.payload.bytes().filter(|bytes| !bytes.is_empty()),
-                        )
+                        let state = child.payload.bytes().filter(|bytes| !bytes.is_empty());
+                        let native = if child.kind == sampler::KIND {
+                            if let Some(sample) = &part.sampler {
+                                value["sampler"] = sample.editor_settings();
+                            }
+                            ndms_instruments::sampler_controls(&value["sampler"], state)
+                        } else {
+                            ndms_instruments::parameter_values(child.kind, state)
+                        }
                         .map_err(|err| err.to_string());
                         let view = controls::instrument_view(
                             child.kind,
@@ -480,6 +553,11 @@ impl ChildAddress {
                     .and_then(|(outer_chain, chain)| match child.kind {
                         mosaic::KIND => Some(NativePanel::Mosaic(outer_chain, chain)),
                         aurora::KIND => Some(NativePanel::Aurora(child.payload.bytes()?.to_vec())),
+                        sampler::KIND => Some(NativePanel::Sampler(sampler::RackSample::new(
+                            part.sampler.clone(),
+                            &value["sampler"],
+                            child.payload.bytes(),
+                        ))),
                         _ => None,
                     });
                 (
@@ -633,6 +711,52 @@ impl ChildAddress {
                 });
             }
         }
+    }
+
+    pub(super) fn write_sampler(
+        self,
+        parent: Card<'_>,
+        root: Option<u8>,
+        program: Option<ndms_instruments::SamplerProgram>,
+        values: Vec<(usize, f32)>,
+        commands: &mut Vec<Command>,
+    ) {
+        if let Self::Rack {
+            outer_chain, chain, ..
+        } = self
+            && (root.is_some() || program.is_some() || !values.is_empty())
+        {
+            commands.push(rack_command(
+                parent.id,
+                outer_chain,
+                RackEdit::EditSampler {
+                    chain,
+                    root,
+                    program,
+                    values,
+                },
+            ));
+        }
+    }
+
+    pub(super) fn sampler_position(
+        self,
+        context: Chain<'_>,
+        meters: &crate::playback::DeviceMeters,
+    ) -> Option<f32> {
+        let Self::Rack {
+            outer_chain, chain, ..
+        } = self
+        else {
+            return None;
+        };
+        let address = outer_chain.map_or(
+            ndms_engine::RackAddress::Instrument,
+            ndms_engine::RackAddress::Drum,
+        );
+        meters
+            .rack(context.session, context.track, address)?
+            .sampler_position(chain)
     }
 
     pub(super) fn voice_count(

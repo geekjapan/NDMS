@@ -5,6 +5,7 @@
 mod chain;
 mod mapping;
 pub(crate) mod midi_learn;
+mod sampler;
 
 use ndms_racks::{Payload, RackKind, RackState, grouping::DRUM_BASE, links::LinkOwner};
 use serde::{Deserialize, Serialize};
@@ -185,6 +186,13 @@ pub enum RackEdit {
         osc: usize,
         edit: ndms_instruments::aurora_authoring::TableEdit,
     },
+    #[serde(skip)]
+    EditSampler {
+        chain: usize,
+        root: Option<u8>,
+        program: Option<ndms_instruments::SamplerProgram>,
+        values: Vec<(usize, f32)>,
+    },
     EditMosaic {
         chain: usize,
         edit: crate::MosaicEdit,
@@ -239,9 +247,6 @@ pub(crate) fn apply(
         (&mut root, rack_edit::host(position)?)
     };
     let owner = LinkOwner::Track(position.track);
-    let previous_reference = device::get(batch, position)["state"]
-        .as_str()
-        .map(str::to_owned);
     if let RackEdit::SetChainMidiMapping {
         chain,
         solo,
@@ -507,6 +512,20 @@ pub(crate) fn apply(
                 false
             }
         }
+        RackEdit::EditSampler {
+            chain,
+            root,
+            program,
+            values,
+        } => {
+            let node = device::get(batch, position);
+            if !node["pluginId"].is_null() && node["pluginId"] != "" {
+                return Err(SessionError::InvalidEdit(
+                    "expected a native instrument rack",
+                ));
+            }
+            sampler::apply(rack, *chain, *root, program.as_ref(), values)?
+        }
         RackEdit::EditMosaic { chain, edit } => {
             let node = device::get(batch, position);
             if !node["pluginId"].is_null() && node["pluginId"] != "" {
@@ -532,16 +551,7 @@ pub(crate) fn apply(
                 batch.ids.0[position.track].instrument_part_layout = crate::identity::next_id();
             }
         }
-        rack_edit::stage(batch, position, &root)?;
-        rack_edit::hosted::update(
-            batch,
-            id,
-            position,
-            previous_reference.as_deref(),
-            &root,
-            outer_chain,
-            edit,
-        );
+        rack_edit::stage_with_hosted(batch, position, id, &root, Some((outer_chain, edit)))?;
     }
     Ok(())
 }

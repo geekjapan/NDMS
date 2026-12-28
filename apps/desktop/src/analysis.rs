@@ -169,6 +169,11 @@ impl AnalysisPanel {
         project
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn stage_conversion_for_test(&mut self) {
+        self.clip_edit = Some((ClipAnalysis::Stems, Err("Synthetic conversion".into())));
+    }
+
     pub(crate) fn converting(&self) -> bool {
         self.clip_edit.is_some()
             || self

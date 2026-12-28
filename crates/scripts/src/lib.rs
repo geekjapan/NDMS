@@ -4,6 +4,7 @@ mod arrangement;
 mod automation;
 mod bundle;
 mod controller;
+pub use controller::MidiControllerAction;
 mod declaration;
 mod device_move;
 mod effect_rack;
@@ -890,6 +891,7 @@ impl ScriptHost {
                     draft_id: None,
                     history_actions: None,
                     playback_epoch: None,
+                    midi_controller: None,
                     shared_appearance: None,
                     shared_live: None,
                     shared_samples: None,
@@ -913,6 +915,7 @@ impl ScriptHost {
             review,
             event_permit: None,
             version_publication: None,
+            midi_controller_lease: None,
             appearance_publication: None,
             live_publication: None,
             user_preset_resolver: None,
@@ -1004,6 +1007,39 @@ impl ScriptHost {
                 "history or playback must be the only action in a direct change run",
             ));
         }
+        let midi_controller = if let Some(action) = output.midi_controller {
+            if !matches!(run.request.mode, RunMode::Run)
+                || run.request.project.can_annotate_versions
+                || output.history.is_some()
+                || output.transport_action.is_some()
+                || output.annotation.is_some()
+                || output.draft.is_some()
+                || !output.edits.is_empty()
+                || !output.granted_edits.is_empty()
+                || !run
+                    .request
+                    .project
+                    .midi_controller
+                    .as_ref()
+                    .is_some_and(|offer| {
+                        action.permitted(offer, output.declaration.as_ref().map(|tool| tool.can))
+                    })
+            {
+                return Err(ScriptError::Input(
+                    "a MIDI controller operation must be the only action in an approved local run",
+                ));
+            }
+            let lease = run
+                .midi_controller_lease
+                .take()
+                .filter(|lease| lease.strong_count() != 0)
+                .ok_or(ScriptError::Input(
+                    "MIDI controller permission was withdrawn",
+                ))?;
+            Some((action, lease))
+        } else {
+            None
+        };
         let history = if let Some(action) = output.history {
             let offered =
                 run.request
@@ -1632,6 +1668,7 @@ impl ScriptHost {
             annotation: output.annotation,
             history,
             playback,
+            midi_controller,
             draft,
             listeners: output.listeners,
             stop_mode: output.stop_mode,
@@ -1712,6 +1749,23 @@ impl ScriptHost {
             cancel,
             Some(live),
             CommitKind::Transport(epoch, apply),
+        )
+    }
+
+    /// Apply exactly the requested action after the owner confirms its current MIDI input scope.
+    pub fn commit_midi_controller_action(
+        &self,
+        session: &mut ProjectSession,
+        staged: StagedRun,
+        cancel: &Cancellation,
+        apply: &mut MidiControllerOwner<'_>,
+    ) -> Result<RunResult, ScriptError> {
+        self.commit_tool(
+            session,
+            staged,
+            cancel,
+            None,
+            CommitKind::MidiController(apply),
         )
     }
 
@@ -1812,6 +1866,11 @@ impl ScriptHost {
         if staged.history.is_some() != matches!(kind, CommitKind::History) {
             return Err(ScriptError::Input("confirm this run's undo or redo first"));
         }
+        if staged.midi_controller.is_some() != matches!(kind, CommitKind::MidiController(_)) {
+            return Err(ScriptError::Input(
+                "confirm this run's MIDI controller request first",
+            ));
+        }
         self.verify_staged(&staged, cancel)?;
         let mut staged = staged;
         project_history::check(staged.version_publication.as_deref())?;
@@ -1874,6 +1933,19 @@ impl ScriptHost {
         live::check(staged.live_publication.as_deref(), needs_port)?;
         source_reads::check(staged.source_publication.as_deref())?;
         sample_info::publication::check(staged.sample_publication.as_deref())?;
+        if let CommitKind::MidiController(apply) = kind {
+            let (action, lease) = staged
+                .midi_controller
+                .take()
+                .expect("confirmed MIDI request");
+            if staged.stamp != session.stamp() || lease.strong_count() == 0 {
+                return Err(ScriptError::Input(
+                    "MIDI controller permission or project changed",
+                ));
+            }
+            apply(session, &action)?;
+            return Ok(staged.into_result(session.stamp()));
+        }
         if let CommitKind::Transport(epoch, apply) = kind {
             let request = staged.playback.take().expect("confirmed playback request");
             let live = transport.expect("current transport");
@@ -1946,11 +2018,15 @@ impl ScriptHost {
 type TransportOwner<'a> =
     dyn FnMut(&ProjectSession, PlaybackAction) -> Result<(), ScriptError> + 'a;
 
+type MidiControllerOwner<'a> =
+    dyn FnMut(&ProjectSession, &MidiControllerAction) -> Result<(), ScriptError> + 'a;
+
 enum CommitKind<'a> {
     Regular,
     Confirmed,
     History,
     Transport(u64, &'a mut TransportOwner<'a>),
+    MidiController(&'a mut MidiControllerOwner<'a>),
     Annotate(&'a mut dyn FnMut(&VersionAnnotation) -> Result<(), ScriptError>),
     Controller(Option<Stamp>),
 }
@@ -2090,6 +2166,7 @@ pub struct ScriptRun {
     reserved: Vec<(u32, TrackReservation)>,
     review: Option<BundleScript>,
     event_permit: Option<EventPermit>,
+    midi_controller_lease: Option<Weak<()>>,
     version_publication: Option<project_history::PublicationCheck>,
     appearance_publication: Option<theme::PublicationCheck>,
     live_publication: Option<Box<live::PublicationCheck>>,
@@ -2099,6 +2176,31 @@ pub struct ScriptRun {
 }
 
 impl ScriptRun {
+    /// Offer standalone controller operations for the selected input until the owner revokes access.
+    pub fn with_midi_controller_controls(
+        mut self,
+        stamp: Stamp,
+        uid: String,
+        remove: bool,
+        lease: Weak<()>,
+    ) -> Result<Self, ScriptError> {
+        if self.stamp != stamp
+            || !matches!(self.request.mode, RunMode::Run)
+            || self.request.project.can_annotate_versions
+            || !uid
+                .strip_prefix("controller-")
+                .is_some_and(|id| id.len() == 16 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            || lease.strong_count() == 0
+        {
+            return Err(ScriptError::Input(
+                "MIDI controller controls require a current local grant",
+            ));
+        }
+        self.request.project.midi_controller = Some(controller::ControlOffer { uid, remove });
+        self.midi_controller_lease = Some(lease);
+        Ok(self)
+    }
+
     /// Offer local playback only until the owner's next transport change.
     pub fn with_playback_controls(
         mut self,
@@ -2187,6 +2289,7 @@ pub struct StagedRun {
     annotation: Option<VersionAnnotation>,
     history: Option<(HistoryAction, bool)>,
     playback: Option<PlaybackRequest>,
+    midi_controller: Option<(MidiControllerAction, Weak<()>)>,
     draft: Option<EditorDraft>,
     listeners: Vec<ListenerSpec>,
     stop_mode: Option<StopMode>,
@@ -2204,6 +2307,10 @@ impl StagedRun {
 
     pub fn transport_action(&self) -> Option<PlaybackAction> {
         self.playback.as_ref().map(|request| request.command)
+    }
+
+    pub fn midi_controller_action(&self) -> Option<&MidiControllerAction> {
+        self.midi_controller.as_ref().map(|(action, _)| action)
     }
 
     pub fn history_action(&self) -> Option<(HistoryAction, bool)> {

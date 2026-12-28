@@ -334,7 +334,7 @@ impl Audition {
                 }
                 self.state = State::Playing(
                     pcm.clone(),
-                    playback.start_browser_preview(pcm.frames.clone(), pcm.rate, 0, false, 1.0)?,
+                    playback.start_sample_preview(pcm.frames.clone(), pcm.rate, 0, false, 1.0)?,
                 );
             }
             State::Playing(_, voice) => {

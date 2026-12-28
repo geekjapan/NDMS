@@ -55,6 +55,12 @@ fn endpoint(name: &str) -> Option<Endpoint<'_>> {
     Some(Endpoint { role, client })
 }
 
+pub(super) fn is_minilab_wheel(name: &str, channel: u8, number: u8) -> bool {
+    channel == 0
+        && matches!(number, 28 | 29)
+        && endpoint(&name.to_ascii_lowercase()).is_some_and(|port| port.role == Role::Main)
+}
+
 pub(super) fn is_minilab_mcu(name: &str) -> bool {
     endpoint(name).is_some_and(|port| port.role == Role::Mcu)
 }

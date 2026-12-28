@@ -280,20 +280,32 @@ pub(crate) fn update(
     position: DevicePosition,
     previous: Option<&str>,
     root: &RackState,
-    drum: Option<usize>,
-    edit: &RackEdit,
+    change: Option<(Option<usize>, &RackEdit)>,
 ) {
-    let added = match *edit {
-        RackEdit::ActivateHostedEffect {
-            chain,
-            slot,
-            plugin_id,
-        } => Some((RackHostedAddress::direct_effect(chain, slot), plugin_id)),
-        RackEdit::ActivateHostedChild {
-            chain,
-            slot,
-            plugin_id,
-        } => Some((RackHostedAddress { drum, chain, slot }, plugin_id)),
+    let added = match change {
+        Some((
+            _,
+            RackEdit::ActivateHostedEffect {
+                chain,
+                slot,
+                plugin_id,
+            },
+        )) => Some((RackHostedAddress::direct_effect(*chain, *slot), *plugin_id)),
+        Some((
+            drum,
+            RackEdit::ActivateHostedChild {
+                chain,
+                slot,
+                plugin_id,
+            },
+        )) => Some((
+            RackHostedAddress {
+                drum,
+                chain: *chain,
+                slot: *slot,
+            },
+            *plugin_id,
+        )),
         _ => None,
     };
     if added.is_none() && !batch.ids.1.contains_key(&rack) {
@@ -309,8 +321,12 @@ pub(crate) fn update(
     identities.reference = reference;
     let children = std::mem::take(&mut identities.children);
     for (address, mut leaf) in children {
-        let Some(address) = map_position(address, drum, edit, root) else {
-            continue;
+        let address = match change {
+            Some((drum, edit)) => match map_position(address, drum, edit, root) {
+                Some(address) => address,
+                None => continue,
+            },
+            None => address,
         };
         if let Some(child) = address.child(root)
             && child.kind == -1

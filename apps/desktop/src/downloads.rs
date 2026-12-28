@@ -416,16 +416,20 @@ impl Downloads {
                 for package in &found[range] {
                     let installed = self.installed.iter().find(|item| item.key == package.key);
                     let unavailable = unavailable(package);
+                    let update;
                     let (status, selectable) = if let Some(reason) = unavailable {
                         (reason, false)
                     } else if let Some(previous) = installed {
                         if catalog.can_update(package, previous) {
-                            ("Update available", true)
+                            update = format!("Update to {}", package.version);
+                            (update.as_str(), true)
                         } else if package.version != previous.version {
                             ("Different version installed", false)
                         } else {
                             ("Installed", false)
                         }
+                    } else if included_skill(package) {
+                        ("Built-in", false)
                     } else {
                         ("Available", true)
                     };
@@ -910,6 +914,12 @@ impl Drop for Downloads {
             worker.cancel.cancel();
         }
     }
+}
+
+fn included_skill(package: &Package) -> bool {
+    package.key.kind == Kind::Skill
+        && bundled_skills()
+            .any(|skill| skill.id == package.key.id && !package.is_newer_than(skill.version, ""))
 }
 
 fn matching_bundled_skills(query: &str) -> impl Iterator<Item = BundledSkill> {
@@ -1458,6 +1468,55 @@ mod tests {
         assert_eq!(eq.license, "CC-BY-4.0");
         assert!(eq.text.contains("eight-band parametric EQ"));
         assert_eq!(matching_bundled_skills("no-such-catalog-entry").count(), 0);
+    }
+
+    #[test]
+    fn f1701_catalog_shows_bundled_skills_and_the_target_update_version() {
+        use egui::epaint::Shape;
+        use serde_json::json;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("index.json");
+        let mut downloads = Downloads::new(Some(root.path()));
+        downloads.initializing = false;
+        let bundled = bundled_skills().find(|s| s.id == "nota-eq-8").unwrap();
+        let entry = |version: &str| {
+            let data = json!({"schema":1, "skills":[{
+                "id": bundled.id, "kind":"device", "version":version, "title":bundled.title,
+                "summary":"Synthetic skill", "author":"Test author","license":"CC-BY-4.0",
+                "url":"test.zip","size":100,"sha256":"00".repeat(32),
+                "targets":{},"requires":{"plugins":[],"packs":[]}
+            }]});
+            fs::write(&path, data.to_string()).unwrap();
+            Catalog::load(Source::file(&path).unwrap(), &Cancellation::default()).unwrap()
+        };
+        let check = |downloads: &mut Downloads, expected: &str| {
+            let output = click_catalog(downloads, &[]);
+            assert!(
+                output.shapes.iter().any(|shape| matches!(&shape.shape,
+                Shape::Text(text) if text.galley.text() == expected)),
+                "missing {expected}"
+            );
+        };
+        for version in ["0.9.0", bundled.version] {
+            downloads.catalog = Some(entry(version));
+            check(&mut downloads, "Built-in");
+        }
+        let newer = entry("3.0.0");
+        let key = &newer.packages()[0].key;
+        downloads.installed = vec![
+            serde_json::from_value(json!({
+                "key":key,"name":"EQ manual","version":"2.0.0","license":"CC-BY-4.0",
+                "author":"Test author","attribution":"","publisherSource":"","catalogSource":"",
+                "catalogSha256":"00".repeat(32),"assetSource":"","sha256":"00".repeat(32),
+                "size":100,"installedAt":0,"directory":".package-0123456789ab"
+            }))
+            .unwrap(),
+        ];
+        downloads.catalog = Some(newer);
+        check(&mut downloads, "Update to 3.0.0");
+        downloads.installed.clear();
+        check(&mut downloads, "Available");
+        assert!(downloads.selected_catalog.is_empty());
     }
 
     #[test]

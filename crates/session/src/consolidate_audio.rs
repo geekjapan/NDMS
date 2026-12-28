@@ -313,10 +313,30 @@ impl ProjectSession {
     ) -> Result<impl FnOnce() -> Result<crate::EditPreview, SessionError> + use<>, SessionError>
     {
         self.check_stamp(stamp)?;
+        let project_only = matches!(target, PreparedSampleTarget::RackSamplerPopup { .. });
         let position = self
             .current
             .ids
             .clip_position(clip)
+            .or_else(|| {
+                if !project_only {
+                    return None;
+                }
+                let manifest = self.document().manifest();
+                self.current
+                    .ids
+                    .0
+                    .iter()
+                    .enumerate()
+                    .find_map(|(track, ids)| {
+                        let index = ids.slots.iter().position(|row| row.id == clip)?;
+                        let row = &manifest["tracks"][track]["sessionSlots"][index];
+                        let scene = usize::try_from(row["scene"].as_u64().unwrap_or(0)).ok()?;
+                        let (position, identity) =
+                            self.current.ids.session_clip(manifest, ids.id, scene)?;
+                        (identity.id == clip).then_some(position)
+                    })
+            })
             .filter(|position| position.kind == ClipKind::Audio)
             .ok_or(SessionError::UnknownClip(clip))?;
         let document = Arc::clone(&self.current.document);
@@ -331,8 +351,12 @@ impl ProjectSession {
         };
         let mut assignment = self.prepare_sample_assignment(stamp, target, 60, "Sample 1")?;
         Ok(move || {
-            let mut row =
-                document.manifest()["tracks"][position.track]["audioClips"][position.index].clone();
+            let track = &document.manifest()["tracks"][position.track];
+            let mut row = if position.session {
+                track["sessionSlots"][position.index]["audio"].clone()
+            } else {
+                track["audioClips"][position.index].clone()
+            };
             validate_source(&row)?;
             // ClipAudioExport takes the source material without clip-level mix shaping.
             if let Some(fields) = row.as_object_mut() {
@@ -347,7 +371,17 @@ impl ProjectSession {
                 }
             }
             row["active"] = json!(true);
-            let input = Input::open(&document, reference(&row)?)?;
+            let sample = reference(&row)?;
+            let input = if project_only {
+                if let Some(asset) = document.prepared_audio(Path::new(sample)) {
+                    Input::Resident(Arc::clone(asset.audio()), asset.channels())
+                } else {
+                    let file = File::open(document.resolve_bundle_file(sample)?)?;
+                    Input::Disk(Arc::new(DiskAudio::new(WavReader::open(file)?)))
+                }
+            } else {
+                Input::open(&document, sample)?
+            };
             let geometry = input.geometry();
             let manifest = document.manifest();
             let tempo = TempoMap::from_manifest(manifest)?;

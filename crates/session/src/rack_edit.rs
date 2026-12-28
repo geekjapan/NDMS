@@ -350,6 +350,21 @@ pub(super) fn stage(
     Ok(())
 }
 
+pub(super) fn stage_with_hosted(
+    edit: &mut Candidate<'_>,
+    position: DevicePosition,
+    rack: DeviceId,
+    state: &RackState,
+    change: Option<(Option<usize>, &RackEdit)>,
+) -> Result<(), SessionError> {
+    let previous = device::get(edit, position)["state"]
+        .as_str()
+        .map(str::to_owned);
+    stage(edit, position, state)?;
+    hosted::update(edit, rack, position, previous.as_deref(), state, change);
+    Ok(())
+}
+
 fn is_midi_insert(kind: DeviceKind) -> Result<bool, SessionError> {
     match kind {
         DeviceKind::Audio => Ok(false),

@@ -8,6 +8,7 @@ use ndms_session::{AutomationTarget, DeviceId, ProjectSession, TrackId};
 
 use crate::midi_monitor::hosted;
 
+use super::high_resolution::{Address, Decoder, Value};
 use super::{Catalog, Encoder, LAUNCHKEY_ID, MIXER_ID, Mode, Profile, ProfileAction, Role};
 use crate::midi_monitor::mapping::{Control, Edits, Parameter, Port, Signal, current, tracks};
 use crate::midi_monitor::surface::Protocol;
@@ -70,7 +71,8 @@ pub(in crate::midi_monitor) struct Runtime {
     bank: usize,
     mode: Mode,
     pub surface_page: usize,
-    pickup: BTreeMap<Control, Pickup>,
+    pickup: BTreeMap<Address, Pickup>,
+    decoder: Decoder,
 }
 
 impl Runtime {
@@ -122,16 +124,37 @@ impl Runtime {
     }
 
     pub fn accepts_pickup(&mut self, signal: Signal, target: Target, current: f64) -> bool {
+        self.accepts_value(signal.control.into(), signal.value, target, current)
+    }
+
+    fn accepts_value(
+        &mut self,
+        address: Address,
+        value: f64,
+        target: Target,
+        current: f64,
+    ) -> bool {
         !self.pickup_enabled()
-            || self.pickup.entry(signal.control).or_default().accepts(
+            || self.pickup.entry(address).or_default().accepts(
                 target,
-                signal.value,
+                value,
                 current.clamp(0.0, 1.0),
             )
     }
 
+    pub fn clear_decoder(&mut self) {
+        self.decoder = Decoder::default();
+    }
+
+    pub fn discard_extended_packet(&mut self, control: Control) {
+        if let Some(profile) = &self.active {
+            self.decoder
+                .discard(control, profile.extended.keys().copied());
+        }
+    }
+
     pub fn pickup_readback(&mut self, control: Control, normalized: f64) {
-        if let Some(pickup) = self.pickup.get_mut(&control) {
+        if let Some(pickup) = self.pickup.get_mut(&control.into()) {
             pickup.written = Some(normalized);
         }
     }
@@ -191,6 +214,7 @@ impl Runtime {
             Mode::Device
         };
         self.pickup.clear();
+        self.clear_decoder();
     }
 
     pub fn reset_pickup(&mut self) {
@@ -257,6 +281,7 @@ impl Runtime {
                 || profile
                     .controls
                     .values()
+                    .chain(profile.extended.values())
                     .any(|decl| matches!(decl.role, Role::Knob(_)))
         }) {
             return;
@@ -301,16 +326,40 @@ impl Runtime {
         edits: &mut Edits,
         target_is_learned: impl Fn(TrackId, Parameter) -> bool,
     ) -> Option<Target> {
-        let decl = self
-            .active
-            .as_ref()
-            .and_then(|profile| profile.controls.get(&signal.control))
-            .copied()?;
-        let steps = decl.encoder.steps(signal.feedback_value());
+        let profile = self.active.as_ref()?;
+        let (address, decl, value, steps, pressed) = if let Some(&decl) =
+            profile.controls.get(&signal.control)
+        {
+            self.decoder
+                .discard(signal.control, profile.extended.keys().copied());
+            let steps = decl.encoder.steps(signal.feedback_value());
+            (
+                signal.control.into(),
+                decl,
+                signal.value,
+                steps,
+                steps.is_some() || (signal.pressed() && !was_pressed),
+            )
+        } else {
+            let (address, movement) = self.decoder.decode(
+                    signal,
+                    |address| profile.extended.contains_key(&address),
+                    |channel| profile.extended.keys().any(|address| {
+                        matches!(address, Address::Nrpn { channel: selected, .. } if channel == *selected)
+                    }),
+                )?;
+            let decl = profile.extended[&address];
+            let (value, steps, pressed) = match movement {
+                Value::Absolute(value) => {
+                    (value, None, self.decoder.rising_edge(address, value >= 0.5))
+                }
+                Value::Relative(steps) => (0.0, Some(steps), true),
+            };
+            (address, decl, value, steps, pressed)
+        };
         if steps == Some(0) {
             return None;
         }
-        let pressed = steps.is_some() || (signal.pressed() && !was_pressed);
         let bank = self.bank_origin(session);
         self.bank = bank;
         let target = match decl.role {
@@ -380,8 +429,8 @@ impl Runtime {
         };
         if let Some(steps) = steps {
             position.1 = (position.1 + f64::from(steps) / 128.0).clamp(0.0, 1.0);
-        } else if self.accepts_pickup(signal, target, position.1) {
-            position.1 = signal.value;
+        } else if self.accepts_value(address, value, target, position.1) {
+            position.1 = value;
         }
         Some(target)
     }
@@ -485,6 +534,7 @@ mod tests {
                 user: false,
                 pickup: false,
                 patterns: vec![],
+                extended: BTreeMap::new(),
                 original_controls: None,
                 assignment_key: None,
                 learned_port: None,

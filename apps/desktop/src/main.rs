@@ -3237,6 +3237,28 @@ impl Desktop {
                     return;
                 }
                 self.sync_script_views();
+                #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                let controller_allowed = self.scripts_visible && self.script_controller_idle();
+                #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                if self.scripts.confirming_midi_controller(&action) {
+                    if let Some(workspace) = &mut self.workspace {
+                        self.scripts.resolve_midi_controller(
+                            &action,
+                            &mut workspace.session,
+                            ctx,
+                            controller_allowed,
+                            |session, scope, request| {
+                                self.mcp.host.controllers.confirm_script_controller(
+                                    &mut self.midi_monitor,
+                                    session,
+                                    scope,
+                                    request,
+                                )
+                            },
+                        );
+                    }
+                    return;
+                }
                 if let Some(request) = self.scripts.confirming_transport(&action) {
                     let allowed = confirmation_allowed
                         && self.freeze.is_none()
@@ -3300,9 +3322,6 @@ impl Desktop {
                         },
                         can_capture.then_some((&mut self.playback, &mut self.script_scene_capture)),
                         |session| {
-                            let Some(server) = &self.mcp.server else {
-                                return Default::default();
-                            };
                             #[cfg(any(
                                 target_os = "macos",
                                 target_os = "linux",
@@ -3319,9 +3338,34 @@ impl Desktop {
                                 target_os = "windows"
                             )))]
                             let controllers = None;
+                            #[cfg(any(
+                                target_os = "macos",
+                                target_os = "linux",
+                                target_os = "windows"
+                            ))]
+                            let controls = controller_allowed
+                                .then(|| {
+                                    self.mcp
+                                        .host
+                                        .controllers
+                                        .controller_run(&self.midi_monitor, session)
+                                })
+                                .flatten();
+                            #[cfg(not(any(
+                                target_os = "macos",
+                                target_os = "linux",
+                                target_os = "windows"
+                            )))]
+                            let controls = None;
                             (
-                                server.script_appearance_publication(),
-                                server.script_live_with_controllers(session, controllers),
+                                self.mcp
+                                    .server
+                                    .as_ref()
+                                    .and_then(|server| server.script_appearance_publication()),
+                                self.mcp.server.as_ref().and_then(|server| {
+                                    server.script_live_with_controllers(session, controllers)
+                                }),
+                                controls,
                             )
                         },
                     ) {
@@ -4282,6 +4326,13 @@ impl Desktop {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    fn script_controller_idle(&self) -> bool {
+        self.controller_launch_available()
+            && !self.recording.busy()
+            && !self.parameter_recording_pending()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn poll_midi_controller(&mut self, ctx: &Context) {
         if !self.mcp.host.controllers.simulation_requested() {
             self.midi_monitor.clear_simulator();
@@ -4297,6 +4348,9 @@ impl Desktop {
             let recording_slots = self.controller_recording_slots();
             let allowed = self.controller_launch_available();
             let editing = allowed && !self.recording.busy();
+            if !self.script_controller_idle() {
+                self.midi_monitor.sync_script_learn(None);
+            }
             let writing_parameters =
                 allowed && self.recording.arrangement_parameter_position().is_some();
             let (controls, launches, tools) = self.midi_monitor.poll_hosted(

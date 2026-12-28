@@ -1579,9 +1579,11 @@ impl Editor {
                 self.zoom = (self.zoom * f64::from(zoom)).clamp(4.0, 524_288.0);
                 self.first = beat - x / self.zoom;
                 zoomed = true;
-            } else if canvas.contains(pointer) && !zoom_rows {
-                manual_scroll |= horizontal != 0.0;
-                self.first -= f64::from(horizontal) / self.zoom;
+            } else if !zoom_rows {
+                if canvas.contains(pointer) {
+                    manual_scroll |= horizontal != 0.0;
+                    self.first -= f64::from(horizontal) / self.zoom;
+                }
                 if vertical != 0.0 && self.key_zoom.is_none() {
                     grid.scroll = grid.clamp_scroll(grid.scroll - vertical / grid.row_height);
                     self.set_pitch_scroll(grid, grid.scroll);

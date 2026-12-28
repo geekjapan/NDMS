@@ -237,7 +237,7 @@ impl Player {
         if let Some(sample) = &self.sample
             && let Some(fraction) = self.play_from.take()
         {
-            self.voice = Some(playback.start_browser_preview(
+            self.voice = Some(playback.start_sample_preview(
                 sample.samples.clone(),
                 sample.rate,
                 (sample.waveform.frame_count as f64 * fraction) as u64,

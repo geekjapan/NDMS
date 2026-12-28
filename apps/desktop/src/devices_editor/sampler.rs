@@ -2,10 +2,11 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Sampler card behavior follows Nota at ea4778c2.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use eframe::egui::{self, ComboBox, DragValue, Ui};
 use ndms_instruments::{SamplerLoopMode, SamplerPlayback, SamplerProgram, SamplerSlicePolicy};
+use ndms_racks::EmbeddedSample;
 use ndms_session::{Command, DeviceId, SampleInstrumentKind, SessionNote, Stamp};
 
 use super::{Card, Chain, envelope, filter_graph, parameters::Parameter, sample_selector};
@@ -15,13 +16,64 @@ mod source;
 mod tests;
 mod wave;
 
-use source::{Sample, Source};
+use source::{Input, Sample, Source};
+
+pub(super) const KIND: i32 = 1;
 use wave::{Bounds, Change, MARKERS, Wave};
 
 #[derive(Default)]
 pub(super) struct Editor {
     source: Source,
     program: Option<(Stamp, DeviceId, Result<SamplerProgram, String>)>,
+}
+
+pub(super) struct RackSample {
+    embedded: Option<Arc<EmbeddedSample>>,
+    program: Result<SamplerProgram, String>,
+}
+
+impl RackSample {
+    pub(super) fn new(
+        embedded: Option<EmbeddedSample>,
+        settings: &serde_json::Value,
+        state: Option<&[u8]>,
+    ) -> Self {
+        Self {
+            embedded: embedded
+                .filter(|sample| !sample.samples.is_empty())
+                .map(Arc::new),
+            program: ndms_instruments::sampler_editor_program(settings, state)
+                .map_err(|error| error.to_string()),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Target<'a> {
+    Track {
+        live: Option<(&'a [f32], f64, &'a [f32])>,
+    },
+    Rack {
+        sample: &'a RackSample,
+        position: Option<f32>,
+        destination: &'a ndms_session::PreparedSampleTarget,
+    },
+}
+
+impl<'a> Target<'a> {
+    fn live(self) -> Option<(&'a [f32], f64, &'a [f32])> {
+        match self {
+            Self::Track { live } => live,
+            Self::Rack { .. } => None,
+        }
+    }
+
+    fn position(self) -> Option<f32> {
+        match self {
+            Self::Track { live } => live.and_then(|(scope, ..)| scope.get(1).copied()),
+            Self::Rack { position, .. } => position,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -42,22 +94,28 @@ impl Editor {
         chain: Chain<'_>,
         params: &[Parameter],
         commands: &mut Vec<Command>,
-        live: Option<(&[f32], f64, &[f32])>,
+        target: Target<'_>,
     ) {
         let stamp = chain.session.stamp();
-        if !self
-            .program
-            .as_ref()
-            .is_some_and(|(at, id, _)| *at == stamp && *id == card.id)
-        {
-            let program = chain
-                .session
-                .sampler_editor_program(chain.track)
-                .map(|(program, _)| program)
-                .map_err(|error| error.to_string());
-            self.program = Some((stamp, card.id, program));
-        }
-        let original = match &self.program.as_ref().expect("current Sampler program").2 {
+        let program = match target {
+            Target::Track { .. } => {
+                if !self
+                    .program
+                    .as_ref()
+                    .is_some_and(|(at, id, _)| *at == stamp && *id == card.id)
+                {
+                    let program = chain
+                        .session
+                        .sampler_editor_program(chain.track)
+                        .map(|(program, _)| program)
+                        .map_err(|error| error.to_string());
+                    self.program = Some((stamp, card.id, program));
+                }
+                &self.program.as_ref().expect("current Sampler program").2
+            }
+            Target::Rack { sample, .. } => &sample.program,
+        };
+        let original = match program {
             Ok(program) => program,
             Err(error) => {
                 ui.label(error);
@@ -87,15 +145,29 @@ impl Editor {
 
             match tab {
                 Tab::Sample => {
-                    sample_selector(ui, card, chain.tracks, commands);
                     let reference = card.value["sampler"]["sample"].as_str().unwrap_or_default();
-                    if !reference.is_empty() {
-                        match self.source.get(
-                            ui.ctx(),
-                            chain.session.document(),
-                            stamp.generation,
-                            reference,
-                        ) {
+                    let input = match target {
+                        Target::Track { .. } => {
+                            sample_selector(ui, card, chain.tracks, commands);
+                            (!reference.is_empty())
+                                .then_some(Input::Project(chain.session.document(), reference))
+                        }
+                        Target::Rack {
+                            sample,
+                            destination,
+                            ..
+                        } => {
+                            ui.label(if sample.embedded.is_some() {
+                                "Sample · Embedded sample"
+                            } else {
+                                "No sample"
+                            });
+                            project_clip_selector(ui, chain, destination);
+                            sample.embedded.as_ref().map(Input::Embedded)
+                        }
+                    };
+                    if let Some(input) = input {
+                        match self.source.get(ui.ctx(), stamp.generation, input) {
                             Some(Ok(sample)) => {
                                 ui.push_id(reference, |ui| {
                                     sample_page(
@@ -105,7 +177,7 @@ impl Editor {
                                         &mut program,
                                         controls,
                                         commands,
-                                        live.and_then(|(scope, ..)| scope.get(1).copied()),
+                                        target,
                                     )
                                 });
                             }
@@ -146,7 +218,7 @@ impl Editor {
                         stamp,
                         params,
                         commands,
-                        live.map_or(&[][..], |(scope, ..)| scope),
+                        target.live().map_or(&[][..], |(scope, ..)| scope),
                     );
                     controls.sliders(
                         ui,
@@ -169,7 +241,7 @@ impl Editor {
                         stamp,
                         params,
                         commands,
-                        live.map(|(_, rate, audio)| (rate, audio)),
+                        target.live().map(|(_, rate, audio)| (rate, audio)),
                     );
                     controls.choice(ui, commands, "Filter type", 14, &["Off", "LP", "HP", "BP"]);
                     ui.horizontal_wrapped(|ui| {
@@ -264,14 +336,14 @@ impl Editor {
                 );
             });
         });
-        crate::browser::ClipSample::drop_on(
-            ui,
-            panel.response.rect,
-            ndms_session::PreparedSampleTarget::Instrument {
+        let destination = match target {
+            Target::Track { .. } => ndms_session::PreparedSampleTarget::Instrument {
                 track: chain.track,
                 kind: ndms_session::SampleInstrumentKind::Sampler,
             },
-        );
+            Target::Rack { destination, .. } => destination.clone(),
+        };
+        crate::browser::ClipSample::drop_on(ui, panel.response.rect, destination);
         if program != *original {
             commands.push(Command::SetSamplerProgram {
                 device: card.id,
@@ -279,6 +351,74 @@ impl Editor {
             });
         }
     }
+}
+
+fn project_clip_selector(
+    ui: &mut Ui,
+    chain: Chain<'_>,
+    destination: &ndms_session::PreparedSampleTarget,
+) {
+    use crate::browser::{ClipSample, ClipSampleDrop};
+    use ndms_session::ClipKind;
+
+    let session = chain.session;
+    let document = session.document();
+    let mut clips = chain
+        .tracks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, node)| Some((session.track_id(index)?, node)))
+        .flat_map(|(track, node)| {
+            let arrangement = super::array(&node["audioClips"])
+                .iter()
+                .enumerate()
+                .filter_map(move |(index, row)| {
+                    Some((session.clip_id(track, ClipKind::Audio, index)?, row))
+                });
+            let slots = super::array(&node["sessionSlots"])
+                .iter()
+                .filter_map(move |row| {
+                    let scene = usize::try_from(row["scene"].as_u64().unwrap_or(0)).ok()?;
+                    Some((session.session_clip_id(track, scene)?, &row["audio"]))
+                });
+            arrangement.chain(slots)
+        })
+        .filter_map(|(clip, row)| {
+            let reference = row["sample"].as_str().filter(|sample| !sample.is_empty())?;
+            let path = Path::new(reference);
+            if document.prepared_audio(path).is_none()
+                && (path.is_absolute() || document.root().as_os_str().is_empty())
+            {
+                return None;
+            }
+            let name = row["name"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .or_else(|| path.file_name().and_then(|name| name.to_str()))
+                .unwrap_or("Audio clip");
+            Some((clip, name))
+        })
+        .peekable();
+    ui.add_enabled_ui(clips.peek().is_some(), |ui| {
+        ComboBox::from_id_salt("rack-sampler-source")
+            .selected_text("Choose project clip")
+            .width(ui.available_width().min(185.0))
+            .height(220.0)
+            .show_ui(ui, |ui| {
+                for (clip, name) in clips {
+                    if ui.selectable_label(false, name).clicked() {
+                        ClipSampleDrop {
+                            source: ClipSample {
+                                stamp: session.stamp(),
+                                clip,
+                            },
+                            target: destination.clone(),
+                        }
+                        .enqueue(ui.ctx());
+                    }
+                }
+            });
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -415,7 +555,7 @@ fn sample_page(
     program: &mut SamplerProgram,
     controls: Controls<'_>,
     commands: &mut Vec<Command>,
-    playhead: Option<f32>,
+    target: Target<'_>,
 ) {
     let tempo = chain.session.document().manifest()["transport"]["bpm"]
         .as_f64()
@@ -440,7 +580,7 @@ fn sample_page(
             sliced: program.sliced,
             cuts: if program.sliced { program.cuts() } else { &[] },
             warps: if warped { program.warp_markers() } else { &[] },
-            playhead,
+            playhead: target.position(),
         },
     ) {
         match change {
@@ -529,7 +669,9 @@ fn sample_page(
         }
         3 => {
             slice_editor(ui, sample, program, next, tempo);
-            slice_export(ui, chain, commands, sample, program, next);
+            if matches!(target, Target::Track { .. }) {
+                slice_export(ui, chain, commands, sample, program, next);
+            }
         }
         _ => warp_editor(ui, program, n, sample.rate(), tempo),
     }

@@ -100,3 +100,95 @@ pub(crate) fn name(id: u16) -> String {
     }
     .into()
 }
+
+/// A standalone request for the currently approved MIDI input.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum MidiControllerAction {
+    ClearActivity,
+    SetLearn(bool),
+    ClearMappings,
+    SetDeviceEnabled { uid: String, enabled: bool },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ControlOffer {
+    pub uid: String,
+    pub remove: bool,
+}
+
+impl MidiControllerAction {
+    pub(crate) fn permitted(
+        &self,
+        offer: &ControlOffer,
+        access: Option<crate::ToolAccess>,
+    ) -> bool {
+        use crate::ToolAccess;
+
+        match self {
+            Self::ClearMappings => offer.remove && access == Some(ToolAccess::Destroy),
+            Self::SetDeviceEnabled { uid, .. } if uid != &offer.uid => false,
+            _ => matches!(access, Some(ToolAccess::Change | ToolAccess::Destroy)),
+        }
+    }
+}
+
+#[cfg(feature = "worker")]
+pub(crate) const CHANGE_OPERATIONS: &[(&str, &[&str])] = &[
+    ("clear_midi_activity", &[]),
+    ("set_midi_learn", &["armed"]),
+    ("set_midi_device_enabled", &["uid", "enabled"]),
+];
+
+#[cfg(feature = "worker")]
+pub(crate) const DESTROY_OPERATION: (&str, &[&str]) = ("clear_midi_mappings", &[]);
+
+#[cfg(feature = "worker")]
+pub(crate) fn is_control(name: &str) -> bool {
+    CHANGE_OPERATIONS
+        .iter()
+        .any(|(operation, _)| *operation == name)
+        || name == DESTROY_OPERATION.0
+}
+
+#[cfg(feature = "worker")]
+pub(crate) fn parse_control(name: &str, arguments: &str) -> Option<MidiControllerAction> {
+    use MidiControllerAction::*;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Learn {
+        armed: bool,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Device {
+        uid: String,
+        enabled: bool,
+    }
+
+    match name {
+        "clear_midi_activity" | "clear_midi_mappings" => {
+            let fields: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(arguments).ok()?;
+            fields
+                .is_empty()
+                .then_some(if name == "clear_midi_activity" {
+                    ClearActivity
+                } else {
+                    ClearMappings
+                })
+        }
+        "set_midi_learn" => {
+            let Learn { armed } = serde_json::from_str(arguments).ok()?;
+            Some(SetLearn(armed))
+        }
+        "set_midi_device_enabled" => {
+            let Device { uid, enabled } = serde_json::from_str(arguments).ok()?;
+            Some(SetDeviceEnabled { uid, enabled })
+        }
+        _ => None,
+    }
+}

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
+use super::high_resolution::Address;
 use super::{Declaration, Encoder, MAX_CONTROLS, MAX_FILES, Mode, Profile, ProfileKey, Role};
 use crate::midi_monitor::mapping::{Control, Kind, Signal};
 
@@ -53,7 +54,7 @@ impl Overrides {
         if saved.definition != key.definition {
             return Err("Saved assignments no longer match this profile.");
         }
-        let controls = remap(&profile.controls, &saved.changes)?;
+        let controls = remap(&profile.controls, &profile.extended, &saved.changes)?;
         profile.original_controls = Some(std::mem::replace(&mut profile.controls, controls));
         Ok(())
     }
@@ -61,6 +62,7 @@ impl Overrides {
 
 fn remap(
     originals: &BTreeMap<Control, Declaration>,
+    extended: &BTreeMap<Address, Declaration>,
     changes: &[Assignment],
 ) -> Result<BTreeMap<Control, Declaration>, &'static str> {
     let mut controls = originals.clone();
@@ -76,6 +78,9 @@ fn remap(
     for change in changes {
         if let Some(control) = change.control {
             let declaration = originals[&change.original];
+            if extended.keys().any(|&used| used.conflicts(control.into())) {
+                return Err("Saved assignments overlap a high-resolution MIDI control.");
+            }
             if !can_assign(control, declaration) || controls.insert(control, declaration).is_some()
             {
                 return Err("Saved assignments contain an invalid or duplicate MIDI address.");
@@ -116,6 +121,7 @@ pub(in crate::midi_monitor) struct Editor {
     id: String,
     key: ProfileKey,
     rows: Vec<(Control, Declaration)>,
+    reserved: Vec<Address>,
     assigned: Vec<Option<Control>>,
     selected: usize,
     learn_since: Option<u64>,
@@ -151,6 +157,7 @@ impl Editor {
             id: profile.id.clone(),
             key,
             rows,
+            reserved: profile.extended.keys().copied().collect(),
             assigned,
             selected: 0,
             learn_since: None,
@@ -166,6 +173,14 @@ impl Editor {
             self.error = Some(
                 "This assignment requires a valid CC or note. Relative encoders require a CC.",
             );
+            return;
+        }
+        if self
+            .reserved
+            .iter()
+            .any(|&used| used.conflicts(control.into()))
+        {
+            self.error = Some("This MIDI address belongs to a high-resolution control.");
             return;
         }
         if let Some(other) = self
@@ -324,6 +339,83 @@ mod tests {
     use super::*;
     use crate::midi_monitor::profiles::Catalog;
     use serde_json::json;
+
+    #[test]
+    fn f1055_profile_learning_remap_respects_high_resolution_addresses() {
+        let config = json!({
+            "format": 1, "id": "synthetic.hires", "name": "Synthetic high resolution",
+            "match": {"portNames": ["^Synthetic Mixer$"]},
+            "controls": [
+                {"message": "cc14", "role": "fader", "index": 1, "channel": 1, "number": 7},
+                {"message": "cc", "role": "fader", "index": 2, "channel": 1, "number": 74}
+            ]
+        });
+        let id = "synthetic.hires";
+        let original = Control {
+            kind: Kind::Cc,
+            channel: 0,
+            number: 74,
+        };
+        let fine_cc = Control {
+            number: 39,
+            ..original
+        };
+        let other_channel = Control {
+            channel: 1,
+            ..fine_cc
+        };
+        let mut catalog = Catalog {
+            profiles: vec![],
+            warnings: vec![],
+        };
+        catalog.add(
+            config.to_string().as_bytes(),
+            "test.json",
+            true,
+            "managed:synthetic".into(),
+            false,
+        );
+        let profile = catalog.explicit(id).unwrap();
+        let mut overrides = Overrides::default();
+        let mut editor = Editor::new(profile, &overrides).unwrap();
+        editor.assign(fine_cc);
+        assert!(editor.error.is_some());
+        editor.save(&mut overrides).unwrap();
+        assert!(overrides.0.is_empty());
+
+        let key = profile.assignment_key.as_ref().unwrap();
+        overrides.0.insert(
+            key.location.clone(),
+            SavedAssignments {
+                definition: key.definition.clone(),
+                changes: vec![Assignment {
+                    original,
+                    control: Some(fine_cc),
+                }],
+            },
+        );
+        catalog.apply_assignments(&overrides);
+        assert!(
+            catalog
+                .warnings
+                .iter()
+                .any(|message| message.contains("overlap a high-resolution MIDI control"))
+        );
+        let profile = catalog.explicit(id).unwrap();
+        assert!(profile.controls.contains_key(&original));
+        assert!(!profile.controls.contains_key(&fine_cc));
+
+        editor.assign(other_channel);
+        editor.save(&mut overrides).unwrap();
+        catalog.apply_assignments(&overrides);
+        let profile = catalog.explicit(id).unwrap();
+        assert!(profile.controls.contains_key(&other_channel));
+        assert!(!profile.controls.contains_key(&original));
+        assert!(profile.extended.contains_key(&Address::Cc14 {
+            channel: 0,
+            number: 7
+        }));
+    }
 
     #[test]
     fn f1055_user_profile_edits_use_the_definition_and_origin() {

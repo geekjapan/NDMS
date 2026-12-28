@@ -11,10 +11,37 @@ use std::{
 use eframe::egui::Context;
 use ndms_media::{Audio, WavReader};
 use ndms_project::ProjectDocument;
+use ndms_racks::EmbeddedSample;
 
 const MAX_FRAMES: usize = 16_000_000;
 const BLOCK: usize = 64;
-type Key = (u64, String);
+type Key = (u64, SourceId);
+
+enum SourceId {
+    Project(String),
+    Embedded(Arc<EmbeddedSample>),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Input<'a> {
+    Project(&'a ProjectDocument, &'a str),
+    Embedded(&'a Arc<EmbeddedSample>),
+}
+
+impl SourceId {
+    fn matches(&self, input: Input<'_>) -> bool {
+        match (self, input) {
+            (Self::Project(old), Input::Project(_, next)) => old == next,
+            (Self::Embedded(old), Input::Embedded(next)) => {
+                Arc::ptr_eq(old, next)
+                    || (old.channels == next.channels
+                        && old.sample_rate == next.sample_rate
+                        && old.samples == next.samples)
+            }
+            _ => false,
+        }
+    }
+}
 type ResultSample = Result<Sample, String>;
 
 #[derive(Default)]
@@ -27,11 +54,10 @@ impl Source {
     pub(super) fn get(
         &mut self,
         ctx: &Context,
-        document: &ProjectDocument,
         generation: u64,
-        reference: &str,
+        input: Input<'_>,
     ) -> Option<Result<&Sample, &str>> {
-        if let Some((key, receiver)) = &self.pending {
+        if let Some((_, receiver)) = &self.pending {
             let result = match receiver.try_recv() {
                 Ok(result) => Some(result),
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -40,15 +66,20 @@ impl Source {
                 Err(mpsc::TryRecvError::Empty) => None,
             };
             if let Some(result) = result {
-                self.current = Some((key.clone(), result));
-                self.pending = None;
+                let (key, _) = self.pending.take().expect("completed waveform worker");
+                self.current = Some((key, result));
             }
         }
         if self
             .current
             .as_ref()
-            .is_some_and(|((project, source), _)| *project == generation && source == reference)
+            .is_some_and(|((project, source), _)| *project == generation && source.matches(input))
         {
+            if let (Some(((_, SourceId::Embedded(old)), _)), Input::Embedded(next)) =
+                (&mut self.current, input)
+            {
+                *old = Arc::clone(next);
+            }
             return self
                 .current
                 .as_ref()
@@ -57,17 +88,29 @@ impl Source {
         self.current = None;
         if self.pending.is_none() {
             let (sender, receiver) = mpsc::channel();
-            let key = (generation, reference.to_owned());
-            let document = document.clone();
-            let reference = key.1.clone();
             let ctx = ctx.clone();
-            let worker = std::thread::Builder::new()
-                .name("sampler-waveform".into())
-                .spawn(move || {
-                    let result = Sample::read(&document, &reference);
-                    let _ = sender.send(result);
-                    ctx.request_repaint();
-                });
+            let worker = std::thread::Builder::new().name("sampler-waveform".into());
+            let (key, worker) = match input {
+                Input::Project(document, reference) => {
+                    let document = document.clone();
+                    let reference = reference.to_owned();
+                    let key = (generation, SourceId::Project(reference.clone()));
+                    let worker = worker.spawn(move || {
+                        let _ = sender.send(Sample::read(&document, &reference));
+                        ctx.request_repaint();
+                    });
+                    (key, worker)
+                }
+                Input::Embedded(sample) => {
+                    let sample = Arc::clone(sample);
+                    let key = (generation, SourceId::Embedded(Arc::clone(&sample)));
+                    let worker = worker.spawn(move || {
+                        let _ = sender.send(Sample::read_embedded(&sample));
+                        ctx.request_repaint();
+                    });
+                    (key, worker)
+                }
+            };
             match worker {
                 Ok(_) => self.pending = Some((key, receiver)),
                 Err(error) => self.current = Some((key, Err(error.to_string()))),
@@ -116,6 +159,25 @@ impl Sample {
             })
         };
         Self::new(audio)
+    }
+
+    fn read_embedded(sample: &EmbeddedSample) -> Result<Self, String> {
+        let rate = sample.sample_rate.round();
+        if !(1.0..=f64::from(u32::MAX)).contains(&rate)
+            || !matches!(sample.channels, 1 | 2)
+            || !(1..=MAX_FRAMES as i64).contains(&sample.frames)
+        {
+            return Err("Invalid embedded sample format or length".into());
+        }
+        let frames = sample
+            .samples
+            .chunks_exact(sample.channels as usize)
+            .map(|frame| [frame[0], *frame.last().unwrap()])
+            .collect();
+        Self::new(Arc::new(Audio {
+            sample_rate: rate as u32,
+            frames,
+        }))
     }
 
     pub(super) fn new(audio: Arc<Audio>) -> Result<Self, String> {

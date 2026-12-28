@@ -11,7 +11,7 @@ use ndms_session::{
 };
 use serde_json::Value;
 
-use crate::devices_editor::{pristine_instrument, stage_values};
+use crate::devices_editor::{TrackDrop, pristine_instrument, stage_values};
 
 const REQUEST: &str = "browser-device-drop";
 
@@ -165,10 +165,8 @@ impl Target {
         if !alt
             && !browser.master_selected
             && let Some(track) = browser.selected_track
-            && track_node(browser.session, track).is_some_and(|node| {
-                node["type"] == 1
-                    && (node["frozenState"].is_null() || node["frozenState"] == "")
-                    && !matches!(node["instrument"]["kind"].as_i64(), Some(3 | 4))
+            && unfrozen_track_node(browser.session, track).is_some_and(|node| {
+                node["type"] == 1 && !matches!(node["instrument"]["kind"].as_i64(), Some(3 | 4))
             })
         {
             Self::Track {
@@ -187,14 +185,10 @@ impl Target {
     fn accepts(self, session: &ProjectSession, source: &Source) -> bool {
         let stage = source.stage();
         match self {
-            Self::Track { track, .. } => track_node(session, track).is_some_and(|node| {
-                (stage == DeviceKind::Audio || node["type"] == 1)
-                    && (node["frozenState"].is_null() || node["frozenState"] == "")
-            }),
+            Self::Track { track, .. } => unfrozen_track_node(session, track)
+                .is_some_and(|node| stage == DeviceKind::Audio || node["type"] == 1),
             Self::Rack { track, rack } => {
-                track_node(session, track)
-                    .is_some_and(|node| node["frozenState"].is_null() || node["frozenState"] == "")
-                    && rack.accepts(source)
+                unfrozen_track_node(session, track).is_some() && rack.accepts(source)
             }
             Self::Master => {
                 stage == DeviceKind::Audio && source.builtin().is_some_and(|kind| kind != 28)
@@ -207,6 +201,11 @@ impl Target {
 fn track_node(session: &ProjectSession, track: TrackId) -> Option<&Value> {
     let index = session.track_index(track)?;
     session.document().manifest()["tracks"].get(index)
+}
+
+pub(crate) fn unfrozen_track_node(session: &ProjectSession, track: TrackId) -> Option<&Value> {
+    track_node(session, track)
+        .filter(|node| node["frozenState"].is_null() || node["frozenState"] == "")
 }
 
 fn hosted(node: &Value) -> bool {
@@ -661,6 +660,10 @@ pub(crate) fn timeline_drop(
     beat: f64,
     place_after: bool,
 ) -> bool {
+    if TrackDrop::drop_on(ui, rect, session, track) {
+        highlight(ui, rect, None);
+        return true;
+    }
     let Some(drag) = hovered(ui, rect, session.stamp()) else {
         return false;
     };

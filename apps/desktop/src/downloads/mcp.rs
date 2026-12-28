@@ -15,7 +15,7 @@ use ndms_mcp::{
 };
 use ndms_session::Stamp;
 
-use super::{Downloads, checkbox, show_package};
+use super::{Downloads, checkbox, included_skill, show_package};
 
 #[derive(Default)]
 pub(super) struct Sharing {
@@ -160,7 +160,10 @@ impl Downloads {
                         installed_version: prior.map(|prior| prior.version.clone()),
                         available: local
                             && package.unavailable_reason().is_none()
-                            && prior.is_none_or(|prior| catalog.can_update(package, prior)),
+                            && prior.map_or_else(
+                                || !included_skill(package),
+                                |prior| catalog.can_update(package, prior),
+                            ),
                     });
                 }
             }
@@ -292,6 +295,7 @@ impl Downloads {
                             .iter()
                             .find(|package| package.key == key)?;
                         if package.unavailable_reason().is_some()
+                            || (installed.is_none() && included_skill(package))
                             || installed.as_ref().is_some_and(|prior| {
                                 (!update && kind == Kind::Skill)
                                     || !catalog.can_update(package, prior)

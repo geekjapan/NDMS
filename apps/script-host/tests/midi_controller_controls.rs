@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+#![cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )
+))]
+
+use std::{path::Path, sync::Arc};
+
+use ndms_project::ProjectDocument;
+use ndms_scripts::{Cancellation, Fingerprint, MidiControllerAction, ScriptHost, ScriptRun};
+use ndms_session::{Command, ProjectSession};
+use serde_json::json;
+
+const UID: &str = "controller-0123456789abcdef";
+
+fn prepare(host: &ScriptHost, session: &ProjectSession, source: &str) -> ScriptRun {
+    host.approve(Fingerprint::of(source).unwrap());
+    host.prepare(session, source, json!({})).unwrap()
+}
+
+#[test]
+fn isolated_controller_operations_are_typed_standalone_requests() {
+    use MidiControllerAction::*;
+
+    let host = ScriptHost::new(Path::new(env!("CARGO_BIN_EXE_ndms-script-host"))).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let stamp = session.stamp();
+    let lease = Arc::new(());
+    let source = r#"
+        tool({can:"read", run(){
+            let described;
+            try { described = nota.describe("set_midi_learn"); } catch {}
+            return {
+                change: nota.list().filter(t => ["clear_midi_activity","set_midi_learn",
+                    "clear_midi_mappings","set_midi_device_enabled","controller_inject"].includes(t.name)),
+                described,
+                has: typeof nota.set_midi_learn === "function"
+            };
+        }});
+    "#;
+    let cancel = Cancellation::default();
+    let staged = host
+        .execute(prepare(&host, &session, source), &cancel)
+        .unwrap();
+    assert_eq!(
+        host.commit(&mut session, staged, &cancel).unwrap().result,
+        json!({"change": [], "has": false})
+    );
+
+    for (operation, args, action, capability, safety, fields) in [
+        (
+            "clear_midi_activity",
+            "",
+            ClearActivity,
+            "change",
+            "change",
+            json!([]),
+        ),
+        (
+            "set_midi_learn",
+            "{armed:true}",
+            SetLearn(true),
+            "change",
+            "change",
+            json!(["armed"]),
+        ),
+        (
+            "set_midi_learn",
+            "{armed:false}",
+            SetLearn(false),
+            "change",
+            "change",
+            json!(["armed"]),
+        ),
+        (
+            "clear_midi_mappings",
+            "",
+            ClearMappings,
+            "destroy",
+            "destroy",
+            json!([]),
+        ),
+        (
+            "set_midi_device_enabled",
+            "{uid:'controller-0123456789abcdef',enabled:false}",
+            SetDeviceEnabled {
+                uid: UID.into(),
+                enabled: false,
+            },
+            "change",
+            "change",
+            json!(["enabled", "uid"]),
+        ),
+    ] {
+        let source = format!(
+            r#"
+            tool({{can:{capability:?}, run(){{
+                const safety = nota.list().find(t => t.name === {operation:?})?.safety;
+                const fields = Object.keys(nota.describe({operation:?}).properties).sort();
+                return {{safety, fields, value: nota.{operation}({args}),
+                    reads: typeof nota.list_midi_devices, simulate: typeof nota.controller_inject}};
+            }}}});
+        "#
+        );
+        let run = || {
+            prepare(&host, &session, &source)
+                .with_midi_controller_controls(stamp, UID.into(), true, Arc::downgrade(&lease))
+                .unwrap()
+        };
+        let first = host.execute(run(), &cancel).unwrap();
+        let second = host.execute(run(), &cancel).unwrap();
+        assert_eq!(first.midi_controller_action(), Some(&action));
+        assert!(host.commit(&mut session, first, &cancel).is_err());
+        let mut applied = Vec::new();
+        let result = host
+            .commit_midi_controller_action(&mut session, second, &cancel, &mut |_, action| {
+                applied.push(action.clone());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(applied, [action]);
+        assert_eq!(
+            result.result,
+            json!({
+                "safety": safety, "fields": fields, "value": null,
+                "reads": "undefined", "simulate": "undefined"
+            })
+        );
+        assert_eq!(session.stamp(), stamp);
+        assert!(!session.can_undo());
+    }
+}
+
+#[test]
+fn isolated_controller_operations_reject_other_scopes_and_stale_grants() {
+    let host = ScriptHost::new(Path::new(env!("CARGO_BIN_EXE_ndms-script-host"))).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let stamp = session.stamp();
+    let lease = Arc::new(());
+    let cancel = Cancellation::default();
+    for (source, remove) in [
+        (
+            r#"tool({can:"read",run(){try { nota.set_midi_learn({armed:true}); } catch {} }});"#,
+            true,
+        ),
+        (r#"nota.clear_midi_activity();"#, true),
+        (
+            r#"tool({can:"change",run(){nota.set_midi_learn([true]);}});"#,
+            true,
+        ),
+        (
+            r#"tool({can:"change",run(){nota.set_midi_device_enabled(["controller-0123456789abcdef",false]);}});"#,
+            true,
+        ),
+        (
+            r#"tool({can:"change",run(){nota.set_midi_learn({toJSON(){return [true]}});}});"#,
+            true,
+        ),
+        (
+            r#"tool({can:"change",run(){nota.set_midi_learn(Object.assign([], {toJSON(){return {armed:true}}}));}});"#,
+            true,
+        ),
+        (
+            r#"tool({can:"change",run(){nota.set_midi_learn({armed:"true"});}});"#,
+            true,
+        ),
+        (
+            r#"tool({can:"change",run(){nota.clear_midi_activity({extra:true});}});"#,
+            true,
+        ),
+        (
+            r#"tool({can:"change",run(){nota.set_midi_device_enabled({uid:"test:fixture",enabled:true});}});"#,
+            true,
+        ),
+        (
+            r#"tool({can:"change",run(){nota.clear_midi_mappings();}});"#,
+            true,
+        ),
+        (
+            r#"tool({can:"destroy",run(){nota.clear_midi_mappings();}});"#,
+            false,
+        ),
+        (
+            r#"tool({can:"change",run(){nota.clear_midi_activity(); nota.set_midi_learn({armed:true});}});"#,
+            true,
+        ),
+        (
+            r#"tool({can:"change",run(){nota.clear_midi_activity(); nota.set_tempo({bpm:121});}});"#,
+            true,
+        ),
+    ] {
+        let run = prepare(&host, &session, source)
+            .with_midi_controller_controls(stamp, UID.into(), remove, Arc::downgrade(&lease))
+            .unwrap();
+        assert!(host.execute(run, &cancel).is_err(), "{source}");
+    }
+
+    let source = r#"tool({can:"change",run(){return nota.clear_midi_activity();}});"#;
+    let stage = |lease| {
+        let run = prepare(&host, &session, source)
+            .with_midi_controller_controls(stamp, UID.into(), false, lease)
+            .unwrap();
+        host.execute(run, &cancel).unwrap()
+    };
+    let revoked = Arc::new(());
+    let old_permission = stage(Arc::downgrade(&revoked));
+    let old_project = stage(Arc::downgrade(&lease));
+    drop(revoked);
+    let no_effect =
+        &mut |_: &ProjectSession, _: &MidiControllerAction| panic!("stale effect applied");
+    assert!(
+        host.commit_midi_controller_action(&mut session, old_permission, &cancel, no_effect)
+            .is_err()
+    );
+    session
+        .apply(stamp, &[Command::SetTempo { bpm: 121.0 }])
+        .unwrap();
+    assert!(
+        host.commit_midi_controller_action(&mut session, old_project, &cancel, no_effect)
+            .is_err()
+    );
+}

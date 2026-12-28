@@ -11,6 +11,8 @@ use crate::{Arrangement, ProjectView, script_track_id};
 pub enum PlaybackAction {
     Transport(TransportCommand),
     Session(SessionAction),
+    PreviewFile { sample_id: u64 },
+    StopPreview,
 }
 
 impl PlaybackAction {
@@ -32,6 +34,13 @@ impl PlaybackAction {
             valid.then_some(()).ok_or("invalid Session playback track")
         };
         match self {
+            Self::PreviewFile { sample_id } => project
+                .sample_import
+                .as_ref()
+                .filter(|sample| sample.sample_id() == sample_id)
+                .map(|_| ())
+                .ok_or("sample audition requires the approved sample"),
+            Self::StopPreview => Ok(()),
             Self::Transport(TransportCommand::Seek { beat }) if !(0.0..=1e8).contains(&beat) => {
                 Err("invalid seek position")
             }

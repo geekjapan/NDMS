@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use std::collections::BTreeMap;
+use std::sync::Weak;
 
 use eframe::egui::{self, Context, Ui};
 use ndms_session::{
@@ -13,6 +14,12 @@ use super::mapping::Edits;
 
 const AVAILABLE: &str = "rack-midi-learn-armed";
 const PICK: &str = "rack-midi-learn-pick";
+
+#[derive(Clone)]
+pub(super) enum Mode {
+    Shared,
+    Script(Weak<()>),
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Target {
@@ -157,28 +164,36 @@ pub(super) fn apply(
     matched
 }
 
-pub(super) fn prepare(ctx: &Context, armed: bool) {
-    ctx.data_mut(|data| data.insert_temp(egui::Id::new(AVAILABLE), armed));
+pub(super) fn prepare(ctx: &Context, mode: Option<Mode>) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new(AVAILABLE), mode));
 }
 
 pub(crate) fn select(ui: &mut Ui, label: &str, stamp: Stamp, target: Target) -> bool {
-    if !ui.data(|data| data.get_temp(egui::Id::new(AVAILABLE)).unwrap_or(false)) {
+    let Some(mode) = ui
+        .data(|data| data.get_temp::<Option<Mode>>(egui::Id::new(AVAILABLE)))
+        .flatten()
+    else {
         return false;
-    }
+    };
     if ui
         .add(egui::Button::new(format!("Learn {label}")).fill(crate::theme::AMBER_WELL))
         .clicked()
     {
-        ui.data_mut(|data| data.insert_temp(egui::Id::new(PICK), Pick { stamp, target }));
+        ui.data_mut(|data| data.insert_temp(egui::Id::new(PICK), (Pick { stamp, target }, mode)));
     }
     true
 }
 
-pub(super) fn take_pick(ctx: &Context) -> Option<Pick> {
+pub(super) fn take_pick(ctx: &Context) -> Option<(Pick, Mode)> {
     ctx.data_mut(|data| {
         let id = egui::Id::new(PICK);
         let picked = data.get_temp(id);
-        data.remove::<Pick>(id);
+        data.remove::<(Pick, Mode)>(id);
         picked
     })
+}
+
+#[cfg(test)]
+pub(super) fn queue_pick_for_test(ctx: &Context, stamp: Stamp, target: Target, mode: Mode) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new(PICK), (Pick { stamp, target }, mode)));
 }

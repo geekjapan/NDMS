@@ -20,7 +20,7 @@ class InventoryTest(unittest.TestCase):
         self.source.mkdir(parents=True)
         (self.source / "sample_info").mkdir()
         for file in ("prelude.js", "wire.rs", "worker.rs", "playback.rs", "theme.rs", "live.rs", "source_reads.rs", "factory_kits.rs", "mosaic.rs",
-                     "plugin_edits.rs", "factory_presets.rs", "project_history.rs", "tool_draft.rs",
+                     "controller.rs", "plugin_edits.rs", "factory_presets.rs", "project_history.rs", "tool_draft.rs",
                      "sample_info/library.rs", "sample_info/import.rs"):
             shutil.copyfile(ROOT / "crates/scripts/src" / file, self.source / file)
 
@@ -33,10 +33,15 @@ class InventoryTest(unittest.TestCase):
             self.assertEqual(inventory[name]["kind"], "read")
             self.assertIn("requires", inventory[name])
             self.assertNotIn(name, advertised)
-        for name in ("play", "stop", "seek", "undo", "redo", "launch_scene", "launch_slot", "stop_scene",
+        for name in ("play", "stop", "seek", "preview_file", "stop_preview", "undo", "redo", "launch_scene", "launch_slot", "stop_scene",
                      "stop_slot", "stop_all_session", "release_slot", "back_to_arrangement"):
             self.assertEqual(inventory[name]["kind"], "change")
             self.assertIn("owner confirmation", inventory[name]["requires"])
+        for name in ("clear_midi_activity", "set_midi_learn", "set_midi_device_enabled", "clear_midi_mappings"):
+            removal = name == "clear_midi_mappings"
+            self.assertEqual(inventory[name]["kind"], "destroy" if removal else "change")
+            self.assertIn("owner confirmation", inventory[name]["requires"])
+            self.assertIn("separate removal permission" if removal else "controller permission", inventory[name]["requires"])
         for name in ("set_external_midi", "rebind_midi_output_role"):
             self.assertEqual(inventory[name]["kind"], "change")
             self.assertIn("owner-selected MIDI output", inventory[name]["requires"])
@@ -95,7 +100,7 @@ class InventoryTest(unittest.TestCase):
         for file, before, after in (
             ("prelude.js", "operation === name", "true"),
             ("prelude.js", "callUserTool(name, args", "reference(name, args"),
-            ("worker.rs", "reads, DESTROY_OPERATIONS, user_operations", "reads, DESTROY_OPERATIONS"),
+            ("worker.rs", "reads, destructive, user_operations", "reads, destructive"),
             ("worker.rs", 'commands.set(\n            "callUserTool",', 'commands.set(\n            "otherTool",'),
             ("prelude.js", "name === 'get_session_selection'", "true"),
             ("prelude.js", "nota.get_theme_catalogue =", "nota.get_theme ="),
@@ -120,6 +125,10 @@ class InventoryTest(unittest.TestCase):
             ("worker.rs", "samples_shared && state.borrow().project.sample_import.is_some()", "samples_shared"),
             ("worker.rs", '"get_theme" => theme_file_available', '"get_theme" => true'),
             ("worker.rs", "view.provides(name)", "true"),
+            ("worker.rs", ".filter(|_| can_midi_control)", ".filter(|_| true)"),
+            ("worker.rs", "can_midi_destroy.then_some", "can_midi_control.then_some"),
+            ("worker.rs", "(true, offer.remove)", "(true, true)"),
+            ("controller.rs", '"clear_midi_mappings"', '"other_operation"'),
             ("wire.rs", ".chain(crate::live::READ_OPERATIONS)", ""),
             ("worker.rs", "live_names.contains(&name.as_str())", "true"),
             ("live.rs", '"get_master_meter"', '"other_meter"'),

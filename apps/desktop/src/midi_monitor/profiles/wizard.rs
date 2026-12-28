@@ -5,9 +5,9 @@ use eframe::egui;
 use ndms_custom::ProgramDigest;
 use serde_json::{Value, json};
 
-use super::{
-    Catalog, Declaration, Encoder, MAX_FILES, Mode, ProfileFiles, Role, editor, parse, text,
-};
+use super::classifier::{Candidate, classify};
+use super::high_resolution::Address;
+use super::{Catalog, Encoder, MAX_FILES, Mode, ProfileFiles, Role, parse, text};
 use crate::midi_monitor::mapping::{Control, Kind, Port, Signal};
 
 #[derive(Clone, Copy)]
@@ -25,13 +25,14 @@ impl Step {
         )
     }
 
-    fn definition(self, control: Control, encoder: Encoder) -> Value {
+    fn definition(self, address: Address, encoder: Encoder) -> Value {
+        let (message, channel, number) = address.fields();
         json!({
             "role": self.key,
             "index": self.index + 1,
-            "message": if control.kind == Kind::Cc { "cc" } else { "note" },
-            "channel": control.channel + 1,
-            "number": control.number,
+            "message": message,
+            "channel": channel + 1,
+            "number": number,
             "encoder": match encoder {
                 Encoder::Absolute => "absolute",
                 Encoder::Twos => "relative-twos",
@@ -43,30 +44,36 @@ impl Step {
     }
 }
 
-#[derive(Default)]
-enum Candidate {
-    #[default]
-    Empty,
-    Single(Control),
-    Multiple,
-    Interrupted,
-}
+const GESTURE_IDLE_MS: i64 = 600;
+const MAX_GESTURE_EVENTS: usize = 1024;
 
 #[derive(Default)]
 struct Capture {
     since: u64,
-    candidate: Candidate,
-    requested: Option<(Control, Encoder)>,
+    last: Option<u64>,
+    signals: Vec<Signal>,
+    interrupted: bool,
+    requested: Option<(Address, Encoder)>,
+}
+
+impl Capture {
+    fn candidate(&self, port: &Port) -> Candidate {
+        if self.interrupted {
+            Candidate::Interrupted
+        } else {
+            classify(&self.signals, &port.name)
+        }
+    }
 }
 
 pub(in crate::midi_monitor) struct Wizard {
     pub port: Port,
     steps: Vec<Step>,
-    assigned: Vec<Option<(Control, Encoder)>>,
+    assigned: Vec<Option<(Address, Encoder)>>,
     index: usize,
     last_step: usize,
     capture: Option<Capture>,
-    encoder: Encoder,
+    encoder_override: Option<Encoder>,
     error: Option<&'static str>,
 }
 
@@ -91,7 +98,7 @@ impl Wizard {
             index: 0,
             last_step: 0,
             capture: None,
-            encoder: Encoder::Absolute,
+            encoder_override: None,
             error: None,
         }
     }
@@ -108,32 +115,63 @@ impl Wizard {
         else {
             return;
         };
-        if !signal.learnable() {
+        if !signal.learnable() || capture.interrupted {
             return;
         }
-        let control = signal.control;
-        capture.candidate = match capture.candidate {
-            Candidate::Empty => Candidate::Single(control),
-            Candidate::Interrupted => Candidate::Interrupted,
-            Candidate::Single(first) if first == control => Candidate::Single(control),
-            _ => Candidate::Multiple,
-        };
+        if let Some(last) = capture.last {
+            if timestamp < last {
+                return;
+            }
+            if capture.requested.is_none()
+                && ndms_io::midi_host_delta_frames(last, timestamp, 1000)
+                    .is_ok_and(|elapsed| elapsed >= GESTURE_IDLE_MS)
+            {
+                capture.signals.clear();
+            }
+        }
+        if capture.signals.len() == MAX_GESTURE_EVENTS {
+            self.interrupt_capture();
+            return;
+        }
+        capture.last = Some(timestamp);
+        capture.signals.push(signal);
     }
 
     pub fn interrupt_capture(&mut self) {
         if let Some(capture) = &mut self.capture {
-            capture.candidate = Candidate::Interrupted;
+            capture.interrupted = true;
             capture.requested = None;
         }
     }
 
+    fn encoder(&self, address: Address, suggestion: Option<Encoder>) -> Encoder {
+        if self.steps[self.index].continuous()
+            && matches!(address, Address::Plain(Control { kind: Kind::Cc, .. }))
+        {
+            self.encoder_override
+                .or(suggestion)
+                .unwrap_or(Encoder::Absolute)
+        } else {
+            Encoder::Absolute
+        }
+    }
+
     pub fn finish_capture(&mut self) {
-        if let Some(capture) = &mut self.capture
-            && let Some((requested, encoder)) = capture.requested.take()
-            && matches!(capture.candidate, Candidate::Single(control) if control == requested)
+        let Some(capture) = &mut self.capture else {
+            return;
+        };
+        let Some((requested, encoder)) = capture.requested.take() else {
+            return;
+        };
+        if let Candidate::Single(address, suggestion) = capture.candidate(&self.port)
+            && requested == address
+            && encoder == self.encoder(address, suggestion)
         {
             self.assigned[self.index] = Some((requested, encoder));
             self.go_to(self.index + 1);
+        } else {
+            // A late LSB can change an ordinary CC into a different, 14-bit control.
+            self.interrupt_capture();
         }
     }
 
@@ -144,20 +182,13 @@ impl Wizard {
         self.index = index;
         self.capture = None;
         self.error = None;
-        self.encoder = self
-            .assigned
-            .get(index)
-            .copied()
-            .flatten()
-            .map_or(Encoder::Absolute, |(_, encoder)| encoder);
+        self.encoder_override = None;
     }
 
-    fn available(&self, index: usize, control: Control) -> bool {
-        !self
-            .assigned
-            .iter()
-            .enumerate()
-            .any(|(i, assigned)| i != index && assigned.is_some_and(|(used, _)| used == control))
+    fn available(&self, index: usize, address: Address) -> bool {
+        !self.assigned.iter().enumerate().any(|(i, assigned)| {
+            i != index && assigned.is_some_and(|(used, _)| used.conflicts(address))
+        })
     }
 
     fn save(&self, catalog: &Catalog, files: &mut ProfileFiles) -> Result<(), &'static str> {
@@ -209,7 +240,7 @@ impl Wizard {
         verify_port: impl FnOnce(&Port) -> bool,
     ) -> Option<bool> {
         ui.label(format!("Set up {}", self.port.name));
-        ui.label("Learn one MIDI CC or note at a time.");
+        ui.label("Learn one MIDI control at a time.");
         let Some(&step) = self.steps.get(self.index) else {
             return self.show_review(ui, catalog, files, verify_port);
         };
@@ -222,34 +253,38 @@ impl Wizard {
         if let Some((control, _)) = self.assigned[self.index] {
             ui.label(format!("Assigned to {}", control.label()));
         }
-        let candidate = self
-            .capture
-            .as_ref()
-            .and_then(|capture| match capture.candidate {
-                Candidate::Empty => {
-                    ui.label(if step.continuous() {
-                        "Move one fader or knob. Turn an encoder in both directions."
-                    } else {
-                        "Press the button you want to assign."
-                    });
-                    None
-                }
-                Candidate::Single(control) => {
-                    ui.label(control.label());
-                    Some(control)
-                }
-                Candidate::Multiple => {
-                    ui.label("Received multiple MIDI addresses. Retry with a single CC or note.");
-                    None
-                }
-                Candidate::Interrupted => {
-                    ui.label("Some MIDI packets were dropped. Select Listen again to retry.");
-                    None
-                }
-            });
-        if matches!(step.role, Role::Knob(_))
-            && candidate.is_some_and(|control| control.kind == Kind::Cc)
+        let candidate =
+            self.capture
+                .as_ref()
+                .and_then(|capture| match capture.candidate(&self.port) {
+                    Candidate::Empty => {
+                        ui.label(if step.continuous() {
+                            "Move one fader or knob. Turn an encoder right, then left."
+                        } else {
+                            "Press the button you want to assign."
+                        });
+                        None
+                    }
+                    Candidate::Single(address, suggestion) => {
+                        ui.label(address.label());
+                        Some((address, suggestion))
+                    }
+                    Candidate::Multiple => {
+                        ui.label("Received multiple MIDI addresses. Retry with one control.");
+                        None
+                    }
+                    Candidate::Interrupted => {
+                        ui.label("MIDI capture was interrupted. Select Listen again to retry.");
+                        None
+                    }
+                });
+        if step.continuous()
+            && let Some((address @ Address::Plain(Control { kind: Kind::Cc, .. }), suggestion)) =
+                candidate
         {
+            if suggestion.is_none() && self.encoder_override.is_none() {
+                ui.label("Encoder type unclear. Turn right, then left, or choose a type.");
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.label("Encoder type");
                 let encoders = [
@@ -259,34 +294,41 @@ impl Wizard {
                     (Encoder::Offset, "Relative (binary offset)"),
                     (Encoder::OffsetDirection, "Relative (offset direction)"),
                 ];
+                let encoder = self.encoder(address, suggestion);
                 let label = encoders
                     .iter()
-                    .find(|(encoder, _)| *encoder == self.encoder)
+                    .find(|(value, _)| *value == encoder)
                     .unwrap()
                     .1;
                 egui::ComboBox::from_id_salt("setup-encoder")
                     .selected_text(label)
                     .show_ui(ui, |ui| {
-                        for (encoder, label) in encoders {
-                            ui.selectable_value(&mut self.encoder, encoder, label);
+                        for (value, label) in encoders {
+                            if ui.selectable_label(value == encoder, label).clicked() {
+                                self.encoder_override = Some(value);
+                            }
                         }
                     });
             });
         }
-        let declaration = Declaration {
-            role: step.role,
-            encoder: self.encoder,
-        };
-        let candidate = candidate.filter(|&control| {
-            let valid = editor::can_assign(control, declaration)
-                && (!step.continuous() || control.kind == Kind::Cc);
-            if !valid {
-                ui.label("This step requires a CC from a fader or knob.");
-            } else if !self.available(self.index, control) {
+        let candidate = candidate.and_then(|(address, suggestion)| {
+            if step.continuous()
+                && matches!(
+                    address,
+                    Address::Plain(Control {
+                        kind: Kind::Note,
+                        ..
+                    })
+                )
+            {
+                ui.label("Move a fader or knob for this step.");
+                None
+            } else if !self.available(self.index, address) {
                 ui.label("This MIDI address is already assigned to another function.");
-                return false;
+                None
+            } else {
+                Some((address, self.encoder(address, suggestion)))
             }
-            valid
         });
         ui.horizontal_wrapped(|ui| {
             let listen = if self.learning() {
@@ -295,7 +337,7 @@ impl Wizard {
                 "Listen for control"
             };
             if ui.button(listen).clicked() {
-                self.encoder = Encoder::Absolute;
+                self.encoder_override = None;
                 self.capture = Some(Capture {
                     since: ndms_io::midi_host_time(),
                     ..Capture::default()
@@ -306,7 +348,7 @@ impl Wizard {
             {
                 if let Some(capture) = &mut self.capture {
                     // The next input poll may still report another control or dropped packets.
-                    capture.requested = candidate.map(|control| (control, self.encoder));
+                    capture.requested = candidate;
                 }
             } else if ui.button("Skip step").clicked() {
                 self.assigned[self.index] = None;
@@ -376,5 +418,382 @@ impl Wizard {
             ui.button("Cancel setup").clicked().then_some(false)
         })
         .inner
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use eframe::egui::Context;
+    use ndms_io::{MidiEvent, MidiInputPoll, MidiPortInfo, midi_host_time};
+    use ndms_project::ProjectDocument;
+    use ndms_session::{Command, ProjectSession};
+
+    use super::*;
+    use crate::midi_monitor::{
+        controller::Controller,
+        mapping::{LearnTarget, Parameter},
+    };
+
+    #[derive(Default)]
+    struct TestStorage(BTreeMap<String, String>);
+
+    impl eframe::Storage for TestStorage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.to_owned(), value);
+        }
+        fn flush(&mut self) {}
+    }
+
+    fn event(at: u64, packet: [u8; 3]) -> MidiEvent {
+        let [status, number, value] = packet;
+        MidiEvent::new(at, &[u32::from_be_bytes([0x20, status, number, value])]).unwrap()
+    }
+
+    fn record(wizard: &mut Wizard, packets: &[[u8; 3]]) -> Candidate {
+        let capture = wizard.capture.get_or_insert(Capture {
+            since: 2,
+            ..Capture::default()
+        });
+        let mut at = capture.last.unwrap_or(capture.since);
+        for &packet in packets {
+            at += 1;
+            wizard.capture(Signal::decode(event(at, packet)).unwrap(), at);
+        }
+        wizard.capture.as_ref().unwrap().candidate(&wizard.port)
+    }
+
+    fn use_control(wizard: &mut Wizard, candidate: Candidate) {
+        let Candidate::Single(address, suggestion) = candidate else {
+            panic!("Expected one control, got {candidate:?}");
+        };
+        assert!(wizard.available(wizard.index, address));
+        let encoder = wizard.encoder(address, suggestion);
+        wizard.capture.as_mut().unwrap().requested = Some((address, encoder));
+        wizard.finish_capture();
+    }
+
+    #[test]
+    fn f1055_profile_learning_reopens_hires_controls_and_routes_them() {
+        let port = Port {
+            id: 407,
+            name: "Synthetic high-resolution controller".into(),
+        };
+        let mut wizard = Wizard::new(port.clone());
+        let stale = Signal::decode(event(1, [0xb2, 99, 2])).unwrap();
+        wizard.capture(stale, 1);
+        assert!(!wizard.learning());
+
+        let cc14 = record(&mut wizard, &[[0xb2, 39, 11], [0xb2, 7, 4]]);
+        assert_eq!(
+            cc14,
+            Candidate::Single(
+                Address::Cc14 {
+                    channel: 2,
+                    number: 7
+                },
+                Some(Encoder::Absolute)
+            )
+        );
+        use_control(&mut wizard, cc14);
+
+        let nrpn = record(
+            &mut wizard,
+            &[
+                [0xb2, 6, 64],
+                [0xb2, 99, 1],
+                [0xb2, 98, 5],
+                [0xb2, 99, 2],
+                [0xb2, 98, 44],
+                [0xb2, 6, 14],
+                [0xb2, 38, 127],
+            ],
+        );
+        assert_eq!(
+            nrpn,
+            Candidate::Single(
+                Address::Nrpn {
+                    channel: 2,
+                    parameter: 300
+                },
+                Some(Encoder::Absolute)
+            )
+        );
+        use_control(&mut wizard, nrpn);
+
+        wizard.go_to(9);
+        let relative = record(&mut wizard, &[[0xb3, 16, 1], [0xb3, 16, 65]]);
+        wizard.encoder_override = Some(Encoder::Twos);
+        use_control(&mut wizard, relative);
+
+        let suggested = record(&mut wizard, &[[0xb3, 17, 65], [0xb3, 17, 63]]);
+        use_control(&mut wizard, suggested);
+
+        wizard.go_to(20);
+        let pan_mode = record(&mut wizard, &[[0x94, 80, 127], [0x84, 80, 0]]);
+        use_control(&mut wizard, pan_mode);
+
+        let mut files = ProfileFiles::default();
+        wizard.save(&Catalog::default(), &mut files).unwrap();
+        let mut storage = TestStorage::default();
+        files.save_learned(&mut storage);
+        let catalog = Catalog::load(&ProfileFiles::load_learned(Some(&storage)));
+        let profile = catalog.matched_port(&port).unwrap();
+        assert!(
+            catalog
+                .matched_port(&Port {
+                    id: port.id + 1,
+                    ..port.clone()
+                })
+                .is_none()
+        );
+        assert!(
+            catalog
+                .matched_port(&Port {
+                    name: "Renamed controller".into(),
+                    ..port.clone()
+                })
+                .is_none()
+        );
+        assert_eq!(
+            profile.controls[&Control {
+                kind: Kind::Cc,
+                channel: 3,
+                number: 16
+            }]
+                .encoder,
+            Encoder::Twos
+        );
+
+        assert_eq!(
+            profile.controls[&Control {
+                kind: Kind::Cc,
+                channel: 3,
+                number: 17
+            }]
+                .encoder,
+            Encoder::Offset
+        );
+
+        let session = ProjectSession::new(
+            ProjectDocument::new().with_manifest(json!({
+                "formatVersion": 39, "tracks": [{"type": 0, "volume": 0.0}, {"type": 0, "volume": 0.0}]
+            })).unwrap()
+        );
+        let mut controller = Controller::default();
+        let first = session.track_id(0).unwrap();
+        let second = session.track_id(1).unwrap();
+        controller.preferences.source = Some(port.clone());
+        controller.queue_timed_for_test(&session, [], true);
+        controller.verify_profile_port(&[MidiPortInfo {
+            id: port.id,
+            name: port.name.clone(),
+        }]);
+        controller.rematch_profile(&catalog);
+        let ctx = Context::default();
+        let poll = |controller: &mut Controller, packets: &[[u8; 3]]| {
+            for &packet in packets {
+                controller
+                    .input_for_test()
+                    .queue_packet_for_test(event(midi_host_time(), packet));
+            }
+            controller.poll(
+                &ctx,
+                Some(&session),
+                Some(first),
+                true,
+                &mut |_, _, _, _| {},
+            )
+        };
+        assert!(poll(&mut controller, &[[0xb3, 7, 0], [0xb2, 39, 93]]).is_empty());
+        assert_eq!(
+            poll(&mut controller, &[[0xb2, 7, 0]]),
+            [Command::SetVolume {
+                track: first,
+                value: 93.0 / 16383.0 * 1.5
+            }]
+        );
+        controller
+            .input_for_test()
+            .queue_poll_for_test(MidiInputPoll::Overrun);
+        assert!(poll(&mut controller, &[]).is_empty());
+        assert!(poll(&mut controller, &[[0xb2, 39, 127]]).is_empty());
+
+        assert!(
+            poll(
+                &mut controller,
+                &[[0xb3, 99, 2], [0xb2, 98, 44], [0xb2, 6, 0]]
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            poll(
+                &mut controller,
+                &[[0xb2, 99, 2], [0xb2, 6, 0], [0xb2, 38, 97]]
+            ),
+            [Command::SetVolume {
+                track: second,
+                value: 97.0 / 16383.0 * 1.5
+            }]
+        );
+        assert!(poll(&mut controller, &[[0xb2, 101, 0], [0xb2, 96, 0]]).is_empty());
+        assert_eq!(
+            poll(&mut controller, &[[0xb2, 98, 44], [0xb2, 96, 3]]),
+            [Command::SetVolume {
+                track: second,
+                value: 3.0 / 128.0 * 1.5
+            }]
+        );
+
+        assert!(poll(&mut controller, &[[0x94, 80, 127]]).is_empty());
+        assert_eq!(
+            poll(&mut controller, &[[0xb3, 16, 127]]),
+            [Command::SetPan {
+                track: first,
+                value: -1.0 / 64.0
+            }]
+        );
+
+        controller
+            .preferences
+            .bind(
+                port,
+                Control {
+                    kind: Kind::Cc,
+                    channel: 2,
+                    number: 7,
+                },
+                LearnTarget::Selected(Parameter::Mute),
+                &session,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            poll(&mut controller, &[[0xb2, 7, 127], [0xb2, 39, 127]]),
+            [Command::SetMute {
+                track: first,
+                value: true
+            }]
+        );
+    }
+
+    #[test]
+    fn f1055_profile_learning_keeps_standalone_selector_ccs() {
+        let mut wizard = Wizard::new(Port {
+            id: 1,
+            name: "Synthetic controller".into(),
+        });
+        for number in 98..=101 {
+            let ordinary_cc = record(&mut wizard, &[[0xb0, number, 0], [0xb0, number, 127]]);
+            assert_eq!(
+                ordinary_cc,
+                Candidate::Single(
+                    Control {
+                        kind: Kind::Cc,
+                        channel: 0,
+                        number
+                    }
+                    .into(),
+                    Some(Encoder::Absolute),
+                )
+            );
+            use_control(&mut wizard, ordinary_cc);
+        }
+
+        wizard.go_to(4);
+        let Candidate::Single(address, encoder) = record(&mut wizard, &[[0xb1, 99, 2]]) else {
+            panic!("Standalone CC 99 was unavailable");
+        };
+        wizard.capture.as_mut().unwrap().requested =
+            Some((address, wizard.encoder(address, encoder)));
+        assert_eq!(record(&mut wizard, &[[0xb1, 98, 44]]), Candidate::Empty);
+        wizard.finish_capture();
+        assert!(wizard.assigned[4].is_none());
+        assert_eq!(
+            record(&mut wizard, &[[0xb1, 6, 64]]),
+            Candidate::Interrupted
+        );
+        wizard.go_to(4);
+        let nrpn = record(&mut wizard, &[[0xb1, 99, 2], [0xb1, 98, 44], [0xb1, 6, 64]]);
+        use_control(&mut wizard, nrpn);
+        assert_eq!(
+            wizard.assigned[4],
+            Some((
+                Address::Nrpn {
+                    channel: 1,
+                    parameter: 300
+                },
+                Encoder::Absolute
+            ))
+        );
+    }
+
+    #[test]
+    fn f1055_profile_learning_rejects_partial_and_changed_captures() {
+        let mut wizard = Wizard::new(Port {
+            id: 1,
+            name: "Synthetic controller".into(),
+        });
+        assert_eq!(
+            record(&mut wizard, &[[0xb0, 99, 1], [0xb0, 6, 64]]),
+            Candidate::Empty
+        );
+        assert_eq!(
+            record(&mut wizard, &[[0xb1, 98, 5], [0xb0, 38, 1]]),
+            Candidate::Multiple
+        );
+        wizard.go_to(0);
+        assert_eq!(
+            record(&mut wizard, &[[0xb0, 99, 1], [0xb0, 98, 5]]),
+            Candidate::Empty
+        );
+        let later = u64::MAX / 16;
+        wizard.capture(Signal::decode(event(later, [0xb0, 6, 60])).unwrap(), later);
+        let Candidate::Single(Address::Plain(Control { number: 6, .. }), _) =
+            wizard.capture.as_ref().unwrap().candidate(&wizard.port)
+        else {
+            panic!("Data entry reused selectors from an expired gesture");
+        };
+        wizard.go_to(0);
+
+        let Candidate::Single(address, Some(encoder)) = record(&mut wizard, &[[0xb0, 7, 20]])
+        else {
+            panic!("Ordinary CC candidate missing");
+        };
+        wizard.capture.as_mut().unwrap().requested = Some((address, encoder));
+        record(&mut wizard, &[[0xb0, 39, 60]]);
+        wizard.finish_capture();
+        assert!(wizard.assigned[0].is_none());
+        assert_eq!(record(&mut wizard, &[]), Candidate::Interrupted);
+        wizard.go_to(0);
+        let candidate = record(&mut wizard, &[[0xb0, 7, 20], [0xb0, 39, 60]]);
+        use_control(&mut wizard, candidate);
+        assert_eq!(
+            wizard.assigned[0],
+            Some((
+                Address::Cc14 {
+                    channel: 0,
+                    number: 7
+                },
+                Encoder::Absolute
+            ))
+        );
+
+        assert_eq!(
+            record(
+                &mut wizard,
+                &[[0xb0, 99, 2], [0xb0, 98, 44], [0xb0, 101, 0], [0xb0, 6, 80]]
+            ),
+            Candidate::Empty
+        );
+        wizard.interrupt_capture();
+        assert_eq!(
+            record(&mut wizard, &[[0xb0, 98, 44], [0xb0, 6, 127]]),
+            Candidate::Interrupted
+        );
     }
 }

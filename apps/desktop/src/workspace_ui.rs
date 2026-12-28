@@ -171,6 +171,7 @@ impl Desktop {
     }
 
     pub fn draw(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        crate::devices_editor::TrackDrop::cancel_interrupted_drag(ctx);
         documentation::set_language(ctx, &self.settings.preview().translation());
         let anchor = self.assistant.manual_anchor();
         if !self.assistant_visible()
@@ -304,6 +305,23 @@ impl Desktop {
             && self.pending_project_save.is_none()
         {
             actions.push(Action::BrowserDeviceDrop(drop, false));
+        }
+        if let Some(drop) = crate::devices_editor::TrackDrop::take(ctx)
+            && !self.device_editing_blocked()
+            && self.pending_project_save.is_none()
+            && let Some(workspace) = &self.workspace
+        {
+            let stamp = workspace.session.stamp();
+            match self
+                .device_editor
+                .transfer_to_track(&workspace.session, drop)
+            {
+                Ok(commands) if !commands.is_empty() => {
+                    actions.push(Action::PanelCommands(stamp, commands));
+                }
+                Ok(_) => ctx.request_repaint(),
+                Err(error) => self.status(error),
+            }
         }
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         let surface_meters = self.midi_monitor.hardware_surface_meters();

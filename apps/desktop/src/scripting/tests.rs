@@ -11,7 +11,7 @@ use super::*;
 #[cfg(target_os = "macos")]
 mod watch;
 
-fn fixture(source: &[u8]) -> (tempfile::TempDir, PathBuf, ProjectSession) {
+pub(super) fn fixture(source: &[u8]) -> (tempfile::TempDir, PathBuf, ProjectSession) {
     let directory = tempfile::tempdir().unwrap();
     let bundle = directory.path().join("synthetic.nota");
     fs::create_dir_all(bundle.join("scripting")).unwrap();
@@ -436,6 +436,8 @@ fn patch_review_keeps_original_json_and_shows_validation_errors() {
 
 #[cfg(target_os = "macos")]
 mod cancellation;
+#[cfg(target_os = "macos")]
+mod midi_controller;
 
 #[test]
 fn project_edit_requests_cancellation_and_waits_for_worker_completion() {
@@ -450,6 +452,9 @@ fn project_edit_requests_cancellation_and_waits_for_worker_completion() {
         cancel: cancel.clone(),
         purpose: Purpose::Run,
         result,
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        controller: None,
+        sample: None,
     });
 
     let edited = session
@@ -1482,6 +1487,7 @@ fn script_live_reads_require_current_desktop_grants_through_commit() {
                 (
                     server.script_appearance_publication(),
                     server.script_live_with_controllers(session, Some(readings)),
+                    None,
                 )
             },
         );
@@ -1670,6 +1676,9 @@ fn f2310_source_shortcut_stops_the_midi_run_offered_by_the_button() {
             movement: None,
         }),
         result,
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        controller: None,
+        sample: None,
     });
 
     let analysis = crate::analysis::AnalysisPanel::default();
@@ -1743,6 +1752,9 @@ fn f2310_review_reveals_the_reported_line_and_discards_stale_results() {
             cancel: Cancellation::default(),
             purpose: Purpose::Run,
             result,
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            controller: None,
+            sample: None,
         }
     };
 
@@ -2064,6 +2076,7 @@ fn selected_plugin_state_is_only_readable_for_one_approved_local_run() {
                 (
                     None,
                     server.script_live_with_controllers(session, Some(readings)),
+                    None,
                 )
             },
         );

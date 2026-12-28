@@ -110,6 +110,17 @@ pub(crate) struct Descriptor {
     slot_bpm: f64,
 }
 
+impl Descriptor {
+    pub(crate) fn sample_id(&self) -> u64 {
+        self.sample_id
+    }
+
+    #[cfg(feature = "worker")]
+    pub(crate) fn preview_id(&self, path: &str) -> Option<u64> {
+        (self.reference == path).then_some(self.sample_id)
+    }
+}
+
 impl Grant {
     pub(crate) fn prepare(
         self,

@@ -3,14 +3,16 @@
 
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, Weak};
 
 use ndms_mcp::{ControllerAction, HostRequestError};
+use ndms_scripts::MidiControllerAction;
 use ndms_session::ProjectSession;
 use serde_json::{Value, json};
 
 use super::{
-    Controller, Monitor, TestPort,
-    mapping::{Kind, MappingRange, Port},
+    Controller, Monitor, ScriptLearn, TestPort,
+    mapping::{Control, Kind, LearnTarget, MappingRange, Port},
     profiles::{MIXER_ID, MIXER_NAME},
 };
 
@@ -62,7 +64,165 @@ fn controller_info(
     })
 }
 
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) struct ScriptInputScope {
+    pub(crate) uid: String,
+    connection: u64,
+    profile_scope: Option<u64>,
+}
+
+#[derive(PartialEq)]
+pub(crate) struct ScriptControllerSnapshot {
+    pub(crate) scope: ScriptInputScope,
+    activity: BTreeMap<Control, (u8, i32, u64)>,
+    bindings: Vec<Value>,
+    listening_paused: bool,
+    profile_revision: u64,
+    script_learn: Option<Option<(super::rack_learn::Pick, u64)>>,
+    learn: (bool, bool, bool, Option<LearnTarget>, u64),
+}
+
 impl Monitor {
+    pub(crate) fn script_input_scope(&self, session: &ProjectSession) -> Option<ScriptInputScope> {
+        Some(ScriptInputScope {
+            uid: self.mcp_input(session)?,
+            connection: self.controller.connection_revision,
+            profile_scope: self.profile_scope(),
+        })
+    }
+
+    pub(crate) fn script_controller_snapshot(
+        &self,
+        session: &ProjectSession,
+    ) -> Option<ScriptControllerSnapshot> {
+        let scope = self.script_input_scope(session)?;
+        let controller = &self.controller;
+        if controller.profile_learning() {
+            return None;
+        }
+        let source = controller.preferences.source.as_ref()?;
+        Some(ScriptControllerSnapshot {
+            scope,
+            activity: controller.activity.clone(),
+            bindings: controller
+                .preferences
+                .bindings
+                .iter()
+                .filter(|binding| binding.belongs_to(source, Some(session)))
+                .map(serde_json::to_value)
+                .collect::<Result<_, _>>()
+                .ok()?,
+            listening_paused: controller.listening_paused,
+            profile_revision: controller.profile_revision,
+            script_learn: controller.script_learn.as_ref().map(|learn| learn.pending),
+            learn: (
+                controller.learn_armed,
+                controller.learn_session,
+                controller.learn_rack,
+                controller.pending.clone(),
+                controller.learn_since,
+            ),
+        })
+    }
+
+    pub(crate) fn sync_script_learn(&mut self, active: Option<&Arc<()>>) {
+        if self.controller.script_learn.as_ref().is_some_and(|learn| {
+            active.is_none_or(|active| !Weak::ptr_eq(&learn.lease, &Arc::downgrade(active)))
+        }) {
+            self.controller.script_learn = None;
+        }
+    }
+
+    pub(crate) fn apply_script_controller(
+        &mut self,
+        action: &MidiControllerAction,
+        session: &ProjectSession,
+        expected: &ScriptControllerSnapshot,
+        lease: &Arc<()>,
+    ) -> Result<(), HostRequestError> {
+        self.controller.sync_project(Some(session));
+        if self.script_controller_snapshot(session).as_ref() != Some(expected) {
+            return Err(HostRequestError::Unavailable);
+        }
+        let controller = &mut self.controller;
+        match action {
+            MidiControllerAction::ClearActivity => controller.activity.clear(),
+            MidiControllerAction::SetLearn(armed) => {
+                if !armed {
+                    controller.script_learn = None;
+                } else if controller
+                    .script_learn
+                    .as_ref()
+                    .is_none_or(|learn| !Weak::ptr_eq(&learn.lease, &Arc::downgrade(lease)))
+                {
+                    controller.script_learn = Some(ScriptLearn {
+                        lease: Arc::downgrade(lease),
+                        arm: Arc::new(()),
+                        pending: None,
+                    });
+                }
+            }
+            MidiControllerAction::ClearMappings => {
+                let source = controller
+                    .preferences
+                    .source
+                    .as_ref()
+                    .ok_or(HostRequestError::Unavailable)?;
+                clear_mappings(&mut controller.preferences.bindings, source, session);
+            }
+            MidiControllerAction::SetDeviceEnabled { uid, enabled } => {
+                if uid != &expected.scope.uid {
+                    return Err(HostRequestError::Unavailable);
+                }
+                set_listening_state(controller, *enabled);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn select_script_controller_fixture(&mut self, session: &ProjectSession, id: i32) {
+        self.controller.preferences.source = Some(Port {
+            id,
+            name: format!("Synthetic input {id}"),
+        });
+        self.controller.queue_timed_for_test(session, [], true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_script_controller_fixture(&mut self, session: &ProjectSession) {
+        use super::mapping::Parameter;
+
+        let controller = &mut self.controller;
+        let control = Control {
+            kind: Kind::Cc,
+            channel: 0,
+            number: 12,
+        };
+        controller.activity.insert(control, (42, 1, 1));
+        for id in [1, 2] {
+            let source = Port {
+                id,
+                name: format!("Synthetic input {id}"),
+            };
+            controller
+                .preferences
+                .bind(
+                    source,
+                    control,
+                    LearnTarget::Selected(Parameter::Pan),
+                    session,
+                    None,
+                )
+                .unwrap();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn script_controller_learn_armed(&self) -> bool {
+        self.controller.script_learn_available()
+    }
+
     #[cfg(test)]
     pub(crate) fn learn_simulated_pan(&mut self, port: &str) {
         use super::mapping::{LearnTarget, Parameter};
@@ -81,6 +241,7 @@ impl Monitor {
     }
 
     pub(crate) fn reset_mcp(&mut self) {
+        self.sync_script_learn(None);
         self.revoke_remote_learn();
         self.clear_simulator();
     }
@@ -233,12 +394,19 @@ impl Monitor {
                     return Err(Unavailable);
                 }
                 if let Some(pickup) = pickup {
+                    if controller.profile.pickup_choice != Some(*pickup) {
+                        controller.profile_configuration_changed();
+                    }
                     controller.profile.pickup_choice = Some(*pickup);
                     controller.profile.reset_pickup();
                 }
                 if let Some(profile) = profile {
                     let before = controller.profile.auto_mixer(controller.preferences.auto_mixer);
-                    controller.profile.choice = (profile != "auto").then(|| profile.clone());
+                    let choice = (profile != "auto").then(|| profile.clone());
+                    if controller.profile.choice != choice {
+                        controller.profile_configuration_changed();
+                    }
+                    controller.profile.choice = choice;
                     match profile.as_str() {
                         "auto" | MIXER_ID => controller.preferences.auto_mixer = true,
                         "none" => controller.preferences.auto_mixer = false,
@@ -247,6 +415,7 @@ impl Monitor {
                     controller.rematch_profile(profiles);
                     let after = controller.profile.auto_mixer(controller.preferences.auto_mixer);
                     if before != after {
+                        controller.profile_configuration_changed();
                         controller.clear_profile_activity();
                     }
                 }
@@ -272,7 +441,7 @@ impl Monitor {
                     let Some(source) = &controller.preferences.source else { continue };
                     let bindings = &mut controller.preferences.bindings;
                     if matches!(action, ClearMappings) {
-                        bindings.retain(|binding| !binding.belongs_to(source, Some(session)));
+                        clear_mappings(bindings, source, session);
                         continue;
                     }
                     let mut remove = None;
@@ -318,10 +487,25 @@ impl Monitor {
     }
 }
 
+fn clear_mappings(
+    bindings: &mut Vec<super::mapping::Binding>,
+    source: &Port,
+    session: &ProjectSession,
+) {
+    bindings.retain(|binding| !binding.belongs_to(source, Some(session)));
+}
+
 fn set_listening(controller: &mut Controller, enabled: bool) {
-    controller.listening_paused = !enabled;
     if !enabled {
         controller.arm(false);
+    }
+    set_listening_state(controller, enabled);
+}
+
+fn set_listening_state(controller: &mut Controller, enabled: bool) {
+    controller.listening_paused = !enabled;
+    if !enabled {
+        controller.script_learn = None;
         controller.profile.reset_pickup();
         controller.clear_profile_activity();
     }

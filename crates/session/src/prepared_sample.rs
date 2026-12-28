@@ -139,6 +139,11 @@ pub enum PreparedSampleTarget {
         rack: DeviceId,
         drum_pad: Option<u8>,
     },
+    RackSamplerPopup {
+        rack: DeviceId,
+        outer_chain: Option<usize>,
+        chain: usize,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -377,7 +382,8 @@ pub(crate) fn assign(
             Ok(track)
         }
         PreparedSampleTarget::RackChain { rack, .. }
-        | PreparedSampleTarget::RackInsert { rack, .. } => {
+        | PreparedSampleTarget::RackInsert { rack, .. }
+        | PreparedSampleTarget::RackSamplerPopup { rack, .. } => {
             let pos = device::position(candidate, rack)?;
             if pos.kind != DeviceKind::Instrument {
                 return Err(SessionError::InvalidEdit(
@@ -399,17 +405,25 @@ pub(crate) fn assign(
                     "existing rack state cannot be safely rewritten",
                 ));
             }
+            let destination = match target {
+                PreparedSampleTarget::RackSamplerPopup {
+                    outer_chain: Some(outer),
+                    ..
+                } => crate::rack_transactions::nested_drum(&mut state, outer)?,
+                _ => &mut state,
+            };
             let (chain, root) = match target {
-                PreparedSampleTarget::RackChain { chain, .. } => (chain, root),
+                PreparedSampleTarget::RackChain { chain, .. }
+                | PreparedSampleTarget::RackSamplerPopup { chain, .. } => (chain, root),
                 PreparedSampleTarget::RackInsert { drum_pad, .. } => {
-                    let (trigger, root) = match (state.kind, drum_pad) {
+                    let (trigger, root) = match (destination.kind, drum_pad) {
                         (RackKind::Drum, Some(pad)) if (36..100).contains(&pad) => {
                             (i32::from(pad), pad)
                         }
                         (RackKind::Drum, None) => {
                             let pad = (36..52)
                                 .find(|&note| {
-                                    !state
+                                    !destination
                                         .chains
                                         .iter()
                                         .any(|chain| chain.trigger == i32::from(note))
@@ -420,22 +434,22 @@ pub(crate) fn assign(
                         (RackKind::Instrument, None) => (-1, root),
                         _ => return Err(SessionError::InvalidEdit("invalid rack sample target")),
                     };
-                    let chain = if let Some(index) = state
+                    let chain = if let Some(index) = destination
                         .chains
                         .iter()
                         .position(|chain| trigger >= 0 && chain.trigger == trigger)
                     {
                         index
                     } else {
-                        let index = state.chains.len();
-                        state.chains.push(ndms_racks::Chain {
+                        let index = destination.chains.len();
+                        destination.chains.push(ndms_racks::Chain {
                             name: name.to_owned(),
                             trigger,
                             ..Default::default()
                         });
                         index
                     };
-                    let child = &mut state.chains[chain].instrument;
+                    let child = &mut destination.chains[chain].instrument;
                     if child.kind == -1 && child.plugin_id.is_empty() {
                         child.kind = 1;
                     }
@@ -443,7 +457,7 @@ pub(crate) fn assign(
                 }
                 _ => unreachable!(),
             };
-            let chain = state
+            let chain = destination
                 .chains
                 .get_mut(chain)
                 .filter(|chain| chain.instrument.kind == 1 && chain.instrument.plugin_id.is_empty())
@@ -481,7 +495,7 @@ pub(crate) fn assign(
                     .copied()
                     .collect(),
             });
-            rack_edit::stage(candidate, pos, &state)?;
+            rack_edit::stage_with_hosted(candidate, pos, rack, &state, None)?;
             Ok(candidate.ids.0[pos.track].id)
         }
     }

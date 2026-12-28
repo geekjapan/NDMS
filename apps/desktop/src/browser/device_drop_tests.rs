@@ -349,3 +349,471 @@ fn f1799_user_preset_drops_onto_another_track_and_keeps_the_source() {
     app.dispatch(Action::Undo, &ctx);
     assert_eq!(session(&app).document().manifest(), &before);
 }
+
+fn track_transfer_desktop(
+    ctx: &Context,
+    view: View,
+    frozen: Option<usize>,
+) -> (Desktop, TrackId, TrackId) {
+    let mut manifest = json!({
+        "formatVersion": 39,
+        "tracks": [
+            {"type":1,"name":"Source","instrument":{"kind":0,"folded":true,"bypassed":true},
+             "midiEffects":[{"kind":4,"folded":true,"params":[0.5]}],
+             "devices":[{"builtinKind":1,"folded":true,"sidechainSource":2,"sidechainTapPre":true},
+                        {"builtinKind":4,"folded":true,"params":[0.4]}],
+             "midiClips":[{"startBeat":0.0,"lengthBeats":4.0,"notes":[]}],
+             "automation":[
+                {"target":4,"deviceIndex":0,"paramIndex":0,"points":[{"beat":0,"value":0.3}]},
+                {"target":3,"deviceIndex":-1,"paramIndex":0,"points":[{"beat":1,"value":0.5}]},
+                {"target":2,"deviceIndex":1,"paramIndex":0,"points":[{"beat":2,"value":0.7}]}
+             ]},
+            {"type":1,"name":"Destination","instrument":{"kind":6},
+             "midiEffects":[{"kind":1}],"devices":[{"builtinKind":3}],
+             "midiClips":[{"startBeat":4.0,"lengthBeats":4.0,"notes":[]}]},
+            {"type":0,"name":"Sidechain key"}
+        ]
+    });
+    if let Some(track) = frozen {
+        manifest["tracks"][track]["frozenState"] = json!("plugin-states/synthetic-freeze.bin");
+    }
+    let mut app = desktop(ctx, manifest, Tab::AudioEffects);
+    let source = session(&app).track_id(0).unwrap();
+    let target = session(&app).track_id(1).unwrap();
+    app.view = view;
+    app.browser_visible = false;
+    app.dispatch(Action::SelectTrack(source), ctx);
+    app.devices_detail_visible = false;
+    app.show_inspector = true;
+    app.inspector = crate::Inspector::Devices;
+    (app, source, target)
+}
+
+fn transfer_frame(
+    ctx: &Context,
+    app: &mut Desktop,
+    events: Vec<Event>,
+    modifiers: egui::Modifiers,
+) -> egui::FullOutput {
+    let focused = !events
+        .iter()
+        .any(|event| matches!(event, Event::WindowFocused(false)));
+    let mut raw = input(events, 1200.0);
+    raw.focused = focused;
+    raw.screen_rect.as_mut().unwrap().max.y = 900.0;
+    raw.modifiers = modifiers;
+    ctx.run(raw, |ctx| {
+        let mut actions = Vec::new();
+        app.shortcuts(ctx, &mut actions);
+        app.draw(ctx, &mut actions);
+        for action in actions {
+            app.dispatch(action, ctx);
+        }
+    })
+}
+
+fn transfer_pointer(
+    ctx: &Context,
+    app: &mut Desktop,
+    pos: Pos2,
+    buttons: &[bool],
+    modifiers: egui::Modifiers,
+) -> egui::FullOutput {
+    let events = std::iter::once(Event::PointerMoved(pos))
+        .chain(buttons.iter().map(|&pressed| Event::PointerButton {
+            pos,
+            button: PRIMARY,
+            pressed,
+            modifiers,
+        }))
+        .collect();
+    transfer_frame(ctx, app, events, modifiers)
+}
+
+fn transfer_drag(ctx: &Context, app: &mut Desktop, from: Pos2, to: Pos2, copy: bool) {
+    use egui::Modifiers;
+
+    transfer_pointer(ctx, app, from, &[true], Modifiers::NONE);
+    transfer_pointer(ctx, app, to, &[], Modifiers::NONE);
+    assert!(
+        egui::DragAndDrop::has_any_payload(ctx),
+        "no drag payload from {from:?} to {to:?}"
+    );
+    transfer_pointer(
+        ctx,
+        app,
+        to,
+        &[false],
+        if copy {
+            Modifiers::ALT
+        } else {
+            Modifiers::NONE
+        },
+    );
+}
+
+fn select_transfer_range(ctx: &Context, app: &mut Desktop) -> egui::FullOutput {
+    let frame = transfer_frame(ctx, app, vec![], egui::Modifiers::NONE);
+    let frame = transfer_pointer(
+        ctx,
+        app,
+        text_position(&frame, "Velocity").unwrap(),
+        &[true, false],
+        egui::Modifiers::NONE,
+    );
+    transfer_pointer(
+        ctx,
+        app,
+        text_position(&frame, "Utility").unwrap(),
+        &[true, false],
+        egui::Modifiers::SHIFT,
+    )
+}
+
+#[test]
+fn f0463_device_header_drag_moves_in_arrangement_and_option_copies_in_session() {
+    use egui::Modifiers;
+    for (view, target_label, copy) in [
+        (View::Arrangement, "Destination arrangement lane", false),
+        (View::Session, "Edit slot on Destination in scene 2", true),
+    ] {
+        let ctx = context();
+        let (mut app, source, target) = track_transfer_desktop(&ctx, view, None);
+        let before = session(&app).document().manifest().clone();
+        let stamp = session(&app).stamp();
+        let moved = [
+            (DeviceKind::Midi, 0, 1),
+            (DeviceKind::Instrument, 0, 0),
+            (DeviceKind::Audio, 0, 1),
+            (DeviceKind::Audio, 1, 2),
+        ]
+        .map(|(kind, old, new)| {
+            (
+                kind,
+                new,
+                session(&app).device_id(source, kind, old).unwrap(),
+            )
+        });
+
+        let frame = select_transfer_range(&ctx, &mut app);
+        let from = text_position(&frame, if copy { "Utility" } else { "Synth" }).unwrap();
+        let to = bounds(&frame, target_label).center();
+        transfer_drag(&ctx, &mut app, from, to, copy);
+
+        assert_eq!(session(&app).stamp(), stamp);
+        assert!(!session(&app).can_undo());
+        let confirm = if copy { "Confirm copy" } else { "Confirm move" };
+        let heading = if copy {
+            "Copy 4 devices to track"
+        } else {
+            "Move 4 devices to track"
+        };
+        transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+        let frame = transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+        assert!(
+            text_position(&frame, heading).is_some(),
+            "{heading} missing after drop on {target_label}. Status: {:?}",
+            app.notice.as_ref().map(|notice| &notice.message),
+        );
+        transfer_frame(
+            &ctx,
+            &mut app,
+            vec![click(&frame, confirm)],
+            Modifiers::NONE,
+        );
+
+        let landed = session(&app);
+        let destination =
+            &landed.document().manifest()["tracks"][landed.track_index(target).unwrap()];
+        assert_eq!(
+            app.workspace.as_ref().unwrap().selected_track(),
+            Some(target)
+        );
+        assert_eq!(destination["instrument"], before["tracks"][0]["instrument"]);
+        assert_eq!(
+            destination["midiEffects"][1],
+            before["tracks"][0]["midiEffects"][0]
+        );
+        assert_eq!(destination["devices"][2], before["tracks"][0]["devices"][1]);
+        assert_eq!(
+            destination["devices"][1]["sidechainSource"],
+            if copy { 2 } else { 1 }
+        );
+        assert_eq!(destination["devices"][1]["sidechainTapPre"], true);
+        assert_eq!(destination["midiClips"], before["tracks"][1]["midiClips"]);
+        for (kind, index, id) in moved {
+            assert_eq!(landed.device_id(target, kind, index).unwrap() == id, !copy);
+        }
+        if copy {
+            assert_eq!(
+                landed.document().manifest()["tracks"][0],
+                before["tracks"][0]
+            );
+            assert!(destination["automation"].is_null());
+        } else {
+            assert!(landed.track_index(source).is_none());
+            assert_eq!(
+                destination["automation"],
+                json!([
+                    {"target":4,"deviceIndex":1,"paramIndex":0,"points":[{"beat":0,"value":0.3}]},
+                    {"target":2,"deviceIndex":2,"paramIndex":0,"points":[{"beat":2,"value":0.7}]},
+                    {"target":3,"deviceIndex":-1,"paramIndex":0,"points":[{"beat":1,"value":0.5}]}
+                ])
+            );
+        }
+
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &before);
+        assert!(!session(&app).can_undo());
+    }
+}
+
+#[test]
+fn f0463_device_header_drag_rejects_incompatible_and_stale_track_drops() {
+    use egui::Modifiers;
+    let ctx = context();
+    let (mut app, _, target) = track_transfer_desktop(&ctx, View::Arrangement, None);
+    let frame = select_transfer_range(&ctx, &mut app);
+    let source = text_position(&frame, "Synth").unwrap();
+    let incompatible = bounds(&frame, "Sidechain key arrangement lane").center();
+    let before = session(&app).document().manifest().clone();
+
+    transfer_pointer(&ctx, &mut app, source, &[true], Modifiers::NONE);
+    transfer_pointer(&ctx, &mut app, incompatible, &[], Modifiers::NONE);
+    assert!(egui::DragAndDrop::has_any_payload(&ctx));
+    transfer_pointer(&ctx, &mut app, incompatible, &[false], Modifiers::NONE);
+    let frame = transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+    assert!(text_position(&frame, "Confirm move").is_none());
+    assert_eq!(session(&app).document().manifest(), &before);
+    assert!(!session(&app).can_undo());
+
+    let destination = bounds(&frame, "Destination arrangement lane").center();
+    transfer_pointer(&ctx, &mut app, source, &[true], Modifiers::NONE);
+    transfer_pointer(&ctx, &mut app, destination, &[], Modifiers::NONE);
+    assert!(egui::DragAndDrop::has_any_payload(&ctx));
+    app.dispatch(
+        Action::PanelCommands(
+            session(&app).stamp(),
+            vec![Command::DeleteTrack { track: target }],
+        ),
+        &ctx,
+    );
+    let stamp = session(&app).stamp();
+    assert!(session(&app).track_index(target).is_none());
+    transfer_pointer(&ctx, &mut app, destination, &[false], Modifiers::NONE);
+    let frame = transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+    assert!(text_position(&frame, "Confirm move").is_none());
+    assert_eq!(self::session(&app).stamp(), stamp);
+    assert_eq!(
+        self::session(&app).document().manifest()["tracks"][0]["instrument"],
+        before["tracks"][0]["instrument"]
+    );
+}
+
+#[test]
+fn f0463_device_header_drag_moves_effects_together_and_refuses_their_sidechain_key() {
+    use egui::Modifiers;
+    let ctx = context();
+    let (mut app, source, target) = track_transfer_desktop(&ctx, View::Arrangement, None);
+    let before = session(&app).document().manifest().clone();
+    let frame = transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+    let compressor = text_position(&frame, "Compressor").unwrap();
+    let utility = text_position(&frame, "Utility").unwrap();
+    transfer_pointer(&ctx, &mut app, compressor, &[true, false], Modifiers::NONE);
+    let frame = transfer_pointer(&ctx, &mut app, utility, &[true, false], Modifiers::SHIFT);
+    let key = bounds(&frame, "Sidechain key arrangement lane").center();
+    transfer_drag(&ctx, &mut app, utility, key, false);
+    assert_eq!(session(&app).document().manifest(), &before);
+    assert!(!session(&app).can_undo());
+
+    let frame = transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+    let destination = bounds(&frame, "Destination arrangement lane").center();
+    transfer_drag(&ctx, &mut app, utility, destination, false);
+    assert_eq!(
+        app.workspace.as_ref().unwrap().selected_track(),
+        Some(target)
+    );
+    assert_eq!(session(&app).track_index(source), Some(0));
+    assert!(kinds(session(&app), 0).is_empty());
+    assert_eq!(kinds(session(&app), 1), [3, 1, 4]);
+    assert_eq!(
+        session(&app).document().manifest()["tracks"][1]["devices"][1]["sidechainSource"],
+        2
+    );
+
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before);
+    assert!(!session(&app).can_undo());
+}
+
+#[test]
+fn f0463_device_header_drag_interruption_cannot_move_effect_on_a_later_click() {
+    use egui::Modifiers;
+
+    for interruption in [
+        Some(Event::WindowFocused(false)),
+        Some(Event::PointerGone),
+        None,
+    ] {
+        let ctx = context();
+        let (mut app, _, _) = track_transfer_desktop(&ctx, View::Arrangement, None);
+        let before = session(&app).document().manifest().clone();
+        let frame = transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+        let from = text_position(&frame, "Utility").unwrap();
+        let to = bounds(&frame, "Destination arrangement lane").center();
+        transfer_pointer(&ctx, &mut app, from, &[true], Modifiers::NONE);
+        transfer_pointer(&ctx, &mut app, to, &[], Modifiers::NONE);
+        assert!(egui::DragAndDrop::has_any_payload(&ctx));
+        if let Some(event) = interruption.clone() {
+            transfer_frame(&ctx, &mut app, vec![event], Modifiers::NONE);
+        }
+        transfer_pointer(&ctx, &mut app, to, &[true], Modifiers::NONE);
+        transfer_pointer(&ctx, &mut app, to, &[false], Modifiers::NONE);
+
+        assert_eq!(
+            session(&app).document().manifest(),
+            &before,
+            "{interruption:?}"
+        );
+        assert!(!session(&app).can_undo());
+        assert!(!egui::DragAndDrop::has_any_payload(&ctx));
+    }
+}
+
+#[test]
+fn f0463_device_header_drag_uses_the_release_event_target_and_option_state() {
+    use egui::Modifiers;
+
+    let ctx = context();
+    let (mut app, _, _) = track_transfer_desktop(&ctx, View::Arrangement, None);
+    let before = session(&app).document().manifest().clone();
+    let frame = transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+    let from = text_position(&frame, "Utility").unwrap();
+    let released_at = bounds(&frame, "Destination arrangement lane").center();
+    let moved_to = bounds(&frame, "Sidechain key arrangement lane").center();
+    transfer_pointer(&ctx, &mut app, from, &[true], Modifiers::NONE);
+    transfer_pointer(&ctx, &mut app, released_at, &[], Modifiers::ALT);
+    assert!(egui::DragAndDrop::has_any_payload(&ctx));
+    transfer_frame(
+        &ctx,
+        &mut app,
+        vec![
+            Event::PointerButton {
+                pos: released_at,
+                button: PRIMARY,
+                pressed: false,
+                modifiers: Modifiers::ALT,
+            },
+            Event::PointerMoved(moved_to),
+        ],
+        Modifiers::NONE,
+    );
+
+    let landed = session(&app);
+    assert_eq!(
+        landed.document().manifest()["tracks"][0],
+        before["tracks"][0]
+    );
+    assert_eq!(kinds(landed, 1), [3, 4]);
+    assert_eq!(
+        landed.document().manifest()["tracks"][2],
+        before["tracks"][2]
+    );
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before);
+    assert!(!session(&app).can_undo());
+}
+
+#[test]
+fn f0463_device_header_drag_does_not_offer_a_transfer_with_a_frozen_track() {
+    use egui::Modifiers;
+
+    for frozen in [0, 1] {
+        let ctx = context();
+        let (mut app, _, _) = track_transfer_desktop(&ctx, View::Arrangement, Some(frozen));
+        let before = session(&app).document().manifest().clone();
+        let frame = transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+        let from = text_position(&frame, "Utility").unwrap();
+        let to = bounds(&frame, "Destination arrangement lane").center();
+        transfer_pointer(&ctx, &mut app, from, &[true], Modifiers::NONE);
+        let hover = transfer_pointer(&ctx, &mut app, to, &[], Modifiers::NONE);
+        assert_ne!(hover.platform_output.cursor_icon, egui::CursorIcon::Move);
+        transfer_pointer(&ctx, &mut app, to, &[false], Modifiers::NONE);
+
+        assert_eq!(
+            session(&app).document().manifest(),
+            &before,
+            "track {frozen}"
+        );
+        assert!(!session(&app).can_undo());
+    }
+}
+
+#[test]
+fn f0463_device_header_drag_pointer_loss_preserves_only_completed_drops() {
+    use egui::Modifiers;
+
+    for cross_track in [true, false] {
+        for outcome in [
+            "release first",
+            "pointer gone first",
+            "pointer gone only",
+            "focus lost",
+        ] {
+            let ctx = context();
+            let (mut app, _, _) = track_transfer_desktop(&ctx, View::Arrangement, None);
+            let before = session(&app).document().manifest().clone();
+            let frame = transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+            let from = text_position(&frame, "Utility").unwrap();
+            let to = if cross_track {
+                bounds(&frame, "Destination arrangement lane").center()
+            } else {
+                text_position(&frame, "Compressor").unwrap() - egui::vec2(0.0, 5.0)
+            };
+            transfer_pointer(&ctx, &mut app, from, &[true], Modifiers::NONE);
+            transfer_pointer(&ctx, &mut app, to, &[], Modifiers::NONE);
+            assert!(egui::DragAndDrop::has_any_payload(&ctx));
+            let release = Event::PointerButton {
+                pos: to,
+                button: PRIMARY,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            };
+            let events = match outcome {
+                "release first" => vec![release, Event::PointerGone],
+                "pointer gone first" => vec![Event::PointerGone, release],
+                "pointer gone only" => vec![Event::PointerGone],
+                "focus lost" => vec![release, Event::WindowFocused(false)],
+                _ => unreachable!(),
+            };
+            transfer_frame(&ctx, &mut app, events, Modifiers::NONE);
+
+            assert!(!egui::DragAndDrop::has_any_payload(&ctx));
+            if outcome == "release first" {
+                let (source, target): (&[i64], &[i64]) = if cross_track {
+                    (&[1], &[3, 4])
+                } else {
+                    (&[4, 1], &[3])
+                };
+                assert_eq!(
+                    kinds(session(&app), 0),
+                    source,
+                    "cross track: {cross_track}"
+                );
+                assert_eq!(
+                    kinds(session(&app), 1),
+                    target,
+                    "cross track: {cross_track}"
+                );
+                assert!(session(&app).can_undo());
+                app.dispatch(Action::Undo, &ctx);
+            }
+            assert_eq!(
+                session(&app).document().manifest(),
+                &before,
+                "{outcome}, cross track: {cross_track}"
+            );
+            assert!(!session(&app).can_undo());
+        }
+    }
+}

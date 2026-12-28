@@ -119,6 +119,8 @@ pub(crate) struct Output {
     pub history: Option<crate::HistoryAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport_action: Option<crate::PlaybackAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_controller: Option<crate::MidiControllerAction>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub granted_edits: Vec<GrantedEdit>,
     // An absent list requires retaining the entire original catalogue.
@@ -1172,6 +1174,8 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ("play", &[]),
     ("stop", &[]),
     ("seek", &["beat"]),
+    ("preview_file", &["path"]),
+    ("stop_preview", &[]),
     ("undo", &[]),
     ("redo", &[]),
     ("create_midi_output_role", &["name"]),

@@ -2237,9 +2237,9 @@ impl Playback {
                 .is_some_and(|output| output.is_available() && !output.config().is_silent())
     }
 
-    pub(crate) fn start_browser_preview(
+    pub(crate) fn start_sample_preview(
         &mut self,
-        samples: Arc<Vec<[f32; 2]>>,
+        samples: Arc<dyn AsRef<[[f32; 2]]> + Send + Sync>,
         rate: u32,
         start: u64,
         repeat: bool,

@@ -25,6 +25,7 @@ pub(super) use strata::Capture;
 
 pub(super) struct Job {
     storing_loop: bool,
+    rack_sampler: Option<PreparedSampleTarget>,
     result: Receiver<Result<Completed, String>>,
 }
 
@@ -144,6 +145,7 @@ impl Desktop {
         self.card_job = Some(Job {
             result,
             storing_loop,
+            rack_sampler: None,
         });
         Ok(())
     }
@@ -264,6 +266,17 @@ impl Desktop {
             .ok_or("The project has closed.")?
             .session;
         let stamp = drop.source.stamp;
+        let rack_sampler = if matches!(drop.target, PreparedSampleTarget::RackSamplerPopup { .. }) {
+            if !self
+                .device_editor
+                .matches_rack_sampler_popup(session, &drop.target)
+            {
+                return Err("The rack Sampler changed. Select it again.".into());
+            }
+            Some(drop.target.clone())
+        } else {
+            None
+        };
         let prepare = session
             .prepare_clip_sample(stamp, drop.source.clip, drop.target)
             .map_err(|error| error.to_string())?;
@@ -276,6 +289,9 @@ impl Desktop {
                 edit: Box::new(edit),
             })
         })?;
+        if let Some(job) = &mut self.card_job {
+            job.rack_sampler = rack_sampler;
+        }
         self.status("Preparing the clip sample…");
         Ok(())
     }
@@ -442,7 +458,7 @@ impl Desktop {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err("Device file processing stopped.".into()),
         };
-        self.card_job = None;
+        let rack_sampler = self.card_job.take().and_then(|job| job.rack_sampler);
         match result {
             Ok(Completed::Wave(path)) => self.status(format!("Exported {}", path.display())),
             Ok(Completed::Edit {
@@ -455,6 +471,11 @@ impl Desktop {
                     return;
                 };
                 if workspace.session.stamp() != expected
+                    || rack_sampler.as_ref().is_some_and(|target| {
+                        !self
+                            .device_editor
+                            .matches_rack_sampler_popup(&workspace.session, target)
+                    })
                     || self.recording.busy()
                     || self.pending_project_save.is_some()
                     || self.modal.is_some()
@@ -484,8 +505,13 @@ impl Desktop {
                     (false, Some(_)) => crate::GraphChange::PreserveRender,
                     (false, None) => crate::GraphChange::Replace,
                 };
+                let previous = rack_sampler.map(|_| workspace.session.document_identity());
                 match workspace.session.commit_preview(*edit) {
                     Ok(after) => {
+                        if let Some(previous) = previous {
+                            self.device_editor
+                                .finish_rack_sampler_assignment(&workspace.session, &previous);
+                        }
                         if after != expected {
                             self.revision_changed_for_graph(ctx, change);
                         }

@@ -16,7 +16,7 @@ mod appearance;
 #[cfg(test)]
 pub(crate) use appearance::http_tests::call as test_call;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-mod controllers;
+pub(crate) mod controllers;
 mod factory_kit;
 pub(crate) mod history;
 mod midi;

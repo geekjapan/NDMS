@@ -98,6 +98,12 @@ fn piano_row_zoom_wheel_and_pinch_keep_the_anchor_and_filter_short_labels() {
     let row_zoom = note_rect(&frame(modifiers, vec![wheel(3.0)]), color);
     assert!(row_zoom.height() > smallest.height());
     assert_eq!(row_zoom.x_range(), smallest.x_range());
+    let expanded = frame(Modifiers::ALT, vec![Event::Zoom(1.5)]);
+    let row_zoom = note_rect(&expanded, color);
+    assert!((row_zoom.center().y - pointer.y).abs() < 0.001);
+    assert!(has_label(&expanded, "C4"));
+    assert!(has_label(&expanded, "C♯4"));
+    assert!(has_label(&expanded, "B3"));
     let time_zoom = note_rect(
         &frame(
             Modifiers::CTRL,
@@ -192,11 +198,14 @@ fn piano_row_zoom_key_drag_and_note_drag_use_the_same_row_geometry() {
     let after_point = note_rect(&point_scroll, color);
     assert!((after_point.top() - taller.top() - 3.0).abs() < 0.001);
 
-    let (line_scroll, edits) = frame(vec![Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Line,
-        delta: vec2(0.0, 1.0),
-        modifiers: Modifiers::NONE,
-    }]);
+    let (line_scroll, edits) = frame(vec![
+        Event::PointerMoved(pos2(key.x, after_point.center().y)),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, 1.0),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
     assert!(edits.is_empty());
     assert!(note_rect(&line_scroll, color).top() > after_point.top());
     let mut settled = line_scroll;
@@ -206,6 +215,7 @@ fn piano_row_zoom_key_drag_and_note_drag_use_the_same_row_geometry() {
     let settled_note = note_rect(&settled, color);
     assert!((settled_note.top() - after_point.top() - 40.0).abs() < 0.01);
     assert_eq!(settled_note.height(), taller.height());
+    assert_eq!(settled_note.x_range(), taller.x_range());
 
     let note = settled_note.center();
     frame(vec![Event::PointerMoved(note)]);

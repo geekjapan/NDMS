@@ -83,14 +83,16 @@ impl ClipSample {
     }
 
     pub(crate) fn drop_on(ui: &Ui, rect: egui::Rect, target: PreparedSampleTarget) {
+        let project_only = matches!(target, PreparedSampleTarget::RackSamplerPopup { .. });
         if let Some(source) = Self::take(ui, rect) {
             ClipSampleDrop { source, target }.enqueue(ui.ctx());
-        } else if let Some(source) = kit_samples::Drag::take(ui, rect) {
+        } else if !project_only && let Some(source) = kit_samples::Drag::take(ui, rect) {
             kit_samples::Drop { source, target }.enqueue(ui.ctx());
         } else if ui.is_enabled()
             && ui.rect_contains_pointer(rect)
             && (egui::DragAndDrop::has_payload_of_type::<Self>(ui.ctx())
-                || egui::DragAndDrop::has_payload_of_type::<kit_samples::Drag>(ui.ctx()))
+                || !project_only
+                    && egui::DragAndDrop::has_payload_of_type::<kit_samples::Drag>(ui.ctx()))
         {
             ui.painter().rect_stroke(
                 rect,

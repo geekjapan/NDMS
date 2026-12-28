@@ -242,6 +242,47 @@ impl DeviceEditor {
         }
     }
 
+    pub(crate) fn matches_rack_sampler_popup(
+        &self,
+        session: &ProjectSession,
+        destination: &ndms_session::PreparedSampleTarget,
+    ) -> bool {
+        let ndms_session::PreparedSampleTarget::RackSamplerPopup {
+            rack,
+            outer_chain,
+            chain,
+        } = *destination
+        else {
+            return false;
+        };
+        let EditorLocation::Detached { target, .. } = self.location else {
+            return false;
+        };
+        target.device == rack
+            && target.child
+                == Some(ChildAddress::Rack {
+                    outer_chain,
+                    chain,
+                    stage: DeviceKind::Instrument,
+                    slot: 0,
+                })
+            && target.resolve(session).is_some()
+            && self
+                .child_window
+                .as_ref()
+                .is_some_and(|child| child.tracks_document(session.document()))
+    }
+
+    pub(crate) fn finish_rack_sampler_assignment(
+        &mut self,
+        session: &ProjectSession,
+        previous: &std::sync::Weak<ndms_project::ProjectDocument>,
+    ) {
+        if let Some(child) = &mut self.child_window {
+            child.finish_sample_assignment(session, previous);
+        }
+    }
+
     pub(crate) fn show_window(
         &mut self,
         ctx: &Context,
@@ -469,7 +510,11 @@ impl DeviceEditor {
                                 .filter_map(|(index, value)| Some((index, value?)))
                                 .filter(|(index, _)| address.supports_parameter(builtin, *index))
                                 .collect();
-                            address.write(card, chain, values, None, edits);
+                            if stage == DeviceKind::Instrument && builtin == super::sampler::KIND {
+                                address.write_sampler(card, None, None, values, edits);
+                            } else {
+                                address.write(card, chain, values, None, edits);
+                            }
                             preset_id = Some(&preset.id);
                         } else {
                             edits.push(Command::ApplyDevicePreset {
@@ -591,9 +636,17 @@ impl DeviceEditor {
                                         address,
                                         chain,
                                         parent: card,
+                                        sampler_position: self
+                                            .device_meters
+                                            .as_ref()
+                                            .filter(|_| page.builtin == super::sampler::KIND)
+                                            .and_then(|meters| {
+                                                address.sampler_position(chain, meters)
+                                            }),
                                     },
                                     edits,
                                     aurora,
+                                    &mut self.sampler,
                                 );
                             }
                         } else {

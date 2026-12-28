@@ -994,6 +994,125 @@ fn chamber_import(
 }
 
 #[test]
+fn script_sample_preview_is_one_confirmed_playback_request_bound_to_the_live_selection() {
+    use ndms_scripts::ScriptTransport;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let host = host();
+    let token = Cancellation::default();
+    let mut session = ProjectSession::new(document(json!([{"type":0}])));
+    let stamp = session.stamp();
+    let source = r#"tool({can:'change',run() {
+        const {path} = nota.search_samples({}).samples[0];
+        return nota.preview_file({path});
+    }});"#;
+    let current = Arc::new(AtomicBool::new(true));
+    let stage = |s: &ProjectSession| {
+        let active = current.clone();
+        let run = chamber_import(&host, s, source, move || active.load(Ordering::Acquire))
+            .with_playback_controls(s, 7)
+            .unwrap();
+        host.execute(run, &token).unwrap()
+    };
+    let staged = stage(&session);
+    assert!(staged.transport_action().is_some());
+    assert!(host.commit(&mut session, staged, &token).is_err());
+    let mut calls = vec![];
+    let mut apply = |s: &ProjectSession, action| {
+        assert_eq!(s.stamp(), stamp);
+        calls.push(action);
+        Ok(())
+    };
+    let stale = stage(&session);
+    current.store(false, Ordering::Release);
+    assert!(
+        host.commit_transport_action(
+            &mut session,
+            stale,
+            &token,
+            7,
+            ScriptTransport::default(),
+            &mut apply
+        )
+        .is_err()
+    );
+    current.store(true, Ordering::Release);
+    let staged = stage(&session);
+    let outcome = host
+        .commit_transport_action(
+            &mut session,
+            staged,
+            &token,
+            7,
+            ScriptTransport::default(),
+            &mut apply,
+        )
+        .unwrap();
+    assert_eq!(outcome.result, Value::Null);
+    let stop = "tool({can:'change',run(){return nota.stop_preview({});}});";
+    host.approve(Fingerprint::of(stop).unwrap());
+    let run = host
+        .prepare(&session, stop, json!({}))
+        .unwrap()
+        .with_playback_controls(&session, 7)
+        .unwrap();
+    let staged = host.execute(run, &token).unwrap();
+    host.commit_transport_action(
+        &mut session,
+        staged,
+        &token,
+        7,
+        ScriptTransport::default(),
+        &mut apply,
+    )
+    .unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_ne!(calls[0], calls[1]);
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
+    assert_eq!(session.document().sample_files().count(), 0);
+}
+
+#[test]
+fn script_sample_preview_rejects_missing_or_different_grants_and_mixed_actions() {
+    let host = host();
+    let token = Cancellation::default();
+    let session = ProjectSession::new(document(json!([{"type":0}])));
+    let source = "tool({can:'change',run(){return nota.preview_file({path:'ndms-sample:a1'});}});";
+    let run = chamber_import(&host, &session, source, || true);
+    assert!(host.execute(run, &token).is_err());
+    let run = host
+        .prepare(&session, source, json!({}))
+        .unwrap()
+        .with_shared_samples(shared_catalog(), || true)
+        .unwrap()
+        .with_playback_controls(&session, 7)
+        .unwrap();
+    assert!(host.execute(run, &token).is_err());
+    for body in [
+        "nota.preview_file({path:'ndms-sample:other'})",
+        "nota.preview_file({path:'/tmp/unapproved.wav'})",
+        "nota.preview_file({path:'ndms-sample:a1',extra:true})",
+        "nota.preview_file(['ndms-sample:a1'])",
+        "nota.preview_file({toJSON(){return ['ndms-sample:a1']}})",
+        "nota.preview_file({path:'ndms-sample:a1'});nota.stop_preview({})",
+        "nota.set_tempo({bpm:150});nota.preview_file({path:'ndms-sample:a1'})",
+        "nota.stop_preview({path:'ndms-sample:a1'})",
+        "nota.stop_preview([])",
+    ] {
+        let source = format!("tool({{can:'change',run(){{{body}}}}});");
+        let run = chamber_import(&host, &session, &source, || true)
+            .with_playback_controls(&session, 7)
+            .unwrap();
+        assert!(host.execute(run, &token).is_err(), "{body}");
+    }
+    assert!(!session.can_undo());
+}
+
+#[test]
 fn chamber_impulse_response_uses_staged_device_order_and_one_undo() {
     let host = host();
     let cancel = Cancellation::default();

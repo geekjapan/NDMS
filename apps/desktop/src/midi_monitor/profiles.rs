@@ -16,7 +16,10 @@ use super::mapping::{Control, Kind, Port};
 use super::surface::Protocol;
 
 mod arturia;
+mod classifier;
 mod editor;
+mod high_resolution;
+use high_resolution::Address;
 mod runtime;
 mod wizard;
 pub(super) use arturia::{MINILAB_MAIN, MINILAB_MCU, minilab_main_output, paired_minilab};
@@ -76,7 +79,7 @@ pub(crate) enum ProfileAction {
     TapTempo,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Encoder {
     Absolute,
     Twos,
@@ -146,12 +149,22 @@ pub(super) struct Profile {
     pickup: bool,
     patterns: Vec<PortPattern>,
     controls: BTreeMap<Control, Declaration>,
+    extended: BTreeMap<Address, Declaration>,
     original_controls: Option<BTreeMap<Control, Declaration>>,
     assignment_key: Option<ProfileKey>,
     learned_port: Option<Port>,
 }
 
 impl Profile {
+    pub fn has_editable_assignments(&self) -> bool {
+        self.protocol.is_none()
+            && !self
+                .original_controls
+                .as_ref()
+                .unwrap_or(&self.controls)
+                .is_empty()
+    }
+
     pub fn available_on(&self, port: Option<&Port>) -> bool {
         self.learned_port
             .as_ref()
@@ -595,6 +608,7 @@ impl Catalog {
                     .filter_map(|pattern| PortPattern::parse(pattern))
                     .collect(),
                 controls: BTreeMap::new(),
+                extended: BTreeMap::new(),
                 original_controls: None,
                 assignment_key: None,
                 learned_port: None,
@@ -830,20 +844,24 @@ fn parse(
     if root["match"].get("identity").is_some() {
         warn("Ignored MIDI identity matching.");
     }
-    let mut controls = BTreeMap::new();
+    let mut declarations = BTreeMap::new();
     if let Some(entries) = root["controls"].as_array() {
         if entries.len() > MAX_CONTROLS {
             return Err("Too many profile controls.");
         }
         for (index, entry) in entries.iter().enumerate() {
             match declaration(entry, !user) {
-                Ok((control, decl)) => {
-                    if let std::collections::btree_map::Entry::Vacant(slot) =
-                        controls.entry(control)
+                Ok((address, decl)) => {
+                    if let Some(&used) = declarations.keys().find(|&&used| address.conflicts(used))
                     {
-                        slot.insert(decl);
+                        let message = if address == used {
+                            "duplicate MIDI address."
+                        } else {
+                            "MIDI address overlaps another profile control."
+                        };
+                        warn(&format!("Control {}: {message}", index + 1));
                     } else {
-                        warn(&format!("Control {}: duplicate MIDI address.", index + 1));
+                        declarations.insert(address, decl);
                     }
                     if ["feedback", "motorised"]
                         .iter()
@@ -861,13 +879,22 @@ fn parse(
     } else if root.get("controls").is_some() {
         return Err("Expected an array of controls.");
     }
-    if !controls.values().any(|decl| {
+    if !declarations.values().any(|decl| {
         matches!(
             decl.role,
             Role::Fader(_) | Role::Knob(_) | Role::MasterFader
         )
     }) {
         return Err("Profile has no supported mixer controls.");
+    }
+    let mut controls = BTreeMap::new();
+    let mut extended = BTreeMap::new();
+    for (address, declaration) in declarations {
+        if let Address::Plain(control) = address {
+            controls.insert(control, declaration);
+        } else {
+            extended.insert(address, declaration);
+        }
     }
     Ok(Profile {
         id: id.into(),
@@ -878,6 +905,7 @@ fn parse(
         pickup: root["pickup"] != false,
         patterns,
         controls,
+        extended,
         original_controls: None,
         learned_port,
         assignment_key: Some(ProfileKey {
@@ -893,7 +921,7 @@ fn text(value: &Value, max: usize) -> Option<&str> {
         .filter(|s| !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control))
 }
 
-fn declaration(entry: &Value, shipped: bool) -> Result<(Control, Declaration), &'static str> {
+fn declaration(entry: &Value, shipped: bool) -> Result<(Address, Declaration), &'static str> {
     let index = |max| {
         entry["index"]
             .as_u64()
@@ -943,41 +971,98 @@ fn declaration(entry: &Value, shipped: bool) -> Result<(Control, Declaration), &
         }),
         _ => return Err("Unsupported mixer role."),
     };
-    let (kind, limit) = match entry["message"].as_str() {
-        Some("cc") => (Kind::Cc, 120),
-        Some("note") => (Kind::Note, 128),
-        _ => return Err("Only CC and note messages are supported."),
-    };
-    let number = entry["number"]
-        .as_u64()
-        .filter(|n| *n < limit)
-        .ok_or("Invalid MIDI number.")? as u8;
     let channel = entry["channel"]
         .as_u64()
         .filter(|c| (1..=16).contains(c))
         .ok_or("Invalid MIDI channel.")? as u8
         - 1;
+    let number = entry["number"].as_u64().ok_or("Invalid MIDI number.")?;
+    let address = match entry["message"].as_str() {
+        Some("cc") if number < 120 => Address::Plain(Control {
+            kind: Kind::Cc,
+            channel,
+            number: number as u8,
+        }),
+        Some("note") if number < 128 => Address::Plain(Control {
+            kind: Kind::Note,
+            channel,
+            number: number as u8,
+        }),
+        Some("cc14") if number < 32 => Address::Cc14 {
+            channel,
+            number: number as u8,
+        },
+        Some("nrpn") if number < 16384 => Address::Nrpn {
+            channel,
+            parameter: number as u16,
+        },
+        Some("cc" | "note" | "cc14" | "nrpn") => return Err("Invalid MIDI number."),
+        _ => return Err("Unsupported MIDI message."),
+    };
+    let plain_cc = matches!(address, Address::Plain(Control { kind: Kind::Cc, .. }));
     let encoder = match entry.get("encoder").map(Value::as_str) {
         None | Some(Some("absolute")) => Encoder::Absolute,
-        Some(Some("relative-twos")) if kind == Kind::Cc => Encoder::Twos,
-        Some(Some("relative-signbit")) if kind == Kind::Cc => Encoder::SignBit,
-        Some(Some("relative-offset")) if kind == Kind::Cc => Encoder::Offset,
-        Some(Some("relative-offset-direction")) if kind == Kind::Cc => Encoder::OffsetDirection,
+        Some(Some("relative-twos")) if plain_cc => Encoder::Twos,
+        Some(Some("relative-signbit")) if plain_cc => Encoder::SignBit,
+        Some(Some("relative-offset")) if plain_cc => Encoder::Offset,
+        Some(Some("relative-offset-direction")) if plain_cc => Encoder::OffsetDirection,
         _ => return Err("Unsupported encoder mode."),
     };
-    Ok((
-        Control {
-            kind,
-            channel,
-            number,
-        },
-        Declaration { role, encoder },
-    ))
+    Ok((address, Declaration { role, encoder }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f1055_profile_learning_loader_reports_overlapping_midi_addresses() {
+        let mut config = json!({
+            "format": 1, "id": "synthetic.hires", "name": "Synthetic high resolution",
+            "match": {"portNames": ["^Synthetic Mixer$"]},
+            "controls": [
+                {"message": "cc14", "role": "fader", "index": 1, "channel": 1, "number": 7},
+                {"message": "cc", "role": "fader", "index": 2, "channel": 1, "number": 39},
+                {"message": "cc", "role": "fader", "index": 3, "channel": 2, "number": 39}
+            ]
+        });
+        for hires_first in [true, false] {
+            let mut warnings = Vec::new();
+            let profile = parse(
+                config.to_string().as_bytes(),
+                true,
+                "synthetic".into(),
+                false,
+                &mut |message| warnings.push(message.to_owned()),
+            )
+            .unwrap();
+            assert_eq!(
+                warnings,
+                ["Control 2: MIDI address overlaps another profile control."]
+            );
+            assert_eq!(
+                profile.extended.contains_key(&Address::Cc14 {
+                    channel: 0,
+                    number: 7
+                }),
+                hires_first
+            );
+            assert_eq!(
+                profile.controls.contains_key(&Control {
+                    kind: Kind::Cc,
+                    channel: 0,
+                    number: 39
+                }),
+                !hires_first
+            );
+            assert!(profile.controls.contains_key(&Control {
+                kind: Kind::Cc,
+                channel: 1,
+                number: 39
+            }));
+            config["controls"].as_array_mut().unwrap().swap(0, 1);
+        }
+    }
 
     #[test]
     fn profile_loader_orders_first_user_match_then_shipped_fallback() -> io::Result<()> {

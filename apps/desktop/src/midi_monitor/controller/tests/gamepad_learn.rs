@@ -475,3 +475,142 @@ fn rack_midi_learn_gamepad_button_press_toggles_drum_pad_once() {
     input.drive(&mut controller, &mut project, 1, &sample(&[]));
     assert!(project.rack_state(rack).unwrap().chains[0].mute);
 }
+
+#[test]
+fn f2315_script_rack_learn_accepts_selected_midi_and_ignores_gamepad_buttons() {
+    use crate::midi_monitor::{Monitor, rack_learn as rack_mapping};
+    use ndms_scripts::MidiControllerAction;
+    use ndms_session::{DeviceKind, LaunchSource, RackEdit};
+
+    let scratch = tempfile::tempdir().unwrap();
+    let mut project = session(&scratch.path().join("controller.nota"), "Track");
+    let (track, rack) = super::rack_learn::rack(&mut project, DeviceKind::Audio, 5);
+    project
+        .apply(
+            project.stamp(),
+            &[Command::EditRack {
+                rack,
+                edit: RackEdit::AddChain {
+                    instrument_kind: None,
+                },
+            }],
+        )
+        .unwrap();
+
+    let ctx = Context::default();
+    let mut controller = Controller::default();
+    controller.preferences.source = Some(source());
+    controller.queue_timed_for_test(&project, [], true);
+    let lease = std::sync::Arc::new(());
+    controller.script_learn = Some(ScriptLearn {
+        lease: Arc::downgrade(&lease),
+        arm: Arc::new(()),
+        pending: None,
+    });
+    let mode = controller.rack_learn_mode().expect("script rack Learn");
+
+    let mut input = Input::new();
+    input.drive(
+        &mut controller,
+        &mut project,
+        1,
+        &[pad(1, &[], [0.0; AXES])],
+    );
+    let target = rack_mapping::Target {
+        rack,
+        chain: 0,
+        solo: false,
+    };
+    rack_mapping::queue_pick_for_test(&ctx, project.stamp(), target, mode);
+    controller.learn_rack = true;
+    assert!(
+        controller
+            .poll(
+                &ctx,
+                Some(&project),
+                Some(track),
+                true,
+                &mut |_, _, _, _| {}
+            )
+            .is_empty()
+    );
+    input.drive(
+        &mut controller,
+        &mut project,
+        20,
+        &[pad(1, &[0], [0.0; AXES])],
+    );
+    assert!(project.rack_midi_mappings().next().is_none());
+
+    controller.input_for_test().queue_packet_for_test(
+        MidiEvent::new(
+            midi_host_time(),
+            &[u32::from_be_bytes([0x20, 0xb0, 12, 127])],
+        )
+        .unwrap(),
+    );
+    let edits = controller.poll(
+        &ctx,
+        Some(&project),
+        Some(track),
+        true,
+        &mut |_, _, _, _| {},
+    );
+    assert_eq!(edits.len(), 1);
+    project.apply(project.stamp(), &edits).unwrap();
+    assert_eq!(
+        project.rack_midi_mappings().next().unwrap().4.source,
+        LaunchSource::Cc {
+            channel: 0,
+            number: 12
+        }
+    );
+
+    let mut monitor = Monitor {
+        controller,
+        ..Monitor::default()
+    };
+    monitor
+        .controller
+        .learn_target(LearnTarget::Fixed(track, Parameter::Mute));
+    let uid = monitor.mcp_input(&project).unwrap();
+    for action in [
+        MidiControllerAction::SetLearn(false),
+        MidiControllerAction::SetDeviceEnabled {
+            uid,
+            enabled: false,
+        },
+    ] {
+        let snapshot = monitor.script_controller_snapshot(&project).unwrap();
+        monitor
+            .apply_script_controller(&action, &project, &snapshot, &lease)
+            .unwrap();
+    }
+    assert!(project.document().manifest()["tracks"][1]["mute"] != true);
+    input.drive(
+        &mut monitor.controller,
+        &mut project,
+        20,
+        &[pad(1, &[], [0.0; AXES])],
+    );
+    input.drive(
+        &mut monitor.controller,
+        &mut project,
+        20,
+        &[pad(1, &[1], [0.0; AXES])],
+    );
+    assert!(project.document().manifest()["tracks"][1]["mute"] != true);
+    input.drive(
+        &mut monitor.controller,
+        &mut project,
+        20,
+        &[pad(1, &[], [0.0; AXES])],
+    );
+    input.drive(
+        &mut monitor.controller,
+        &mut project,
+        20,
+        &[pad(1, &[1], [0.0; AXES])],
+    );
+    assert_eq!(project.document().manifest()["tracks"][1]["mute"], true);
+}

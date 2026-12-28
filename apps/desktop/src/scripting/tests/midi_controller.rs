@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ndms_mcp::ControllerAction;
+use ndms_scripts::MidiControllerAction;
+
+use crate::{mcp_host::controllers::Grants, midi_monitor::Monitor};
+
+use super::*;
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+fn f2315_midi_controller_scripts_confirm_the_exact_owner_snapshot() {
+    let (_directory, _, mut session) = fixture(
+        br#"tool({can:"destroy", params:{operation:{type:"text"}, uid:{type:"text"}}, run({operation, uid}) {
+            switch (operation) {
+                case "clear": return nota.clear_midi_activity();
+                case "learn": return nota.set_midi_learn({armed:true});
+                case "disarm": return nota.set_midi_learn({armed:false});
+                case "pause": return nota.set_midi_device_enabled({uid, enabled:false});
+                case "resume": return nota.set_midi_device_enabled({uid, enabled:true});
+                case "remove": return nota.clear_midi_mappings();
+            }
+        }});"#,
+    );
+    let stamp = session.stamp();
+    let ctx = Context::default();
+    let mut panel = ScriptPanel::default();
+    panel.sync_project(&session);
+    panel
+        .handle(
+            Intent::Review(0),
+            &mut session,
+            &ctx,
+            ScriptTransport::default(),
+        )
+        .unwrap();
+    panel
+        .handle(
+            Intent::Approve,
+            &mut session,
+            &ctx,
+            ScriptTransport::default(),
+        )
+        .unwrap();
+    wait_for_approval(&mut panel, &mut session, &ctx);
+
+    let mut monitor = Monitor::default();
+    monitor.select_script_controller_fixture(&session, 1);
+    monitor.seed_script_controller_fixture(&session);
+    let uid = monitor.mcp_input(&session).unwrap();
+    let mut grants = Grants::default();
+    let run = |panel: &mut ScriptPanel,
+               session: &mut ProjectSession,
+               monitor: &Monitor,
+               grants: &Grants,
+               operation: &str| {
+        panel.review.as_mut().unwrap().arguments =
+            json!({"operation":operation, "uid":uid}).to_string();
+        panel.dispatch_local(
+            ScriptAction {
+                stamp,
+                intent: Intent::Run,
+            },
+            session,
+            &ctx,
+            ScriptTransport::default(),
+            None,
+            |session| (None, None, grants.controller_run(monitor, session)),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while panel.pending.is_some() {
+            assert!(Instant::now() < deadline);
+            assert!(!panel.poll(session, &ctx));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let confirm = |panel: &mut ScriptPanel,
+                   session: &mut ProjectSession,
+                   monitor: &mut Monitor,
+                   grants: &Grants,
+                   expected: MidiControllerAction,
+                   confirm: bool| {
+        let preview = panel
+            .confirmation
+            .as_ref()
+            .expect("pending controller review");
+        assert_eq!(preview.staged.midi_controller_action(), Some(&expected));
+        let action = ScriptAction {
+            stamp,
+            intent: Intent::ResolveEdits {
+                id: preview.id,
+                confirm,
+            },
+        };
+        if confirm {
+            assert!(panel.confirming_midi_controller(&action));
+            panel.resolve_midi_controller(
+                &action,
+                session,
+                &ctx,
+                true,
+                |session, scope, action| {
+                    grants.confirm_script_controller(monitor, session, scope, action)
+                },
+            );
+        } else {
+            panel.dispatch(action, session, &ctx, ScriptTransport::default());
+        }
+        assert!(panel.confirmation.is_none());
+    };
+    let read = |monitor: &mut Monitor, session: &ProjectSession, action| {
+        monitor.mcp(&action, session, Some(&uid)).unwrap()
+    };
+    let outcome = |panel: &ScriptPanel| {
+        assert!(
+            panel
+                .feedback
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .outcome
+                .result
+                .is_null()
+        );
+    };
+
+    run(&mut panel, &mut session, &monitor, &grants, "clear");
+    assert!(panel.feedback.as_ref().unwrap().is_err());
+    assert!(panel.confirmation.is_none());
+
+    grants.set_script_controls_fixture(&monitor, &session, true, false);
+    assert!(
+        grants
+            .script_snapshot(&mut monitor, &session, || json!(null))
+            .is_none()
+    );
+    run(&mut panel, &mut session, &monitor, &grants, "remove");
+    assert!(panel.feedback.as_ref().unwrap().is_err());
+    assert!(panel.confirmation.is_none());
+    assert_eq!(
+        read(&mut monitor, &session, ControllerAction::Mappings)
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    run(&mut panel, &mut session, &monitor, &grants, "clear");
+    assert_eq!(
+        read(&mut monitor, &session, ControllerAction::Activity)[0]["lastValue"],
+        42
+    );
+    confirm(
+        &mut panel,
+        &mut session,
+        &mut monitor,
+        &grants,
+        MidiControllerAction::ClearActivity,
+        false,
+    );
+    assert_eq!(
+        read(&mut monitor, &session, ControllerAction::Activity)[0]["lastValue"],
+        42
+    );
+
+    run(&mut panel, &mut session, &monitor, &grants, "clear");
+    confirm(
+        &mut panel,
+        &mut session,
+        &mut monitor,
+        &grants,
+        MidiControllerAction::ClearActivity,
+        true,
+    );
+    outcome(&panel);
+    assert_eq!(
+        read(&mut monitor, &session, ControllerAction::Activity),
+        json!([])
+    );
+
+    run(&mut panel, &mut session, &monitor, &grants, "learn");
+    assert!(!monitor.script_controller_learn_armed());
+    monitor.seed_script_controller_fixture(&session);
+    confirm(
+        &mut panel,
+        &mut session,
+        &mut monitor,
+        &grants,
+        MidiControllerAction::SetLearn(true),
+        true,
+    );
+    assert!(panel.feedback.as_ref().unwrap().is_err());
+    assert!(!monitor.script_controller_learn_armed());
+
+    for (operation, armed) in [("learn", true), ("disarm", false)] {
+        run(&mut panel, &mut session, &monitor, &grants, operation);
+        confirm(
+            &mut panel,
+            &mut session,
+            &mut monitor,
+            &grants,
+            MidiControllerAction::SetLearn(armed),
+            true,
+        );
+        outcome(&panel);
+        assert_eq!(monitor.script_controller_learn_armed(), armed);
+    }
+
+    run(&mut panel, &mut session, &monitor, &grants, "learn");
+    monitor.select_script_controller_fixture(&session, 1);
+    assert_eq!(monitor.mcp_input(&session).as_deref(), Some(uid.as_str()));
+    confirm(
+        &mut panel,
+        &mut session,
+        &mut monitor,
+        &grants,
+        MidiControllerAction::SetLearn(true),
+        true,
+    );
+    assert!(panel.feedback.as_ref().unwrap().is_err());
+    assert!(!monitor.script_controller_learn_armed());
+    assert!(grants.controller_run(&monitor, &session).is_none());
+
+    grants.set_script_controls_fixture(&monitor, &session, true, true);
+    for (operation, enabled) in [("pause", false), ("resume", true)] {
+        run(&mut panel, &mut session, &monitor, &grants, operation);
+        assert_eq!(
+            read(&mut monitor, &session, ControllerAction::Devices)[0]["enabled"],
+            !enabled
+        );
+        confirm(
+            &mut panel,
+            &mut session,
+            &mut monitor,
+            &grants,
+            MidiControllerAction::SetDeviceEnabled {
+                uid: uid.clone(),
+                enabled,
+            },
+            true,
+        );
+        outcome(&panel);
+        assert_eq!(
+            read(&mut monitor, &session, ControllerAction::Devices)[0]["enabled"],
+            enabled
+        );
+    }
+
+    run(&mut panel, &mut session, &monitor, &grants, "remove");
+    grants.set_script_controls_fixture(&monitor, &session, true, false);
+    grants.set_script_controls_fixture(&monitor, &session, true, true);
+    confirm(
+        &mut panel,
+        &mut session,
+        &mut monitor,
+        &grants,
+        MidiControllerAction::ClearMappings,
+        true,
+    );
+    assert!(panel.feedback.as_ref().unwrap().is_err());
+    assert_eq!(
+        read(&mut monitor, &session, ControllerAction::Mappings)
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    run(&mut panel, &mut session, &monitor, &grants, "remove");
+    confirm(
+        &mut panel,
+        &mut session,
+        &mut monitor,
+        &grants,
+        MidiControllerAction::ClearMappings,
+        true,
+    );
+    outcome(&panel);
+    assert_eq!(
+        read(&mut monitor, &session, ControllerAction::Mappings),
+        json!([])
+    );
+    monitor.select_script_controller_fixture(&session, 2);
+    let other = monitor.mcp_input(&session).unwrap();
+    assert_eq!(
+        monitor
+            .mcp(&ControllerAction::Mappings, &session, Some(&other))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+fn f2315_desktop_controller_dispatch_rechecks_busy_state_and_active_profile() {
+    let (_directory, _, original) = fixture(
+        br#"tool({can:"change", params:{armed:{type:"bool"}}, run({armed}) {
+            return nota.set_midi_learn({armed});
+        }});"#,
+    );
+    let ctx = Context::default();
+    let mut app = crate::Desktop::empty(None, Vec::new());
+    app.show_welcome = false;
+    app.scripts_visible = true;
+    app.workspace = Some(crate::Workspace::new(
+        original.document().clone(),
+        &ctx,
+        false,
+    ));
+    let session = &app.workspace.as_ref().unwrap().session;
+    let stamp = session.stamp();
+    app.midi_monitor
+        .select_script_controller_fixture(session, 1);
+    app.mcp
+        .host
+        .controllers
+        .set_script_controls_fixture(&app.midi_monitor, session, true, false);
+    let dispatch = |app: &mut crate::Desktop, intent| {
+        app.dispatch(crate::Action::Script(ScriptAction { stamp, intent }), &ctx);
+    };
+    dispatch(&mut app, Intent::Review(0));
+    dispatch(&mut app, Intent::Approve);
+    wait_for_approval(
+        &mut app.scripts,
+        &mut app.workspace.as_mut().unwrap().session,
+        &ctx,
+    );
+
+    let request = |app: &mut crate::Desktop, armed| {
+        app.scripts.review.as_mut().unwrap().arguments = json!({"armed": armed}).to_string();
+        dispatch(app, Intent::Run);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.scripts.pending.is_some() {
+            assert!(Instant::now() < deadline);
+            app.scripts
+                .poll(&mut app.workspace.as_mut().unwrap().session, &ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let staged = app
+            .scripts
+            .confirmation
+            .as_ref()
+            .expect("controller confirmation");
+        assert_eq!(
+            staged.staged.midi_controller_action(),
+            Some(&MidiControllerAction::SetLearn(armed))
+        );
+        staged.id
+    };
+    let confirm =
+        |app: &mut crate::Desktop, id| dispatch(app, Intent::ResolveEdits { id, confirm: true });
+
+    let id = request(&mut app, true);
+    app.analysis.stage_conversion_for_test();
+    assert!(app.operation_modal_active());
+    confirm(&mut app, id);
+    assert!(app.scripts.feedback.as_ref().unwrap().is_err());
+    assert!(!app.midi_monitor.script_controller_learn_armed());
+    app.analysis.discard_conversion();
+
+    let id = request(&mut app, true);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let uid = app.midi_monitor.mcp_input(session).unwrap();
+    let changed = app
+        .midi_monitor
+        .mcp(
+            &ControllerAction::SetController {
+                uid: uid.clone(),
+                profile: Some("midi-mixer".into()),
+                enabled: None,
+                pickup: None,
+            },
+            session,
+            Some(&uid),
+        )
+        .unwrap();
+    assert_eq!(changed["profileId"], "midi-mixer");
+    confirm(&mut app, id);
+    assert!(app.scripts.feedback.as_ref().unwrap().is_err());
+    assert!(!app.midi_monitor.script_controller_learn_armed());
+
+    let id = request(&mut app, true);
+    confirm(&mut app, id);
+    assert!(app.scripts.feedback.as_ref().unwrap().is_ok());
+    assert!(app.midi_monitor.script_controller_learn_armed());
+    let id = request(&mut app, false);
+    confirm(&mut app, id);
+    assert!(app.scripts.feedback.as_ref().unwrap().is_ok());
+    assert!(!app.midi_monitor.script_controller_learn_armed());
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+}

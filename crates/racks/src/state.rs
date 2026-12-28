@@ -187,6 +187,17 @@ pub struct EmbeddedSample {
     pub samples: Vec<f32>,
 }
 
+impl EmbeddedSample {
+    /// The Sampler authoring helpers distinguish a loaded source by its sample field.
+    pub fn editor_settings(&self) -> serde_json::Value {
+        serde_json::json!({
+            "rootNote": self.root,
+            "loop": self.loop_enabled,
+            "sample": (!self.samples.is_empty()).then_some("Embedded sample"),
+        })
+    }
+}
+
 impl RackState {
     pub fn empty(kind: RackKind) -> Self {
         Self {

@@ -22,6 +22,8 @@ mod controller;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod mcp;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub(crate) use mcp::{ScriptControllerSnapshot, ScriptInputScope};
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod minilab;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod profiles;
@@ -386,6 +388,7 @@ impl Monitor {
         if !still_approved() {
             return None;
         }
+        self.controller.profile_configuration_changed();
         self.controller.rematch_profile(&profiles);
         self.companion.rematch_profile(&profiles);
         for controller in self.simulated.values_mut() {
@@ -415,9 +418,7 @@ impl Monitor {
             hosted::prepare_card(_ctx, self.controller.card_controls(_session));
             rack_learn::prepare(
                 _ctx,
-                (self.controller.learn_rack || self.controller.learn_armed)
-                    && self.controller.learn_input_available()
-                    && _session.is_some(),
+                _session.and_then(|_| self.controller.rack_learn_mode()),
             );
             cue_learn::prepare(
                 _ctx,

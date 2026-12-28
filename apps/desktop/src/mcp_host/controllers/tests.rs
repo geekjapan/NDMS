@@ -10,6 +10,52 @@ use serde_json::{Value, json};
 use super::*;
 
 #[test]
+fn f2315_parameter_pass_withdraws_script_learn_before_the_next_midi_poll() {
+    use crate::{Action, Workspace};
+    use ndms_project::ProjectDocument;
+
+    let ctx = Context::default();
+    let mut app = Desktop::empty(None, Vec::new());
+    app.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
+    app.show_welcome = false;
+    app.dispatch(Action::ToggleTempoRecording, &ctx);
+    app.playback.playing = true;
+    app.playback.beat = 2.0;
+    let session = &app.workspace.as_ref().unwrap().session;
+    let stamp = session.stamp();
+    app.midi_monitor
+        .select_script_controller_fixture(session, 1);
+    let expected = app
+        .midi_monitor
+        .script_controller_snapshot(session)
+        .unwrap();
+    let lease = Arc::new(());
+    app.midi_monitor
+        .apply_script_controller(
+            &MidiControllerAction::SetLearn(true),
+            session,
+            &expected,
+            &lease,
+        )
+        .unwrap();
+    app.poll_midi_controller(&ctx);
+    assert!(app.midi_monitor.script_controller_learn_armed());
+    app.dispatch(
+        Action::ControllerCommands(vec![ndms_session::Command::SetMasterVolume {
+            volume: 0.25,
+        }]),
+        &ctx,
+    );
+    assert!(app.parameter_recording_pending());
+    assert!(!app.recording.busy());
+    assert!(app.midi_monitor.script_controller_learn_armed());
+    app.poll_midi_controller(&ctx);
+    assert!(!app.midi_monitor.script_controller_learn_armed());
+    assert!(app.parameter_recording_pending());
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+}
+
+#[test]
 fn session_selection_http_shares_only_the_current_session_view() {
     use crate::mcp_host::appearance::http_tests;
     use ndms_project::ProjectDocument;

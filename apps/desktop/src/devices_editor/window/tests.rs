@@ -1745,3 +1745,547 @@ zone f=0 root={root} klo=56 khi=70
         vec![before.chains[1].instrument.payload.rack().unwrap().chains[1].clone()]
     );
 }
+
+#[test]
+fn f2013_rack_sampler_popup_edits_only_its_own_sample_and_rejects_stale_edits() {
+    use ndms_instruments::{SamplerPlayback, sampler_controls, sampler_editor_program};
+    use ndms_racks::{Chain, Child, EmbeddedSample, MacroMapping, Payload, RackKind, RackState};
+
+    fn sampler_chain(name: &str, root: i32, trigger: i32, frames: i64) -> Chain {
+        Chain {
+            name: name.into(),
+            trigger,
+            instrument: Child {
+                kind: 1,
+                ..Child::default()
+            },
+            sampler: Some(EmbeddedSample {
+                channels: 1,
+                root,
+                loop_enabled: true,
+                frames,
+                sample_rate: 48_000.0,
+                samples: (0..frames)
+                    .map(|frame| {
+                        if (frames / 4..frames * 3 / 4).contains(&frame) {
+                            if frame % 16 < 8 { 0.7 } else { -0.7 }
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect(),
+            }),
+            ..Chain::default()
+        }
+    }
+
+    for nested in [false, true] {
+        let mut root = RackState::empty(RackKind::Instrument);
+        let mut samplers = RackState::empty(if nested {
+            RackKind::Drum
+        } else {
+            RackKind::Instrument
+        });
+        samplers.chains = vec![
+            sampler_chain("Selected sampler", 60, if nested { 36 } else { -1 }, 4_800),
+            sampler_chain("Untouched sampler", 67, if nested { 37 } else { -1 }, 2_400),
+        ];
+        samplers.mappings.push(MacroMapping {
+            macro_index: 0,
+            chain: 0,
+            device: -1,
+            parameter: 21,
+            min: 0.0,
+            max: 1.0,
+            curve: 0,
+        });
+        if nested {
+            root.chains.push(Chain {
+                name: "Percussion".into(),
+                instrument: Child {
+                    kind: 4,
+                    payload: Payload::Rack(Box::new(samplers)),
+                    ..Child::default()
+                },
+                ..Chain::default()
+            });
+        } else {
+            root = samplers;
+        }
+        let (document, state) = project()
+            .with_plugin_state(&root.encode().unwrap())
+            .unwrap();
+        let staged = ndms_project::PreparedAudio::stage(
+            std::sync::Arc::new(ndms_media::Audio {
+                sample_rate: 48_000,
+                frames: (0..960)
+                    .map(|frame| [0.25 + frame as f32 / 4000.0, -0.5])
+                    .collect(),
+            }),
+            2,
+        )
+        .unwrap();
+        let source = staged.path().to_str().unwrap().to_owned();
+        let document = document.with_prepared_audio_asset(staged).unwrap();
+        let mut manifest = document.manifest().clone();
+        manifest["tracks"][0]["audioClips"] = json!([
+            { "sample": source, "name": "Drop source", "startBeat": 0.0,
+              "lengthFrames": 480, "reversed": true }
+        ]);
+        manifest["tracks"][0]["sessionSlots"] = json!([
+            { "scene": 0, "audio": { "sample": source, "name": "Loader source",
+              "lengthFrames": 480 } }
+        ]);
+        manifest["tracks"].as_array_mut().unwrap().push(json!({
+            "type": 1, "name": "Samples", "instrument": {"kind": 3, "state": state}
+        }));
+        let mut test = DesktopTest::with_project(document.with_manifest(manifest).unwrap());
+        test.app.settings.current.language = Language::English;
+        let track = test.session().track_id(2).unwrap();
+        let rack = test
+            .session()
+            .device_id(track, DeviceKind::Instrument, 0)
+            .unwrap();
+        test.dispatch(vec![Action::SelectTrack(track)]);
+        test.open_control("Instrument Rack");
+        if nested {
+            test.open_control("Percussion");
+            test.open_control("Drum Rack: Dedicated device editor");
+            test.until_visible("Dock device editor");
+            test.open_control("Chain");
+        } else {
+            test.open_control("Selected sampler");
+        }
+        test.open_control("Sampler: Device parameters");
+        let (tree, gui) = test.until_visible("Dedicated device editor");
+        assert!(control(&tree, "Zoom in").is_none());
+        assert!(test.press(gui).is_empty());
+        test.until_visible("Zoom in");
+
+        let sample_rack = |rack: RackState| {
+            if nested {
+                rack.chains[0].instrument.payload.rack().unwrap().clone()
+            } else {
+                rack
+            }
+        };
+        let before = test.session().rack_state(rack).unwrap();
+        let before_samplers = sample_rack(before.clone());
+        test.open_control("Next preset");
+        let initialized = sample_rack(test.session().rack_state(rack).unwrap());
+        let child = &initialized.chains[0];
+        let embedded = child.sampler.as_ref().unwrap();
+        assert_eq!(Some(embedded), before_samplers.chains[0].sampler.as_ref());
+        assert_eq!(
+            sampler_controls(
+                &embedded.editor_settings(),
+                child.instrument.payload.bytes()
+            )
+            .unwrap()[7],
+            0.0
+        );
+        assert_eq!(initialized.chains[1], before_samplers.chains[1]);
+        assert_eq!(initialized.mappings, before_samplers.mappings);
+
+        test.open_control("Device parameters");
+        let (tree, _) = test.until_visible("loopstart");
+        let id = tree
+            .nodes
+            .iter()
+            .find_map(|(id, node)| {
+                (node.label() == Some("loopstart") && node.supports_action(AccessAction::SetValue))
+                    .then_some(*id)
+            })
+            .expect("loop start is an editable numeric control");
+        let (_, actions) = test.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+            action: AccessAction::SetValue,
+            target: id,
+            data: Some(egui::accesskit::ActionData::NumericValue(1.0)),
+        })]);
+        assert_eq!(actions.len(), 1);
+        test.dispatch(actions);
+        test.open_control("Next preset"); // One-Shot leaves the sample range and loop mode intact.
+        let stamp = test.session().stamp();
+        let loop_off = test.session().rack_state(rack).unwrap();
+        let sampler = sample_rack(loop_off.clone());
+        let child = &sampler.chains[0];
+        let parameters = sampler_controls(
+            &child.sampler.as_ref().unwrap().editor_settings(),
+            child.instrument.payload.bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            [parameters[5], parameters[7], parameters[8]],
+            [1.0, 0.0, 1.0]
+        );
+        test.open_control("Next preset"); // Gated Hold requests a loop with no playable frames.
+        assert!(test.app.notice.take().unwrap().error);
+        assert_eq!(test.session().stamp(), stamp);
+        assert_eq!(test.session().rack_state(rack).unwrap(), loop_off);
+        test.dispatch(vec![Action::Undo, Action::Undo, Action::Undo]);
+        assert_eq!(test.session().rack_state(rack).unwrap(), before);
+        test.open_control("Dedicated device editor");
+        test.until_visible("Zoom in");
+
+        let source_track = test.session().track_id(0).unwrap();
+        let source_track_before = test.session().document().manifest()["tracks"][0].clone();
+        let source_clip = test
+            .session()
+            .clip_id(source_track, ndms_session::ClipKind::Audio, 0)
+            .unwrap();
+        let queue_drop = |test: &mut DesktopTest| {
+            let point =
+                crate::devices_editor::tests::text_position(&test.shapes, "Choose project clip");
+            egui::DragAndDrop::set_payload(
+                &test.ctx,
+                crate::browser::ClipSample {
+                    stamp: test.session().stamp(),
+                    clip: source_clip,
+                },
+            );
+            assert!(
+                test.frame(vec![
+                    Event::PointerMoved(point),
+                    Event::PointerButton {
+                        pos: point,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ])
+                .1
+                .is_empty()
+            );
+            assert!(
+                test.frame(vec![Event::PointerButton {
+                    pos: point,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }])
+                .1
+                .is_empty()
+            );
+        };
+        if nested {
+            queue_drop(&mut test);
+        } else {
+            assert!(test.click_text("Choose project clip").is_empty());
+            assert!(test.click_text("Loader source").is_empty());
+        }
+        let stamp = test.session().stamp();
+        assert_eq!(test.session().rack_state(rack).unwrap(), before);
+        test.app.tick_card_job(&test.ctx);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while test.app.card_job.is_some() {
+            assert!(Instant::now() < deadline);
+            test.app.tick_card_job(&test.ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let notice = test.app.notice.take().expect("clip assignment status");
+        assert!(!notice.error, "{}", notice.message);
+        assert_eq!(test.session().stamp().revision, stamp.revision + 1);
+        assert_eq!(
+            test.session().document().manifest()["tracks"][0],
+            source_track_before
+        );
+        let imported_rack = test.session().rack_state(rack).unwrap();
+        let imported = sample_rack(imported_rack.clone());
+        assert_eq!(imported.chains[1], before_samplers.chains[1]);
+        assert_eq!(imported.mappings, before_samplers.mappings);
+        let sample = imported.chains[0].sampler.as_ref().unwrap();
+        assert_eq!((sample.channels, sample.frames, sample.root), (2, 480, 60));
+        assert_eq!([sample.samples[1], sample.samples[481]], [0.0, -0.5]);
+        if nested {
+            assert!(sample.samples[360] > sample.samples[600]);
+        } else {
+            assert!(sample.samples[360] < sample.samples[600]);
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let bundle = folder.path().join("Imported Rack Sampler.nota");
+        ndms_storage::save_as(test.session().document(), &bundle).unwrap();
+        let reopened = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+        let id = reopened
+            .device_id(reopened.track_id(2).unwrap(), DeviceKind::Instrument, 0)
+            .unwrap();
+        assert_eq!(reopened.rack_state(id).unwrap(), imported_rack);
+        test.until_visible("Zoom in");
+        test.dispatch(vec![Action::Undo]);
+        assert_eq!(test.session().rack_state(rack).unwrap(), before);
+        test.dispatch(vec![Action::Redo]);
+        assert_eq!(test.session().rack_state(rack).unwrap(), imported_rack);
+        test.dispatch(vec![Action::Undo]);
+        test.until_visible("Zoom in");
+
+        let marker = test
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect)
+                    if rect.fill == crate::theme::WELL && rect.rect.height() == 116.0 =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .expect("embedded sample waveform");
+        let from = marker.left_top() + egui::vec2(1.0, 7.0);
+        let to = egui::pos2(marker.center().x, from.y);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        let stamp = test.session().stamp();
+        assert!(
+            test.frame(vec![Event::PointerMoved(from), button(from, true)])
+                .1
+                .is_empty()
+        );
+        assert!(test.frame(vec![Event::PointerMoved(to)]).1.is_empty());
+        let (_, actions) = test.frame(vec![button(to, false)]);
+        assert_eq!(actions.len(), 1);
+        test.dispatch(actions);
+        assert_eq!(test.session().stamp().revision, stamp.revision + 1);
+        let trimmed = test.session().rack_state(rack).unwrap();
+        let edited = sample_rack(trimmed.clone());
+        let selected = &edited.chains[0];
+        let asset = selected.sampler.as_ref().unwrap();
+        assert_eq!(Some(asset), before_samplers.chains[0].sampler.as_ref());
+        let values = sampler_controls(
+            &asset.editor_settings(),
+            selected.instrument.payload.bytes(),
+        )
+        .unwrap();
+        assert_eq!([values[4], values[7], values[8]], [0.5, 0.5, 0.5]);
+
+        assert!(test.click_text("Pitch").is_empty());
+        let actions = test.click_text("C♯4");
+        assert!(
+            matches!(actions.as_slice(), [Action::PanelCommands(_, commands)]
+                if matches!(commands.as_slice(),
+                    [Command::EditRack { edit: RackEdit::EditSampler { root: Some(61), .. }, .. }]
+                    | [Command::EditNestedDrumRack { edit: RackEdit::EditSampler { root: Some(61), .. }, .. }])
+            )
+        );
+        test.dispatch(actions);
+        assert_eq!(
+            sample_rack(test.session().rack_state(rack).unwrap()).chains[0]
+                .sampler
+                .as_ref()
+                .unwrap()
+                .root,
+            61,
+        );
+        test.until_visible("Dock device editor");
+        test.open_control("Sample");
+        assert!(test.click_text("Repitch").is_empty());
+        let actions = test.click_text("Stretch");
+        assert_eq!(actions.len(), 1);
+        test.dispatch(actions);
+        let after = test.session().rack_state(rack).unwrap();
+        let samplers = sample_rack(after.clone());
+        assert_eq!(samplers.chains[1], before_samplers.chains[1]);
+        assert_eq!(samplers.mappings, before_samplers.mappings);
+        let sample = samplers.chains[0].sampler.as_ref().unwrap();
+        assert_eq!(sample.root, 61);
+        assert_eq!(sample.samples, asset.samples);
+        let payload = samplers.chains[0].instrument.payload.bytes();
+        assert_eq!(
+            sampler_controls(&sample.editor_settings(), payload).unwrap(),
+            values
+        );
+        assert_eq!(
+            sampler_editor_program(&sample.editor_settings(), payload)
+                .unwrap()
+                .playback,
+            SamplerPlayback::Stretch,
+        );
+
+        let folder = tempfile::tempdir().unwrap();
+        let bundle = folder.path().join("Rack Sampler.nota");
+        ndms_storage::save_as(test.session().document(), &bundle).unwrap();
+        let reopened = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+        let reopened_rack = reopened
+            .device_id(reopened.track_id(2).unwrap(), DeviceKind::Instrument, 0)
+            .unwrap();
+        assert_eq!(reopened.rack_state(reopened_rack).unwrap(), after);
+
+        let preset =
+            ndms_session::preset::capture_rack(test.session(), track, DeviceKind::Instrument, 0)
+                .unwrap();
+        let mut fresh = ProjectSession::new(ProjectDocument::new());
+        fresh
+            .apply(
+                fresh.stamp(),
+                &[Command::ApplyRackPreset {
+                    target: ndms_session::preset::PresetTarget::NewTrack,
+                    kind: DeviceKind::Instrument,
+                    builtin_kind: 3,
+                    preset: std::sync::Arc::new(preset),
+                }],
+            )
+            .unwrap();
+        let fresh_rack = fresh
+            .device_id(fresh.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+            .unwrap();
+        assert_eq!(fresh.rack_state(fresh_rack).unwrap(), after);
+        let edit = RackEdit::DuplicateChain { chain: 0, index: 1 };
+        let duplicate = if nested {
+            Command::EditNestedDrumRack {
+                rack: fresh_rack,
+                outer_chain: 0,
+                edit,
+            }
+        } else {
+            Command::EditRack {
+                rack: fresh_rack,
+                edit,
+            }
+        };
+        fresh.apply(fresh.stamp(), &[duplicate]).unwrap();
+        let copied = sample_rack(fresh.rack_state(fresh_rack).unwrap());
+        assert_eq!(copied.chains[1], samplers.chains[0]);
+        assert_eq!(copied.chains[2], samplers.chains[1]);
+
+        test.dispatch(vec![Action::Undo, Action::Undo]);
+        assert_eq!(test.session().rack_state(rack).unwrap(), trimmed);
+        test.dispatch(vec![Action::Undo]);
+        assert_eq!(test.session().rack_state(rack).unwrap(), before);
+        test.dispatch(vec![Action::Redo, Action::Redo, Action::Redo]);
+        assert_eq!(test.session().rack_state(rack).unwrap(), after);
+
+        test.open_control("Pitch");
+        let (_, note) = test.until_visible("D4");
+        let late = test.press(note);
+        test.open_control("Sample");
+        test.until_visible("Zoom in");
+        queue_drop(&mut test);
+        assert!(
+            matches!(late.as_slice(), [Action::PanelCommands(stamp, commands)]
+            if *stamp == test.session().stamp() && !commands.is_empty())
+        );
+        let edit = RackEdit::RemoveChain { chain: 0 };
+        let remove = if nested {
+            Command::EditNestedDrumRack {
+                rack,
+                outer_chain: 0,
+                edit,
+            }
+        } else {
+            Command::EditRack { rack, edit }
+        };
+        test.dispatch(vec![Action::PanelCommands(
+            test.session().stamp(),
+            vec![remove],
+        )]);
+        let (tree, actions) = test.frame(vec![]);
+        assert!(actions.is_empty());
+        assert!(control(&tree, "Dock device editor").is_none());
+        test.dispatch(late);
+        assert!(test.app.notice.take().unwrap().error);
+        test.app.tick_card_job(&test.ctx);
+        assert!(test.app.notice.take().unwrap().error);
+        assert!(test.app.card_job.is_none());
+        let remaining = sample_rack(test.session().rack_state(rack).unwrap());
+        assert_eq!(remaining.chains, vec![before_samplers.chains[1].clone()]);
+    }
+}
+
+#[test]
+fn f2013_rack_sampler_replacement_keeps_the_activated_fx_identity() {
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+    use ndms_session::{ClipKind, PreparedSampleTarget, RackHostedAddress};
+
+    let plugin = ndms_plugins::PluginId::AppleLowPass;
+    let mut state = RackState::empty(RackKind::Instrument);
+    state.chains.push(Chain {
+        instrument: Child {
+            kind: 1,
+            ..Child::default()
+        },
+        effects: vec![Child {
+            plugin_id: plugin.to_string(),
+            bypassed: true,
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    let source = ndms_project::PreparedAudio::stage(
+        std::sync::Arc::new(ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.2; 2]; 960],
+        }),
+        1,
+    )
+    .unwrap();
+    let mut document = ProjectDocument::new()
+        .with_prepared_audio_asset(source.clone())
+        .unwrap();
+    let (with_state, reference) = document
+        .with_plugin_state(&state.encode().unwrap())
+        .unwrap();
+    document = with_state.with_manifest(json!({
+        "formatVersion": 39,
+        "tracks": [
+            { "type": 0, "audioClips": [{ "sample": source.path(), "startBeat": 0, "lengthFrames": 480 }] },
+            { "type": 1, "instrument": { "kind": 3, "state": reference } }
+        ]
+    })).unwrap();
+    let mut session = ProjectSession::new(document);
+    let track = session.track_id(1).unwrap();
+    let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let address = RackHostedAddress {
+        drum: None,
+        chain: 0,
+        slot: Some(0),
+    };
+    session
+        .apply(
+            session.stamp(),
+            &[Command::EditRack {
+                rack,
+                edit: RackEdit::ActivateHostedChild {
+                    chain: 0,
+                    slot: Some(0),
+                    plugin_id: plugin,
+                },
+            }],
+        )
+        .unwrap();
+    let fx = session.rack_hosted_id(rack, address).unwrap();
+    let before = session.rack_state(rack).unwrap();
+    let clip = session
+        .clip_id(session.track_id(0).unwrap(), ClipKind::Audio, 0)
+        .unwrap();
+    let prepare = session
+        .prepare_clip_sample(
+            session.stamp(),
+            clip,
+            PreparedSampleTarget::RackSamplerPopup {
+                rack,
+                outer_chain: None,
+                chain: 0,
+            },
+        )
+        .unwrap();
+    session.commit_preview(prepare().unwrap()).unwrap();
+    let after = session.rack_state(rack).unwrap();
+    assert_eq!(after.chains[0].sampler.as_ref().unwrap().frames, 480);
+    assert_eq!(after.chains[0].effects, before.chains[0].effects);
+
+    let assert_binding = |session: &ProjectSession| {
+        assert_eq!(session.rack_hosted_id(rack, address), Some(fx));
+        let binding = session.hosted_rack_child(track, rack, fx, plugin).unwrap();
+        assert_eq!(binding.address, address);
+        assert!(!binding.bypassed);
+    };
+    assert_binding(&session);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+    assert_binding(&session);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), after);
+    assert_binding(&session);
+}

@@ -71,7 +71,7 @@ fn controller(project: &ProjectSession) -> Controller {
 }
 
 pub(super) fn pick(ctx: &Context, project: &ProjectSession, target: Target, label: &str) {
-    rack_learn::prepare(ctx, true);
+    rack_learn::prepare(ctx, Some(rack_learn::Mode::Shared));
     let frame = |events| {
         ctx.run(
             RawInput {
