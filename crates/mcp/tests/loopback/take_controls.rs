@@ -286,3 +286,114 @@ fn f2195_a_reviewed_stop_outlasts_the_dispatch_deadline_and_ends_with_either_gra
         }
     });
 }
+
+#[test]
+fn f2195_a_landing_stop_outlasts_its_own_revisions_but_not_the_project() {
+    // The client only starts checking the project after the dispatch deadline.
+    thread::scope(|scope| {
+        for replaced in [false, true] {
+            scope.spawn(move || {
+                let mut session = ProjectSession::new(ProjectDocument::new());
+                let mut server = take_server(&mut session);
+                let before = session.stamp();
+                let mut held: Option<HostRequest> = None;
+                let started = Instant::now();
+                let mut landed = 0;
+                let reply = recorder::wait_for_call(
+                    &mut server,
+                    &mut session,
+                    |client| client.tool("stop", json!({}), None),
+                    |server, session| {
+                        server.poll_during_session_recording(
+                            session,
+                            TransportView::default(),
+                            |_, request| {
+                                request.begin_landing();
+                                held = Some(request);
+                            },
+                        );
+                        let step = Duration::from_millis(3300 + 300 * landed);
+                        if landed > 2 || started.elapsed() < step {
+                            return;
+                        }
+                        landed += 1;
+                        if replaced {
+                            *session = ProjectSession::new(ProjectDocument::new());
+                        } else if landed < 3 {
+                            session
+                                .apply(
+                                    session.stamp(),
+                                    &[Command::CreateTrack {
+                                        kind: TrackKind::Audio,
+                                        name: format!("Take {landed}"),
+                                    }],
+                                )
+                                .unwrap();
+                            assert!(!held.as_ref().unwrap().is_cancelled());
+                        } else {
+                            let request = held.take().unwrap();
+                            request.finish_at(Ok(HostOutcome::RecorderDone), session.stamp());
+                        }
+                    },
+                );
+                assert_eq!(reply["result"]["isError"], replaced, "{reply}");
+                assert_eq!(*recent(&reply), json!(session.stamp()));
+                if replaced {
+                    assert_ne!(session.stamp().generation, before.generation);
+                    assert!(held.unwrap().is_cancelled());
+                } else {
+                    assert_eq!(session.stamp().revision, before.revision + 2);
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn f2195_transport_edits_clamp_to_the_reference_ranges() {
+    // TransportTools.cs:49-61,66-70 clamp every value. EngineTransport.cpp:192 switches off a
+    // loop that has no length.
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("core,mixer").unwrap()).unwrap();
+    let mut read = |tool: &str, args: Value| {
+        let state = owner(&mut server, &mut session, |client| {
+            result(&client.tool(tool, args, None));
+            result(&client.tool("get_transport", json!({}), None))
+        });
+        (state, session.document().manifest().clone())
+    };
+    for (bpm, expected) in [(5.0, 20.0), (999.0, 300.0), (97.5, 97.5)] {
+        assert_eq!(read("set_tempo", json!({"bpm":bpm})).0["bpm"], expected);
+    }
+    for (meter, expected) in [([0, 0], [1, 1]), ([-3, 99], [1, 32]), ([7, 8], [7, 8])] {
+        let (_, manifest) = read(
+            "set_time_signature",
+            json!({"numerator":meter[0],"denominator":meter[1]}),
+        );
+        let part = |key: &str| manifest["transport"][key].as_i64().unwrap_or(4);
+        assert_eq!(part("timeSigNumerator"), expected[0]);
+        assert_eq!(part("timeSigDenominator"), expected[1]);
+    }
+    for (on, start, end, expected) in [
+        (true, -4.0, 8.0, (true, 0.0, 8.0)),
+        (true, 6.0, 2.0, (false, 6.0, 6.0)),
+        (false, 1.0, 3.0, (false, 1.0, 3.0)),
+        (true, 1.0, 3.0, (true, 1.0, 3.0)),
+    ] {
+        let (state, _) = read(
+            "set_loop",
+            json!({"enabled":on,"startBeat":start,"endBeat":end}),
+        );
+        assert_eq!(state["loopEnabled"], expected.0, "{state}");
+        assert_eq!(state["loopStart"], expected.1, "{state}");
+        assert_eq!(state["loopEnd"], expected.2, "{state}");
+    }
+    read("set_master_volume", json!({"volume":1.5}));
+    let (_, manifest) = read("set_master_pan", json!({"pan":-2}));
+    let volume = &manifest["transport"]["masterVolume"];
+    assert_eq!(volume.as_f64().unwrap_or(1.0), 1.0);
+    assert_eq!(manifest["master"]["pan"], -1.0);
+    let (_, manifest) = read("set_master_volume", json!({"volume":-0.5}));
+    assert_eq!(manifest["transport"]["masterVolume"], 0.0);
+}

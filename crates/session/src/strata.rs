@@ -8,10 +8,10 @@ use ndms_project::MAX_STATE_BYTES;
 use serde_json::{Value, json};
 
 use crate::edit::{Candidate, object};
-use crate::identity::DevicePosition;
 use crate::{
     Command, CommandSnapshot, DeviceId, DeviceKind, EditPreview, ProjectSession, SessionError,
-    Stamp, device,
+    Stamp,
+    device::{self, Location},
 };
 
 const STRATA: i32 = 15;
@@ -105,13 +105,9 @@ impl StrataStateInfo {
 impl ProjectSession {
     /// Reads the stored Strata blob by stable device ID, without decoding the PCM.
     pub fn strata_state(&self, device: DeviceId) -> Result<Option<Vec<u8>>, SessionError> {
-        let pos = self
-            .current
-            .ids
-            .device_position(device)
-            .ok_or(SessionError::UnknownDevice(device))?;
-        let node = device::node(self.document().manifest(), pos);
-        require_strata(node, pos.kind)?;
+        let location = Location::resolve(&self.current.ids, device)?;
+        let node = location.node(self.document().manifest());
+        require_strata(node, location.kind())?;
         read_state(self.document(), node)
     }
 
@@ -164,8 +160,8 @@ impl CommandSnapshot {
         self.current.build_preview(
             self.stamp,
             |candidate| {
-                let pos = device::position(candidate, device)?;
-                require_strata(device::get(candidate, pos), pos.kind)?;
+                let location = Location::resolve(&candidate.ids, device)?;
+                require_strata(location.node(&candidate.manifest), location.kind())?;
                 let bytes = if let Some(bytes) = bytes {
                     let info = validate_state(bytes)?;
                     if (info.frames == 0) != info.layers.is_empty() {
@@ -178,7 +174,7 @@ impl CommandSnapshot {
                 if let (Some(bpm), Some(_)) = (bpm, bytes) {
                     candidate.apply_all(&[Command::SetTempo { bpm }])?;
                 }
-                replace_state(candidate, pos, bytes)
+                replace_state(candidate, location, bytes)
             },
             false,
         )
@@ -193,9 +189,9 @@ impl CommandSnapshot {
         self.current.build_preview(
             self.stamp,
             |candidate| {
-                let pos = device::position(candidate, device)?;
-                let node = device::get(candidate, pos);
-                require_strata(node, pos.kind)?;
+                let location = Location::resolve(&candidate.ids, device)?;
+                let node = location.node(&candidate.manifest);
+                require_strata(node, location.kind())?;
                 let mut bytes = read_state(&candidate.document, node)?
                     .ok_or(SessionError::InvalidEdit("Strata has no stored layers"))?;
                 let info = validate_state(&bytes)?;
@@ -222,7 +218,7 @@ impl CommandSnapshot {
                     _ => return Ok(()),
                 };
                 bytes[offset..offset + word.len()].copy_from_slice(&word);
-                replace_state(candidate, pos, Some(&bytes))
+                replace_state(candidate, location, Some(&bytes))
             },
             false,
         )
@@ -247,10 +243,10 @@ fn require_strata(node: &Value, kind: DeviceKind) -> Result<(), SessionError> {
 
 fn replace_state(
     candidate: &mut Candidate<'_>,
-    pos: DevicePosition,
+    location: Location,
     bytes: Option<&[u8]>,
 ) -> Result<(), SessionError> {
-    let node = device::get(candidate, pos);
+    let node = location.node(&candidate.manifest);
     if bytes.is_none() && (node["state"].is_null() || node["state"].as_str() == Some("")) {
         return Ok(());
     }
@@ -258,7 +254,7 @@ fn replace_state(
     let reference = bytes
         .map(|bytes| candidate.stage_tracked_state(bytes))
         .transpose()?;
-    let fields = object(device::get_mut(candidate, pos)?, "Strata effect")?;
+    let fields = object(location.get_mut(candidate)?, "Strata effect")?;
     if let Some(reference) = reference {
         fields.insert("state".into(), json!(reference));
     } else {

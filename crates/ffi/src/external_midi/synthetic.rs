@@ -700,6 +700,28 @@ mod tests {
         assert_eq!(engine.read()[0].1, [0x81, 69, 0]);
     }
     #[test]
+    fn every_track_reaches_a_shared_synthetic_port() {
+        // As in Nota, a port takes every External MIDI track (EngineRouting.cpp:910-919).
+        let engine = Engine::new();
+        engine.add();
+        let tracks: Vec<_> = (0..40).map(|_| engine.track(1, json!([]))).collect();
+        for (&track, pitch) in tracks.iter().zip(40..) {
+            assert_eq!(
+                live_midi::nota_track_note_on(engine.0, track, pitch, 1.0),
+                Ok
+            );
+        }
+        engine.render();
+        let mut pitches: Vec<_> = (0..4)
+            .flat_map(|_| engine.read())
+            .map(|(_, bytes)| bytes[1])
+            .collect();
+        pitches.sort_unstable();
+        assert_eq!(pitches, (40..80).collect::<Vec<_>>());
+        assert_eq!(nota_external_midi_status(engine.0, tracks[39]), 1);
+    }
+
+    #[test]
     fn rebinding_a_role_between_connected_ports_releases_its_old_destination() {
         let engine = Engine::new();
         let old = engine.add();
