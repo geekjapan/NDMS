@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use eframe::egui::{self, Button, RichText, Ui};
+use eframe::egui::{self, AtomExt as _, Button, RichText, Ui};
 use ndms_plugins::{PluginDescriptor, PluginId};
 use ndms_session::{Command, DeviceKind, ProjectSession, TrackId};
 use serde::{Deserialize, Serialize};
@@ -457,6 +457,9 @@ fn catalog(
                 "auto-gain" => ("Level".into(), "Nota Auto Gain"),
                 "arpeggiator" => ("Arp".into(), "Nota Arpeggiator"),
                 "note-length" => ("Length".into(), "Nota Note Length"),
+                "custom-instrument" => ("Custom instrument".into(), "Nota"),
+                "custom-audio-effect" => ("Custom audio effect".into(), "Nota"),
+                "custom-midi-effect" => ("Custom MIDI effect".into(), "Nota"),
                 _ => (device_name(slug), "Nota"),
             };
             Row {
@@ -1345,65 +1348,49 @@ fn device_row(
         || row.detail.to_owned(),
         |vendor| format!("{} · {vendor}", row.detail),
     );
-    let (detail, tag) = if row.unreviewed {
-        (format!("{detail} · {REVIEW_REQUIRED}"), REVIEW_REQUIRED)
+    let detail = if row.unreviewed {
+        format!("{detail} · {REVIEW_REQUIRED}")
     } else {
-        (detail, row.detail)
+        detail
     };
     let width = width.max(0.0);
     let mut title = RichText::new(&name).size(13.0);
     if row.unreviewed {
         title = title.color(theme::MUTED);
     }
-    let mut button = Button::new(title)
-        .sense(egui::Sense::click_and_drag())
-        .truncate();
-    let assigned = options.tags.assigned_tags(&row.key);
-    let font = theme::readable(11.0);
     let name_width = ui.fonts_mut(|fonts| {
         fonts
             .layout_no_wrap(name.clone(), theme::readable(13.0), theme::INK)
             .size()
             .x
     });
-    let available =
-        width - name_width - 2.0 * (ui.spacing().button_padding.x + ui.spacing().item_spacing.x);
+    let gap = ui.spacing().icon_spacing;
+    let mut room = width - name_width - 2.0 * (ui.spacing().button_padding.x + gap);
     let mut marks = egui::text::LayoutJob::default();
-    for (_, color) in assigned.take(3) {
-        marks.append("●", 3.0, egui::TextFormat::simple(font.clone(), color));
+    for (_, color) in options.tags.assigned_tags(&row.key).take(3) {
+        let format = egui::TextFormat::simple(theme::readable(11.0), color);
+        marks.append("●", 3.0, format);
     }
-    let marks_width = if marks.text.is_empty() {
-        0.0
-    } else {
-        ui.fonts_mut(|fonts| fonts.layout_job(marks.clone()).size().x)
-    };
-    if marks_width > available {
-        marks = Default::default();
+    let mut atoms = egui::Atoms::default();
+    if !marks.text.is_empty() {
+        let marks = ui.fonts_mut(|fonts| fonts.layout_job(marks));
+        room -= marks.size().x + gap;
+        atoms.push_right(marks);
     }
     if options.type_tags {
-        let tag = ui.fonts_mut(|fonts| {
-            [&detail[..], tag].into_iter().find(|tag| {
-                let label = fonts.layout_no_wrap((*tag).into(), font.clone(), theme::MUTED);
-                available
-                    >= label.size().x
-                        + if marks.text.is_empty() {
-                            0.0
-                        } else {
-                            marks_width + 4.0
-                        }
-            })
-        });
+        let tag = |text: &str| results::type_tag(ui, theme::secondary(text).size(11.0), room);
+        // A plug-in from an earlier scan keeps its warning longer than its format and vendor.
+        let tag = tag(&detail)
+            .filter(|tag| !row.unreviewed || !tag.elided)
+            .or_else(|| row.unreviewed.then(|| tag(REVIEW_REQUIRED)).flatten());
         if let Some(tag) = tag {
-            if marks.text.is_empty() {
-                button = button.right_text(theme::secondary(tag).size(11.0));
-            } else {
-                marks.append(tag, 4.0, egui::TextFormat::simple(font, theme::MUTED));
-            }
+            atoms.push_right(tag);
         }
     }
-    if !marks.text.is_empty() {
-        button = button.right_text(marks);
-    }
+    atoms.push_left(title.atom_grow(!atoms.is_empty()));
+    let button = Button::new(atoms)
+        .sense(egui::Sense::click_and_drag())
+        .truncate();
     let (action, hint) = if row.unreviewed {
         ("Double-click to review", REVIEW_HINT)
     } else {

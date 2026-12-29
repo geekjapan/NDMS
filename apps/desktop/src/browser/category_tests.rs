@@ -7,19 +7,20 @@ use crate::settings::plugin_visibility::Visibility;
 const FIRST_EFFECT: &str = "Auto Filter";
 
 /// The browser fed with made-up scan results. No plug-in binary is involved.
-struct Rail {
+pub(super) struct Rail {
     context: Context,
-    browser: BrowserState,
+    pub(super) browser: BrowserState,
     session: ProjectSession,
     plugins: Vec<PluginDescriptor>,
     visibility: Visibility,
     track: Option<TrackId>,
     blocked: bool,
+    pub(super) width: f32,
     height: f32,
 }
 
 impl Rail {
-    fn new(plugins: Vec<PluginDescriptor>) -> Self {
+    pub(super) fn new(plugins: Vec<PluginDescriptor>) -> Self {
         Self {
             context: context(),
             browser: BrowserState {
@@ -31,6 +32,7 @@ impl Rail {
             visibility: Visibility::default(),
             track: None,
             blocked: false,
+            width: 430.0,
             height: 650.0,
         }
     }
@@ -45,9 +47,12 @@ impl Rail {
         self.track = self.session.track_id(0);
     }
 
-    fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
-        let mut input = input(events, 430.0);
-        input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(430.0, self.height)));
+    pub(super) fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
+        let mut input = input(events, self.width);
+        input.screen_rect = Some(Rect::from_min_size(
+            Pos2::ZERO,
+            vec2(self.width, self.height),
+        ));
         self.context.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let commands = self.browser.show_with_target(
@@ -67,7 +72,7 @@ impl Rail {
         })
     }
 
-    fn press(&mut self, label: &str) {
+    pub(super) fn press(&mut self, label: &str) {
         let output = self.frame(Vec::new());
         self.frame(vec![click(&output, label)]);
     }

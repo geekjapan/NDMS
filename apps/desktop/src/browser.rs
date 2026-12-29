@@ -1662,11 +1662,13 @@ impl BrowserState {
         } else {
             "Scanning folders…  "
         };
-        if mode == Mode::Tree && !self.index.filtered() && entries.len() != files {
-            results::status(ui, entries.len(), "item", "items", prefix);
+        // StatusFor (BrowserView.cs:660-687) counts the folders of an unfiltered tree as well.
+        let samples = if mode == Mode::Tree && !self.index.filtered() {
+            entries.len()
         } else {
-            results::status(ui, files, "file", "files", prefix);
-        }
+            files
+        };
+        results::status(ui, samples, "sample", "samples", prefix);
         if mode == Mode::Tree
             && files == 0
             && !entries.is_empty()
@@ -1971,21 +1973,11 @@ impl BrowserState {
                             .and_then(|file| file.bytes)
                             .filter(|_| self.files.mode == Mode::Browse && width >= 170.0);
                         let text_width = width - if bytes.is_some() { metadata_width } else { 0.0 };
-                        let show_caption = !caption.is_empty() && text_width >= 104.0;
-                        let extension = (type_tags && !show_caption && bytes.is_none())
-                            .then(|| file_type_tag(ui, row, &name, width))
-                            .flatten();
-                        let mut atoms = egui::Atoms::new(
-                            name.atom_grow(bytes.is_some() || show_caption || extension.is_some()),
-                        );
-                        let tagged = extension.is_some();
-                        if let Some(extension) = extension {
-                            atoms.push_right(theme::secondary(extension));
-                        }
-                        if bytes.is_some() || show_caption {
+                        let mut atoms = egui::Atoms::default();
+                        if let Some(bytes) = bytes {
                             let height =
                                 ui.fonts_mut(|fonts| fonts.row_height(&theme::readable(12.0)));
-                            if show_caption {
+                            if !caption.is_empty() && text_width >= 104.0 {
                                 let width = (text_width * 0.4).min(78.0);
                                 atoms.push_right(
                                     theme::secondary(caption)
@@ -1993,14 +1985,22 @@ impl BrowserState {
                                         .atom_max_width(width),
                                 );
                             }
-                            if let Some(bytes) = bytes {
-                                for (text, width) in file_metadata(row.path, bytes) {
-                                    atoms.push_right(
-                                        text.atom_size(vec2(width, height)).atom_max_width(width),
-                                    );
-                                }
+                            for (text, width) in file_metadata(row.path, bytes) {
+                                atoms.push_right(
+                                    text.atom_size(vec2(width, height)).atom_max_width(width),
+                                );
+                            }
+                        } else if row.file.is_some() {
+                            // SampleTag (BrowserView.cs:985-990): what the index heard, or the type.
+                            let tag = Some(caption)
+                                .filter(|caption| !caption.is_empty())
+                                .or_else(|| file_extension(row.path).filter(|_| type_tags));
+                            if let Some(tag) = tag.and_then(|tag| row_tag(ui, &name, &tag, width)) {
+                                atoms.push_right(tag);
                             }
                         }
+                        let tagged = !atoms.is_empty();
+                        atoms.push_left(name.atom_grow(tagged));
                         let response = ui.add_sized(
                             [width.max(1.0), row_height],
                             egui::Button::new(atoms)
@@ -2015,9 +2015,7 @@ impl BrowserState {
                                 Stroke::new(2.0, theme::color(theme::AMBER)),
                             );
                         }
-                        if row.file.is_some()
-                            && (source || show_caption || bytes.is_some() || tagged)
-                        {
+                        if row.file.is_some() && (source || tagged) {
                             ui.ctx().accesskit_node_builder(response.id, |node| {
                                 // egui joins all text atoms into the button name, including metadata.
                                 let details = node
@@ -3842,23 +3840,21 @@ fn sample_drop_options(ui: &mut Ui, warp_loops: &mut Option<bool>, match_key: &m
 }
 
 /// The type of a listed file. The name keeps the row, so the tag shows only beside all of it.
-fn file_type_tag(ui: &Ui, row: &Row<'_>, name: &egui::RichText, width: f32) -> Option<String> {
-    row.file?;
-    let tag = row.path.extension()?.to_str()?.to_lowercase();
-    let text_width = |text: egui::RichText| {
-        egui::WidgetText::from(text)
-            .into_galley(
-                ui,
-                Some(egui::TextWrapMode::Extend),
-                f32::INFINITY,
-                egui::TextStyle::Button,
-            )
-            .size()
-            .x
-    };
+fn file_extension(path: &Path) -> Option<String> {
+    Some(path.extension()?.to_str()?.to_lowercase())
+}
+
+/// The tempo and key or the file type of a row, in the room its name leaves.
+fn row_tag(ui: &Ui, name: &egui::RichText, tag: &str, width: f32) -> Option<Arc<egui::Galley>> {
+    let name = egui::WidgetText::from(name.clone()).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Button,
+    );
     let spacing = ui.spacing();
     let chrome = 2.0 * spacing.button_padding.x + spacing.icon_spacing;
-    (text_width(name.clone()) + text_width(theme::secondary(&tag)) + chrome <= width).then_some(tag)
+    results::type_tag(ui, theme::secondary(tag), width - name.size().x - chrome)
 }
 
 const FILE_METADATA_WIDTH: f32 = 98.0;
@@ -4492,7 +4488,7 @@ mod tests {
         assert!(
             nodes
                 .iter()
-                .any(|(_, node)| node.value() == Some("2 files"))
+                .any(|(_, node)| node.value() == Some("2 samples"))
         );
         for (name, size) in [("Audio.WAV", "1.5 KiB"), ("Phrase.mid", "32 B")] {
             assert!(

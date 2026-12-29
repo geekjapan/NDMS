@@ -2,6 +2,8 @@
 // Based on Nota's BrowserView.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use std::sync::Arc;
+
 use eframe::egui::{self, Rect, Ui, vec2};
 
 use crate::theme;
@@ -13,6 +15,19 @@ pub(super) fn menu_header(ui: &mut Ui, name: &str, kind: &str) {
     ui.add(egui::Label::new(theme::secondary(format!("{name} · {kind}"))).truncate())
         .on_hover_text(name);
     ui.separator();
+}
+
+/// The type at the right edge of a row, shortened to `width`. A row's name takes its room
+/// first, so there may be none left for even one letter (IndexRowPanel in BrowserView.cs).
+pub(super) fn type_tag(ui: &Ui, text: egui::RichText, width: f32) -> Option<Arc<egui::Galley>> {
+    let tag = egui::WidgetText::from(text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        width.max(0.0),
+        egui::TextStyle::Button,
+    );
+    let letters = tag.rows.first()?.glyphs.len() - usize::from(tag.elided);
+    (letters > 0).then_some(tag)
 }
 
 const MENU_WIDTH: f32 = 44.0;

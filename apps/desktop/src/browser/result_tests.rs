@@ -215,10 +215,10 @@ fn pending_scan_cannot_be_mistaken_for_a_finished_empty_library() {
         .scans
         .push((PathBuf::from("synthetic"), scan));
     let scanning = ui.frame(vec![]);
-    assert!(visible_text(&scanning, "Scanning folders…  1 item").is_some());
-    assert!(visible_text(&scanning, "1 item").is_none());
+    assert!(visible_text(&scanning, "Scanning folders…  1 sample").is_some());
+    assert!(visible_text(&scanning, "1 sample").is_none());
     ui.app.browser.scans.clear();
-    assert!(visible_text(&ui.frame(vec![]), "1 item").is_some());
+    assert!(visible_text(&ui.frame(vec![]), "1 sample").is_some());
 }
 
 #[test]
@@ -255,7 +255,7 @@ fn large_file_search_previews_only_the_current_visible_selection() {
         "ＦＩＥＬＤ９９９",
         "10",
         "Matching files and folders",
-        "10 files",
+        "10 samples",
     );
     ui.app.show_mixer = false;
     ui.click("Field9990.wav");
@@ -302,7 +302,7 @@ fn files_count_visible_tree_rows_and_keep_keyboard_and_pointer_results_reachable
         "Search files and tags",
         "1",
         "Matching files and folders",
-        "1 item",
+        "1 sample",
     );
     assert!(visible_text(&output, "Nota Kits").is_some());
     assert!(node_description(
@@ -339,7 +339,7 @@ fn files_count_visible_tree_rows_and_keep_keyboard_and_pointer_results_reachable
         "Search files and tags",
         "3",
         "Matching files and folders",
-        "3 items",
+        "3 samples",
     );
     let output = ui.query("Search files and tags", "Loop");
     assert_count(
@@ -347,7 +347,7 @@ fn files_count_visible_tree_rows_and_keep_keyboard_and_pointer_results_reachable
         "Loop",
         "13",
         "Matching files and folders",
-        "13 items",
+        "13 samples",
     );
     assert!(visible_text(&output, "Loop 00.wav").is_some());
     let list = visible_text(&output, "Loop 00.wav").unwrap();
@@ -366,7 +366,7 @@ fn files_count_visible_tree_rows_and_keep_keyboard_and_pointer_results_reachable
         "Loop 02",
         "2",
         "Matching files and folders",
-        "2 items",
+        "2 samples",
     );
     assert!(visible_text(&output, "Loop 02.wav").is_some());
     assert!(!ui.app.browser.files_have_focus(&ui.ctx));
@@ -393,7 +393,7 @@ fn files_count_visible_tree_rows_and_keep_keyboard_and_pointer_results_reachable
         "Loop 02",
         "0",
         "Matching files and folders",
-        "0 files",
+        "0 samples",
     );
     assert!(node_description(
         &output,
@@ -410,7 +410,7 @@ fn files_count_visible_tree_rows_and_keep_keyboard_and_pointer_results_reachable
         "Loop 02",
         "1",
         "Matching files and folders",
-        "1 file",
+        "1 sample",
     );
     assert!(visible_text(&output, "Loop 02.wav").is_some());
     ui.click("Loop 02");
@@ -421,7 +421,7 @@ fn files_count_visible_tree_rows_and_keep_keyboard_and_pointer_results_reachable
         "Search files and tags",
         "0",
         "Matching files and folders",
-        "0 files",
+        "0 samples",
     );
     assert!(node_description(
         &output,
