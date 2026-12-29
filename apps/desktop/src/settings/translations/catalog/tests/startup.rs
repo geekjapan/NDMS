@@ -321,7 +321,12 @@ fn f2138_failed_startup_preserves_the_missing_choice_and_accepts_a_manual_retry(
         app.settings.open();
         app.settings.page = Page::Language;
         let view = settled(&ctx, &mut app);
-        assert!(find(failure, &view).is_some());
+        let expected = if failure == INVALID_DOWNLOAD {
+            format!("Could not download Français. {failure}")
+        } else {
+            failure.to_owned()
+        };
+        assert!(find(&expected, &view).is_some());
         assert!(find("Apply and restart", &view).is_none());
         assert_eq!(app.settings.current.translations.missing_code(), Some("fr"));
         app.settings.translation_catalog.test_fetch = mock;
@@ -333,7 +338,7 @@ fn f2138_failed_startup_preserves_the_missing_choice_and_accepts_a_manual_retry(
         click(&ctx, &mut app.settings, button, &view);
         let view = settle(&ctx, &mut app.settings);
         assert_eq!(calls.lock().unwrap().len(), 2);
-        assert!(find(failure, &view).is_none());
+        assert!(find(&expected, &view).is_none());
         click(&ctx, &mut app.settings, "Apply", &view);
         assert_eq!(app.settings.current.translation().text("File"), "Fichier");
     }
@@ -442,4 +447,50 @@ fn f2138_cache_expiry_refreshes_once_and_a_broken_cache_cannot_change_preference
         app.settings.current.saved_translation().text("File"),
         "Fichier"
     );
+}
+
+#[test]
+fn f2138_installed_pack_translates_the_restart_and_download_error_with_literal_names() {
+    let (ctx, mut app, _) = launch(&Profile::default());
+    settled(&ctx, &mut app);
+    let root = tempfile::tempdir().unwrap();
+    let local = root.path().join("fixture.json");
+    let pack = json!({
+        "formatVersion": 2, "name": "007", "code":"zz", "plural":"one_is_1",
+        "strings":{
+            "main.updates.language_is_ready_restart": "Redémarrer avec {0:0.0}",
+            "preferences.language.couldnt_download":"{1} ({0})",
+            "ndms.translation_verification_failed":"Erreur",
+            "main.not_now":"Plus tard",
+            "common.file":"Fichiers"
+        }
+    });
+    std::fs::write(&local, pack.to_string()).unwrap();
+    app.settings.open();
+    app.settings.page = Page::Language;
+    app.settings
+        .draft
+        .as_mut()
+        .unwrap()
+        .import_test_translation(&local);
+    let view = settled(&ctx, &mut app);
+    click(&ctx, &mut app.settings, "Apply", &view);
+    let view = settled(&ctx, &mut app);
+    assert!(find("Redémarrer avec 007", &view).is_some());
+    assert!(find("Plus tard", &view).is_some());
+    app.settings.translation_catalog.test_fetch = Some(Arc::new(|path, _| {
+        if path == INDEX {
+            Ok(index(vec![entry(1, FRENCH.as_bytes())]))
+        } else {
+            Ok(vec![])
+        }
+    }));
+    app.settings.open();
+    let view = settled(&ctx, &mut app);
+    click(&ctx, &mut app.settings, "Show available languages", &view);
+    let view = settle(&ctx, &mut app.settings);
+    click(&ctx, &mut app.settings, "Install · Français (fr)", &view);
+    let view = settle(&ctx, &mut app.settings);
+    assert!(find("Erreur (Français)", &view).is_some());
+    assert_eq!(app.settings.current.translation().text("File"), "Fichiers");
 }

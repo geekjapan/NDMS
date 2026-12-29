@@ -256,7 +256,13 @@ fn f2138_catalog_settings_install_update_and_failure_paths() {
         &view,
     );
     let view = settle(&ctx, &mut settings);
-    assert!(find(INVALID_DOWNLOAD, &view).is_some());
+    assert!(
+        find(
+            &format!("Could not download Français. {INVALID_DOWNLOAD}"),
+            &view
+        )
+        .is_some()
+    );
     assert_eq!(settings.preview().translation().text("File"), "Fichier");
 
     responses.lock().unwrap().3 = true;

@@ -754,6 +754,7 @@ impl Language {
             "Downloading translation…" => "翻訳をダウンロードしています…",
             "Downloading {0}…" => "{0} をダウンロードしています…",
             "Download {0}" => "{0} をダウンロード",
+            "Could not download {0}. {1}" => "{0} をダウンロードできませんでした。{1}",
             "{0} is ready. Restart" => "{0} が利用できます。再起動",
             "Not now" => "今はしない",
             "The selected language is not in the catalog." => "選択した言語は一覧にありません。",

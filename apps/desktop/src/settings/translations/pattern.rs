@@ -10,7 +10,13 @@ pub(super) fn indices(text: &str) -> Option<u16> {
     parse(text, None).map(|(indices, _)| indices)
 }
 
-fn parse(mut text: &str, args: Option<&[&str]>) -> Option<(u16, String)> {
+#[derive(Clone, Copy)]
+enum Arguments<'a> {
+    Text(&'a [&'a str]),
+    Count(usize),
+}
+
+fn parse(mut text: &str, args: Option<Arguments<'_>>) -> Option<(u16, String)> {
     let mut used = 0;
     let mut output = String::new();
     while let Some(at) = text.find(['{', '}']) {
@@ -51,19 +57,22 @@ fn parse(mut text: &str, args: Option<&[&str]>) -> Option<(u16, String)> {
             }
         };
         if let Some(args) = args {
-            let arg = *args.get(index)?;
-            if output.len().checked_add(arg.len())? > MAX_OUTPUT {
+            let number;
+            let value = match args {
+                Arguments::Text(values) => *values.get(index)?,
+                Arguments::Count(n) if index == 0 => {
+                    number = if decimals == 0 {
+                        n.to_string()
+                    } else {
+                        format!("{n}.{}", "0".repeat(decimals))
+                    };
+                    &number
+                }
+                Arguments::Count(_) => return None,
+            };
+            if output.len().checked_add(value.len())? > MAX_OUTPUT {
                 return None;
             }
-            let number;
-            let value = if decimals != 0
-                && let Ok(n) = arg.parse::<f64>()
-            {
-                number = format!("{n:.decimals$}");
-                &number
-            } else {
-                arg
-            };
             let pad = usize::from(width.unsigned_abs());
             if width < 0 {
                 write!(output, "{value:<pad$}").ok()?;
@@ -83,7 +92,7 @@ fn parse(mut text: &str, args: Option<&[&str]>) -> Option<(u16, String)> {
 
 impl Translation {
     pub(crate) fn format(&self, english: &str, args: &[&str]) -> String {
-        self.render(english, self.text(english), args)
+        Self::render(english, self.text(english), Arguments::Text(args))
     }
 
     pub(super) fn count(&self, english: &str, one: &str, n: usize) -> String {
@@ -100,10 +109,10 @@ impl Translation {
             }
             _ => self.text(fallback),
         };
-        self.render(fallback, translated, &[&n.to_string()])
+        Self::render(fallback, translated, Arguments::Count(n))
     }
 
-    fn render(&self, english: &str, translated: &str, args: &[&str]) -> String {
+    fn render(english: &str, translated: &str, args: Arguments<'_>) -> String {
         parse(translated, Some(args))
             .or_else(|| parse(english, Some(args)))
             .map_or_else(|| english.to_owned(), |(_, s)| s)

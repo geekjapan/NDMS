@@ -286,6 +286,22 @@ struct Active {
     job: Job,
 }
 
+enum Failure {
+    List(&'static str),
+    Download(String, &'static str),
+}
+
+impl Failure {
+    fn message(&self, tr: &Translation) -> String {
+        match self {
+            Self::List(reason) => tr.format("{0}", &[tr.text(reason)]),
+            Self::Download(name, reason) => {
+                tr.format("Could not download {0}. {1}", &[name, tr.text(reason)])
+            }
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct CachedIndex {
     checked: i64,
@@ -323,7 +339,7 @@ pub(in crate::settings) struct Catalog {
     pub(super) preferences_changed: bool,
     pub(super) dismissed: bool,
     active: Option<Active>,
-    error: Option<&'static str>,
+    error: Option<Failure>,
     #[cfg(test)]
     test_fetch: Option<std::sync::Arc<Fetch>>,
 }
@@ -416,7 +432,7 @@ impl Catalog {
             Ok(_) => {
                 self.active = Some(Active { result, job });
             }
-            Err(_) => self.error = Some("Could not start the translation request."),
+            Err(_) => self.error = Some(Failure::List("Could not start the translation request.")),
         }
     }
 
@@ -494,7 +510,11 @@ impl Catalog {
                 if let Job::Locate(code, destination) = job {
                     match self.offer(&code).cloned() {
                         Some(offer) => self.download(ctx, offer, destination),
-                        None => self.error = Some("The selected language is not in the catalog."),
+                        None => {
+                            self.error = Some(Failure::List(
+                                "The selected language is not in the catalog.",
+                            ))
+                        }
                     }
                 }
             }
@@ -514,8 +534,7 @@ impl Catalog {
                         draft.startup_language_override = Some(running);
                         draft.translations.installed.insert(offer.code, pack);
                     }
-                    self.preferences_changed = true;
-                    self.dismissed = false;
+                    self.language_changed();
                 } else if let Some(draft) = draft {
                     let packs = &mut draft.translations;
                     match offer.action(packs) {
@@ -526,7 +545,12 @@ impl Catalog {
                     packs.installed.insert(offer.code, pack);
                 }
             }
-            Err(error) => self.error = Some(error),
+            Err(error) => {
+                self.error = Some(match job {
+                    Job::Download(code, _) => Failure::Download(self.name(&code).to_owned(), error),
+                    _ => Failure::List(error),
+                })
+            }
         }
     }
 
@@ -587,10 +611,11 @@ impl Catalog {
                 Job::Locate(code.to_owned(), Destination::Draft),
             );
         }
-        if let Some(status) = self
-            .status(translation)
-            .or_else(|| self.error.map(|s| tr(s).to_owned()))
-        {
+        if let Some(status) = self.status(translation).or_else(|| {
+            self.error
+                .as_ref()
+                .map(|failure| failure.message(translation))
+        }) {
             let response = ui.label(status);
             ui.ctx().accesskit_node_builder(response.id, |node| {
                 node.set_live(egui::accesskit::Live::Polite);
