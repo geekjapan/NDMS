@@ -210,8 +210,8 @@ async function exercise(browser) {
         const connected = other.waitForEvent('websocket');
         await other.goto(origin + '/#p=' + secondCode);
         const otherSocket = await connected;
-        await page.waitForFunction(() => document.querySelector('#tracks option:checked')?.textContent === 'Synthetic A · NDMS Remote');
-        await other.waitForFunction(() => document.querySelector('#tracks option:checked')?.textContent === 'Synthetic A · NDMS Remote');
+        await page.waitForFunction(() => document.querySelector('#tracks option:checked')?.textContent === 'Synthetic A · Phone');
+        await other.waitForFunction(() => document.querySelector('#tracks option:checked')?.textContent === 'Synthetic A · Phone');
         const options = other.getByLabel('Remote options');
         await options.tap();
         const name = other.getByLabel('Player name');

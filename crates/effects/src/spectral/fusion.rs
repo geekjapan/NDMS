@@ -132,7 +132,6 @@ pub(super) fn prepare(
     state: &DeviceState<'_>,
     spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
-    state.reject_bytes()?;
     if spec.sample_rate > 384_000.0 {
         return Err(EffectError::Unsupported(
             "Fusion sample rate above 384 kHz".into(),
@@ -756,6 +755,12 @@ impl Processor for Fusion {
 
     fn scope_layout(&self) -> Option<crate::ScopeLayout> {
         Some(crate::ScopeLayout::Truncated(11))
+    }
+
+    fn swap_prepared_observation(&mut self, previous: &mut dyn Processor) -> bool {
+        crate::swap_meter(self, previous, |effect| &mut effect.meter)
+            .map(|previous| std::mem::swap(&mut self.contour, &mut previous.contour))
+            .is_some()
     }
 
     fn enable_scope_sampling(&mut self) {

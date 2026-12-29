@@ -23,6 +23,21 @@ common.track	Track
 common.transport	Transport
 common.undo	Undo
 common.whats_new	What's New
+common.auto	Auto
+common.clear	Clear
+common.copy	Copy
+common.instrument	Instrument
+common.instruments	Instruments
+common.loop	Loop
+common.mute	Mute
+common.none	None
+common.open	Open
+common.other	Other
+common.record_input	Record input
+common.sample	Sample
+common.save_preset	Save preset
+common.solo	Solo
+common.volume	Volume
 about.audio_engine	Audio engine
 about.contributors	Contributors
 about.library	Library
@@ -47,6 +62,96 @@ automation.menu.reenable	Re-enable automation
 browser.file	File
 browser.modular	Modular
 browser.project	Project
+browser.add_folder	Add folder…
+browser.add_this_folder	Add this folder
+browser.add_to_favorites	Add to Favorites
+browser.analysing	 · analysing {0} %
+browser.any_key	Any key
+browser.any_tempo	Any tempo
+browser.audio_effect	Audio effect
+browser.audio_effects	Audio Effects
+browser.bpm_caps	BPM
+browser.browse	Browse
+browser.built_in	{0} built-in · {1}
+browser.built_in_caps	Built-in
+browser.cant_open	Cannot open {0}. Choose an existing local folder or a supported file.
+browser.category_chips	Show categories
+browser.collapse	Collapse folder
+browser.computer	Computer
+browser.copy_path	Copy path
+browser.edit_tags	Edit Tags
+browser.expand	Expand folder
+browser.export_device	Export…
+browser.favorites	Favorites
+browser.favorites_first	Favorites first
+browser.files	Files
+browser.finding_sounds_like	Finding sounds similar to {0}…
+browser.folder	Folder
+browser.folder_added	Added {0}
+browser.folder_already_added	This sample folder is already registered.
+browser.folder_contains	This folder contains the sample folder {0}.
+browser.folder_empty	No audio or MIDI files here
+browser.folder_inside	This folder is inside the sample folder {0}.
+browser.folder_label	Folder display name
+browser.folder_unreadable	Cannot read this folder
+browser.group_by_source	Group by source
+browser.history	History
+browser.home_tip	Go to the default sample folder
+browser.import_device	Import device…
+browser.key	Key
+browser.like	Similar to {0}
+browser.loops	Loops
+browser.midi_effect	MIDI effect
+browser.midi_effects	MIDI Effects
+browser.midi_file	MIDI file
+browser.midi_map	Map
+browser.new_tag	New tag…
+browser.no_audio_effects_yet	No audio effects yet
+browser.no_instruments_yet	No instruments yet
+browser.no_matches	No matches
+browser.no_matches_yet	No matches yet
+browser.no_midi_effects_yet	No MIDI effects yet
+browser.no_presets_yet	No presets yet
+browser.no_projects_yet	No projects yet
+browser.no_samples_yet	No samples yet
+browser.nodes_n	{0} nodes	plural
+browser.nota_kits	Nota Kits
+browser.one_shots	One-shots
+browser.packs	Packs
+browser.patch_caps	Patch
+browser.path_copied	Path copied
+browser.plug_ins	{0} plug-ins	plural
+browser.plug_ins_caps	Plug-ins
+browser.preset	Preset
+browser.presets	Presets
+browser.presets_n	{0} presets	plural
+browser.project_key	Project key · {0}
+browser.project_open	Current project
+browser.project_tempo_5	Project tempo ±5%
+browser.project_tracks	{0} tracks	plural
+browser.projects	Projects
+browser.projects_n	{0} projects	plural
+browser.remove_default_confirm	{0} becomes the default sample folder. Files stay on disk.
+browser.remove_default_title	Remove the default sample folder?
+browser.remove_from_browser	Remove from browser
+browser.remove_from_favorites	Remove from Favorites
+browser.size_b	{0} B
+browser.size_gb	{0} GB
+browser.size_kb	{0} KB
+browser.size_mb	{0} MB
+browser.samples	{0} samples	plural
+browser.set_as_default	Set as default
+browser.show_similar_sounds	Show similar sounds
+browser.show_type_tags	Show type tags
+browser.sort_and_view	Browser view options
+browser.sort_date	Date
+browser.sort_name	Name
+browser.tags	Tags
+browser.track_inspector	Track inspector
+browser.transpose_to_project_key	Transpose to project key
+browser.tree	Tree
+browser.try_a_different_search_or	Try a different search or clear the filters.
+browser.warp_loops_to_project_tempo	Warp loops to project tempo
 clip_editor.fit	Fit
 clip_envelope.apply	Apply
 clip_envelope.replace	Replace
@@ -186,6 +291,85 @@ ndms.translation_catalog_format	This translation catalog format is unsupported.
 ndms.translation_verification_failed	The downloaded translation failed verification.
 ndms.translation_request_error	Could not start the translation request.
 ndms.translation_read_error	Could not read the translation response within its size and time limits.
+ndms.review_required	Review required
+ndms.review_required_hint	Found by an earlier scan. Review its file before using it in this project.
+palette.categories.synths	Synths
+palette.categories.keys_physical	Keys & physical
+palette.categories.drums	Drums
+palette.categories.samplers	Samplers
+palette.categories.racks	Racks
+palette.categories.eq_filter	EQ & filter
+palette.categories.dynamics	Dynamics
+palette.categories.reverb_delay	Reverb & delay
+palette.categories.modulation	Modulation
+palette.categories.distortion	Distortion
+palette.categories.pitch_time	Pitch & time
+palette.categories.utility	Utility
+palette.categories.generate	Generate
+palette.categories.shape	Shape
+palette.devices.physical_synth	Physical synth
+palette.devices.wavetable_synth	Wavetable synth
+palette.devices.analog_synth	Analog synth
+palette.devices.arp_synth	Arp synth
+palette.devices.fm_synth	FM synth
+palette.devices.granular_synth	Granular synth
+palette.devices.vector_morph_synth	Vector morph synth
+palette.devices.drum_machine	Drum machine
+palette.devices.mono_synth	Mono synth
+palette.devices.poly_synth	Poly synth
+palette.devices.paraphonic_synth	Paraphonic synth
+palette.devices.morphing_poly	Morphing poly
+palette.devices.hardware_synth	Hardware synth
+palette.devices.custom_instrument	Custom instrument
+palette.devices.electric_piano	Electric piano
+palette.devices.multisample	Multisample
+palette.devices.built_in	Built-in
+palette.devices.3_band_eq	3-band EQ
+palette.devices.8_band_eq	8-band EQ
+palette.devices.multiband_dynamics	Multiband dynamics
+palette.devices.analyzer_scope	Analyzer / scope
+palette.devices.hybrid_reverb	Hybrid reverb
+palette.devices.gain	Gain
+palette.devices.gate	Gate
+palette.devices.amplifier	Amplifier
+palette.devices.envelope_lfo	Envelope + LFO
+palette.devices.vintage_saturator	Vintage saturator
+palette.devices.saturator	Saturator
+palette.devices.auto_pan	Auto pan
+palette.devices.flanger	Flanger
+palette.devices.phaser	Phaser
+palette.devices.chorus	Chorus
+palette.devices.color	Color
+palette.devices.custom	Custom effect
+palette.devices.vocoder	Vocoder
+palette.devices.shifter	Shifter
+palette.devices.fusion	Fusion
+palette.devices.pitch_correction	Pitch correction
+palette.devices.glitch_repeats	Glitch repeats
+palette.devices.bit_crusher	Bit crusher
+palette.devices.dynamic_eq	Dynamic EQ
+palette.devices.limiter	Limiter
+palette.devices.looper	Looper
+palette.devices.step_arpeggiator	Step arpeggiator
+palette.devices.stacked_intervals	Stacked intervals
+palette.devices.pitch_quantize	Pitch quantize
+palette.devices.force_note_length	Force note length
+palette.devices.velocity_shaping	Velocity shaping
+palette.devices.random_transpose	Random transpose
+palette.devices.chains_of_midi_effects	Chains of MIDI effects
+palette.devices.custom_midi	Custom MIDI
+palette.modular.modulator	Modulator
+palette.modular.converter	Converter
+palette.modular.control	Control
+palette.modular.cv_utility	CV utility
+palette.modular.monitor	Monitor
+palette.modular.a_low_frequency_oscillator_free	A low-frequency oscillator for cyclical modulation.
+palette.modular.turns_the_tracks_loudness_into	Turns the track’s loudness into a control signal.
+palette.modular.turns_notes_velocity_and_controllers	Converts notes, velocity and controllers to control signals.
+palette.modular.an_attack_decay_sustain_release	An attack, decay, sustain and release envelope.
+palette.modular.one_knob_driving_several_destinations	One knob for several modulation destinations.
+palette.modular.adds_multiplies_or_mixes_two	Adds, multiplies or mixes two control signals.
+palette.modular.shows_a_control_signal_over	Displays a control signal over time.
 palette.search.devices	Devices
 palette.search.tracks	Tracks
 patch.box.gain	Gain
@@ -267,6 +451,10 @@ preferences.updates.check_now	Check now
 preferences.updates.check_for_updates_automatically	Check automatically at startup and daily
 save_changes.dont_save	Discard changes
 preferences.version_history_subtitle	Project version history
+preview_player.play_to_see_the_spectrum	Play to see the spectrum
+preview_player.preview_volume	Preview volume
+preview_player.spec	SPEC
+preview_player.wave	WAVE
 record_mode.replace	Replace
 save_changes.save	Save
 scripts.library	Library
@@ -280,6 +468,11 @@ session.inspector.tempo	Tempo
 session.toolbar.follow	Follow
 session.toolbar.inspector	Inspector
 tempo.target	Tempo
+track_inspector.arm	Arm
+track_inspector.audio_track	Audio track
+track_inspector.color	Track color
+track_inspector.midi_from	MIDI from
+track_inspector.name	Track name
 welcome.later	Later
 welcome.no_recent_projects	No recent projects
 welcome.open_project	Open project…

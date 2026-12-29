@@ -293,17 +293,19 @@ pub(crate) fn lane_target(
         }
         _ => return None,
     };
-    let (device, rack) = match kind {
-        DeviceKind::Instrument => (&owner["instrument"], RackAddress::Instrument),
-        DeviceKind::Audio => (&owner["devices"][slot], RackAddress::Audio(slot)),
-        DeviceKind::Midi => (&owner["midiEffects"][slot], RackAddress::Midi(slot)),
+    let row = match kind {
+        DeviceKind::Instrument => &owner["instrument"],
+        DeviceKind::Audio => &owner["devices"][slot],
+        DeviceKind::Midi => &owner["midiEffects"][slot],
     };
     let target = match (kind, node) {
-        _ if builtin_rack(kind, device).is_some() => EffectTarget::RackControl {
-            node,
-            rack,
-            control: RackControl::Macro,
-        },
+        _ if builtin_rack(kind, row).is_some() => {
+            let rack = match target {
+                AutomationTarget::Device { device, .. } => device,
+                _ => session.master_audio_device_id(slot)?,
+            };
+            rack_macros(session, rack)?
+        }
         (DeviceKind::Audio, _) => EffectTarget::Insert(EffectId {
             node,
             slot: Some(slot),
@@ -313,6 +315,27 @@ pub(crate) fn lane_target(
         (_, NodeId::Master) => return None,
     };
     Some((target, u32::try_from(param).ok()?))
+}
+
+/// Where the macros of a rack on a track or the Master are heard while one is held.
+pub(crate) fn rack_macros(session: &ProjectSession, rack: DeviceId) -> Option<EffectTarget> {
+    let (node, address) = if let Some(id) = insert_id(session, rack) {
+        (id.node, RackAddress::Audio(id.slot?))
+    } else {
+        let (track, stage, _) = session.song_midi_device(rack)?;
+        let address = if stage == DeviceKind::Instrument {
+            RackAddress::Instrument
+        } else {
+            let mut devices = (0..).map_while(|slot| session.device_id(track, stage, slot));
+            RackAddress::Midi(devices.position(|id| id == rack)?)
+        };
+        (node_id(session, track)?, address)
+    };
+    Some(EffectTarget::RackControl {
+        node,
+        rack: address,
+        control: RackControl::Macro,
+    })
 }
 
 impl Panel<'_> {
