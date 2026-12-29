@@ -437,10 +437,10 @@ pub(super) fn waveform(
     tools: &mut AudioTools,
     adsr: (&mut Option<audio_view::AdsrDrag>, bool, Option<ClipAdsr>),
     out: &mut Vec<Command>,
-) {
+) -> Option<crate::edit_grid::GridScale> {
     let meter = audio_tools::local_meter(target);
     let ClipContent::Audio { reverse, gain, .. } = target.clip.content else {
-        return;
+        return None;
     };
     let (adsr_drag, adsr_handles, value_preview) = adsr;
     let [begin, end] = timing.window();
@@ -937,6 +937,7 @@ pub(super) fn waveform(
             warp: Some(timing.warp),
         });
     }
+    (!adsr_handles).then(|| grid.scale(0.))
 }
 
 pub(crate) fn play_window(clip: &Value, total: f64) -> [f64; 2] {

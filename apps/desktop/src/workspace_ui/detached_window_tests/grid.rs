@@ -90,3 +90,89 @@ fn f0268_rebound_grid_keys_replace_the_defaults_in_both_windows() {
         assert_eq!(snap(&ui), (true, true));
     }
 }
+
+fn click_text(ui: &mut DesktopWindows, host: ViewportId, label: &str) {
+    let pos = ui.inspect(host, |output| {
+        output
+            .shapes
+            .iter()
+            .find_map(|entry| match &entry.shape {
+                Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label}"))
+    });
+    for pressed in [true, false] {
+        ui.frame(raw(
+            host,
+            true,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        ));
+    }
+    ui.idle(host);
+}
+
+#[test]
+fn f0268_audio_keys_and_palette_target_envelopes_or_warp_but_skip_adsr() {
+    for warped in [false, true] {
+        for host in [ROOT, clip_id()] {
+            let mut ui = audio_window(warped);
+            if host != ROOT {
+                ui.click(ROOT, "Float");
+                ui.idle(host);
+            }
+            let snap = |ui: &DesktopWindows| {
+                let prefs = &ui.app.settings.current;
+                (prefs.arrangement_grid.snap, prefs.clip_grid.snap)
+            };
+            click_text(&mut ui, host, "Sample");
+            press(&mut ui, host, Key::Num4, Modifiers::COMMAND);
+            assert_eq!(
+                snap(&ui),
+                (warped, !warped),
+                "Sample {host:?}, warp {warped}"
+            );
+            press(&mut ui, host, Key::Num4, Modifiers::COMMAND);
+            ui.click(host, "ADSR");
+            press(&mut ui, host, Key::Num4, Modifiers::COMMAND);
+            assert_eq!(snap(&ui), (false, true), "ADSR {host:?}, warp {warped}");
+            assert_eq!(
+                ui.app.notice.as_ref().unwrap().message,
+                "Arrangement grid · Snap off"
+            );
+            click_text(&mut ui, host, "Envelope");
+            press(&mut ui, host, Key::Num5, Modifiers::COMMAND);
+            assert_eq!(step(ui.app.settings.current.clip_grid), 0.25);
+            assert_eq!(
+                ui.app.notice.as_ref().unwrap().message,
+                "Clip editor grid · 1/16"
+            );
+            assert!(ui.inspect(host, |out| text_is_painted(out, "1/16")));
+            ui.frame(raw(host, true, palette_chord()));
+            ui.idle(host);
+            ui.frame(raw(host, true, vec![Event::Text(">grid.snap".into())]));
+            press(&mut ui, host, Key::Enter, Modifiers::NONE);
+            assert!(!palette_drawn(&ui, host));
+            assert_eq!(
+                snap(&ui),
+                (false, false),
+                "Envelope {host:?}, warp {warped}"
+            );
+            assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
+            assert_eq!(
+                ui.app.notice.as_ref().unwrap().message,
+                "Clip editor grid · Snap off"
+            );
+        }
+    }
+}

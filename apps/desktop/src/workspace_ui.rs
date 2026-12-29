@@ -7,7 +7,7 @@ use eframe::egui::{
 use ndms_session::{Command, TrackId};
 use std::{path::PathBuf, time::Instant};
 
-use crate::edit_grid::GridTarget;
+use crate::edit_grid::{GridCommand, GridScale, GridTarget};
 use crate::palette::DetachedOrigin;
 use crate::record::live_midi::MidiTake;
 use crate::settings::{
@@ -175,8 +175,10 @@ impl Desktop {
         }
     }
 
-    pub(super) fn grid_target(&self, ctx: &Context, host: ViewportId) -> Option<GridTarget> {
-        let workspace = self.workspace.as_ref()?;
+    pub(super) fn step_grid(&mut self, ctx: &Context, host: ViewportId, command: GridCommand) {
+        let Some(workspace) = self.workspace.as_ref() else {
+            return;
+        };
         let clip_active = if workspace.editor.is_floating() {
             host == ViewportId::from_hash_of(CLIP_WINDOW_ID)
         } else {
@@ -184,11 +186,32 @@ impl Desktop {
                 && !self.devices_detail_visible
                 && (self.clip_maximized || GridTarget::last(ctx) == GridTarget::Clip)
         };
-        if clip_active && workspace.editor.grid_available {
-            Some(GridTarget::Clip)
+        let (target, name, scale) =
+            if let Some(scale) = workspace.editor.grid_scale.filter(|_| clip_active) {
+                (GridTarget::Clip, "Clip editor grid", scale)
+            } else {
+                let arrangement = &workspace.arrangement;
+                let scale = GridScale {
+                    zoom: arrangement.pixels_per_beat,
+                    bar: workspace
+                        .song
+                        .meter
+                        .at_beat(arrangement.first_beat)
+                        .marker
+                        .beats_per_bar(),
+                };
+                (GridTarget::Arrangement, "Arrangement grid", scale)
+            };
+        let tr = self.settings.current.translation();
+        let grid = self.settings.current.grid_mut(target);
+        grid.apply(command);
+        let label = if grid.snap {
+            grid.resolution_label(scale)
         } else {
-            Some(GridTarget::Arrangement)
-        }
+            tr.text("Snap off").to_owned()
+        };
+        self.status(format!("{} · {label}", tr.text(name)));
+        ctx.request_repaint_of(host);
     }
 
     pub fn draw(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
@@ -1798,7 +1821,7 @@ impl Desktop {
                         open && next == Tab::Clip
                     });
                     if slot_options != Some(false) {
-                        workspace.editor.grid_available = false;
+                        workspace.editor.grid_scale = None;
                         let commands =
                             self.studio
                                 .show_clip_detail(ui, &workspace.session, blocked, language);
@@ -2012,7 +2035,7 @@ impl Desktop {
             && detached_keys::edits(ctx, window_shortcuts, &mut window_actions)
             && let Some(prefs) = window_shortcuts
         {
-            crate::edit_grid::GridCommand::shortcuts(ctx, prefs, &mut window_actions);
+            GridCommand::shortcuts(ctx, prefs, &mut window_actions);
         }
         if can_toggle_devices {
             self.settings.current.detached_clip_show_devices = show_devices;

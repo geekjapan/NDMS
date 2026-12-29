@@ -3485,11 +3485,7 @@ impl Desktop {
             Action::OpenPaletteSettings(page, host) => self.open_palette_settings(page, host, ctx),
             Action::ShowWorkspaceView(view) => self.show_workspace_view(view, ctx),
             Action::MoveSession(step) => self.move_session_selection(step, ctx),
-            Action::StepGrid(command, host) => {
-                if let Some(target) = self.grid_target(ctx, host) {
-                    self.settings.current.grid_mut(target).apply(command);
-                }
-            }
+            Action::StepGrid(command, host) => self.step_grid(ctx, host, command),
             Action::RunPaletteCommand(command, stamp, host) => {
                 self.run_palette_command(command, stamp, host, ctx);
             }

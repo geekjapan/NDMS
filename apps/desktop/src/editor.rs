@@ -113,7 +113,7 @@ pub(crate) struct Editor {
     follow_end: f64,
     follow_origin: Option<f64>,
     pub(crate) grid_settings: GridSettings,
-    pub(crate) grid_available: bool,
+    pub(crate) grid_scale: Option<crate::edit_grid::GridScale>,
     scale: scale::Scale,
     articulation_colours: bool,
     articulation_menu_stamp: Option<Stamp>,
@@ -643,7 +643,7 @@ impl Editor {
     ) -> (Vec<Command>, Option<TrackId>) {
         let position = transport.beat;
         self.seek = None;
-        self.grid_available = false;
+        self.grid_scale = None;
         self.audio_tools.context = None;
         self.adsr_value_preview = None;
         if let Some(take) = transport.recording
@@ -966,7 +966,6 @@ impl Editor {
             }
             match self.page {
                 Page::Clip if midi => {
-                    self.grid_available = true;
                     let clips = clips.as_ref().expect("a MIDI arrangement clip");
                     self.reset_velocity_wheel(ui, session.stamp());
                     let (bounds, preview_started) = self.midi_side_panel(ui, clips, &mut commands);
@@ -978,6 +977,7 @@ impl Editor {
                         preview_started,
                         &mut commands,
                     );
+                    self.grid_scale = Some(self.edit_grid(target).scale(clips.origin + self.first));
                 }
                 Page::Clip => self.audio(ui, target, assets, position, &mut commands),
                 Page::Pattern => {
@@ -3068,9 +3068,8 @@ impl Editor {
             return;
         }
         let envelope = self.audio_tools.envelope();
-        self.grid_available = envelope || (mapping.is_some() && !adsr_handles);
         if let Some(mapping) = mapping {
-            warp::waveform(
+            self.grid_scale = warp::waveform(
                 ui,
                 target,
                 wave,
@@ -3230,6 +3229,7 @@ impl Editor {
             Stroke::new(1.0, GRID),
         );
         if envelope {
+            self.grid_scale = Some(edit_frame.grid.scale(0.));
             edit_frame.paint_grid(&painter);
         }
         let source_at = |x| window.mirror(axis.at(x));

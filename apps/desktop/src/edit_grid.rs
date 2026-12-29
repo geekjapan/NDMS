@@ -211,15 +211,22 @@ impl GridSettings {
         }
     }
 
-    pub(crate) fn control(&mut self, ui: &mut Ui, zoom: f64, bar: f64, dotted: bool) {
-        let (snap, draw) = self.resolve(zoom, bar);
+    fn label(self, snap: Step) -> String {
         let division = snap.label(self.feel);
-        let label = if self.auto {
+        if self.auto {
             format!("Auto · {division}")
         } else {
             division
-        };
-        let mut text = egui::RichText::new(label);
+        }
+    }
+
+    pub(crate) fn resolution_label(self, scale: GridScale) -> String {
+        self.label(self.resolve(scale.zoom, scale.bar).0)
+    }
+
+    pub(crate) fn control(&mut self, ui: &mut Ui, zoom: f64, bar: f64, dotted: bool) {
+        let (snap, draw) = self.resolve(zoom, bar);
+        let mut text = egui::RichText::new(self.label(snap));
         if !self.snap || snap != draw {
             text = text.color(MUTED);
         }
@@ -425,6 +432,12 @@ pub(crate) struct GridLines {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct GridScale {
+    pub(crate) zoom: f64,
+    pub(crate) bar: f64,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct EditGrid<'a> {
     pub(crate) meter: &'a MeterMap,
     pub(crate) settings: GridSettings,
@@ -432,6 +445,13 @@ pub(crate) struct EditGrid<'a> {
 }
 
 impl EditGrid<'_> {
+    pub(crate) fn scale(self, beat: f64) -> GridScale {
+        GridScale {
+            zoom: self.zoom,
+            bar: self.meter.at_beat(beat).marker.beats_per_bar(),
+        }
+    }
+
     pub(crate) fn step(self, beat: f64) -> f64 {
         let width = self.meter.at_beat(beat).marker.beats_per_bar();
         self.settings
