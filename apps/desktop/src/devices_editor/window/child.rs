@@ -317,8 +317,17 @@ impl Page {
             value: &self.value,
         };
         let rack = meters.and_then(|m| address.instrument_readback(chain, m));
+        // Readback belongs to the addressed processor. Many meters and
+        // analyzers have no action queue and must still receive their scope.
+        let insert = meters
+            .filter(|_| parent.value["bypassed"] != true && self.value["bypassed"] != true)
+            .and_then(|m| {
+                let (address, index, slot) = address.rack_insert(parent)?;
+                let rack = m.rack(chain.session, chain.track, address)?;
+                Some((m.sample_rate(), rack, index, slot))
+            });
         let mut edits = Vec::new();
-        ui.push_id("child-gui", |ui| match self.stage {
+        ui.push_id(("child-gui", parent.id, address), |ui| match self.stage {
             DeviceKind::Audio => {
                 let destination = match address {
                     ChildAddress::Rack {
@@ -343,19 +352,15 @@ impl Page {
                     };
                     effect_panel::View::RackChamber(destination, ir)
                 });
-                let utility = meters
-                    .filter(|_| self.builtin == 4 && parent.value["bypassed"] != true)
-                    .and_then(|m| {
-                        let (rack, index, slot) = address.rack_audio(parent)?;
-                        m.rack_utility(chain.session, chain.track, rack, index, slot)
-                    });
                 let request = effect_panel::show(
                     ui,
                     card,
                     chain.session,
                     params,
                     &mut edits,
-                    utility.map(|(rate, observer, _)| (rate, observer)),
+                    insert.and_then(|(rate, rack, index, slot)| {
+                        Some((rate, rack.effect(index, slot)?))
+                    }),
                     view,
                 );
                 if let (Some(destination), Some(effect_panel::Request::LoadIr(path))) =
@@ -370,15 +375,18 @@ impl Page {
                     });
                 }
                 if let Some(effect_panel::Request::DeviceAction(action)) = request
-                    && action.id == 1
-                    && let Some((_, _, actions)) = utility
+                    && let Some((_, rack, index, slot)) = insert
+                    && let Some(actions) = rack.effect_actions(index, slot)
+                    && let Ok(action_id) = i32::try_from(action.id)
                 {
-                    if !actions.enqueue(1, 0, 0.0) {
+                    if !actions.enqueue(action_id, action.index, action.value) {
                         ui.label(
-                            egui::RichText::new("Meter reset queue full")
+                            egui::RichText::new("Device action queue full")
                                 .color(theme::color(theme::WARNING)),
                         );
-                    } else if card.value["params"][0].as_f64().unwrap_or_default() != 0.0 {
+                    } else if (self.builtin, action.id) == (4, 1)
+                        && card.value["params"][0].as_f64().unwrap_or_default() != 0.0
+                    {
                         edits.push(Command::SetDeviceParameter {
                             device: id,
                             index: 0,
@@ -389,7 +397,8 @@ impl Page {
             }
             DeviceKind::Midi => {
                 if let Some(kind) = midi_kind(self.builtin) {
-                    midi_panel::show(ui, card, chain, kind, None, (true, None), &mut edits);
+                    let live = insert.and_then(|(_, rack, index, slot)| rack.midi(index, slot));
+                    midi_panel::show(ui, card, chain, kind, live, (true, None), &mut edits);
                 }
             }
             DeviceKind::Instrument => {
@@ -903,12 +912,12 @@ impl ChildAddress {
         }
     }
 
-    fn rack_audio(self, parent: Card<'_>) -> Option<(ndms_engine::RackAddress, usize, usize)> {
+    fn rack_insert(self, parent: Card<'_>) -> Option<(ndms_engine::RackAddress, usize, usize)> {
         use ndms_engine::RackAddress;
         let Self::Rack {
             outer_chain,
             chain,
-            stage: DeviceKind::Audio,
+            stage: DeviceKind::Audio | DeviceKind::Midi,
             slot,
         } = self
         else {
@@ -919,7 +928,7 @@ impl ChildAddress {
             DeviceKind::Instrument => {
                 outer_chain.map_or(RackAddress::Instrument, RackAddress::Drum)
             }
-            DeviceKind::Midi => return None,
+            DeviceKind::Midi => RackAddress::Midi(parent.slot),
         };
         Some((rack, chain, slot))
     }

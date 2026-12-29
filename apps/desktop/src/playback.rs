@@ -559,24 +559,8 @@ impl DeviceMeters {
         u32::try_from(self.rack(session, track, address)?.voice_count(chain)?).ok()
     }
 
-    pub(crate) fn rack_utility(
-        &self,
-        session: &ProjectSession,
-        track: TrackId,
-        address: ndms_engine::RackAddress,
-        chain: usize,
-        slot: usize,
-    ) -> Option<(
-        f64,
-        &ndms_engine::EffectObserver,
-        &ndms_effects::ActionSender,
-    )> {
-        let rack = self.rack(session, track, address)?;
-        Some((
-            self.rate,
-            rack.effect(chain, slot)?,
-            rack.effect_actions(chain, slot)?,
-        ))
+    pub(crate) fn sample_rate(&self) -> f64 {
+        self.rate
     }
 
     pub(crate) fn rack(
@@ -588,7 +572,11 @@ impl DeviceMeters {
         if self.graph != stamp(session) {
             return None;
         }
-        let node = ndms_engine::NodeId::Track(session.track_index(track)?);
+        let node = if track == TrackId::MASTER {
+            ndms_engine::NodeId::Master
+        } else {
+            ndms_engine::NodeId::Track(session.track_index(track)?)
+        };
         self.racks
             .iter()
             .find(|rack| rack.node == node && rack.address == address)
