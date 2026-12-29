@@ -294,12 +294,14 @@ impl Renderer {
             return false;
         }
         let (frame, phase) = (previous.position, previous.tempo.sample_phase());
-        match (&mut self.midi, &mut previous.midi) {
-            (Some(next), Some(old)) if !next.continue_edit(old, map, frame, phase) => {
-                return false;
+        if let Some(next) = &mut self.midi {
+            if let Some(old) = &mut previous.midi {
+                if !next.continue_edit(old, map, frame, phase) {
+                    return false;
+                }
+            } else {
+                next.seek(frame, phase, false, false);
             }
-            (Some(next), None) => next.seek(frame, phase, false, false),
-            _ => {}
         }
         self.continue_position_from(previous, frame);
         self.continue_live_preview_with(previous, |track| map.tracks.next(track));
