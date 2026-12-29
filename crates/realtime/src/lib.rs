@@ -2309,6 +2309,11 @@ impl AudioEndpoint {
                             if !continued_session {
                                 graph.renderer.seek_for_graph_install(position);
                             }
+                            if matches!(graph.position, GraphPosition::Routing) {
+                                graph
+                                    .renderer
+                                    .continue_morphing_inserts_from(&mut current.renderer);
+                            }
                             if self.playing {
                                 graph.renderer.continue_pan_law_from(&current.renderer);
                             }

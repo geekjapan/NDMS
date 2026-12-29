@@ -210,6 +210,46 @@ struct AppliedRackParameter {
     value: Option<f32>,
 }
 
+impl crate::Renderer {
+    /// The caller has verified the track and insert identities for a routing edit.
+    /// Keep each new graph's controls, observations and worker ownership.
+    pub fn continue_morphing_inserts_from(&mut self, previous: &mut Self) {
+        if self.sample_rate != previous.sample_rate
+            || self.position != previous.position
+            || self.tracks.len() != previous.tracks.len()
+        {
+            return;
+        }
+        let next = &mut self.effects;
+        let old = &mut previous.effects;
+        let strips = next.tracks.iter_mut().chain([&mut next.master]);
+        let old_strips = old.tracks.iter_mut().chain([&mut old.master]);
+        for ((strip, prior), (tails, prior_tails)) in strips
+            .zip(old_strips)
+            .zip(next.tails.iter_mut().zip(&old.tails))
+        {
+            if strip.len() != prior.len() {
+                continue;
+            }
+            for ((next, old), (tail, prior_tail)) in strip
+                .iter_mut()
+                .zip(prior)
+                .zip(tails.iter_mut().zip(prior_tails))
+            {
+                if let (Some(Insert::Leaf(next)), Some(Insert::Leaf(old))) = (next, old)
+                    && matches!(next.id(), Some("chamber" | "fusion"))
+                    && next.continue_morph_from(old)
+                {
+                    if matches!(prior_tail, Tail::Fed | Tail::Ringing(_)) {
+                        *tail = Tail::Fed;
+                    }
+                    self.preview_frame = previous.preview_frame;
+                }
+            }
+        }
+    }
+}
+
 impl Effects {
     pub(crate) fn set_sample_phase(&mut self, phase: f64) {
         self.clock.tempo.set_sample_phase(phase);

@@ -29,6 +29,9 @@ mod effect_preview;
 #[path = "exchange/group_slots.rs"]
 mod group_slots;
 
+#[path = "exchange/morph.rs"]
+mod morph;
+
 #[cfg(target_os = "macos")]
 #[path = "exchange/hosted_attach.rs"]
 mod hosted_attach;
