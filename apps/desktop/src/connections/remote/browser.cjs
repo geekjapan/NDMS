@@ -15,12 +15,17 @@ async function step(name) {
 async function exercise(browser) {
   const { scenario, host, port, code } = JSON.parse((await messages.next()).value);
   const origin = 'http://127.0.0.1:' + port;
-  const context = await browser.newContext({
+  const options = {
     viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
     serviceWorkers: 'block',
-  });
-  await context.route('**/*', route => new URL(route.request().url()).origin === origin
-    ? route.continue() : route.abort());
+  };
+  async function localContext() {
+    const context = await browser.newContext(options);
+    await context.route('**/*', route => new URL(route.request().url()).origin === origin
+      ? route.continue() : route.abort());
+    return context;
+  }
+  const context = await localContext();
   const errors = [];
   const page = await context.newPage();
   page.setDefaultTimeout(5000);
@@ -124,8 +129,43 @@ async function exercise(browser) {
       await page.mouse.move(box.x + box.width / 2, box.y + box.height * 0.8);
       await page.mouse.down();
       await step(index + ' ' + pitch);
-      if (index) await page.close();
-      else await page.mouse.up();
+      if (index) {
+        await page.close();
+      } else {
+        // An independent browser holds the same pitch on the same track.
+        // Closing it releases only its own voice and removes its name.
+        process.stdout.write('second\n');
+        const secondCode = (await messages.next()).value;
+        const second = await localContext();
+        const other = await second.newPage();
+        other.setDefaultTimeout(5000);
+        other.on('pageerror', error => errors.push(error.message));
+        const connected = other.waitForEvent('websocket');
+        await other.goto(origin + '/#p=' + secondCode);
+        const otherSocket = await connected;
+        await page.waitForFunction(() => document.querySelector('#tracks option:checked')?.textContent === 'Synthetic A · NDMS Remote');
+        await other.waitForFunction(() => document.querySelector('#tracks option:checked')?.textContent === 'Synthetic A · NDMS Remote');
+        const options = other.getByLabel('Remote options');
+        await options.tap();
+        const name = other.getByLabel('Player name');
+        await name.fill('Player two');
+        await name.blur();
+        await options.tap();
+        await page.waitForFunction(() => document.querySelector('#tracks option:checked')?.textContent === 'Synthetic A · Player two');
+        await other.locator('[data-screen="Keys"]').tap();
+        const otherKey = other.locator('[data-pitch="' + pitch + '"]').first();
+        await otherKey.waitFor();
+        const bounds = await otherKey.boundingBox();
+        await other.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height * .8);
+        await other.mouse.down();
+        await otherSocket.waitForEvent('framereceived', {
+          predicate: ({ payload }) => JSON.parse(payload).t === 'pong', timeout: 5000,
+        });
+        await second.close();
+        await page.waitForFunction(() => document.querySelector('#tracks option:checked')?.textContent === 'Synthetic A');
+        await step('held ' + pitch);
+        await page.mouse.up();
+      }
       await step(index + ' 0');
     }
     assert.deepEqual(errors, []);

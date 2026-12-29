@@ -615,20 +615,14 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
             }
         }
     }
-    let mut who: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-    for peer in core.connections.values() {
-        if let Some(device) = peer
-            .device
-            .as_deref()
-            .and_then(|id| core.pairing.device(id))
-            && let Some(track) = peer.selection.track
-        {
-            who.entry(json!(track).to_string())
-                .or_default()
-                .push(short_name(&device.name));
-        }
-    }
-    let who = json!({"t":"who","p":who});
+    let players = core
+        .connections
+        .iter()
+        .filter_map(|(&id, peer)| {
+            let device = core.pairing.device(peer.device.as_deref()?)?;
+            Some((id, peer.selection.track?, short_name(&device.name)))
+        })
+        .collect::<Vec<_>>();
     if core.connections.values().any(|peer| {
         peer.selection.screen == "CC"
             && peer
@@ -660,12 +654,19 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
             "scenes":core.catalog.scenes,"sections":sections,"you":track.map_or(json!(0), |track| json!(track)),
             "follow":peer.selection.follow,"g":stamp.generation,"rev":stamp.revision,
             "access":if device.access == Access::Control { "control" } else { "play" }});
+        // Each phone sees the other players, including those on its own track.
+        let mut who: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+        for &(id, track, name) in &players {
+            if id != connection {
+                who.entry(json!(track).to_string()).or_default().push(name);
+            }
+        }
         let mut packets = vec![
             project,
             focus_packet.clone(),
             tp.clone(),
             mix.clone(),
-            who.clone(),
+            json!({"t":"who","p":who}),
             json!({"t":"lit","id":track,"n":lit}),
         ];
         if presentation_session.is_none() {

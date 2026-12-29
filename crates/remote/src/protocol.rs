@@ -240,7 +240,7 @@ impl Action {
 
     pub(crate) fn performance(&self, phone: Option<&crate::PhoneControls>) -> bool {
         self.note_input()
-            || matches!(self, Self::Sub { .. } | Self::Cc { .. })
+            || matches!(self, Self::Sub { .. } | Self::Cc { .. } | Self::Name { .. })
             || (phone.is_some_and(|p| p.writing)
                 && matches!(self, Self::Xy { .. } | Self::Mac { .. }))
     }

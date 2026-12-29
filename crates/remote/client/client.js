@@ -40,6 +40,7 @@ const model = {
   macros: null,
   mappedPositions: [],
   learn: null,
+  players: {},
   macroFollow: restoreMacroFollow(),
   macroFrame: null,
   xy: null,
@@ -199,6 +200,7 @@ function clearSnapshots() {
   model.clips.clear();
   model.macros = null;
   model.mappedPositions = [];
+  model.players = {};
   model.learn = null;
   model.macroFrame = null;
   model.art = null;
@@ -339,6 +341,7 @@ function receive(message) {
       if (typeof message.token === 'string') model.token = message.token;
       savePairing(model.token);
       model.connection = message.conn;
+      byId('player-name').value = message.name ?? 'NDMS Remote';
       model.host = typeof message.host === 'string' ? message.host : '';
       model.via = message.via === 'usb' ? 'USB' : 'Wi-Fi';
       model.retries = 0;
@@ -462,6 +465,9 @@ function receive(message) {
       }
       return;
     }
+    case 'who':
+      model.players = message.p ?? {};
+      break;
     case 'learn': {
       const pending = canControl() && message.on && typeof message.pend === 'string' ? message.pend : null;
       if (pending !== model.learn && ['XY', 'Macros'].includes(model.screen)) finishGestures(false);
@@ -621,11 +627,16 @@ function refresh() {
   const current = track();
   const items = (project?.tracks ?? []).filter(item => playable(item) ||
     (model.screen === 'Macros' && item.id === current?.id));
-  const key = JSON.stringify(items.map(({ id, name }) => [id, name]));
+  const labels = items.map(({ id, name }) => {
+    const players = model.players[id];
+    return [id, Array.isArray(players) && players.length ? name + ' · ' + players.join(', ') : name];
+  });
+  const key = JSON.stringify(labels);
   if (trackKey !== key) {
     trackKey = key;
-    tracks.replaceChildren(...items.map(({ id, name }) => new Option(name, id)));
+    tracks.replaceChildren(...labels.map(([id, name]) => new Option(name, id)));
   }
+  byId('player-name').disabled = !live();
   tracks.value = current?.id ?? '';
   tracks.disabled = !live() || !items.length || Boolean(xySelection || ccSelection);
   byId('follow').checked = project?.follow === true;
@@ -2659,6 +2670,11 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
+byId('player-name').addEventListener('change', event => {
+  const input = event.currentTarget;
+  input.value = input.value.trim() || 'Phone';
+  send({ t: 'name', s: input.value });
+});
 remoteTheme.bind(byId('theme-mode'), () => updateSurface(true));
 bindSessionGrid(byId('session-grid'));
 

@@ -145,14 +145,22 @@ fn exercise(
     let deadline = Instant::now() + Duration::from_secs(45);
     let mut steps = Vec::new();
     let status = loop {
+        if scenario == "automation" {
+            app.poll_midi_controller(ctx);
+        }
         app.tick_remote(ctx, false);
         if app.recording.capturing() {
             app.recording_tick(ctx);
         }
         if let Ok(step) = receive.try_recv() {
             on_step(app, &step);
+            if step == "second" {
+                let code = app.remote.hub.active_pairing_code().unwrap();
+                writeln!(input, "{}", code.as_str()).unwrap();
+            } else {
+                writeln!(input, "ok").unwrap();
+            }
             steps.push(step);
-            writeln!(input, "ok").unwrap();
         }
         if let Some(status) = node.try_wait().unwrap() {
             break status;
@@ -224,8 +232,17 @@ fn f0772_remote_chromium_records_keys_pads_and_a_disconnect_without_a_midi_port(
             assert!(app.recording.active_take_journal().is_some());
             return;
         }
+        if step == "second" {
+            app.remote.handle(Intent::NewCode).unwrap();
+            return;
+        }
         let (index, pitch) = step.split_once(' ').unwrap();
-        let index = index.parse::<usize>().unwrap();
+        let other_closed = index == "held";
+        let index = if other_closed {
+            0
+        } else {
+            index.parse::<usize>().unwrap()
+        };
         let pitch = pitch.parse::<u8>().unwrap();
         let expected = if pitch == 0 { 0 } else { 1u128 << pitch };
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -240,11 +257,11 @@ fn f0772_remote_chromium_records_keys_pads_and_a_disconnect_without_a_midi_port(
             assert!(Instant::now() < deadline, "step {step}, pressed {held:?}");
             thread::sleep(Duration::from_millis(3));
         }
-        if pitch != 0 {
+        if pitch != 0 && !other_closed {
             pitches.push(pitch);
         }
     });
-    assert_eq!(steps.len(), 5);
+    assert_eq!(steps.len(), 7);
     assert_eq!(pitches.len(), 2);
     app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
     let path = temp.path().join("remote.nota");
@@ -253,9 +270,11 @@ fn f0772_remote_chromium_records_keys_pads_and_a_disconnect_without_a_midi_port(
     for (i, pitch) in pitches.into_iter().enumerate() {
         let clips = &saved.manifest()["tracks"][i]["midiClips"];
         let notes = clips[0]["notes"].as_array().unwrap();
-        assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0]["pitch"], pitch);
-        assert!(notes[0]["length"].as_f64().unwrap() > 0.0);
+        assert_eq!(notes.len(), if i == 0 { 2 } else { 1 });
+        for note in notes {
+            assert_eq!(note["pitch"], pitch);
+            assert!(note["length"].as_f64().unwrap() > 0.0);
+        }
     }
     app.dispatch(Action::Undo, &ctx);
     assert_eq!(
