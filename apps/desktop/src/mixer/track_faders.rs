@@ -341,7 +341,7 @@ pub(super) fn compact_gain(
     let readings = levels::paint(
         ui,
         rails,
-        (stamp.generation, Some(track.id)),
+        (stamp.generation, levels::Bus::Track(track.id)),
         reading,
         playing,
         response.clicked(),

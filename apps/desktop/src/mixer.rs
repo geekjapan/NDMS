@@ -225,6 +225,7 @@ pub(crate) struct Readback<'a> {
     pub folded_groups: &'a HashSet<TrackId>,
     pub beat: f64,
     pub master: Option<[f32; 2]>,
+    pub cue: crate::playback::CueMonitor,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -274,6 +275,10 @@ pub(crate) fn show_with_stereo(
     let stamp = session.stamp();
     numeric::begin(ui, stamp);
     let empty = HashSet::new();
+    let cue_monitor = readback
+        .as_ref()
+        .map(|readback| readback.cue)
+        .unwrap_or_default();
     let folded = readback.map_or(&empty, |readback| readback.folded_groups);
     let mut outline = crate::arrangement::Outline::new(session, song);
     let (groups, bands_height) = folds::groups(
@@ -458,10 +463,10 @@ pub(crate) fn show_with_stereo(
             cue::strip(
                 ui,
                 output_layout,
-                &manifest["mixer"],
+                session,
                 &cue_output,
                 &cue_sources,
-                stamp,
+                cue_monitor,
                 input,
             );
         }
@@ -835,10 +840,10 @@ fn strip(
                         input,
                     );
                 }
-                track_meter(
+                horizontal_meter(
                     ui,
-                    track,
-                    stamp.generation,
+                    (stamp.generation, levels::Bus::Track(track.id)),
+                    &track.title,
                     meter,
                     playing,
                     14. - shown.shorten * 0.5,
@@ -901,10 +906,10 @@ fn pan_law(ui: &mut Ui, mixer: &Value, input: &mut MixerInput) {
     }
 }
 
-fn track_meter(
+fn horizontal_meter(
     ui: &mut Ui,
-    track: &Track,
-    generation: u64,
+    identity: (u64, levels::Bus),
+    title: &str,
     reading: Option<MixerLevel>,
     playing: bool,
     height: f32,
@@ -926,15 +931,7 @@ fn track_meter(
             pos2(area.right(), y + height * 0.5 - 2.),
         )
     });
-    levels::meter(
-        ui,
-        area,
-        rails,
-        (generation, Some(track.id)),
-        &track.title,
-        reading,
-        playing,
-    );
+    levels::meter(ui, area, rails, identity, title, reading, playing);
 }
 
 fn sends(
@@ -1441,7 +1438,7 @@ fn master(
             ui,
             meter,
             rails,
-            (stamp.generation, None),
+            (stamp.generation, levels::Bus::Master),
             "Master",
             reading,
             playing,
@@ -1802,6 +1799,7 @@ mod tests {
                         | crate::Action::ReenableAutomation
                         | crate::Action::ControlAutomation(..)
                         | crate::Action::Undo
+                        | crate::Action::Redo
                 ));
                 self.app.dispatch(action, &self.ctx);
             }

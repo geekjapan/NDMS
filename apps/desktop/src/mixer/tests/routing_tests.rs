@@ -243,6 +243,7 @@ fn cue_strip_follows_the_route_and_keeps_cue_gain_through_undo_and_reopen() {
             dock.session().document().manifest()["transport"]["masterVolume"],
             document.manifest()["transport"]["masterVolume"]
         );
+        let before_undo = dock.session().document().manifest().clone();
         let mut reopened = reopen(&dock);
         let restored = reopened.frame(vec![]);
         assert_eq!(
@@ -261,8 +262,20 @@ fn cue_strip_follows_the_route_and_keeps_cue_gain_through_undo_and_reopen() {
             Some(1.0)
         );
         dock.frame(vec![click(&restored, "Undo")]);
-        assert!(!has_text(&dock.frame(vec![]), "Cue gain value"));
+        let undone = dock.frame(vec![]);
+        assert!(!has_text(&undone, "Cue gain value"));
         assert!(!dock.session().can_undo());
+        dock.frame(vec![click(&undone, "Redo")]);
+        let cued = dock.frame(vec![]);
+        assert!(has_text(&cued, "Reset Cue meter peak hold"));
+        dock.frame(vec![click(&cued, "Redo")]);
+        assert_eq!(
+            control(&dock.frame(vec![]), "Cue gain value")
+                .1
+                .numeric_value(),
+            Some(0.25)
+        );
+        assert_eq!(dock.session().document().manifest(), &before_undo);
     }
 }
 
@@ -311,6 +324,7 @@ fn configured_cue_pair_is_shown_without_a_cued_track() {
         );
         assert!(has_text(&frame, label));
         assert!(has_text(&frame, "No cued tracks"));
+        assert!(has_text(&frame, "Reset Cue meter peak hold"));
         let gain = control(&frame, "Cue gain value").1;
         assert_eq!(gain.numeric_value(), Some(1.0));
         let bounds = gain.bounds().unwrap();
@@ -537,4 +551,178 @@ fn f2269_draft_requires_the_selected_uid_and_distinguishes_empty_from_all() {
     assert_eq!(routes(&dock), none);
     dock.app.dispatch(crate::Action::Redo, &dock.ctx);
     assert_eq!(routes(&dock), all);
+}
+
+#[test]
+fn f0418_cue_strip_shows_click_sources_and_its_own_stereo_peak_hold() {
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "tracks":[
+                {"type":0,"name":"Guide","cue":true,"mute":true},
+                {"type":0,"name":"Lead","cue":false},
+                {"type":2,"name":"Room","cue":true,"returnIndex":0}
+            ]
+        }))
+        .unwrap();
+    let session = ProjectSession::new(doc);
+    let song = Song::read(&session, &crate::song::Assets::empty(false));
+    let cue = "Reset Cue meter peak hold";
+    let main = "Reset Master meter peak hold";
+    for compact in [false, true] {
+        let ctx = egui::Context::default();
+        install_offscreen(&ctx, false);
+        ctx.enable_accesskit();
+        if compact {
+            ctx.data_mut(|data| {
+                data.insert_persisted(Id::new("mixer-strip-layout"), StripLayout::Compact)
+            });
+        }
+        let frame = |click, level, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(940.0, 250.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let active = CueOutput::Active("5 (mono) · Synthetic".into());
+                        let master = MixerLevel {
+                            peak: [0.75, 0.5],
+                            ..Default::default()
+                        };
+                        let input = show_with_stereo(
+                            ui,
+                            &song,
+                            &session,
+                            None,
+                            (&[], Some(master)),
+                            true,
+                            None,
+                            Some(Readback {
+                                folded_groups: &HashSet::new(),
+                                beat: 0.0,
+                                master: None,
+                                cue: crate::playback::CueMonitor {
+                                    click,
+                                    level,
+                                    playing: true,
+                                },
+                            }),
+                            active,
+                        );
+                        assert!(input.commands.is_empty());
+                    });
+                },
+            )
+        };
+        let loud = MixerLevel {
+            peak: [0.25, 0.125],
+            rms: [0.125, 0.0625],
+            true_peak: [0.25, 0.125],
+        };
+        let first = frame(true, Some(loud), vec![]);
+        assert!(has_text(&first, "Click"));
+        assert!(has_text(&first, "Guide, Room"));
+        assert!(has_text(&first, "5 (mono) · Synthetic"));
+        let meter = control(&first, cue).1;
+        let details = meter.value().unwrap();
+        assert!(details.contains("Peak L -12.0 / R -18.1 dBFS"));
+        assert!(details.contains("RMS L -18.1 / R -24.1 dBFS"));
+        let bounds = meter.bounds().unwrap();
+        let master = control(&first, main).1.bounds().unwrap();
+        assert!(
+            bounds.x0 > master.x1 && bounds.x1 <= 940. && bounds.y1 <= 250. && bounds.height() > 8.,
+            "{bounds:?}"
+        );
+        let silent = Some(MixerLevel::default());
+        let second = frame(false, silent, vec![]);
+        assert!(!has_text(&second, "Click"));
+        assert!(
+            control(&second, cue)
+                .1
+                .value()
+                .unwrap()
+                .ends_with("Hold L -12.0 / R -18.1 dBFS")
+        );
+        let reset = frame(false, silent, vec![click(&second, cue)]);
+        assert!(
+            control(&reset, cue)
+                .1
+                .value()
+                .unwrap()
+                .ends_with("Hold L −∞ / R −∞ dBFS")
+        );
+        assert!(
+            control(&reset, main)
+                .1
+                .value()
+                .unwrap()
+                .ends_with("Hold L -2.5 / R -6.0 dBFS")
+        );
+    }
+}
+
+#[test]
+fn f0418_private_guide_changes_only_cue_through_export_and_reopen() {
+    use ndms_media::Audio;
+    use std::sync::atomic::AtomicBool;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("Original.nota");
+    std::fs::create_dir(&root).unwrap();
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    for (name, signal, mute) in [
+        ("Guide", [0.5, -0.25], true),
+        ("Program", [0.125, 0.25], false),
+    ] {
+        let sample = format!("{name}.wav");
+        Audio {
+            sample_rate: 48_000,
+            frames: vec![signal; 1024],
+        }
+        .write_wav(&root.join(&sample))
+        .unwrap();
+        manifest["tracks"].as_array_mut().unwrap().push(json!({
+            "type":0,"name":name,"mute":mute,
+            "audioClips":[{"startBeat":0.0,"lengthFrames":1024,"sample":sample,"active":true}]
+        }));
+    }
+    std::fs::write(root.join("project.json"), manifest.to_string()).unwrap();
+    let doc = ProjectDocument::open(&root).unwrap();
+    let export = |doc: &ProjectDocument, filename: &str| {
+        let path = temp.path().join(filename);
+        ndms_export::export_mix(
+            doc,
+            &path,
+            &ndms_export::ExportOptions {
+                range: Some(0..1024),
+                ..Default::default()
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        Audio::read(&path).unwrap().frames
+    };
+    let original = export(&doc, "before.wav");
+    assert!(original.iter().any(|f| f[0] > 0.05 && f[1] > 0.1));
+    let mut dock = Dock::new(doc, vec2(1060.0, 710.0));
+    let initial = dock.frame(vec![]);
+    dock.frame(vec![click(&initial, "Cue Guide")]);
+    let cued = dock.frame(vec![]);
+    dock.frame(vec![numeric_edit(&cued, "Cue gain value", 0.5)]);
+    let saved = temp.path().join("Saved.nota");
+    ndms_storage::save_as(dock.session().document(), &saved).unwrap();
+    let restored = ProjectDocument::open(&saved).unwrap();
+    let mut renderer = ndms_engine::Renderer::prepare(&restored, 48_000).unwrap();
+    let mut main = [[0.; 2]; 1024];
+    let mut cue = [[0.; 2]; 1024];
+    renderer.process_with_cue(&mut main, &mut cue).unwrap();
+    assert!(cue.contains(&[0.25, -0.125]));
+    assert_eq!(main.as_slice(), original);
+    assert_eq!(export(&restored, "after.wav"), original);
+    assert_eq!(
+        std::fs::read_to_string(root.join("project.json")).unwrap(),
+        manifest.to_string()
+    );
 }

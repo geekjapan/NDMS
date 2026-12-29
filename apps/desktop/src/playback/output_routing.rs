@@ -158,7 +158,32 @@ pub(super) fn pair_picker(
     });
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CueMonitor {
+    pub click: bool,
+    pub level: Option<MixerLevel>,
+    pub playing: bool,
+}
+
 impl Playback {
+    pub(crate) fn cue_monitor(&self, session: &ProjectSession) -> CueMonitor {
+        let click = self.configured_cue_pair().is_some()
+            && self
+                .output_device_id()
+                .and_then(|id| self.output_click.get(id))
+                .is_some_and(|click| click.destination != ClickDestination::Main);
+        let level = self
+            .mixer_reader
+            .as_ref()
+            .filter(|(graph, _)| *graph == stamp(session) && self.studio_ready(session))
+            .and_then(|(_, meter)| meter.cue_level());
+        CueMonitor {
+            click,
+            level,
+            playing: self.playing,
+        }
+    }
+
     pub(crate) fn load_output_pairs(&mut self, storage: Option<&dyn eframe::Storage>) {
         self.output_pairs = storage
             .and_then(|storage| eframe::get_value(storage, STORAGE_KEY))
@@ -650,12 +675,16 @@ mod tests {
             let mut settings = OutputSettings::default();
             restored.restore_device_pairs(&mut settings, std::slice::from_ref(&device));
             assert_eq!(OutputPairs::from(&settings), expected);
+            restored.route.settings = settings;
+            restored.route.settings.device_id = Some(id.clone());
+            assert!(restored.cue_monitor(&session).click);
             assert_eq!(
                 restored.output_click[&id].destination,
                 ClickDestination::Both
             );
             let (nodes, _) = frame(&mut restored, None);
             frame(&mut restored, Some(button(&nodes, "Separate Cue output")));
+            assert!(!restored.cue_monitor(&session).click);
             assert_eq!(
                 restored.output_click[&id].destination,
                 ClickDestination::Main

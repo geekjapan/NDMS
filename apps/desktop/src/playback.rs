@@ -16,7 +16,7 @@ pub(crate) mod hosted_loading;
 mod mapped_session;
 mod mcp;
 mod output_routing;
-pub(crate) use output_routing::{ClickOutput, OutputPairs, channel_label};
+pub(crate) use output_routing::{ClickOutput, CueMonitor, OutputPairs, channel_label};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod midi_input;
 pub(crate) mod piano_preview;
@@ -3892,10 +3892,16 @@ impl Playback {
         )
     }
 
-    pub(crate) fn configured_cue_pair(&self) -> Option<ChannelPair> {
+    fn output_device_id(&self) -> Option<&str> {
         self.output
             .as_ref()
-            .and_then(|output| self.output_pairs.get(&output.config().device_id))
+            .map(|output| output.config().device_id.as_str())
+            .or(self.route.settings.device_id.as_deref())
+    }
+
+    pub(crate) fn configured_cue_pair(&self) -> Option<ChannelPair> {
+        self.output_device_id()
+            .and_then(|id| self.output_pairs.get(id))
             .map_or(self.route.settings.cue_pair, |pairs| pairs.cue)
     }
 
