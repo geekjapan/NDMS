@@ -872,6 +872,28 @@ fn f0666_pattern_lights_only_the_playing_slot_at_its_loop_position() {
         wait(&mut app, true);
         assert!(playing(&app.frame(vec![])));
     }
+    let scale = rect(&app.frame(vec![]), "Scale").unwrap().center();
+    app.click_at(scale);
+    for (action, enabled) in [
+        (None, true),
+        (Some(Action::Undo), false),
+        (Some(Action::Redo), true),
+    ] {
+        if let Some(action) = action {
+            app.app.dispatch(action, &app.context);
+        }
+        let session = &app.app.workspace.as_ref().unwrap().session;
+        assert_eq!(
+            session.pattern_rows(track).unwrap().scale.is_some(),
+            enabled
+        );
+        assert!(
+            app.app.playback.studio_ready(session),
+            "changing the grid must not rebuild audio"
+        );
+        wait(&mut app, true);
+        assert!(playing(&app.frame(vec![])));
+    }
     app.app.playback.stop();
     assert!(!playing(&app.frame(vec![])));
 }

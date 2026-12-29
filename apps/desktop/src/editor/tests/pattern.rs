@@ -533,6 +533,46 @@ fn pattern_detects_steps_again_from_current_notes_and_saves_the_pick() {
 }
 
 #[test]
+fn pattern_clear_preserves_automatic_rows_until_the_project_reopens() {
+    let mut editor = PatternUi::new();
+    editor.text("C4", None);
+    let clear = editor.text("Clear pattern", None);
+    let commands = editor.click(clear, Modifiers::NONE);
+    editor.apply(&commands);
+    assert_eq!(editor.notes(), &json!([]));
+    editor.text("C4", None);
+    assert!(!editor.session.document().has_pattern_rows_sidecar());
+    editor.session.undo(editor.session.stamp()).unwrap();
+    editor.text("C4", None);
+    editor.session.redo(editor.session.stamp()).unwrap();
+    editor.text("C4", None);
+    editor.reopen();
+    editor.text("C2", None);
+}
+
+#[test]
+fn pattern_row_menu_applies_a_coarser_step_even_when_notes_are_off_grid() {
+    let mut editor = PatternUi::new();
+    let row = editor.text("E4", None);
+    editor.text("1/4", Some("E4"));
+    editor.text("1/16", Some("C4"));
+    let notes = editor.notes().clone();
+    editor.row_menu(row);
+    let apply = editor.text("Apply step size to all rows", None);
+    let commands = editor.click(apply, Modifiers::NONE);
+    editor.apply(&commands);
+    editor.text("1/4", Some("C4"));
+    let track = editor.selection.track;
+    let rows = editor.session.pattern_rows(track).unwrap();
+    assert_eq!(rows.resolutions.len(), 12);
+    assert!(rows.resolutions.values().all(|r| r == "1/4"));
+    assert_eq!(editor.notes(), &notes);
+    editor.reopen();
+    editor.text("1/16", Some("C4"));
+    assert_eq!(editor.notes(), &notes);
+}
+
+#[test]
 fn pattern_clear_keeps_folded_and_unmapped_notes_and_undo_restores_expression() {
     let mut editor = PatternUi::new();
     let track = editor.selection.track;
