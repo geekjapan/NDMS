@@ -1624,3 +1624,83 @@ fn chamber_low_shelf_matches_nota_pcm() {
         }
     }
 }
+
+#[test]
+fn a_device_judges_silence_over_a_whole_nota_call() {
+    // Rendered by Nota at ea4778c2 in calls of 8192 frames. The devices sleep from the first
+    // tone to the call at frame 40960, where the second tone begins 2340 frames later. Nota runs
+    // that whole call, silence included, so it differs by up to 0.023 from calls of 256 frames.
+    let tone = |hz: f64, i: usize| match i {
+        300..1300 | 43_300..45_000 => {
+            (0.5 * (std::f64::consts::TAU * hz * i as f64 / f64::from(RATE)).sin()) as f32
+        }
+        _ => 0.0,
+    };
+    let tones: Vec<Frame> = (0..49_152)
+        .map(|i| [tone(440.0, i), tone(660.0, i)])
+        .collect();
+    let cases = [
+        (
+            1,
+            None,
+            [
+                (43718, [-0.3298039, 0.2295273]),
+                (44000, [0.2510074, -1.562173e-13]),
+            ],
+        ),
+        (
+            9,
+            Some((0, 1.0)),
+            [
+                (43301, [-0.1184357, 0.1261542]),
+                (43330, [0.2619709, -0.1740824]),
+            ],
+        ),
+        (
+            18,
+            None,
+            [
+                (45800, [0.05709422, -0.08522991]),
+                (45934, [0.3775608, 0.260644]),
+            ],
+        ),
+        (
+            21,
+            None,
+            [
+                (43509, [-0.1059182, 0.3268786]),
+                (44000, [0.07980119, -0.0004136258]),
+            ],
+        ),
+    ];
+    for (kind, change, expected) in cases {
+        let mut params: Vec<_> = ndms_effects::builtin_parameters(kind)
+            .unwrap()
+            .iter()
+            .map(|parameter| parameter.default)
+            .collect();
+        if let Some((index, value)) = change {
+            params[index] = value;
+        }
+        let (_dir, doc) = bundle(
+            json!({"formatVersion":39, "mixer":{"panLaw":"balance"}, "tracks":[{
+                "volume":1, "pan":0, "audioClips":[{"sample":"samples/tones.wav", "startBeat":0}],
+                "devices":[{"builtinKind":kind, "params":params}]
+            }]}),
+            &[("tones.wav", &tones)],
+        );
+        let pcm = Renderer::prepare(&doc, RATE)
+            .unwrap()
+            .render(tones.len(), 8192)
+            .unwrap()
+            .frames;
+        for (frame, expected) in expected {
+            for (sample, expected) in pcm[frame].into_iter().zip(expected) {
+                assert!(
+                    (sample - expected).abs() < 5e-6,
+                    "kind {kind}, frame {frame}: {sample} != {expected}"
+                );
+            }
+        }
+    }
+}

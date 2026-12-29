@@ -613,3 +613,37 @@ fn callback_memory_remains_prepared_across_tempo_and_parameter_changes() {
         assert_eq!(HEAP_OPERATIONS.replace(None), Some(0));
     }
 }
+
+#[test]
+fn waking_inside_a_call_does_not_allocate() {
+    for kind in [1, 7, 9, 13, 18, 20, 21, 23, 24, 25] {
+        let mut effect = Effect::prepare(&config(kind, &[]), 48_000, 256).unwrap();
+        let mut frame = 0;
+        let mut run = |audio: &mut [Frame], left: usize| {
+            effect.set_ramp_frames(left);
+            effect.process(
+                audio,
+                ProcessContext {
+                    start_frame: frame,
+                    beat: frame as f64 / 24_000.0,
+                    bpm: 120.0,
+                    playing: true,
+                    beats_per_bar: 4.0,
+                    sidechain: None,
+                },
+            );
+            frame += audio.len() as u64;
+            effect.is_idle()
+        };
+        HEAP_OPERATIONS.set(Some(0));
+        let asleep = (0..400).any(|_| run(&mut [[0.0; 2]; 256], 256));
+        for left in [1024, 768, 512] {
+            run(&mut [[0.0; 2]; 256], left);
+        }
+        let mut sound = [[0.25, -0.5]; 256];
+        run(&mut sound, 256);
+        assert_eq!(HEAP_OPERATIONS.replace(None), Some(0), "kind {kind}");
+        // Auto Pan has no tail to wait for.
+        assert_eq!(asleep, kind != 9, "kind {kind}");
+    }
+}
