@@ -256,6 +256,12 @@ impl Job {
         !self.failed && self.decoded_frames() == self.total
     }
 
+    fn source_frames(&self) -> usize {
+        self.metadata
+            .frames
+            .map_or(self.total, |frames| frames as usize)
+    }
+
     fn decoded_frames(&self) -> usize {
         self.disk
             .as_ref()
@@ -335,13 +341,17 @@ impl Job {
         let Some(source) = self.source.as_mut() else {
             return -1;
         };
-        let Ok(decoded) = source.read_frames(start as u64, count) else {
+        let Ok(decoded) = source.read_import_frames(start as u64, count) else {
             self.failed = true;
             return -1;
         };
-        if decoded.len() != count || self.frames.try_reserve(count).is_err() {
+        if (start == 0 && decoded.is_empty()) || self.frames.try_reserve(decoded.len()).is_err() {
             self.failed = true;
             return -1;
+        }
+        if decoded.len() < count {
+            self.total = start + decoded.len();
+            self.table.truncate(self.total.div_ceil(BLOCK));
         }
         self.frames.extend(decoded);
         if self.done() {
@@ -508,7 +518,7 @@ pub unsafe extern "C" fn nota_audio_import_info(
             out.write(NotaAudioImportInfo {
                 channels: i32::from(job.metadata.channels),
                 sample_rate: f64::from(job.metadata.sample_rate),
-                total_frames: job.total as i64,
+                total_frames: job.source_frames() as i64,
                 decoded_frames: job.decoded_frames() as i64,
                 done: i32::from(job.done()),
             })
@@ -625,7 +635,7 @@ pub unsafe extern "C" fn nota_audio_import_analyze(
         }
         let Some(result) = job
             .analysis_frames()
-            .and_then(|pcm| analyze(&pcm, job.metadata, job.total))
+            .and_then(|pcm| analyze(&pcm, job.metadata, job.source_frames()))
         else {
             return NotaResult::Unknown;
         };
@@ -787,6 +797,89 @@ mod tests {
     use std::mem::MaybeUninit;
 
     use super::*;
+
+    #[test]
+    fn truncated_flac_keeps_complete_frames_without_padding_or_seeded_peaks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("short.flac");
+        let mut encoder =
+            ndms_export::StreamingEncoder::open_flac(&path, 48_000, 16, false).unwrap();
+        let pcm = (0..48_000)
+            .map(|i| [(i as f32 * 0.05).sin() * 0.5; 2])
+            .collect::<Vec<_>>();
+        encoder.write(&pcm).unwrap();
+        encoder.finish().unwrap();
+        let original = ndms_import::decode(&path).unwrap().0;
+        let bytes = fs::read(&path).unwrap();
+        fs::write(&path, &bytes[..bytes.len() * 6 / 10]).unwrap();
+        assert!(ndms_import::decode(&path).is_err());
+        assert!(
+            Preview::open(&path)
+                .unwrap()
+                .read_frames(0, 48_000)
+                .is_err()
+        );
+
+        let name = CString::new(path.to_str().unwrap()).unwrap();
+        let mut expected = None;
+        for step in [48_000, 4_096, 3_799, 257] {
+            let job = unsafe { nota_audio_import_open(name.as_ptr()) };
+            assert!(!job.is_null());
+            let count = unsafe { nota_audio_import_peak_table(job, ptr::null_mut(), 0) };
+            let seed = vec![0.88; count as usize];
+            assert_eq!(
+                unsafe { nota_audio_import_seed_peak_table(job, seed.as_ptr(), count) },
+                1
+            );
+            let mut status = 1;
+            for _ in 0..=48_000 / step {
+                status = nota_audio_import_step(job, step);
+                if status != 1 {
+                    break;
+                }
+            }
+            assert_eq!(status, 0, "step size {step}");
+            assert_eq!(nota_audio_import_step(job, step), 0);
+            let mut info = MaybeUninit::uninit();
+            assert_eq!(
+                unsafe { nota_audio_import_info(job, info.as_mut_ptr()) },
+                NotaResult::Ok
+            );
+            let info = unsafe { info.assume_init() };
+            assert_eq!(info.done, 1);
+            assert_eq!(info.total_frames, 48_000);
+            let len = usize::try_from(info.decoded_frames).unwrap();
+            assert!((1..48_000).contains(&len));
+            assert_eq!(*expected.get_or_insert(len), len);
+            let Some(ImportedAudio::Memory(staged)) = completed_import(job) else {
+                panic!("the valid prefix must be placeable");
+            };
+            let frames = &staged.audio().frames;
+            assert_eq!(frames, &original.frames[..len]);
+            let mut table = vec![0.; seed.len()];
+            let actual = unsafe { nota_audio_import_peak_table(job, table.as_mut_ptr(), count) };
+            assert_eq!(actual as usize, len.div_ceil(BLOCK) * 2);
+            for (pair, block) in table.chunks_exact(2).zip(frames.chunks(BLOCK)) {
+                assert_eq!(pair, peak(block));
+            }
+            let mut analysis = MaybeUninit::uninit();
+            assert_eq!(
+                unsafe { nota_audio_import_analyze(job, analysis.as_mut_ptr()) },
+                NotaResult::Ok
+            );
+            assert_eq!(unsafe { analysis.assume_init() }.duration_sec, 1.0);
+            nota_audio_import_close(job);
+        }
+
+        fs::write(&path, &bytes[..bytes.len().min(128)]).unwrap();
+        let empty = unsafe { nota_audio_import_open(name.as_ptr()) };
+        if !empty.is_null() {
+            assert_eq!(nota_audio_import_step(empty, 48_000), -1);
+            assert_eq!(nota_audio_import_step(empty, 48_000), -1);
+            assert!(completed_import(empty).is_none());
+            nota_audio_import_close(empty);
+        }
+    }
 
     #[test]
     fn sample_analysis_reopens_wav_with_appended_byte() {

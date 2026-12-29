@@ -450,6 +450,25 @@ impl Preview {
 
     /// Return up to `count` stereo frames starting at the gapless sample position `start`.
     pub fn read_frames(&mut self, start: u64, count: usize) -> Result<Vec<[f32; 2]>, ImportError> {
+        self.read_window(start, count, false)
+    }
+
+    /// A progressive FLAC import can finish at the last complete packet on early EOF.
+    /// Decoder errors and gaps in the requested range still fail the import.
+    pub fn read_import_frames(
+        &mut self,
+        start: u64,
+        count: usize,
+    ) -> Result<Vec<[f32; 2]>, ImportError> {
+        self.read_window(start, count, self.metadata().format == InputFormat::Flac)
+    }
+
+    fn read_window(
+        &mut self,
+        start: u64,
+        count: usize,
+        allow_short: bool,
+    ) -> Result<Vec<[f32; 2]>, ImportError> {
         let metadata = self.metadata();
         let mut frames = Vec::new();
         if count == 0 || metadata.frames.is_some_and(|total| start >= total) {
@@ -509,7 +528,7 @@ impl Preview {
             }
             next = next.checked_add(take as u64).ok_or(ImportError::TooLarge)?;
         }
-        if metadata.frames.is_some() && frames.len() != count {
+        if !allow_short && metadata.frames.is_some() && frames.len() != count {
             return Err(ImportError::InvalidAudio("incomplete preview window"));
         }
         Ok(frames)
