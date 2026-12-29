@@ -46,6 +46,38 @@ pub struct RhythmMacroTarget {
     pub curve: i32,
 }
 
+impl RhythmMacroTarget {
+    fn read(mapping: usize, raw: &[u8]) -> Result<Self, SessionError> {
+        let minimum = f32::from_bits(number(raw, 16));
+        let maximum = f32::from_bits(number(raw, 20));
+        if !minimum.is_finite() || !maximum.is_finite() {
+            return Err(invalid_state());
+        }
+        Ok(Self {
+            mapping,
+            voice: number(raw, 4) as i32,
+            device: number(raw, 8) as i32,
+            parameter: number(raw, 12) as i32,
+            minimum,
+            maximum,
+            curve: number(raw, 24) as i32,
+        })
+    }
+
+    pub fn destination(self) -> Option<RhythmMacroDestination> {
+        let parameter = usize::try_from(self.parameter).ok()?;
+        if self.device < 0 {
+            return (parameter < MACRO_START)
+                .then_some(RhythmMacroDestination::Parameter { index: parameter });
+        }
+        Some(RhythmMacroDestination::VoiceEffect {
+            voice: u8::try_from(self.voice).ok()?,
+            device: u8::try_from(self.device).ok()?,
+            parameter,
+        })
+    }
+}
+
 struct Fx<'a> {
     record: Cow<'a, [u8]>,
     state: &'a [u8],
@@ -338,20 +370,7 @@ impl<'a> Tail<'a> {
                 let Some(entry) = macros.get_mut(slot) else {
                     return Err(invalid_state());
                 };
-                let minimum = f32::from_bits(number(raw, 16));
-                let maximum = f32::from_bits(number(raw, 20));
-                if !minimum.is_finite() || !maximum.is_finite() {
-                    return Err(invalid_state());
-                }
-                entry.targets.push(RhythmMacroTarget {
-                    mapping,
-                    voice: number(raw, 4) as i32,
-                    device: number(raw, 8) as i32,
-                    parameter: number(raw, 12) as i32,
-                    minimum,
-                    maximum,
-                    curve: number(raw, 24) as i32,
-                });
+                entry.targets.push(RhythmMacroTarget::read(mapping, raw)?);
             }
         }
         Ok(macros)
@@ -377,13 +396,12 @@ impl<'a> Tail<'a> {
         Ok(())
     }
 
-    pub(super) fn map_macro(
-        &mut self,
-        index: usize,
+    fn macro_address(
+        &self,
         target: RhythmMacroDestination,
         minimum: f32,
         maximum: f32,
-    ) -> Result<(), SessionError> {
+    ) -> Result<(i32, i32, usize), SessionError> {
         let (voice, device, param, min, max) = match target {
             RhythmMacroDestination::Parameter { index } if index < MACRO_START => {
                 (parameter_voice(index), -1, index, 0., 1.)
@@ -423,6 +441,43 @@ impl<'a> Tail<'a> {
             }
         };
         validate_macro_range(minimum, maximum, min, max)?;
+        Ok((voice, device, param))
+    }
+
+    pub(super) fn set_macro_range(
+        &mut self,
+        mapping: usize,
+        minimum: f32,
+        maximum: f32,
+    ) -> Result<usize, SessionError> {
+        let (_, raw) = self
+            .macros
+            .as_ref()
+            .and_then(|block| block.mappings().nth(mapping))
+            .ok_or(SessionError::InvalidEdit("unknown Rhythm macro mapping"))?;
+        let index = number(raw, 0) as usize;
+        if index >= VOICES {
+            return Err(invalid_state());
+        }
+        let target = RhythmMacroTarget::read(mapping, raw)?
+            .destination()
+            .ok_or_else(invalid_state)?;
+        self.macro_address(target, minimum, maximum)?;
+        let offset = mapping * MAP_RECORD + 16;
+        let records = self.macro_block().records.to_mut();
+        records[offset..offset + 4].copy_from_slice(&minimum.to_le_bytes());
+        records[offset + 4..offset + 8].copy_from_slice(&maximum.to_le_bytes());
+        Ok(index)
+    }
+
+    pub(super) fn map_macro(
+        &mut self,
+        index: usize,
+        target: RhythmMacroDestination,
+        minimum: f32,
+        maximum: f32,
+    ) -> Result<(), SessionError> {
+        let (voice, device, param) = self.macro_address(target, minimum, maximum)?;
         let records = self.macro_block().records.to_mut();
         if records.len() / MAP_RECORD >= 4096 {
             return Err(SessionError::InvalidEdit("Rhythm macro mapping limit"));

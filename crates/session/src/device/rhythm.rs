@@ -112,6 +112,11 @@ pub enum RhythmEdit {
         minimum: f32,
         maximum: f32,
     },
+    SetMacroRange {
+        mapping: usize,
+        minimum: f32,
+        maximum: f32,
+    },
     UnmapMacro {
         mapping: usize,
     },
@@ -647,6 +652,16 @@ pub(super) fn apply(
             let index = checked(*index, VOICES)?;
             edit_macro(&mut next, layout, &values, |tail, parameters| {
                 tail.map_macro(index, *target, *minimum, *maximum)?;
+                tail.apply_macro(index, values[MACRO_START + index], parameters)
+            })?;
+        }
+        RhythmEdit::SetMacroRange {
+            mapping,
+            minimum,
+            maximum,
+        } => {
+            edit_macro(&mut next, layout, &values, |tail, parameters| {
+                let index = tail.set_macro_range(*mapping, *minimum, *maximum)?;
                 tail.apply_macro(index, values[MACRO_START + index], parameters)
             })?;
         }
