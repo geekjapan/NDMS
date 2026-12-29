@@ -351,11 +351,27 @@ impl Desktop {
             if kind == 15 {
                 return self.strata_action(ctx, &target, track, *action);
             }
-            return self
-                .playback
+            self.playback
                 .submit_card_action(session, track, target.slot, kind, *action)
-                .map(|_| ())
-                .map_err(str::to_owned);
+                .map_err(str::to_owned)?;
+            // Queue the meter reset against the current graph before editing Gain changes its stamp.
+            if (kind, action.id) == (4, 1) {
+                let row = &session.document().manifest()["tracks"][track]["devices"][target.slot];
+                if row["params"][0].as_f64().unwrap_or_default() == 0.0 {
+                    return Ok(());
+                }
+                self.edit_device_commands(
+                    ctx,
+                    Some(target.stamp),
+                    &[ndms_session::Command::SetDeviceParameter {
+                        device: target.device,
+                        index: 0,
+                        value: 0.0,
+                    }],
+                    true,
+                );
+            }
+            return Ok(());
         }
         if self.card_job.is_some() || self.strata_capture.is_some() {
             return Err("Another device file is still being processed.".into());

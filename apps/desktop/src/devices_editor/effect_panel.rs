@@ -186,7 +186,7 @@ fn live_actions(ui: &mut Ui, kind: u32, panel: &mut Panel<'_>, compact: bool) {
     let descriptions = ndms_effects::builtin_actions(kind);
     if panel.observer.is_none()
         || panel.card.value["bypassed"] == true
-        || kind == 18
+        || matches!(kind, 4 | 18)
         || descriptions.is_empty()
     {
         return;

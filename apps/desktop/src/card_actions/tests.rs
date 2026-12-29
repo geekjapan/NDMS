@@ -416,6 +416,50 @@ mod capture {
     }
 
     #[test]
+    fn utility_reset_clears_gain_once_on_the_running_card_and_rejects_stale_requests() {
+        let ctx = Context::default();
+        let mut app = desk(&ctx, 4);
+        let reset = |app: &Desktop| {
+            target(
+                app,
+                EffectRequest::DeviceAction(ndms_effects::DeviceAction {
+                    id: 1,
+                    index: 0,
+                    value: 0.0,
+                }),
+            )
+        };
+        let device = reset(&app).device;
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SetDeviceParameter {
+                    device,
+                    index: 0,
+                    value: 6.0,
+                }],
+            )
+            .unwrap();
+        let before = session.document().manifest().clone();
+        app.playback
+            .prepare_test_output(&ctx, session, None)
+            .unwrap();
+        wait(&mut app, &ctx, ready);
+        let stale = reset(&app);
+        app.card_request(&ctx, reset(&app)).unwrap();
+        wait(&mut app, &ctx, ready);
+        assert!(app.card_request(&ctx, stale).is_err());
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let after = session.document().manifest().clone();
+        assert_eq!(after["tracks"][0]["devices"][0]["params"][0], 0.0);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+    }
+
+    #[test]
     fn strata_first_loop_sets_song_tempo_with_one_undo_and_keeps_an_active_tempo_lane() {
         for (enabled, automated) in [(true, false), (false, false), (true, true)] {
             let (mut app, ctx) = running_with_tempo(enabled, automated);

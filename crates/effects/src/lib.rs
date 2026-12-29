@@ -31,6 +31,7 @@ mod rhythmic;
 mod spectral;
 pub use spectral::{ShifterReadback, shifter_lfo_preview};
 mod utility;
+pub use utility::UtilityGain;
 
 use serde_json::Value;
 use thiserror::Error;
@@ -295,6 +296,10 @@ pub trait Processor: Send + std::any::Any {
     }
 
     fn level_measurement(&self) -> Option<LevelMeasurement> {
+        None
+    }
+
+    fn utility_gain_match(&self) -> Option<UtilityGain> {
         None
     }
 
@@ -732,6 +737,10 @@ impl Effect {
 
     pub fn level_measurement(&self) -> Option<LevelMeasurement> {
         self.processor.as_deref()?.level_measurement()
+    }
+
+    pub fn utility_gain_match(&self) -> Option<UtilityGain> {
+        self.processor.as_deref()?.utility_gain_match()
     }
 
     pub fn device_action(&mut self, id: u32, index: i32, value: f32) -> bool {
