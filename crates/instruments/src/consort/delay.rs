@@ -58,6 +58,7 @@ impl Delay {
         spacing: f32,
         digital: bool,
         ping: bool,
+        enabled: bool,
     ) -> Self {
         let divisor = if sample_rate > 100_000.0 {
             4
@@ -68,7 +69,7 @@ impl Delay {
         };
         let rate = sample_rate / divisor as f64;
         Self {
-            line: vec![[0.0; 4]; LINE].into_boxed_slice(),
+            line: vec![[0.0; 4]; if enabled { LINE } else { 0 }].into_boxed_slice(),
             position: 0,
             divisor,
             phase: 0,
@@ -92,7 +93,14 @@ impl Delay {
         }
     }
 
+    pub(super) fn times_ms(&self) -> [f32; 2] {
+        self.time.map(|frames| frames.max(0.0) / self.rate * 1000.0)
+    }
+
     pub(super) fn update_bandwidth(&mut self) {
+        if self.line.is_empty() {
+            return;
+        }
         self.bandwidth = self.time.map(|delay| {
             let seconds = if delay > 0.0 {
                 delay / self.rate
@@ -113,8 +121,11 @@ impl Delay {
         feedback: f32,
         mix: f32,
     ) -> [f32; 2] {
-        self.input[0] += dry[0];
-        self.input[1] += dry[1];
+        // Keep the modulated delay times observable even when the mix is dry.
+        if !self.line.is_empty() {
+            self.input[0] += dry[0];
+            self.input[1] += dry[1];
+        }
         self.phase += 1;
         if self.phase == self.divisor {
             self.phase = 0;
@@ -122,13 +133,18 @@ impl Delay {
             let left =
                 (self.base * exp2_fast(time_modulation.clamp(-4.0, 4.0))).clamp(0.005, max_time);
             let seconds = [left, (left + self.spacing).clamp(0.005, max_time)];
+            for (time, seconds) in self.time.iter_mut().zip(seconds) {
+                let target = seconds * self.rate;
+                if *time < 0.0 {
+                    *time = target;
+                }
+                *time += (target - *time) * self.slew;
+            }
+            if self.line.is_empty() {
+                return dry;
+            }
             let mut echoes = [0.0; 2];
             for (ch, echo) in echoes.iter_mut().enumerate() {
-                let target = seconds[ch] * self.rate;
-                if self.time[ch] < 0.0 {
-                    self.time[ch] = target;
-                }
-                self.time[ch] += (target - self.time[ch]) * self.slew;
                 let cursor = self.position as f32 - self.time[ch].clamp(2.0, (LINE - 4) as f32);
                 let floor = cursor.floor();
                 let x = cursor - floor;

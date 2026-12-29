@@ -694,7 +694,7 @@ pub(crate) struct Consort {
     noise_last: f32,
     pink: [f32; 3],
     decimator: Decimator,
-    delay: Option<Delay>,
+    delay: Delay,
 }
 
 impl Consort {
@@ -751,15 +751,14 @@ impl Consort {
             noise_last: 0.0,
             pink: [0.0; 3],
             decimator: Decimator::default(),
-            delay: delay_enabled.then(|| {
-                Delay::new(
-                    sr,
-                    exp_map(p.dlytime, 0.02, 1.5) as f32,
-                    p.dlyspacing - 0.5,
-                    p.dlydigital > 0.5,
-                    p.dlyping > 0.5,
-                )
-            }),
+            delay: Delay::new(
+                sr,
+                exp_map(p.dlytime, 0.02, 1.5) as f32,
+                p.dlyspacing - 0.5,
+                p.dlydigital > 0.5,
+                p.dlyping > 0.5,
+                delay_enabled,
+            ),
             params: p,
         };
         synth.seed_voices();
@@ -992,9 +991,9 @@ fn start_poly(
 
 impl VoiceEngine for Consort {
     fn synth_scope(&self) -> Option<crate::SynthScope> {
-        // Native Consort.h scope through ScOscLvl. ScopeTiming supplies peaks and CPU.
+        // Native Consort.h scope through both ScEnvTele pairs. ScopeTiming supplies peaks and CPU.
         let rate = self.circuit.sample_rate;
-        let mut values = [0.0; 20];
+        let mut values = [0.0; 29];
         values[5] = self.circuit.os as f32;
         values[6] = rate as f32;
         values[7] = self.sequence.play_step().map_or(-1.0, |step| step as f32);
@@ -1035,6 +1034,10 @@ impl VoiceEngine for Consort {
                 }
             }
         }
+        values[20..22].copy_from_slice(&focus.cutoff_hz());
+        values[22..24].copy_from_slice(&self.delay.times_ms());
+        values[24] = self.sequence.played.map_or(-1.0, f32::from);
+        values[25..].copy_from_slice(&focus.contour_positions(&self.circuit));
         Some(crate::SynthScope::Consort { values, rate })
     }
 
@@ -1140,9 +1143,7 @@ impl VoiceEngine for Consort {
         let voices = if poly { VOICES } else { 1 };
         let volume = 4.0 * self.params.volume * self.params.volume;
         for frames in output.chunks_mut(64) {
-            if let Some(delay) = &mut self.delay {
-                delay.update_bandwidth();
-            }
+            self.delay.update_bandwidth();
             for output in frames {
                 self.sequence_tick();
                 self.bend += (self.bend_target - self.bend) * self.smoothing;
@@ -1246,14 +1247,12 @@ impl VoiceEngine for Consort {
                     );
                 }
                 let dry = self.decimator.tick(&oversampled[..os]);
-                let wet = self.delay.as_mut().map_or(dry, |delay| {
-                    delay.tick(
-                        dry,
-                        global_patch[1],
-                        (self.params.dlyfb + global_patch[2]).clamp(0.0, 1.05),
-                        (self.params.dlymix + global_patch[3]).clamp(0.0, 1.0),
-                    )
-                });
+                let wet = self.delay.tick(
+                    dry,
+                    global_patch[1],
+                    (self.params.dlyfb + global_patch[2]).clamp(0.0, 1.05),
+                    (self.params.dlymix + global_patch[3]).clamp(0.0, 1.0),
+                );
                 for (out, sample) in output.iter_mut().zip(wet) {
                     let sample = sample * volume;
                     if sample.is_finite() {
@@ -1288,9 +1287,7 @@ impl VoiceEngine for Consort {
         self.noise_last = 0.0;
         self.pink = [0.0; 3];
         self.decimator = Decimator::default();
-        if let Some(delay) = &mut self.delay {
-            delay.reset();
-        }
+        self.delay.reset();
     }
 
     fn tail_frames(&self) -> u64 {

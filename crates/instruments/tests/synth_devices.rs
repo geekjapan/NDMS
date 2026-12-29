@@ -373,3 +373,99 @@ fn consort_scope_tracks_slots_and_recent_poly_voices_without_allocating() {
         assert_eq!(readout[16..], [0.0; 4]);
     }
 }
+
+#[test]
+fn consort_scope_reports_the_sounding_pitch_through_a_tie_and_both_contours() {
+    let mut values = ndms_instruments::parameter_values(15, None).unwrap();
+    let params = ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|r| r.kind == 15)
+        .unwrap()
+        .parameters;
+    for (id, value) in [
+        ("seqmode", 0.5),
+        ("seqrate", 1.0),
+        ("sp1", 0.75),
+        ("st2", 2.0 / 3.0),
+        ("sp2", 0.0),
+        ("st3", 1.0),
+        ("seqlatch", 0.0),
+        ("dlymix", 0.5),
+        ("dlytime", 0.0),
+        ("dlyspacing", 0.625),
+        ("drift", 0.0),
+        ("cutoff", 0.0),
+        ("fenvamt", 0.5),
+        ("kbdtrk", 0.0),
+        ("spacing", 0.5),
+        ("fattack", 0.5),
+        ("aattack", 0.0),
+        ("adecay", 0.0),
+        ("asustain", 0.3),
+    ] {
+        values[params.iter().position(|p| p.id == id).unwrap()] = value;
+    }
+    let state: Vec<_> = values.into_iter().flat_map(f32::to_le_bytes).collect();
+    let mut synth = prepare(15, &state, 39, RATE);
+    let scope = synth.observe_synth_scope().unwrap();
+    let mut data = [0.0; 32];
+    assert_eq!(scope.read(&mut data), 29);
+    assert_eq!(data[24..29], [-1.0, 4.0, 0.0, 4.0, 0.0]);
+    let mut output = [[0.0; 2]; 1024];
+    RT_OPS.with(|count| count.set(Some(0)));
+    synth.process(&mut output, &[on(0, 60)]);
+    assert_eq!(RT_OPS.with(|count| count.replace(None)), Some(0));
+    scope.read(&mut data);
+    assert_eq!(
+        [data[7], data[24], data[25], data[27]],
+        [0.0, 72.0, 0.0, 2.0]
+    );
+    for (&actual, expected) in data[20..24].iter().zip([20., 20., 20., 145.]) {
+        assert!((actual - expected).abs() < 0.01, "{actual} != {expected}");
+    }
+    assert!((0.3..0.4).contains(&data[26]));
+    assert!(data[28] > 0.99);
+    for _ in 0..2 {
+        synth.process(&mut output, &[]);
+    }
+    scope.read(&mut data);
+    assert_eq!([data[7], data[24]], [1.0, 72.0]);
+    assert!(data[26] > 0.7);
+    for _ in 0..2 {
+        synth.process(&mut output, &[]);
+    }
+    scope.read(&mut data);
+    assert_eq!(
+        [data[7], data[24], data[25], data[27]],
+        [1.0, -1.0, 3.0, 3.0]
+    );
+    assert!(data[28] > 0.0 && data[28] < 1.0);
+    synth.process(&mut output, &[off(0, 60)]);
+    scope.read(&mut data);
+    assert_eq!([data[7], data[24]], [-1.0, -1.0]);
+    synth.reset();
+    scope.read(&mut data);
+    assert_eq!(data[22..29], [0.0, 0.0, -1.0, 4.0, 0.0, 4.0, 0.0]);
+}
+
+#[test]
+fn consort_poly_retriggers_one_slot_and_keeps_focus_on_the_last_voice() {
+    let mut values = ndms_instruments::parameter_values(15, None).unwrap();
+    values[8] = 1.0; // truepoly
+    values[53] = 0.0; // arelease
+    let state: Vec<_> = values.into_iter().flat_map(f32::to_le_bytes).collect();
+    let mut synth = prepare(15, &state, 39, RATE);
+    let scope = synth.observe_synth_scope().unwrap();
+    let mut data = [0.0; 29];
+    let mut output = [[0.0; 2]; 1024];
+    synth.process(&mut output, &[on(0, 55), on(8, 67), on(16, 55)]);
+    scope.read(&mut data);
+    assert_eq!(data[1], 2.0);
+    assert_eq!(data[12..16], [55., 67., -1., -1.]);
+    assert!(data[22] > 0.0 && data[23] > data[22]);
+    synth.process(&mut output, &[off(0, 55)]);
+    scope.read(&mut data);
+    assert_eq!(data[1], 1.0);
+    assert_eq!(data[12], 67.0);
+    assert_eq!(data[25..], [4., 0., 4., 0.]);
+}
