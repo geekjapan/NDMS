@@ -2096,11 +2096,7 @@ impl Capture {
         }
         if self.report.problem.is_some() {
             self.request_stop();
-            if self
-                .bus
-                .as_ref()
-                .is_none_or(|bus| bus.capture.available_frames() == 0)
-            {
+            if self.bus.is_none() {
                 return true;
             }
         }
@@ -2112,12 +2108,6 @@ impl Capture {
         let Some((end, timeout)) = self.stop else {
             return false;
         };
-        let target = if end <= self.span.punch_in.unwrap_or(self.span.start) {
-            end
-        } else {
-            end.saturating_add(self.delay)
-        };
-        let raw_input = status.map_or(self.now, |status| status.next_frame);
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         let gamepad_pending = end > self.span.punch_in.unwrap_or(self.span.start)
             && self
@@ -2126,11 +2116,8 @@ impl Capture {
                 .is_some_and(|midi| midi.gamepad_pending_at(end));
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         let gamepad_pending = false;
-        if raw_input >= target
-            && self.now >= end
-            && self.recorder.audio_frames_ready(end)
-            && !gamepad_pending
-        {
+        // A sealed bus can finish before the last latency-corrected input samples arrive.
+        if self.now >= end && self.recorder.audio_frames_ready(end) && !gamepad_pending {
             true
         } else if Instant::now() >= timeout {
             self.report.problem.get_or_insert_with(|| {
@@ -3644,6 +3631,7 @@ mod tests {
         };
         assert_eq!((take.start_frame, take.frame_count), (start, 32));
         assert_eq!(take.audio.len(), 3);
+        assert!(take.audio.iter().all(|route| route.missing_frames == 0));
         let path = scratch.path().join("mixed.nota");
         let document = review.save_to(&path, false);
         app.finish_recording_save(&ctx, Saved { review, document });
