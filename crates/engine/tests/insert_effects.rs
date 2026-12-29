@@ -963,3 +963,111 @@ fn same_revision_audio_approval_preserves_playhead_and_fades_from_dry() {
     assert_eq!(wet, dry);
     assert_eq!(telemetry.fault().0, 3);
 }
+
+#[test]
+fn auto_shift_follows_scale_on_playback_and_render_without_altering_the_project() {
+    let tone: Vec<_> = (0..8192)
+        .map(|i| [(0.3 * (std::f64::consts::TAU * 447.1 * i as f64 / RATE as f64).sin()) as f32; 2])
+        .collect();
+    let (_dir, doc) = bundle(
+        json!({
+            "formatVersion":39,
+            "tracks":[
+                {"audioClips":[{"sample":"samples/tone.wav"}],
+                 "devices":[{"builtinKind":10,"params":[0,0.25,1,0.15,0.5,1,0.3636,0,0.5,1]}]},
+                {"type":1,"instrument":{"kind":0},"midiEffects":[{"kind":2,"params":[11,10,0,1,0,0,0,0,0,0,0,0,0,0,0]}]}
+            ]
+        }),
+        &[("tone.wav", &tone)],
+    );
+    let original = doc.manifest().clone();
+    let mut manual = original.clone();
+    let params = &mut manual["tracks"][0]["devices"][0]["params"];
+    params[9] = json!(0);
+    let fallback = compare_paths(&doc.with_manifest(manual.clone()).unwrap(), tone.len());
+    // B only, expressed as Auto Shift's absolute pitch classes.
+    let mut notes: Vec<_> = ndms_effects::builtin_parameters(10)
+        .unwrap()
+        .iter()
+        .map(|p| p.default)
+        .collect();
+    notes[0] = 1.;
+    notes[17] = 1.;
+    notes[18..29].fill(0.);
+    notes[29] = 1.;
+    manual["tracks"][0]["devices"][0]["params"] = json!(notes);
+    let expected = compare_paths(&doc.with_manifest(manual).unwrap(), tone.len());
+    assert!(
+        expected
+            .iter()
+            .zip(&fallback)
+            .any(|(a, b)| (a[0] - b[0]).abs() > 0.05)
+    );
+    let actual = compare_paths(&doc, tone.len());
+    assert!(actual == expected);
+    assert_eq!(*doc.manifest(), original);
+}
+
+#[test]
+fn auto_shift_reads_an_automated_scale_at_the_detector_hop() {
+    let tone: Vec<_> = (0..8192)
+        .map(|i| [(0.3 * (std::f64::consts::TAU * 447.1 * i as f64 / RATE as f64).sin()) as f32; 2])
+        .collect();
+    // Change A to B eight samples after the hop at 4096. A 257-frame
+    // callback straddles both, while a 128-frame callback ends at the hop.
+    let (_dir, doc) = bundle(
+        json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[
+                {"audioClips":[{"sample":"samples/tone.wav"}],
+                 "devices":[{"builtinKind":10,"params":[0,0.25,1,0.15,0.5,1,0.3636,0,0.5,1]}]},
+                {"type":1,"instrument":{"kind":0},"midiEffects":[{"kind":2,"params":[9,10,0,1,0,0,0,0,0,0,0,0,0,0,0]}],
+                 "automation":[{"target":4,"deviceIndex":0,"paramIndex":0,
+                 "points":[{"beat":0,"value":9},{"beat":0.171,"value":9},{"beat":0.171,"value":11}]}]}
+            ]
+        }),
+        &[("tone.wav", &tone)],
+    );
+    let actual = compare_paths(&doc, tone.len());
+    let mut fixed = doc.manifest().clone();
+    fixed["tracks"][1]["automation"] = json!([]);
+    let reference = compare_paths(&doc.with_manifest(fixed).unwrap(), tone.len());
+    assert!(actual[..4096] == reference[..4096]);
+    assert!(actual[6000..] != reference[6000..]);
+}
+
+#[test]
+fn auto_shift_in_a_master_rack_prefers_its_midi_track_scale_to_an_earlier_track() {
+    let tone: Vec<_> = (0..8192)
+        .map(|i| [(0.3 * (std::f64::consts::TAU * 447.1 * i as f64 / RATE as f64).sin()) as f32; 2])
+        .collect();
+    let (dir, doc) = bundle(
+        json!({
+            "formatVersion":39,
+            "tracks":[
+                {"audioClips":[{"sample":"samples/tone.wav"}]},
+                {"type":1,"instrument":{"kind":0},"midiEffects":[{"kind":2,"params":[0,0]}]},
+                {"type":1,"instrument":{"kind":0},"midiEffects":[{"kind":2,"params":[0,8]}]}
+            ],
+            "master":{
+                "devices":[{"builtinKind":5,"state":"plugin-states/rack.bin"}],
+                "nestedSidechains":[{"host":0,"chain":0,"slot":0,"source":2}]
+            }
+        }),
+        &[("tone.wav", &tone)],
+    );
+    let render = |scale, follow| {
+        write_rack(
+            &dir,
+            vec![ndms_racks::Child {
+                kind: 10,
+                params: vec![0., scale, 1., 0.15, 0.5, 1., 0.3636, 0., 0.5, follow],
+                ..Default::default()
+            }],
+        );
+        compare_paths(&doc, tone.len())
+    };
+    let followed = render(0.25, 1.);
+    assert!(followed == render(1., 0.));
+    assert!(followed != render(0.25, 0.));
+}

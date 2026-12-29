@@ -100,16 +100,48 @@ const NAMES: [&str; 37] = [
     "View",
 ];
 
+/// The Scale card uses relative degrees. Auto Shift uses absolute pitch classes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoShiftScale {
+    root: u8,
+    relative: u16,
+}
+
+impl AutoShiftScale {
+    pub fn new(root: u8, relative: u16) -> Option<Self> {
+        (root < 12 && (1..=0xfff).contains(&relative)).then_some(Self { root, relative })
+    }
+
+    pub fn root(self) -> u8 {
+        self.root
+    }
+
+    pub fn mask(self) -> u16 {
+        rotate_mask(self.relative, self.root.into())
+    }
+
+    /// FollowTick in AutoShiftDeviceBody. Leave unused note switches and the
+    /// previous named scale intact, so switching back does not erase either.
+    pub fn copy_to(self, mut write: impl FnMut(usize, f32)) {
+        write(0, f32::from(self.root) / 11.0);
+        if let Some(named) = SCALE.iter().position(|&mask| mask == self.relative) {
+            write(1, named as f32 / 4.0);
+            write(17, 0.0);
+        } else {
+            let mask = self.mask();
+            for note in 0..12 {
+                write(18 + note, f32::from(mask >> note & 1));
+            }
+            write(17, 1.0);
+        }
+    }
+}
+
 pub(super) fn prepare(
     state: &DeviceState<'_>,
     rate: f64,
 ) -> Result<Box<dyn Processor>, EffectError> {
     let params = parameters(state, DEFAULTS)?;
-    if params[9] >= 0.5 {
-        return Err(EffectError::Unsupported(
-            "Auto Shift Follow Scale device routing".into(),
-        ));
-    }
     let (hop, base_window) = if rate >= 88200.0 {
         (512, 2048)
     } else {
@@ -117,6 +149,7 @@ pub(super) fn prepare(
     };
     Ok(Box::new(AutoShift {
         params,
+        scale: None,
         rate,
         latency: (rate * 0.016).round().clamp(64.0, (SIZE / 4) as f64) as usize,
         ring: vec![[0.0; 2]; SIZE],
@@ -169,6 +202,10 @@ struct Detector {
 
 #[derive(Default)]
 struct Tuning {
+    routed: bool,
+    velocity: u8,
+    held: u8,
+    last_velocity: u8,
     held_pitch: Option<u8>,
     held_mask: u16,
     latched_pitch: Option<u8>,
@@ -178,6 +215,8 @@ struct Tuning {
 
 impl Tuning {
     fn read(&mut self, pitch: Option<u8>, mask: u16) {
+        self.routed = true;
+        self.held = mask.count_ones() as u8;
         self.held_pitch = pitch;
         self.held_mask = mask;
         if pitch.is_some() {
@@ -252,6 +291,7 @@ struct KeyAnalysis {
 
 struct AutoShift {
     params: [f32; 37],
+    scale: Option<AutoShiftScale>,
     rate: f64,
     latency: usize,
     ring: Vec<Frame>,
@@ -468,11 +508,14 @@ impl Detector {
             self.key.histogram[pitch.smoothed.round() as usize % 12] += weight;
         } else {
             self.pitch = None;
-            if self.tuning.held_pitch.is_none() && params[31] < 0.5 {
+            if params[8] >= 0.75 && self.tuning.held_pitch.is_none() && params[31] < 0.5 {
                 self.tuning.target = None;
             }
             let crossing_hz = crossings as f64 * 0.5 * rate / window as f64;
-            if loud && crossing_hz > 2500.0 && params[16] >= 0.5 {
+            if loud && crossing_hz > 2500.0 {
+                detected[6] = -1.0;
+            }
+            if detected[6] < 0.0 && params[16] >= 0.5 {
                 decision.sibilant = true;
                 decision.semitones = 0.0;
             }
@@ -480,7 +523,7 @@ impl Detector {
 
         if let Some(meter) = &mut self.meter {
             meter.current[..6].copy_from_slice(&detected[..6]);
-            meter.current[6] = if decision.sibilant { -1.0 } else { detected[6] };
+            meter.current[6] = detected[6];
             meter.current[7] = (20.0 * rms.max(1e-6).log10()) as f32;
             meter.history[0][meter.cursor] = detected[0];
             meter.history[1][meter.cursor] = detected[2];
@@ -496,7 +539,6 @@ impl Detector {
         self.key.hops += 1;
         if self.key.hops == 8 {
             self.key.hops = 0;
-            self.key.follow(params);
         }
     }
 
@@ -729,7 +771,28 @@ impl Processor for AutoShift {
         };
         let source = ["auto", "manual", "MIDI"][steps(p[8], 2)];
         let formant = if p[7] >= 0.5 { "preserved" } else { "moves" };
-        let mut text = format!("{key} {scale} - {source}");
+        let mut text = if p[8] >= 0.75 {
+            let mode = if p[30] >= 0.5 { "scale" } else { "note" };
+            let latch = if p[31] >= 0.5 { " - latch" } else { "" };
+            let octave = if p[32] >= 0.5 { " - oct lock" } else { "" };
+            let mut summary = format!(
+                "MIDI target - {mode}{latch}{octave} - glide {:.0} ms",
+                exp_map(p[33], 5., 800.)
+            );
+            if p[35] >= 0.5 {
+                let _ = write!(summary, " - bends within {:.1} st", p[34] * 6.);
+            } else {
+                summary.push_str(" - steps");
+            }
+            summary.push_str(if self.detector.tuning.routed {
+                " - source routed"
+            } else {
+                " - no MIDI source"
+            });
+            summary
+        } else {
+            format!("{key} {scale} - {source}")
+        };
         let _ = write!(
             text,
             " - amount {:.0} % - speed {:.0} ms - range ±{:.0} st - human {:.0} %",
@@ -755,6 +818,9 @@ impl Processor for AutoShift {
         );
         if p[16] >= 0.5 {
             text.push_str(" - skip sibilants");
+        }
+        if p[9] >= 0.5 {
+            text.push_str(" - follows a Nota Scale");
         }
         Some(text)
     }
@@ -798,11 +864,23 @@ impl Processor for AutoShift {
         } else {
             "unvoiced".into()
         };
+        let _ = write!(text, " - ratio {:.3} - in {:.1} dB", t[28], t[29],);
+        if t[14] > 0.5 || self.params[8] >= 0.75 {
+            if t[11] >= 0.0 {
+                let _ = write!(
+                    text,
+                    " - MIDI {} vel {:.0} ({:.0} held)",
+                    pitch(t[11] as i32),
+                    t[12],
+                    t[13]
+                );
+            } else {
+                text.push_str(" - MIDI none held");
+            }
+        }
         let _ = write!(
             text,
-            " - ratio {:.3} - in {:.1} dB - {:.0} % in scale over {:.1} s",
-            t[28],
-            t[29],
+            " - {:.0} % in scale over {:.1} s",
             t[22] * 100.0,
             t[23]
         );
@@ -828,12 +906,27 @@ impl Processor for AutoShift {
     }
 
     fn set_midi_key(&mut self, key: MidiKey) {
-        if let MidiKey::Tuning { pitch, mask } = key {
-            self.detector.tuning.read(pitch, mask);
+        match key {
+            MidiKey::Tuning { pitch, mask } => self.detector.tuning.read(pitch, mask),
+            MidiKey::TuningInput(input) => {
+                let tuning = &mut self.detector.tuning;
+                tuning.read(input.pitch, input.mask);
+                tuning.held = input.held;
+                tuning.velocity = input.velocity;
+                tuning.latched_pitch = input.last_pitch;
+                tuning.last_velocity = input.last_velocity;
+            }
+            MidiKey::Scale(scale) => self.scale = scale,
+            _ => {}
         }
     }
 
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        if self.params[9] >= 0.5
+            && let Some(scale) = self.scale
+        {
+            scale.copy_to(|i, value| self.params[i] = value);
+        }
         let mix = self.params[5];
         let tau = exp_map(self.params[3], 0.002, 0.30);
         let smoothing = 1.0 - (-1.0 / (tau * self.rate)).exp();
@@ -861,6 +954,11 @@ impl Processor for AutoShift {
                     &mut self.params,
                     self.synthesis.semitones,
                 );
+                // Automatic analysis still runs while following. It must not
+                // replace the source midway through a multi-hop render block.
+                if self.detector.key.hops == 0 && (self.params[9] < 0.5 || self.scale.is_none()) {
+                    self.detector.key.follow(&mut self.params);
+                }
             }
 
             let to = self.sample - 1 - self.latency as i64;
@@ -988,9 +1086,15 @@ impl Processor for AutoShift {
             0.0,
             self.latency as f32,
             midi_note.filter(|_| midi).map_or(-1.0, f32::from),
-            0.0,
-            0.0,
-            0.0,
+            if !midi || midi_note.is_none() {
+                0.
+            } else if tuning.held_pitch.is_some() {
+                f32::from(tuning.velocity)
+            } else {
+                f32::from(tuning.last_velocity)
+            },
+            f32::from(tuning.held),
+            f32::from(tuning.routed),
             f32::from(u8::from(key.learning)),
             best.0,
             best.1,
@@ -1042,6 +1146,7 @@ impl Processor for AutoShift {
         self.detector.decisions_written = 0;
         self.detector.pitch = None;
         self.detector.tuning = Tuning::default();
+        self.scale = None;
         self.detector.key = KeyAnalysis::default();
         if let Some(meter) = &mut self.detector.meter {
             **meter = PitchMeter::default();
@@ -1071,7 +1176,7 @@ impl Processor for AutoShift {
     }
 
     fn supports_parameter(&self, index: u32) -> bool {
-        index < self.parameter_count() && !matches!(index, 8 | 9)
+        index < self.parameter_count()
     }
 
     fn set_parameter(&mut self, index: u32, value: f32) {
@@ -1080,6 +1185,13 @@ impl Processor for AutoShift {
     }
 
     fn device_action(&mut self, id: u32, index: i32, _value: f32) -> bool {
+        if matches!((id, index), (0, _) | (1, 1))
+            && let Some(meter) = &mut self.detector.meter
+        {
+            for history in &mut meter.history {
+                history.fill(0.);
+            }
+        }
         let key = &mut self.detector.key;
         match (id, index) {
             (0, _) => {
@@ -1226,5 +1338,129 @@ mod tests {
         assert_eq!(tuning.target(57.0, &params, 0.01), None);
         params[31] = 1.0;
         assert_eq!(tuning.target(57.0, &params, 0.01), Some(55.0));
+    }
+
+    fn process_observed(effect: &mut crate::Effect, start: usize, frames: &mut [Frame]) {
+        effect.process(
+            frames,
+            ProcessContext {
+                start_frame: start as u64,
+                beat: start as f64 / 24000.,
+                bpm: 120.,
+                playing: true,
+                beats_per_bar: 4.,
+                sidechain: None,
+            },
+        );
+    }
+
+    #[test]
+    fn follow_and_midi_modes_switch_independently_without_a_restart() {
+        let mut params = DEFAULTS;
+        params[35] = 0.;
+        params[32] = 1.;
+        let mut effect = crate::Effect::prepare(
+            &serde_json::json!({"builtinKind":10,"sidechainSource":1,"params":&params[..]}),
+            48000,
+            4096,
+        )
+        .unwrap();
+        let observer = effect.enable_observation().unwrap();
+        let mut scope = [0.; 1196];
+        // A4 input. The Scale contains only B, and the MIDI chord has C and G.
+        for (pass, (source, follow, mode, target, mask)) in [
+            (0.5, 0., 0., 69., 0xab5),
+            (0.5, 1., 0., 71., 0x800),
+            (1., 1., 0., 72., 0x081),
+            (1., 1., 1., 67., 0x081),
+            (0., 1., 1., 71., 0x800),
+            (0.5, 0., 1., 71., 0x800),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            effect.set_parameter(8, source);
+            effect.set_parameter(9, follow);
+            effect.set_parameter(30, mode);
+            effect.set_midi_key(MidiKey::Scale(AutoShiftScale::new(11, 1)));
+            effect.set_midi_key(MidiKey::Tuning {
+                pitch: Some(72),
+                mask: 0x081,
+            });
+            let mut frames: [Frame; 4096] = std::array::from_fn(|i| {
+                [(0.3 * (std::f64::consts::TAU * 440. * (pass * 4096 + i) as f64 / 48000.).sin())
+                    as f32; 2]
+            });
+            process_observed(&mut effect, pass * 4096, &mut frames);
+            assert_eq!(observer.read_scope(&mut scope), scope.len());
+            assert_eq!((scope[1], scope[26]), (target, mask as f32));
+            if pass == 3 {
+                let summary = effect.device_text(0).unwrap();
+                assert!(
+                    summary.contains("MIDI target - scale - latch - oct lock")
+                        && summary.contains("source routed"),
+                    "{summary}"
+                );
+                assert!(effect.device_text(1).unwrap().contains("MIDI C5"));
+            }
+        }
+    }
+
+    #[test]
+    fn sibilance_is_metered_regardless_of_whether_it_is_skipped() {
+        let mut seed = 17u32;
+        let noise: [Frame; 8192] = std::array::from_fn(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            [(seed as i32 as f32) / i32::MAX as f32 * 0.3; 2]
+        });
+        let render = |skip| {
+            let mut effect =
+                crate::Effect::prepare(&serde_json::json!({"builtinKind":10}), 48000, 8192)
+                    .unwrap();
+            effect.set_parameter(4, 0.8);
+            effect.set_parameter(16, skip);
+            let observer = effect.enable_observation().unwrap();
+            let mut frames = noise;
+            process_observed(&mut effect, 0, &mut frames);
+            let mut scope = [0.; 1196];
+            assert_eq!(observer.read_scope(&mut scope), scope.len());
+            assert_eq!((scope[6], scope[7]), (0., 1.));
+            assert!(effect.device_text(1).unwrap().starts_with("sibilant"));
+            frames
+        };
+        let shifted = render(0.);
+        let skipped = render(1.);
+        assert!(skipped[4096..] != shifted[4096..]);
+    }
+
+    #[test]
+    fn auto_key_does_not_override_a_followed_named_scale_across_hops() {
+        let mut effect =
+            crate::Effect::prepare(&serde_json::json!({"builtinKind":10}), 48000, 8192).unwrap();
+        let observer = effect.enable_observation().unwrap();
+        let mut scope = [0.; 1196];
+        effect.set_parameter(8, 0.);
+        effect.set_parameter(9, 1.);
+        effect.set_midi_key(MidiKey::Scale(AutoShiftScale::new(0, 0xab5)));
+        for block in 0..24 {
+            let mut input: [Frame; 8192] = std::array::from_fn(|i| {
+                [(0.4 * (std::f64::consts::TAU * 440. * (block * 8192 + i) as f64 / 48000.).sin())
+                    as f32; 2]
+            });
+            process_observed(&mut effect, block * 8192, &mut input);
+        }
+        assert_eq!(observer.read_scope(&mut scope), scope.len());
+        assert!(scope[23] > 3.);
+        assert_eq!((scope[27], scope[26]), (0., 0xab5 as f32));
+        effect.set_parameter(9, 0.);
+        let mut extra = [[0.; 2]; 2048];
+        process_observed(&mut effect, 24 * 8192, &mut extra);
+        observer.read_scope(&mut scope);
+        assert_eq!(scope[27], 9.);
+        assert!(effect.device_action(0, 0, 0.));
+        extra.fill([0.; 2]);
+        process_observed(&mut effect, 24 * 8192 + 2048, &mut extra);
+        observer.read_scope(&mut scope);
+        assert!(scope[44..].iter().all(|v| *v == 0.));
     }
 }

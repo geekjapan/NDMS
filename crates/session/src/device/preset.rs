@@ -420,10 +420,16 @@ pub fn capture(
 ) -> Result<(i32, Vec<f32>), SessionError> {
     let device = read_node(session, track, kind, index).ok_or(UNSUPPORTED)?;
     let (builtin, _) = capture_controls(device, kind)?;
-    Ok((
-        builtin,
-        current_values(session.document(), device, kind, builtin)?,
-    ))
+    let mut values = current_values(session.document(), device, kind, builtin)?;
+    if kind == DeviceKind::Audio
+        && builtin == 10
+        && values[9] >= 0.5
+        && let Some(id) = session.device_id(track, kind, index)
+        && let Some(scale) = session.auto_shift_scale_source(id).and_then(|s| s.scale)
+    {
+        scale.copy_to(|index, value| values[index] = value);
+    }
+    Ok((builtin, values))
 }
 
 impl PresetTag {

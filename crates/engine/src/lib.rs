@@ -31,6 +31,7 @@ pub use live_midi::{
 mod midi_automation;
 mod midi_effects;
 mod midi_keys;
+pub use midi_keys::{ScaleSource, auto_shift_scale_source};
 mod midi_preview;
 pub use midi_effects::MidiEffectReadback;
 pub use midi_preview::MidiPreview;

@@ -1138,7 +1138,7 @@ impl Effects {
             && let NodeId::Track(track) = id.node
             && !key.connected
             && automation.addressed_lanes().next().is_none()
-            && self.midi_keys.at(id).next().is_none()
+            && !self.midi_keys.connected(id)
             && !midi_cc
                 .iter()
                 .any(|route| route.insert_child(slot).is_some())
@@ -1214,16 +1214,20 @@ impl Effects {
                 .tempo
                 .frame_to_beat(frame, self.clock.sample_rate);
             let mut span = self.clock.limit_span(frame, frames.len() - offset);
-            for route in self.midi_keys.at(id) {
-                let key = route.span(offset, &mut span);
-                match (&mut *effect, route.child) {
+            self.midi_keys.send(
+                id,
+                tracks,
+                offset,
+                frames.len() - offset,
+                &mut span,
+                |child, key| match (&mut *effect, child) {
                     (Insert::Leaf(leaf), None) => leaf.set_midi_key(key),
                     (Insert::Rack(rack), Some((chain, slot))) => {
                         rack.set_chain_midi_key(chain, slot, key);
                     }
                     _ => unreachable!("prepared MIDI key destination"),
-                }
-            }
+                },
+            );
             let next_meter = self
                 .clock
                 .session_meters
@@ -1560,17 +1564,13 @@ fn prepare_insert(
                 let mode = ndms_effects::builtin_midi_key_mode(child.kind as u32, |index| {
                     child.params.get(index).copied()
                 });
-                if mode == Some(ndms_effects::MidiKeyMode::Trigger)
+                if let Some(
+                    mode @ (ndms_effects::MidiKeyMode::Trigger | ndms_effects::MidiKeyMode::Tuning),
+                ) = mode
                     && !child.bypassed
                     && !midi_keys.at(id).any(|key| key.child == Some((chain, slot)))
                 {
-                    midi_keys.connect(
-                        id,
-                        Some((chain, slot)),
-                        &Value::Null,
-                        doc,
-                        ndms_effects::MidiKeyMode::Trigger,
-                    )?;
+                    midi_keys.connect(id, Some((chain, slot)), &Value::Null, doc, mode)?;
                 }
             }
         }

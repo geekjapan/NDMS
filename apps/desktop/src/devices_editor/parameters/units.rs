@@ -88,6 +88,13 @@ impl Quantity {
             (10, 6) => Linear(1., 12., "st", 0),
             (10, 11) | (30, 2) => Linear(-100., 100., "ct", 0),
             (10, 12) | (30, 19) => Linear(-100., 100., "%", 0),
+            (10, 0) => Choices(&[
+                "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+            ]),
+            (10, 1) => Choices(&["Chromatic", "Major", "Minor", "Penta Maj", "Penta Min"]),
+            (10, 8) => Choices(&["Auto", "Manual", "MIDI"]),
+            (10, 13 | 14) => Linear(24., 96., "", 0),
+            (10, 30) => Choices(&["Note", "Scale"]),
             (10, 33) => Log(5., 800., "ms", 1),
             (10, 34) => Linear(0., 6., "st", 1),
             (12, 0) => Linear(1., 24., "bit", 1),

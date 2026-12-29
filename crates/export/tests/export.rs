@@ -1696,3 +1696,57 @@ fn export_progress_counts_rendered_and_encoded_frames_and_stops_on_cancel() {
             .starts_with(".ndms-stems-")
     }));
 }
+
+#[test]
+fn auto_shift_follow_scale_matches_explicit_pentatonic_playback_and_both_wav_exports() {
+    let root = TempDir::new().unwrap();
+    let doc = project_with_audio(root.path(), 2, 8192, |track, i| {
+        let phase = std::f64::consts::TAU * 447.1 * i as f64 / RATE as f64;
+        [(0.17 * (phase + 0.1 * track as f64).sin()) as f32; 2]
+    });
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"].as_array_mut().unwrap().push(json!({
+        "type":1,"instrument":{"kind":0},"midiEffects":[{"kind":2,"params":[0,8]}]
+    }));
+    manifest["master"]["devices"] =
+        json!([{"builtinKind":10,"params":[0,0.25,1,0.15,0.5,1,0.3636,0,0.5,1]}]);
+    let followed = doc.with_manifest(manifest.clone()).unwrap();
+    let playback = |m| {
+        Renderer::prepare(&doc.with_manifest(m).unwrap(), RATE)
+            .unwrap()
+            .render(8192, 128)
+            .unwrap()
+            .frames
+    };
+    manifest["master"]["devices"][0]["params"][9] = json!(0);
+    let off = playback(manifest.clone());
+    manifest["master"]["devices"][0]["params"][1] = json!(1);
+    let expected = playback(manifest);
+    assert!(
+        off.iter()
+            .zip(&expected)
+            .any(|(a, b)| (a[0] - b[0]).abs() > 0.05)
+    );
+    let options = ExportOptions {
+        range: Some(0..8192),
+        block_size: 512,
+        ..Default::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let serial = root.path().join("serial.wav");
+    export_mix(&followed, &serial, &options, &cancel).unwrap();
+    assert!(Audio::read(&serial).unwrap().frames == expected);
+    let parallel = root.path().join("parallel.wav");
+    export_mix_with_renderer(
+        &followed,
+        &parallel,
+        &ExportOptions {
+            block_size: 127,
+            ..options
+        },
+        &cancel,
+        |doc, rate| Ok(ndms_engine::ParallelOfflineRenderer::prepare(doc, rate, 2)?),
+    )
+    .unwrap();
+    assert!(fs::read(serial).unwrap() == fs::read(parallel).unwrap());
+}

@@ -99,6 +99,7 @@ impl<'a> Candidate<'a> {
     pub fn finish(
         mut self,
     ) -> Result<(Cow<'a, ProjectDocument>, Value, Arc<Identities>), SessionError> {
+        crate::device::auto_shift::sync(&mut self);
         crate::live_freeze::validate(&self.manifest)?;
         if self.validate_audio_routes {
             routing::validate_audio(&self.manifest)?;
