@@ -5,14 +5,14 @@ use std::time::Duration;
 
 use eframe::egui::{self, Ui};
 use ndms_project::ProjectDocument;
-use ndms_racks::{Child, RackKind, RackState};
+use ndms_racks::{Child, EmbeddedSample, RackKind, RackState};
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stamp, TrackId};
 use serde_json::json;
 
 use super::{
     Card, Chain, device_name, kind, mosaic,
     parameters::{Parameter, parameter_groups, parameters},
-    registered_slug,
+    registered_slug, sampler,
     window::{ChildAddress as WindowChild, ChildOpen, DockControls, rack_child_open_controls},
 };
 use crate::theme;
@@ -377,6 +377,7 @@ impl RackDetails {
                             slot: 0,
                             count: 1,
                         },
+                        chain.sampler.as_ref(),
                     ));
                 }
                 devices.extend(child_devices(&chain.effects, DeviceKind::Audio));
@@ -655,11 +656,16 @@ fn child_devices(children: &[Child], kind: DeviceKind) -> impl Iterator<Item = C
                 slot,
                 count: children.len(),
             },
+            None,
         )
     })
 }
 
-fn child_device(child: &Child, address: ChildAddress) -> ChildDetails {
+fn child_device(
+    child: &Child,
+    address: ChildAddress,
+    sample: Option<&EmbeddedSample>,
+) -> ChildDetails {
     let stage = address.kind;
     let rack = child.payload.rack();
     let mut name = if !child.plugin_id.is_empty() {
@@ -689,7 +695,20 @@ fn child_device(child: &Child, address: ChildAddress) -> ChildDetails {
     {
         Err("Unsupported plug-in. Saved state is retained.".into())
     } else if child.plugin_id.is_empty() && rack.is_none() {
-        child_parameters(child, stage)
+        if stage == DeviceKind::Instrument && matches!(child.kind, 0..=2 | 5..=11 | 13..=18) {
+            let state = child.payload.bytes().filter(|bytes| !bytes.is_empty());
+            let params = if child.kind == sampler::KIND
+                && let Some(sample) = sample
+            {
+                ndms_instruments::sampler_controls(&sample.editor_settings(), state)
+            } else {
+                ndms_instruments::parameter_values(child.kind, state)
+            }
+            .map_err(|error| error.to_string());
+            parameters(stage, &json!({"kind": child.kind}), Some(&params))
+        } else {
+            child_parameters(child, stage)
+        }
     } else {
         Ok(Vec::new())
     };
@@ -772,12 +791,6 @@ pub(super) fn child_parameters(child: &Child, stage: DeviceKind) -> Result<Vec<P
             if u32::try_from(child.kind).is_ok_and(ndms_effects::builtin_is_supported) =>
         {
             child.params.clone()
-        }
-        DeviceKind::Instrument if matches!(child.kind, 0..=2 | 5..=11 | 13..=18) => {
-            let state = child.payload.bytes().filter(|bytes| !bytes.is_empty());
-            let params = ndms_instruments::parameter_values(child.kind, state)
-                .map_err(|error| error.to_string());
-            return parameters(stage, &json!({"kind": child.kind}), Some(&params));
         }
         _ => return Ok(Vec::new()),
     };

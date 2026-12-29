@@ -469,3 +469,56 @@ fn mixed_curves_add_linear_targets_and_change_as_one_edit() {
     assert_eq!(session.rack_state(rack).unwrap(), after);
     assert_saved_rack(&session, track, DeviceKind::Audio, rack);
 }
+
+#[test]
+fn direct_mapping_reads_the_loop_switch_of_an_embedded_sampler() {
+    let mut state = RackState::empty(RackKind::Instrument);
+    state.chains.push(ndms_racks::Chain {
+        instrument: Child {
+            kind: 1,
+            ..Default::default()
+        },
+        sampler: Some(ndms_racks::EmbeddedSample {
+            root: 60,
+            loop_enabled: true,
+            channels: 1,
+            frames: 4,
+            sample_rate: 48_000.0,
+            samples: vec![0.0, 0.25, -0.25, 0.0],
+        }),
+        ..Default::default()
+    });
+    let (doc, reference) = ProjectDocument::new()
+        .with_plugin_state(&state.encode().unwrap())
+        .unwrap();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([{"type":1,"instrument":{"kind":3,"state":reference}}]);
+    let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let before = session.rack_state(rack).unwrap();
+    let ctx = test_context();
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, &session, track);
+    for label in ["Macros", "Macro 1", "Map", "Chain 1", "Sampler"] {
+        assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+    }
+    let (shapes, _) = frame_at_height(&ctx, &mut editor, &session, track, None, 980.);
+    let control = text_position(&shapes, "loopmode · normalized");
+    let (_, edits) = frame_at_height(&ctx, &mut editor, &session, track, Some(control), 980.);
+    apply(&mut session, &edits);
+    let mapped = session.rack_state(rack).unwrap();
+    let target = mapped.mappings[0];
+    assert_eq!(target.parameter, 7);
+    assert!(
+        (target.min - 0.2).abs() < 0.0001 && (target.max - 0.8).abs() < 0.0001,
+        "{target:?}"
+    );
+    assert_eq!(mapped.chains[0].sampler, before.chains[0].sampler);
+    assert_saved_rack(&session, track, DeviceKind::Instrument, rack);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+}
