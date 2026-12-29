@@ -11,7 +11,8 @@ fn device_actions_require_the_toolset_owner_grant_and_current_builtin_address() 
         .with_manifest(json!({
             "formatVersion":39,
             "tracks":[{"type":1,"instrument":{"kind":0},
-                "devices":[{"builtinKind":3},{"builtinKind":3,"bypassed":true},{"builtinKind":5},{"builtinKind":4}],
+                "devices":[{"builtinKind":3},{"builtinKind":3,"bypassed":true},{"builtinKind":5},{"builtinKind":4},
+                           {"builtinKind":14},{"builtinKind":18}],
                 "midiEffects":[{"kind":0},{"kind":1}]}],
             "master":{"devices":[{"builtinKind":2},{"builtinKind":4}]}
         }))
@@ -105,6 +106,9 @@ fn device_actions_require_the_toolset_owner_grant_and_current_builtin_address() 
                 (json!({"device":audio,"id":0}), "audio", 3),
                 (json!({"device":midi,"action":"ReStArT"}), "midi", 0),
                 (json!({"device":{"track":0,"chain":"audio"},"id":0}), "audio", 2),
+                (json!({"device":{"track":track,"chain":"audio","index":4},"id":0}), "audio", 14),
+                (json!({"device":{"track":track,"chain":"audio","index":4},"id":1}), "audio", 14),
+                (json!({"device":{"track":track,"chain":"audio","index":5},"id":0}), "audio", 18),
             ] {
                 let reply = client.tool("run_device_action", arguments, Some(current));
                 let state = result(&reply);
@@ -166,10 +170,80 @@ fn device_actions_require_the_toolset_owner_grant_and_current_builtin_address() 
         }
         runner.join().unwrap();
     });
-    assert_eq!(applied, 3);
+    assert_eq!(applied, 6);
     assert_eq!(session.stamp(), stamp);
     server.set_device_actions_generation(None);
     assert!(find().is_none());
+}
+
+#[test]
+fn ceiling_and_level_targets_use_their_own_units_and_undo_in_single_batches() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,
+            "tracks":[{"type":0, "devices":[{"builtinKind":14},{"builtinKind":18}]}]
+        }))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let track = session.track_id(0).unwrap();
+    let original = session.document().manifest().clone();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        for (slot, edits, expected) in [
+            (
+                0,
+                json!([{"index":10,"value":-23},{"index":4,"value":2},{"index":3,"value":1},{"index":7,"value":1},{"index":8,"value":1}]),
+                &["target -23 LUFS", "Glue", "release auto", "dB TP", "DELTA"][..],
+            ),
+            (
+                1,
+                json!([{"index":0,"value":13./36.},{"index":1,"value":1},{"index":4,"value":0}]),
+                &[
+                    "target -23.0 LUFS",
+                    "integrated (gated)",
+                    "auto (fast",
+                    "look-ahead 5 ms",
+                ][..],
+            ),
+        ] {
+            let address = json!({"track":track,"chain":"audio","index":slot});
+            let edit = client.tool(
+                "set_device_params",
+                json!({"device":address,"raw":edits}),
+                None,
+            );
+            result(&edit);
+            let read = || {
+                result(&client.tool(
+                    "get_device_state",
+                    json!({"device":address,"raw":true,"text":[0]}),
+                    None,
+                ))
+            };
+            let saved = read();
+            assert_eq!(saved["texts"]["0"], saved["summary"]);
+            for label in expected {
+                assert!(
+                    saved["summary"].as_str().unwrap().contains(label),
+                    "{saved}"
+                );
+            }
+            for edit in edits.as_array().unwrap() {
+                let index = edit["index"].as_u64().unwrap() as usize;
+                let value = saved["parameters"][index]["value"].as_f64().unwrap();
+                assert!((value - edit["value"].as_f64().unwrap()).abs() < 1e-6);
+            }
+            let undo = client.tool("undo", json!({}), Some(recent(&edit)));
+            assert_eq!(result(&undo), true);
+            assert_ne!(read()["summary"], saved["summary"]);
+            let redo = client.tool("redo", json!({}), Some(recent(&undo)));
+            assert_eq!(result(&redo), true);
+            assert_eq!(read(), saved);
+        }
+    });
+    session.undo(session.stamp()).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
 }
 
 #[test]
