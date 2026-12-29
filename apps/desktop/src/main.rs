@@ -422,6 +422,7 @@ enum Action {
     OpenPaletteTransform(ndms_session::Stamp, ndms_session::ClipId, &'static str),
     AudioEnvelopeCommand(editor::EnvelopeTarget, editor::EnvelopeCommand),
     Script(scripting::ScriptAction),
+    EditCustomScript(ndms_session::Stamp, custom_devices::Device),
     ReviewCustomDevice(ndms_session::Stamp, custom_devices::ReviewTarget),
     MasterCustomDevice(custom_devices::Action),
     PlayStop,
@@ -4175,6 +4176,15 @@ impl Desktop {
                         ctx.request_repaint();
                     }
                     self.show_selection_detail(arrangement::SelectionDetail::Follow, ctx);
+                }
+            }
+            Action::EditCustomScript(stamp, device) => {
+                if !self.device_editing_blocked()
+                    && let Some(ws) = &self.workspace
+                    && ws.session.stamp() == stamp
+                    && self.device_editor.script_target(ws) == Some(device)
+                {
+                    self.device_editor.edit_script(ctx, stamp, device);
                 }
             }
             Action::ReviewCustomDevice(stamp, target) => {

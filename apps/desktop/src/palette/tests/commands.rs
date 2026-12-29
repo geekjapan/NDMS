@@ -533,3 +533,92 @@ fn f1880_output_command_routes_to_the_existing_audio_device_window() {
     ));
     assert!(!app.workspace.as_ref().unwrap().session.can_undo());
 }
+
+#[test]
+fn f2154_connections_opens_the_local_account_status_without_a_network_client() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    run(&mut app, &ctx, "prefs.connections");
+    let (nodes, _) = frame(&mut app, &ctx, vec![]);
+    node(&nodes, "GitHub");
+    assert!(node(&nodes, "Connect to GitHub").is_disabled());
+    assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
+fn f2154_edit_script_reveals_the_focused_custom_audio_draft_without_an_edit() {
+    use ndms_session::{Command, DeviceKind};
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+    app.dispatch(
+        Action::Commands(
+            (0..2)
+                .map(|index| Command::InsertDevice {
+                    track,
+                    kind: DeviceKind::Audio,
+                    builtin_kind: 28,
+                    index,
+                })
+                .collect(),
+        ),
+        &ctx,
+    );
+    let session = &app.workspace.as_ref().unwrap().session;
+    let before = session.stamp();
+    let second = session.device_id(track, DeviceKind::Audio, 1).unwrap();
+    app.device_editor
+        .select_palette_device(before, track, second);
+    run(&mut app, &ctx, "device.editScript");
+    frame(&mut app, &ctx, vec![]);
+    let (nodes, _) = frame(&mut app, &ctx, vec![]);
+    node(&nodes, "Validate draft");
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.stamp(), before);
+    assert_eq!(
+        app.device_editor.palette_anchor(session, track),
+        Some(second)
+    );
+}
+
+#[test]
+fn f2154_script_key_guard_rechecks_selection_before_opening_a_window() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    let modifiers = Modifiers::COMMAND | Modifiers::ALT;
+    app.settings.current = serde_json::from_value(json!({"alternate_shortcuts":{
+        "device.editScript":egui::KeyboardShortcut::new(modifiers,Key::J)
+    }}))
+    .unwrap();
+    assert!(
+        frame(&mut app, &ctx, vec![key(Key::J, modifiers)])
+            .1
+            .is_empty()
+    );
+    let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+    app.dispatch(
+        Action::Commands(vec![ndms_session::Command::InsertDevice {
+            track,
+            kind: ndms_session::DeviceKind::Audio,
+            builtin_kind: 28,
+            index: 0,
+        }]),
+        &ctx,
+    );
+    let (_, mut actions) = frame(&mut app, &ctx, vec![key(Key::J, modifiers)]);
+    assert_eq!(actions.len(), 1);
+    app.dispatch(Action::Undo, &ctx);
+    app.dispatch(actions.pop().unwrap(), &ctx);
+    frame(&mut app, &ctx, vec![]);
+    assert!(app.device_editor.detached_target().is_none());
+    app.dispatch(Action::Redo, &ctx);
+    let (_, actions) = frame(&mut app, &ctx, vec![key(Key::J, modifiers)]);
+    for action in actions {
+        app.dispatch(action, &ctx);
+    }
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!(
+        app.device_editor.detached_target().map(|(_, t)| t),
+        Some(track)
+    );
+}

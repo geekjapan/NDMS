@@ -206,6 +206,10 @@ pub enum Shortcut {
     LibrarySettings,
     #[serde(rename = "prefs.appearance")]
     AppearanceSettings,
+    #[serde(rename = "prefs.connections")]
+    ConnectionsSettings,
+    #[serde(rename = "device.editScript")]
+    EditScript,
     #[serde(rename = "prefs.layout")]
     LayoutSettings,
     #[serde(rename = "prefs.graphics")]
@@ -938,6 +942,12 @@ impl Language {
             "Transpose notes up an octave" => "ノートを1オクターブ上げる",
             "Transpose notes down an octave" => "ノートを1オクターブ下げる",
             "Fold the piano roll" => "ピアノロールを折り畳む",
+            "Connections" => "外部サービス連携",
+            "GitHub account for publishing themes" => "テーマを公開するためのGitHubアカウント",
+            "This build does not support signing in to publish themes." => {
+                "このビルドではテーマ公開用のサインインは利用できません。"
+            }
+            "Connect to GitHub" => "GitHubに接続",
             "Fit to notes" => "ノートに合わせる",
             "Randomize" => "ランダム化",
             "Cancel gesture or clear selection" => "操作の中止または選択解除",
@@ -2621,6 +2631,7 @@ pub(crate) enum ConnectionPage {
 pub(crate) enum Page {
     #[default]
     Appearance,
+    Connections,
     Layout,
     Language,
     Graphics,
@@ -2658,6 +2669,7 @@ const SETTINGS_NAVIGATION: &[(&str, &[Page])] = &[
             Page::Appearance,
             Page::Layout,
             Page::Graphics,
+            Page::Connections,
             Page::Language,
             Page::Editing,
             Page::Library,
@@ -2670,6 +2682,7 @@ const SETTINGS_NAVIGATION: &[(&str, &[Page])] = &[
 impl Page {
     fn navigation(self) -> (&'static str, &'static str, char) {
         match self {
+            Self::Connections => ("Connections", "GitHub account for publishing themes", '◎'),
             Self::Appearance => ("Appearance", "Theme, scale, text and waveforms", '☆'),
             Self::Layout => ("Layout", "Where panels sit in the main window", '⊞'),
             Self::Language => ("Language", "The language of menus and panels", '🌐'),
@@ -2712,6 +2725,13 @@ impl Page {
         let translation = draft.translation();
         let tr = |s: &'static str| translation.text(s);
         match self {
+            Page::Connections => {
+                ui.heading("GitHub");
+                ui.label(tr(
+                    "This build does not support signing in to publish themes.",
+                ));
+                ui.add_enabled(false, egui::Button::new(tr("Connect to GitHub")));
+            }
             Page::Appearance => appearance_editor.show(ui, draft, catalog_themes),
             Page::Midi => {
                 let mpe = &mut draft.midi_mpe;
@@ -3907,6 +3927,7 @@ mod tests {
                 "Appearance",
                 "Layout",
                 "Graphics",
+                "Connections",
                 "Language",
                 "Editing",
                 "Library",
@@ -3962,7 +3983,11 @@ mod tests {
             .0;
 
         let mut update = frame(&mut settings, None);
-        for _ in 0..16 {
+        for _ in 0..=SETTINGS_NAVIGATION
+            .iter()
+            .map(|(_, pages)| pages.len())
+            .sum::<usize>()
+        {
             if update.focus == shortcut {
                 break;
             }

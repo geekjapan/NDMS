@@ -183,6 +183,51 @@ impl DeviceEditor {
         );
     }
 
+    pub(crate) fn script_target(
+        &self,
+        ws: &crate::Workspace,
+    ) -> Option<crate::custom_devices::Device> {
+        let track = ws.selected_track()?;
+        let session = &ws.session;
+        let row = session.track_index(track)?;
+        let stage = DeviceKind::Audio;
+        let focused = self.palette_anchor(session, track);
+        let device = array(&session.document().manifest()["tracks"][row]["devices"])
+            .iter()
+            .enumerate()
+            .filter_map(|(index, value)| {
+                crate::custom_devices::kind(stage, value)?;
+                let id = session.device_id_at_track_index(row, stage, index)?;
+                session
+                    .plugin_id(id)
+                    .ok()?
+                    .is_none()
+                    .then_some(crate::custom_devices::Device { track, id, stage })
+            })
+            .min_by_key(|d| Some(d.id) != focused)?;
+        self.custom.can_edit_script(device).then_some(device)
+    }
+
+    pub(crate) fn edit_script(
+        &mut self,
+        ctx: &Context,
+        stamp: Stamp,
+        device: crate::custom_devices::Device,
+    ) {
+        self.select_palette_device(stamp, device.track, device.id);
+        self.custom.edit_script = Some((stamp, device));
+        self.open_detached(
+            ctx,
+            Target {
+                generation: stamp.generation,
+                track: device.track,
+                device: device.id,
+                child: None,
+            },
+            None,
+        );
+    }
+
     pub(super) fn pop_out_control(
         &mut self,
         ui: &mut Ui,
