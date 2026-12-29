@@ -605,8 +605,13 @@ impl InstrumentRack {
                 .collect::<Result<Vec<_>, _>>()?;
             let pan = chain.pan.clamp(-1.0, 1.0);
             let gain = chain.gain.clamp(0.0, 4.0);
-            let source_tail = match &source {
-                Some(Source::Instrument(leaf)) => leaf.tail_frames(),
+            let source_tail = match &mut source {
+                Some(Source::Instrument(leaf)) => {
+                    if let Some((track, None)) = rack_location {
+                        leaf.reserve_automation_tail(&doc.manifest()["tracks"][track], Some(index));
+                    }
+                    leaf.tail_frames()
+                }
                 Some(Source::Drum(nested)) => nested.tail_frames(),
                 Some(Source::Hosted(_)) | None => 0,
             };
