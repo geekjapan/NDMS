@@ -83,6 +83,8 @@ impl Biquad {
 }
 
 pub(super) struct Ceiling {
+    /// The track that keys the device, for its text.
+    key_source: Option<i64>,
     quiet: QuietFrames,
     rate: f64,
     params: [f32; PARAMS.len()],
@@ -108,6 +110,7 @@ impl Ceiling {
     pub(super) fn new(state: &DeviceState<'_>, rate: f64) -> Result<Self, EffectError> {
         let capacity = ((rate * 0.010) as usize + 2).max(PROTECTION + 1);
         Ok(Self {
+            key_source: None,
             quiet: QuietFrames::default(),
             rate,
             params: initial(state, &PARAMS)?,
@@ -132,6 +135,10 @@ impl Ceiling {
 }
 
 impl Processor for Ceiling {
+    fn set_key_source(&mut self, track: Option<i64>) {
+        self.key_source = track;
+    }
+
     fn is_idle(&self) -> bool {
         self.quiet.elapsed(0)
     }
@@ -367,6 +374,9 @@ impl Processor for Ceiling {
         let _ = write!(text, " - look-ahead {lookahead:.1} ms - link {link:.0} %");
         if hp > 20.5 {
             let _ = write!(text, " - SC HP {hp:.0} Hz");
+        }
+        if let Some(track) = self.key_source {
+            let _ = write!(text, " - key from track {track}");
         }
         let _ = write!(text, " - target {target:.0} LUFS");
         if delta > 0.5 {

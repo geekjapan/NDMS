@@ -116,6 +116,8 @@ struct Layout {
 }
 
 struct Vocoder {
+    /// The track that keys the device, for its text.
+    key_source: Option<i64>,
     params: [f32; 16],
     rate: f64,
     bands: [Band; MAX_BANDS],
@@ -187,6 +189,7 @@ fn soft(sample: f64) -> f64 {
 impl Vocoder {
     fn new(params: [f32; 16], rate: f64) -> Self {
         Self {
+            key_source: None,
             params,
             rate,
             bands: Default::default(),
@@ -301,6 +304,10 @@ impl Vocoder {
 }
 
 impl Processor for Vocoder {
+    fn set_key_source(&mut self, track: Option<i64>) {
+        self.key_source = track;
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         let p = self.params.map(f64::from);
         let rate = self.rate;
@@ -545,7 +552,7 @@ impl Processor for Vocoder {
         let carrier = (p[8] * 2.0).round() as usize;
         let name = ["saw", "noise", "track"][carrier];
         let hold = if p[14] >= 0.5 { " - hold" } else { "" };
-        let missing = if carrier == 2 && !self.external {
+        let missing = if carrier == 2 && !self.external && self.key_source.is_none() {
             " - no carrier track (passes through)"
         } else {
             ""
@@ -555,7 +562,7 @@ impl Processor for Vocoder {
             8 + (p[0] * 24.0).round() as usize,
             exp_map(f64::from(p[1]), 20.0, 1000.0),
             exp_map(f64::from(p[2]), 2000.0, 20000.0),
-            1.0 + p[3] * 9.0,
+            1.0 + f64::from(p[3]) * 9.0,
             ((p[4] - 0.5) * 24.0).round(),
             exp_map(f64::from(p[5]), 0.5, 100.0),
             exp_map(f64::from(p[6]), 5.0, 1000.0),

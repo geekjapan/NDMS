@@ -420,6 +420,7 @@ impl Detector {
         let loud = rms > 1.0e-6 && (20.0 * rms.log10()) as f32 > -60.0;
         let mut peak_lag = None;
         let mut global = 0.0_f64;
+        let mut clarity = 0.0;
         if loud {
             self.spectrum[window..nfft].fill([0.0; 2]);
             self.fft(nfft, false);
@@ -441,13 +442,15 @@ impl Detector {
                 }
             }
             let threshold = (0.95 - 0.64 * f64::from(params[15])).clamp(0.3, 0.95);
-            if global > threshold {
-                peak_lag = (min_lag..=max_lag).find(|&lag| {
+            if global > 0.0 {
+                let best = (min_lag..=max_lag).find(|&lag| {
                     let value = self.nsdf[lag];
                     f64::from(value) > global * 0.90
                         && value >= self.nsdf[lag - 1]
                         && value >= self.nsdf[lag + 1]
                 });
+                clarity = best.map_or(0.0, |lag| self.nsdf[lag]);
+                peak_lag = best.filter(|_| global > threshold);
             }
         }
 
@@ -456,9 +459,8 @@ impl Detector {
         let manual_shift =
             (f64::from(params[4]) - 0.5) * 24.0 + (f64::from(params[11]) - 0.5) * 2.0;
         decision.semitones = manual_shift;
-        let mut detected = [0.0_f32; 7];
+        let mut detected = [0.0, 0.0, 0.0, 0.0, clarity, 0.0, 0.0];
         if let Some(lag) = peak_lag {
-            let confidence = self.nsdf[lag];
             let [prev, center, next] =
                 [self.nsdf[lag - 1], self.nsdf[lag], self.nsdf[lag + 1]].map(f64::from);
             let denominator = prev - 2.0 * center + next;
@@ -484,7 +486,7 @@ impl Detector {
                 0.0,
                 (pitch.smoothed + applied) as f32,
                 0.0,
-                confidence,
+                clarity,
                 hz as f32,
                 1.0,
             ];

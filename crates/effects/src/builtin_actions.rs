@@ -77,6 +77,11 @@ impl LevelMeasurement {
         }
     }
 
+    /// The meters as they were measured, in the form that every device reading takes.
+    pub fn observer(self) -> crate::EffectObserver {
+        crate::EffectObserver::taken(&self.values().1)
+    }
+
     pub fn values(self) -> ([f32; 11], [f32; 21]) {
         (
             self.params.map(f32::from_bits),

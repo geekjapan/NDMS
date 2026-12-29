@@ -209,7 +209,17 @@ impl Processor for Utility {
         };
         Some(format!(
             "in {:.1} LUFS-S / {:.1} dBFS peak / {:.1} dBFS RMS - out {:.1} LUFS-S / {:.1} dBFS peak / {:.1} dBFS RMS - true peak {:.1} dBTP - {kind} delta {delta:+.1} dB - correlation {:+.2} - width {:.0} % - balance {balance} - auto match {:+.1} dB - limiter {:.1} dB",
-            sc[5], sc[9], sc[7], sc[6], sc[10], sc[8], sc[11], sc[4], sc[21], sc[14], sc[15]
+            sc[5],
+            sc[9],
+            sc[7],
+            sc[6],
+            sc[10],
+            sc[8],
+            sc[11],
+            sc[4],
+            sc[21],
+            sc[14],
+            sc[15] + 0.0
         ))
     }
 

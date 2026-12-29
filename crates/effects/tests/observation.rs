@@ -509,6 +509,92 @@ fn device_text_matches_pinned_control_formatters() {
     }
 }
 
+/// The texts of Nota's own devices with a sidechain from track 7 and without one (ea4778c2).
+#[test]
+fn texts_name_the_track_that_keys_the_device() {
+    let level = "short-term 3 s - auto (slow, glide 6.0 s) - max gain 12 dB - true-peak safe -1.0 dBTP, look-ahead 20 ms";
+    let gate = "Gate - threshold -38.0 dB - return 3.0 dB - log 0.05 ms / 15.0 ms / 120 ms - floor -inf - look 1 ms";
+    let filter = "key filter 80 Hz...2.5 kHz";
+    let dynamic = "| B8 High cut 20000 Hz Q 0.71 | output +0.0 dB";
+    let ceiling = "- link 100 %";
+    let passes = "- no carrier track (passes through)";
+    let cases = [
+        (
+            7,
+            "LP 12 dB/oct - 1.01 kHz - Q 1.95 - mix 100 %".to_owned(),
+            "LP 12 dB/oct - 1.01 kHz - Q 1.95 - mix 100 % - sidechain key".to_owned(),
+        ),
+        (
+            13,
+            dynamic.to_owned(),
+            format!("{dynamic} - sidechain routed"),
+        ),
+        (
+            14,
+            format!("{ceiling} - target -14 LUFS"),
+            format!("{ceiling} - key from track 7 - target -14 LUFS"),
+        ),
+        (
+            18,
+            format!("target -14.0 LUFS - {level}"),
+            format!("target = the reference track (7) - {level}"),
+        ),
+        (
+            19,
+            format!("{gate} - internal key - {filter}"),
+            format!("{gate} - external key - {filter}"),
+        ),
+        (
+            26,
+            format!("- mix 100 % {passes}"),
+            "- mix 100 %".to_owned(),
+        ),
+    ];
+    for (kind, free, keyed) in cases {
+        let mut effect = fx(kind, if kind == 26 { &[(8, 1.0)] } else { &[] }, None);
+        for (track, expected) in [(None, &free), (Some(7), &keyed), (None, &free)] {
+            effect.set_key_source(track);
+            let text = effect.device_text(0).unwrap();
+            assert!(text.ends_with(expected.as_str()), "kind {kind}: {text}");
+        }
+    }
+    let mut lens = fx(22, &[], None);
+    lens.enable_observation().unwrap();
+    for (track, expected) in [(None, "· key none,"), (Some(7), "· key routed, silent,")] {
+        lens.set_key_source(track);
+        let text = lens.device_text(2).unwrap();
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+/// AutoFilter.cpp:100-106, Shutter.cpp:555 and the limiters' readings at rest.
+#[test]
+fn texts_format_the_filter_the_pattern_and_a_resting_limiter_like_nota() {
+    let pattern = fx(19, &[(16, 0.5), (24, 1.0)], None);
+    let text = pattern.device_text(0).unwrap();
+    assert!(text.contains(" %, MIDI retrig ["), "{text}");
+    for kind in [4, 18] {
+        let mut effect = fx(kind, &[], None);
+        let observer = effect.enable_observation().unwrap();
+        for block in 0..8 {
+            effect.process(
+                &mut [[0.0; 2]; 128],
+                ProcessContext {
+                    start_frame: block * 128,
+                    beat: 0.0,
+                    bpm: 120.0,
+                    playing: false,
+                    beats_per_bar: 4.0,
+                    sidechain: None,
+                },
+            );
+        }
+        let text = effect.device_text_observed(1, Some(&observer)).unwrap();
+        assert!(text.contains("limiter 0.0 dB"), "{text}");
+        assert!(!text.contains("-0.0"), "{text}");
+    }
+}
+
 #[test]
 fn utility_pre_gain_follows_pinned_native_measurements() {
     // Utility::gainMatch, Nota ea4778c2.
