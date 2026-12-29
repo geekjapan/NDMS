@@ -663,3 +663,61 @@ fn f0691_rolling_punch_omits_pre_punch_keys_and_closes_the_replayed_note() {
             < clip["lengthBeats"].as_f64().unwrap()
     );
 }
+
+#[test]
+fn f0691_rolling_boundary_keeps_only_keys_still_down_when_the_callback_starts() {
+    use ndms_midi::{MidiEvent, MidiEventKind};
+    let (ctx, mut app, _root) = fixture(json!([{"type":1,"armed":true,"instrument":{"kind":0}}]));
+    let session = &app.workspace.as_ref().unwrap().session;
+    app.playback.connect_recording_test_clock(session);
+    app.playback.seek(1.);
+    app.playback.play_recording_test_clock();
+    until_audio(&mut app, &ctx, |app| {
+        app.playback
+            .studio_ready(&app.workspace.as_ref().unwrap().session)
+            && app.playback.beat > 1.
+    });
+    let event = |pitch, down| MidiEvent {
+        channel: 0,
+        track: 0,
+        role: 0,
+        frame_offset: 0,
+        kind: if down {
+            MidiEventKind::NoteOn {
+                pitch,
+                note_id: 1,
+                velocity: 0.8,
+            }
+        } else {
+            MidiEventKind::NoteOff {
+                pitch,
+                note_id: 1,
+                velocity: 0,
+            }
+        },
+    };
+    let press = ndms_io::midi_host_time();
+    std::thread::sleep(Duration::from_millis(5));
+    let change = ndms_io::midi_host_time();
+    std::thread::sleep(Duration::from_millis(5));
+    app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
+    app.recording
+        .seed_keyboard(std::iter::once((Some(press), event(60, true).kind)));
+    app.recording.record_virtual_midi(change, event(60, false));
+    app.recording.record_virtual_midi(change, event(64, true));
+    until_audio(
+        &mut app,
+        &ctx,
+        |app| matches!(&app.recording.phase,Phase::Capturing(capture) if capture.arrangement_beat().is_some() && capture.elapsed()>0.02),
+    );
+    app.recording
+        .record_virtual_midi(ndms_io::midi_host_time(), event(64, false));
+    app.recording_tick(&ctx);
+    std::thread::sleep(Duration::from_millis(10));
+    let saved = finish(app, &ctx);
+    let clip = &saved["tracks"][0]["midiClips"][0];
+    let notes = clip["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 1, "{clip}");
+    assert_eq!(notes[0]["pitch"], 64, "{clip}");
+    assert!(notes[0]["length"].as_f64().unwrap() < clip["lengthBeats"].as_f64().unwrap());
+}
