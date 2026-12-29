@@ -28,6 +28,7 @@ pub(in crate::devices_editor) enum Quantity {
     Square(f64, &'static str),
     SignedHz,
     GateFloor,
+    DelayGain { dry: bool },
     VelocityCurve,
     AboveRatio,
     BelowRatio,
@@ -43,6 +44,13 @@ impl Quantity {
             (2, 2) => Linear(0., 200., "ms", 1),
             (2, 5) | (26, 1) => Log(20., 1000., "Hz", 0),
             (2, 6) => Log(1000., 20000., "Hz", 0),
+            (3, 1 | 2) => Linear(0., 2000., "ms", 1),
+            (3, 6 | 10 | 12 | 15) => Linear(0., 100., "%", 0),
+            (3, 7) => Linear(0., 50., "ms", 0),
+            (3, 9) => Log(0.05, 8., "Hz", 2),
+            (3, 13 | 14) => DelayGain { dry: index == 14 },
+            (3, 20) => Linear(0., 200., "%", 0),
+            (3, 21) => Log(30., 500., "Hz", 0),
             (3, 16) => Log(20., 2000., "Hz", 0),
             (3, 17) => Log(200., 20000., "Hz", 0),
             (26, 2) => Log(2000., 20000., "Hz", 0),
@@ -159,6 +167,13 @@ impl Quantity {
                     std::cmp::Ordering::Less => format!("{amount} soft"),
                 };
             }
+            Self::DelayGain { dry } => {
+                let gain = 2. * if dry { raw * raw } else { raw };
+                if gain <= if dry { 1e-5 } else { 0.001 } {
+                    return "−∞ dB".to_owned();
+                }
+                (20. * gain.log10(), "dB", 1)
+            }
             Self::GateFloor if raw <= 0.001 => return "−∞ dB".to_owned(),
             Self::GateFloor => (raw * 70. - 70., "dB", 1),
             Self::SignedHz => {
@@ -225,7 +240,7 @@ impl Quantity {
                 }
                 return Some((0.5 + value / 200.).clamp(0., 1.));
             }
-            Self::GateFloor => {
+            Self::GateFloor | Self::DelayGain { .. } => {
                 if matches!(
                     text.trim()
                         .to_lowercase()
@@ -257,6 +272,10 @@ impl Quantity {
             .replace('¢', "ct");
         let value = parse_parameter_quantity(&text, &unit.to_ascii_lowercase())?;
         let raw = match self {
+            Self::DelayGain { dry } => {
+                let gain = 0.5 * 10_f64.powf(value / 20.);
+                if dry { gain.sqrt() } else { gain }
+            }
             Self::GateFloor => (value + 70.) / 70.,
             Self::Native(..) => return Some(value),
             Self::Linear(lo, hi, "st", 0) => (value.round() - lo) / (hi - lo),

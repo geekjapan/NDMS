@@ -204,6 +204,15 @@ impl Controls {
         })
     }
 
+    pub(super) fn toggle(&self, ui: &mut Ui, panel: &mut Panel<'_>, index: usize, label: &str) {
+        let on = panel.value(index) >= 0.5;
+        let response = ui.selectable_label(on, label);
+        self.automation(ui, panel, index, &response, None);
+        if response.clicked() {
+            panel.set(index, f64::from(!on));
+        }
+    }
+
     pub(super) fn segments(
         &self,
         ui: &mut Ui,

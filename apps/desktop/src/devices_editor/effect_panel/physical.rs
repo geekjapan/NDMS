@@ -157,6 +157,23 @@ impl Dial {
 }
 
 impl Panel<'_> {
+    pub(super) fn columns(
+        &mut self,
+        ui: &mut Ui,
+        graph: impl FnOnce(&mut Ui, &mut Self),
+        controls: impl FnOnce(&mut Ui, &mut Self),
+    ) {
+        if ui.available_width() >= 560. {
+            ui.columns(2, |columns| {
+                graph(&mut columns[0], self);
+                controls(&mut columns[1], self);
+            });
+        } else {
+            graph(ui, self);
+            controls(ui, self);
+        }
+    }
+
     pub(super) fn dials(&mut self, ui: &mut Ui, dials: &[Dial]) {
         let controls = Controls::new(self);
         let numbers = Scope::new(ui, self.card.id, self.stamp);

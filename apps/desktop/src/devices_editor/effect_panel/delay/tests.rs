@@ -473,3 +473,63 @@ fn tap_series_restarts_outside_the_inclusive_80_to_2000_ms_window() {
     assert_eq!(taps.tap(4160.), None);
     assert_eq!(taps.tap(4480.), Some(320.));
 }
+
+#[test]
+fn delay_tabs_edit_stereo_and_loop_and_show_the_feedback_tail() {
+    let ctx = test_context();
+    let mut song = session(3);
+    let original = song.document().manifest().clone();
+    let press = |song: &mut ProjectSession, text: &str, expected: Option<(usize, f64)>| {
+        let output = frame(&ctx, song, vec![]).0;
+        let pos = text_position(&output.shapes, text);
+        let (_, commands) = frame(
+            &ctx,
+            song,
+            vec![
+                Event::PointerMoved(pos),
+                button(pos, true),
+                button(pos, false),
+            ],
+        );
+        if let Some((index, value)) = expected {
+            assert!(
+                matches!(&commands[..], [Command::SetDeviceParameter {index:i, value:v,..}] if *i==index && *v==value),
+                "{text}: {commands:?}"
+            );
+            song.apply_manual(song.stamp(), &commands).unwrap();
+        } else {
+            assert!(commands.is_empty());
+        }
+    };
+    for (label, index, value) in [
+        ("Link", 5, 1.),
+        ("Ping", 8, 1.),
+        ("Fade", 19, 0.),
+        ("Wet only", 22, 1.),
+        ("Latency comp", 23, 0.),
+    ] {
+        press(&mut song, label, Some((index, value)));
+    }
+    press(&mut song, "Filter", None);
+    let filter = frame(&ctx, &song, vec![]).0;
+    text_position(&filter.shapes, "Repeats to −48 dB · 7");
+    text_position(&filter.shapes, "Ring time · 1.8 s");
+    press(&mut song, "Loop · Wow", None);
+    let wow = frame(&ctx, &song, vec![]).0;
+    for label in ["Diffuse", "Wow rate", "Wow depth"] {
+        text_position(&wow.shapes, label);
+    }
+    press(&mut song, "Tape mode", Some((18, 1.)));
+    press(&mut song, "Freeze", Some((11, 1.)));
+    text_position(&frame(&ctx, &song, vec![]).0.shapes, "Loop held · no decay");
+    press(&mut song, "Filter", None);
+    text_position(&frame(&ctx, &song, vec![]).0.shapes, "Ring time · ∞");
+    let saved = super::super::tests::reopen(&song);
+    let raw = &saved.document().manifest()["tracks"][0]["devices"][0]["params"];
+    assert_eq!(raw[11], 1.);
+    assert_eq!(raw[18], 1.);
+    for _ in 0..7 {
+        song.undo(song.stamp()).unwrap();
+    }
+    assert_eq!(song.document().manifest(), &original);
+}
