@@ -1138,7 +1138,7 @@ impl Effects {
             && let NodeId::Track(track) = id.node
             && !key.connected
             && automation.addressed_lanes().next().is_none()
-            && self.midi_keys.at(id).next().is_none()
+            && !self.midi_keys.connected(id)
             && !midi_cc
                 .iter()
                 .any(|route| route.insert_child(slot).is_some())
@@ -1192,6 +1192,15 @@ impl Effects {
         if let Insert::Hosted(hosted) = effect {
             hosted.process(frames, start, &[]);
             return false;
+        }
+        for (child, key) in self.midi_keys.scales_at(id, tracks) {
+            match (&mut *effect, child) {
+                (Insert::Leaf(leaf), None) => leaf.set_midi_key(key),
+                (Insert::Rack(rack), Some((chain, slot))) => {
+                    rack.set_chain_midi_key(chain, slot, key)
+                }
+                _ => unreachable!("prepared Auto Shift destination"),
+            }
         }
         let previews = self
             .active_parameter_previews
@@ -1560,17 +1569,13 @@ fn prepare_insert(
                 let mode = ndms_effects::builtin_midi_key_mode(child.kind as u32, |index| {
                     child.params.get(index).copied()
                 });
-                if mode == Some(ndms_effects::MidiKeyMode::Trigger)
+                if let Some(
+                    mode @ (ndms_effects::MidiKeyMode::Trigger | ndms_effects::MidiKeyMode::Tuning),
+                ) = mode
                     && !child.bypassed
                     && !midi_keys.at(id).any(|key| key.child == Some((chain, slot)))
                 {
-                    midi_keys.connect(
-                        id,
-                        Some((chain, slot)),
-                        &Value::Null,
-                        doc,
-                        ndms_effects::MidiKeyMode::Trigger,
-                    )?;
+                    midi_keys.connect(id, Some((chain, slot)), &Value::Null, doc, mode)?;
                 }
             }
         }

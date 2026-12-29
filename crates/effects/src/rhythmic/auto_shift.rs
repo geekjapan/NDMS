@@ -100,16 +100,48 @@ const NAMES: [&str; 37] = [
     "View",
 ];
 
+/// The Scale card uses relative degrees. Auto Shift uses absolute pitch classes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoShiftScale {
+    root: u8,
+    relative: u16,
+}
+
+impl AutoShiftScale {
+    pub fn new(root: u8, relative: u16) -> Option<Self> {
+        (root < 12 && (1..=0xfff).contains(&relative)).then_some(Self { root, relative })
+    }
+
+    pub fn root(self) -> u8 {
+        self.root
+    }
+
+    pub fn mask(self) -> u16 {
+        rotate_mask(self.relative, self.root.into())
+    }
+
+    /// FollowTick in AutoShiftDeviceBody. Leave unused note switches and the
+    /// previous named scale intact, so switching back does not erase either.
+    pub fn copy_to(self, mut write: impl FnMut(usize, f32)) {
+        write(0, f32::from(self.root) / 11.0);
+        if let Some(named) = SCALE.iter().position(|&mask| mask == self.relative) {
+            write(1, named as f32 / 4.0);
+            write(17, 0.0);
+        } else {
+            let mask = self.mask();
+            for note in 0..12 {
+                write(18 + note, f32::from(mask >> note & 1));
+            }
+            write(17, 1.0);
+        }
+    }
+}
+
 pub(super) fn prepare(
     state: &DeviceState<'_>,
     rate: f64,
 ) -> Result<Box<dyn Processor>, EffectError> {
     let params = parameters(state, DEFAULTS)?;
-    if params[9] >= 0.5 {
-        return Err(EffectError::Unsupported(
-            "Auto Shift Follow Scale device routing".into(),
-        ));
-    }
     let (hop, base_window) = if rate >= 88200.0 {
         (512, 2048)
     } else {
@@ -117,6 +149,7 @@ pub(super) fn prepare(
     };
     Ok(Box::new(AutoShift {
         params,
+        scale: None,
         rate,
         latency: (rate * 0.016).round().clamp(64.0, (SIZE / 4) as f64) as usize,
         ring: vec![[0.0; 2]; SIZE],
@@ -252,6 +285,7 @@ struct KeyAnalysis {
 
 struct AutoShift {
     params: [f32; 37],
+    scale: Option<AutoShiftScale>,
     rate: f64,
     latency: usize,
     ring: Vec<Frame>,
@@ -756,6 +790,9 @@ impl Processor for AutoShift {
         if p[16] >= 0.5 {
             text.push_str(" - skip sibilants");
         }
+        if p[9] >= 0.5 {
+            text.push_str(" - follows a Nota Scale");
+        }
         Some(text)
     }
 
@@ -828,12 +865,19 @@ impl Processor for AutoShift {
     }
 
     fn set_midi_key(&mut self, key: MidiKey) {
-        if let MidiKey::Tuning { pitch, mask } = key {
-            self.detector.tuning.read(pitch, mask);
+        match key {
+            MidiKey::Tuning { pitch, mask } => self.detector.tuning.read(pitch, mask),
+            MidiKey::Scale(scale) => self.scale = Some(scale),
+            _ => {}
         }
     }
 
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        if self.params[9] >= 0.5
+            && let Some(scale) = self.scale
+        {
+            scale.copy_to(|i, value| self.params[i] = value);
+        }
         let mix = self.params[5];
         let tau = exp_map(self.params[3], 0.002, 0.30);
         let smoothing = 1.0 - (-1.0 / (tau * self.rate)).exp();
@@ -1042,6 +1086,7 @@ impl Processor for AutoShift {
         self.detector.decisions_written = 0;
         self.detector.pitch = None;
         self.detector.tuning = Tuning::default();
+        self.scale = None;
         self.detector.key = KeyAnalysis::default();
         if let Some(meter) = &mut self.detector.meter {
             **meter = PitchMeter::default();
@@ -1071,7 +1116,7 @@ impl Processor for AutoShift {
     }
 
     fn supports_parameter(&self, index: u32) -> bool {
-        index < self.parameter_count() && !matches!(index, 8 | 9)
+        index < self.parameter_count()
     }
 
     fn set_parameter(&mut self, index: u32, value: f32) {

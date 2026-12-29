@@ -2,7 +2,7 @@
 // MIDI keys follow Nota MidiTypes.h, RenderBlockLoop.cpp and Shifter.cpp.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use ndms_effects::{MidiKey, MidiKeyMode, MidiNoteKey};
+use ndms_effects::{AutoShiftScale, MidiKey, MidiKeyMode, MidiNoteKey};
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_mixer::{EffectId, NodeId};
 use ndms_project::ProjectDocument;
@@ -18,7 +18,80 @@ impl crate::Renderer {
 }
 
 #[derive(Default)]
-pub(crate) struct MidiKeys(Vec<Key>);
+pub(crate) struct MidiKeys {
+    notes: Vec<Key>,
+    scales: Vec<ScaleRoute>,
+}
+
+struct ScaleRoute {
+    target: EffectId,
+    child: Option<(usize, usize)>,
+    source: ScaleSource,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScaleSource {
+    pub track: usize,
+    pub slot: usize,
+    pub scale: Option<AutoShiftScale>,
+}
+
+/// AutoShiftDeviceBody.FindScaleDevice looks at the first top-level Scale
+/// even when bypassed or empty. An empty mask leaves the previous key intact.
+pub fn auto_shift_scale_source(
+    manifest: &Value,
+    owner: Option<usize>,
+    midi_source: Option<usize>,
+) -> Option<ScaleSource> {
+    let tracks = manifest["tracks"].as_array()?;
+    let (track, slot, device) = owner
+        .into_iter()
+        .chain(midi_source)
+        .chain(0..tracks.len())
+        .find_map(|track| {
+            let (slot, device) = tracks.get(track)?["midiEffects"]
+                .as_array()?
+                .iter()
+                .enumerate()
+                .find(|(_, row)| {
+                    row["kind"].as_u64() == Some(ndms_midi_effects::MidiEffectKind::Scale as u64)
+                })?;
+            Some((track, slot, device))
+        })?;
+    let params = ndms_midi_effects::parameter_values(device).ok()?;
+    Some(ScaleSource {
+        track,
+        slot,
+        scale: scale_notes(&params),
+    })
+}
+
+fn scale_notes(params: &[f32]) -> Option<AutoShiftScale> {
+    let root = params[0].round_ties_even().clamp(0., 11.) as u8;
+    let mode = params[1].round_ties_even().clamp(0., 10.) as usize;
+    let relative = ndms_midi_effects::SCALE_MASKS
+        .get(mode)
+        .copied()
+        .unwrap_or_else(|| {
+            params[3..15]
+                .iter()
+                .enumerate()
+                .fold(0, |mask, (i, &v)| mask | (u16::from(v >= 0.5) << i))
+        });
+    AutoShiftScale::new(root, relative)
+}
+
+impl ScaleSource {
+    fn live(&self, tracks: &[crate::TrackSource]) -> Option<AutoShiftScale> {
+        if let Some(crate::TrackSource::Instrument(source)) = tracks.get(self.track)
+            && let Some((chain, slot)) = source.chain.leaf_at(self.slot)
+            && let Some(params) = chain.scale_parameters(slot)
+        {
+            return scale_notes(params);
+        }
+        self.scale
+    }
+}
 
 pub(crate) struct Key {
     target: EffectId,
@@ -45,6 +118,22 @@ impl MidiKeys {
         } else {
             ("sidechainSource", "sidechainPart")
         };
+        if mode == MidiKeyMode::Tuning {
+            let owner = match target.node {
+                NodeId::Track(index) => Some(index),
+                NodeId::Master => None,
+            };
+            let midi = row[source]
+                .as_u64()
+                .and_then(|index| usize::try_from(index).ok());
+            if let Some(source) = auto_shift_scale_source(doc.manifest(), owner, midi) {
+                self.scales.push(ScaleRoute {
+                    target,
+                    child,
+                    source,
+                });
+            }
+        }
         let source = match row[source].as_u64() {
             Some(source) => usize::try_from(source)
                 .map_err(|_| RenderError::InvalidSetting("MIDI key source".into()))?,
@@ -65,16 +154,36 @@ impl MidiKeys {
                 "invalid MIDI key address".into(),
             ));
         }
-        self.0.push(Key::new(target, child, source, mode));
+        self.notes.push(Key::new(target, child, source, mode));
         Ok(())
     }
 
     pub fn sources(&self) -> impl Iterator<Item = usize> + '_ {
-        self.0.iter().map(|key| key.source)
+        self.notes.iter().map(|key| key.source)
+    }
+
+    pub fn processing_sources(&self) -> impl Iterator<Item = usize> + '_ {
+        self.sources()
+            .chain(self.scales.iter().map(|route| route.source.track))
+    }
+
+    pub fn connected(&self, target: EffectId) -> bool {
+        self.at(target).next().is_some() || self.scales.iter().any(|route| route.target == target)
+    }
+
+    pub fn scales_at<'a>(
+        &'a self,
+        target: EffectId,
+        tracks: &'a [crate::TrackSource],
+    ) -> impl Iterator<Item = (Option<(usize, usize)>, MidiKey)> + 'a {
+        self.scales
+            .iter()
+            .filter(move |route| route.target == target)
+            .filter_map(|route| Some((route.child, MidiKey::Scale(route.source.live(tracks)?))))
     }
 
     pub fn at(&self, target: EffectId) -> impl Iterator<Item = &Key> {
-        self.0.iter().filter(move |key| key.target == target)
+        self.notes.iter().filter(move |key| key.target == target)
     }
 
     // A MIDI wire has no audio latency and creates no mixer dependency.
@@ -82,11 +191,11 @@ impl MidiKeys {
         &self,
         doc: &ProjectDocument,
     ) -> Result<Option<ProjectDocument>, RenderError> {
-        if self.0.is_empty() {
+        if self.notes.is_empty() {
             return Ok(None);
         }
         let mut manifest = doc.manifest().clone();
-        for key in &self.0 {
+        for key in &self.notes {
             let bus = match key.target.node {
                 NodeId::Master => &mut manifest["master"],
                 NodeId::Track(index) => &mut manifest["tracks"][index],
@@ -110,20 +219,20 @@ impl MidiKeys {
     }
 
     pub fn continue_matching_layout(&mut self, previous: &mut Self) {
-        if self.0.len() == previous.0.len()
-            && self.0.iter().zip(&previous.0).all(|(next, old)| {
+        if self.notes.len() == previous.notes.len()
+            && self.notes.iter().zip(&previous.notes).all(|(next, old)| {
                 next.target == old.target
                     && next.child == old.child
                     && next.source == old.source
                     && std::mem::discriminant(&next.current) == std::mem::discriminant(&old.current)
             })
         {
-            std::mem::swap(self, previous);
+            std::mem::swap(&mut self.notes, &mut previous.notes);
         }
     }
 
     pub fn reset(&mut self) {
-        for key in &mut self.0 {
+        for key in &mut self.notes {
             key.held.fill(0);
             key.order_len = 0;
             key.current = match key.current {
@@ -134,13 +243,14 @@ impl MidiKeys {
                     mask: 0,
                 },
                 MidiKey::Trigger(_) => MidiKey::Trigger(false),
+                MidiKey::Scale(_) => unreachable!(),
             };
             key.values.fill(key.current);
         }
     }
 
     pub fn capture(&mut self, wires: &[Option<Vec<MidiEvent>>], frames: usize) {
-        for key in &mut self.0 {
+        for key in &mut self.notes {
             let mut cursor = 0;
             for event in wires[key.source].as_deref().unwrap_or_default() {
                 let offset = (event.frame_offset as usize).clamp(cursor, frames);
@@ -232,7 +342,7 @@ impl Key {
                         *pitch = None;
                         *mask = 0;
                     }
-                    MidiKey::Trigger(_) => unreachable!(),
+                    MidiKey::Scale(_) | MidiKey::Trigger(_) => unreachable!(),
                 }
                 return;
             }
@@ -293,7 +403,7 @@ impl Key {
                 *selected = held.last().copied();
                 *mask = held.iter().fold(0, |mask, note| mask | (1 << (note % 12)));
             }
-            MidiKey::Trigger(_) => unreachable!(),
+            MidiKey::Scale(_) | MidiKey::Trigger(_) => unreachable!(),
             MidiKey::Note(note) => {
                 if down {
                     if note.pitch.is_none() {
@@ -320,15 +430,18 @@ mod tests {
     use super::*;
 
     fn routes(mode: MidiKeyMode) -> MidiKeys {
-        MidiKeys(vec![Key::new(
-            EffectId {
-                node: NodeId::Master,
-                slot: Some(0),
-            },
-            None,
-            0,
-            mode,
-        )])
+        MidiKeys {
+            notes: vec![Key::new(
+                EffectId {
+                    node: NodeId::Master,
+                    slot: Some(0),
+                },
+                None,
+                0,
+                mode,
+            )],
+            ..Default::default()
+        }
     }
 
     fn event(frame_offset: u32, kind: MidiEventKind) -> MidiEvent {
@@ -367,20 +480,23 @@ mod tests {
             8,
         );
         let mut span = 7;
-        assert_eq!(routes.0[0].span(1, &mut span), MidiKey::PitchClasses(1));
+        assert_eq!(routes.notes[0].span(1, &mut span), MidiKey::PitchClasses(1));
         assert_eq!(span, 4);
         assert_eq!(
-            routes.0[0].values[..8],
+            routes.notes[0].values[..8],
             [0, 1, 1, 1, 1, 5, 5, 5].map(MidiKey::PitchClasses)
         );
         routes.capture(&[Some(vec![note(2, 72, 0)])], 4);
         assert_eq!(
-            routes.0[0].values[..4],
+            routes.notes[0].values[..4],
             [5, 5, 4, 4].map(MidiKey::PitchClasses)
         );
         routes.reset();
         routes.capture(&[None], 4);
-        assert_eq!(routes.0[0].values[..4], [0; 4].map(MidiKey::PitchClasses));
+        assert_eq!(
+            routes.notes[0].values[..4],
+            [0; 4].map(MidiKey::PitchClasses)
+        );
     }
 
     #[test]
@@ -405,7 +521,7 @@ mod tests {
             })
         };
         assert_eq!(
-            routes.0[0].values[..8],
+            routes.notes[0].values[..8],
             [
                 key(None, 0.0, None),
                 key(Some(72), 0.0, Some(72)),
@@ -418,13 +534,13 @@ mod tests {
             ]
         );
         let mut span = 5;
-        assert_eq!(routes.0[0].span(2, &mut span), key(Some(60), 0.0, None));
+        assert_eq!(routes.notes[0].span(2, &mut span), key(Some(60), 0.0, None));
         assert_eq!(span, 1);
         routes.capture(&[None], 3);
-        assert_eq!(routes.0[0].values[..3], [key(Some(60), -0.5, None); 3]);
+        assert_eq!(routes.notes[0].values[..3], [key(Some(60), -0.5, None); 3]);
         routes.reset();
         routes.capture(&[None], 3);
-        assert_eq!(routes.0[0].values[..3], [key(None, 0.0, None); 3]);
+        assert_eq!(routes.notes[0].values[..3], [key(None, 0.0, None); 3]);
     }
 
     #[test]
@@ -439,7 +555,7 @@ mod tests {
             ])],
             8,
         );
-        let key = &routes.0[0];
+        let key = &routes.notes[0];
         assert_eq!(
             key.values[0],
             MidiKey::Tuning {
@@ -482,16 +598,16 @@ mod tests {
             ])],
             8,
         );
-        let pulses = routes.0[0].values[..8]
+        let pulses = routes.notes[0].values[..8]
             .iter()
             .enumerate()
             .filter_map(|(offset, value)| (*value == MidiKey::Trigger(true)).then_some(offset))
             .collect::<Vec<_>>();
         assert_eq!(pulses, [1, 2, 5]);
         let mut span = 7;
-        assert_eq!(routes.0[0].span(1, &mut span), MidiKey::Trigger(true));
+        assert_eq!(routes.notes[0].span(1, &mut span), MidiKey::Trigger(true));
         assert_eq!(span, 1);
         routes.capture(&[None], 8);
-        assert!(!routes.0[0].values[..8].contains(&MidiKey::Trigger(true)));
+        assert!(!routes.notes[0].values[..8].contains(&MidiKey::Trigger(true)));
     }
 }

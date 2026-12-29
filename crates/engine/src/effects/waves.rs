@@ -245,7 +245,7 @@ impl Waves {
             };
             !matches!(tracks[track], TrackSource::Instrument(_))
                 && effects.leaf_effect(id).is_some_and(|e| e.id().is_some())
-                && effects.midi_keys.at(id).next().is_none()
+                && !effects.midi_keys.connected(id)
         };
         let width = mixer.prepare_insert_waves(eligible);
         if width < 2 {

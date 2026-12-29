@@ -636,7 +636,7 @@ impl TrackMidi {
         }
     }
 
-    fn leaf_at(&self, index: usize) -> Option<(&MidiChain, usize)> {
+    pub(crate) fn leaf_at(&self, index: usize) -> Option<(&MidiChain, usize)> {
         self.stages.iter().find_map(|stage| {
             if let MidiStage::Leaf(first, chain) = stage {
                 let offset = index.checked_sub(*first)?;

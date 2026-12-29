@@ -32,6 +32,15 @@ impl Default for Scale {
     }
 }
 
+impl crate::MidiChain {
+    /// A following Auto Shift needs the live root and degrees after Learn,
+    /// Follow Key, automation and CV, including while the Scale is bypassed.
+    pub fn scale_parameters(&self, slot: usize) -> Option<&[f32]> {
+        let settings = &self.devices.get(slot)?.settings;
+        (settings.kind == crate::MidiEffectKind::Scale).then_some(&settings.params)
+    }
+}
+
 impl Scale {
     pub(crate) fn observe(&self, settings: &Settings, observer: &crate::MidiEffectObserver) {
         let p = &settings.params;

@@ -176,7 +176,6 @@ fn authorable_parameter(
         "ceiling" => matches!(index, 5 | 7),
         "compressor" => index == 7,
         "auto-gain" => matches!(index, 4 | 7),
-        "auto-shift" => matches!(index, 8 | 9),
         "dynamic-eq" => index == 135,
         "color" => matches!(index, 22 | 24 | 28 | 31),
         _ => false,

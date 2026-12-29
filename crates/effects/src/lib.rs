@@ -28,6 +28,7 @@ mod modulation;
 pub use modulation::{auto_filter_lfo_value, auto_filter_sample_hold};
 mod observation;
 mod rhythmic;
+pub use rhythmic::AutoShiftScale;
 mod spectral;
 pub use spectral::{ShifterReadback, shifter_lfo_preview};
 mod utility;
@@ -194,6 +195,7 @@ pub enum MidiKey {
     Note(MidiNoteKey),
     Tuning { pitch: Option<u8>, mask: u16 },
     Trigger(bool),
+    Scale(AutoShiftScale),
 }
 
 pub trait Processor: Send + std::any::Any {
@@ -415,7 +417,7 @@ pub fn builtin_parameter_mappable_with(
         Some("eq") => eq::supports_authored_parameter(parameter, authored),
         Some("compressor") => parameter != 7,
         Some("utility") => parameter != 15,
-        Some("auto-shift") => !matches!(parameter, 8 | 9),
+        Some("auto-shift") => true,
         Some("dynamic-eq") => parameter != 135,
         Some("ceiling") => !matches!(parameter, 5 | 7),
         Some("auto-gain") => !matches!(parameter, 4 | 7),

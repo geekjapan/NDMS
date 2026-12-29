@@ -534,7 +534,7 @@ pub(super) fn renderer(
             allow_audio_session,
             &prepared,
             (midi_sources, loop_releases),
-            effects.midi_keys.sources(),
+            effects.midi_keys.processing_sources(),
         )?)
     } else {
         None

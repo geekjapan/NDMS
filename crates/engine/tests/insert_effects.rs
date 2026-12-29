@@ -986,38 +986,16 @@ fn auto_shift_follows_scale_on_playback_and_render_without_altering_the_project(
     params[9] = json!(0);
     let fallback = compare_paths(&doc.with_manifest(manual.clone()).unwrap(), tone.len());
     // B only, expressed as Auto Shift's absolute pitch classes.
-    manual["tracks"][0]["devices"][0]["params"] = json!([
-        1,
-        0.25,
-        1,
-        0.15,
-        0.5,
-        1,
-        0.3636,
-        0,
-        0.5,
-        0,
-        0,
-        0.5,
-        0.5,
-        12. / 72.,
-        60. / 72.,
-        0.7,
-        0,
-        1,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        1
-    ]);
+    let mut notes: Vec<_> = ndms_effects::builtin_parameters(10)
+        .unwrap()
+        .iter()
+        .map(|p| p.default)
+        .collect();
+    notes[0] = 1.;
+    notes[17] = 1.;
+    notes[18..29].fill(0.);
+    notes[29] = 1.;
+    manual["tracks"][0]["devices"][0]["params"] = json!(notes);
     let expected = compare_paths(&doc.with_manifest(manual).unwrap(), tone.len());
     assert!(
         expected
