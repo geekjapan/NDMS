@@ -12,18 +12,19 @@ use std::sync::{
 };
 use std::task::{Context, Poll, Wake, Waker};
 
-use ndms_mcp::{
-    MAX_SCRIPT_MULTISAMPLE_SOURCES, MosaicImportOptions, MultisampleSource,
-    ScriptMultisampleCatalog, prepare_desktop_mosaic_preset,
-};
+use ndms_mcp::{MAX_SCRIPT_MULTISAMPLE_SOURCES, MultisampleSource, ScriptMultisampleCatalog};
 use ndms_session::PreparedFactoryMosaicPreset;
 use serde_json::json;
 
 use super::*;
 
+mod picker;
+use picker::{Choice, Picker};
+
 type Prepared = (PreparedFactoryMosaicPreset, String);
 
 enum Update {
+    Picker(Arc<Picker>),
     Read(usize, u64),
     Finished(Result<Prepared, String>),
 }
@@ -82,6 +83,8 @@ pub(super) struct Import {
     key: (Stamp, Target),
     phase: Phase,
     relink: Option<Arc<MosaicLayout>>,
+    picker: Option<Arc<Picker>>,
+    choice: Choice,
 }
 
 impl Import {
@@ -93,10 +96,17 @@ impl Import {
             key,
             phase: Phase::Choosing(Box::pin(dialog)),
             relink: None,
+            picker: None,
+            choice: Choice::Default,
         }
     }
 
-    fn start(ctx: &egui::Context, paths: Vec<PathBuf>, relink: Option<Arc<MosaicLayout>>) -> Phase {
+    fn start(
+        ctx: &egui::Context,
+        paths: Vec<PathBuf>,
+        relink: Option<Arc<MosaicLayout>>,
+        choice: Choice,
+    ) -> Phase {
         let total = if relink.is_some() { 1 } else { paths.len() };
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = cancel.clone();
@@ -109,8 +119,8 @@ impl Import {
                 let result = if let Some(layout) = relink {
                     prepare_relink(layout, &paths, cancelled)
                 } else {
-                    prepare(&paths, cancelled, |done, bytes| {
-                        let _ = sender.send(Update::Read(done, bytes));
+                    prepare(&paths, choice, cancelled, |update| {
+                        let _ = sender.send(update);
                         ctx.request_repaint();
                     })
                 };
@@ -136,12 +146,13 @@ impl Import {
                 let Some(paths) = paths.filter(|p| !p.is_empty()) else {
                     return false;
                 };
-                self.phase = Self::start(ctx, paths, self.relink.clone());
+                self.phase = Self::start(ctx, paths, self.relink.clone(), self.choice.clone());
             }
         }
         if let Phase::Reading(job) = &mut self.phase {
             loop {
                 match job.updates.try_recv() {
+                    Ok(Update::Picker(picker)) => self.picker = Some(picker),
                     Ok(Update::Read(done, bytes)) => {
                         job.done = done;
                         job.bytes = bytes;
@@ -195,6 +206,51 @@ pub(super) fn show(
         *active = None;
     }
     let Some(import) = active.as_mut().filter(|i| i.key == key) else {
+        if let Some(info) = &layout.import {
+            ui.add(egui::Label::new(format!("Mosaic · {}", info.file)).truncate());
+            let cached = info
+                .catalog
+                .and_then(|id| Picker::recall(ui.ctx(), key.0.generation, id));
+            if let Some(picker) = cached {
+                if let Some(choice) = picker.show(ui) {
+                    *active = Some(Import {
+                        key,
+                        phase: Import::start(ui.ctx(), picker.paths.clone(), None, choice.clone()),
+                        picker: Some(picker),
+                        relink: None,
+                        choice,
+                    });
+                    ui.ctx().request_repaint();
+                    return;
+                }
+            } else {
+                if !info.label.is_empty() {
+                    ui.add(egui::Label::new(&info.label).truncate())
+                        .on_hover_text(&info.label);
+                }
+                if ui
+                    .button("Reimport…")
+                    .on_hover_text(
+                        "Choose the source files again to restore the preset or articulation list.",
+                    )
+                    .clicked()
+                {
+                    *active = Some(Import {
+                        choice: info
+                            .preset_index
+                            .map(Choice::Preset)
+                            .unwrap_or_else(|| Choice::Articulation(info.controllers.clone())),
+                        ..Import::choosing(key, choose())
+                    });
+                    ui.ctx().request_repaint();
+                }
+            }
+            if !info.ignored.is_empty() {
+                ui.collapsing("Ignored on import", |ui| {
+                    ui.label(picker::ignored(&info.ignored));
+                });
+            }
+        }
         if let Some(name) = layout.soundfont_name() {
             let source = if layout.soundfont_copied() {
                 "WAV copy"
@@ -231,6 +287,17 @@ pub(super) fn show(
         *active = None;
         ui.ctx().request_repaint();
         return;
+    }
+    if let Some(picker) = &import.picker {
+        if let Some(choice) = picker.show(ui) {
+            import.phase = Import::start(ui.ctx(), picker.paths.clone(), None, choice);
+            ui.ctx().request_repaint();
+        } else if matches!(import.phase, Phase::Failed(_) | Phase::Ready(_))
+            && let Some(paths) = picker.add_dependencies(ui)
+        {
+            import.phase = Import::start(ui.ctx(), paths, None, picker.choice());
+            ui.ctx().request_repaint();
+        }
     }
     let close = match &import.phase {
         Phase::Choosing(_) => {
@@ -273,6 +340,9 @@ pub(super) fn show(
             };
             ui.horizontal_wrapped(|ui| {
                 if ui.button(confirm).clicked() {
+                    if let Some(picker) = &import.picker {
+                        picker.remember(ui.ctx(), key.0.generation);
+                    }
                     commands.push(replace(key.1, preset.clone()));
                     true
                 } else {
@@ -327,84 +397,28 @@ fn prepare_relink(
     ))
 }
 
+fn extension(path: &Path, ext: &str) -> bool {
+    path.extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case(ext))
+}
+
 fn prepare(
     paths: &[PathBuf],
+    choice: Choice,
     cancelled: impl Fn() -> bool,
-    mut progress: impl FnMut(usize, u64),
+    mut update: impl FnMut(Update),
 ) -> Result<Prepared, String> {
-    let extension = |path: &Path, ext: &str| {
-        path.extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case(ext))
-    };
-    if let Some(source) = paths
+    let mut programs = paths
         .iter()
-        .find(|p| extension(p, "sfz") || extension(p, "sf2"))
-    {
-        if paths
-            .iter()
-            .filter(|p| extension(p, "sfz") || extension(p, "sf2"))
-            .count()
-            > 1
-        {
+        .filter(|p| extension(p, "sfz") || extension(p, "sf2"));
+    if let Some(source) = programs.next() {
+        if programs.next().is_some() {
             return Err("Choose one SFZ or SoundFont at a time.".into());
         }
-        let sf2 = extension(source, "sf2");
-        if sf2 && paths.len() != 1 {
-            return Err("Select one SoundFont at a time.".into());
-        }
-        let options = if sf2 {
-            MosaicImportOptions::Sf2(String::new())
-        } else {
-            MosaicImportOptions::Sfz(String::new())
-        };
-        let file = open(source).map_err(|e| e.to_string())?;
-        let root = source.parent().ok_or("Invalid instrument path")?;
-        // Only files explicitly selected alongside the SFZ may satisfy references.
-        let mut dependencies = std::collections::BTreeMap::new();
-        let mut unique_names = std::collections::BTreeMap::new();
-        for path in paths.iter().filter(|p| *p != source) {
-            let name = path
-                .strip_prefix(root)
-                .ok()
-                .and_then(|p| p.to_str())
-                .ok_or("Choose the SFZ and its dependencies from the same folder.")?;
-            let name = name.replace(std::path::MAIN_SEPARATOR, "/");
-            unique_names
-                .entry(name.to_lowercase())
-                .and_modify(|entry| *entry = None)
-                .or_insert(Some(path));
-            dependencies.insert(name, path);
-        }
-        let mut bytes = file.metadata().map_err(|e| e.to_string())?.len();
-        let mut opened = std::collections::BTreeSet::new();
-        let (preset, report) = prepare_desktop_mosaic_preset(
-            &options,
-            file,
-            |name| {
-                let Some(path) = dependencies
-                    .get(name)
-                    .copied()
-                    .or_else(|| unique_names.get(&name.to_lowercase()).copied().flatten())
-                else {
-                    return Ok(None);
-                };
-                let file = open(path)?;
-                if opened.insert(path) {
-                    progress(opened.len(), bytes);
-                    bytes = bytes.saturating_add(file.metadata()?.len());
-                }
-                Ok(Some(file))
-            },
-            cancelled,
-        )?;
-        return Ok((
-            preset,
-            format!(
-                "Ready · {} zones · {} skipped",
-                report["imported"],
-                report.get("skipped").unwrap_or(&report["missing"])
-            ),
-        ));
+        return picker::prepare(paths, source, choice, cancelled, update);
+    }
+    if !matches!(choice, Choice::Default) {
+        return Err("Choose the original SFZ or SoundFont.".into());
     }
     if paths.is_empty() || paths.len() > MAX_SCRIPT_MULTISAMPLE_SOURCES {
         return Err(format!(
@@ -431,7 +445,7 @@ fn prepare(
             channels: decoded.metadata.channels,
         });
         bytes += path.metadata().map_err(|e| e.to_string())?.len();
-        progress(sources.len(), bytes);
+        update(Update::Read(sources.len(), bytes));
     }
     let catalog = ScriptMultisampleCatalog::capture(&sources, None, &cancelled)?;
     let (preset, report, _) = catalog.prepare(
@@ -489,7 +503,7 @@ mod tests {
         }
         .write_wav(&wav)
         .unwrap();
-        let import = |paths: &[PathBuf]| prepare(paths, || false, |_, _| {});
+        let import = |paths: &[PathBuf]| prepare(paths, Choice::Default, || false, |_| {});
         assert!(import(std::slice::from_ref(&sfz)).is_err());
         import(&[sfz.clone(), wav.clone()]).unwrap();
         let other = layers.join("Tone.wav");
@@ -538,6 +552,8 @@ mod tests {
         active = Some(Import {
             key,
             relink: None,
+            picker: None,
+            choice: Choice::Default,
             phase: Phase::Reading(Job {
                 cancel: cancel.clone(),
                 updates,

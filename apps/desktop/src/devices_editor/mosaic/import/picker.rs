@@ -1,0 +1,473 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Adapted from Sf2PresetPicker.cs and MosaicInstrumentCard.cs at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::hash::{BuildHasher, RandomState};
+use std::io::Read;
+
+use ndms_instruments::mosaic_sfz::{SfzSummary, convert_sfz};
+use ndms_instruments::soundfont::{
+    MAX_SF2_INPUT_BYTES, Sf2Preset, Sf2PresetSelector, prepare_mosaic_soundfont, soundfont_presets,
+};
+use ndms_media::WavReader;
+use ndms_project::PreparedAudio;
+
+use super::*;
+
+#[derive(Clone, Default)]
+pub(super) enum Choice {
+    #[default]
+    Default,
+    Preset(usize),
+    Articulation(BTreeMap<u8, u8>),
+}
+
+struct Controller {
+    number: u8,
+    value: u8,
+    title: String,
+    ranges: Vec<(u8, u8)>,
+}
+
+impl Controller {
+    fn label(&self, (lo, hi): (u8, u8)) -> String {
+        format!("{} {lo}–{hi}", self.title)
+    }
+
+    fn current(&self) -> String {
+        self.ranges
+            .iter()
+            .find(|&&(lo, hi)| (lo..=hi).contains(&self.value))
+            .map(|&range| self.label(range))
+            .unwrap_or_else(|| format!("cc{}={}", self.number, self.value))
+    }
+}
+
+enum Menu {
+    SoundFont {
+        presets: Vec<Sf2Preset>,
+        current: usize,
+    },
+    Sfz {
+        controllers: Vec<Controller>,
+        values: BTreeMap<u8, u8>,
+    },
+}
+
+pub(super) struct Picker {
+    pub paths: Vec<PathBuf>,
+    id: u64,
+    menu: Menu,
+}
+
+impl Picker {
+    fn new(paths: &[PathBuf], menu: Menu) -> Arc<Self> {
+        Arc::new(Self {
+            paths: paths.to_vec(),
+            id: RandomState::new().hash_one(paths),
+            menu,
+        })
+    }
+
+    pub fn add_dependencies(&self, ui: &mut Ui) -> Option<Vec<PathBuf>> {
+        let source = self.paths.iter().find(|p| extension(p, "sfz"))?;
+        if !ui.button("Add WAV samples or includes…").clicked() {
+            return None;
+        }
+        let mut paths = self.paths.clone();
+        let files = crate::chooser::FileDialog::new()
+            .set_directory(source.parent()?)
+            .set_title("Choose SFZ dependencies")
+            .pick_files()?;
+        for file in files {
+            if !paths.contains(&file) {
+                paths.push(file);
+            }
+        }
+        Some(paths)
+    }
+
+    pub fn choice(&self) -> Choice {
+        match &self.menu {
+            Menu::SoundFont { presets, current } => Choice::Preset(presets[*current].index),
+            Menu::Sfz { values, .. } => Choice::Articulation(values.clone()),
+        }
+    }
+
+    fn label(&self) -> String {
+        match &self.menu {
+            Menu::SoundFont { presets, current } => presets[*current].label(),
+            Menu::Sfz { controllers, .. } => controllers
+                .iter()
+                .map(Controller::current)
+                .collect::<Vec<_>>()
+                .join(" · "),
+        }
+    }
+
+    pub fn show(&self, ui: &mut Ui) -> Option<Choice> {
+        match &self.menu {
+            Menu::SoundFont { presets, current } => {
+                let label = presets[*current].label();
+                if presets.len() == 1 {
+                    ui.add(egui::Label::new(label).truncate());
+                    return None;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    let mut selected = *current;
+                    if ui
+                        .small_button("‹")
+                        .on_hover_text("Previous preset")
+                        .clicked()
+                    {
+                        selected = (selected + presets.len() - 1) % presets.len();
+                    }
+                    let id = ui.make_persistent_id("sf2-search");
+                    let popup = egui::ComboBox::from_id_salt("sf2-preset")
+                        .selected_text(label)
+                        .width((ui.available_width() - 28.).clamp(80., 230.))
+                        .truncate()
+                        .height(320.)
+                        .show_ui(ui, |ui| {
+                            let mut query = String::new();
+                            let mut enter = false;
+                            if presets.len() >= 17 {
+                                query = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_default();
+                                let response = ui.add(
+                                    egui::TextEdit::singleline(&mut query)
+                                        .hint_text("Search presets")
+                                        .desired_width(180.)
+                                        .char_limit(100),
+                                );
+                                enter = response.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                response.request_focus();
+                                ui.data_mut(|d| d.insert_temp(id, query.clone()));
+                            }
+                            let filter = query.trim().to_lowercase();
+                            let mut found = false;
+                            for (i, preset) in presets.iter().enumerate() {
+                                let text = preset.label();
+                                if !filter.is_empty() && !text.to_lowercase().contains(&filter) {
+                                    continue;
+                                }
+                                if (enter && !found)
+                                    || ui.selectable_label(*current == i, text).clicked()
+                                {
+                                    selected = i;
+                                    ui.close();
+                                    break;
+                                }
+                                found = true;
+                            }
+                            if !found && !enter {
+                                ui.label("No matching presets");
+                            }
+                        });
+                    if popup.inner.is_none() {
+                        ui.data_mut(|d| d.remove::<String>(id));
+                    }
+                    if ui.small_button("›").on_hover_text("Next preset").clicked() {
+                        selected = (selected + 1) % presets.len();
+                    }
+                    (selected != *current).then(|| Choice::Preset(presets[selected].index))
+                })
+                .inner
+            }
+            Menu::Sfz {
+                controllers,
+                values,
+            } => {
+                let mut choice = None;
+                for cc in controllers {
+                    ui.horizontal_wrapped(|ui| {
+                        egui::ComboBox::from_id_salt(("sfz-articulation", cc.number))
+                            .selected_text(cc.current())
+                            .width((ui.available_width() - 72.).clamp(80., 230.))
+                            .truncate()
+                            .show_ui(ui, |ui| {
+                                for &(lo, hi) in &cc.ranges {
+                                    let active = (lo..=hi).contains(&cc.value);
+                                    if ui.selectable_label(active, cc.label((lo, hi))).clicked()
+                                        && !active
+                                    {
+                                        let mut next = values.clone();
+                                        next.insert(cc.number, lo);
+                                        choice = Some(Choice::Articulation(next));
+                                    }
+                                }
+                            });
+                        ui.small(format!("cc{}={}", cc.number, cc.value));
+                    });
+                }
+                choice
+            }
+        }
+    }
+
+    pub fn remember(self: &Arc<Self>, ctx: &egui::Context, generation: u64) {
+        ctx.data_mut(|d| {
+            let recent = d.get_temp_mut_or_default::<VecDeque<(u64, Arc<Picker>)>>(egui::Id::new(
+                "mosaic-catalogs",
+            ));
+            recent.push_front((generation, self.clone()));
+            recent.truncate(16);
+        });
+    }
+
+    pub fn recall(ctx: &egui::Context, generation: u64, id: u64) -> Option<Arc<Self>> {
+        ctx.data_mut(|d| {
+            let recent = d.get_temp_mut_or_default::<VecDeque<(u64, Arc<Picker>)>>(egui::Id::new(
+                "mosaic-catalogs",
+            ));
+            recent
+                .iter()
+                .find(|(g, picker)| *g == generation && picker.id == id)
+                .map(|(_, picker)| picker.clone())
+        })
+    }
+
+    fn stage(
+        &self,
+        mut program: String,
+        samples: Vec<PreparedAudio>,
+        parameters: Vec<(&'static str, f32)>,
+        skipped: usize,
+    ) -> Result<Prepared, String> {
+        if let Some(end) = program
+            .find("\nreport ")
+            .and_then(|start| program[start + 1..].find('\n').map(|n| start + 1 + n))
+        {
+            let label = self
+                .label()
+                .replace('%', "%25")
+                .replace(' ', "%20")
+                .replace('\n', "%0A")
+                .replace('\r', "%0D")
+                .replace('\t', "%09");
+            program.insert_str(end, &format!(" catalog={} label={label}", self.id));
+        }
+        let layout = MosaicLayout::read(&program).map_err(|e| e.to_string())?;
+        let mut summary = format!("Ready · {} zones · {skipped} skipped", layout.zones.len());
+        if let Some(info) = layout.import
+            && !info.ignored.is_empty()
+        {
+            summary.push_str("\nIgnored · ");
+            summary.push_str(&ignored(&info.ignored));
+        }
+        let preset = PreparedFactoryMosaicPreset::from_import(program, samples, parameters)
+            .map_err(|e| e.to_string())?;
+        Ok((preset, summary))
+    }
+}
+
+pub(super) fn ignored(items: &[(String, usize)]) -> String {
+    items
+        .iter()
+        .take(16)
+        .map(|(name, count)| format!("{name} ({count})"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn read_file(file: File, limit: usize) -> Result<Vec<u8>, String> {
+    let mut data = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| e.to_string())?;
+    if data.len() > limit {
+        return Err("Mosaic input exceeds the file size limit.".into());
+    }
+    Ok(data)
+}
+
+pub(super) fn prepare(
+    paths: &[PathBuf],
+    source: &Path,
+    choice: Choice,
+    cancelled: impl Fn() -> bool,
+    mut update: impl FnMut(Update),
+) -> Result<Prepared, String> {
+    let file = open(source).map_err(|e| e.to_string())?;
+    let name = source
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("Invalid Mosaic file name")?;
+    let check = || {
+        if cancelled() {
+            Err("Mosaic import cancelled")
+        } else {
+            Ok(())
+        }
+    };
+    if extension(source, "sf2") {
+        if paths.len() != 1 {
+            return Err("Select one SoundFont at a time.".into());
+        }
+        let bytes = read_file(file, MAX_SF2_INPUT_BYTES)?;
+        check()?;
+        let presets = soundfont_presets(std::io::Cursor::new(&bytes)).map_err(|e| e.to_string())?;
+        let current = match choice {
+            Choice::Default => 0,
+            Choice::Preset(index) => presets
+                .iter()
+                .position(|p| p.index == index)
+                .ok_or("The selected preset no longer exists.")?,
+            _ => return Err("Choose an SFZ for this articulation.".into()),
+        };
+        let index = presets[current].index;
+        let picker = Picker::new(paths, Menu::SoundFont { presets, current });
+        update(Update::Picker(picker.clone()));
+        update(Update::Read(1, bytes.len() as u64));
+        check()?;
+        let import = prepare_mosaic_soundfont(&bytes, name, Sf2PresetSelector::Index(index))
+            .map_err(|e| e.to_string())?;
+        let mut samples = Vec::new();
+        for audio in import.samples {
+            check()?;
+            samples.push(PreparedAudio::stage(Arc::new(audio), 1).map_err(|e| e.to_string())?);
+        }
+        return picker.stage(
+            import.program,
+            samples,
+            import.parameter_overrides,
+            import.report.missing,
+        );
+    }
+    let controllers = match choice {
+        Choice::Default => BTreeMap::new(),
+        Choice::Articulation(values) => values,
+        _ => return Err("Choose a SoundFont for this preset.".into()),
+    };
+    let root = source.parent().ok_or("Invalid instrument path")?;
+    let mut dependencies = BTreeMap::new();
+    let mut unique_names = BTreeMap::new();
+    for path in paths.iter().filter(|p| *p != source) {
+        let name = path
+            .strip_prefix(root)
+            .ok()
+            .and_then(|p| p.to_str())
+            .ok_or("Choose the SFZ and its dependencies from the same folder.")?
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        unique_names
+            .entry(name.to_lowercase())
+            .and_modify(|entry| *entry = None)
+            .or_insert(Some(path));
+        dependencies.insert(name, path);
+    }
+    let mut opened = BTreeSet::new();
+    let mut bytes = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut dependency = |name: &str| -> Result<File, String> {
+        check()?;
+        let path = dependencies
+            .get(name)
+            .copied()
+            .or_else(|| unique_names.get(&name.to_lowercase()).copied().flatten())
+            .ok_or_else(|| format!("Select the referenced file · {name}"))?;
+        let file = open(path).map_err(|e| e.to_string())?;
+        if opened.insert(path) {
+            bytes = bytes.saturating_add(file.metadata().map_err(|e| e.to_string())?.len());
+            update(Update::Read(opened.len(), bytes));
+        }
+        Ok(file)
+    };
+    let mut remaining = 4 * 1024 * 1024;
+    let mut read_text = |file| -> Result<String, String> {
+        let data = read_file(file, remaining)?;
+        remaining -= data.len();
+        let text = String::from_utf8(data).map_err(|_| "SFZ source must use UTF-8 text.")?;
+        Ok(text.trim_start_matches('\u{feff}').to_owned())
+    };
+    let text = read_text(file)?;
+    let mut error = None;
+    let import = convert_sfz(
+        name,
+        &text,
+        &controllers,
+        |path| match dependency(path).and_then(&mut read_text) {
+            Ok(text) => Some(text),
+            Err(e) => {
+                error = Some(e);
+                None
+            }
+        },
+        |name| Some(name.to_owned()),
+    )
+    .map_err(|e| e.to_string())?;
+    let SfzSummary {
+        cc_state,
+        cc_labels,
+        cc_ranges,
+        missing,
+        generators,
+        ..
+    } = import.summary;
+    let controllers = cc_ranges
+        .into_iter()
+        .filter(|(_, ranges)| ranges.len() > 1)
+        .map(|(number, ranges)| Controller {
+            number,
+            value: cc_state[&number],
+            title: cc_labels
+                .get(&number)
+                .cloned()
+                .unwrap_or_else(|| format!("cc{number}")),
+            ranges: ranges.into_iter().collect(),
+        })
+        .collect();
+    let picker = Picker::new(
+        paths,
+        Menu::Sfz {
+            controllers,
+            values: cc_state,
+        },
+    );
+    let mut samples = Vec::new();
+    let mut frames = 16 * 1024 * 1024;
+    let mut wav_bytes = 128 * 1024 * 1024u64;
+    let result = (|| -> Result<(), String> {
+        if let Some(e) = error {
+            return Err(e);
+        }
+        for path in import.sample_paths {
+            if !extension(Path::new(&path), "wav") {
+                return Err("SFZ needs WAV samples.".into());
+            }
+            let file = dependency(&path)?;
+            wav_bytes = wav_bytes
+                .checked_sub(file.metadata().map_err(|e| e.to_string())?.len())
+                .ok_or("SFZ exceeds the WAV size limit.")?;
+            let mut wav = WavReader::open(file).map_err(|e| e.to_string())?;
+            frames = usize::checked_sub(frames, wav.len())
+                .ok_or("SFZ exceeds the decoded frame limit.")?;
+            if wav.is_empty() {
+                return Err("Empty SFZ sample.".into());
+            }
+            let mut audio = ndms_media::Audio {
+                sample_rate: wav.sample_rate(),
+                frames: vec![[0.; 2]; wav.len()],
+            };
+            if wav
+                .read_frames(0, &mut audio.frames)
+                .map_err(|e| e.to_string())?
+                != wav.len()
+            {
+                return Err("Incomplete SFZ sample.".into());
+            }
+            samples.push(
+                PreparedAudio::stage(Arc::new(audio), wav.channels()).map_err(|e| e.to_string())?,
+            );
+        }
+        Ok(())
+    })();
+    update(Update::Picker(picker.clone()));
+    result?;
+    check()?;
+    picker.stage(
+        import.program,
+        samples,
+        import.parameter_overrides,
+        missing + generators,
+    )
+}
