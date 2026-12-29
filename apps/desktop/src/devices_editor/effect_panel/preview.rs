@@ -1,16 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use eframe::egui::{Context, Id, Key, Response};
-use ndms_engine::{EffectId, NodeId};
+use ndms_engine::{EffectId, EffectTarget, EffectTouch, NodeId};
 use ndms_session::{ProjectSession, Stamp};
 
 use super::{Card, Panel};
 
-type Touch = (EffectId, u32, f32);
-type Pending = Option<(Stamp, Vec<Touch>)>;
+type Pending = Option<(Stamp, Vec<EffectTouch>)>;
 const KEY: &str = "effect-card-previews";
 
-pub(crate) fn take_effect_previews(ctx: &Context, session: &ProjectSession) -> Vec<Touch> {
+pub(crate) fn take_effect_previews(ctx: &Context, session: &ProjectSession) -> Vec<EffectTouch> {
     ctx.data_mut(|data| data.remove_temp::<Pending>(Id::new(KEY)).flatten())
         .filter(|(stamp, _)| *stamp == session.stamp())
         .map(|(_, values)| values)
@@ -92,7 +91,7 @@ fn preview(ctx: &Context, session: &ProjectSession, card: Card<'_>, index: usize
             *owner = stamp;
             values.clear();
         }
-        values.push((id, index as u32, value as f32));
+        values.push((EffectTarget::Insert(id), index as u32, value as f32));
     });
 }
 
@@ -151,10 +150,10 @@ mod tests {
             for ((id, index, value), command) in active.into_iter().zip(&edits) {
                 assert_eq!(
                     id,
-                    EffectId {
+                    EffectTarget::Insert(EffectId {
                         node: NodeId::Track(0),
                         slot: Some(0)
-                    }
+                    })
                 );
                 assert!(
                     matches!(command,Command::SetDeviceParameter{index:i,value:v,..} if *i==index as usize && *v as f32 ==value)

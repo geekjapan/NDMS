@@ -840,7 +840,7 @@ impl Control {
     pub fn preview_effect_parameters(
         &mut self,
         stamp: GraphStamp,
-        values: &[(ndms_engine::EffectId, u32, f32)],
+        values: &[ndms_engine::EffectTouch],
     ) -> bool {
         self.finish_hosted_attach();
         if stamp != self.intent.stamp

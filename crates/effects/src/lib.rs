@@ -472,7 +472,13 @@ fn factory(id: &str) -> Option<Factory> {
     })
 }
 
+struct ParameterState {
+    value: f32,
+    touched: bool,
+}
+
 pub struct Effect {
+    parameters: Box<[ParameterState]>,
     id: Option<&'static str>,
     processor: Option<Box<dyn Processor>>,
     sample_rate: f64,
@@ -529,6 +535,7 @@ impl Effect {
             return Ok(Self {
                 id,
                 processor: None,
+                parameters: Box::default(),
                 sample_rate,
                 observation: None,
                 actions: None,
@@ -552,7 +559,26 @@ impl Effect {
             // Control-thread snapshots also need the routing status before first render.
             processor.set_midi_key(MidiKey::TuningInput(MidiTuningInput::default()));
         }
+        let parameters = builtin_parameters(kind as u32)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .map(|(index, info)| ParameterState {
+                value: device["params"][index].as_f64().map_or_else(
+                    || {
+                        if kind == 16 && index == 10 {
+                            0.0
+                        } else {
+                            info.default
+                        }
+                    },
+                    |value| value as f32,
+                ),
+                touched: false,
+            })
+            .collect();
         Ok(Self {
+            parameters,
             id: Some(id),
             processor: Some(processor),
             sample_rate,
@@ -667,7 +693,47 @@ impl Effect {
             && let Some(processor) = self.processor.as_deref_mut()
             && processor.supports_parameter(index)
         {
+            if let Some(state) = self.parameters.get_mut(index as usize) {
+                state.value = value;
+                if state.touched {
+                    return;
+                }
+            }
             processor.set_parameter(index, value);
+        }
+    }
+
+    /// Enumerate controls that can change without rebuilding the playing graph.
+    pub fn preview_controls(
+        &self,
+    ) -> impl Iterator<Item = (u32, std::ops::RangeInclusive<f32>)> + '_ {
+        self.id
+            .and_then(|id| DEVICE_IDS.iter().position(|&name| name == id))
+            .and_then(|kind| builtin_parameters(kind as u32))
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .filter(|(i, info)| {
+                info.flags
+                    & (ParameterInfo::CONFIG
+                        | ParameterInfo::EDITOR_VIEW
+                        | ParameterInfo::DISPLAY_STATE)
+                    == 0
+                    && info.minimum < info.maximum
+                    && self.supports_parameter(*i as u32)
+            })
+            .map(|(i, info)| (i as u32, info.minimum..=info.maximum))
+    }
+
+    /// Override a prepared control until release, then resume the latest underlying value.
+    pub fn preview_parameter(&mut self, index: u32, value: Option<f32>) {
+        if let Some(state) = self.parameters.get_mut(index as usize)
+            && let Some(processor) = self.processor.as_deref_mut()
+            && processor.supports_parameter(index)
+            && value.is_none_or(f32::is_finite)
+        {
+            state.touched = value.is_some();
+            processor.set_parameter(index, value.unwrap_or(state.value));
         }
     }
 

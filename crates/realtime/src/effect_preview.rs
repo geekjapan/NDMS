@@ -7,7 +7,7 @@ use std::sync::atomic::{
     Ordering::{Acquire, Relaxed, Release},
 };
 
-use ndms_engine::{EffectId, Renderer};
+use ndms_engine::{EffectTarget, EffectTouch, Renderer};
 
 const IDLE: u32 = f32::NAN.to_bits();
 
@@ -18,7 +18,7 @@ pub(super) struct Previews {
 
 pub(super) struct Writer {
     shared: Arc<Previews>,
-    controls: Vec<(EffectId, u32, RangeInclusive<f32>)>,
+    controls: Vec<(EffectTarget, u32, RangeInclusive<f32>)>,
     next: Vec<u32>,
     active: bool,
 }
@@ -46,7 +46,7 @@ impl Writer {
         Arc::clone(&self.shared)
     }
 
-    pub(super) fn replace(&mut self, values: &[(EffectId, u32, f32)]) {
+    pub(super) fn replace(&mut self, values: &[EffectTouch]) {
         if !self.active && values.is_empty() {
             return;
         }

@@ -4,6 +4,17 @@ use crate::Renderer;
 pub use ndms_effects::{ActionSender, EffectObserver};
 pub use ndms_mixer::EffectId;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffectTarget {
+    Insert(EffectId),
+    Rack {
+        host: EffectId,
+        child: ndms_racks::HostedEffectAddress,
+    },
+}
+
+pub type EffectTouch = (EffectTarget, u32, f32);
+
 pub struct EffectReadback {
     pub id: EffectId,
     pub observer: Option<EffectObserver>,
@@ -14,7 +25,7 @@ impl Renderer {
     /// Return the prepared built-in insert controls that can be touched during playback.
     pub fn effect_parameter_previews(
         &self,
-    ) -> impl Iterator<Item = (EffectId, u32, std::ops::RangeInclusive<f32>)> + '_ {
+    ) -> impl Iterator<Item = (EffectTarget, u32, std::ops::RangeInclusive<f32>)> + '_ {
         self.effects
             .parameter_previews()
             .iter()
@@ -23,11 +34,12 @@ impl Renderer {
 
     /// Replace a touch by index in the prepared preview controls. None restores playback.
     pub fn set_effect_parameter_preview(&mut self, index: usize, value: Option<f32>) {
-        self.effects.set_parameter_preview(index, value);
+        self.effects
+            .set_parameter_preview(&mut self.tracks, index, value);
     }
 
     pub fn clear_effect_parameter_previews(&mut self) {
-        self.effects.clear_parameter_previews();
+        self.effects.clear_parameter_previews(&mut self.tracks);
     }
 
     pub fn observe_effects(&mut self) -> Vec<EffectReadback> {

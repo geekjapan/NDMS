@@ -5,7 +5,9 @@
 pub mod custom;
 mod effect_observation;
 mod effects;
-pub use effect_observation::{ActionSender, EffectId, EffectObserver, EffectReadback};
+pub use effect_observation::{
+    ActionSender, EffectId, EffectObserver, EffectReadback, EffectTarget, EffectTouch,
+};
 pub use effects::InsertContinuation;
 mod device_actions;
 pub use device_actions::{BuiltinDeviceAction, BuiltinDeviceOutcome};

@@ -404,6 +404,28 @@ impl AudioRack {
         )
     }
 
+    pub fn visit_effects(&self, mut visit: impl FnMut(HostedEffectAddress, &Effect)) {
+        for (chain, branch) in self.chains.iter().enumerate() {
+            AudioChild::visit_effects(&branch.devices, None, chain, &mut visit);
+        }
+    }
+
+    pub fn preview_parameter(
+        &mut self,
+        child: HostedEffectAddress,
+        parameter: u32,
+        value: Option<f32>,
+    ) {
+        if child.drum.is_none()
+            && let Some(AudioChild::Effect(effect)) = self
+                .chains
+                .get_mut(child.chain)
+                .and_then(|branch| branch.devices.get_mut(child.slot))
+        {
+            effect.preview_parameter(parameter, value);
+        }
+    }
+
     pub fn supports_chain_parameter(&self, chain: usize, slot: usize, parameter: u32) -> bool {
         self.chains
             .get(chain)
@@ -564,6 +586,19 @@ impl PreparedChain {
 }
 
 impl AudioChild {
+    pub(crate) fn visit_effects(
+        devices: &[Self],
+        drum: Option<usize>,
+        chain: usize,
+        visit: &mut impl FnMut(HostedEffectAddress, &Effect),
+    ) {
+        for (slot, device) in devices.iter().enumerate() {
+            if let Self::Effect(effect) = device {
+                visit(HostedEffectAddress { drum, chain, slot }, effect);
+            }
+        }
+    }
+
     pub(crate) fn prepare_offline_span(&mut self, span: &mut usize) {
         if let Self::Effect(effect) = self {
             effect.prepare_offline_span(span);

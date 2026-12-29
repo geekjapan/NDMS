@@ -527,10 +527,9 @@ impl Waves {
                     && params.addressed_lanes().next().is_none()
                     && routes[track].is_empty()
                     && !effects.cv_writes.iter().any(|write| write.effect == id)
-                    && !effects
-                        .active_parameter_previews
-                        .iter()
-                        .any(|&index| effects.parameter_previews[index].effect == id)
+                    && !effects.active_parameter_previews.iter().any(|&index| {
+                        effects.parameter_previews[index].effect == crate::EffectTarget::Insert(id)
+                    })
                     && effects.clock.limit_span(start, frames.len()) == frames.len()
                     && effects.clock.session_meters.is_empty()
                     && let Some(Insert::Leaf(leaf)) = &effects.tracks[track][slot]
@@ -622,7 +621,13 @@ impl Lane {
             effect.reset();
             job.failed = false;
         }
-        *insert = Insert::Leaf(effect);
+        for &index in &effects.active_parameter_previews {
+            let preview = &effects.parameter_previews[index];
+            if preview.effect == crate::EffectTarget::Insert(id) {
+                effect.preview_parameter(preview.parameter, preview.value);
+            }
+        }
+        *effects.insert_mut(id).expect("prepared insert") = Insert::Leaf(effect);
         self.state = State::Idle(job);
     }
 }

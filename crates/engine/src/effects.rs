@@ -11,9 +11,7 @@ use std::{
     },
 };
 
-use ndms_effects::{
-    Effect, EffectError, ParameterInfo, PrepareSpec, ProcessContext, Processor, Sidechain,
-};
+use ndms_effects::{Effect, EffectError, PrepareSpec, ProcessContext, Processor, Sidechain};
 use ndms_midi::SessionMeter;
 use ndms_mixer::{
     EffectId, NodeId, Parameter, ParameterBlock, Sidechain as MixerSidechain, rack_path,
@@ -24,7 +22,7 @@ use ndms_transport::{MeterMap, TempoMap};
 use serde_json::Value;
 
 use crate::{
-    Frame, HostedInserts, MIX_FRAMES, RenderError,
+    EffectTarget, Frame, HostedInserts, MIX_FRAMES, RenderError, TrackSource,
     custom::{CustomDevice, CustomPrograms},
     prepare::custom_device,
     rack,
@@ -201,10 +199,9 @@ pub(crate) struct Effects {
 }
 
 pub(crate) struct ParameterPreview {
-    pub effect: EffectId,
+    pub effect: EffectTarget,
     pub parameter: u32,
     pub range: std::ops::RangeInclusive<f32>,
-    base: f32,
     value: Option<f32>,
 }
 
@@ -282,7 +279,12 @@ impl Effects {
         &self.parameter_previews
     }
 
-    pub(crate) fn set_parameter_preview(&mut self, index: usize, value: Option<f32>) {
+    pub(crate) fn set_parameter_preview(
+        &mut self,
+        tracks: &mut [TrackSource],
+        index: usize,
+        value: Option<f32>,
+    ) {
         let Some(preview) = self.parameter_previews.get_mut(index) else {
             return;
         };
@@ -295,28 +297,45 @@ impl Effects {
             (Some(_), None) => {
                 self.active_parameter_previews
                     .retain(|&active| active != index);
-                self.restore_parameter(index);
             }
             _ => {}
         }
+        self.apply_parameter_preview(tracks, index);
     }
 
-    pub(crate) fn clear_parameter_previews(&mut self) {
+    pub(crate) fn clear_parameter_previews(&mut self, tracks: &mut [TrackSource]) {
         while let Some(index) = self.active_parameter_previews.pop() {
             self.parameter_previews[index].value = None;
-            self.restore_parameter(index);
+            self.apply_parameter_preview(tracks, index);
         }
     }
 
-    fn restore_parameter(&mut self, index: usize) {
+    fn apply_parameter_preview(&mut self, tracks: &mut [TrackSource], index: usize) {
         let ParameterPreview {
             effect,
             parameter,
-            base,
+            value,
             ..
         } = self.parameter_previews[index];
-        if let Some(Insert::Leaf(leaf)) = self.insert_mut(effect) {
-            leaf.set_parameter(parameter, base);
+        match effect {
+            EffectTarget::Insert(id) => {
+                if let Some(Insert::Leaf(leaf)) = self.insert_mut(id) {
+                    leaf.preview_parameter(parameter, value);
+                }
+            }
+            EffectTarget::Rack { host, child } => {
+                if let Some(Insert::Rack(rack)) = self.insert_mut(host) {
+                    rack.preview_parameter(child, parameter, value);
+                } else if let EffectId {
+                    node: NodeId::Track(track),
+                    slot: None,
+                } = host
+                    && let Some(TrackSource::Instrument(source)) = tracks.get_mut(track)
+                    && let Some(rack) = source.instrument.rack_mut(None)
+                {
+                    rack.preview_parameter(child, parameter, value);
+                }
+            }
         }
     }
 
@@ -551,6 +570,7 @@ impl Effects {
         sample_rate: f64,
         mut hosted: HostedInserts,
         custom: &CustomPrograms,
+        sources: &[TrackSource],
     ) -> Result<Self, RenderError> {
         let manifest = doc.manifest();
         let mut applied_rack_parameters = Vec::new();
@@ -631,49 +651,46 @@ impl Effects {
             })
             .collect();
         let mut parameter_previews = Vec::new();
-        for (node, owner, strip) in array(manifest, "tracks")?
-            .iter()
-            .zip(&tracks)
-            .enumerate()
-            .map(|(track, (owner, strip))| (NodeId::Track(track), owner, strip))
-            .chain([(NodeId::Master, &manifest["master"], &master)])
-        {
-            for (slot, (device, insert)) in array(owner, "devices")?.iter().zip(strip).enumerate() {
-                let Some(Insert::Leaf(leaf)) = insert else {
-                    continue;
-                };
-                let kind = device["builtinKind"].as_u64().unwrap_or(0) as u32;
-                let Some(parameters) = ndms_effects::builtin_parameters(kind) else {
-                    continue;
-                };
-                for (index, info) in parameters.iter().enumerate() {
-                    if info.flags & ParameterInfo::CONFIG != 0
-                        || info.minimum >= info.maximum
-                        || !leaf.supports_parameter(index as u32)
-                    {
-                        continue;
-                    }
-                    let base = device["params"][index].as_f64().map_or_else(
-                        || {
-                            if kind == 16 && index == 10 {
-                                0.0
-                            } else {
-                                info.default
-                            }
-                        },
-                        |value| value as f32,
-                    );
-                    parameter_previews.push(ParameterPreview {
-                        effect: EffectId {
-                            node,
-                            slot: Some(slot),
-                        },
-                        parameter: index as u32,
-                        range: info.minimum..=info.maximum,
-                        base,
-                        value: None,
-                    });
+        let mut register = |effect, leaf: &Effect| {
+            parameter_previews.extend(leaf.preview_controls().map(|(parameter, range)| {
+                ParameterPreview {
+                    effect,
+                    parameter,
+                    range,
+                    value: None,
                 }
+            }));
+        };
+        let strips = tracks
+            .iter()
+            .enumerate()
+            .map(|(track, strip)| (NodeId::Track(track), strip));
+        for (node, strip) in strips.chain([(NodeId::Master, &master)]) {
+            for (slot, insert) in strip.iter().enumerate() {
+                let host = EffectId {
+                    node,
+                    slot: Some(slot),
+                };
+                match insert {
+                    Some(Insert::Leaf(leaf)) => register(EffectTarget::Insert(host), leaf),
+                    Some(Insert::Rack(rack)) => rack.visit_effects(|child, leaf| {
+                        register(EffectTarget::Rack { host, child }, leaf)
+                    }),
+                    _ => {}
+                }
+            }
+        }
+        for (track, source) in sources.iter().enumerate() {
+            if let TrackSource::Instrument(source) = source
+                && let Some(rack) = source.instrument.rack(None)
+            {
+                let host = EffectId {
+                    node: NodeId::Track(track),
+                    slot: None,
+                };
+                rack.visit_effects(|child, leaf| {
+                    register(EffectTarget::Rack { host, child }, leaf)
+                });
             }
         }
         let active_parameter_previews = Vec::with_capacity(parameter_previews.len());
@@ -1193,19 +1210,6 @@ impl Effects {
             hosted.process(frames, start, &[]);
             return false;
         }
-        let previews = self
-            .active_parameter_previews
-            .iter()
-            .map(|&index| &self.parameter_previews[index])
-            .filter(|preview| preview.effect == id);
-        let touched = |parameter| {
-            previews
-                .clone()
-                .any(|preview| preview.parameter == parameter)
-        };
-        for preview in previews.clone() {
-            effect.set_parameter(preview.parameter, preview.value.expect("active preview"));
-        }
         let mut offset = 0;
         while offset < frames.len() {
             let frame = start.saturating_add(offset as u64);
@@ -1249,9 +1253,6 @@ impl Effects {
                     }
                     _ => unreachable!("validated insert automation"),
                 };
-                if child.is_none() && touched(parameter) {
-                    continue;
-                }
                 let value = if let Some(held) = self.held_beat {
                     lane.value_at(held)
                 } else {
@@ -1283,9 +1284,7 @@ impl Effects {
                         rack.set_chain_parameter(chain, slot, write.parameter, write.value);
                     }
                     (effect, None) => {
-                        if !touched(write.parameter) {
-                            effect.set_parameter(write.parameter, write.value);
-                        }
+                        effect.set_parameter(write.parameter, write.value);
                     }
                     _ => unreachable!("validated audio CV target"),
                 }
@@ -1295,7 +1294,7 @@ impl Effects {
                 .filter_map(|route| Some((route, route.insert_child(slot)?)))
             {
                 match (route.value.get(), child, &mut *effect) {
-                    (Some(value), None, effect) if !touched(route.parameter) => {
+                    (Some(value), None, effect) => {
                         effect.set_parameter(route.parameter, value);
                     }
                     (Some(value), Some((chain, slot)), Insert::Rack(rack)) => {

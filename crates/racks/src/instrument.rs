@@ -847,6 +847,35 @@ impl InstrumentRack {
         }
     }
 
+    pub fn visit_effects(&self, mut visit: impl FnMut(HostedEffectAddress, &ndms_effects::Effect)) {
+        for (chain, branch) in self.branches.iter().enumerate() {
+            AudioChild::visit_effects(&branch.effects, None, chain, &mut visit);
+            if let Some(drum) = self.nested_drum(chain) {
+                for (pad, nested) in drum.branches.iter().enumerate() {
+                    AudioChild::visit_effects(&nested.effects, Some(chain), pad, &mut visit);
+                }
+            }
+        }
+    }
+
+    pub fn preview_parameter(
+        &mut self,
+        child: HostedEffectAddress,
+        parameter: u32,
+        value: Option<f32>,
+    ) {
+        let rack = match child.drum {
+            Some(outer) => self.nested_drum_mut(outer),
+            None => Some(self),
+        };
+        if let Some(AudioChild::Effect(effect)) = rack
+            .and_then(|rack| rack.branches.get_mut(child.chain))
+            .and_then(|branch| branch.effects.get_mut(child.slot))
+        {
+            effect.preview_parameter(parameter, value);
+        }
+    }
+
     pub fn supports_chain_parameter(&self, chain: usize, slot: usize, parameter: u32) -> bool {
         self.branches
             .get(chain)

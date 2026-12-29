@@ -302,7 +302,7 @@ impl ParameterRecording {
     pub(crate) fn effect_previews(
         &self,
         session: &ndms_session::ProjectSession,
-    ) -> Vec<(ndms_engine::EffectId, u32, f32)> {
+    ) -> Vec<ndms_engine::EffectTouch> {
         let stamp = session.stamp();
         self.latched
             .iter()
@@ -314,10 +314,10 @@ impl ParameterRecording {
                 };
                 let (track, slot) = session.audio_device_slot(device)?;
                 Some((
-                    ndms_engine::EffectId {
+                    ndms_engine::EffectTarget::Insert(ndms_engine::EffectId {
                         node: ndms_engine::NodeId::Track(track),
                         slot: Some(slot),
-                    },
+                    }),
                     u32::try_from(param).ok()?,
                     pass.samples.last()?.value as f32,
                 ))

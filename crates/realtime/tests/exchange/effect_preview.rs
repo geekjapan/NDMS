@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_engine::EffectId;
+use ndms_engine::{EffectId, EffectTarget};
 use ndms_realtime::{AudioEndpoint, Control};
 
 use super::*;
@@ -44,10 +44,10 @@ fn f1022_effect_touches_override_live_audio_and_restore_without_callback_memory_
     for (automated, normal_gain) in [(false, -6.0_f32), (true, -3.0)] {
         let (mut control, mut audio) = connect(graph(automated), FIRST);
         let (mut reference_control, mut reference_audio) = connect(graph(automated), FIRST);
-        let effect = EffectId {
+        let effect = EffectTarget::Insert(EffectId {
             node: NodeId::Track(0),
             slot: Some(0),
-        };
+        });
         let touch = |control: &mut Control, stamp| {
             control.preview_effect_parameters(stamp, &[(effect, 0, -24.0)])
         };
@@ -97,10 +97,10 @@ fn hosted_attach_preserves_active_and_pending_previews_in_the_first_block() {
     use ndms_realtime::HostedAttachOutcome;
 
     let master = MixTarget::Volume(NodeId::Master);
-    let effect = EffectId {
+    let effect = EffectTarget::Insert(EffectId {
         node: NodeId::Track(0),
         slot: Some(0),
-    };
+    });
     let set_previews = |control: &mut Control, reference: &mut Control| {
         assert!(control.preview_mix(FIRST, &[(master, 0.5)]));
         assert!(control.preview_effect_parameters(FIRST, &[(effect, 0, -24.0)]));
