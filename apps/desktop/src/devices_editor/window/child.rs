@@ -407,8 +407,11 @@ impl Page {
                         chain,
                         params,
                         &mut edits,
-                        Some((&scope[..n], 0., &[])),
-                        wheel,
+                        volt::Live {
+                            scope: &scope[..n],
+                            spectrum: None,
+                            pitch_wheel: wheel,
+                        },
                     );
                 }
                 consort::KIND => {

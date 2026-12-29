@@ -5,8 +5,10 @@
 use super::{ALGORITHMS, Drag, NAMES, OUT, algorithm_tile, routing, units};
 use crate::devices_editor::{
     Card, Chain, envelope, filter_graph,
-    parameters::{Parameter, instrument_control, numbers::Numbers, record_touch, units::Quantity},
-    volt::wheel,
+    parameters::{
+        Parameter, graph_entry, instrument_control, numbers::Numbers, record_touch, units::Quantity,
+    },
+    volt::{Live, wheel},
 };
 use crate::theme;
 use eframe::egui::{self, Rect, Sense, Stroke, Ui};
@@ -32,8 +34,7 @@ pub(in crate::devices_editor) fn show(
     chain: Chain<'_>,
     params: &[Parameter],
     commands: &mut Vec<Command>,
-    live: Option<(&[f32], f64, &[f32])>,
-    wheel: Option<wheel::Route<'_>>,
+    live: Live<'_>,
 ) {
     let Some(reg) = ndms_instruments::REGISTRATIONS
         .iter()
@@ -44,8 +45,12 @@ pub(in crate::devices_editor) fn show(
     if params.len() != reg.parameters.len() {
         return;
     }
-    let scope = live.map_or(&[][..], |(scope, _, _)| scope);
-    if !scope.is_empty() || live.is_some_and(|(_, _, pcm)| !pcm.is_empty()) {
+    let Live {
+        scope,
+        spectrum,
+        pitch_wheel: wheel,
+    } = live;
+    if !scope.is_empty() || spectrum.is_some_and(|(_, pcm)| !pcm.is_empty()) {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(32));
     }
@@ -66,7 +71,6 @@ pub(in crate::devices_editor) fn show(
             ui.spacing_mut().interact_size = egui::vec2(24., 18.);
             ui.spacing_mut().button_padding.x = 3.;
             let width = ui.available_width().min(720.);
-            let spectrum = live.map(|(_, rate, audio)| (rate, audio));
             if width >= 620. {
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
@@ -114,7 +118,13 @@ impl Panel<'_> {
         }
     }
 
-    fn field(&mut self, ui: &mut Ui, numbers: &Numbers, index: usize, value: f64) {
+    fn field(
+        &mut self,
+        ui: &mut Ui,
+        numbers: &Numbers,
+        index: usize,
+        value: f64,
+    ) -> egui::Response {
         let (name, scale) = units::definition(index, self.range);
         let (next, response, touch) = numbers.field(
             ui,
@@ -129,6 +139,91 @@ impl Panel<'_> {
         if let Some(next) = next {
             self.set(index, next);
         }
+        response
+    }
+
+    fn control(
+        &mut self,
+        ui: &mut Ui,
+        numbers: &Numbers,
+        index: usize,
+        original: f64,
+        kind: Control,
+    ) {
+        let stamp = self.chain.session.stamp();
+        let key = ui.id().with(("gesture", index));
+        let active = ui
+            .data(|data| data.get_temp::<(Stamp, f64)>(key))
+            .filter(|(owner, _)| *owner == stamp);
+        let mut value = active.map_or(original, |(_, v)| v);
+        let (name, scale) = units::definition(index, self.range);
+        let response = match kind {
+            Control::Knob => {
+                let (rect, response) =
+                    ui.allocate_exact_size(egui::Vec2::splat(24.), Sense::click_and_drag());
+                if response.dragged_by(egui::PointerButton::Primary) {
+                    let fine =
+                        ui.input(|i| i.modifiers.shift || i.modifiers.command || i.modifiers.ctrl);
+                    let delta =
+                        f64::from(response.drag_delta().y) / if fine { 1400. } else { 140. };
+                    value = (value - delta).clamp(0., 1.);
+                }
+                let color = if matches!(scale, units::Scale::Fine) {
+                    theme::SOLO
+                } else {
+                    theme::AMBER
+                };
+                draw_knob(ui, rect, scale.snap(value) as f32, color);
+                response.on_hover_cursor(egui::CursorIcon::ResizeVertical)
+            }
+            Control::Slider | Control::Mod => {
+                let slider = egui::Slider::new(&mut value, 0.0..=1.0).show_value(false);
+                if matches!(kind, Control::Mod) {
+                    ui.add(slider.vertical())
+                } else {
+                    ui.add(slider)
+                }
+            }
+        };
+        let response = response.on_hover_text(name.as_ref());
+        response.widget_info(|| {
+            egui::WidgetInfo::slider(response.enabled(), value, format!("{name} control"))
+        });
+        instrument_control(ui, &response, self.card, self.chain, index);
+        let typing = graph_entry::option_clicked(ui, &response);
+        let focused = ui.input(|i| i.focused && !i.key_pressed(egui::Key::Escape));
+        let dragging = response.dragged_by(egui::PointerButton::Primary);
+        let start = response.drag_started_by(egui::PointerButton::Primary);
+        if focused && dragging && (start || active.is_some()) {
+            ui.data_mut(|d| d.insert_temp(key, (stamp, value)));
+            value = scale.snap(value);
+            record_touch(ui, self.card, self.chain, index, Some((value, false)));
+        } else {
+            ui.data_mut(|d| d.remove::<(Stamp, f64)>(key));
+            let release =
+                response.drag_stopped_by(egui::PointerButton::Primary) && active.is_some();
+            if focused && !typing && response.double_clicked() {
+                value = f64::from(self.definitions[index].default);
+                self.set(index, value);
+            } else if focused
+                && !typing
+                && (release || (response.changed() && !dragging && !response.drag_stopped()))
+            {
+                value = scale.snap(value);
+                record_touch(ui, self.card, self.chain, index, Some((value, true)));
+                self.set(index, value);
+            } else {
+                value = original;
+            }
+        }
+        if matches!(kind, Control::Mod) {
+            ui.label(theme::secondary("Mod"));
+        }
+        ui.spacing_mut().interact_size.y = 18.;
+        let field = self.field(ui, numbers, index, value);
+        if typing {
+            field.request_focus();
+        }
     }
 
     fn fields(&mut self, ui: &mut Ui, fields: &[(usize, &str)]) {
@@ -137,16 +232,26 @@ impl Panel<'_> {
             Some(self.chain.session.stamp()),
             fields.iter().map(|(i, _)| *i).collect(),
         );
-        ui.horizontal_wrapped(|ui| {
-            for &(i, label) in fields {
-                ui.vertical(|ui| {
-                    ui.set_width(0.);
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                    ui.label(theme::secondary(label));
-                    self.field(ui, &numbers, i, self.params[i].value());
-                });
-            }
-        });
+        let columns = if fields.len() == 4 && ui.available_width() < 260. {
+            2
+        } else {
+            fields.len()
+        };
+        let w = ((ui.available_width() + 4.) / columns as f32 - 4.).clamp(40., 96.);
+        for row in fields.chunks(columns) {
+            ui.horizontal_top(|ui| {
+                for &(i, label) in row {
+                    cell(ui, w, |ui| {
+                        ui.label(theme::secondary(label));
+                        if matches!(i, 6..=33 | 35..=37 | 39..=40) {
+                            self.control(ui, &numbers, i, self.params[i].value(), Control::Knob);
+                        } else {
+                            self.field(ui, &numbers, i, self.params[i].value());
+                        }
+                    });
+                }
+            });
+        }
     }
 
     fn chips(&mut self, ui: &mut Ui, index: usize, labels: &[&str]) {
@@ -212,6 +317,20 @@ impl Panel<'_> {
 
     fn operators(&mut self, ui: &mut Ui) {
         let wide = ui.available_width() >= 314.;
+        let space = ui.available_width() - if wide { 110. } else { 6. };
+        let dial = ((space - 76.) / 3.).clamp(38., 58.);
+        let widths = [dial, dial, dial, (space - 3. * dial - 12.).max(54.)];
+        let headers = ["CRS", "Semi", "Fine", "Level"];
+        if wide {
+            ui.horizontal_top(|ui| {
+                for (label, w) in [("OP", 54.), ("Wave", 44.)]
+                    .into_iter()
+                    .chain(headers.into_iter().zip(widths))
+                {
+                    ui.add_sized([w, 12.], egui::Label::new(theme::secondary(label)));
+                }
+            });
+        }
         for (op, &target) in ALGORITHMS[self.algorithm].0.iter().enumerate() {
             if op != 0 {
                 ui.separator();
@@ -222,33 +341,50 @@ impl Panel<'_> {
             } else {
                 format!("{} → {}", NAMES[op], NAMES[target])
             };
-            let fields = [
-                (base, "CRS"),
-                (60 + op, "Semi"),
-                (base + 1, "Fine"),
-                (base + 2, "Level"),
-            ];
             ui.push_id(op, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add_sized(
-                        [54., 20.],
-                        egui::Label::new(egui::RichText::new(role).strong().color(theme::color(
-                            if target == OUT {
-                                theme::INK
+                let values = |ui: &mut Ui, panel: &mut Self| {
+                    let indices = [base, 60 + op, base + 1, base + 2];
+                    let numbers =
+                        Numbers::new(ui, Some(panel.chain.session.stamp()), indices.to_vec());
+                    for ((index, width), label) in indices.into_iter().zip(widths).zip(headers) {
+                        cell(ui, width, |ui| {
+                            if !wide {
+                                ui.label(theme::secondary(label));
+                            }
+                            let kind = if index == base + 2 {
+                                Control::Slider
                             } else {
-                                theme::MUTED
-                            },
-                        ))),
+                                Control::Knob
+                            };
+                            ui.spacing_mut().slider_width = width - 2.;
+                            ui.spacing_mut().interact_size.y = 24.;
+                            panel.control(ui, &numbers, index, panel.params[index].value(), kind);
+                        });
+                    }
+                };
+                ui.horizontal_top(|ui| {
+                    let color = if target == OUT {
+                        theme::INK
+                    } else {
+                        theme::SOLO
+                    };
+                    ui.add_sized(
+                        [54., 34.],
+                        egui::Label::new(
+                            egui::RichText::new(role)
+                                .strong()
+                                .color(theme::color(color)),
+                        ),
                     );
                     self.waves(ui, base + 3);
                     if wide {
-                        self.fields(ui, &fields);
+                        values(ui, self);
                     } else {
                         ui.label(units::WAVES[units::step(self.params[base + 3].value(), 3)]);
                     }
                 });
                 if !wide {
-                    self.fields(ui, &fields);
+                    ui.horizontal_top(|ui| values(ui, self));
                 }
             });
         }
@@ -398,8 +534,20 @@ impl Panel<'_> {
     fn global(&mut self, ui: &mut Ui) {
         ui.push_id("global", |ui| {
             ui.label(theme::strong("Global", 12.));
-            self.fields(ui, &[(38, "FM"), (1, "Feedback")]);
-            self.fields(ui, &[(35, "Tone"), (39, "Glide")]);
+            let numbers = Numbers::new(ui, Some(self.chain.session.stamp()), vec![38, 1, 35, 39]);
+            for (index, label) in [(38, "FM"), (1, "Feedback"), (35, "Tone"), (39, "Glide")] {
+                ui.horizontal(|ui| {
+                    ui.add_sized([52., 18.], egui::Label::new(theme::secondary(label)));
+                    ui.spacing_mut().slider_width = 56.;
+                    self.control(
+                        ui,
+                        &numbers,
+                        index,
+                        self.params[index].value(),
+                        Control::Slider,
+                    );
+                });
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.label(theme::secondary("Bend"));
                 for stop in [2, 5, 12] {
@@ -448,40 +596,45 @@ impl Panel<'_> {
             ui.vertical(|ui| {
                 ui.set_width(54.);
                 ui.spacing_mut().slider_width = 54.;
-                let stamp = self.chain.session.stamp();
-                let key = ui.id().with("operator-mod-wheel");
-                let preview = ui
-                    .data(|d| d.get_temp::<(Stamp, f64)>(key))
-                    .filter(|(s, _)| *s == stamp);
-                let mut value = preview.map_or(amount, |(_, v)| v);
-                let response = ui
-                    .add(
-                        egui::Slider::new(&mut value, 0.0..=1.0)
-                            .vertical()
-                            .show_value(false),
-                    )
-                    .on_hover_text("Mod wheel · FM depth");
-                instrument_control(ui, &response, self.card, self.chain, 45);
-                let focused = ui.input(|i| i.focused && !i.key_pressed(egui::Key::Escape));
-                if focused && response.dragged() && (response.drag_started() || preview.is_some()) {
-                    ui.data_mut(|data| data.insert_temp(key, (stamp, value)));
-                    record_touch(ui, self.card, self.chain, 45, Some((value, false)));
-                } else {
-                    ui.data_mut(|data| data.remove::<(Stamp, f64)>(key));
-                    let commit = if response.drag_stopped() {
-                        preview.is_some()
-                    } else {
-                        response.changed() && !response.dragged()
-                    };
-                    if focused && commit {
-                        record_touch(ui, self.card, self.chain, 45, Some((value, true)));
-                        self.set(45, value);
-                    }
-                }
-                ui.label(theme::secondary("Mod"));
-                let numbers = Numbers::new(ui, Some(stamp), vec![45]);
-                self.field(ui, &numbers, 45, value);
+                let numbers = Numbers::new(ui, Some(self.chain.session.stamp()), vec![45]);
+                self.control(ui, &numbers, 45, amount, Control::Mod);
             });
         });
     }
+}
+
+#[derive(Clone, Copy)]
+enum Control {
+    Knob,
+    Slider,
+    Mod,
+}
+
+fn cell(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 0.),
+        egui::Layout::top_down(egui::Align::Center),
+        |ui| {
+            ui.set_width(width);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            ui.spacing_mut().interact_size.x = (width - 2.).min(64.);
+            add(ui);
+        },
+    );
+}
+
+fn draw_knob(ui: &Ui, rect: Rect, value: f32, color: egui::Color32) {
+    let painter = ui.painter_at(rect);
+    let center = rect.center();
+    let dir = |t| egui::Vec2::angled(std::f32::consts::PI * (0.75 + 1.5 * t));
+    for (end, color) in [(1., theme::GRID), (value, color)] {
+        let arc = (0..=24)
+            .map(|i| center + dir(i as f32 / 24. * end) * 10.)
+            .collect();
+        painter.add(egui::Shape::line(arc, Stroke::new(2., theme::color(color))));
+    }
+    painter.line_segment(
+        [center, center + dir(value) * 7.],
+        Stroke::new(1.7, theme::color(theme::INK)),
+    );
 }

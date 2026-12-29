@@ -195,8 +195,11 @@ fn spectrum_frame(
                     chain,
                     &params,
                     &mut commands,
-                    Some((&[], 48_000.0, audio)),
-                    None,
+                    crate::devices_editor::volt::Live {
+                        scope: &[],
+                        spectrum: Some((48_000., audio)),
+                        pitch_wheel: None,
+                    },
                 );
                 assert!(commands.is_empty());
                 assert!(ui.min_rect().right() <= ui.max_rect().right() + 1.0);
@@ -911,5 +914,59 @@ fn wave_buttons_and_algorithm_tiles_show_the_actual_outlets() {
             };
             editor::text_position(&ops.shapes, &text);
         }
+    }
+}
+
+#[test]
+fn coarse_knob_level_and_modulation_have_one_commit_and_cancel_stale_drags() {
+    let mut session = project();
+    let track = session.track_id(0).unwrap();
+    let mut devices = DeviceEditor::default();
+    let ctx = editor::test_context();
+    ctx.enable_accesskit();
+    ctx.options_mut(|opts| opts.input_options.max_double_click_delay = 0.01);
+    let mut frame = |session: &ProjectSession, events| {
+        editor::frame_with_events_at_height(&ctx, &mut devices, session, track, events, 1400.)
+    };
+    let first = frame(&session, vec![]).0;
+    frame(
+        &session,
+        click(editor::text_position(&first.shapes, "Operator")),
+    );
+    for (name, index, delta) in [
+        ("A Coarse control", 2, egui::vec2(0., -30.)),
+        ("D Level control", 28, egui::vec2(-15., 0.)),
+        ("Mod Wheel control", 45, egui::vec2(0., -16.)),
+    ] {
+        let before = values(&session);
+        let panel = frame(&session, vec![]).0;
+        let pos = node_point(&panel, name, 0.5);
+        let end = pos + delta;
+        let start = vec![Event::PointerMoved(pos), button(pos, true)];
+        let drag = vec![Event::PointerMoved(end)];
+        let release = vec![button(end, false)];
+        for events in [start.clone(), drag.clone()] {
+            assert!(frame(&session, events).1.is_empty(), "{name}");
+        }
+        let edits = frame(&session, release.clone()).1;
+        assert!(
+            matches!(edits.as_slice(),[Command::SetDeviceParameter{index:i,..}] if *i==index),
+            "{name} {edits:?}"
+        );
+        session.apply_manual(session.stamp(), &edits).unwrap();
+        let updated = values(&session);
+        match index {
+            2 => assert_eq!(updated[index], 4. / 15.),
+            28 => assert!(updated[index] < 0.5),
+            _ => assert!(updated[index] > 0.5),
+        }
+        for events in [start, drag] {
+            assert!(frame(&session, events).1.is_empty(), "{name}");
+        }
+        session.undo(session.stamp()).unwrap();
+        assert!(frame(&session, release).1.is_empty(), "{name}");
+        assert_eq!(values(&session), before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(values(&session), updated);
     }
 }

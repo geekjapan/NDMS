@@ -1820,8 +1820,11 @@ impl DeviceEditor {
                             chain,
                             &params,
                             commands,
-                            live,
-                            Some(volt::wheel::Route::Track(chain.track, card.id)),
+                            volt::Live {
+                                scope: observed,
+                                spectrum: live.map(|(_, rate, audio)| (rate, audio)),
+                                pitch_wheel: Some(volt::wheel::Route::Track(chain.track, card.id)),
+                            },
                         ),
                         Some(rhythm::KIND) => {
                             let live = rhythm::Live {
