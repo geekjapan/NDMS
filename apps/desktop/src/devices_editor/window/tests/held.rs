@@ -763,6 +763,7 @@ impl Panel {
                             own: &mut self.own,
                             sampler: &mut self.sampler,
                             mosaic: &mut self.mosaic,
+                            playhead: 0.0,
                         },
                     );
                 });

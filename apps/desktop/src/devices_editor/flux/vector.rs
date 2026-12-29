@@ -130,6 +130,11 @@ pub(super) fn show(
     next
 }
 
+/// Whether the point sounds away from where it was left.
+pub(super) fn drifts(base: [f64; 2], effective: [f32; 2]) -> bool {
+    (0..2).any(|axis| (f64::from(effective[axis]) - base[axis]).abs() > 0.012)
+}
+
 fn draw(
     ui: &Ui,
     bounds: Rect,
@@ -173,12 +178,7 @@ fn draw(
         )
     };
     let base_at = at(base.map(|value| value as f32));
-    if let Some(effective) = effective.filter(|value| {
-        (f64::from(value[0]) - base[0])
-            .abs()
-            .max((f64::from(value[1]) - base[1]).abs())
-            > 0.012
-    }) {
+    if let Some(effective) = effective.filter(|&value| drifts(base, value)) {
         let ghost = at(effective);
         let d = ghost - base_at;
         let bend = base_at + d * 0.5 + egui::vec2(-d.y, d.x) * 0.36;

@@ -2252,7 +2252,7 @@ impl DeviceEditor {
                             &params,
                             commands,
                             live.map(|(values, _, _)| values),
-                            true,
+                            (true, self.playhead),
                         ),
                         Some(keys::KIND) => {
                             keys::show(ui, card, chain, &params, commands, observed)

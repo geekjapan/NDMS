@@ -355,3 +355,212 @@ fn f2014_flux_vector_types_xy_and_resets_in_one_step() {
     h.session.undo(h.session.stamp()).unwrap();
     assert_eq!(h.vector(), [0.86, 0.13]);
 }
+
+impl Harness {
+    fn set(&mut self, changes: &[(&str, f64)]) {
+        let parameters = ndms_instruments::REGISTRATIONS
+            .iter()
+            .find(|entry| entry.kind == KIND)
+            .unwrap()
+            .parameters;
+        let kind = DeviceKind::Instrument;
+        let device = self.session.device_id(self.track, kind, 0).unwrap();
+        let edits: Vec<_> = changes
+            .iter()
+            .map(|&(id, value)| Command::SetDeviceParameter {
+                device,
+                index: parameters.iter().position(|p| p.id == id).unwrap(),
+                value,
+            })
+            .collect();
+        self.apply(&edits);
+    }
+
+    fn listen_to(&mut self, source: Option<TrackId>) {
+        let kind = DeviceKind::Instrument;
+        self.apply(&[Command::SetInstrumentSidechain {
+            device: self.session.device_id(self.track, kind, 0).unwrap(),
+            source,
+            part: None,
+        }]);
+    }
+
+    fn shows(&mut self, text: &str) -> bool {
+        let shapes = self.frame(vec![]).0.shapes;
+        editor::find_text_position(&shapes, text).is_some()
+    }
+}
+
+#[test]
+fn f1208_each_macro_reads_in_its_own_words_and_units() {
+    // FluxInstrumentCard.cs:47-68.
+    let mut harness = Harness::new();
+    let corner = |x: f64, y: f64| [("vecx", x), ("vecy", y)];
+    for (id, value, text) in [
+        ("listen", 0.35, "35%"),
+        ("age", 0.05, "clean"),
+        ("age", 0.12, "vintage"),
+        ("age", 0.45, "worn"),
+        ("age", 0.78, "broken"),
+        ("motion", 0.27, "27%"),
+        ("env", 0.39, "pad"),
+        ("env", 0.5, "pad→pluck"),
+        ("env", 0.6, "pluck"),
+        ("space", 0.41, "41%"),
+        ("glide", 0.0, "off"),
+        ("glide", 1.0, "600 ms"),
+        ("tune", 0.5, "0 ct"),
+        ("tune", 0.75, "+25 ct"),
+        ("tune", 0.1, "−40 ct"),
+        ("gain", 0.83, "83%"),
+    ] {
+        harness.set(&[(id, value)]);
+        assert!(harness.shows(text), "{id} {value}: {text}");
+    }
+    // The same Filter opens each corner of the pad to another frequency.
+    for (x, y, text) in [
+        (0.0, 0.0, "241 Hz"),
+        (1.0, 0.0, "2.4 kHz"),
+        (0.0, 1.0, "190 Hz"),
+        (1.0, 1.0, "531 Hz"),
+    ] {
+        harness.set(&corner(x, y));
+        harness.set(&[("filter", 0.5)]);
+        assert!(harness.shows(text), "{x} {y}: {text}");
+    }
+    // 50 Hz to 18 kHz, less the ends (FluxInstrumentCard.cs:57).
+    let filter = cutoff(1.0, 0.0);
+    assert_eq!(filter.format(1.0), "17 kHz");
+    let typed = filter.parse("2.36 kHz").unwrap();
+    assert!((typed - 0.5).abs() < 0.001, "{typed}");
+    assert_eq!(AGE.parse("clean"), Some(0.0));
+    assert_eq!(AGE.parse("Broken"), Some(1.0));
+    assert_eq!(AGE.format(AGE.parse("vintage").unwrap()), "vintage");
+    assert_eq!(ENV.format(ENV.parse("pad→pluck").unwrap()), "pad→pluck");
+    assert_eq!(ENV.parse("30%"), Some(0.3));
+    assert_eq!(ENV.parse("soft"), None);
+}
+
+#[test]
+fn f1208_the_card_says_what_the_reaction_and_the_dashes_do() {
+    // FluxInstrumentCard.cs:199-200 and 299-333.
+    let mut harness = Harness::new();
+    let idle = "→ assign a source to turn the reaction on";
+    assert!(harness.shows(idle));
+    assert!(harness.shows("four timbres · drag the point"));
+    assert!(harness.shows("Target — what the reaction drives"));
+    let faded = |harness: &mut Harness| {
+        let shapes = harness.frame(vec![]).0.shapes;
+        let ink = |label: &str| {
+            let text = shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.opacity_factor * f32::from(text.fallback_color.a()))
+                }
+                _ => None,
+            });
+            text.unwrap_or_else(|| panic!("missing {label}"))
+        };
+        ink("Listen") < ink("Motion")
+    };
+    assert!(faded(&mut harness));
+    harness.listen_to(harness.session.track_id(1));
+    assert!(!faded(&mut harness));
+    assert!(!harness.shows(idle));
+    for (target, line) in [
+        (0.0, "→ the sidechain opens the filter"),
+        (1.0 / 3.0, "→ the sidechain bends the pitch up"),
+        (2.0 / 3.0, "→ the sidechain swells the space"),
+        (1.0, "→ the sidechain drags the vector in rhythm"),
+    ] {
+        harness.set(&[("target", target)]);
+        assert!(harness.shows(line), "{line}");
+        let pulls = harness.shows("dashed — where the reaction pulls");
+        assert_eq!(pulls, target == 1.0, "{line}");
+    }
+    harness.listen_to(None);
+    assert!(!harness.shows("dashed — where the reaction pulls"));
+    assert!(vector::drifts([0.5, 0.5], [0.5, 0.52]));
+    assert!(!vector::drifts([0.5, 0.5], [0.49, 0.51]));
+}
+
+#[test]
+fn f1208_the_reaction_target_opens_the_automation_menu() {
+    use crate::devices_editor::effect_panel::tests::click;
+    let mut harness = Harness::new();
+    let shapes = harness.frame(vec![]).0.shapes;
+    let caption = editor::text_position(&shapes, "React target");
+    let at = shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            Shape::Text(text) if text.galley.text() == TARGETS[3] => {
+                Some(text.pos + text.galley.size() / 2.0)
+            }
+            _ => None,
+        })
+        .min_by(|a, b| a.distance(caption).total_cmp(&b.distance(caption)))
+        .unwrap();
+    let secondary = egui::PointerButton::Secondary;
+    harness.frame(click(at, secondary, Modifiers::NONE));
+    assert!(harness.shows("Show automation"));
+}
+
+#[test]
+fn f1208_a_bar_of_onsets_lasts_as_long_as_the_tempo_that_plays() {
+    // FluxInstrumentCard.cs:426: four beats of the transport's present tempo.
+    let mut harness = Harness::new();
+    harness.listen_to(harness.session.track_id(1));
+    let mut manifest = harness.session.document().manifest().clone();
+    manifest["master"] = json!({"automation": [{"target": 6, "points": [
+        {"beat": 0.0, "value": 120.0}, {"beat": 8.0, "value": 120.0},
+        {"beat": 8.01, "value": 240.0}
+    ]}]});
+    let document = harness.session.document().with_manifest(manifest).unwrap();
+    harness.session = ProjectSession::new(document);
+    harness.track = harness.session.track_id(0).unwrap();
+    let count = |playhead: f64| {
+        let ctx = editor::test_context();
+        let session = &harness.session;
+        let tracks = super::super::array(&session.document().manifest()["tracks"]);
+        let kind = DeviceKind::Instrument;
+        let card = Card {
+            id: session.device_id(harness.track, kind, 0).unwrap(),
+            stage: kind,
+            slot: 0,
+            value: &tracks[0]["instrument"],
+        };
+        let chain = Chain {
+            session,
+            track: harness.track,
+            tracks,
+            node: &tracks[0],
+            len: 1,
+            language: crate::settings::Language::English,
+        };
+        let mut shapes = Vec::new();
+        // One onset each quarter of a second for three seconds, and a last look.
+        for tick in 0..=13 {
+            let onsets = tick.min(12) as f32;
+            let scope = [0.2, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0, onsets, 1.0];
+            let input = egui::RawInput {
+                time: Some((f64::from(tick) * 0.25).min(3.1)),
+                ..Default::default()
+            };
+            shapes = ctx
+                .run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let snapshot = react::Snapshot::read(&scope);
+                        react::show(ui, card, chain, snapshot, playhead);
+                    });
+                })
+                .shapes;
+        }
+        (0..=12)
+            .find(|count| {
+                let text = format!("Envelope · Transients · Tilt · {count}/bar");
+                editor::find_text_position(&shapes, &text).is_some()
+            })
+            .unwrap()
+    };
+    // Two seconds at 120 bpm, one at 240.
+    assert_eq!([count(0.0), count(20.0)], [8, 4]);
+}

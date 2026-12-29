@@ -49,6 +49,11 @@ pub(super) enum Unit {
     Gain,
     /// Seconds, or none at the bottom of the range.
     Lag(f64, f64),
+    /// Hertz along the first range that stay inside the second.
+    Kept([f64; 2], [f64; 2]),
+    /// A continuous value whose regions have names. Each reads up to its limit, and an
+    /// empty name reads as a percentage.
+    Regions(&'static [(f64, &'static str)]),
 }
 
 pub(super) const PERCENT: Unit = Unit::Range(0., 100., "%", 0);
@@ -78,13 +83,8 @@ impl Unit {
             }
             Self::Steps(lo, hi, unit) => Self::Range(lo, hi, unit, 0).format(raw),
             Self::Synced(division, ..) => division.into(),
-            Self::Hertz(lo, hi) => match ratio(lo, hi) {
-                hz if hz < 0.995 => format!("{hz:.2} Hz"),
-                hz if hz < 9.995 => format!("{hz:.1} Hz"),
-                hz if hz < 999.5 => format!("{hz:.0} Hz"),
-                hz if hz < 9_950. => format!("{:.1} kHz", hz / 1000.),
-                hz => format!("{:.0} kHz", hz / 1000.),
-            },
+            Self::Hertz(lo, hi) => hertz(ratio(lo, hi)),
+            Self::Kept([lo, hi], [least, most]) => hertz(ratio(lo, hi).clamp(least, most)),
             Self::Seconds(lo, hi) => match ratio(lo, hi) {
                 seconds if seconds < 0.9995 => format!("{:.0} ms", seconds * 1000.),
                 seconds => format!("{seconds:.2} s"),
@@ -115,6 +115,15 @@ impl Unit {
             Self::Frame(frames) => {
                 format!("{:.0}/{frames}", 1. + (raw * (frames - 1) as f64).round())
             }
+            // Stored values are f32, so a value on a limit has to meet it as one.
+            Self::Regions(regions) => {
+                let region = |&&(limit, _): &&(f64, _)| (raw as f32) < limit as f32;
+                match regions.iter().find(region) {
+                    Some((_, "")) => PERCENT.format(raw),
+                    Some((_, name)) => (*name).into(),
+                    None => regions.last().map_or("", |(_, name)| name).into(),
+                }
+            }
         }
     }
 
@@ -131,7 +140,9 @@ impl Unit {
                 };
                 (number(text, unit)? - lo) / (hi - lo)
             }
-            Self::Hertz(lo, hi) | Self::Synced(_, lo, hi) => ratio(number(text, "hz")?, lo, hi),
+            Self::Hertz(lo, hi) | Self::Synced(_, lo, hi) | Self::Kept([lo, hi], _) => {
+                ratio(number(text, "hz")?, lo, hi)
+            }
             Self::Glide(..) | Self::Amount if text.eq_ignore_ascii_case("off") => 0.,
             Self::Lag(..) if number(text, "ms")? <= 0. => 0.,
             Self::Gain if matches!(text.trim_end_matches("dB").trim(), "−∞" | "-∞" | "-inf") => {
@@ -151,6 +162,21 @@ impl Unit {
                 if first < 0.5 { 1. - first } else { second }
             }
             Self::Either(most, unit) => number(text.trim_start_matches('±'), unit)? / most,
+            Self::Regions(regions) => {
+                let mut start = 0.;
+                for &(limit, name) in regions {
+                    if !name.is_empty() && name.eq_ignore_ascii_case(text) {
+                        // The ends of the range are exact, a region between them its middle.
+                        return Some(match (start == 0., limit >= 1.) {
+                            (true, _) => 0.,
+                            (_, true) => 1.,
+                            _ => (start + limit) / 2.,
+                        });
+                    }
+                    start = limit;
+                }
+                number(text, "%")? / 100.
+            }
             Self::Frame(0 | 1) => return None,
             Self::Frame(frames) => {
                 let frame = text.split_once('/').map_or(text, |(frame, _)| frame);
@@ -170,9 +196,20 @@ impl Unit {
     fn width(self) -> f32 {
         match self {
             Self::Mix => 72.,
-            Self::Hertz(..) => 58.,
+            Self::Hertz(..) | Self::Kept(..) => 58.,
+            Self::Regions(..) => 76.,
             _ => 52.,
         }
+    }
+}
+
+fn hertz(hz: f64) -> String {
+    match hz {
+        hz if hz < 0.995 => format!("{hz:.2} Hz"),
+        hz if hz < 9.995 => format!("{hz:.1} Hz"),
+        hz if hz < 999.5 => format!("{hz:.0} Hz"),
+        hz if hz < 9_950. => format!("{:.1} kHz", hz / 1000.),
+        hz => format!("{:.0} kHz", hz / 1000.),
     }
 }
 

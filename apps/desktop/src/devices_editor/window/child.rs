@@ -277,6 +277,7 @@ pub(super) struct Editors<'a> {
     pub(super) own: &'a mut OwnEditors,
     pub(super) sampler: &'a mut sampler::Editor,
     pub(super) mosaic: &'a mut mosaic::Editor,
+    pub(super) playhead: f64,
 }
 
 pub(super) struct Page {
@@ -632,7 +633,7 @@ impl Page {
                         params,
                         &mut edits,
                         rack.map(|_| scope),
-                        false,
+                        (false, editors.playhead),
                     ),
                     twin::KIND => {
                         envelope::show(ui, card, chain, params, &mut edits, scope);

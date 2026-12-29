@@ -702,6 +702,7 @@ impl DeviceEditor {
                                         own,
                                         sampler: &mut self.sampler,
                                         mosaic: &mut self.mosaic,
+                                        playhead: self.playhead,
                                     },
                                 );
                             }
