@@ -13,6 +13,7 @@ use crate::{devices_editor::ModularCardSize, settings::Language, theme};
 pub(crate) mod activity;
 mod cables;
 mod cv;
+mod keys;
 mod layout;
 mod midi;
 mod model;
@@ -540,7 +541,14 @@ impl Editor {
                             input,
                         );
                     } else if matches!(wire.to.1, Jack::CvA | Jack::CvB) {
-                        cv::inspect_input(ui, session, graph, wire.to, language, input);
+                        cv::inspect_input(
+                            ui,
+                            session,
+                            graph,
+                            (wire.to, scope.is_none()),
+                            language,
+                            input,
+                        );
                     } else if let Some(track) = graph.midi_target(session, wire) {
                         midi::inspect(ui, session, strips, track, language, input);
                     } else {
@@ -989,7 +997,12 @@ impl Editor {
                                         }
                                         if jack != Jack::Cv {
                                             cv::inspect_input(
-                                                ui, session, graph, port, language, input,
+                                                ui,
+                                                session,
+                                                graph,
+                                                (port, scope.is_none()),
+                                                language,
+                                                input,
                                             );
                                         }
                                         for wire in

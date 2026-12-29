@@ -1850,21 +1850,14 @@ impl DeviceEditor {
         }
         if card.stage == DeviceKind::Instrument && kind(card) == Some(11) {
             let label = ui.label(theme::secondary("React source"));
-            if let Some(change) = sidechain::picker(
+            commands.extend(sidechain::instrument(
                 ui,
                 chain.session,
                 chain.track,
-                sidechain::Route::track(card.value),
+                card.id,
+                card.value,
                 (label.id, "No source"),
-                true,
-                false,
-            ) {
-                commands.push(Command::SetInstrumentSidechain {
-                    device: card.id,
-                    source: change.source,
-                    part: change.part,
-                });
-            }
+            ));
         }
 
         let instrument = self

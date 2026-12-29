@@ -49,6 +49,47 @@ pub(crate) fn dense(ui: &mut Ui) {
         .insert(egui::TextStyle::Button, readable(11.0));
 }
 
+/// A button that shows the current choice and opens the others.
+///
+/// egui remembers one open popup per window, so a combo box closes the popup that holds it.
+/// In a popup the choices open as a submenu instead.
+pub(crate) fn choices(
+    ui: &mut Ui,
+    salt: impl std::hash::Hash,
+    current: &str,
+    width: f32,
+    content: impl FnOnce(&mut Ui),
+) -> egui::Response {
+    const HEIGHT: f32 = 220.0;
+    if egui::containers::menu::is_in_menu(ui) {
+        let button = Button::new(current)
+            .truncate()
+            .min_size(egui::vec2(width, 0.0));
+        let config = egui::containers::menu::MenuConfig::new()
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClick);
+        return ui
+            .push_id(salt, |ui| {
+                ui.set_max_width(width);
+                egui::containers::menu::SubMenuButton::from_button(button)
+                    .config(config)
+                    .ui(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(HEIGHT)
+                            .show(ui, content);
+                    })
+                    .0
+            })
+            .inner;
+    }
+    egui::ComboBox::from_id_salt(salt)
+        .selected_text(current)
+        .width(width)
+        .truncate()
+        .height(HEIGHT)
+        .show_ui(ui, content)
+        .response
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Clipboard {
     Copy,

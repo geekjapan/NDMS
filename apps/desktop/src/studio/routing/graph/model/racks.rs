@@ -334,6 +334,13 @@ impl Row {
                 .map_or_else(|| format!("Device {}", child.kind), device_name)
         };
         let id = self.node(graph, part, name, signal, from);
+        if stage == DeviceKind::Audio {
+            graph.rack_effects.insert(id, child.kind);
+            if child.plugin_id.is_empty() && DeviceKind::builtin_sidechain(child.kind) {
+                let node = graph.nodes.last_mut().expect("the child just added");
+                node.inputs.push(Jack::Sidechain);
+            }
+        }
         if child.bypassed {
             graph.rack_details.insert(id, "Bypass".into());
         }
@@ -460,7 +467,8 @@ pub(super) fn detectors(
             if !inputs.contains(&Jack::Sidechain) {
                 inputs.push(Jack::Sidechain);
             }
-            graph.link((from, Jack::Sidechain), (to, Jack::Sidechain), false);
+            let editable = matches!(child, RackPart::Audio(..));
+            graph.link((from, Jack::Sidechain), (to, Jack::Sidechain), editable);
         }
     }
 }

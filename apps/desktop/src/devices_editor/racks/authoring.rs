@@ -11,7 +11,7 @@ use crate::browser::device_drop::{self, RackPlacement, RackTarget};
 use crate::settings::plugin_visibility::{Format, Visibility};
 use crate::{mixer, theme};
 
-use super::super::{Card, array, available_devices, device_name, sidechain};
+use super::super::{Card, available_devices, device_name, sidechain};
 use super::ChainDetails;
 
 mod custom;
@@ -322,34 +322,16 @@ impl<'a> RackEditor<'a> {
     }
 
     pub(super) fn sidechain(&mut self, ui: &mut Ui, chain: usize, slot: usize, kind: i32) {
-        let Some(index) = self.session.track_index(self.track) else {
-            return;
+        let at = sidechain::Nested {
+            host: self.host_index(),
+            chain,
+            slot,
+            kind,
         };
-        let bus = &self.session.document().manifest()["tracks"][index];
-        let host = self.host_index();
-        let row = array(&bus["nestedSidechains"]).iter().find(|row| {
-            row["host"].as_i64().unwrap_or(0) == i64::from(host)
-                && row["chain"].as_u64().unwrap_or(0) == chain as u64
-                && row["slot"].as_u64().unwrap_or(0) == slot as u64
-        });
-        let route = sidechain::Route::rack(row, kind);
         let label = ui.label(theme::secondary("Sidechain source"));
-        if let Some(change) = sidechain::picker(
-            ui,
-            self.session,
-            self.track,
-            route,
-            (label.id, "Internal"),
-            true,
-            true,
-        ) {
-            self.apply(RackEdit::SetSidechain {
-                chain,
-                slot,
-                source: change.source,
-                part: change.part,
-                tap_pre: change.pre,
-            });
+        let caption = (label.id, "Internal");
+        if let Some(edit) = sidechain::nested(ui, self.session, self.track, at, caption) {
+            self.apply(edit);
         }
     }
 

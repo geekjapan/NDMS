@@ -8,13 +8,14 @@ use eframe::egui::Color32;
 use ndms_session::{Command, CvDevice, DeviceId, DeviceKind, ProjectSession, TrackId, TrackOutput};
 
 use super::super::{Strip, index, label, send_gain, track_for_index};
+use super::keys;
 use crate::devices_editor::{device_name, registered_slug};
 use crate::song::array;
 use crate::theme;
 
 mod cv;
 mod device;
-mod racks;
+pub(super) mod racks;
 pub(super) use cv::CvLink;
 pub(super) use racks::{RackHost, RackPart};
 
@@ -140,6 +141,8 @@ pub(super) struct Graph {
     pub(super) nodes: Vec<Node>,
     pub(super) wires: Vec<Wire>,
     pub(super) rack_details: BTreeMap<NodeId, String>,
+    /// The device kinds of the audio effects inside racks.
+    pub(super) rack_effects: BTreeMap<NodeId, i32>,
     midi_outputs: BTreeMap<TrackId, NodeId>,
     pub(super) devices: BTreeMap<DeviceId, device::Controls>,
     pub(super) cv_devices: BTreeMap<NodeId, CvDevice>,
@@ -232,6 +235,15 @@ impl Graph {
                         ),
                     );
                     let next = NodeId::Device(id);
+                    let listens = keys::instrument_listens(&strip.data["instrument"]);
+                    if listens {
+                        sidechains.push((
+                            next,
+                            strip.data["instrument"]["sidechainSource"]
+                                .as_i64()
+                                .and_then(|i| track_for_index(session, i)),
+                        ));
+                    }
                     graph.nodes.push(Node {
                         id: next,
                         key: track(0),
@@ -242,7 +254,11 @@ impl Graph {
                         column,
                         owner: Some(strip.id),
                         scope: None,
-                        inputs: vec![Midi],
+                        inputs: if listens {
+                            vec![Midi, Sidechain]
+                        } else {
+                            vec![Midi]
+                        },
                         outputs: vec![Audio],
                     });
                     graph.link((midi, Midi), (next, Midi), false);
@@ -531,7 +547,7 @@ impl Graph {
         let target = self.nodes.iter().find(|node| node.id == to.0)?;
         let track = source.owner?;
         if !source.outputs.contains(&from.1)
-            || !self.can_patch(source, from.1)
+            || connect && !self.can_patch(source, from.1)
             || !target.inputs.contains(&to.1)
             || source.owner == target.owner
         {
@@ -569,11 +585,8 @@ impl Graph {
                     value: if connect { 1.0 } else { 0.0 },
                 })
             }
-            (Jack::Sidechain, Jack::Sidechain, NodeId::Device(device)) => {
-                Some(Command::SetDeviceSidechain {
-                    device,
-                    source: connect.then_some(track),
-                })
+            (Jack::Sidechain, Jack::Sidechain, _) => {
+                Some(keys::Key::find(self, session, target)?.connect(connect.then_some(track)))
             }
             (Jack::Midi, Jack::Midi, NodeId::Device(_)) => {
                 let target = target.owner?;
@@ -632,7 +645,7 @@ fn effect_title(device: &serde_json::Value) -> String {
         .to_owned()
 }
 
-fn returns<'a>(strips: &'a [Strip<'_>]) -> impl Iterator<Item = (TrackId, u8)> + 'a {
+pub(super) fn returns<'a>(strips: &'a [Strip<'_>]) -> impl Iterator<Item = (TrackId, u8)> + 'a {
     strips.iter().filter_map(|strip| {
         let bus = index(&strip.data["returnIndex"])?;
         (strip.data["type"].as_u64() == Some(2) && bus < 4).then_some((strip.id, bus as u8))

@@ -226,10 +226,11 @@ impl Editor {
         ui: &mut Ui,
         language: Language,
         link: CvLink,
+        reconnect: bool,
         input: &mut StudioInput,
     ) {
         let route = route(link);
-        let [mode, add, multiply, replace, reconnect, remove] = match language {
+        let [mode, add, multiply, replace, move_route, remove] = match language {
             Language::English => [
                 "CV mode",
                 "Add",
@@ -248,27 +249,26 @@ impl Editor {
             ],
         };
         let modes = [add, multiply, replace];
-        egui::ComboBox::from_id_salt("cv-mode")
-            .selected_text(modes[link.mode as usize])
-            .show_ui(ui, |ui| {
-                ui.label(mode);
-                for (index, mode) in modes.into_iter().enumerate() {
-                    if ui
-                        .selectable_label(index == link.mode as usize, mode)
-                        .clicked()
-                    {
-                        push(
-                            input,
-                            CvEdit::SetMode {
-                                route,
-                                mode: index as u8,
-                            },
-                        );
-                    }
+        let caption = ui.label(mode);
+        crate::theme::menu::choices(ui, "cv-mode", modes[link.mode as usize], 160.0, |ui| {
+            for (index, mode) in modes.into_iter().enumerate() {
+                if ui
+                    .selectable_label(index == link.mode as usize, mode)
+                    .clicked()
+                {
+                    push(
+                        input,
+                        CvEdit::SetMode {
+                            route,
+                            mode: index as u8,
+                        },
+                    );
                 }
-            });
+            }
+        })
+        .labelled_by(caption.id);
         ui.horizontal_wrapped(|ui| {
-            if ui.button(reconnect).clicked() {
+            if reconnect && ui.button(move_route).clicked() {
                 self.patch = Some(Patch::Reconnect(route));
                 ui.close();
             }
@@ -284,7 +284,7 @@ impl Editor {
         &mut self,
         ui: &mut Ui,
         (graph, strips, wire): (&'a Graph, &[Strip<'_>], &Wire),
-        editable: bool,
+        reconnect: bool,
         language: Language,
         input: &mut StudioInput,
     ) -> Option<&'a Node> {
@@ -312,9 +312,7 @@ impl Editor {
                     ui.close();
                 }
             }
-            if editable {
-                self.inspect_route(ui, language, link, input);
-            }
+            self.inspect_route(ui, language, link, reconnect, input);
             if let Some(depth) = crate::mixer::number(
                 ui,
                 link.depth,
@@ -543,19 +541,51 @@ pub(super) fn inspect_input(
     ui: &mut Ui,
     session: &ProjectSession,
     graph: &Graph,
-    to: Port,
+    (to, reconnect): (Port, bool),
     language: Language,
     input: &mut StudioInput,
 ) {
     let Some((owner, target, port)) = input_port(to) else {
         return;
     };
-    if !matches!(session.cv_input(owner, target, port), Some(Some(_))) {
+    let Some(expected @ Some(_)) = session.cv_input(owner, target, port) else {
         return;
-    }
-    if let Some(wire) = graph.wires.iter().find(|wire| wire.to == to)
-        && let Some(node) = graph.nodes.iter().find(|node| node.id == wire.from.0)
-    {
+    };
+    let source = graph
+        .wires
+        .iter()
+        .find(|wire| wire.to == to)
+        .and_then(|wire| graph.nodes.iter().find(|node| node.id == wire.from.0));
+    if reconnect {
+        // Nota offers every other modulator of the track (ModularView.GlobalCv.cs 176-191).
+        let caption = ui.label(language.text("CV source"));
+        let current = source.map_or("", |node| node.title.as_str());
+        crate::theme::menu::choices(ui, ("cv-source", to), current, 185.0, |ui| {
+            for node in &graph.nodes {
+                let NodeId::Modulator(track, id) = node.id else {
+                    continue;
+                };
+                if self::owner(track) != owner || id == target {
+                    continue;
+                }
+                let current = source.is_some_and(|source| source.id == node.id);
+                if ui.selectable_label(current, &node.title).clicked() && !current {
+                    push(
+                        input,
+                        CvEdit::SetInput {
+                            owner,
+                            target,
+                            port,
+                            expected,
+                            source: Some(id),
+                        },
+                    );
+                    ui.close();
+                }
+            }
+        })
+        .labelled_by(caption.id);
+    } else if let Some(node) = source {
         ui.label(node.title.as_str());
     }
     let remove = match language {

@@ -1396,6 +1396,13 @@ impl Language {
                 "テーマの投稿データを作成できませんでした。"
             }
             "Disconnect" => "切断",
+            "The device order fixes this connection." => "この接続はデバイスの並び順で決まります。",
+            "Destination" => "送り先",
+            "Send level %" => "センドの音量 %",
+            "Automated" => "オートメーション中",
+            "The track already sends to this return." => "このリターンにはすでに送っています。",
+            "Sidechain source" => "サイドチェーンの送信元",
+            "CV source" => "CV の送信元",
             "Copy code" => "コードをコピー",
             "Open GitHub" => "GitHub を開く",
             "Restore saved connection" => "保存した接続を復元",
