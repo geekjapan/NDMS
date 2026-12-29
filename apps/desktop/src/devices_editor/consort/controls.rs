@@ -15,16 +15,38 @@ pub(super) struct Controls<'a, 'b> {
 
 impl Controls<'_, '_> {
     pub(super) fn field(&mut self, ui: &mut Ui, p: &Parameter, label: &str) {
+        if label.is_empty() {
+            self.value(ui, p, None);
+            return;
+        }
+        let caption = egui::WidgetText::from(theme::secondary(label)).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Body,
+        );
+        let width = caption.size().x + 83.;
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, ui.spacing().interact_size.y),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 3.;
+                let label = ui.label(caption);
+                self.value(ui, p, Some(label.id));
+            },
+        );
+    }
+
+    fn value(&mut self, ui: &mut Ui, p: &Parameter, caption: Option<egui::Id>) {
         let Some((name, quantity, default)) = p.physical() else {
             return;
         };
         let stamp = self.chain.session.stamp();
         let scope = Scope::new(ui, self.card.id, stamp);
-        let caption = (!label.is_empty()).then(|| ui.label(theme::secondary(label)));
         let (edit, mut response, touch) =
             scope.field(ui, p.index, name, quantity, p.value(), default);
         if let Some(caption) = caption {
-            response = response.labelled_by(caption.id);
+            response = response.labelled_by(caption);
         }
         record_touch(ui, self.card, self.chain, p.index, touch);
         instrument_control(ui, &response, self.card, self.chain, p.index);

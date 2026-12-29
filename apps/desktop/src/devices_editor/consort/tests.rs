@@ -302,6 +302,96 @@ fn f1257_contours_keep_separate_shape_times_levels_and_live_handles() {
     );
 }
 
+#[test]
+fn f1257_lfo_sync_keeps_the_rate_and_routes_signed_pitch() {
+    let mut h = Harness::new(248.);
+    h.seed(&[("lforate", 0.), ("lfopwm", 0.19)]);
+    assert!(h.press("LFO · Delay").is_empty());
+    for (name, normalized) in [
+        ("Ramp up", 0.2),
+        ("Ramp down", 0.4),
+        ("Square", 0.6),
+        ("S&H", 0.8),
+        ("Smooth random", 1.),
+        ("Sine", 0.),
+    ] {
+        h.edit(name, "lfowave", normalized);
+    }
+    h.edit("Sync", "lfosync", 1.);
+    h.type_edit("8 bar", "1/8T", "lforate", 10. / 13.);
+    h.edit("2 + 4", "lfodest", 1.);
+    h.type_edit("0 c", "-300 c", "lfopitch", 0.25);
+    h.type_edit("19%", "45%", "lfopwm", 0.45);
+    h.edit("Sync", "lfosync", 0.);
+    let (frame, _) = h.frame(vec![]);
+    let hz = 0.05 * 600f64.powf(10. / 13.);
+    h.type_edit(&format!("{hz:.2} Hz"), "30 Hz", "lforate", 1.);
+    position(&frame, "−300 c");
+    assert!(h.type_value("30 Hz", "1/8T").is_empty());
+}
+
+#[test]
+fn f1257_delay_reads_both_taps_and_switches_from_ping_to_stereo() {
+    let mut h = Harness::new(780.);
+    h.seed(&[("dlytime", 0.), ("dlyspacing", 0.5), ("dlymix", 0.12)]);
+    assert!(h.press("LFO · Delay").is_empty());
+    let (frame, _) = h.frame(vec![]);
+    position(&frame, "Analog delay · BBD");
+    position(&frame, "L 20 · R 20 ms");
+    let taps = |out: &egui::FullOutput| {
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r)
+                    if r.rect.width() == 3.
+                        && (r.fill == theme::color(theme::SOLO)
+                            || r.fill == theme::color(theme::MUTED)) =>
+                {
+                    Some(r.rect.center().x)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let ping = taps(&frame);
+    assert!(
+        ping.len() >= 3 && ping[1] > ping[0] && ping[2] > ping[1],
+        "{ping:?}"
+    );
+    h.edit("Stereo", "dlyping", 0.);
+    let stereo = taps(&h.frame(vec![]).0);
+    assert!(
+        stereo.len() >= 4 && stereo[0] == stereo[1] && stereo[2] == stereo[3],
+        "{stereo:?}"
+    );
+    h.edit("Digital", "dlydigital", 1.);
+    h.type_edit("0 ms", "-500 ms", "dlyspacing", 0.);
+    position(&h.frame(vec![]).0, "L 20 · R 5 ms");
+    h.type_edit("20 ms", "1.5 s", "dlytime", 1.);
+    h.type_edit("−500 ms", "+500 ms", "dlyspacing", 1.);
+    h.type_edit("35%", "55%", "dlyfb", 0.55);
+    h.type_edit("12%", "37%", "dlymix", 0.37);
+    let (frame, _) = h.frame(vec![]);
+    position(&frame, "L 1500 · R 2000 ms");
+    position(&frame, "fb 55% · digital");
+}
+
+#[test]
+fn f1257_all_pages_fit_a_narrow_editor() {
+    let mut h = Harness::new(248.);
+    for label in [
+        "Filters",
+        "Env",
+        "LFO · Delay",
+        "Voice / Output",
+        "Osc · Mix",
+        "Sequencer",
+    ] {
+        assert!(h.press(label).is_empty());
+        assert!(h.frame(vec![]).1.is_empty());
+    }
+}
+
 struct Harness {
     session: ProjectSession,
     editor: DeviceEditor,

@@ -9,6 +9,7 @@ use super::{Card, Chain, parameters::Parameter};
 use crate::theme;
 
 mod controls;
+mod lfo_delay;
 use controls::Controls;
 mod sequence;
 #[cfg(test)]
@@ -428,6 +429,7 @@ enum Panel {
     Oscillators,
     Filters,
     Envelopes,
+    LfoDelay,
     Sequencer,
 }
 
@@ -528,6 +530,7 @@ pub(super) fn show(
             ui.selectable_value(&mut state.panel, Panel::Oscillators, "Osc · Mix");
             ui.selectable_value(&mut state.panel, Panel::Filters, "Filters");
             ui.selectable_value(&mut state.panel, Panel::Envelopes, "Env");
+            ui.selectable_value(&mut state.panel, Panel::LfoDelay, "LFO · Delay");
             ui.selectable_value(&mut state.panel, Panel::Sequencer, "Sequencer");
             ui.toggle_value(&mut state.voicing, "Voice / Output");
         });
@@ -547,6 +550,7 @@ pub(super) fn show(
             Panel::Oscillators => controls.oscillators(ui, params, &patch),
             Panel::Filters => controls.filters(ui, params, &patch, spectrum),
             Panel::Envelopes => controls.envelopes(ui, params, scope),
+            Panel::LfoDelay => lfo_delay::show(ui, &mut controls, params, &patch),
             Panel::Sequencer => sequence::show(ui, &mut controls, params, &mut state, scope),
         }
         let previous = state.view;
