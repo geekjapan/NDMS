@@ -10,6 +10,9 @@ use super::{SelectedClip, audio_view::primary_release, tools::Tool, *};
 mod commands;
 mod controls;
 mod edits;
+mod trim;
+
+pub(super) use trim::Window;
 
 pub(crate) use commands::{EnvelopeCommand, EnvelopeContext, EnvelopeTarget};
 use controls::{Action, Controls, Handle};
@@ -51,6 +54,7 @@ pub(super) struct AudioTools {
     line: Line,
     held: Option<Gesture>,
     scrub: Option<(Stamp, f64)>,
+    trim: Option<(Stamp, trim::Edge)>,
     revision: u64,
     preview: Option<((ClipId, Stamp), Command)>,
 }
@@ -88,6 +92,7 @@ enum Grab {
 impl AudioTools {
     pub(super) fn cancel(&mut self) {
         self.scrub = None;
+        self.trim = None;
         if let Some(held) = self.held.take() {
             (self.selected, self.controls.range) = held.before;
         }

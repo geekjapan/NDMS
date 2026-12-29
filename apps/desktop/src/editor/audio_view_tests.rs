@@ -1384,6 +1384,105 @@ fn wave_rect(output: &FullOutput) -> Rect {
 }
 
 #[test]
+fn waveform_brackets_win_over_markers_and_playhead_and_trim_only_on_release() {
+    let temp = tempfile::tempdir().unwrap();
+    let bundle = temp.path().join("source.nota");
+    std::fs::create_dir_all(bundle.join("samples")).unwrap();
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.25, -0.25]; 96_000],
+    }
+    .write_wav(&bundle.join(SAMPLE))
+    .unwrap();
+    for warped in [false, true] {
+        let mut manifest = ProjectDocument::new().manifest().clone();
+        let mut clip =
+            json!({"sample": SAMPLE, "startBeat":4, "reversed":true, "extra":{"keep":true}});
+        if warped {
+            clip["lengthFrames"] = json!(96_000);
+            clip["warpEnabled"] = json!(1);
+            clip["warpBeats"] = json!(4);
+            clip["warpPlayStart"] = json!(1.0);
+            clip["warpPlayEnd"] = json!(3.0);
+            clip["warpMarkers"] = json!([{"src":0.0,"beat":0.0},{"src":72000.0,"beat":3.0},{"src":96000.0,"beat":4.0}]);
+        } else {
+            clip["sourceOffsetFrames"] = json!(24000.5);
+            clip["lengthFrames"] = json!(48000);
+        }
+        manifest["tracks"] = json!([{"type":0, "audioClips":[clip]}]);
+        std::fs::write(bundle.join("project.json"), manifest.to_string()).unwrap();
+        let mut session = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+        let before = session.document().manifest().clone();
+        let mut view = EnvelopeView::new();
+        let rect = wave_rect(&view.draw(&session, 0, 4.0, vec![]).0);
+        let at = |share| rect.left_center().lerp(rect.right_center(), share);
+        let start = at(0.25);
+        let end = at(0.5);
+        for cancel in [true, false] {
+            let mut draw = |events| {
+                let (output, edits) = view.draw(&session, 0, 4.0, events);
+                assert_eq!(view.editor.take_seek(), None);
+                (output, edits)
+            };
+            assert!(
+                draw(vec![Event::PointerMoved(start), button(start, true)])
+                    .1
+                    .is_empty()
+            );
+            let (preview, edits) = draw(vec![Event::PointerMoved(end)]);
+            assert!(edits.is_empty());
+            assert!(preview.shapes.iter().any(|shape| matches!(&shape.shape,
+                Shape::LineSegment{points:[a,b],stroke} if a.x==b.x && (a.x-end.x).abs()<0.5 && stroke.color==INK)));
+            if cancel {
+                assert!(
+                    draw(vec![envelope_key(Key::Escape, Modifiers::NONE)])
+                        .1
+                        .is_empty()
+                );
+                assert!(draw(vec![button(end, false)]).1.is_empty());
+                assert!(!session.can_undo());
+                continue;
+            }
+            let (_, edits) = draw(vec![button(end, false)]);
+            assert_eq!(edits.len(), 1);
+            session.apply(session.stamp(), &edits).unwrap();
+            let after = session.document().manifest().clone();
+            let clip = &after["tracks"][0]["audioClips"][0];
+            assert_eq!(clip["extra"]["keep"], true);
+            if warped {
+                assert_eq!(clip["warpPlayStart"], 1.0);
+                assert_eq!(clip["warpPlayEnd"], 2.0);
+                assert_eq!(
+                    clip["warpMarkers"],
+                    before["tracks"][0]["audioClips"][0]["warpMarkers"]
+                );
+            } else {
+                assert_eq!(clip["sourceOffsetFrames"], 24000.5);
+                assert_eq!(clip["lengthFrames"], 24000);
+            }
+            session.undo(session.stamp()).unwrap();
+            assert_eq!(session.document().manifest(), &before);
+            session.redo(session.stamp()).unwrap();
+            assert_eq!(session.document().manifest(), &after);
+            let saved = temp.path().join(format!("trim-{warped}.nota"));
+            ndms_storage::save_as(session.document(), &saved).unwrap();
+            let reopened = ProjectDocument::open(&saved).unwrap();
+            let actual = &reopened.manifest()["tracks"][0]["audioClips"][0];
+            for key in [
+                "warpMarkers",
+                "warpPlayStart",
+                "warpPlayEnd",
+                "sourceOffsetFrames",
+                "lengthFrames",
+                "extra",
+            ] {
+                assert_eq!(actual[key], clip[key]);
+            }
+        }
+    }
+}
+
+#[test]
 fn waveform_ruler_and_playhead_seek_in_played_time_without_editing() {
     for warped in [false, true] {
         let mut clip =

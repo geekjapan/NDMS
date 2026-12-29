@@ -2977,12 +2977,48 @@ impl Editor {
         });
         let tool = self.audio_tools.tool(ui, &response);
         let envelope = self.audio_tools.envelope();
-        let duration = length as f64 / (f64::from(wave.sample_rate) * ratio);
-        let shown_length = tempo.beat_at_seconds(begin + duration) - target.clip.start;
+        let brackets = !envelope
+            && !adsr_handles
+            && audio_trim_supported(target.data)
+            && offset >= 0.0
+            && offset + length as f64 <= wave.frames as f64;
+        let mut window = audio_tools::Window {
+            start: offset,
+            end: offset + length as f64,
+            total: wave.frames as f64,
+            reversed: *reverse,
+        };
+        let trimming = self
+            .audio_tools
+            .trim(&response, target, &mut window, None, brackets);
+        let played = window.end - window.start;
+        if trimming
+            && audio_view::primary_release(&response).is_some()
+            && (window.start != offset || played.round() as u64 != length)
+        {
+            out.push(Command::SetAudioClipTrim {
+                clip,
+                source_offset_frames: window.start,
+                length_frames: played.round() as u64,
+            });
+            self.anchor = 0.0;
+        }
+        let rate = f64::from(wave.sample_rate) * ratio;
+        let shown_length = tempo.beat_at_seconds(begin + played / rate) - target.clip.start;
+        let view_start = if brackets { 0.0 } else { window.played_start() };
+        let span = if brackets { window.total } else { played };
+        let played_at = |x: f32| {
+            f64::from((x - rect.left()) / rect.width()) * span + view_start - window.played_start()
+        };
+        let x_at = |frames| {
+            rect.left()
+                + rect.width() * ((frames + window.played_start() - view_start) / span) as f32
+        };
+        let beat_at = |x| tempo.beat_at_seconds(begin + played_at(x) / rate);
         let frame = audio_view::AdsrFrame {
             rect: Rect::from_min_max(
-                pos2(rect.left() + 5.0, rect.top() + TIME_HEADER + 5.0),
-                rect.max - vec2(5.0, 5.0),
+                pos2(x_at(0.) + 5.0, rect.top() + TIME_HEADER + 5.0),
+                pos2(x_at(played) - 5.0, rect.bottom() - 5.0),
             ),
             length: shown_length,
         };
@@ -2996,15 +3032,15 @@ impl Editor {
         );
         let edit_frame = audio_tools::Frame {
             rect: Rect::from_min_max(
-                pos2(rect.left(), frame.rect.top()),
-                pos2(rect.right(), frame.rect.bottom()),
+                pos2(x_at(0.), frame.rect.top()),
+                pos2(x_at(played), frame.rect.bottom()),
             ),
             origin: target.clip.start,
             length: shown_length,
             grid: EditGrid {
                 meter: &target.song.meter,
                 settings: self.grid_settings,
-                zoom: f64::from(rect.width()) / shown_length,
+                zoom: f64::from(x_at(played) - x_at(0.)) / shown_length,
             },
             clock: Some(tempo),
         };
@@ -3013,31 +3049,39 @@ impl Editor {
             target,
             edit_frame,
             position,
-            |pos, alt| adsr_handles && frame.over_handle(pos, edit.preview, alt),
-            |x, _| target.clip.start + edit_frame.raw_beat(x),
+            |pos, alt| trimming || adsr_handles && frame.over_handle(pos, edit.preview, alt),
+            |x, _| beat_at(x.clamp(rect.left(), rect.right())),
         );
         let position = self.seek.unwrap_or(position);
         if let Some(pointer) = response.interact_pointer_pos().filter(|_| {
-            response.clicked() && !edit.owns_pointer && !envelope && !self.audio_tools.scrubbing()
+            response.clicked()
+                && !trimming
+                && !adsr_handles
+                && !edit.owns_pointer
+                && !envelope
+                && !self.audio_tools.scrubbing()
         }) {
             response.request_focus();
             if tool == tools::Tool::Split && pointer.y >= rect.top() + TIME_HEADER {
                 let beat = edit_frame.beat(pointer.x, ui.input(|input| input.modifiers.alt));
                 audio_tools::split(target, target.clip.start + beat, out);
             } else {
-                self.anchor = (f64::from((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0)
-                    * length as f64)
-                    .round();
+                self.anchor = played_at(pointer.x).clamp(0.0, played).round();
             }
         }
-        if response.has_focus() && !envelope && can_split && consume(ui, Key::S) {
+        if response.has_focus()
+            && !trimming
+            && !self.audio_tools.scrubbing()
+            && !envelope
+            && can_split
+            && consume(ui, Key::S)
+        {
             out.push(Command::SplitAudioClip { clip, split_frame });
             self.anchor = 0.0;
         }
         let painter = ui.painter().with_clip_rect(rect);
         painter.rect_filled(rect, 4.0, WELL);
         let volume = audio_tools::read_points(target.data, ndms_session::ClipEnvelopeLane::Volume);
-        let progress = |x| f64::from((x - rect.left()) / rect.width());
         let wave_area = Rect::from_min_max(pos2(rect.left(), rect.top() + TIME_HEADER), rect.max);
         painter.hline(
             wave_area.x_range(),
@@ -3050,13 +3094,9 @@ impl Editor {
             wave,
             (WaveformStyle::Smooth, track_color(target.track.color)),
             edit.preview != ClipAdsr::default() || !volume.is_empty(),
+            |x| window.mirror(window.played_start() + played_at(x)),
             |x| {
-                let f = progress(x);
-                offset + (if *reverse { 1.0 - f } else { f }) * length as f64
-            },
-            |x| {
-                let beat =
-                    tempo.beat_at_seconds(begin + progress(x) * duration) - target.clip.start;
+                let beat = beat_at(x) - target.clip.start;
                 *gain as f32
                     * audio_view::gain_at(edit.preview, beat, shown_length)
                     * audio_tools::volume_at(&volume, beat)
@@ -3074,11 +3114,12 @@ impl Editor {
             rect,
             target.song,
             self.show_time,
-            [target.clip.start, tempo.beat_at_seconds(begin + duration)],
-            |beat| {
-                rect.left() + rect.width() * ((tempo.seconds_at(beat) - begin) / duration) as f32
-            },
+            [beat_at(rect.left()), beat_at(rect.right())],
+            |beat| x_at((tempo.seconds_at(beat) - begin) * rate),
         );
+        if brackets {
+            window.paint(&painter, wave_area);
+        }
         if (0.0..=shown_length).contains(&(position - target.clip.start)) {
             painter.vline(
                 edit_frame.x(position - target.clip.start),
@@ -3087,7 +3128,7 @@ impl Editor {
             );
         }
         if self.anchor > 0.0 && (1..length).contains(&split_frame) {
-            let x = rect.left() + rect.width() * (split_frame as f32 / length as f32);
+            let x = x_at(split_frame as f64);
             painter.vline(x, rect.y_range(), Stroke::new(1.0, AMBER));
             painter.text(
                 pos2(x + 5.0, rect.top() + 3.0),
