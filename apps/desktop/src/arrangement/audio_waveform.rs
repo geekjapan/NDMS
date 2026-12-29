@@ -20,7 +20,7 @@ pub(super) struct AudioWaveform<'a> {
     region: Option<ClipLoop>,
     loop_timing: Option<(f64, f64)>,
     pub(super) adsr: ClipAdsr,
-    volume: Vec<ClipEnvelopePoint>,
+    pub(super) volume: Vec<ClipEnvelopePoint>,
 }
 
 enum Source {
@@ -208,13 +208,22 @@ impl<'a> AudioWaveform<'a> {
         ink: Color32,
         scene: ClipScene<'_>,
         detail: &mut audio_tools::Detail,
+        retained: Option<&audio_tools::RetainedTime>,
     ) {
         let scale = scene.scale;
         let tempo = &scene.song.tempo;
-        let (shape_offset, shape_length) = self.loop_timing.unwrap_or((0., self.length));
+        let duration = retained.map_or(self.length, |time| {
+            time.local(tempo, self.start + self.length)
+        });
+        let (shape_offset, shape_length) = self.loop_timing.unwrap_or((0., duration));
         let anchor = self.start - shape_offset;
         let begin = tempo.seconds_at(anchor);
-        let local = |x| (scale.beat(x) - self.start).clamp(0., self.length);
+        let local = |x| {
+            let song = scale.beat(x);
+            retained
+                .map_or(song - self.start, |time| time.local(tempo, song))
+                .clamp(0., duration)
+        };
         let position = |phase: f64| match &self.source {
             Source::Warped {
                 window: [low, high],
@@ -227,7 +236,10 @@ impl<'a> AudioWaveform<'a> {
                 }
             }
             Source::Linear { offset, end, rate } => {
-                let frames = (tempo.seconds_at(anchor + phase) - begin) * rate;
+                let frames = retained.map_or_else(
+                    || tempo.seconds_at(anchor + phase) - begin,
+                    |time| time.elapsed(phase),
+                ) * rate;
                 if self.reverse {
                     end - frames
                 } else {

@@ -497,7 +497,7 @@ impl Editor {
             audio_view::publish_editor_preview(ui.ctx(), None);
             return Vec::new();
         }
-        self.publish_adsr_preview(ui.ctx());
+        self.publish_shape_preview(ui.ctx());
         commands
     }
 
@@ -545,10 +545,10 @@ impl Editor {
         );
         if !ui.is_enabled() {
             self.cancel_gestures();
-            self.publish_adsr_preview(ui.ctx());
+            self.publish_shape_preview(ui.ctx());
             return Vec::new();
         }
-        self.publish_adsr_preview(ui.ctx());
+        self.publish_shape_preview(ui.ctx());
         let (track_edits, clip_edits): (Vec<_>, Vec<_>) =
             commands.into_iter().partition(|command| {
                 matches!(
@@ -653,7 +653,7 @@ impl Editor {
                 show_chain(&mut chain_ui, track, &mut commands);
             }
             ui.advance_cursor_after_rect(bounds);
-            self.publish_adsr_preview(ui.ctx());
+            self.publish_shape_preview(ui.ctx());
         };
         if class == egui::ViewportClass::Embedded {
             egui::Window::new("Clip editor")
@@ -677,9 +677,14 @@ impl Editor {
         (commands, displayed_track)
     }
 
-    fn publish_adsr_preview(&self, ctx: &Context) {
-        let draft = self.adsr_drag.and_then(audio_view::AdsrDrag::draft);
-        audio_view::publish_editor_preview(ctx, draft.or(self.adsr_value_preview));
+    fn publish_shape_preview(&self, ctx: &Context) {
+        let draft = self
+            .adsr_drag
+            .and_then(audio_view::AdsrDrag::draft)
+            .or(self.adsr_value_preview)
+            .map(|(id, stamp, adsr)| (id, stamp, audio_view::EditorShape::Adsr(adsr)))
+            .or_else(|| self.audio_tools.volume_preview());
+        audio_view::publish_editor_preview(ctx, draft);
     }
 
     fn content(
@@ -3198,11 +3203,18 @@ impl Editor {
             .and_then(|source| warp::Timing::read(target, source, true, 0.));
         let tempo = &target.song.tempo;
         let ratio = (number(&target.data["pitchSemitones"], 0.0) / 12.0).exp2();
-        let anchor = target.clip.start - number(&target.data["loopTiming"]["offset"], 0.);
-        let begin = tempo.seconds_at(anchor);
+        let retained = audio_tools::RetainedTime::read(target.data);
+        let (clock, anchor) = retained.as_ref().map_or(
+            (
+                tempo,
+                target.clip.start - number(&target.data["loopTiming"]["offset"], 0.),
+            ),
+            |time| (&time.clock, time.anchor),
+        );
+        let begin = clock.seconds_at(anchor);
         let source_length = |frames: f64| {
             wave.map_or(0., |wave| {
-                tempo.beat_at_seconds(begin + frames / (f64::from(wave.sample_rate) * ratio))
+                clock.beat_at_seconds(begin + frames / (f64::from(wave.sample_rate) * ratio))
                     - anchor
             })
         };
@@ -3211,6 +3223,7 @@ impl Editor {
             mapping
                 .as_ref()
                 .map_or_else(|| source_length(length as f64), warp::Timing::length),
+            retained.as_ref(),
         );
         let split_frame = if self.anchor > 0.0 {
             self.anchor as u64
@@ -3275,15 +3288,20 @@ impl Editor {
             (Section::EnvelopeShapes, 7.0),
             (Section::EnvelopeCleanUp, 6.0),
         ];
-        let keep_envelope_section = self.audio_tools.envelope();
-        let mut adsr_handles = false;
+        let show_point_sections = self.audio_tools.envelope();
+        let adsr_length = if retained.is_some() {
+            material.shape_length
+        } else {
+            target.clip.end - target.clip.start
+        };
+        let mut inline_adsr = false;
         let mut value_preview = None;
         let bounds = if panel.shown {
             side_panel::show(
                 ui,
                 self.clip_panel_side,
                 &mut panel,
-                if keep_envelope_section {
+                if show_point_sections {
                     &sample_sections
                 } else {
                     &sample_sections[..4]
@@ -3301,8 +3319,7 @@ impl Editor {
                         }
                     }
                     Section::Adsr => {
-                        adsr_handles = picked;
-                        adsr_control(ui, target, out, true, &mut value_preview);
+                        adsr_control(ui, target, adsr_length, out, true, &mut value_preview);
                     }
                     Section::EnvelopePoints
                     | Section::EnvelopeTransform
@@ -3323,7 +3340,7 @@ impl Editor {
         } else {
             playback(ui, out);
             clip_controls(ui, out, false);
-            adsr_handles = adsr_control(ui, target, out, false, &mut value_preview);
+            inline_adsr = adsr_control(ui, target, adsr_length, out, false, &mut value_preview);
             if let Some((source, wave)) = source.zip(wave) {
                 mapping = warp::controls(ui, target, wave, source, material.length, out);
             }
@@ -3333,11 +3350,9 @@ impl Editor {
         self.adsr_value_preview =
             value_preview.map(|shape| (target.id, target.session.stamp(), shape));
         let ui = &mut side_panel::canvas(ui, bounds);
-        self.audio_tools.bar(ui, target, material, out);
-        if keep_envelope_section != self.audio_tools.envelope() {
-            self.clip_panel.audio.envelope(self.audio_tools.envelope());
-        }
-        let adsr_handles = adsr_handles && !self.audio_tools.envelope();
+        self.audio_tools
+            .bar(ui, target, material, &mut self.clip_panel.audio, out);
+        let adsr_handles = self.audio_tools.adsr() || inline_adsr && !self.audio_tools.envelope();
         if !adsr_handles {
             self.adsr_drag = None;
         }
@@ -3363,7 +3378,7 @@ impl Editor {
                 ui,
                 target,
                 wave,
-                mapping,
+                (mapping, retained.as_ref()),
                 (position, &mut self.seek),
                 &mut self.grid_settings,
                 self.show_time,
@@ -3426,11 +3441,11 @@ impl Editor {
         }
         let rate = f64::from(wave.sample_rate) * ratio;
         let shown_length = source_length(played);
-        let material = audio_tools::Material::new(target, shown_length);
+        let material = audio_tools::Material::new(target, shown_length, retained.as_ref());
         let played_at = |x| axis.at(x) - window.played_start();
         let x_at = |frames| axis.x(frames + window.played_start());
-        let beat_at =
-            |x| material.origin + (tempo.beat_at_seconds(begin + played_at(x) / rate) - anchor);
+        let local_at = |x| clock.beat_at_seconds(begin + played_at(x) / rate) - anchor;
+        let beat_at = |x| material.song_beat(local_at(x));
         let frame = audio_view::AdsrFrame {
             rect: Rect::from_min_max(
                 pos2(x_at(0.) + 5.0, rect.top() + TIME_HEADER + 5.0),
@@ -3457,7 +3472,7 @@ impl Editor {
                 settings: self.grid_settings,
                 zoom: f64::from(x_at(played) - x_at(0.)) / shown_length,
             },
-            clock: Some((tempo, anchor)),
+            clock: Some((clock, anchor)),
         };
         self.seek = self.audio_tools.scrub_waveform(
             &response,
@@ -3495,7 +3510,9 @@ impl Editor {
         }
         let painter = ui.painter().with_clip_rect(rect);
         painter.rect_filled(rect, 4.0, themed(WELL));
-        let volume = audio_tools::read_points(target.data, ndms_session::ClipEnvelopeLane::Volume);
+        let shown = self
+            .audio_tools
+            .envelopes(&response, target, edit_frame, position, out);
         let wave_area = Rect::from_min_max(pos2(rect.left(), rect.top() + TIME_HEADER), rect.max);
         painter.hline(
             wave_area.x_range(),
@@ -3515,16 +3532,16 @@ impl Editor {
             wave_area,
             detail,
             (WaveformStyle::Smooth, track_color(target.track.color)),
-            edit.preview != ClipAdsr::default() || !volume.is_empty(),
+            edit.preview != ClipAdsr::default() || !shown.volume.is_empty(),
             |x| source_at(x) - base,
             |x| {
-                let beat = beat_at(x) - material.origin;
+                let beat = local_at(x);
                 if !(0. ..=shown_length).contains(&beat) {
                     return *gain as f32;
                 }
                 *gain as f32
                     * material.gain(edit.preview, beat, adsr_handles)
-                    * audio_tools::volume_at(&volume, beat)
+                    * audio_tools::volume_at(&shown.volume, beat)
             },
         );
         material.paint_adsr(&painter, frame, &edit, adsr_handles, tempo.bpm_at(position));
@@ -3534,7 +3551,7 @@ impl Editor {
             target.song,
             self.show_time,
             [beat_at(rect.left()), beat_at(rect.right())],
-            |beat| x_at((tempo.seconds_at(anchor + (beat - material.origin)) - begin) * rate),
+            |beat| x_at((clock.seconds_at(anchor + material.local_beat(beat)) - begin) * rate),
         );
         if brackets {
             window.paint(&painter, wave_area, axis);
@@ -3557,10 +3574,7 @@ impl Editor {
                 themed(AMBER),
             );
         }
-        if envelope {
-            self.audio_tools
-                .interact(&response, target, edit_frame, position, out);
-        }
+        self.audio_tools.paint(&response, edit_frame, &shown);
         if response.has_focus() {
             painter.rect_stroke(
                 rect,
@@ -3695,12 +3709,12 @@ fn audio_trim(
 fn adsr_control(
     ui: &mut Ui,
     target: SelectedClip<'_>,
+    displayed_length: f64,
     out: &mut Vec<Command>,
     in_panel: bool,
     preview: &mut Option<ClipAdsr>,
 ) -> bool {
     let current = audio_view::read_adsr(target.data);
-    let displayed_length = target.clip.end - target.clip.start;
     let length = target.data["loop"]["duration"]
         .as_f64()
         .unwrap_or(displayed_length);

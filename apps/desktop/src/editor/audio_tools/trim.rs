@@ -91,7 +91,7 @@ impl AudioTools {
         if !enabled
             || cancel
             || !response.enabled()
-            || !matches!(self.primary, Tool::Select | Tool::Draw)
+            || !matches!(self.active_tool(), Tool::Select | Tool::Draw)
             || self.trim.is_some_and(|(owner, _)| owner != stamp)
         {
             self.trim = None;

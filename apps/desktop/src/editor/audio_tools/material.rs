@@ -3,11 +3,70 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::*;
+use ndms_transport::{TempoMap, TempoPoint};
+
+// Unlooped clips can keep their original beat clock after a tempo edit.
+// Their placement is in song beats, their markers and envelopes in source beats.
+pub(crate) struct RetainedTime {
+    pub(in crate::editor) clock: TempoMap,
+    pub(in crate::editor) anchor: f64,
+    start: f64,
+}
+
+impl RetainedTime {
+    pub(crate) fn read(clip: &Value) -> Option<Self> {
+        let timing = &clip["retainedTiming"];
+        if timing.is_null() || !clip["loop"].is_null() {
+            return None;
+        }
+        let rows = timing["tempoPoints"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let (clock, anchor) = if rows.is_empty() {
+            (TempoMap::constant(timing["flatBpm"].as_f64()?).ok()?, 0.)
+        } else {
+            if rows.len() > 2 * TempoMap::MAX_POINTS {
+                return None;
+            }
+            let points = rows
+                .iter()
+                .map(|row| TempoPoint {
+                    beat: number(&row["beat"], 0.),
+                    bpm: f64::from(number(&row["value"], 0.) as f32),
+                    curve: f64::from(number(&row["curve"], 0.) as f32),
+                })
+                .collect::<Vec<_>>();
+            (
+                TempoMap::from_points(&points).ok()?,
+                number(&timing["originalStartBeat"], 0.),
+            )
+        };
+        Some(Self {
+            clock,
+            anchor,
+            start: timing["startSeconds"].as_f64()?,
+        })
+    }
+
+    pub(crate) fn local(&self, project: &TempoMap, beat: f64) -> f64 {
+        let seconds = self.clock.seconds_at(self.anchor) + (project.seconds_at(beat) - self.start);
+        self.clock.beat_at_seconds(seconds) - self.anchor
+    }
+
+    pub(crate) fn elapsed(&self, local: f64) -> f64 {
+        self.clock.seconds_at(self.anchor + local) - self.clock.seconds_at(self.anchor)
+    }
+
+    fn song(&self, project: &TempoMap, local: f64) -> f64 {
+        project.beat_at_seconds(self.start + self.elapsed(local))
+    }
+}
 
 // The waveform and envelope cover the material once. The playhead wraps through
 // it, while ADSR follows the whole placement, including any saved split offset.
 #[derive(Clone, Copy)]
-pub(in crate::editor) struct Material {
+pub(in crate::editor) struct Material<'a> {
+    retained: Option<(&'a RetainedTime, &'a TempoMap)>,
     pub origin: f64,
     pub length: f64,
     pub shape_length: f64,
@@ -17,13 +76,18 @@ pub(in crate::editor) struct Material {
     shape_offset: f64,
 }
 
-impl Material {
-    pub(in crate::editor) fn new(target: SelectedClip<'_>, length: f64) -> Self {
+impl<'a> Material<'a> {
+    pub(in crate::editor) fn new(
+        target: SelectedClip<'a>,
+        length: f64,
+        retained: Option<&'a RetainedTime>,
+    ) -> Self {
         let region = ClipLoop::audio(target.data);
         let start = target.clip.start;
         let duration = region.and_then(|r| r.duration).unwrap_or(length);
         let timing = &target.data["loopTiming"];
         let mut material = Self {
+            retained: retained.map(|clock| (clock, &target.song.tempo)),
             start,
             duration,
             origin: start,
@@ -42,8 +106,29 @@ impl Material {
         })
     }
 
+    pub(in crate::editor) fn song_beat(self, local: f64) -> f64 {
+        self.retained
+            .map_or(self.origin + local, |(time, tempo)| time.song(tempo, local))
+    }
+
+    // The point panel expresses a duration in song beats per material beat.
+    pub(super) fn song_scale(self) -> f64 {
+        if self.retained.is_some() && self.length > 0. {
+            (self.song_beat(self.length) - self.origin) / self.length
+        } else {
+            1.
+        }
+    }
+
+    pub(in crate::editor) fn local_beat(self, song: f64) -> f64 {
+        self.retained
+            .map_or(song - self.origin, |(time, tempo)| time.local(tempo, song))
+    }
+
     pub(in crate::editor) fn position(self, song: f64) -> Option<f64> {
-        let local = song - self.start;
+        let local = self
+            .retained
+            .map_or(song - self.start, |(time, tempo)| time.local(tempo, song));
         (0. ..=self.duration)
             .contains(&local)
             .then(|| self.phase(local))

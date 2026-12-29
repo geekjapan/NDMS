@@ -665,17 +665,13 @@ fn visible_neighbor_adsr_controls_preview_both_waveforms_without_handles() {
     check_adsr_draft(false);
 }
 
-fn check_adsr_draft(pick_adsr: bool) {
-    let mut session = session(json!({
-        "sample": SAMPLE, "startBeat": 1, "lengthFrames": 96_000, "reversed": true,
-        "adsr": {"attack": 1, "sustain": 1}
-    }));
-    let assets = assets(vec![[0.8, -0.6]; 96_000]);
-    let initial = Song::read(&session, &assets);
-    let track = &initial.tracks[0];
-    let id = clip_id(&session, track, 0).unwrap();
+fn linked_canvas(
+    track: TrackId,
+    assets: Assets,
+    editor_height: f32,
+) -> impl FnMut(&ProjectSession, Vec<Event>) -> (FullOutput, Vec<Command>) {
     let selection = Some(Selection {
-        track: track.id,
+        track,
         clip: Some(0),
     });
     let ctx = Context::default();
@@ -687,8 +683,7 @@ fn check_adsr_draft(pick_adsr: bool) {
     arrangement.selection = selection;
     arrangement.pixels_per_beat = 80.0;
 
-    let editor_height = if pick_adsr { 420.0 } else { 750.0 };
-    let mut draw = |session: &ProjectSession, events| {
+    move |session: &ProjectSession, events| {
         let song = Song::read(session, &assets);
         let mut commands = Vec::new();
         let output = ctx.run(
@@ -727,7 +722,41 @@ fn check_adsr_draft(pick_adsr: bool) {
             },
         );
         (output, commands)
-    };
+    }
+}
+
+fn waveform_height(output: &FullOutput, color: Color32, share: f32, in_editor: bool) -> f32 {
+    let ink = color.gamma_multiply(140.0 / 255.0);
+    output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            Shape::Mesh(mesh) if (shape.clip_rect.top() >= 350.0) == in_editor => {
+                Some((shape.clip_rect, mesh))
+            }
+            _ => None,
+        })
+        .find_map(|(rect, mesh)| {
+            let x = rect.left() + share * rect.width();
+            mesh.vertices
+                .iter()
+                .filter(|vertex| vertex.color == ink && (vertex.pos.x - x).abs() <= 0.5)
+                .map(|vertex| (vertex.pos.y - rect.center().y).abs())
+                .max_by(f32::total_cmp)
+        })
+        .unwrap_or_else(|| panic!("missing waveform in_editor={in_editor}"))
+}
+
+fn check_adsr_draft(pick_adsr: bool) {
+    let mut session = session(json!({
+        "sample": SAMPLE, "startBeat": 1, "lengthFrames": 96_000, "reversed": true,
+        "adsr": {"attack": 1, "sustain": 1}
+    }));
+    let assets = assets(vec![[0.8, -0.6]; 96_000]);
+    let initial = Song::read(&session, &assets);
+    let track = &initial.tracks[0];
+    let id = clip_id(&session, track, 0).unwrap();
+    let mut draw = linked_canvas(track.id, assets, if pick_adsr { 420.0 } else { 750.0 });
     let (closed, _) = draw(&session, vec![]);
     let opening = if pick_adsr {
         let header = closed
@@ -808,32 +837,13 @@ fn check_adsr_draft(pick_adsr: bool) {
             "shown controls should not enable waveform handles"
         );
     }
-    let waveform_height = |output: &FullOutput, share: f32, in_editor| {
-        let ink = track_color(track.color).gamma_multiply(140.0 / 255.0);
-        output
-            .shapes
-            .iter()
-            .filter_map(|shape| match &shape.shape {
-                Shape::Mesh(mesh) if (shape.clip_rect.top() >= 350.0) == in_editor => {
-                    Some((shape.clip_rect, mesh))
-                }
-                _ => None,
-            })
-            .find_map(|(rect, mesh)| {
-                let x = rect.left() + share * rect.width();
-                mesh.vertices
-                    .iter()
-                    .filter(|vertex| vertex.color == ink && (vertex.pos.x - x).abs() <= 0.5)
-                    .map(|vertex| (vertex.pos.y - rect.center().y).abs())
-                    .max_by(f32::total_cmp)
-            })
-            .unwrap_or_else(|| panic!("missing waveform in_editor={in_editor}"))
-    };
     for (start, during, end, beat_share, expected_attack, expected_curve) in cases {
         let heights = |output: &FullOutput| {
-            [false, true].map(|pane| waveform_height(output, beat_share, pane))
+            [false, true]
+                .map(|pane| waveform_height(output, track_color(track.color), beat_share, pane))
         };
-        let full = [false, true].map(|pane| waveform_height(&open, 0.25, pane));
+        let full =
+            [false, true].map(|pane| waveform_height(&open, track_color(track.color), 0.25, pane));
         assert!(full.into_iter().all(|height| height > 5.0), "{full:?}");
         let normal = heights(&open);
         let stamp = session.stamp();
@@ -2897,3 +2907,5 @@ fn f2043_envelope_remapped_fine_motion_is_one_quarter_step_and_undoable() {
     session.undo(session.stamp()).unwrap();
     assert_eq!(authored(&session), initial);
 }
+
+mod linked_edits;
