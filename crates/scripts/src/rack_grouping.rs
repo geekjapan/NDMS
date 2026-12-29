@@ -2,10 +2,11 @@
 // Rack grouping contracts adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
 use ndms_session::{
-    Command, DeviceKind, RackEdit, TrackId,
+    Command, DeviceKind, PluginId, RackEdit, TrackId,
     rack_layout::{
         Chain, ChainLayout, Child, GroupFamily, GroupPlan, Payload, RackAddress, RackKind,
-        RackLayout, RackState, group_chain_name, plan_runs, remap_group, remap_ungroup,
+        RackLayout, RackState, group_chain_name, group_effect_name, plan_runs, remap_group,
+        remap_ungroup,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -34,11 +35,13 @@ pub(crate) enum Grouping {
         midi: (i32, i32),
         instrument: bool,
         effects: (i32, i32),
+        remote: bool,
     },
     Ungroup {
         track_id: u32,
         family: GroupFamily,
         index: usize,
+        remote: bool,
     },
 }
 
@@ -49,7 +52,13 @@ impl Grouping {
         }
     }
 
-    pub(crate) fn command(self, ids: &[(u32, TrackId)]) -> Result<Command, ScriptError> {
+    /// `remote` is set for a run with plug-ins or Custom effects. The session checks each
+    /// plug-in against `approved`, the ones that the owner lets scripts edit.
+    pub(crate) fn command(
+        self,
+        ids: &[(u32, TrackId)],
+        approved: impl FnOnce() -> std::sync::Arc<[(PluginId, DeviceKind)]>,
+    ) -> Result<Command, ScriptError> {
         let track = |id| {
             (id != 0)
                 .then(|| track_order::resolve_track(ids, id))
@@ -61,20 +70,24 @@ impl Grouping {
                 midi,
                 instrument,
                 effects,
+                remote,
             } => Command::GroupDevices {
                 track: track(track_id)?,
                 midi,
                 instrument,
                 effects,
+                approved: remote.then(approved),
             },
             Self::Ungroup {
                 track_id,
                 family,
                 index,
+                remote,
             } => Command::UngroupRack {
                 track: track(track_id)?,
                 family,
                 index,
+                approved: remote.then(approved),
             },
         })
     }
@@ -88,6 +101,27 @@ pub(crate) struct Restoration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     drum_chains: Option<RackChains>,
     macros_dropped: bool,
+}
+
+/// Devices that only a remote grouping takes: plug-ins and Custom audio effects.
+fn is_remote(device: &Device) -> bool {
+    device.hosted || device.kind == CUSTOM_EFFECT
+}
+
+const CUSTOM_EFFECT: i32 = 28;
+
+impl Restoration {
+    fn is_remote(&self) -> bool {
+        self.audio.iter().any(is_remote) || self.has_plugin()
+    }
+
+    fn has_plugin(&self) -> bool {
+        let instrument = self.instrument.as_deref();
+        self.audio
+            .iter()
+            .chain(instrument)
+            .any(|device| device.hosted)
+    }
 }
 
 pub(crate) struct RackBudget {
@@ -120,6 +154,7 @@ impl RackBudget {
     pub(crate) fn insert(
         &mut self,
         state: &RackState,
+        row: &Value,
         id: Option<ndms_session::DeviceId>,
         family: DeviceKind,
     ) -> Option<InsertRack> {
@@ -131,40 +166,47 @@ impl RackBudget {
             &mut self.layout,
             &mut self.macros,
         )?;
-        rack.restoration = self.capture(state);
+        rack.restoration = self.capture(state, row);
         Some(rack)
     }
 
-    pub(crate) fn capture(&mut self, rack: &RackState) -> Option<Restoration> {
+    /// `row` is the rack's own row, which keeps what its chain cannot hold.
+    pub(crate) fn capture(&mut self, rack: &RackState, row: &Value) -> Option<Restoration> {
         let [chain] = rack.chains.as_slice() else {
             return None;
         };
         let instrument = rack.kind == RackKind::Instrument;
-        if chain.effects.iter().any(|child| child.kind == 28)
-            || rack.kind == RackKind::Audio
-                && (!chain.midi.is_empty() || chain.instrument.kind >= 0)
+        let hosted = |child: &Child| !child.plugin_id.is_empty();
+        if rack.kind == RackKind::Audio
+            && (!chain.midi.is_empty() || chain.instrument.kind >= 0 || hosted(&chain.instrument))
             || rack.kind == RackKind::Midi && !chain.effects.is_empty()
-            || instrument && chain.instrument.kind < 0
+            || instrument && chain.instrument.kind < 0 && !hosted(&chain.instrument)
         {
             return None;
         }
+        // Only a remote ungrouping gives the cards back.
+        let remote = (chain.effects.iter())
+            .any(|child| hosted(child) || child.kind == CUSTOM_EFFECT)
+            || hosted(&chain.instrument);
+        let row = if remote { row } else { &Value::Null };
         self.devices = self
             .devices
             .checked_sub(chain.effects.len() + chain.midi.len() + usize::from(instrument))?;
         let audio = chain
             .effects
             .iter()
-            .map(|child| self.device(DeviceKind::Audio, child))
+            .enumerate()
+            .map(|(slot, child)| self.device(DeviceKind::Audio, child, row, slot))
             .collect::<Option<_>>()?;
         let midi = chain
             .midi
             .iter()
-            .map(|child| self.device(DeviceKind::Midi, child))
+            .enumerate()
+            .map(|(slot, child)| self.device(DeviceKind::Midi, child, row, slot))
             .collect::<Option<_>>()?;
         let child = if instrument {
-            Some(Box::new(
-                self.device(DeviceKind::Instrument, &chain.instrument)?,
-            ))
+            let kind = DeviceKind::Instrument;
+            Some(Box::new(self.device(kind, &chain.instrument, row, 0)?))
         } else {
             None
         };
@@ -189,8 +231,15 @@ impl RackBudget {
         })
     }
 
-    fn device(&mut self, family: DeviceKind, child: &Child) -> Option<Device> {
-        if !child.plugin_id.is_empty()
+    fn device(
+        &mut self,
+        family: DeviceKind,
+        child: &Child,
+        rack: &Value,
+        slot: usize,
+    ) -> Option<Device> {
+        let hosted = !child.plugin_id.is_empty();
+        if hosted && family == DeviceKind::Midi
             || matches!(
                 (family, child.kind),
                 (DeviceKind::Audio, 5)
@@ -206,7 +255,14 @@ impl RackBudget {
             "kind"
         };
         let mut row = json!({kind_field: child.kind, "bypassed": child.bypassed});
+        if hosted {
+            row["pluginId"] = json!(child.plugin_id);
+        }
+        ndms_session::restore_grouped_card(rack, family, slot, &mut row);
         let mut device = Device::capture(&row, kind_field);
+        if hosted {
+            return Some(device);
+        }
         if !child.params.is_empty() {
             row["params"] = json!(child.params);
         }
@@ -217,11 +273,50 @@ impl RackBudget {
             self.parameters = left;
             device.parameters = Some(values);
         }
+        device.capture_preset_tag(&row);
         Some(device)
     }
 }
 
 impl Edit {
+    /// Whether the edit moves a plug-in into or out of a rack.
+    pub(crate) fn regroups_plugin(&self, project: &ProjectView) -> bool {
+        let track = |id| project.tracks.iter().find(|track| track.id == id);
+        let effects = |id| match id {
+            0 => project.master_devices.0.as_ref(),
+            _ => track(id).and_then(|track| track.audio_devices.0.as_ref()),
+        };
+        match *self {
+            Self::GroupDevices {
+                track_id,
+                with_instrument,
+                fx_first,
+                fx_count,
+                ..
+            } => {
+                let first = usize::try_from(fx_first.unwrap_or(-1)).unwrap_or(usize::MAX);
+                let count = usize::try_from(fx_count.unwrap_or(0)).unwrap_or(0);
+                effects(track_id).is_some_and(|devices| {
+                    (devices.iter().skip(first).take(count)).any(|device| device.hosted)
+                }) || with_instrument == Some(true)
+                    && track(track_id).is_some_and(Track::has_plugin_instrument)
+            }
+            Self::UngroupRack {
+                track_id,
+                chain,
+                index,
+            } => match chain {
+                Family::Audio => effects(track_id)
+                    .and_then(|devices| devices.get(usize::try_from(index.unwrap_or(0)).ok()?))
+                    .and_then(|device| device.rack.as_ref()?.restoration.as_ref()),
+                Family::Midi => None,
+                Family::Instrument => project.instrument_restorations.get(&track_id),
+            }
+            .is_some_and(Restoration::has_plugin),
+            _ => false,
+        }
+    }
+
     pub(crate) fn stage_rack_grouping(
         &self,
         project: &mut ProjectView,
@@ -238,13 +333,14 @@ impl Edit {
                 let midi = (midi_first.unwrap_or(-1), midi_count.unwrap_or(0));
                 let effects = (fx_first.unwrap_or(-1), fx_count.unwrap_or(0));
                 let instrument = with_instrument.unwrap_or(false);
-                let reply = project.group_rack(track_id, midi, instrument, effects)?;
+                let (reply, remote) = project.group_rack(track_id, midi, instrument, effects)?;
                 (
                     Grouping::Group {
                         track_id,
                         midi,
                         instrument,
                         effects,
+                        remote,
                     },
                     reply,
                 )
@@ -264,12 +360,13 @@ impl Edit {
                 } else {
                     usize::try_from(index.unwrap_or(0)).map_err(|_| "invalid rack index")?
                 };
-                let reply = project.ungroup_rack(track_id, family, index)?;
+                let (reply, remote) = project.ungroup_rack(track_id, family, index)?;
                 (
                     Grouping::Ungroup {
                         track_id,
                         family,
                         index,
+                        remote,
                     },
                     reply,
                 )
@@ -302,9 +399,10 @@ impl ProjectView {
         midi: (i32, i32),
         instrument: bool,
         effects: (i32, i32),
-    ) -> Result<Value, &'static str> {
+    ) -> Result<(Value, bool), &'static str> {
+        let ranges = self.lane_ranges(id);
         let track = self.tracks.iter_mut().find(|track| track.id == id);
-        let (plan, restoration, nested_layout) = if id == 0 {
+        let (plan, mut restoration, nested_layout) = if id == 0 {
             let fx = devices(&mut self.master_devices)?;
             let plan = plan_runs(midi, effects, instrument, false, 0, fx.len())
                 .map_err(|_| "invalid or noncontiguous device run")?;
@@ -353,12 +451,15 @@ impl ProjectView {
                 ..Restoration::default()
             };
             let nested_layout = if instrument {
-                let device = track
-                    .parameter_instrument
-                    .take()
-                    .filter(|d| {
-                        track.groupable_instrument && !d.hosted && !matches!(d.kind, 3 | 19 | 20)
-                    })
+                let hosted = track.has_plugin_instrument().then(|| Device {
+                    hosted: true,
+                    bypassed: track.instrument_off,
+                    ..new_device(DeviceKind::Instrument, -1)
+                });
+                let device = (track.parameter_instrument.take())
+                    .filter(|d| !d.hosted && !matches!(d.kind, 3 | 19 | 20))
+                    .or(hosted)
+                    .filter(|_| track.groupable_instrument)
                     .ok_or("instrument cannot be grouped")?;
                 let layout = if device.kind == 4 {
                     let chains = self
@@ -374,13 +475,15 @@ impl ProjectView {
                 } else {
                     None
                 };
-                restoration.instrument = Some(Box::new(restored(device, DeviceKind::Instrument)));
+                restoration.instrument = Some(Box::new(device));
                 layout
             } else {
                 None
             };
             (plan, restoration, nested_layout)
         };
+        let remote = restoration.is_remote();
+        restoration.regroup(remote);
         let ProjectView {
             tracks,
             master_devices,
@@ -452,10 +555,10 @@ impl ProjectView {
             }
         };
         let host = RackAddress::flat(plan.family, plan.index);
-        self.automation.remap_rack_grouping(id, |address| {
+        self.automation.remap_rack_grouping(id, &ranges, |address| {
             remap_group(address, host, instrument, plan.midi, plan.effects)
         });
-        Ok(json!({"rackType":rack_type,"index":index}))
+        Ok((json!({"rackType":rack_type,"index":index}), remote))
     }
 
     fn ungroup_rack(
@@ -463,7 +566,7 @@ impl ProjectView {
         id: u32,
         family: GroupFamily,
         index: usize,
-    ) -> Result<Value, &'static str> {
+    ) -> Result<(Value, bool), &'static str> {
         let track = self.tracks.iter_mut().find(|track| track.id == id);
         let (restoration, mix, dropped, midi_start) = match family {
             GroupFamily::Instrument => {
@@ -505,6 +608,7 @@ impl ProjectView {
         let [chain] = mix.chains.as_slice() else {
             return Err("only a rack with one chain can be ungrouped");
         };
+        let remote = restoration.as_ref().is_some_and(Restoration::is_remote);
         let Restoration {
             audio,
             midi,
@@ -557,12 +661,11 @@ impl ProjectView {
         let chain_mix_dropped = nondefault_mix(chain);
         let restored = audio_count + midi_count + usize::from(family == GroupFamily::Instrument);
         let host = RackAddress::flat(family, index);
-        self.automation.remap_rack_grouping(id, |address| {
+        self.automation.remap_rack_grouping(id, &[], |address| {
             remap_ungroup(address, host, midi_start, audio_count, midi_count)
         });
-        Ok(
-            json!({"restored":restored,"macrosDropped":macros_dropped,"chainMixDropped":chain_mix_dropped}),
-        )
+        let reply = json!({"restored":restored,"macrosDropped":macros_dropped,"chainMixDropped":chain_mix_dropped});
+        Ok((reply, remote))
     }
 }
 
@@ -592,26 +695,38 @@ fn take_run(
     end: usize,
     family: DeviceKind,
 ) -> Result<Vec<Device>, &'static str> {
-    if devices[start..end].iter().any(|device| {
-        device.hosted
-            || match family {
-                DeviceKind::Audio => matches!(device.kind, 5 | 28),
-                DeviceKind::Midi => !(0..=5).contains(&device.kind),
-                DeviceKind::Instrument => unreachable!(),
-            }
+    // Nota's rules (EngineRackGrouping.cpp:290-304): no rack, and no Custom MIDI effect.
+    if devices[start..end].iter().any(|device| match family {
+        DeviceKind::Audio => device.kind == 5,
+        DeviceKind::Midi => device.hosted || !(0..=5).contains(&device.kind),
+        DeviceKind::Instrument => unreachable!(),
     }) {
-        return Err("hosted, Custom, or rack devices cannot be grouped in this run");
+        return Err("a rack or a Custom MIDI effect cannot be grouped in this run");
     }
-    Ok(devices
-        .drain(start..end)
-        .map(|device| restored(device, family))
-        .collect())
+    Ok(devices.drain(start..end).collect())
 }
 
-fn restored(mut device: Device, family: DeviceKind) -> Device {
+impl Restoration {
+    /// What the devices keep on their way through a rack. A remote grouping saves the cards.
+    fn regroup(&mut self, remote: bool) {
+        let instrument = self.instrument.as_deref_mut();
+        for (device, family) in (self.audio.iter_mut().map(|d| (d, DeviceKind::Audio)))
+            .chain(self.midi.iter_mut().map(|d| (d, DeviceKind::Midi)))
+            .chain(instrument.map(|d| (d, DeviceKind::Instrument)))
+        {
+            regroup(device, family, remote);
+        }
+    }
+}
+
+fn regroup(device: &mut Device, family: DeviceKind, remote: bool) {
     device.id = None;
-    device.name = None;
-    device.preset_tag = None;
+    if !device.hosted {
+        device.name = None;
+    }
+    if !remote {
+        device.preset_tag = None;
+    }
     if family == DeviceKind::Instrument && device.kind == 1 {
         device.parameters = None;
     }
@@ -622,23 +737,28 @@ fn restored(mut device: Device, family: DeviceKind) -> Device {
             *value = f64::from(*value as f32);
         }
     }
-    device
 }
 
 fn set_instrument(track: &mut Track, instrument: Option<Device>) {
+    // A regrouped plug-in is a new device, as a script sees it after an insertion.
+    track.hosted_instrument = None;
+    let hosted = instrument.as_ref().is_some_and(|device| device.hosted);
     track.instrument_kind = instrument.as_ref().map_or(-1, |d| d.kind);
     track.instrument_off = instrument.as_ref().is_some_and(|d| d.bypassed);
-    track.editable_instrument = instrument.is_some();
+    track.editable_instrument = instrument.is_some() && !hosted;
     track.groupable_instrument = instrument
         .as_ref()
         .is_some_and(|d| !matches!(d.kind, 3 | 19 | 20));
-    track.parameter_instrument = instrument;
+    track.parameter_instrument = instrument.filter(|_| !hosted);
 }
 
 fn rack_for_group(plan: GroupPlan, restoration: &Restoration) -> RackState {
     let child = |device: &Device| Child {
         kind: device.kind,
-        bypassed: device.bypassed,
+        // A grouped Custom effect waits bypassed for its approval in the rack.
+        bypassed: device.bypassed || device.kind == CUSTOM_EFFECT,
+        // The view shows no plug-in's id. This only marks the place as one.
+        plugin_id: device.hosted.then(|| "plug-in".into()).unwrap_or_default(),
         ..Child::default()
     };
     let mut rack = RackState::empty(plan.kind);
@@ -657,7 +777,11 @@ fn rack_for_group(plan: GroupPlan, restoration: &Restoration) -> RackState {
         .first()
         .or_else(|| restoration.midi.first())
     {
-        chain.name = group_chain_name(plan.family, device.kind).into();
+        chain.name = match plan.family {
+            GroupFamily::Effect => group_effect_name(device.kind, device.name.as_deref()),
+            family => group_chain_name(family, device.kind),
+        }
+        .into();
     }
     rack.chains.push(chain);
     rack
@@ -731,6 +855,6 @@ pub(crate) fn capture_master(
         else {
             continue;
         };
-        device.rack = budget.insert(&state, None, DeviceKind::Audio);
+        device.rack = budget.insert(&state, &rows[index], None, DeviceKind::Audio);
     }
 }

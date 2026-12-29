@@ -161,9 +161,12 @@ impl AutomationView {
         }
     }
 
+    /// `ranges` are the ones of the lanes before the grouping, by index. A lane keeps its
+    /// range when its device enters a rack.
     pub(crate) fn remap_rack_grouping(
         &mut self,
         id: u32,
+        ranges: &[Option<(f64, f64)>],
         map: impl Fn(RackAddress) -> Option<RackAddress>,
     ) {
         let Some(Some(owner)) = self.owners.get_mut(&id) else {
@@ -180,7 +183,9 @@ impl AutomationView {
                 true
             })
         };
+        let mut ranges = ranges.iter().copied();
         owner.lanes.retain_mut(|lane| {
+            let range = ranges.next().flatten();
             let mut node = if let Some([target, device, parameter, chain, slot]) = lane.hidden {
                 serde_json::json!({"target":target, "deviceIndex":device, "paramIndex":parameter, "chain":chain, "slot":slot})
             } else if let Some(AutomationLaneKey(target, device, parameter)) = lane.key {
@@ -199,7 +204,10 @@ impl AutomationView {
             let grouped = lane.hidden.is_none();
             lane.hidden = hidden_address(&node, lane.key);
             if grouped || lane.hidden.is_none() {
-                lane.rack = None;
+                lane.rack = range.filter(|_| lane.hidden.is_some()).map(|range| RackLane {
+                    range,
+                    overridden: false,
+                });
             }
             true
         });
@@ -861,6 +869,17 @@ mod editing {
                 .iter()
                 .any(|lane| lane.key == Some(key) && lane.count > 0);
             Some((active, owner.overridden.contains(&key)))
+        }
+    }
+
+    impl ProjectView {
+        /// The value ranges of a track's visible lanes, by index.
+        pub(crate) fn lane_ranges(&self, id: u32) -> Vec<Option<(f64, f64)>> {
+            let Ok(owner) = self.automation.owner(id) else {
+                return Vec::new();
+            };
+            let range = |lane: &Lane| range(self, id, lane.key.filter(|_| !lane.concealed)?).ok();
+            owner.lanes.iter().map(range).collect()
         }
     }
 

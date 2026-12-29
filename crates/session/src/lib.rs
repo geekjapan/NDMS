@@ -125,6 +125,7 @@ pub use rack_edit::hosted::{
     RackEffectPosition, RackHostedAddress, RackHostedPosition, RackPluginPlace,
 };
 pub use rack_edit::parse_rack_midi_note;
+pub use rack_grouping::cards::restore_grouped_card;
 pub use rack_transactions::{
     RackEdit, RackMappingCurve, RackMappingTarget, RackMixParameter, rack_mapping_range,
 };
@@ -304,8 +305,8 @@ pub struct ProjectSession {
     preview_group: Option<UndoGroup>,
     piano_folds: HashMap<TrackId, bool>,
     manual_automation: std::collections::HashSet<ManualTarget>,
-    last_controller_edit: Option<Stamp>,
     render_sample_rate: Option<u32>,
+    last_controller_edit: Option<Stamp>,
     kept_device_automation_at: Option<Stamp>,
     device_transfer_at: Option<(Stamp, DeviceTransferResult)>,
     velocity_wheel: Option<(Stamp, Stamp)>,
@@ -614,8 +615,8 @@ impl ProjectSession {
             preview_group: None,
             piano_folds: HashMap::new(),
             manual_automation: Default::default(),
-            last_controller_edit: None,
             render_sample_rate: None,
+            last_controller_edit: None,
             kept_device_automation_at: None,
             device_transfer_at: None,
             velocity_wheel: None,
@@ -1069,16 +1070,16 @@ impl ProjectSession {
             current: self.current.clone(),
             stamp: self.stamp,
             manual_automation: self.manual_automation.clone(),
-        }
             render_sample_rate: self.render_sample_rate,
+        }
     }
 
-    /// Capture a stamp-bound snapshot to render the consolidation on a worker.
     /// The rate of the running audio device, at which a worker renders new audio.
     pub fn set_render_sample_rate(&mut self, rate: Option<u32>) {
         self.render_sample_rate = rate;
     }
 
+    /// Capture a stamp-bound snapshot to render the consolidation on a worker.
     pub fn prepare_consolidation(
         &self,
         tracks: Vec<TrackId>,
@@ -1470,15 +1471,15 @@ pub struct CommandSnapshot {
     current: Snapshot,
     stamp: Stamp,
     manual_automation: std::collections::HashSet<ManualTarget>,
-}
     render_sample_rate: Option<u32>,
+}
 
 impl CommandSnapshot {
-    pub fn preview(self, commands: &[Command]) -> Result<EditPreview, SessionError> {
     pub fn render_sample_rate(&self) -> u32 {
         self.render_sample_rate.unwrap_or(48_000)
     }
 
+    pub fn preview(self, commands: &[Command]) -> Result<EditPreview, SessionError> {
         self.current
             .preview_commands(self.stamp, commands, &self.manual_automation)
     }

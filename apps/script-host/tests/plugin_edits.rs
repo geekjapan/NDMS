@@ -919,3 +919,193 @@ fn f1659_a_script_reaches_only_the_plug_in_parameters_that_the_owner_shares() {
         .unwrap();
     assert!(stage(&host, &session, &source, share, live(), &cancel).is_err());
 }
+
+/// Everything a script can read about the devices of the first track and Master.
+const READ_DEVICES: &str = r#"
+    const read = trackId => {
+        const attempt = get => { try { return get(); } catch { return null; } };
+        const track = nota.get_overview().tracks[0];
+        return {
+            instrument: [track.instrumentKind, track.instrumentOff],
+            effects: nota.list_devices({trackId}), midi: nota.list_midi_fx({trackId}),
+            master: nota.list_devices({trackId: 0}),
+            rack: attempt(() => nota.get_rack({trackId})),
+            racks: [0, 1].map(deviceIndex => attempt(() => nota.get_effect_rack({trackId, deviceIndex}))),
+            lanes: nota.list_automation({trackId}),
+        };
+    };
+"#;
+
+fn regroupable() -> (ScriptHost, ProjectSession) {
+    let (host, session) = fixture();
+    let mut manifest = session.document().manifest().clone();
+    let plugin = |id: PluginId, name: &str, bypassed: bool| json!({"pluginId":id,"pluginName":name,"bypassed":bypassed});
+    let effect = |id, name, bypassed| {
+        let mut row = plugin(id, name, bypassed);
+        row["builtinKind"] = json!(-1);
+        row
+    };
+    let mut keys = plugin(INITIAL, "Fixture Keys", false);
+    keys["kind"] = json!(-1);
+    manifest["tracks"] = json!([{
+        "type":1,"instrument":keys,"midiEffects":[{"kind":4,"bypassed":false}],
+        "devices":[{"builtinKind":4,"bypassed":false},effect(EFFECT, "Fixture Effect", false),{"builtinKind":1,"bypassed":false}],
+        "automation":[
+            {"target":0,"points":[]},
+            {"target":2,"deviceIndex":0,"paramIndex":0,"points":[]},
+            {"target":2,"deviceIndex":2,"paramIndex":0,"points":[]},
+        ],
+    }]);
+    manifest["master"]["devices"] = json!([effect(EFFECT, "Fixture Effect", false)]);
+    let mut session = ProjectSession::new(session.document().with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::InsertCustomDevice {
+                track: Some(track),
+                kind: DeviceKind::Audio,
+                index: 2,
+                source: "export default device({params:{g:percent(25)},process(l,r){return [l*g,r*g];}});".into(),
+                samples: vec![],
+            }],
+        )
+        .unwrap();
+    (host, session)
+}
+
+#[test]
+fn f1647_scripts_group_and_ungroup_plug_ins_and_custom_effects() {
+    // CatalogBridge.cs:84-87, DeviceTools.cs:99-125, EngineRackGrouping.cpp:290-304.
+    let (host, mut session) = regroupable();
+    let cancel = Cancellation::default();
+    let live = || Arc::new(AtomicBool::new(true));
+    let edit = |session: &mut ProjectSession, body: &str| {
+        let source = format!(
+            r#"tool({{can:"change",run({{trackId}}) {{ {READ_DEVICES}
+                const reply = {body};
+                return [reply, read(trackId)];
+            }}}})"#
+        );
+        let shared = Some(snapshot(true));
+        let staged = stage(&host, session, &source, shared, live(), &cancel).unwrap();
+        let [reply, seen] = <[_; 2]>::try_from(
+            host.commit(session, staged, &cancel)
+                .unwrap()
+                .result
+                .as_array()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        // The next run reads what the owner made of the edits.
+        let source =
+            format!("tool({{run({{trackId}}) {{ {READ_DEVICES} return read(trackId); }}}})");
+        let staged = stage(&host, session, &source, None, live(), &cancel).unwrap();
+        assert_eq!(
+            seen,
+            host.commit(session, staged, &cancel).unwrap().result,
+            "{body}"
+        );
+        reply
+    };
+    let original = session.document().manifest().clone();
+    let track = session.track_id(0).unwrap();
+    let device = |session: &ProjectSession, kind, index| session.device_id(track, kind, index);
+    let retired = [
+        device(&session, DeviceKind::Audio, 1),
+        device(&session, DeviceKind::Audio, 2),
+        device(&session, DeviceKind::Instrument, 0),
+    ];
+
+    let reply = edit(
+        &mut session,
+        "[nota.group_devices({trackId,fxFirst:1,fxCount:2}), nota.group_devices({trackId:0,fxFirst:0,fxCount:1})]",
+    );
+    assert_eq!(
+        reply,
+        json!([{"rackType":"audio","index":1},{"rackType":"audio","index":0}])
+    );
+    let rack = device(&session, DeviceKind::Audio, 1).unwrap();
+    let state = session.rack_state(rack).unwrap();
+    assert_eq!(state.chains[0].name, "Fixture Effect");
+    let [plugin, custom] = state.chains[0].effects.as_slice() else {
+        panic!("two effects");
+    };
+    assert_eq!([plugin.bypassed, custom.bypassed], [false, true]);
+    // Neither device keeps its playback approval.
+    assert!(session.activated_rack_plugins().next().is_none());
+    let reply = edit(
+        &mut session,
+        "[nota.ungroup_rack({trackId,chain:'audio',index:1}), nota.ungroup_rack({trackId:0,chain:'audio'})]",
+    );
+    assert_eq!([&reply[0]["restored"], &reply[1]["restored"]], [2, 1]);
+    assert_eq!(session.document().manifest(), &original);
+
+    let reply = edit(
+        &mut session,
+        "nota.group_devices({trackId,midiFirst:0,midiCount:1,withInstrument:true,fxFirst:0,fxCount:3})",
+    );
+    assert_eq!(reply, json!({"rackType":"instrument","index":-1}));
+    edit(
+        &mut session,
+        "nota.ungroup_rack({trackId,chain:'instrument'})",
+    );
+    assert_eq!(session.document().manifest(), &original);
+    for (index, kind) in [DeviceKind::Audio, DeviceKind::Audio, DeviceKind::Instrument]
+        .into_iter()
+        .enumerate()
+    {
+        let slot = if kind == DeviceKind::Audio {
+            index + 1
+        } else {
+            0
+        };
+        assert_ne!(device(&session, kind, slot), retired[index]);
+    }
+
+    // Both ways in one run, with a plug-in that the run inserted itself.
+    edit(
+        &mut session,
+        "[nota.add_plugin_effect({trackId,catalogIndex:70}), nota.group_devices({trackId,withInstrument:true,fxFirst:0,fxCount:5}), nota.ungroup_rack({trackId,chain:'instrument'})]",
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    for _ in 0..4 {
+        session.undo(session.stamp()).unwrap();
+    }
+    assert_eq!(session.document().manifest(), &original);
+}
+
+#[test]
+fn f1647_script_grouping_of_plug_ins_needs_the_owners_edit_grant() {
+    let (host, mut session) = regroupable();
+    let before = session.document().manifest().clone();
+    let cancel = Cancellation::default();
+    let live = || Arc::new(AtomicBool::new(true));
+    let tool = |call: &str| {
+        format!(r#"tool({{can:"change",run({{trackId}}) {{ try {{ {call} }} catch {{}} }}}})"#)
+    };
+    let group = "nota.group_devices({trackId,fxFirst:1,fxCount:1});";
+    let keys = "nota.group_devices({trackId,withInstrument:true});";
+    let mut unlisted: serde_json::Value = serde_json::from_str(&snapshot(true)).unwrap();
+    unlisted["plugins"].as_array_mut().unwrap().remove(0);
+    for (call, live_state) in [
+        (group, None),
+        (keys, None),
+        (group, Some(snapshot(false))),
+        (keys, Some(snapshot(false))),
+        (group, Some(unlisted.to_string())),
+    ] {
+        let refused = match stage(&host, &session, &tool(call), live_state, live(), &cancel) {
+            Err(_) => true,
+            Ok(staged) => host.commit(&mut session, staged, &cancel).is_err(),
+        };
+        assert!(refused, "{call}");
+        assert_eq!(session.document().manifest(), &before);
+    }
+    // A Custom effect is the user's own source, and the group leaves it bypassed.
+    let source = tool("nota.group_devices({trackId,fxFirst:2,fxCount:2});");
+    let staged = stage(&host, &session, &source, None, live(), &cancel).unwrap();
+    host.commit(&mut session, staged, &cancel).unwrap();
+}

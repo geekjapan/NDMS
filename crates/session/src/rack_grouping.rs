@@ -25,6 +25,24 @@ pub(crate) enum Scope<'a> {
     Approved(&'a dyn Fn(PluginId, DeviceKind) -> bool),
 }
 
+type Approved = Option<std::sync::Arc<[(PluginId, DeviceKind)]>>;
+
+impl<'a> Scope<'a> {
+    pub(crate) fn listed(approved: &Approved) -> impl Fn(PluginId, DeviceKind) -> bool {
+        move |plugin, kind| (approved.iter()).any(|listed| listed.contains(&(plugin, kind)))
+    }
+
+    pub(crate) fn of(
+        approved: &Approved,
+        permits: &'a dyn Fn(PluginId, DeviceKind) -> bool,
+    ) -> Self {
+        match approved {
+            Some(_) => Self::Approved(permits),
+            None => Self::Builtins,
+        }
+    }
+}
+
 impl ProjectSession {
     pub fn group_devices(
         &mut self,
@@ -489,6 +507,7 @@ mod tests {
             midi: (-1, 0),
             instrument,
             effects,
+            approved: None,
         }
     }
 
@@ -574,6 +593,7 @@ mod tests {
             track: Some(track),
             family: Family::Effect,
             index: 0,
+            approved: None,
         };
         let once = [group.clone(), ungroup.clone()];
         let twice = [group.clone(), ungroup.clone(), group, ungroup];

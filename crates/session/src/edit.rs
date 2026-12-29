@@ -1046,15 +1046,21 @@ impl<'a> Candidate<'a> {
                 midi,
                 instrument,
                 effects,
+                approved,
             } => {
-                self.group_devices(*track, *midi, *instrument, *effects, Scope::Builtins)?;
+                let permits = Scope::listed(approved);
+                let scope = Scope::of(approved, &permits);
+                self.group_devices(*track, *midi, *instrument, *effects, scope)?;
             }
             UngroupRack {
                 track,
                 family,
                 index,
+                approved,
             } => {
-                self.ungroup_rack(*track, *family, *index, Scope::Builtins)?;
+                let permits = Scope::listed(approved);
+                let scope = Scope::of(approved, &permits);
+                self.ungroup_rack(*track, *family, *index, scope)?;
             }
             EditInsertRack {
                 track,

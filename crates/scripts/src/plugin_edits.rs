@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Catalog edit contracts adapted from Nota DAW Team and contributors (2026).
 
-use ndms_session::{Command, PluginId, TrackId, TrackKind, TrackReservation};
+use ndms_session::{Command, DeviceKind, PluginId, TrackId, TrackKind, TrackReservation};
 use serde::Deserialize;
 #[cfg(feature = "worker")]
 use serde_json::Value;
@@ -102,6 +102,18 @@ impl Catalog {
             automation: snapshot.plugin_automation,
             rack_plugins: snapshot.rack_plugins,
         })
+    }
+
+    /// The plug-ins that the owner lets scripts place in this project.
+    pub(crate) fn editable(&self) -> std::sync::Arc<[(PluginId, DeviceKind)]> {
+        let kind = |entry: &Entry| match entry.instrument {
+            true => DeviceKind::Instrument,
+            false => DeviceKind::Audio,
+        };
+        self.entries
+            .iter()
+            .map(|entry| (entry.id, kind(entry)))
+            .collect()
     }
 
     /// Whether every place that this catalog names was read at `stamp`.
@@ -267,7 +279,7 @@ fn set_instrument_view(
     row.instrument_off = true;
     row.external_midi = Default::default();
     row.editable_instrument = false;
-    row.groupable_instrument = false;
+    row.groupable_instrument = true;
     row.parameter_instrument = None;
     Ok(())
 }

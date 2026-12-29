@@ -265,15 +265,33 @@ impl Track {
             .is_some_and(|values| ndms_session::twin::copy_twin_part_parameters(values, operation))
     }
 
+    pub(crate) fn has_plugin_instrument(&self) -> bool {
+        self.kind == "instrument" && self.instrument_kind == -1
+    }
+
     pub(crate) fn capture_insert_racks(
         &mut self,
         session: &ProjectSession,
         track: TrackId,
         budget: &mut crate::rack_grouping::RackBudget,
     ) {
-        for (chain, family, rack_kind) in [
-            (&mut self.audio_devices, DeviceKind::Audio, 5),
-            (&mut self.midi_effects, DeviceKind::Midi, 6),
+        let node = session
+            .track_index(track)
+            .map(|index| &session.document().manifest()["tracks"][index])
+            .unwrap_or(&Value::Null);
+        for (chain, family, rack_kind, rows) in [
+            (
+                &mut self.audio_devices,
+                DeviceKind::Audio,
+                5,
+                &node["devices"],
+            ),
+            (
+                &mut self.midi_effects,
+                DeviceKind::Midi,
+                6,
+                &node["midiEffects"],
+            ),
         ] {
             for (index, device) in chain.0.iter_mut().flatten().enumerate() {
                 if budget.inserts == 0 {
@@ -284,7 +302,7 @@ impl Track {
                 }
                 device.rack = session.device_id(track, family, index).and_then(|id| {
                     let state = session.rack_state_with_budget(id, &mut budget.reads).ok()?;
-                    let mut rack = budget.insert(&state, Some(id), family)?;
+                    let mut rack = budget.insert(&state, &rows[index], Some(id), family)?;
                     if let Some(controls) = &mut rack.controls
                         && family == DeviceKind::Audio
                     {
@@ -459,7 +477,7 @@ impl Device {
         }
     }
 
-    fn capture_preset_tag(&mut self, node: &Value) {
+    pub(crate) fn capture_preset_tag(&mut self, node: &Value) {
         self.preset_tag = self.parameters.as_ref().and_then(|parameters| {
             ndms_session::preset::PresetTag::capture(node, parameters.len())
         });

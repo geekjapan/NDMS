@@ -662,7 +662,7 @@ fn stage_other_edit<'js>(
             None => ctx.json_parse("-1"),
         };
     }
-    if edit.maps_plugin(&mut state.project)
+    if (edit.maps_plugin(&mut state.project) || edit.regroups_plugin(&state.project))
         && (!state.local_run
             || !matches!(
                 state.declaration.as_ref().map(|tool| tool.can),

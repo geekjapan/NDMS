@@ -1472,12 +1472,15 @@ pub enum Command {
         midi: (i32, i32),
         instrument: bool,
         effects: (i32, i32),
+        /// The plug-ins that the run may hold, beside Custom audio effects. None allows neither.
+        approved: Option<std::sync::Arc<[(crate::PluginId, DeviceKind)]>>,
     },
     #[serde(skip)]
     UngroupRack {
         track: Option<TrackId>,
         family: crate::rack_layout::GroupFamily,
         index: usize,
+        approved: Option<std::sync::Arc<[(crate::PluginId, DeviceKind)]>>,
     },
     #[serde(skip)]
     EditInsertRack {

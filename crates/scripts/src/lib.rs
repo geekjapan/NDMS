@@ -800,7 +800,7 @@ impl ScriptHost {
                     layout.hide_local_names(session.document().manifest());
                     rack_layouts.insert(public_id, layout);
                     if rack == rack::RackKind::Instrument
-                        && let Some(restoration) = rack_budget.capture(&state)
+                        && let Some(restoration) = rack_budget.capture(&state, &track["instrument"])
                     {
                         if state.chains[0]
                             .sampler
@@ -1290,7 +1290,8 @@ impl ScriptHost {
             );
         plugin_catalog.mark_rack_plugins(&mut project);
         for (index, mut edit) in output.edits.into_iter().enumerate() {
-            if edit.maps_plugin(&mut project)
+            let plugins = edit.maps_plugin(&mut project) || edit.regroups_plugin(&project);
+            if plugins
                 && (!direct_change
                     || run.live_publication.is_none()
                     || output
@@ -1674,7 +1675,7 @@ impl ScriptHost {
                 .stage_rack_grouping(&mut project)
                 .map_err(ScriptError::Input)?
             {
-                commands.push(staged.command(&ids)?);
+                commands.push(staged.command(&ids, || plugin_catalog.editable())?);
             } else if let Some((staged, _)) = edit
                 .stage_insert_macros(&mut project)
                 .map_err(ScriptError::Input)?
@@ -1819,7 +1820,6 @@ impl ScriptHost {
                                 expected_length,
                             })
                         }
-                        arrangement::EditResult::CaptureScene { at, active } => {
                         arrangement::EditResult::Consolidated {
                             renders_audio: renders,
                             ..
@@ -1827,6 +1827,7 @@ impl ScriptHost {
                             renders_audio |= renders;
                             None
                         }
+                        arrangement::EditResult::CaptureScene { at, active } => {
                             let active = active
                                 .into_iter()
                                 .map(|(track, scene)| {

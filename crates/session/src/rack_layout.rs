@@ -7,7 +7,7 @@ pub use ndms_racks::{
     Chain, Child, Payload, RackKind, RackState,
     grouping::{
         DRUM_BASE, Family as GroupFamily, GroupPlan, MIDI_BASE, can_group_instrument,
-        group_chain_name,
+        group_chain_name, group_effect_name,
         paths::{Address as RackAddress, automation_address, set_automation_address},
         plan_runs, remap_group, remap_ungroup,
     },
