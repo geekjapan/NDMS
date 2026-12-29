@@ -209,7 +209,10 @@ pub(crate) struct DeviceEditor {
     compare: Compare,
     instrument_menu: Option<(Stamp, TrackId, Option<InstrumentMenu>)>,
     instrument_transfer: Option<transfer::InstrumentTransfer>,
+    transfers: transfer::Transfers,
     instrument_values: Option<InstrumentValues>,
+    /// The controls that running instrument plug-ins offer to CV cables.
+    pub(crate) cv_ports: crate::studio::CvPorts,
     aurora: aurora::Editor,
     sampler: sampler::Editor,
     rhythm_waveform: sampler::source::Source,
@@ -680,6 +683,9 @@ impl DeviceEditor {
         });
         self.plugins.rack_parameters = session.map_or_else(Default::default, |session| {
             playback.rack_hosted_parameters(session)
+        });
+        self.cv_ports = session.map_or_else(Default::default, |session| {
+            playback.instrument_cv_ports(session)
         });
     }
 
@@ -2178,7 +2184,14 @@ impl DeviceEditor {
                             },
                             &params,
                             commands,
-                            live.map_or(&[][..], |(scope, _, _)| scope),
+                            mosaic::Live {
+                                scope: observed,
+                                loaded: self
+                                    .device_meters
+                                    .as_ref()
+                                    .and_then(|m| m.instrument_reader(chain.session, chain.track))
+                                    .and_then(|(index, reader)| reader.mosaic(index)),
+                            },
                         ),
                         Some(18) => twin::show(
                             ui,

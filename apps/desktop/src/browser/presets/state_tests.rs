@@ -273,6 +273,28 @@ fn mosaic_saves_its_program_with_samples_that_nota_can_open() {
         session.redo(session.stamp()).unwrap();
         assert_eq!(loaded(&session).as_ref(), Some(&expected));
     }
+    // Nota plays the zones it can and counts the files it cannot read (MosaicProgram.cpp 163-233).
+    let mut partial = file.clone();
+    let program = format!(
+        "mosaic 1\nfile {}/absent.wav\nfile {reference}\ngroup\nzone f=0 root=48\nzone root=60 f=1\n",
+        reference.rsplit_once('/').unwrap().0
+    );
+    partial["MosaicProgram"] = program.into();
+    #[cfg(unix)]
+    {
+        let mut device = file.clone();
+        device["MosaicProgram"] = "mosaic 1\nfile /dev/zero\ngroup\nzone f=0 root=60\n".into();
+        let error = import(&device, temp.path()).err().unwrap();
+        assert!(error.contains("not a file"), "{error}");
+    }
+    let mut session = instrument(17);
+    let partial = import(&partial, temp.path()).unwrap();
+    apply(&mut session, DeviceKind::Instrument, &partial);
+    let layout = session.mosaic_layout(session.track_id(0).unwrap()).unwrap();
+    assert_eq!(layout.missing_on_import, 1);
+    assert_eq!(layout.zones.len(), 1);
+    assert_eq!([layout.zones[0].file, layout.zones[0].root.into()], [0, 60]);
+
     std::fs::remove_file(&sample).unwrap();
     let error = import(&file, temp.path()).err().unwrap();
     assert!(error.contains("sample"), "{error}");

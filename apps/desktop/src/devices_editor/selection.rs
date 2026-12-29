@@ -132,7 +132,7 @@ impl DeviceEditor {
         }
     }
 
-    fn show_selection(&mut self, ids: Vec<DeviceId>) {
+    pub(super) fn show_selection(&mut self, ids: Vec<DeviceId>) {
         self.select_one(ids.first().copied());
         self.selection.members = ids;
         self.reveal = self.selected;
@@ -992,12 +992,6 @@ fn move_to_track_menu(
             }
             has_destination = true;
             let name = track_name(destination, index);
-            if selected.iter().any(|member| {
-                ndms_session::effect_uses_sidechain(chain.node, member.stage, member.slot, index)
-            }) {
-                ui.add_enabled(false, Button::new(format!("{name} (sidechain source)")));
-                continue;
-            }
             if ui.button(name).clicked() {
                 commands.extend(effect_transfer_commands(
                     selected,
@@ -1036,7 +1030,7 @@ fn chain_cards(chain: Chain<'_>) -> Vec<Card<'_>> {
     track_cards(chain.session, chain.track, chain.node)
 }
 
-fn track_cards<'a>(
+pub(super) fn track_cards<'a>(
     session: &ProjectSession,
     track: TrackId,
     node: &'a serde_json::Value,

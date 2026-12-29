@@ -519,13 +519,6 @@ impl Sidechains {
         if source.frozen || destination.frozen {
             return Err("frozen instruments cannot be transferred");
         }
-        if destination
-            .nested
-            .iter()
-            .any(|(host, key)| instrument_host(*host) && key.source.is_some())
-        {
-            return Err("instrument replacement would affect routed children");
-        }
         let mut key = source.instrument;
         let mut nested: Vec<_> = source
             .nested
@@ -543,6 +536,9 @@ impl Sidechains {
         let destination = self.tracks.get_mut(&target).unwrap();
         destination.instrument = key;
         destination.bypassed = bypassed;
+        destination
+            .nested
+            .retain(|(host, _)| !instrument_host(*host));
         destination.nested.extend(nested);
         Ok(cleared)
     }
