@@ -551,9 +551,7 @@ impl Editor {
                     && let Some(wire) = cables.selected()
                 {
                     if wire.from.1 == Jack::Cv {
-                        if scope.is_none() {
-                            cv::remove(session, wire, input);
-                        }
+                        cv::remove(session, wire, input);
                     } else {
                         input
                             .commands

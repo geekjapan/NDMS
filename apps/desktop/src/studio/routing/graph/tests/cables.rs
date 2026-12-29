@@ -179,3 +179,52 @@ fn f0317_delete_needs_a_clicked_cable_and_nodes_or_empty_space_clear_it() {
     assert!(graph.shows("The device order fixes this connection."));
     assert!(graph.delete(&session).is_empty());
 }
+
+// Nota removes both kinds of CV cable in either view (ModularView.cs 2205-2212).
+#[test]
+fn f0317_delete_removes_parameter_and_math_cv_cables_in_both_views() {
+    let mut session = ProjectSession::new(project(json!([
+        {"type":0, "name":"Source", "modulators":[{"id":3, "kind":4}, {"id":7, "kind":5}],
+         "devices":[{"name":"First Gain", "builtinKind":4, "params":[-7.0, 0.0]}]}
+    ])));
+    let mut graph = Surface::new(&session);
+    let math = graph.patch(&session, "Macro 3 · CV out", "Math 7 · CV A in");
+    session.apply(session.stamp(), &math).unwrap();
+    graph.frame(&session, vec![]);
+    graph.patch(
+        &session,
+        "Macro 3 · CV out",
+        "First Gain · CV parameter input",
+    );
+    graph.frame(&session, vec![]);
+    let link = graph.click(&session, "Gain").commands;
+    session.apply(session.stamp(), &link).unwrap();
+    let before = session.document().manifest().clone();
+    for track_view in [false, true] {
+        for target in ["Math 7 · CV A in", "First Gain · CV in"] {
+            let mut graph = Surface::new(&session);
+            if track_view {
+                graph.click(&session, "Track diagram");
+                graph.frame(&session, vec![]);
+            }
+            let at = graph.cable("Macro 3 · CV out", target);
+            assert!(graph.press_at(&session, at).is_empty());
+            let commands = graph.delete(&session);
+            assert_eq!(commands.len(), 1, "{target}, track view {track_view}");
+            session.apply(session.stamp(), &commands).unwrap();
+            let after = session.document().manifest().clone();
+            assert_ne!(after, before, "{target}, track view {track_view}");
+            let parameter = target.starts_with("First");
+            assert_eq!(
+                after["tracks"][0]["cvLinks"] == before["tracks"][0]["cvLinks"],
+                !parameter
+            );
+            assert_eq!(
+                after["tracks"][0]["modulators"] == before["tracks"][0]["modulators"],
+                parameter
+            );
+            session.undo(session.stamp()).unwrap();
+            assert_eq!(session.document().manifest(), &before);
+        }
+    }
+}
