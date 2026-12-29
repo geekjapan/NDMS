@@ -398,6 +398,14 @@ fn convolution(ui: &mut Ui, panel: &mut Panel<'_>, slot: &IrSlot<'_>, c: &Contro
     let source_rect = rect.shrink2(egui::vec2(6.0, 8.0));
     let mut start = panel.value(START);
     let mut end = panel.value(END);
+    // ChamberViews.cs:126,273
+    let hot = gesture
+        .map(|g| g.start)
+        .or_else(|| plot.response.hover_pos())
+        .map(|at| {
+            let x = x_fraction(source_rect, at.x);
+            (x - start).abs() > (x - end).abs()
+        });
     if let Some(g) = gesture {
         let initial = x_fraction(source_rect, g.start.x);
         let next = x_fraction(source_rect, g.at.x);
@@ -506,7 +514,13 @@ fn convolution(ui: &mut Ui, panel: &mut Panel<'_>, slot: &IrSlot<'_>, c: &Contro
     for (value, inward) in [(start, 4.0), (end, -4.0)] {
         let x = x_at(source_rect, value);
         let y = source_rect.top();
-        let stroke = Stroke::new(1.5, role("VizInk"));
+        // ChamberViews.cs:274
+        let ink = role(if hot == Some(inward < 0.0) {
+            "AccentBright"
+        } else {
+            "VizInk"
+        });
+        let stroke = Stroke::new(1.5, ink);
         painter.vline(x, source_rect.y_range(), stroke);
         painter.hline(x.min(x + inward)..=x.max(x + inward), y, stroke);
     }
@@ -602,6 +616,12 @@ fn decay(ui: &mut Ui, panel: &mut Panel<'_>) {
             egui::pos2(x_at(graph, fraction(hz)), graph.bottom() - 4.0),
         ]
     };
+    let hot = plot
+        .drag(ui)
+        .map(|g| g.start)
+        .or_else(|| plot.response.hover_pos())
+        .filter(|_| !frozen)
+        .map(|at| nearest(at, &handles(d, damping)));
     if let Some(g) = plot.drag(ui).filter(|_| !frozen) {
         let points = handles(d, damping);
         let i = nearest(g.start, &points);
@@ -649,19 +669,34 @@ fn decay(ui: &mut Ui, panel: &mut Panel<'_>) {
     }
     ui.painter().add(Shape::dashed_line(
         &[egui::pos2(points[3].x, graph.top()), points[3]],
-        Stroke::new(1.0, role("Accent").gamma_multiply_u8(0x90)),
+        Stroke::new(
+            1.0,
+            if hot == Some(3) {
+                role("AccentBright")
+            } else {
+                role("Accent").gamma_multiply_u8(0x90)
+            },
+        ),
         3.0,
         3.0,
     ));
     for (i, p) in points.into_iter().enumerate() {
-        ui.painter().circle_filled(
+        ui.painter().circle(
             p,
             3.5,
-            if frozen && i != 3 {
-                role("TextDisabled")
+            role(if hot == Some(i) {
+                "AccentBright"
             } else {
-                role("AccentBright")
-            },
+                "BgSunken"
+            }),
+            Stroke::new(
+                1.5,
+                if frozen && i != 3 {
+                    role("TextDisabled")
+                } else {
+                    role("AccentBright")
+                },
+            ),
         );
     }
     ui.horizontal_wrapped(|ui| {
@@ -722,6 +757,7 @@ fn tail_eq(ui: &mut Ui, panel: &mut Panel<'_>) {
             )
         })
     };
+    let held = plot.drag(ui).map(|g| nearest(g.start, &points(bands)));
     if let Some(g) = plot.drag(ui) {
         let i = nearest(g.start, &points(bands));
         let (lo, hi) = CUTS[i];
@@ -743,8 +779,14 @@ fn tail_eq(ui: &mut Ui, panel: &mut Panel<'_>) {
     curve(ui, graph, role("AccentBright"), |x| {
         y(eq_db(bands, panel.rate, frequency(x)))
     });
-    for p in points(bands) {
-        ui.painter().circle_filled(p, 3.5, role("AccentBright"));
+    for (i, p) in points(bands).into_iter().enumerate() {
+        let fill = role(if held == Some(i) {
+            "AccentBright"
+        } else {
+            "BgSunken"
+        });
+        ui.painter()
+            .circle(p, 3.5, fill, Stroke::new(1.5, role("AccentBright")));
     }
     let nodes = points(bands);
     let hit = plot
@@ -864,19 +906,31 @@ fn mix(ui: &mut Ui, panel: &mut Panel<'_>) {
     let block = |at, width| Rect::from_center_size(at, egui::vec2(width, 21.0));
     let width = (area.width() * 0.26).clamp(26.0, 82.0);
     let wide = width >= 66.0;
+    // ChamberViews.cs:749-752
+    let engine = |label: &'static str, on: bool| {
+        let [fill, edge, ink] = if on {
+            ["SurfaceCard", "BorderDefault", "TextPrimary"]
+        } else {
+            ["BgSunken", "TextDisabled", "TextDisabled"]
+        }
+        .map(role);
+        move |ui: &mut Ui| {
+            let widgets = &mut ui.visuals_mut().widgets;
+            widgets.inactive.bg_stroke.color = edge;
+            widgets.hovered.bg_stroke.color = role("AccentBright");
+            ui.add(Button::new(egui::RichText::new(label).color(ink)).fill(fill))
+        }
+    };
     for (index, at, label, on) in [
         (2, conv, if wide { "Convolution" } else { "Conv" }, conv_on),
         (3, algo, if wide { "Algorithm" } else { "Algo" }, algo_on),
     ] {
-        if ui
-            .put(block(at, width), Button::new(label).selected(on))
-            .clicked()
-        {
+        if ui.put(block(at, width), engine(label, on)).clicked() {
             panel.set(index, f64::from(u8::from(!on)));
         }
     }
     if ui
-        .put(block(eq, 24.0), Button::new("EQ").fill(role("SurfaceCard")))
+        .put(block(eq, 24.0), engine("EQ", true))
         .on_hover_text(format!("EQ at {} · Click to move", EQ_POSITIONS[position]))
         .clicked()
     {
