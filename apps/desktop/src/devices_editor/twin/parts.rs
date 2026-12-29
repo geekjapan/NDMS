@@ -11,6 +11,7 @@ use ndms_session::{
 use std::sync::Arc;
 
 use super::{Controls, Gesture, KIND};
+use crate::devices_editor::fields::dimmed;
 
 type Sounds = Arc<Vec<(String, PresetPatch)>>;
 
@@ -143,11 +144,15 @@ pub(super) fn voice(
         controls.number(ui, "voices", "Voices");
         controls.number(ui, &format!("{prefix}.glide"), "Glide");
         controls.toggle(ui, &format!("{prefix}.glidelegato"), "Glide only legato");
-        for (id, label) in [
-            ("unidetune", "Detune"),
-            ("spread", "Spread"),
-            ("drift", "Drift"),
-        ] {
+        let mode = controls.parameter(&format!("{prefix}.voicemode")).1;
+        let alone = (mode * 3.).round() < 3.;
+        dimmed(ui, alone, |ui| {
+            controls.number(ui, &format!("{prefix}.{bank}.unidetune"), "Detune");
+            if alone {
+                ui.weak("Detune works in Unison");
+            }
+        });
+        for (id, label) in [("spread", "Spread"), ("drift", "Drift")] {
             controls.number(ui, &format!("{prefix}.{bank}.{id}"), label);
         }
         ui.label("Spread by");
@@ -170,7 +175,7 @@ pub(super) fn voice(
             );
             controls.number(ui, "share", "Share");
         }
-        ui.label("Bend");
+        ui.label("Bend range");
         controls.choice(ui, "bendrange", &["±2", "±5", "±12", "±24"]);
     });
     if layout >= 0.75 {

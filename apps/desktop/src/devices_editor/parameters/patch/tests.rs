@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use super::super::Control;
 use super::*;
 
 fn registered(kind: i32) -> &'static [ndms_instruments::Parameter] {
@@ -168,4 +169,47 @@ fn every_patch_value_reads_and_types_back() {
             }
         }
     }
+}
+
+#[test]
+fn the_voice_count_names_the_limit_of_the_mode() {
+    // SynthInstrumentCard.cs:383-390, ConsortInstrumentCard.cs:72-85, TwinInstrumentCard.cs:140-147.
+    let label = |kind: i32, values: &[(&str, f64)], active| {
+        let parameters: Vec<_> = registered(kind)
+            .iter()
+            .enumerate()
+            .map(|(index, parameter)| Parameter {
+                index,
+                name: parameter.id.into(),
+                value: values
+                    .iter()
+                    .find(|(id, _)| *id == parameter.id)
+                    .map_or(f64::from(parameter.default), |&(_, value)| value),
+                low: 0.,
+                high: 1.,
+                unit: "",
+                control: Control::Number { integral: false },
+                snapshot: false,
+            })
+            .collect();
+        voices(kind, &parameters, active)
+    };
+    let text = |kind, values: &[(&str, f64)], active| label(kind, values, active).unwrap();
+    assert_eq!(text(0, &[("voicemode", 0.)], 5), "5/16");
+    assert_eq!(text(0, &[("voicemode", 0.5)], 3), "1/1");
+    assert_eq!(text(15, &[("voicemode", 0.), ("truepoly", 0.)], 1), "Mono");
+    assert_eq!(
+        text(15, &[("voicemode", 0.5), ("truepoly", 0.)], 2),
+        "Duo 2/2"
+    );
+    assert_eq!(
+        text(15, &[("voicemode", 1.), ("truepoly", 0.)], 3),
+        "Para 3/4"
+    );
+    assert_eq!(
+        text(15, &[("voicemode", 0.), ("truepoly", 1.)], 9),
+        "Poly 9/16"
+    );
+    assert_eq!(text(18, &[("voices", 0.5)], 6), "6/8");
+    assert_eq!(label(1, &[], 6), None);
 }

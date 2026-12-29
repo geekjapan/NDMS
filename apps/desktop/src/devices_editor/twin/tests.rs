@@ -10,6 +10,8 @@ use serde_json::json;
 use super::*;
 use crate::devices_editor::{parameters::parameters, tests as editor_tests};
 
+mod display;
+
 fn project() -> ProjectSession {
     ProjectSession::new(
         ProjectDocument::new()
@@ -39,6 +41,20 @@ fn live_frame(
     events: Vec<Event>,
     live: Live<'_>,
 ) -> (Vec<ClippedShape>, Vec<Command>) {
+    let (output, commands) =
+        full_frame(ctx, session, width, time, events, live, |_, _, _, _, _| {});
+    (output.shapes, commands)
+}
+
+fn full_frame(
+    ctx: &Context,
+    session: &ProjectSession,
+    width: f32,
+    time: f64,
+    events: Vec<Event>,
+    live: Live<'_>,
+    below: impl Fn(&mut Ui, Card<'_>, Chain<'_>, &[Parameter], &mut Vec<Command>),
+) -> (egui::FullOutput, Vec<Command>) {
     let track = session.track_id(0).unwrap();
     let tracks = session.document().manifest()["tracks"].as_array().unwrap();
     let node = &tracks[0];
@@ -95,10 +111,11 @@ fn live_frame(
                     "{} exceeds {right} at {width} time={time}",
                     ui.min_rect().right()
                 );
+                below(ui, card, chain, &params, &mut commands);
             });
         },
     );
-    (output.shapes, commands)
+    (output, commands)
 }
 
 fn pointer(pos: Pos2, pressed: bool) -> Event {

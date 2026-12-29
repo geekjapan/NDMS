@@ -16,6 +16,7 @@ mod parts;
 mod record;
 mod sequencer;
 mod sound;
+mod views;
 
 #[derive(Default, Clone, Copy)]
 pub(super) struct Live<'a> {
@@ -82,15 +83,53 @@ impl Controls<'_> {
     /// A bare number field; returns the value it shows, which a drag moves before it is written.
     fn field(&mut self, ui: &mut Ui, index: usize, label: &str) -> f64 {
         let parameter = &self.params[index];
-        let (new, _, touch) =
+        let (new, response, touch) =
             super::parameters::instrument_number(ui, self.card, self.chain, parameter, label);
         if let Some(new) = new {
             self.set(index, new);
         }
-        touch
+        let value = touch
             .map(|(value, _)| value)
             .or(new)
-            .unwrap_or(parameter.value())
+            .unwrap_or(parameter.value());
+        self.sides(ui, response, index, value);
+        value
+    }
+
+    /// Marks the other side's value and the one that sounds between the two under a field.
+    fn sides(&self, ui: &Ui, response: egui::Response, index: usize, own: f64) {
+        let registration = ndms_instruments::REGISTRATIONS
+            .iter()
+            .find(|entry| entry.kind == KIND)
+            .expect("registered Twin");
+        let id = registration.parameters[index].id;
+        let Some((part, rest)) = id.split_at_checked(3) else {
+            return;
+        };
+        let (edits_b, control) = match rest.split_at_checked(2) {
+            Some(("a.", control)) => (false, control),
+            Some(("b.", control)) => (true, control),
+            _ => return,
+        };
+        let bank = if edits_b { "a" } else { "b" };
+        let other = self.parameter(&format!("{part}{bank}.{control}")).1;
+        let [a, b] = if edits_b { [other, own] } else { [own, other] };
+        let now = a + (b - a) * self.parameter(&format!("{part}morph")).1;
+        let rect = response.rect;
+        let mark = |value: f64, color| {
+            let x = egui::lerp(rect.shrink(2.).x_range(), value as f32);
+            let y = rect.bottom() - 3.0..=rect.bottom();
+            ui.painter()
+                .vline(x, y, Stroke::new(2., theme::color(color)));
+        };
+        if (other - own).abs() > 1e-4 {
+            mark(other, theme::MUTED);
+        }
+        if (now - own).abs() > 2e-3 {
+            mark(now, theme::AMBER);
+        }
+        let [a, b, now] = [a, b, now].map(|value| self.params[index].text(value));
+        response.on_hover_text(format!("A {a} · B {b} · now {now}"));
     }
 
     fn toggle(&mut self, ui: &mut Ui, id: &str, label: &str) {
@@ -130,6 +169,14 @@ impl Controls<'_> {
 }
 
 const KIND: i32 = 18;
+
+/// The side the card has just turned to, for the graphs under it.
+pub(super) fn turned_to(ui: &Ui, card: Card<'_>) -> Option<usize> {
+    let turned = ui.data(|data| data.get_temp::<(u64, usize)>(Id::new(("twin-turned", card.id))));
+    turned
+        .filter(|(frame, _)| *frame == ui.ctx().cumulative_frame_nr())
+        .map(|(_, side)| side)
+}
 const EDIT_BEAT: &str = "twin-edit-beat";
 
 impl super::DeviceEditor {
@@ -242,7 +289,13 @@ pub(super) fn show(
             ui.selectable_value(&mut side, TwinSide::B, "B")
                 .on_hover_text("Edit side B");
         });
+        let edited = 2 * part as usize + side as usize;
+        let frame = ui.ctx().cumulative_frame_nr();
         ui.data_mut(|data| {
+            if data.get_temp(key.with("edited")).unwrap_or(0) != edited {
+                data.insert_temp(key.with("edited"), edited);
+                data.insert_temp(Id::new(("twin-turned", card.id)), (frame, edited));
+            }
             data.insert_temp(key.with("tab"), tab);
             data.insert_temp(key.with("side"), side);
             data.insert_temp(key.with("part"), part);
@@ -258,6 +311,8 @@ pub(super) fn show(
         ui.horizontal_wrapped(|ui| {
             controls.choice(ui, "mode", &["Single", "Layer", "Split"]);
             controls.number(ui, &format!("{prefix}.morph"), "Morph");
+            views::Morph::read(&controls, live.scope, part == TwinPart::Upper)
+                .show(ui, side == TwinSide::B);
             if !compact {
                 parts::sides(ui, &mut controls, part);
             }
@@ -277,7 +332,7 @@ pub(super) fn show(
         }
         if matches!(tab, Tab::Osc | Tab::Filter | Tab::Env | Tab::Lfo | Tab::Fx) && !compact {
             ui.push_id((tab as u8, side as u8, part as u8), |ui| {
-                sound::show(ui, &mut controls, tab, prefix, bank)
+                sound::show(ui, &mut controls, live, tab, prefix, bank)
             });
         } else if tab == Tab::Voice && !compact {
             parts::voice(ui, &mut controls, key, prefix, bank, live.scope);
@@ -290,6 +345,7 @@ pub(super) fn show(
                 Ok(routes) => {
                     show_matrix(ui, stamp, side, part, &routes, |edit| controls.edit(edit));
                     sound::macros(ui, &mut controls, prefix);
+                    ui.weak("Macros are sources in the matrix");
                 }
                 Err(error) => {
                     ui.label(
@@ -511,7 +567,8 @@ fn show_matrix(
         .clamp(1.0, 6.0) as usize;
     let width =
         ((ui.available_width() - count as f32 * spacing) / (count + 1) as f32).clamp(1.0, 100.0);
-    let (mut sources, mut destinations): (Vec<u8>, Vec<u8>) =
+    // The rows and columns on show, and the one of each picked last, which stays put.
+    let (mut sources, mut destinations, mut kept): (Vec<u8>, Vec<u8>, [Option<u8>; 2]) =
         ui.data(|data| data.get_temp(key)).unwrap_or_default();
     let rows = unique_count(used_sources(), TWIN_ROUTE_SOURCES.len()).clamp(6, 8);
     fit_axis(
@@ -520,6 +577,7 @@ fn show_matrix(
         DEFAULT_SOURCES,
         rows,
         TWIN_ROUTE_SOURCES.len(),
+        kept[0],
     );
     fit_axis(
         &mut destinations,
@@ -527,6 +585,7 @@ fn show_matrix(
         DEFAULT_DESTINATIONS,
         count,
         TWIN_ROUTE_DESTINATIONS.len(),
+        kept[1],
     );
 
     let hidden: Vec<_> = routes
@@ -551,12 +610,14 @@ fn show_matrix(
                     {
                         continue;
                     }
-                    if !sources.contains(&route.source) {
-                        sources[rows - 1] = route.source;
-                    }
-                    if !destinations.contains(&route.destination) {
-                        destinations[count - 1] = route.destination;
-                    }
+                    bring(&mut sources, route.source, used_sources(), kept[0]);
+                    bring(
+                        &mut destinations,
+                        route.destination,
+                        used_destinations(),
+                        kept[1],
+                    );
+                    kept = [Some(route.source), Some(route.destination)];
                     ui.close();
                 }
             });
@@ -573,7 +634,7 @@ fn show_matrix(
         .show(ui, |ui| {
             ui.label("Source");
             for column in 0..destinations.len() {
-                axis_picker(
+                let picked = axis_picker(
                     ui,
                     ("destination", column),
                     &mut destinations,
@@ -581,10 +642,11 @@ fn show_matrix(
                     TWIN_ROUTE_DESTINATIONS,
                     width,
                 );
+                kept[1] = picked.or(kept[1]);
             }
             ui.end_row();
             for row in 0..sources.len() {
-                axis_picker(
+                let picked = axis_picker(
                     ui,
                     ("source", row),
                     &mut sources,
@@ -592,6 +654,7 @@ fn show_matrix(
                     TWIN_ROUTE_SOURCES,
                     width,
                 );
+                kept[0] = picked.or(kept[0]);
                 let source = sources[row];
                 for &destination in &destinations {
                     let current = routes
@@ -695,7 +758,7 @@ fn show_matrix(
         }
         None => ui.memory_mut(|memory| memory.surrender_focus(field_id)),
     }
-    ui.data_mut(|data| data.insert_temp(key, (sources, destinations)));
+    ui.data_mut(|data| data.insert_temp(key, (sources, destinations, kept)));
 }
 
 fn valid_axis(id: u8, table_len: usize) -> bool {
@@ -714,12 +777,11 @@ fn fit_axis(
     defaults: &[u8],
     capacity: usize,
     table_len: usize,
+    kept: Option<u8>,
 ) {
+    let used: Vec<u8> = used.filter(|id| valid_axis(*id, table_len)).collect();
     entries.truncate(capacity);
-    for id in used
-        .filter(|id| valid_axis(*id, table_len))
-        .chain(defaults.iter().copied())
-    {
+    for id in used.iter().chain(defaults).copied() {
         if entries.len() == capacity {
             break;
         }
@@ -727,6 +789,30 @@ fn fit_axis(
             entries.push(id);
         }
     }
+    // A route that is not on show takes a row without one.
+    for &id in used.iter() {
+        if !entries.contains(&id)
+            && let Some(free) = free_axis(entries, &used, kept)
+        {
+            entries[free] = id;
+        }
+    }
+}
+
+fn free_axis(entries: &[u8], used: &[u8], kept: Option<u8>) -> Option<usize> {
+    entries
+        .iter()
+        .rposition(|id| Some(*id) != kept && !used.contains(id))
+}
+
+/// Puts an entry on show, in the last row without a route if there is one.
+fn bring(entries: &mut [u8], id: u8, used: impl Iterator<Item = u8>, kept: Option<u8>) {
+    if entries.contains(&id) {
+        return;
+    }
+    let free = free_axis(entries, &used.collect::<Vec<_>>(), kept);
+    let last = entries.len() - 1;
+    entries[free.unwrap_or(last)] = id;
 }
 
 fn axis_picker(
@@ -736,14 +822,22 @@ fn axis_picker(
     at: usize,
     names: &[&str],
     width: f32,
-) {
+) -> Option<u8> {
     let selected = visible[at];
-    if let Some(choice) = ComboBox::from_id_salt(salt)
+    let mut section = "";
+    let picked = ComboBox::from_id_salt(salt)
         .width(width)
         .truncate()
         .selected_text(names[usize::from(selected)])
         .show_ui(ui, |ui| {
             names.iter().enumerate().skip(1).find_map(|(id, name)| {
+                let group = axis_section(names, id);
+                if group != section {
+                    section = group;
+                    if !group.is_empty() {
+                        ui.weak(group);
+                    }
+                }
                 if ui.selectable_label(id as u8 == selected, *name).clicked() {
                     ui.close();
                     Some(id as u8)
@@ -753,14 +847,27 @@ fn axis_picker(
             })
         })
         .inner
-        .flatten()
-    {
+        .flatten();
+    if let Some(choice) = picked {
         if let Some(previous) = visible.iter().position(|&id| id == choice) {
             visible.swap(at, previous);
         } else {
             visible[at] = choice;
         }
     }
+    picked
+}
+
+/// The section a name shares with its neighbours: "Ladder" for "Ladder Cutoff".
+fn axis_section<'a>(names: &[&'a str], id: usize) -> &'a str {
+    let section = |name: &'a str| name.split_once(' ').map_or("", |(section, _)| section);
+    let own = section(names[id]);
+    let shared = [id.checked_sub(1), Some(id + 1)]
+        .into_iter()
+        .flatten()
+        .filter_map(|id| names.get(id))
+        .any(|name| section(name) == own);
+    if shared { own } else { "" }
 }
 
 fn route_label(source: u8, destination: u8) -> String {
@@ -814,6 +921,22 @@ fn route_cell(
             format!("{title}, {text}"),
         )
     });
+    // The other side's depth, where it differs.
+    if let Some(route) = route
+        && (route.depth_a - route.depth_b).abs() > 0.004
+    {
+        let other = if side == TwinSide::A {
+            route.depth_b
+        } else {
+            route.depth_a
+        };
+        let rect = response.rect;
+        ui.painter().vline(
+            egui::lerp(rect.shrink(2.).x_range(), (other + 1.) / 2.),
+            rect.bottom() - 4.0..=rect.bottom(),
+            Stroke::new(2., theme::color(theme::MUTED)),
+        );
+    }
 
     let popup = egui::Popup::context_menu(&response);
     let menu_id = popup.get_id();

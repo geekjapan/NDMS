@@ -12,6 +12,7 @@ use crate::{editor::note_name, mixer, theme};
 
 const RATES: &[&str] = &["1/4", "1/8", "1/8T", "1/16", "1/16T", "1/32"];
 const LENGTHS: [u8; 8] = [4, 8, 12, 16, 24, 32, 48, 64];
+const TURN_ON: &str = "Turn the sequencer on to play it";
 
 #[derive(Clone, Copy)]
 struct Selection {
@@ -34,7 +35,13 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, live: super::Live<'
             arp
         })
         .inner;
+    let on = controls.parameter("seq.on").1 >= 0.5;
     if arp {
+        ui.weak(if on {
+            "Hold a chord to play the arpeggio"
+        } else {
+            TURN_ON
+        });
         ui.horizontal_wrapped(|ui| {
             controls.choice(
                 ui,
@@ -79,6 +86,13 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, live: super::Live<'
         }
     };
     let length = data.steps.len() as u8;
+    ui.weak(if !on {
+        TURN_ON
+    } else if data.steps.iter().all(|step| step.notes.is_empty()) {
+        "The pattern is empty. Add a note to a step, or record one"
+    } else {
+        "Hold a key or start playback to hear the pattern"
+    });
     let cursor = ui
         .horizontal_wrapped(|ui| {
             let input = live.reader.and_then(|(track, r)| r.twin_input(track));

@@ -71,7 +71,7 @@ mod window;
 mod xl;
 use compare::Compare;
 pub(crate) use compare::CompareEdit;
-use parameters::{AutomationEditor, parameter_groups, parameters};
+use parameters::{AutomationEditor, parameter_groups, parameters, patch};
 use racks::{RackInspector, rack_kind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1976,6 +1976,14 @@ impl DeviceEditor {
                         meters.read(chain.session, chain.track, &mut scope, &mut audio)
                     });
                     let observed = live.map_or(&[][..], |(scope, _, _)| scope);
+                    let voices = self
+                        .device_meters
+                        .as_ref()
+                        .and_then(|meters| meters.active_voices(chain.session, chain.track))
+                        .and_then(|active| patch::voices(instrument_kind?, &params, active));
+                    if let Some(voices) = voices {
+                        ui.label(theme::secondary(format!("Voices {voices}")));
+                    }
                     match instrument_kind {
                         Some(0) => synth::show(ui, card, chain, &params, commands, live, true),
                         Some(1) => self.sampler.show(

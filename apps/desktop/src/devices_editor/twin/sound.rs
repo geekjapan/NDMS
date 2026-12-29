@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors.
 // Control groupings and selector positions from TwinInstrumentCard at ea4778c2.
-use super::{Controls, Tab};
+use super::{Controls, Live, Tab, views};
+use crate::devices_editor::fields::dimmed;
 use eframe::egui::Ui;
 
 const DIVISIONS: &[&str] = &[
@@ -37,13 +38,22 @@ fn selector(ui: &mut Ui, items: &[&str]) -> usize {
     choice
 }
 
-pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, tab: Tab, part: &str, bank: &str) {
+pub(super) fn show(
+    ui: &mut Ui,
+    controls: &mut Controls<'_>,
+    live: Live<'_>,
+    tab: Tab,
+    part: &str,
+    bank: &str,
+) {
     let side = format!("{part}.{bank}.");
+    let address = [usize::from(part == "up"), usize::from(bank == "b")];
     let id = |suffix: &str| format!("{side}{suffix}");
     match tab {
         Tab::Osc => {
             for n in 1..=2 {
                 ui.strong(format!("Oscillator {n}"));
+                views::wave(ui, controls, &side, n);
                 numbers(
                     ui,
                     controls,
@@ -70,6 +80,7 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, tab: Tab, part: &st
                 &[("fm21", "FM 2 → 1"), ("fmfilt", "Filter FM")],
             );
             ui.strong("Noise");
+            views::noise(ui, controls, &side);
             numbers(
                 ui,
                 controls,
@@ -94,13 +105,14 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, tab: Tab, part: &st
                 ui.horizontal_wrapped(|ui| {
                     if prefix == "mm" {
                         controls.number(ui, &id("mmmode"), "Mode");
-                        ui.weak("LP · BP · HP · Notch");
+                        ui.weak("LP · BP · HP · notch");
                     } else {
                         ui.label("Slope");
                         controls.choice(ui, &id("ldslope"), &["12 dB", "24 dB"]);
                     }
                 });
             }
+            views::route(ui, controls, &side);
             numbers(
                 ui,
                 controls,
@@ -143,6 +155,7 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, tab: Tab, part: &st
         }
         Tab::Lfo => {
             let n = selector(ui, &["LFO 1", "LFO 2", "LFO 3"]) + 1;
+            views::lfo(ui, controls, live, (address[0], address[1], n - 1));
             let prefix = id(&format!("lfo{n}"));
             let lfo = |suffix: &str| format!("{prefix}{suffix}");
             ui.horizontal_wrapped(|ui| {
@@ -175,50 +188,69 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, tab: Tab, part: &st
                 );
             }
             numbers(ui, controls, &side, &[("vibamt", "Vibrato")]);
+            ui.weak("Vibrato: LFO 1 × mod wheel");
         }
         Tab::Fx => {
-            controls.toggle(ui, &format!("{part}.fxon"), "Part FX");
+            ui.horizontal_wrapped(|ui| {
+                controls.toggle(ui, &format!("{part}.fxon"), "Part FX");
+                ui.weak("Off bypasses all three");
+            });
+            // An effect that is off stays editable.
+            let off = |controls: &Controls<'_>, on: &str| controls.parameter(&id(on)).1 < 0.5;
             ui.horizontal_wrapped(|ui| {
                 controls.toggle(ui, &id("modfxon"), "Mod FX");
-                controls.choice(
-                    ui,
-                    &id("modfxtype"),
-                    &["Chorus", "Flanger", "Phaser", "Ensemble"],
-                );
-            });
-            numbers(
-                ui,
-                controls,
-                &id("modfx"),
-                &[("rate", "Rate"), ("depth", "Depth"), ("mix", "Mix")],
-            );
-            ui.horizontal_wrapped(|ui| {
-                controls.toggle(ui, &id("dlyon"), "Delay");
-                controls.toggle(ui, &id("dlysync"), "Sync");
-                controls.toggle(ui, &id("dlypingpong"), "Ping-pong");
-                if controls.parameter(&id("dlysync")).1 >= 0.5 {
+                dimmed(ui, off(controls, "modfxon"), |ui| {
                     controls.choice(
                         ui,
-                        &id("dlydiv"),
-                        &["1/16", "1/8T", "1/8", "1/8.", "1/4T", "1/4", "1/4.", "1/2"],
+                        &id("modfxtype"),
+                        &["Chorus", "Flanger", "Phaser", "Ensemble"],
                     );
-                } else {
-                    controls.number(ui, &id("dlytime"), "Time");
-                }
+                });
             });
-            numbers(
-                ui,
-                controls,
-                &id("dly"),
-                &[("fb", "Feedback"), ("mix", "Mix")],
-            );
+            dimmed(ui, off(controls, "modfxon"), |ui| {
+                views::sweep(ui, controls, &side, address);
+                numbers(
+                    ui,
+                    controls,
+                    &id("modfx"),
+                    &[("rate", "Rate"), ("depth", "Depth"), ("mix", "Mix")],
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                controls.toggle(ui, &id("dlyon"), "Delay");
+                dimmed(ui, off(controls, "dlyon"), |ui| {
+                    controls.toggle(ui, &id("dlysync"), "Sync");
+                    controls.toggle(ui, &id("dlypingpong"), "Ping-pong");
+                    if controls.parameter(&id("dlysync")).1 >= 0.5 {
+                        controls.choice(
+                            ui,
+                            &id("dlydiv"),
+                            &["1/16", "1/8T", "1/8", "1/8.", "1/4T", "1/4", "1/4.", "1/2"],
+                        );
+                    } else {
+                        controls.number(ui, &id("dlytime"), "Time");
+                    }
+                });
+            });
+            dimmed(ui, off(controls, "dlyon"), |ui| {
+                views::delay(ui, controls, &side);
+                numbers(
+                    ui,
+                    controls,
+                    &id("dly"),
+                    &[("fb", "Feedback"), ("mix", "Mix")],
+                );
+            });
             controls.toggle(ui, &id("revon"), "Reverb");
-            numbers(
-                ui,
-                controls,
-                &id("rev"),
-                &[("size", "Size"), ("damp", "Damping"), ("mix", "Mix")],
-            );
+            dimmed(ui, off(controls, "revon"), |ui| {
+                views::tail(ui, controls, &side);
+                numbers(
+                    ui,
+                    controls,
+                    &id("rev"),
+                    &[("size", "Size"), ("damp", "Damping"), ("mix", "Mix")],
+                );
+            });
         }
         _ => unreachable!(),
     }

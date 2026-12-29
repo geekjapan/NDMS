@@ -18,7 +18,7 @@ use super::{Card, Chain, Target, controls};
 use crate::{
     devices_editor::{
         aurora, device_name, mosaic,
-        parameters::{Parameter, parameter_groups, parameters},
+        parameters::{Parameter, parameter_groups, parameters, patch},
         registered_slug, sampler,
     },
     settings::Language,
@@ -397,6 +397,12 @@ impl Page {
                 let mut values = [0.; ndms_instruments::GRAIN_SCOPE_VALUES];
                 let count = rack.map_or(0, |(rack, i)| rack.instrument_scope(i, &mut values));
                 let scope = &values[..count];
+                let voices = rack
+                    .and_then(|(rack, i)| u32::try_from(rack.voice_count(i)?).ok())
+                    .and_then(|active| patch::voices(self.builtin, params, active));
+                if let Some(voices) = voices {
+                    ui.label(theme::secondary(format!("Voices {voices}")));
+                }
                 match self.builtin {
                     0 => synth::show(ui, card, chain, params, &mut edits, None, false),
                     sampler::KIND => {

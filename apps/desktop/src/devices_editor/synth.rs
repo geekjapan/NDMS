@@ -8,7 +8,12 @@ use ndms_session::{
     preset::{PresetTag, PresetTarget, factory_catalog},
 };
 
-use super::{Card, Chain, envelope, filter_graph, parameters::Parameter};
+use super::{
+    Card, Chain, envelope,
+    fields::dimmed,
+    filter_graph,
+    parameters::{Parameter, instrument_control},
+};
 use crate::theme;
 
 #[cfg(test)]
@@ -187,14 +192,12 @@ pub(super) fn show(
             )));
             filter(ui, commands);
             ui.horizontal_wrapped(|ui| {
-                for (id, label) in [
-                    ("cutoff", "Cutoff"),
-                    ("resonance", "Resonance"),
-                    ("attack", "Attack"),
-                    ("release", "Release"),
-                ] {
-                    number(ui, id, label, commands);
-                }
+                dimmed(ui, mode == 0, |ui| {
+                    number(ui, "cutoff", "Cutoff", commands);
+                    number(ui, "resonance", "Resonance", commands);
+                });
+                number(ui, "attack", "Attack", commands);
+                number(ui, "release", "Release", commands);
             });
             return;
         }
@@ -211,6 +214,11 @@ pub(super) fn show(
             ] {
                 ui.selectable_value(&mut tab, page, label);
             }
+            ui.weak(match tab {
+                Tab::Osc => "wave · pulse width · detune",
+                Tab::Env => "attack · decay · sustain · release",
+                Tab::Filter => "type · cutoff · resonance · envelope",
+            });
         });
         ui.data_mut(|data| data.insert_temp(key, tab));
 
@@ -228,7 +236,10 @@ pub(super) fn show(
                 );
                 ui.horizontal_wrapped(|ui| {
                     choice(ui, "wave", "Wave", WAVES, commands);
-                    number(ui, "pulsewidth", "Pulse width", commands);
+                    // The width shapes the square alone. It stays editable.
+                    dimmed(ui, wave != 1, |ui| {
+                        number(ui, "pulsewidth", "Pulse width", commands);
+                    });
                     number(ui, "detune", "Detune", commands);
                     choice(
                         ui,
@@ -258,19 +269,28 @@ pub(super) fn show(
                     ] {
                         number(ui, id, label, commands);
                     }
+                    if let Some((index, amount)) = parameter("velamp") {
+                        velocity(ui, amount, |ui, response, value| {
+                            instrument_control(ui, response, card, chain, index);
+                            commands.extend(value.map(|value| edit(index, value)));
+                        });
+                    }
                 });
             }
             Tab::Filter => {
                 filter(ui, commands);
                 ui.horizontal_wrapped(|ui| {
                     choice(ui, "filtype", "Type", FILTERS, commands);
-                    for (id, label) in [
-                        ("cutoff", "Cutoff"),
-                        ("resonance", "Resonance"),
-                        ("filenv", "Env → Cutoff"),
-                    ] {
-                        number(ui, id, label, commands);
-                    }
+                    let off = parameter("filtype").is_none_or(|(_, value)| value * 3.0 < 0.5);
+                    dimmed(ui, off, |ui| {
+                        for (id, label) in [
+                            ("cutoff", "Cutoff"),
+                            ("resonance", "Resonance"),
+                            ("filenv", "Env → Cutoff"),
+                        ] {
+                            number(ui, id, label, commands);
+                        }
+                    });
                 });
             }
         };
@@ -312,6 +332,29 @@ pub(super) fn show(
             rail(ui, commands);
         }
     });
+}
+
+/// Turns velocity tracking off, and back on at the amount it had.
+fn velocity(ui: &mut Ui, amount: f64, change: impl FnOnce(&mut Ui, &egui::Response, Option<f64>)) {
+    let key = ui.id().with("velocity-amount");
+    let mut on = amount > 1e-3;
+    let text = if on {
+        format!("Vel → Vol {:.0}%", amount * 100.0)
+    } else {
+        "Vel → Vol off".into()
+    };
+    let response = ui.checkbox(&mut on, text);
+    let value = response.changed().then(|| {
+        if on {
+            ui.data(|data| data.get_temp(key)).unwrap_or(0.05)
+        } else {
+            0.0
+        }
+    });
+    if amount > 1e-3 {
+        ui.data_mut(|data| data.insert_temp(key, amount.max(0.05)));
+    }
+    change(ui, &response, value);
 }
 
 fn oscillator(ui: &mut Ui, wave: usize, pulse_width: f64, unison: usize, cents: f64) {

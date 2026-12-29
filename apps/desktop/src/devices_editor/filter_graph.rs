@@ -84,6 +84,11 @@ fn show_inner(
     ui.push_id(("filter-graph", card.id), |ui| {
         let selection = ui.id().with("filter");
         let mut selected = ui.data(|data| data.get_temp::<usize>(selection).unwrap_or_default());
+        if registration.slug == "twin"
+            && let Some(side) = super::twin::turned_to(ui, card)
+        {
+            selected = side;
+        }
         if let Some((index, _)) = target {
             selected = index;
         } else if choices.len() > 1 {

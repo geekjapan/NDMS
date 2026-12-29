@@ -16,7 +16,7 @@ use crate::{mixer, theme};
 pub(super) mod focus;
 pub(super) mod graph_entry;
 pub(super) mod numbers;
-mod patch;
+pub(super) mod patch;
 pub(super) mod units;
 use focus::Scope;
 use units::Quantity;
@@ -123,6 +123,14 @@ impl Parameter {
             value: self.value,
             low: self.low,
             high: self.high,
+        }
+    }
+
+    /// How a stored value of this control reads.
+    pub(super) fn text(&self, value: f64) -> String {
+        match self.control {
+            Control::Physical(quantity, _) => quantity.format(value),
+            _ => format!("{value:.3}"),
         }
     }
 

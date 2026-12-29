@@ -6,6 +6,7 @@
 use ndms_instruments::twin_authoring::{TWIN_ROUTE_DESTINATIONS, TWIN_ROUTE_SOURCES};
 use ndms_instruments::units::pendulum;
 
+use super::Parameter;
 use super::units::Quantity::{self, Card, Choices};
 use crate::devices_editor::fields::{BIPOLAR, PERCENT, Unit};
 
@@ -19,6 +20,34 @@ const DIVISIONS: Quantity = Choices(&[
 ]);
 const RATES: Quantity = Choices(&["1/4", "1/8", "1/8T", "1/16", "1/16T", "1/32"]);
 const SHAPE: Quantity = Choices(&["Lin", "Exp"]);
+
+/// How many voices play, out of how many (the VoiceLabel of each card).
+pub(in crate::devices_editor) fn voices(
+    kind: i32,
+    parameters: &[Parameter],
+    active: u32,
+) -> Option<String> {
+    let value = |id: &str| {
+        let all = ndms_instruments::REGISTRATIONS
+            .iter()
+            .find(|entry| entry.kind == kind)?;
+        let index = all.parameters.iter().position(|p| p.id == id)?;
+        Some(parameters.get(index)?.value().clamp(0., 1.))
+    };
+    let mode = || Some((value("voicemode")? * 2.).round());
+    Some(match kind {
+        0 if mode()? == 0. => format!("{active}/16"),
+        0 => format!("{}/1", active.min(1)),
+        15 if value("truepoly")? > 0.5 => format!("Poly {active}/16"),
+        15 => match mode()? {
+            0. => "Mono".into(),
+            1. => format!("Duo {active}/2"),
+            _ => format!("Para {active}/4"),
+        },
+        18 => format!("{active}/{:.0}", 4. + (value("voices")? * 8.).round()),
+        _ => return None,
+    })
+}
 
 /// The unit a control reads in, with the names of its choices.
 pub(super) fn quantity(kind: i32, id: &str, values: &[f32]) -> Option<Quantity> {
