@@ -30,7 +30,7 @@ mod project_settings;
 mod rack;
 pub(crate) mod rhythm;
 mod skills;
-pub use skills::{BundledSkill, bundled_skills};
+pub use skills::{BundledSkill, SkillDocument, bundled_skills};
 pub(crate) mod twin;
 
 const GROUPS: &[&str] = &[
