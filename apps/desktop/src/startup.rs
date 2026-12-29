@@ -12,7 +12,7 @@ use eframe::egui::Context;
 use ndms_history::HistoryError;
 use ndms_project::{ProjectDocument, ProjectError};
 
-use crate::{files, settings::Language, window_chrome, workspace_ui::RecentProject};
+use crate::{files, settings::Language, window_chrome, workspace_ui::RecentProjects};
 
 mod art;
 
@@ -32,14 +32,14 @@ impl Project {
 }
 
 pub(crate) struct Prepared {
-    pub(crate) recent: Vec<RecentProject>,
+    pub(crate) recent: RecentProjects,
     pub(crate) project: Option<Project>,
 }
 
 impl Prepared {
     pub(crate) fn read(recent: Vec<PathBuf>, path: Option<PathBuf>) -> Self {
         Self {
-            recent: recent.into_iter().map(RecentProject::new).collect(),
+            recent: RecentProjects::read(recent),
             project: path.map(files::bundle_from_path).map(Project::read),
         }
     }
@@ -47,6 +47,7 @@ impl Prepared {
 
 pub(crate) struct Launch {
     prepared: Receiver<Prepared>,
+    pub(crate) recent: Vec<PathBuf>,
     pub(crate) state_root: Option<PathBuf>,
     art: OnceCell<art::Art>,
 }
@@ -60,6 +61,7 @@ impl Launch {
     ) -> std::io::Result<Self> {
         let (send, prepared) = mpsc::channel();
         let context = ctx.clone();
+        let saved = recent.clone();
         std::thread::Builder::new()
             .name("ndms-startup".into())
             .spawn(move || {
@@ -69,6 +71,7 @@ impl Launch {
             })?;
         Ok(Self {
             prepared,
+            recent: saved,
             state_root,
             art: OnceCell::new(),
         })

@@ -45,7 +45,7 @@ pub(super) fn allows_playback(
 
 // The Studio stop commands finish any affected slot takes and suppress their landing rules.
 // Require the recording grant and a separate owner confirmation before doing that over MCP.
-pub(crate) fn recording_stop(action: SessionAction) -> Option<RecorderAction> {
+pub(super) fn recording_stop(action: SessionAction) -> Option<RecorderAction> {
     match action {
         SessionAction::StopSlot { track } => Some(RecorderAction::StopSlot { track }),
         SessionAction::StopAll | SessionAction::BackToArrangement { track: None } => {

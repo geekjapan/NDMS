@@ -96,8 +96,7 @@ impl ManualTarget {
             } => {
                 let leaf =
                     crate::rack_edit::hosted::effect_position(manifest, ids, rack, device, plugin)?;
-                let track = Some(leaf.track);
-                return locate_lane(manifest, track, |lane| {
+                return locate_lane(manifest, leaf.track, |lane| {
                     leaf.active_automation_parameter(lane, plugin) == Some(parameter)
                 });
             }

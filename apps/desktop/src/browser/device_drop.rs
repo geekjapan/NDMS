@@ -256,7 +256,8 @@ impl Target {
             Self::Track { track, .. } => unfrozen_track_node(session, track)
                 .is_some_and(|node| stage == DeviceKind::Audio || node["type"] == 1),
             Self::Rack { track, rack } => {
-                unfrozen_track_node(session, track).is_some() && rack.accepts(source)
+                (track == TrackId::MASTER || unfrozen_track_node(session, track).is_some())
+                    && rack.accepts(source)
             }
             Self::Master => {
                 stage == DeviceKind::Audio
@@ -666,10 +667,13 @@ impl Request {
                     .all(|chain| chain.trigger != i32::from(*note))
             };
             match pad {
-                Some(note) => (36..100).contains(&note).then_some(note).filter(free),
-                None => (36..100).find(free),
+                Some(note) => (36..100)
+                    .contains(&note)
+                    .then_some(note)
+                    .filter(free)
+                    .ok_or("No free drum pad is available at the drop position."),
+                None => (36..52).find(free).ok_or("All 16 drum pads are used."),
             }
-            .ok_or("No free drum pad is available at the drop position.")
         };
         if let Source::Plugin(stage, plugin_id, _) = self.source {
             if let RackPlacement::Chain(index) = target.placement

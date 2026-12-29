@@ -230,6 +230,7 @@ impl Producer {
 
 fn wire_word(channel: u8, kind: MidiEventKind) -> Option<u32> {
     let (status, first, second) = match kind {
+        MidiEventKind::Controller { .. } => return wire_word(channel, kind.with_wire_controller()),
         MidiEventKind::ArticulationAction(action) => return wire_word(channel, action.as_midi()),
         MidiEventKind::NoteOn {
             pitch, velocity, ..
@@ -1096,6 +1097,44 @@ mod tests {
         sender.submit(&[on], 48_000.0);
         assert_eq!(route.dropped.load(Relaxed), 2);
         assert_eq!(route.queue.pop().unwrap().epoch, 0);
+    }
+
+    #[test]
+    fn external_controllers_preserve_integer_input_and_use_nota_bend14_for_curves() {
+        let mut wire = WireState::new(3, false);
+        let mut sent = Vec::new();
+        for kind in [
+            MidiEventKind::controller(128, -1.0),
+            MidiEventKind::controller(128, 0.0),
+            MidiEventKind::controller(128, 0.5),
+            MidiEventKind::controller(128, 1.0),
+            MidiEventKind::PitchBend { value: 12288 },
+            MidiEventKind::controller(129, 0.75),
+            MidiEventKind::controller(74, 0.25),
+        ] {
+            let routed = RoutedEvent {
+                event: note(kind),
+                source: 1,
+                replayed: false,
+                addressed: false,
+            };
+            assert!(wire.event(routed, |word| {
+                sent.push(word);
+                true
+            }));
+        }
+        assert_eq!(
+            sent,
+            [
+                0x20e2_0000,
+                0x20e2_0040,
+                0x20e2_7f5f,
+                0x20e2_7f7f,
+                0x20e2_0060,
+                0x20d2_5f00,
+                0x20b2_4a20,
+            ]
+        );
     }
 
     #[test]

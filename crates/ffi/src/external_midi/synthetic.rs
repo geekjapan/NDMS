@@ -849,6 +849,42 @@ mod tests {
         engine.render();
         assert_eq!(wires(engine.read()), [[0x80, 60, 0]]);
     }
+
+    #[test]
+    fn hardware_wheel_keeps_the_nota_value_until_it_leaves_as_14_bits() {
+        let engine = Engine::new();
+        let source = engine.add();
+        let track = engine.track(1, json!([]));
+        assert_eq!(
+            crate::track_clip::nota_track_set_armed(engine.0, track, 1),
+            Ok
+        );
+        // Nota decodes with 8191 steps and encodes with bend14, so 4096 leaves as 4095.
+        for (input, output) in [
+            ([0, 0], [0, 0]),
+            ([0, 32], [127, 31]),
+            ([0, 64], [0, 64]),
+            ([1, 64], [1, 64]),
+            ([0, 96], [0, 96]),
+            ([126, 127], [126, 127]),
+            ([127, 127], [127, 127]),
+        ] {
+            let message = [0xe0, input[0], input[1]];
+            assert_eq!(
+                unsafe { nota_midi_test_inject(engine.0, source, message.as_ptr(), 3) },
+                Ok
+            );
+            engine.render();
+            let raw = f32::from(input[0]) + f32::from(input[1]) * 128.0;
+            assert_eq!(
+                live_midi::nota_track_delivered_controller(engine.0, track, 128),
+                ((raw - 8192.0) / 8191.0).max(-1.0)
+            );
+            let sent: Vec<_> = engine.read().into_iter().map(|(_, bytes)| bytes).collect();
+            assert_eq!(sent, [[0xe0, output[0], output[1]]]);
+        }
+    }
+
     fn fan_in() -> (Engine, i32, i32, i32) {
         let engine = Engine::new();
         engine.add();
