@@ -506,6 +506,9 @@ fn custom_faceplate_palette_places_controls_over_sections_and_filters_parameters
     assert_eq!(control["x"], 88.0);
     assert_eq!(control["y"], 88.0);
     card.check_history(&with_label, &after);
+    card.frame(vec![]);
+    card.key(egui::Key::Delete, egui::Modifiers::NONE);
+    assert_eq!(source(&card.session), with_label);
 }
 
 #[test]

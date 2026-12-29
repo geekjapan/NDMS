@@ -12,8 +12,7 @@ pub(super) fn show(
     query: &mut String,
     controls: &[Control],
     parameters: &[Parameter],
-    canvas: Rect,
-    visible: Rect,
+    board: &egui::Response,
 ) -> Option<Value> {
     let mut added = None;
     let placed = |p: &Parameter| controls.iter().any(|c| c.param.as_ref() == Some(&p.name));
@@ -34,9 +33,10 @@ pub(super) fn show(
                 .desired_width(ui.available_width()),
         );
         let filter = query.trim().to_lowercase();
+        let matches = |label: &str| label.to_lowercase().contains(&filter);
         let mut row =
             |ui: &mut Ui, label: &str, kind: ControlKind, parameter: Option<&Parameter>| {
-                if !label.to_lowercase().contains(&filter) {
+                if !matches(label) {
                     return;
                 }
                 let response = ui.add_enabled(
@@ -51,12 +51,12 @@ pub(super) fn show(
                 let drop = if response.clicked() {
                     None
                 } else if response.drag_stopped_by(egui::PointerButton::Primary) {
-                    let Some(pos) =
-                        super::release_position(ui.ctx()).filter(|p| visible.contains(*p))
+                    let Some(pos) = super::release_position(ui.ctx())
+                        .filter(|p| board.interact_rect.contains(*p))
                     else {
                         return;
                     };
-                    Some(pos - canvas.min)
+                    Some(pos - board.rect.min)
                 } else {
                     return;
                 };
@@ -99,7 +99,7 @@ pub(super) fn show(
                 row(ui, label, kind, parameter);
             }
         });
-        if !parameters.is_empty() {
+        if parameters.iter().any(|p| matches(&p.name)) {
             ui.label("Parameters");
             egui::ScrollArea::vertical()
                 .max_height(100.0)

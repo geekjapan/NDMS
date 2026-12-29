@@ -110,13 +110,13 @@ impl Editor {
             let controls = &snapshot.controls;
             self.selected.take_if(|i| *i >= controls.len());
             let inspected = self.selected;
-            let (change, canvas, visible) =
+            let (change, board) =
                 design(ui, snapshot, session.stamp().revision, &mut self.selected);
             let values = snapshot.card["controls"]
                 .as_array()
                 .expect("loaded card controls");
             let parameters = &snapshot.program().parameters;
-            let add = palette::show(ui, &mut self.query, controls, parameters, canvas, visible);
+            let add = palette::show(ui, &mut self.query, controls, parameters, &board);
             let arrange = self.selected.is_none()
                 && !parameters.is_empty()
                 && ui.button("Arrange parameters")
@@ -144,6 +144,7 @@ impl Editor {
                     .expect("loaded card controls");
                 if matches!(change, Change::Add(_)) {
                     self.selected = Some(values.len());
+                    board.request_focus();
                 }
                 let first_layout = !snapshot.placed && matches!(change, Change::Arrange(_));
                 if !change.apply(controls, values) && !first_layout {
@@ -379,9 +380,9 @@ fn design(
     snapshot: &Snapshot,
     revision: u64,
     selected: &mut Option<usize>,
-) -> (Option<Change>, Rect, Rect) {
+) -> (Option<Change>, egui::Response) {
     let controls = &snapshot.controls;
-    let (change, canvas, visible) = board(ui, |ui, canvas| {
+    let (change, board) = board(ui, |ui, canvas| {
         let painter = ui.painter().clone();
         let stroke = Stroke::new(1.0, ui.visuals().faint_bg_color);
         for x in (0..WIDTH as usize).step_by(GRID as usize) {
@@ -466,7 +467,7 @@ fn design(
             Some((i, next)) => commit.then_some(Change::Update(i, next)),
             None => keyboard(ui, &board, selected, controls),
         };
-        (change, canvas, canvas.intersect(ui.clip_rect()))
+        (change, board)
     });
     let change = change.or_else(|| {
         let i = (*selected)?;
@@ -485,6 +486,7 @@ fn design(
                 let response =
                     ui.add_enabled(pos != [control.x, control.y], egui::Button::new(label));
                 if project_focus(ui, response).clicked() {
+                    board.request_focus();
                     return Some(Change::Update(i, next));
                 }
             }
@@ -498,7 +500,7 @@ fn design(
         })
         .inner
     });
-    (change, canvas, visible)
+    (change, board)
 }
 
 fn release_position(ctx: &egui::Context) -> Option<egui::Pos2> {
