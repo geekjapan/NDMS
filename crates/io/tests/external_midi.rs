@@ -122,6 +122,25 @@ fn external_midi_does_not_release_a_note_started_before_this_route() {
     );
 }
 
+/// Nota adds the driver's output latency to a block's send time (RenderBlockLoop.cpp 138-147).
+#[test]
+fn f1302_notes_leave_the_port_after_the_output_latency() {
+    let cable = Arc::new(Cable::default());
+    let device = cable.clone();
+    let mut sink = ExternalMidiSink::with_port(move || Some(Virtual(device.clone()))).unwrap();
+    let mut graph = renderer();
+    let clock = Arc::new(ndms_engine::ExternalMidiClock::default());
+    let latency = Duration::from_millis(300);
+    clock.set_output_latency(latency);
+    sink.attach(&mut graph, clock, [(0, 3), (1, 3)]);
+    sink.set_playing(true);
+    let rendered = Instant::now();
+    graph.process(&mut [[0.; 2]; 128]);
+    until(|| cable.words.lock().unwrap().len() >= 2);
+    assert!(rendered.elapsed() >= latency);
+    assert_eq!(*cable.words.lock().unwrap(), [0x2092_3e7f, 0x2092_3c7f]);
+}
+
 fn render_track(track: serde_json::Value, channel: u8, releases: usize) -> Vec<u32> {
     let cable = Arc::new(Cable::default());
     let device = cable.clone();

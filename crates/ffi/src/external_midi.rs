@@ -291,6 +291,10 @@ pub(crate) struct Routes {
 }
 
 impl Routes {
+    pub(crate) fn set_output_latency(&self, latency: Duration) {
+        self.synthetic.clock().set_output_latency(latency);
+    }
+
     pub(crate) fn prepare(
         &self,
         manifest: &Value,

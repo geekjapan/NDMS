@@ -62,6 +62,7 @@ pub trait ExternalMidiOutput: Send {
 /// Monotonic render time across transport seeks and loop wraps.
 pub struct ExternalMidiClock {
     origin: Instant,
+    latency_ns: AtomicU64,
     wall_span_ns: AtomicU64,
     wall_next_ns: AtomicU64,
     wall_ready_ns: AtomicU64,
@@ -77,6 +78,7 @@ impl Default for ExternalMidiClock {
     fn default() -> Self {
         Self {
             origin: Instant::now(),
+            latency_ns: AtomicU64::new(0),
             wall_span_ns: AtomicU64::new(0),
             wall_next_ns: AtomicU64::new(0),
             wall_ready_ns: AtomicU64::new(0),
@@ -91,6 +93,13 @@ impl Default for ExternalMidiClock {
 }
 
 impl ExternalMidiClock {
+    /// How long after its render a block is heard. MIDI is sent that much later, so an external
+    /// synth sounds together with the song (RenderBlockLoop.cpp 138-147).
+    pub fn set_output_latency(&self, latency: Duration) {
+        let nanos = u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX);
+        self.latency_ns.store(nanos, Relaxed);
+    }
+
     pub(crate) fn begin_span(&self, start: u64, frames: usize, rate: f64, realtime: bool) {
         let carry = if self.rate_bits.load(Relaxed) == rate.to_bits() {
             self.next_carry.load(Relaxed)
@@ -102,6 +111,7 @@ impl ExternalMidiClock {
         self.span_ns.store(ns, Relaxed);
         if realtime {
             let wall = (self.origin.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64)
+                .saturating_add(self.latency_ns.load(Relaxed))
                 .max(self.wall_next_ns.load(Relaxed));
             self.wall_span_ns.store(wall, Relaxed);
             self.wall_next_ns.store(wall.saturating_add(nanos), Relaxed);
@@ -240,6 +250,30 @@ mod tests {
             );
             assert_eq!(split.now(), single.now());
         }
+    }
+
+    /// RenderBlockLoop.cpp 138-147: a block's first frame is heard now plus the output latency.
+    #[test]
+    fn f1302_realtime_deadlines_wait_for_the_output_latency() {
+        let latency = Duration::from_secs(60);
+        let clock = ExternalMidiClock::default();
+        clock.set_output_latency(latency);
+        let before = Instant::now();
+        clock.begin_span(96, 48, 48_000.0, true);
+        let after = Instant::now();
+        let first = clock.wall_due(96, 48_000);
+        assert!((before + latency..=after + latency).contains(&first));
+        assert_eq!(
+            clock.wall_due(120, 48_000),
+            first + Duration::from_micros(500)
+        );
+        assert_eq!(clock.wall_boundary(), first + Duration::from_millis(1));
+        clock.finish_realtime_span();
+        assert_eq!(clock.wall_ready_through(), clock.wall_boundary());
+
+        // The next block follows on without counting the latency again.
+        clock.begin_span(144, 48, 48_000.0, true);
+        assert!(clock.wall_due(144, 48_000) < after + latency + Duration::from_secs(5));
     }
 
     #[test]

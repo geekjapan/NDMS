@@ -69,7 +69,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed},
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 /// Optional auxiliary output mix. The callback runs on the audio thread and must be realtime-safe.
@@ -335,6 +335,15 @@ impl OutputConfig {
     /// Whether the graph is driven by the software clock instead of a native output.
     pub fn is_silent(&self) -> bool {
         self.device_id == SILENT_OUTPUT_ID
+    }
+
+    /// How much later External MIDI is sent so it sounds together with this output. Only an ASIO
+    /// driver's own figure counts, as in Nota (IAudioOutputStream.h 33, AsioDriver_win.cpp 146).
+    pub fn midi_latency(&self) -> Duration {
+        let frames = self
+            .latency_frames
+            .filter(|_| self.device_id.starts_with("asio:"));
+        Duration::from_secs_f64(f64::from(frames.unwrap_or(0)) / f64::from(self.sample_rate.max(1)))
     }
 }
 
@@ -1099,6 +1108,21 @@ mod cue_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every other stream reports 0 in Nota (IAudioOutputStream.h 33).
+    #[test]
+    fn f1302_only_an_asio_output_delays_external_midi() {
+        let mut config = Output::negotiate_silent().config().clone();
+        config.sample_rate = 48_000;
+        config.latency_frames = Some(480);
+        for (id, expected) in [("asio:Interface", 10), ("coreaudio:1", 0), ("", 0)] {
+            config.device_id = id.into();
+            assert_eq!(config.midi_latency(), Duration::from_millis(expected));
+        }
+        config.device_id = "asio:Interface".into();
+        config.latency_frames = None;
+        assert_eq!(config.midi_latency(), Duration::ZERO);
+    }
 
     #[test]
     fn cue_pair_must_not_overlap_main() {

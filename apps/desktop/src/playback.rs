@@ -3185,9 +3185,14 @@ impl Playback {
             self.external_midi.inherit_clock(&mut renderer);
         } else {
             let continuing = matches!(destination, GraphDestination::Publish { change, .. } if change.continues_midi_routes());
-            if let Err(error) = self
-                .external_midi
-                .attach(session, &mut renderer, continuing)
+            let config = match &destination {
+                GraphDestination::Open { negotiation, .. } => Some(negotiation.config()),
+                _ => self.output.as_ref().map(Output::config),
+            };
+            let latency = config.map_or(Duration::ZERO, ndms_io::OutputConfig::midi_latency);
+            if let Err(error) =
+                self.external_midi
+                    .attach(session, &mut renderer, continuing, latency)
             {
                 self.setup_failed(format!("External MIDI output could not start: {error}"));
                 return;

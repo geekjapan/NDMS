@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use ndms_engine::{ExternalMidiClock, Renderer};
 use ndms_io::{ExternalMidiSink, MidiInventory, MidiPortInfo};
@@ -149,6 +150,7 @@ impl Output {
         session: &ProjectSession,
         renderer: &mut Renderer,
         continue_routes: bool,
+        output_latency: Duration,
     ) -> std::io::Result<()> {
         self.graph_dirty = false;
         let current = session.stamp().generation;
@@ -161,6 +163,7 @@ impl Output {
         if !continue_routes {
             self.clock = Arc::default();
         }
+        self.clock.set_output_latency(output_latency);
         let mut approved = self.local.clone();
         approved.extend(
             self.mcp

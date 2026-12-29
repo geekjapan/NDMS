@@ -338,6 +338,8 @@ impl Runtime {
         let (mut renderer, provider) = graph.prepare(negotiation.config())?;
         renderer.bind_sleep_inhibition(Arc::clone(&self.sleep_inhibited));
         renderer.seek(frame);
+        self.external_midi
+            .set_output_latency(negotiation.config().midi_latency());
         let external =
             self.external_midi
                 .prepare(graph.document.manifest(), graph.track_ids, &mut renderer);
