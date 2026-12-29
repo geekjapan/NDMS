@@ -221,6 +221,17 @@ fn take_ramp_frames(ramp: &mut usize, call: usize) -> usize {
     }
 }
 
+/// Hand the meter that readers of `next` already follow to the processor that plays on.
+pub(crate) fn swap_meter<'a, P: Processor, M>(
+    next: &mut P,
+    previous: &'a mut dyn Processor,
+    meter: impl Fn(&mut P) -> &mut M,
+) -> Option<&'a mut P> {
+    let previous = (previous as &mut dyn std::any::Any).downcast_mut::<P>()?;
+    std::mem::swap(meter(next), meter(previous));
+    Some(previous)
+}
+
 pub trait Processor: Send + std::any::Any {
     /// Finish deferred changes or shorten the span to the next handoff.
     /// Offline only. May block and allocate.
@@ -297,6 +308,7 @@ pub trait Processor: Send + std::any::Any {
     fn enable_scope_sampling(&mut self) {}
 
     /// Exchange independently prepared observation state without touching DSP history.
+    /// An effect that keeps the default restarts when a rack around it is replaced.
     fn swap_prepared_observation(&mut self, _previous: &mut dyn Processor) -> bool {
         false
     }

@@ -652,6 +652,56 @@ fn f1669_pending_drum_group_replays_only_the_pad_that_survived_choke() {
 
 /// A note edit builds an equal rack. The pinned engine keeps its devices running.
 #[test]
+fn observed_effects_ring_on_unchanged_in_an_equal_rack() {
+    const HALF: usize = 6_000;
+    let mut restarted = Vec::new();
+    const RACK: u32 = 5;
+    let effects = (0..31).filter(|&kind| ndms_effects::builtin_parameters(kind).is_some());
+    for kind in effects.filter(|&kind| kind != RACK) {
+        let state = RackState {
+            chains: vec![Chain {
+                instrument: Child {
+                    kind: 0,
+                    ..Child::default()
+                },
+                effects: vec![Child {
+                    kind: kind as i32,
+                    ..Child::default()
+                }],
+                ..Chain::default()
+            }],
+            ..RackState::empty(RackKind::Instrument)
+        };
+        let play = |replace: bool| {
+            let mut rack = prepare(&state, HALF);
+            rack.observe();
+            let mut frames = vec![[0.0; 2]; 2 * HALF];
+            rack.process(
+                &mut frames[..HALF],
+                &[note(0, 60, 100), note(5_500, 60, 0)],
+                context(0),
+            );
+            let (mut next, mut readback) = (prepare(&state, HALF), None);
+            if replace {
+                readback = Some(next.observe());
+                no_allocations(|| assert!(next.continue_unchanged_from(&mut rack)));
+                rack = next;
+            }
+            rack.process(&mut frames[HALF..], &[], context(HALF as u64));
+            let shown = readback.as_ref().and_then(|readback| readback.effect(0, 0));
+            let mut scope = [0.0; ndms_effects::EFFECT_SCOPE_CAPACITY];
+            let shows = shown.is_none_or(|observer| observer.read_desktop_scope(&mut scope) > 0);
+            assert!(shows, "effect {kind} shows nothing");
+            frames
+        };
+        if play(false) != play(true) {
+            restarted.push(kind);
+        }
+    }
+    assert!(restarted.is_empty(), "{restarted:?}");
+}
+
+#[test]
 fn an_observed_loop_and_echo_play_on_in_an_equal_rack() {
     const LOOP: usize = 6_000;
     let mut saved = Vec::new();

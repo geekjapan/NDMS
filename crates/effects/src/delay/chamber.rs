@@ -897,6 +897,12 @@ impl Processor for Chamber {
         Some(crate::ScopeLayout::Fixed(22))
     }
 
+    /// The convolution owns its readers, so its tail moves as it does for an edit.
+    fn swap_prepared_observation(&mut self, previous: &mut dyn Processor) -> bool {
+        self.continue_morph_from(previous)
+            && crate::swap_meter(self, previous, |effect| effect).is_some()
+    }
+
     fn enable_scope_sampling(&mut self) {
         self.meter.get_or_insert([0.0; 4]);
     }
