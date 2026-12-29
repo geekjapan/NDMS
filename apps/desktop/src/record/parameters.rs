@@ -651,8 +651,6 @@ impl Desktop {
         if cancelled {
             self.parameter_recording.held.clear();
             self.parameter_recording.pressed = None;
-        }
-        if cancelled {
             return;
         }
         let recorded = self
