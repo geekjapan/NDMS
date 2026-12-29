@@ -749,7 +749,7 @@ static TOOLS: &[Tool] = &[
         "get_cpu_load",
         ["settings"],
         CpuLoad,
-        "Read measured DSP and process CPU usage."
+        "Read CPU load. dspLoad is callback time over buffer length, from 0 to 1. processCpu is this app's use over the last few seconds in percent of one core, so it can exceed 100, and is null while still measuring."
     ),
     tool!("set_track_monitor", ["mixer"], MonitorControl, "Enable or disable monitoring of an audio track's previously approved record input.", "trackId":"integer","on":"boolean"),
     tool!("get_track_monitor", ["mixer"], Read, "Read the saved track input-monitor flag.", "trackId":"integer"),

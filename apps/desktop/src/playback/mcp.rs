@@ -161,7 +161,11 @@ impl Playback {
             .map(ndms_io::Output::sample_rate)
     }
 
-    pub(crate) fn diagnostics(&self, session: &ProjectSession) -> Option<EngineDiagnosticsView> {
+    pub(crate) fn diagnostics(
+        &self,
+        session: &ProjectSession,
+        process_cpu: Option<f64>,
+    ) -> Option<EngineDiagnosticsView> {
         if !self.studio_ready(session) && self.continuing_meters(session).is_none() {
             return None;
         }
@@ -170,7 +174,7 @@ impl Playback {
             .ok()
             .map(|cpus| CpuLoad {
                 dsp_load: f64::from(output.cpu_load()),
-                process_cpu: None,
+                process_cpu,
                 logical_cpus: cpus.get() as u32,
             });
         Some(EngineDiagnosticsView {

@@ -78,6 +78,7 @@ pub(super) struct Grants {
     session: bool,
     launch: bool,
     diagnostics: bool,
+    process_cpu: ndms_engine::system_usage::ProcessCpu,
     mixer: mixer::Grants,
     allow_export: bool,
     device_actions: bool,
@@ -307,7 +308,7 @@ impl Grants {
             None
         })?;
         server.set_engine_diagnostics(if self.diagnostics {
-            playback.diagnostics(session)
+            playback.diagnostics(session, self.process_cpu.core_percent())
         } else {
             None
         })?;

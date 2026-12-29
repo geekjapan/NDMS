@@ -552,7 +552,10 @@ pub(crate) fn edit_role(
             },
         }];
         // Binding needs the owner's permission for that output, like a rebind.
-        if args["outputUid"].as_str().is_some_and(|uid| !uid.is_empty()) {
+        if args["outputUid"]
+            .as_str()
+            .is_some_and(|uid| !uid.is_empty())
+        {
             let selected = editable_output(view, args)?;
             commands.push(Command::EditMidiOutputRole {
                 edit: MidiOutputRoleEdit::Rebind {
@@ -636,9 +639,7 @@ pub(crate) fn edit_output(
     // An empty uid clears the destination, as in the original.
     let port = || match args["outputUid"].as_str() {
         Some("") => Ok((String::new(), String::new())),
-        _ => {
-            editable_output(view, args).map(|port| (port.project_uid.clone(), port.name().into()))
-        }
+        _ => editable_output(view, args).map(|port| (port.project_uid.clone(), port.name().into())),
     };
     let manifest = session.document().manifest();
     let mut response = Value::Null;
