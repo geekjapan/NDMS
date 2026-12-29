@@ -43,7 +43,7 @@ pub(super) struct PeerPacket {
 const STORAGE_KEY: &str = "midi-controller-mappings";
 const PROFILE_KEY: &str = "midi-controller-local-profile";
 
-#[derive(Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 struct OwnerProfile {
     source: Option<Port>,
@@ -630,6 +630,28 @@ impl Controller {
         self.profile.choice = saved.and_then(|entry| entry.choice.clone());
         self.profile.pickup_choice = saved.and_then(|entry| entry.pickup);
         self.listening_paused = saved.is_some_and(|entry| entry.paused);
+    }
+
+    /// How another connected port would be set up. It is not listening.
+    pub(super) fn unselected(&self, port: Port, catalog: &Catalog) -> Self {
+        let mut controller = Self {
+            preferences: Preferences {
+                source: Some(port.clone()),
+                auto_mixer: self.preferences.auto_mixer,
+                ..Default::default()
+            },
+            owner_profiles: self.owner_profiles.clone(),
+            verified_profile_port: Some(port),
+            ..Self::default()
+        };
+        controller.restore_owner_profile();
+        controller.rematch_profile(catalog);
+        controller.listening_paused = true;
+        controller
+    }
+
+    pub(super) fn feedback_connected(&self) -> bool {
+        self.feedback.is_some()
     }
 
     pub(super) fn remember_profile(&mut self) {
