@@ -140,6 +140,46 @@ fn instrument_and_nested_drum_racks_reach_the_engine_from_native_states() {
 }
 
 #[test]
+fn drum_sampler_releases_a_lifted_key_when_a_lane_ends_one_shot_playback() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut drum = RackState::empty(RackKind::Drum);
+    drum.chains.push(Chain {
+        trigger: 60,
+        instrument: Child {
+            kind: 1,
+            ..Child::default()
+        },
+        sampler: Some(ndms_racks::EmbeddedSample {
+            root: 60,
+            loop_enabled: false,
+            channels: 1,
+            frames: 4096,
+            sample_rate: RATE.into(),
+            samples: (0..4096).map(|i| (i % 53 - 26) as f32 / 64.).collect(),
+        }),
+        ..Chain::default()
+    });
+    let state = drum.encode().unwrap();
+    let mut track = instrument(4, "drum.bin", json!([note(60, 127, 0, 256)]));
+    let make = |track: &Value| project(folder.path(), json!([track]), &[("drum.bin", &state)]);
+    let plain = tap(&make(&track), 0, 8192, 128);
+    assert!(plain[2048..].iter().any(|frame| frame[0].abs() > 0.01));
+    for id in ["loopmode", "voicemode"] {
+        track["automation"] = json!([{
+            "target":3, "chain":0, "slot":-1, "deviceIndex":-1, "pluginParamId":id,
+            "points":[{"beat":0,"value":0.0}, {"beat":512./FPB,"value":0.0},
+                      {"beat":512./FPB,"value":0.5}]
+        }]);
+        let doc = make(&track);
+        let pcm = tap(&doc, 0, 8192, 128);
+        assert_eq!(pcm[..512], plain[..512]);
+        assert!(pcm[512..640].iter().any(|frame| frame[0].abs() > 0.01));
+        assert!(pcm[1024..].iter().all(|frame| *frame == [0.; 2]), "{id}");
+        assert_eq!(pcm, tap(&doc, 0, 8192, 73));
+    }
+}
+
+#[test]
 fn midi_rack_transposition_reaches_synth_in_its_effect_chain_position() {
     let folder = tempfile::tempdir().unwrap();
     let synth = include_bytes!("../../instruments/tests/reference/synth.bin");
