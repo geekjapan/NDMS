@@ -21,6 +21,7 @@ mod placing;
 mod playhead;
 mod scale;
 mod side_panel;
+mod stretch;
 mod tools;
 mod velocity;
 mod velocity_wheel;

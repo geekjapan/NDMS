@@ -423,6 +423,11 @@ impl EditGrid<'_> {
         if direction < 0.0 { left } else { right }
     }
 
+    /// The snap lines on either side of a beat.
+    pub(crate) fn around(self, beat: f64) -> [f64; 2] {
+        self.neighbours(beat.max(0.0), false).into()
+    }
+
     fn neighbours(self, beat: f64, draw: bool) -> (f64, f64) {
         let regions = self.meter.regions();
         let i = regions

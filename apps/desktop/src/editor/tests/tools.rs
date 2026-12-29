@@ -8,6 +8,7 @@ mod multi_clip;
 mod multi_roll;
 mod pitch_expression;
 mod playhead;
+mod stretch;
 
 struct Roll {
     session: ProjectSession,
