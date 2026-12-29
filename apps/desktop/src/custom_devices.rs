@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod bundle;
+mod controller;
 pub(crate) use bundle::SOURCE_LIMIT;
 pub(crate) mod import;
 pub(crate) mod library;

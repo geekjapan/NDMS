@@ -6,6 +6,16 @@ use super::*;
 use crate::custom_devices::{Notice, ReplacementReview};
 
 impl Playback {
+    pub(crate) fn allows_custom_controller_parameter(
+        &self,
+        session: &ProjectSession,
+        id: ndms_session::DeviceId,
+        parameter: u32,
+    ) -> bool {
+        self.custom_permissions
+            .allows_controller_parameter(session, id, parameter)
+    }
+
     pub(crate) fn review_custom_replacement(
         &self,
         session: &ProjectSession,

@@ -3688,7 +3688,23 @@ impl Desktop {
                     self.edit_device_commands(ctx, None, &commands, true);
                 }
             }
-            Action::ControllerCommands(commands) => {
+            Action::ControllerCommands(mut commands) => {
+                // Remembering a MIDI binding never grants permission to change a
+                // custom program. Check again at dispatch, including after reopen.
+                commands.retain(|command| match *command {
+                    Command::SetCustomDeviceParameter {
+                        device,
+                        parameter_id,
+                        ..
+                    } => self.workspace.as_ref().is_some_and(|workspace| {
+                        self.playback.allows_custom_controller_parameter(
+                            &workspace.session,
+                            device,
+                            parameter_id,
+                        )
+                    }),
+                    _ => true,
+                });
                 let commands = self.controller_parameter_commands(commands);
                 if !commands.is_empty() {
                     self.edit_device_commands(ctx, None, &commands, true);

@@ -1080,3 +1080,198 @@ fn f1037_rack_levels_and_rhythm_voice_effects_restore_separate_undoable_bindings
         .unwrap();
     assert!(poll(&mut loaded, &project, Some(track), &[[0xB2, 77, 0]], true).is_empty());
 }
+
+#[test]
+fn f2356_f2392_custom_learn_reopens_only_for_the_same_program_and_never_approves_it() {
+    use crate::custom_devices::{Action as CustomAction, Device, Review};
+    use crate::{Action, Desktop};
+    use ndms_project::ProjectDocument;
+
+    fn device(app: &Desktop, stage: DeviceKind) -> Device {
+        let session = &app.workspace.as_ref().unwrap().session;
+        let track = session.track_id(0).unwrap();
+        Device {
+            track,
+            stage,
+            id: session.device_id(track, stage, 0).unwrap(),
+        }
+    }
+    fn grant(app: &mut Desktop, stage: DeviceKind, ctx: &Context) {
+        let session = &app.workspace.as_ref().unwrap().session;
+        let review = Review::read(session, device(app, stage)).unwrap();
+        app.apply_custom_device_action(
+            CustomAction::Approve {
+                stamp: session.stamp(),
+                review,
+            },
+            ctx,
+        )
+        .unwrap();
+    }
+    fn send(app: &mut Desktop, ctx: &Context, packets: &[[u8; 3]]) {
+        let session = &app.workspace.as_ref().unwrap().session;
+        let commands = poll(
+            &mut app.midi_monitor.controller,
+            session,
+            session.track_id(0),
+            packets,
+            true,
+        );
+        app.dispatch(Action::ControllerCommands(commands), ctx);
+    }
+    fn level(app: &Desktop) -> f32 {
+        let session = &app.workspace.as_ref().unwrap().session;
+        let plan = app.playback.hosted_plan(session).unwrap();
+        let mut renderer = plan
+            .prepare_custom_offline(session.document(), 48_000)
+            .unwrap();
+        let mut out = [[0.0; 2]; 64];
+        renderer
+            .process_with_cue(&mut out, &mut [[0.0; 2]; 64])
+            .unwrap();
+        out[63][0]
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Custom.nota");
+    let ctx = Context::default();
+    let doc = ProjectDocument::new().with_manifest(json!({
+        "formatVersion":39,"uid":UID,"tracks":[{"type":1,"name":"Fixture","volume":1.0,"pan":0.0,
+        "midiClips":[{"startBeat":0.0,"lengthBeats":1.0,"notes":[{"pitch":60,"start":0.0,"length":0.5,"velocity":1.0}]}]}]
+    })).unwrap();
+    let mut author = ProjectSession::new(doc);
+    let track = author.track_id(0).unwrap();
+    let effect = "export default device({params:{gain:number(0.5,0,1)},process(l,r){return [l*gain,r*gain];}});";
+    let instrument = "export default device({kind:'instrument',params:{level:number(0.25,0,1)},voice:{process(){return [level,level];}}});";
+    let insert = |kind, source: &str| Command::InsertCustomDevice {
+        track: Some(track),
+        kind,
+        index: 0,
+        source: source.into(),
+        samples: vec![],
+    };
+    author
+        .apply(
+            author.stamp(),
+            &[
+                insert(DeviceKind::Instrument, instrument),
+                insert(DeviceKind::Audio, effect),
+            ],
+        )
+        .unwrap();
+    crate::files::save_copy(author.document(), &path, false).unwrap();
+    let mut app = Desktop::empty(None, vec![]);
+    app.replace(ProjectDocument::open(&path).unwrap(), &ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let mut controller = select_parameter(session, "1 Custom Audio Effect · gain");
+    assert!(poll(&mut controller, session, None, &[[0xB1, 33, 0]], true).is_empty());
+    learn(
+        &mut controller,
+        session,
+        "1 Custom Instrument · level",
+        [0xB2, 33, 0],
+    );
+    let mut storage = Storage::default();
+    controller.save(&mut storage);
+    app.midi_monitor.controller = controller;
+    let before = session.stamp();
+    send(&mut app, &ctx, &[[0xB1, 33, 127], [0xB2, 33, 127]]);
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), before);
+    assert_eq!(level(&app), 0.0);
+    grant(&mut app, DeviceKind::Instrument, &ctx);
+    grant(&mut app, DeviceKind::Audio, &ctx);
+    let start = level(&app);
+    assert!(start > 0.0);
+    send(&mut app, &ctx, &[[0xB3, 33, 127]]);
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), before);
+    send(&mut app, &ctx, &[[0xB1, 33, 127]]);
+    assert!((level(&app) - start * 2.0).abs() < 1e-5);
+    send(&mut app, &ctx, &[[0xB2, 33, 127]]);
+    assert!((level(&app) - start * 8.0).abs() < 1e-5);
+    app.dispatch(Action::Undo, &ctx);
+    assert!((level(&app) - start * 2.0).abs() < 1e-5);
+    app.dispatch(Action::Redo, &ctx);
+    assert!((level(&app) - start * 8.0).abs() < 1e-5);
+    let stage = DeviceKind::Audio;
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    app.apply_custom_device_action(
+        CustomAction::Revoke {
+            stamp,
+            device: device(&app, stage).into(),
+        },
+        &ctx,
+    )
+    .unwrap();
+    send(&mut app, &ctx, &[[0xB1, 33, 0]]);
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+
+    let mut reopened = Desktop::empty(None, vec![]);
+    reopened.replace(ProjectDocument::open(&path).unwrap(), &ctx);
+    let mut loaded = Controller::load(Some(&storage));
+    loaded.test = Some(TestPort::default());
+    loaded.sync_project(Some(&reopened.workspace.as_ref().unwrap().session));
+    reopened.midi_monitor.controller = loaded;
+    let before = reopened.workspace.as_ref().unwrap().session.stamp();
+    send(&mut reopened, &ctx, &[[0xB1, 33, 127]]);
+    assert_eq!(reopened.workspace.as_ref().unwrap().session.stamp(), before);
+    grant(&mut reopened, DeviceKind::Instrument, &ctx);
+    grant(&mut reopened, stage, &ctx);
+    send(&mut reopened, &ctx, &[[0xB1, 33, 127]]);
+    assert!((level(&reopened) - start * 2.0).abs() < 1e-5);
+    let id = device(&reopened, stage).id;
+    reopened.dispatch(
+        Action::Commands(vec![Command::SetCustomDeviceSource {
+            device: id,
+            source: effect.replace("[l*gain,r*gain]", "[r*gain,l*gain]"),
+        }]),
+        &ctx,
+    );
+    grant(&mut reopened, stage, &ctx);
+    let stamp = reopened.workspace.as_ref().unwrap().session.stamp();
+    send(&mut reopened, &ctx, &[[0xB1, 33, 0]]);
+    assert_eq!(reopened.workspace.as_ref().unwrap().session.stamp(), stamp);
+    reopened
+        .midi_monitor
+        .controller
+        .preferences
+        .bindings
+        .clear();
+    send(&mut reopened, &ctx, &[[0xB2, 33, 0]]);
+    assert_eq!(reopened.workspace.as_ref().unwrap().session.stamp(), stamp);
+}
+
+#[test]
+fn f2356_unapproved_custom_mapping_does_not_swallow_a_builtin_cc_on_another_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut project = project(&dir.path().join("Controls.nota"), &[0.0], UID);
+    let track = project.track_id(0).unwrap();
+    project.apply(project.stamp(), &[Command::InsertCustomDevice {
+        track:Some(track),kind:DeviceKind::Audio,index:1,
+        source:"export default device({params:{mix:number(0.5,0,1)},process(l,r){return [l*mix,r*mix];}});".into(),
+        samples:vec![],
+    }]).unwrap();
+    let mut app = crate::Desktop::empty(None, vec![]);
+    app.replace(project.document().clone(), &ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let controller = &mut app.midi_monitor.controller;
+    learn(controller, session, "1 Utility · Gain", [0xB0, 33, 0]);
+    learn(
+        controller,
+        session,
+        "2 Custom Audio Effect · mix",
+        [0xB1, 33, 0],
+    );
+    let state = document(session)["tracks"][0]["devices"][1]["state"].clone();
+    let commands = poll(
+        controller,
+        session,
+        session.track_id(0),
+        &[[0xB0, 33, 0], [0xB1, 33, 127]],
+        true,
+    );
+    assert_eq!(commands.len(), 2);
+    app.dispatch(crate::Action::ControllerCommands(commands), &ctx);
+    let devices = &document(&app.workspace.as_ref().unwrap().session)["tracks"][0]["devices"];
+    assert_eq!(devices[0]["params"][0], -24.0);
+    assert_eq!(devices[1]["state"], state);
+}
