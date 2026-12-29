@@ -1028,3 +1028,31 @@ fn drawn_bends_keep_routes_and_scale_in_note_time_without_moving_pressure() {
     session.redo(session.stamp()).unwrap();
     assert_eq!(get(&session), &shortened);
 }
+
+#[test]
+fn an_unreadable_curve_aborts_a_multi_lane_edit_without_losing_original_points() {
+    let mut manifest = get(&fixture()).clone();
+    for track in &mut manifest["tracks"].as_array_mut().unwrap()[..2] {
+        for clip in track["midiClips"].as_array_mut().unwrap() {
+            clip["notes"][0]["mpe"]["pressure"] = json!([0, 0.25, 0.5]);
+        }
+    }
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(manifest.clone())
+            .unwrap(),
+    );
+    let (_, _, note) = targets(&session);
+    let edits = [ExpressionDimension::Bend, ExpressionDimension::Pressure].map(|dimension| {
+        Command::SetNoteExpression {
+            note,
+            dimension,
+            points: vec![[0., 0.5]],
+        }
+    });
+    let stamp = session.stamp();
+    assert!(session.apply(stamp, &edits).is_err());
+    assert_eq!(get(&session), &manifest);
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
+}

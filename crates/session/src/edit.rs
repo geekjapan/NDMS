@@ -2141,6 +2141,13 @@ fn set_expression(
         *mpe = json!({});
     }
     let mpe = object(mpe, "mpe")?;
+    if let Some(stored) = mpe.get(field).filter(|value| !value.is_null())
+        && !stored.as_array().is_some_and(|points| {
+            points.len().is_multiple_of(2) && points.iter().all(Value::is_number)
+        })
+    {
+        return Err(SessionError::MalformedField("note.mpe curve"));
+    }
     if points.is_empty() {
         let mut removed = mpe.remove(field).is_some();
         if dimension == ExpressionDimension::Bend {
