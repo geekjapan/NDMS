@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Ui, Vec2};
-use ndms_session::{Command, ProjectSession, Stamp, TrackId};
+use ndms_session::{Command, DeviceKind, ProjectSession, Stamp, TrackId};
 
 use super::{Strip, StudioInput};
 use crate::{devices_editor::ModularCardSize, settings::Language, theme};
@@ -505,10 +505,8 @@ impl Editor {
                     let wire = cable.wire;
                     let color = if matches!(wire.from.0, NodeId::MissingMidi(..)) {
                         theme::role("Danger")
-                    } else if wire.editable || matches!(wire.from.1, Jack::Cv | Jack::Sidechain) {
-                        wire.from.1.color()
                     } else {
-                        theme::role("Rule")
+                        wire.from.1.color() // ModularView.cs:2572
                     };
                     let color = if scope.is_none()
                         && wire.from.1 != Jack::Cv
@@ -580,6 +578,7 @@ impl Editor {
                 }
 
                 let mut cv_control = None;
+                let tracks = crate::song::array(&session.document().manifest()["tracks"]);
                 for (node, placement) in &nodes {
                     let rect = positioned[&node.id].1;
                     if !ui.is_rect_visible(rect.expand(JACK_RADIUS)) {
@@ -633,15 +632,32 @@ impl Editor {
                     );
                     // ModularView.cs:1456, 1588, 1621
                     painter.rect_filled(rect, 6.0, theme::role("SurfaceRaised"));
-                    painter.rect_filled(
-                        header,
-                        6.0,
-                        if active {
-                            theme::role("SurfaceHover")
+                    let grey = || theme::role("TextTertiary").gamma_multiply_u8(0x1A);
+                    // ModularView.cs:1468-1473, ModularView.Global.cs:195
+                    let head = if scope.is_none() {
+                        node.owner
+                            .and_then(|owner| session.track_index(owner))
+                            .map_or_else(grey, |track| {
+                                let index = crate::song::track_palette_index(tracks, track);
+                                theme::track_color(index).gamma_multiply_u8(0x25)
+                            })
+                    } else if let Some((_, _, controls)) = device {
+                        if controls.bypassed {
+                            theme::role("SurfaceCard")
                         } else {
-                            theme::role("TextTertiary").gamma_multiply_u8(0x1A)
-                        },
-                    );
+                            match controls.stage {
+                                DeviceKind::Instrument => theme::ink(0x6D8FB5),
+                                DeviceKind::Audio => theme::role("Sage"),
+                                DeviceKind::Midi => theme::ink(0x9B7FA6),
+                            }
+                            .gamma_multiply_u8(0x3D)
+                        }
+                    } else if matches!(node.id, NodeId::Modulator(..)) {
+                        theme::role("Accent").gamma_multiply_u8(0x28)
+                    } else {
+                        grey()
+                    };
+                    painter.rect_filled(header, 6.0, head);
                     painter.rect_stroke(
                         rect,
                         6.0,
@@ -658,7 +674,14 @@ impl Editor {
                         Align2::LEFT_CENTER,
                         title_text.as_ref(),
                         theme::readable(13.0),
-                        theme::role("TextPrimary"),
+                        // ModularView.cs:1488, ModularView.Global.cs:173
+                        theme::role(if matches!(node.id, NodeId::MissingMidi(..)) {
+                            "TextDisabled"
+                        } else if device.is_some_and(|(_, _, controls)| controls.bypassed) {
+                            "TextTertiary"
+                        } else {
+                            "TextPrimary"
+                        }),
                     );
                     if let Some(detail) = graph.rack_details.get(&node.id) {
                         header_response
