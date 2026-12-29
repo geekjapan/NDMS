@@ -912,6 +912,13 @@ impl Language {
             "Randomize" => "ランダム化",
             "Split notes at playhead" => "再生位置でノートを分割",
             "Join notes" => "ノートを連結",
+            "Reset panel size (Browser, Mixer or detail panel)" => {
+                "パネルの大きさを初期化（ブラウザー、ミキサー、詳細）"
+            }
+            "Create linked copies" => "リンクされたコピーを作成",
+            "Duplicate the selected clips" => "選択したクリップを複製",
+            "Slip the source without moving the clip" => "クリップを動かさずに開始位置を変更",
+            "Stretch an independent, non-looped clip" => "独立した非ループクリップを伸縮",
             "Open detail in its own window" => "詳細を別ウィンドウで表示",
             "MIDI Learn" => "MIDI学習",
             "Freeze or unfreeze track" => "トラックをフリーズまたは解除",

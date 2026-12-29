@@ -777,3 +777,30 @@ fn f2043_editor_scope_conflicts_and_modified_keys_survive_preferences_storage() 
         vec![(RollMoveRight, Slot::Primary)]
     );
 }
+
+#[test]
+fn f2154_mouse_reference_filters_by_gesture_category_and_action_and_hides_for_edited_only() {
+    let ctx = Context::default();
+    let mut prefs = Preferences::default();
+    let mut editor = Editor::default();
+    let mut visible = |filter: &str, edited, label: &str| {
+        editor.filter = filter.into();
+        editor.edited_only = edited;
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| editor.show(ui, &mut prefs, &[]));
+        });
+        output.shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Text(text) if text.galley.text().contains(label)))
+    };
+    assert!(visible("panel edge", false, "Reset panel size"));
+    assert!(visible(
+        "arrangement linked drag",
+        false,
+        "Create linked copies"
+    ));
+    assert!(visible(
+        "piano roll velocity wheel",
+        false,
+        "Change note velocity"
+    ));
+    assert!(!visible("panel edge", true, "Reset panel size"));
+}

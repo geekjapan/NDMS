@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod reference;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Slot {
     Primary,
@@ -601,19 +603,7 @@ impl Editor {
                 }
             }
             if !self.edited_only {
-                for (name, keys) in [
-                    ("Text and list navigation", "Tab / Enter / Esc"),
-                    ("Navigate the file list / activate a row", "↑ ↓ ← → / Enter"),
-                    ("Arrange or edit with the mouse", "Click / drag"),
-                ] {
-                    if matches_search(&format!("{} {name} {} {keys}", tr(name), tr(keys)), &self.filter) {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(tr(name));
-                            ui.small(tr(keys));
-                        });
-                        shown = true;
-                    }
-                }
+                shown |= reference::show(ui, &translation, &self.filter);
             }
             if !shown {
                 ui.label(tr("No matching shortcuts."));
