@@ -359,6 +359,25 @@ fn hash(a: u32, b: u32) -> u32 {
     h ^ (h >> 12)
 }
 
+/// How often each of 17 equal steps from -1 to 1 comes up in 1500 draws, relative to the most
+/// frequent one (Histogram in the original's RandomRoll.cs).
+pub fn dice_histogram(distribution: i32, seed: i32) -> [f32; 17] {
+    let counts = dice_counts(distribution, seed);
+    let tallest = counts.iter().copied().max().unwrap_or(1).max(1);
+    counts.map(|count| count as f32 / tallest as f32)
+}
+
+fn dice_counts(distribution: i32, seed: i32) -> [u16; 17] {
+    let mut counts = [0; 17];
+    let mut state = hash((seed as u32).wrapping_mul(31).wrapping_add(5), 0x51ed);
+    let mut walk = 0.0;
+    for _ in 0..1500 {
+        let value = draw(distribution, &mut state, &mut walk);
+        counts[(((value + 1.0) / 2.0 * 17.0) as usize).min(16)] += 1;
+    }
+    counts
+}
+
 fn draw(dist: i32, seed: &mut u32, walk: &mut f32) -> f32 {
     match dist {
         1 => u01(seed) * 2.0 - 1.0,
@@ -377,6 +396,58 @@ fn draw(dist: i32, seed: &mut u32, walk: &mut f32) -> f32 {
             let b = u01(seed);
             let g = (-2.0 * a.ln()).sqrt() * (std::f32::consts::TAU * b).cos();
             (g / 2.6).clamp(-1.0, 1.0)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Counts from RandomRoll.cs's Histogram (Nota ea4778c2), before it divides by the tallest.
+    #[test]
+    fn the_dice_fall_like_the_originals_for_every_distribution() {
+        for (distribution, seed, counts) in [
+            (
+                0,
+                7,
+                [
+                    19, 24, 34, 63, 74, 113, 151, 187, 179, 173, 165, 115, 80, 60, 29, 17, 17,
+                ],
+            ),
+            (
+                1,
+                7,
+                [
+                    82, 80, 90, 94, 74, 89, 81, 86, 85, 89, 92, 96, 87, 85, 93, 97, 100,
+                ],
+            ),
+            (
+                2,
+                7,
+                [
+                    69, 61, 64, 69, 69, 74, 81, 81, 96, 116, 84, 116, 101, 95, 98, 127, 99,
+                ],
+            ),
+            (
+                0,
+                999,
+                [
+                    19, 20, 32, 59, 77, 114, 156, 174, 198, 163, 145, 121, 91, 68, 28, 15, 20,
+                ],
+            ),
+            (
+                2,
+                0,
+                [
+                    100, 106, 102, 92, 85, 90, 62, 60, 66, 69, 78, 93, 92, 75, 114, 106, 110,
+                ],
+            ),
+        ] {
+            assert_eq!(dice_counts(distribution, seed), counts);
+            let tallest = f32::from(counts.into_iter().max().unwrap());
+            let shape = dice_histogram(distribution, seed);
+            assert_eq!(shape, counts.map(|count| f32::from(count) / tallest));
         }
     }
 }

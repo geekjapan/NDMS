@@ -407,6 +407,31 @@ impl Panel<'_> {
     }
 
     fn random(&mut self, ui: &mut Ui, bpm: f32) {
+        const DISTRIBUTIONS: &[&str] = &["Gauss", "Even", "Walk"];
+        if self.mini {
+            // One chip: a click takes the next one, Shift the one before.
+            let current = self.i(6).clamp(0, 2) as usize;
+            let label = format!("{} ⏷", DISTRIBUTIONS[current]);
+            let chip = ui.add(egui::Button::new(label).small()).on_hover_text(
+                "Distribution: Gauss, Even or Walk. Click for the next, Shift-click for the previous",
+            );
+            chip.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    true,
+                    format!("Distribution {}", DISTRIBUTIONS[current]),
+                )
+            });
+            self.automation(ui, &chip, 6);
+            if chip.clicked() {
+                let step = if ui.input(|input| input.modifiers.shift) {
+                    2
+                } else {
+                    1
+                };
+                self.set(6, ((current + step) % 3) as f32);
+            }
+        }
         graphs::random(ui, self, bpm);
         self.number(ui, 0, "Roll", 100.0, "%", 0);
         self.number(ui, 1, "Dice note range ±", 1.0, " st", 0);
@@ -415,7 +440,8 @@ impl Panel<'_> {
         if !self.mini {
             self.number(ui, 4, "Drop", 100.0, "%", 0);
             self.number(ui, 5, "Octave ±", 2.0, "", 0);
-            self.choice(ui, 6, "Distribution", &["Gauss", "Even", "Walk"]);
+            self.choice(ui, 6, "Distribution", DISTRIBUTIONS);
+            graphs::dice(ui, self);
             self.choice(ui, 7, "Rate", &["Per note", "Per bar"]);
             self.toggle(ui, 8, "Stay in C major");
             self.number(ui, 10, "Seed", 1.0, "", 0);
@@ -460,6 +486,7 @@ impl Panel<'_> {
                     for slot in 0..6 {
                         self.set(16 + slot, f32::from(slot < shifts.len()));
                         self.set(slot, shifts.get(slot).copied().unwrap_or(0) as f32);
+                        self.set(10 + slot, 0.0);
                     }
                 }
             }
@@ -468,32 +495,39 @@ impl Panel<'_> {
         for slot in 0..6 {
             ui.push_id(slot, |ui| {
                 self.toggle(ui, 16 + slot, &format!("Voice {}", slot + 1));
-                ui.add_enabled_ui(self.on(16 + slot), |ui| {
-                    let shift = self.i(slot);
-                    let interval = INTERVALS
-                        .get(shift.unsigned_abs() as usize)
-                        .copied()
-                        .unwrap_or("");
-                    let label = ui.label(format!("Shift {} ({interval})", slot + 1));
-                    let stamp = self.chain.session.stamp();
-                    let (changed, _, touch) =
-                        super::parameters::held_slider(ui, stamp, shift.into(), |ui, shift| {
-                            let slider = egui::Slider::new(shift, -12.0..=12.0);
-                            ui.add(slider.integer().suffix(" st")).labelled_by(label.id)
-                        });
-                    super::parameters::record_touch(ui, self.card, self.chain, slot, touch);
-                    if let Some(shift) = changed {
-                        self.set(slot, shift as f32);
-                    }
-                    self.number(
-                        ui,
-                        10 + slot,
-                        &format!("Velocity offset {}", slot + 1),
-                        1.0,
-                        "",
-                        0,
-                    );
+                let shift = self.i(slot);
+                let interval = INTERVALS
+                    .get(shift.unsigned_abs() as usize)
+                    .copied()
+                    .unwrap_or("");
+                let label = ui.label(if self.on(16 + slot) {
+                    format!("Shift {} ({interval})", slot + 1)
+                } else {
+                    format!("Shift {} (off)", slot + 1)
                 });
+                let stamp = self.chain.session.stamp();
+                let (changed, slider, touch) =
+                    super::parameters::held_slider(ui, stamp, shift.into(), |ui, shift| {
+                        let slider = egui::Slider::new(shift, -12.0..=12.0);
+                        ui.add(slider.integer().suffix(" st")).labelled_by(label.id)
+                    });
+                self.automation(ui, &slider, slot);
+                // Moving a voice that is off turns it on, while the slider is still held too.
+                let switch = touch.map(|(_, released)| (1.0, released));
+                super::parameters::record_touch(ui, self.card, self.chain, slot, touch);
+                super::parameters::record_touch(ui, self.card, self.chain, 16 + slot, switch);
+                if let Some(shift) = changed {
+                    self.set(slot, shift as f32);
+                    self.set(16 + slot, 1.0);
+                }
+                self.number(
+                    ui,
+                    10 + slot,
+                    &format!("Velocity offset {}", slot + 1),
+                    1.0,
+                    "",
+                    0,
+                );
             });
         }
         self.number(ui, 6, "Strum", 1.0, " ms", 0);

@@ -42,6 +42,36 @@ fn frame_at(
     events: Vec<Event>,
     time: Option<f64>,
 ) -> (Vec<egui::epaint::ClippedShape>, Vec<Command>) {
+    let input = egui::RawInput {
+        events,
+        time,
+        ..Default::default()
+    };
+    frame_for(ctx, session, effect, live, input)
+}
+
+fn frame_with(
+    ctx: &egui::Context,
+    session: &ProjectSession,
+    effect: MidiEffectKind,
+    events: Vec<Event>,
+    modifiers: Modifiers,
+) -> (Vec<egui::epaint::ClippedShape>, Vec<Command>) {
+    let input = egui::RawInput {
+        events,
+        modifiers,
+        ..Default::default()
+    };
+    frame_for(ctx, session, effect, None, input)
+}
+
+fn frame_for(
+    ctx: &egui::Context,
+    session: &ProjectSession,
+    effect: MidiEffectKind,
+    live: Option<&MidiEffectObserver>,
+    input: egui::RawInput,
+) -> (Vec<egui::epaint::ClippedShape>, Vec<Command>) {
     let tracks = session.document().manifest()["tracks"].as_array().unwrap();
     let track = session.track_id(0).unwrap();
     let node = &tracks[0];
@@ -63,9 +93,7 @@ fn frame_at(
     let output = ctx.run(
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(206.0, 1100.0))),
-            events,
-            time,
-            ..Default::default()
+            ..input
         },
         |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
@@ -455,4 +483,183 @@ fn midi_picker_lists_the_sound_parameters_including_learn_and_both_end_steps() {
                 .collect::<Vec<_>>();
         assert_eq!(offered, indices.collect::<Vec<_>>(), "{kind:?}");
     }
+}
+
+fn alternate(pos: Pos2, button: PointerButton, modifiers: Modifiers) -> Vec<Event> {
+    let press = |pressed| Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers,
+    };
+    vec![Event::PointerMoved(pos), press(true), press(false)]
+}
+
+/// The middle of the slider that shows this number of semitones.
+fn shift_slider(shapes: &[egui::epaint::ClippedShape], value: &str) -> Pos2 {
+    text_position(shapes, value) - egui::vec2(60.0, 0.0)
+}
+
+#[test]
+fn a_chord_type_clears_the_velocity_offset_of_every_voice() {
+    let effect = MidiEffectKind::Chord;
+    let ctx = test_context();
+    let mut session = project(effect);
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Midi, 0).unwrap();
+    let offsets: Vec<_> = (0..6)
+        .map(|voice| Command::SetDeviceParameter {
+            device,
+            index: 10 + voice,
+            value: 9.0 - 5.0 * voice as f64,
+        })
+        .collect();
+    session.apply(session.stamp(), &offsets).unwrap();
+    let (shapes, _) = frame(&ctx, &session, effect, None, vec![]);
+    let (_, commands) = frame(
+        &ctx,
+        &session,
+        effect,
+        None,
+        click(text_position(&shapes, "Min7")),
+    );
+    session.apply(session.stamp(), &commands).unwrap();
+    let value = &session.document().manifest()["tracks"][0]["midiEffects"][0];
+    let values = parameter_values(value).unwrap();
+    assert_eq!(values[..6], [3.0, 7.0, 10.0, 0.0, 0.0, 0.0]);
+    assert_eq!(values[10..16], [0.0; 6]);
+    assert_eq!(values[16..22], [1.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
+    session.undo(session.stamp()).unwrap();
+    let value = &session.document().manifest()["tracks"][0]["midiEffects"][0];
+    assert_eq!(parameter_values(value).unwrap()[10], 9.0, "one undo step");
+}
+
+#[test]
+fn a_chord_shift_has_the_automation_menu_and_turns_its_voice_on() {
+    let effect = MidiEffectKind::Chord;
+    let ctx = test_context();
+    let session = project(effect);
+    let (shapes, _) = frame(&ctx, &session, effect, None, vec![]);
+    let slider = shift_slider(&shapes, "7 st");
+    let open = alternate(slider, PointerButton::Secondary, Modifiers::NONE);
+    frame(&ctx, &session, effect, None, open);
+    let (menu, _) = frame(&ctx, &session, effect, None, vec![]);
+    text_position(&menu, "Show automation");
+    let reset = text_position(&menu, "Reset to default");
+    let (_, commands) = frame(&ctx, &session, effect, None, click(reset));
+    let parameter = effect.param(1).unwrap();
+    assert!(
+        matches!(
+            commands.as_slice(),
+            [] | [Command::SetDeviceParameter { index: 1, .. }]
+        ),
+        "{commands:?} for default {}",
+        parameter.default
+    );
+
+    // Voice 4 is off in a new Chord. Its slider still answers, and switches it on.
+    let ctx = test_context();
+    let (shapes, _) = frame(&ctx, &session, effect, None, vec![]);
+    let off = text_position(&shapes, "Shift 4 (off)");
+    let slider = shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == "0 st" => {
+                Some(text.pos + text.galley.size() / 2.0)
+            }
+            _ => None,
+        })
+        .min_by(|a, b| (a.y - off.y).abs().total_cmp(&(b.y - off.y).abs()))
+        .unwrap()
+        - egui::vec2(60.0, 0.0);
+    let mut commands = Vec::new();
+    for event in alternate(slider, PointerButton::Primary, Modifiers::NONE) {
+        commands.extend(frame(&ctx, &session, effect, None, vec![event]).1);
+    }
+    let set = |wanted| {
+        commands.iter().find_map(|command| match command {
+            Command::SetDeviceParameter { index, value, .. } if *index == wanted => Some(*value),
+            _ => None,
+        })
+    };
+    assert_ne!(set(3), None, "{commands:?}");
+    assert_eq!(set(16 + 3), Some(1.0), "{commands:?}");
+}
+
+#[test]
+fn the_small_random_card_steps_through_the_distributions() {
+    let effect = MidiEffectKind::Random;
+    let ctx = test_context();
+    let mut session = project(effect);
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Midi, 0).unwrap();
+    let small = Command::SetDeviceParameter {
+        device,
+        index: view_index(effect),
+        value: 1.0,
+    };
+    session.apply(session.stamp(), &[small]).unwrap();
+    let shift = Modifiers::SHIFT;
+    for (label, modifiers, next) in [
+        ("Gauss", Modifiers::NONE, 1.0),
+        ("Even", Modifiers::NONE, 2.0),
+        ("Walk", Modifiers::NONE, 0.0),
+        ("Gauss", shift, 2.0),
+        ("Walk", shift, 1.0),
+    ] {
+        let (shapes, _) = frame(&ctx, &session, effect, None, vec![]);
+        let chip = text_position(&shapes, &format!("{label} ⏷"));
+        let events = alternate(chip, PointerButton::Primary, modifiers);
+        let (_, commands) = frame_with(&ctx, &session, effect, events, modifiers);
+        assert!(
+            matches!(commands.as_slice(), [Command::SetDeviceParameter { index: 6, value, .. }]
+                if *value == next),
+            "{label}: {commands:?}"
+        );
+        session.apply(session.stamp(), &commands).unwrap();
+    }
+}
+
+#[test]
+fn the_dice_show_their_shape_and_range() {
+    let effect = MidiEffectKind::Random;
+    let ctx = test_context();
+    let mut session = project(effect);
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Midi, 0).unwrap();
+    let bars = |shapes: &[egui::epaint::ClippedShape], range: &str| {
+        let axis = text_position(shapes, range);
+        shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(bar)
+                    if bar.fill != egui::Color32::TRANSPARENT
+                        && (2.0..12.0).contains(&bar.rect.width())
+                        && (axis.y - 12.0..axis.y).contains(&bar.rect.bottom()) =>
+                {
+                    Some(bar.rect.height().round())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let set = |session: &mut ProjectSession, index, value| {
+        let command = Command::SetDeviceParameter {
+            device,
+            index,
+            value,
+        };
+        session.apply(session.stamp(), &[command]).unwrap();
+    };
+    set(&mut session, 1, 7.0);
+    let (shapes, _) = frame(&ctx, &session, effect, None, vec![]);
+    text_position(&shapes, "+7 st");
+    let gauss = bars(&shapes, "−7 st");
+    assert_eq!(gauss.len(), 17);
+    assert!(gauss[8] > 3.0 * gauss[0], "{gauss:?}");
+    set(&mut session, 6, 1.0);
+    set(&mut session, 1, 12.0);
+    let (shapes, _) = frame(&ctx, &session, effect, None, vec![]);
+    let even = bars(&shapes, "−12 st");
+    assert!(even.iter().all(|height| *height > 15.0), "{even:?}");
 }

@@ -13,6 +13,7 @@ mod velocity;
 
 pub use arp::StepCc;
 pub use observation::MidiEffectObserver;
+pub use random::dice_histogram;
 pub use scale::{SCALE_MASKS, followed_scale};
 pub use settings::{MidiEffectKind, Parameter};
 
