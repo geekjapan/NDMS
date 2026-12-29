@@ -108,6 +108,32 @@ fn flux_retargets_the_sidechain_immediately_but_advances_motion_on_its_grid() {
 }
 
 #[test]
+fn flux_pitch_react_tracks_a_pulsed_key_without_phase_drift() {
+    let mut flux = prepared(
+        11,
+        &[
+            ("target", 1. / 3.),
+            ("env", 1.),
+            ("filter", 1.),
+            ("listen", 0.86),
+            ("vecx", 0.82),
+            ("vecy", 0.82),
+            ("gain", 1.),
+        ],
+    );
+    let key = std::array::from_fn::<_, 4096, _>(|i| [if i % 1024 < 248 { 0.46 } else { 0.02 }; 2]);
+    let mut pcm = [[0.; 2]; 4096];
+    no_allocations(|| {
+        flux.set_transport(0., 24000., true);
+        flux.process_with_key(&mut pcm, &[note(0, 69, 127)], Some(&key));
+    });
+    // FluxSynth ea4778c2, 48 kHz, pitch modulation after four pulses.
+    for (sample, expected) in pcm[4012].into_iter().zip([-0.042986266, 0.035145953]) {
+        assert!((sample - expected).abs() < 2e-6, "{sample} vs {expected}");
+    }
+}
+
+#[test]
 fn named_lanes_cover_the_native_sound_controls() {
     for (kind, count) in [(0, 19), (11, 13), (9, 64), (13, 58), (14, 82)] {
         assert_eq!(parameters(kind).len(), count + usize::from(kind == 0));
