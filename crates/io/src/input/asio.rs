@@ -470,7 +470,7 @@ mod tests {
                     .play_after_arrangement_count_in(stamp, 0, count_in as u64, mixer)
                     .unwrap();
             }
-            let mut routing = crate::asio_output::Routing::new(out.config().clone(), 4);
+            let mut routing = crate::asio_output::Routing::new(out.config().clone());
             // Three frames from capture to switch, four from switch to playback.
             let first = 7 + count_in as usize;
             let mut pcm = [0.0; 32];

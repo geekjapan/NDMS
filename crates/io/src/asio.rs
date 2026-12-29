@@ -227,7 +227,7 @@ impl Device {
         } else {
             (None, None)
         };
-        let mut routing = asio_output::Routing::new(config.clone(), info.buffer_frames);
+        let mut routing = asio_output::Routing::new(config.clone());
         let channels = usize::from(config.channels);
         let mut cursor = 0i64;
         let _ = midi_host_time();
