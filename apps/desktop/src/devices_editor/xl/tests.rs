@@ -277,3 +277,77 @@ fn f1376_xl_dock_replaces_its_owner_and_can_pop_out() {
     assert!(editor::find_text_position(&detached.shapes, "Envelope").is_some());
     assert!(editor::find_text_position(&detached.shapes, "Show XL editor above").is_none());
 }
+
+#[test]
+fn f1330_f1433_eq_sizes_move_the_single_graph_and_expand_the_detached_inspector() {
+    for (kind, index, details) in [(0, 63, "Pink target"), (13, 92, "3 ms lookahead")] {
+        let mut song = ProjectSession::new(ProjectDocument::new().with_manifest(serde_json::json!({
+            "formatVersion":39,"tracks":[{"type":0, "devices":[{"builtinKind":kind}]},{"type":0}]
+        })).unwrap());
+        let track = song.track_id(0).unwrap();
+        let mut dock = Dock::new();
+        dock.editor
+            .select_one(song.device_id(track, DeviceKind::Audio, 0));
+        let graph = |out: &FullOutput| {
+            let graphs = plots(out)
+                .into_iter()
+                .filter(|rect| rect.height() >= 120. && rect.width() > 100.)
+                .collect::<Vec<_>>();
+            assert_eq!(graphs.len(), 1, "{kind}: {graphs:?}");
+            graphs[0]
+        };
+        let (large, _) = dock.draw(&song, track, vec![]);
+        let l = graph(&large);
+        let (_, edits) = dock.draw(&song, track, vec![click(&large, "Small device view")]);
+        song.apply(song.stamp(), &edits).unwrap();
+        let (small, _) = dock.draw(&song, track, vec![]);
+        let s = graph(&small);
+        assert!(s.width() <= 260. && s.height() < l.height());
+        let (_, edits) = dock.draw(&song, track, vec![click(&small, "XL device view")]);
+        song.apply(song.stamp(), &edits).unwrap();
+        let saved = |song: &ProjectSession| {
+            song.document().manifest()["tracks"][0]["devices"][0]["params"][index]
+                .as_f64()
+                .unwrap()
+        };
+        assert_eq!(saved(&song), 2.);
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(saved(&song), 1.);
+        song.redo(song.stamp()).unwrap();
+        let (expanded, edits) = dock.draw(&song, track, vec![]);
+        assert!(edits.is_empty());
+        let xl = graph(&expanded);
+        eprintln!(
+            "EQ {kind} S {:?} / L {:?} / XL {:?}",
+            s.size(),
+            l.size(),
+            xl.size()
+        );
+        assert!(xl.width() > l.width() + 100. && xl.height() > l.height() + 50.);
+        assert!(xl.bottom() < editor::text_position(&expanded.shapes, "Audio Effects").y);
+        let check_inspector = |out: &FullOutput, plot: Rect| {
+            for text in ["Sidechain source", details] {
+                let p = editor::text_position(&out.shapes, text);
+                assert!(
+                    p.x > plot.right() && p.x < 1050.,
+                    "{text} {p:?} vs {plot:?}"
+                );
+            }
+        };
+        check_inspector(&expanded, xl);
+        let open = click_above(
+            &expanded,
+            "Open this device in a separate window",
+            f64::from(xl.top()),
+        );
+        let (_, edits) = dock.draw(&song, track, vec![open]);
+        song.apply(song.stamp(), &edits).unwrap();
+        assert_eq!(saved(&song), 0.);
+        dock.draw(&song, track, vec![]);
+        let (detached, edits) = dock.draw(&song, track, vec![]);
+        assert!(edits.is_empty());
+        let popout = graph(&detached);
+        eprintln!("EQ {kind} popout {:?}", popout.size());
+        check_inspector(&detached, popout);
+    }
+}

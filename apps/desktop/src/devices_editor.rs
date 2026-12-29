@@ -1670,8 +1670,13 @@ impl DeviceEditor {
             modular_small
         };
         let compact_effect = effect_panel::is_compact(card, effect_size);
+        let eq8 = card.stage == DeviceKind::Audio
+            && !is_plugin(card)
+            && matches!(kind(card), Some(0 | 13));
+        let expanded_eq = eq8 && (xl || in_window);
         if card.stage == DeviceKind::Audio
             && !compact_effect
+            && !expanded_eq
             && kind(card).is_some_and(|kind| kind != 19 && DeviceKind::builtin_sidechain(kind))
         {
             let label = ui.label(theme::secondary("Sidechain source"));
@@ -1725,7 +1730,12 @@ impl DeviceEditor {
                     {
                         control.set_crush_rate(rate);
                     }
-                    let view = if xl {
+                    let view = if expanded_eq {
+                        let height = (ui.clip_rect().height() - 205.).clamp(174., 580.);
+                        Some(effect_panel::View::Xl(height))
+                    } else if eq8 {
+                        Some(effect_panel::View::Compact(compact_effect))
+                    } else if xl {
                         let height = (ui.clip_rect().height() - 200.0).clamp(120.0, 330.0);
                         Some(effect_panel::View::Xl(height))
                     } else {
@@ -1936,6 +1946,7 @@ impl DeviceEditor {
                 }
                 let has_parameter_controls = card.stage == DeviceKind::Midi
                     || compact_effect
+                    || eq8
                     || (card.stage == DeviceKind::Audio && matches!(kind(card), Some(16 | 19)))
                     || matches!(
                         instrument_kind,

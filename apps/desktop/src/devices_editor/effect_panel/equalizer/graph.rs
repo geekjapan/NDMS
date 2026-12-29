@@ -32,12 +32,8 @@ pub(super) fn show(
     bands: &mut [Band; 8],
     selection: &mut Selection,
     reference: Option<&[f32; POINTS]>,
+    height: f32,
 ) -> bool {
-    let height = match choice(panel, layout.view) {
-        VIEW_SMALL => 122.0,
-        VIEW_XL => 254.0,
-        _ => 174.0,
-    };
     let label = if layout.is_dynamic() {
         PLOT_LABEL
     } else {

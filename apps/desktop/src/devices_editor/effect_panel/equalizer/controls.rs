@@ -12,11 +12,30 @@ use crate::{
 pub(super) const MODES: [&str; 3] = ["Static", "Duck", "Lift"];
 const PHASES: [&str; 3] = ["Zero latency", "Natural phase", "Linear phase"];
 
-pub(super) fn header(ui: &mut Ui, panel: &mut Panel<'_>, layout: Layout, view: usize) {
+pub(super) fn sidechain(ui: &mut Ui, panel: &mut Panel<'_>) {
+    if let Some(track) = super::super::compact::Controls::new(panel).track {
+        let label = ui.label(crate::theme::secondary("Sidechain source"));
+        panel
+            .commands
+            .extend(crate::devices_editor::sidechain::effect(
+                ui,
+                panel.session,
+                track,
+                panel.card.id,
+                panel.card.slot,
+                panel.card.value,
+                (label.id, "Internal"),
+            ));
+    }
+}
+
+pub(super) fn header(ui: &mut Ui, panel: &mut Panel<'_>, layout: Layout, view: Option<usize>) {
     ui.horizontal_wrapped(|ui| {
-        for (value, size) in [(VIEW_SMALL, "S"), (VIEW_LARGE, "L"), (VIEW_XL, "XL")] {
-            if ui.selectable_label(view == value, size).clicked() {
-                panel.set(layout.view, value as f64);
+        if let Some(view) = view {
+            for (value, size) in [(VIEW_SMALL, "S"), (VIEW_LARGE, "L"), (VIEW_XL, "XL")] {
+                if ui.selectable_label(view == value, size).clicked() {
+                    panel.set(layout.view, value as f64);
+                }
             }
         }
         menu(

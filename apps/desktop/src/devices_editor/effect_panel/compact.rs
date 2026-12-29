@@ -36,8 +36,8 @@ pub(in crate::devices_editor) fn view(card: Card<'_>) -> Option<(usize, bool)> {
     if card.stage != ndms_session::DeviceKind::Audio || is_plugin(card) {
         return None;
     }
-    let kind = u32::try_from(kind(card)?).ok()?;
-    layout(kind)?;
+    let kind = kind(card).filter(|&kind| super::supports_compact(kind))?;
+    let kind = u32::try_from(kind).ok()?;
     let info = ndms_effects::builtin_parameters(kind)?;
     let index = info.iter().position(|parameter| {
         parameter.name == "View" && parameter.flags & ndms_effects::ParameterInfo::EDITOR_VIEW != 0
@@ -50,7 +50,7 @@ pub(in crate::devices_editor) fn view(card: Card<'_>) -> Option<(usize, bool)> {
 }
 
 pub(super) struct Controls {
-    track: Option<TrackId>,
+    pub(super) track: Option<TrackId>,
 }
 
 #[derive(Clone, Copy)]

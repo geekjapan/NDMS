@@ -300,10 +300,27 @@ fn note_hz(note: f64) -> f64 {
 }
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
+    show_as(ui, panel, None);
+}
+
+pub(super) fn show_as(ui: &mut Ui, panel: &mut Panel<'_>, placement: Option<&super::View>) {
     let layout = if kind(panel.card) == Some(13) {
         DYNAMIC
     } else {
         EQ
+    };
+    // The dock owns size changes. A detached editor stays expanded without mutating View.
+    let view = match placement {
+        Some(super::View::Xl(_)) => VIEW_XL,
+        Some(super::View::Compact(true)) => VIEW_SMALL,
+        Some(super::View::Compact(false)) => VIEW_LARGE,
+        None => choice(panel, layout.view),
+    };
+    let height = match placement {
+        Some(super::View::Xl(height)) => *height,
+        _ if view == VIEW_SMALL => 122.,
+        _ if view == VIEW_XL => 254.,
+        _ => 174.,
     };
     ui.push_id((panel.stamp.generation, panel.card.id), |ui| {
         let mut bands = std::array::from_fn(|b| Band::read(panel, layout, b));
@@ -314,10 +331,9 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
                 band: bands.iter().position(|b| b.on && b.has_gain()).unwrap_or(0),
                 group: 0,
             });
-        let view = choice(panel, layout.view);
         let has_track_device = panel.session.device_order().any(|id| id == panel.card.id);
-        controls::header(ui, panel, layout, view);
-        let mut render = |ui: &mut Ui| {
+        let mut plot = |ui: &mut Ui, panel: &mut Panel<'_>| {
+            controls::header(ui, panel, layout, placement.is_none().then_some(view));
             let reference = (has_track_device && !layout.is_dynamic())
                 .then(|| matching::reference(ui, panel.stamp.generation))
                 .flatten();
@@ -328,13 +344,20 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
                 &mut bands,
                 &mut selected,
                 reference.as_ref(),
+                height,
             );
             controls::bands(ui, panel, layout, &bands, &mut selected);
-            controls::band(ui, panel, layout, view, selected.band, bands[selected.band]);
             if has_track_device {
                 let labels = labels::read(ui, panel);
                 labels::show(ui, panel, selected.band, &labels, rename);
             }
+            (selected.band, bands[selected.band])
+        };
+        let inspector = |ui: &mut Ui, panel: &mut Panel<'_>, (index, band)| {
+            if matches!(placement, Some(super::View::Xl(_))) {
+                controls::sidechain(ui, panel);
+            }
+            controls::band(ui, panel, layout, view, index, band);
             if view != VIEW_SMALL {
                 controls::engine(ui, panel, layout, view);
                 if has_track_device && !layout.is_dynamic() {
@@ -342,13 +365,27 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
                 }
             }
         };
-        if view == VIEW_SMALL {
-            ui.scope(|ui| {
-                ui.set_width(ui.available_width().min(260.0));
-                render(ui);
+        let right = if view == VIEW_XL { 228. } else { 198. };
+        let left = ui.available_width() - right - ui.spacing().item_spacing.x;
+        if view != VIEW_SMALL && left >= 260. {
+            ui.horizontal_top(|ui| {
+                let state = ui
+                    .vertical(|ui| {
+                        ui.set_width(left);
+                        plot(ui, panel)
+                    })
+                    .inner;
+                ui.vertical(|ui| {
+                    ui.set_width(right);
+                    inspector(ui, panel, state);
+                });
             });
         } else {
-            render(ui);
+            if view == VIEW_SMALL {
+                ui.set_max_width(ui.available_width().min(260.));
+            }
+            let state = plot(ui, panel);
+            inspector(ui, panel, state);
         }
         ui.data_mut(|d| d.insert_temp(selection_id, selected));
     });
