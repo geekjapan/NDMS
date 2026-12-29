@@ -24,6 +24,7 @@ mod result_tests;
 mod results;
 mod sample_index;
 mod sample_player;
+mod spectrum;
 mod tags;
 mod track;
 mod user_dirs;

@@ -342,7 +342,8 @@ impl Player {
         spectrum: Option<&mut bool>,
     ) -> bool {
         if let (Some(spectrum), Some(sample)) = (spectrum.as_deref(), &self.sample)
-            && let Some(fraction) = waveform(ui, sample, self.position(), *spectrum)
+            && let Some(fraction) =
+                waveform(ui, sample, self.position(), *spectrum, self.voice.as_ref())
         {
             self.play_at(fraction);
         }
@@ -402,6 +403,7 @@ pub(super) fn waveform(
     sample: &Sample,
     position: Option<f64>,
     spectrum: bool,
+    voice: Option<&SamplePreview>,
 ) -> Option<f64> {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
     let painter = ui.painter_at(rect);
@@ -417,31 +419,12 @@ pub(super) fn waveform(
         .hover_pos()
         .map(|point| point.x.clamp(plot.left(), plot.right()));
     if spectrum {
-        if let Some(position) = position {
-            let power = audition::spectrum_bands(sample, position);
-            let line = power
-                .iter()
-                .enumerate()
-                .map(|(i, value)| {
-                    pos2(
-                        plot.left() + plot.width() * i as f32 / (power.len() - 1) as f32,
-                        plot.bottom() - plot.height() * value,
-                    )
-                })
-                .collect();
-            painter.add(egui::Shape::line(line, Stroke::new(1.5, theme::AMBER)));
+        super::spectrum::draw(ui, plot, voice);
+        if position.is_some() {
             painter.hline(
                 plot.left()..=cursor,
                 plot.bottom(),
                 Stroke::new(1.5, theme::AMBER),
-            );
-        } else {
-            painter.text(
-                plot.center(),
-                egui::Align2::CENTER_CENTER,
-                "Play to see the spectrum",
-                egui::TextStyle::Small.resolve(ui.style()),
-                theme::MUTED,
             );
         }
     } else {
@@ -724,7 +707,7 @@ mod tests {
                 },
                 |ctx| {
                     CentralPanel::default().show(ctx, |ui| {
-                        if let Some(fraction) = waveform(ui, &sample, Some(0.5), false) {
+                        if let Some(fraction) = waveform(ui, &sample, Some(0.5), false, None) {
                             hit = Some(fraction);
                         }
                     });
@@ -931,21 +914,12 @@ mod tests {
     }
 
     #[test]
-    fn spectrum_uses_the_playing_window_and_clicks_seek_at_the_displayed_time() {
+    fn spectrum_shows_decade_labels_and_clicks_seek_at_the_displayed_time() {
         let ctx = Context::default();
         let sample = Sample::from_audio(
             Audio {
                 sample_rate: 8_000,
-                frames: (0..8_000)
-                    .map(|i| {
-                        let value = if i < 4_000 {
-                            (i as f32 * std::f32::consts::TAU * 55.0 / 8000.0).sin()
-                        } else {
-                            0.0
-                        };
-                        [value; 2]
-                    })
-                    .collect(),
+                frames: vec![[0.0; 2]; 8_000],
             },
             2,
             None,
@@ -962,7 +936,7 @@ mod tests {
                 },
                 |ctx| {
                     CentralPanel::default().show(ctx, |ui| {
-                        seek = waveform(ui, &sample, position, true);
+                        seek = waveform(ui, &sample, position, true, None);
                     });
                 },
             );
@@ -972,23 +946,16 @@ mod tests {
         assert!(idle.shapes.iter().any(
             |s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Play to see the spectrum")
         ));
-        let peak = |time| {
-            draw(Some(time), vec![])
-                .0
-                .shapes
-                .iter()
-                .find_map(|s| match &s.shape {
-                    Shape::Path(path) => Some(
-                        path.points
-                            .iter()
-                            .map(|p| p.y)
-                            .fold(f32::INFINITY, f32::min),
-                    ),
-                    _ => None,
-                })
-                .unwrap()
-        };
-        assert!(peak(0.4) < peak(0.9) - 20.);
+        for label in ["100", "1k", "10k"] {
+            assert!(
+                idle.shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == label)),
+                "missing spectrum axis {label}"
+            );
+        }
+        let progress = draw(Some(0.5), vec![]).0;
+        assert!(progress.shapes.iter().any(|s| matches!(&s.shape, Shape::LineSegment{ points,stroke } if stroke.color == theme::AMBER && (points[1].x - 140.).abs()<0.1)));
         let click = |pressed| Event::PointerButton {
             pos: pos2(140., 25.),
             button: PointerButton::Primary,

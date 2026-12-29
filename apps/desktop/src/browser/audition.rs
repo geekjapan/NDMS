@@ -352,7 +352,7 @@ impl Audition {
             State::Ready(pcm) => (pcm, None),
             State::Playing(pcm, voice) => (pcm, voice.position_seconds()),
         };
-        let fraction = sample_player::waveform(ui, pcm, position, spectrum)?;
+        let fraction = sample_player::waveform(ui, pcm, position, spectrum, self.voice())?;
         if let Some(voice) = self.voice()
             && voice.seek((pcm.samples.len() as f64 * fraction) as u64)
         {
@@ -374,39 +374,6 @@ impl Audition {
             sample_rate: pcm.rate,
         }))
     }
-}
-
-pub(super) fn spectrum_bands(pcm: &Sample, position: f64) -> [f32; 24] {
-    const WINDOW: usize = 1024;
-    let end = (position * f64::from(pcm.rate)) as usize;
-    let begin = end.saturating_sub(WINDOW);
-    let frames = &pcm.samples[begin.min(pcm.samples.len())..end.min(pcm.samples.len())];
-    let mut window = [[0.0; 2]; WINDOW];
-    for (index, (sample, weighted)) in frames.iter().zip(&mut window).enumerate() {
-        let weight = 0.5 - 0.5 * (std::f32::consts::TAU * index as f32 / WINDOW as f32).cos();
-        *weighted = [sample[0] * weight, sample[1] * weight];
-    }
-    std::array::from_fn(|index| {
-        let hz = 55.0 * 2.0_f32.powf(index as f32 * 0.35);
-        if hz >= pcm.rate as f32 * 0.5 {
-            return 0.0;
-        }
-        let omega = std::f32::consts::TAU * hz / pcm.rate as f32;
-        let coefficient = 2.0 * omega.cos();
-        let [mut last, mut before] = [[0.0; 2]; 2];
-        for sample in window {
-            let next = std::array::from_fn(|ch| sample[ch] + coefficient * last[ch] - before[ch]);
-            before = last;
-            last = next;
-        }
-        let energy: f32 = last
-            .into_iter()
-            .zip(before)
-            .map(|(last, before)| last * last + before * before - coefficient * last * before)
-            .sum();
-        let magnitude = energy.max(0.0).sqrt() * 4.0 / WINDOW as f32;
-        ((20.0 * magnitude.max(1.0e-6).log10() + 65.0) / 65.0).clamp(0.0, 1.0)
-    })
 }
 
 fn render_excerpt(patch: PresetPatch, name: &str, cancelled: &AtomicBool) -> Result<Audio, String> {
@@ -968,7 +935,7 @@ mod tests {
     }
 
     #[test]
-    fn effect_demo_changes_the_input_and_rejects_a_stale_sample() {
+    fn effect_demo_changes_the_input() {
         let ctx = AtomicBool::new(false);
         let preview = DevicePreview::builtin("EQ-8", DeviceKind::Audio, 0).unwrap();
         let automatic = Plan::new(preview.clone(), Demo::Auto, None)
@@ -990,7 +957,12 @@ mod tests {
                 .zip(bass.frames)
                 .any(|(keys, bass)| (keys[0] - bass[0]).abs() > 0.05)
         );
+    }
 
+    #[test]
+    fn effect_preview_uses_the_selected_signal_and_rejects_a_stale_sample() {
+        let ctx = AtomicBool::new(false);
+        let preview = DevicePreview::builtin("EQ-8", DeviceKind::Audio, 0).unwrap();
         let root = tempfile::tempdir().unwrap();
         let path = root.path().canonicalize().unwrap().join("tone.wav");
         let frames = (0..48_000)
@@ -1009,17 +981,97 @@ mod tests {
         let plan = Plan::new(preview.clone(), Demo::Sample, Some(selected));
         let audio = plan.clone().render(&ctx).unwrap();
         let pcm = Sample::from_audio(audio, 2, None, None).unwrap();
-        let spectrum = spectrum_bands(&pcm, 0.5);
-        let (peak, value) = spectrum
+        // The test channels have opposite polarity, so check one channel
+        // before the preview scope sums them to mono.
+        use super::super::spectrum;
+        let channel = std::array::from_fn(|i| pcm.samples[pcm.samples.len() / 2 + i][0]);
+        let plot = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600., 72.));
+        let peak = spectrum::curve(&channel, pcm.rate, plot)
             .into_iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .min_by(|a, b| a.y.total_cmp(&b.y))
             .unwrap();
-        assert!((8..=9).contains(&peak) && value > 0.6, "{peak} = {value}");
+        let hz = 30. * (20_000.0f32 / 30.).powf(peak.x / plot.width());
+        assert!(
+            (410.0..=465.0).contains(&hz) && peak.y < 28.,
+            "{hz} Hz, {} dB",
+            -peak.y
+        );
         std::fs::remove_file(&path).unwrap();
         assert!(matches!(plan.render(&ctx), Err(message) if message.contains("changed")));
         let missing = Plan::new(preview, Demo::Sample, Some(SampleInput::new(path)));
         assert!(matches!(missing.render(&ctx), Err(message) if message.contains("unavailable")));
+    }
+
+    #[test]
+    fn cached_preview_click_restarts_the_same_signal_at_the_chosen_fraction() {
+        use super::super::BrowserState;
+        use egui::{CentralPanel, Event, RawInput};
+
+        let ctx = Context::default();
+        theme::install_offscreen(&ctx, false);
+        let mut browser = BrowserState::default();
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let stamp = session.stamp();
+        let generation = stamp.generation;
+        browser.sync_preset_preview_generation(generation);
+        let plan = Plan::new(
+            DevicePreview::builtin("EQ-8", DeviceKind::Audio, 0).unwrap(),
+            Demo::Auto,
+            None,
+        );
+        let audio = Audio {
+            sample_rate: 8192,
+            frames: vec![[0.125; 2]; 8192],
+        };
+        let pcm = Arc::new(Sample::from_audio(audio, 2, None, None).unwrap());
+        browser.preset_preview.current = Some(Ok(plan.clone()));
+        browser.preset_preview.remember(Audition {
+            state: State::Ready(pcm.clone()),
+            generation,
+            plan,
+            start_fraction: 0.,
+        });
+        let mut frame = |events| {
+            ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        browser.show_preset_preview(ui, generation, false);
+                    });
+                },
+            )
+        };
+        let output = frame(vec![]);
+        let rect = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Rect(well)
+                    if well.fill == theme::WELL && well.rect.height() == 46. =>
+                {
+                    Some(well.rect)
+                }
+                _ => None,
+            })
+            .expect("cached waveform");
+        let pos = rect.center();
+        let click = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![Event::PointerMoved(pos), click(true)]);
+        frame(vec![click(false)]);
+        browser.pump(&ctx, &mut session, None, 0.).unwrap();
+        let playing = browser.audition.unwrap();
+        assert_eq!(playing.start_fraction, 0.5);
+        assert!(matches!(playing.state, State::Ready(ref ready) if Arc::ptr_eq(&pcm, ready)));
+        assert_eq!(session.stamp(), stamp);
+        assert!(!session.can_undo() && !session.can_redo());
     }
 
     #[test]
