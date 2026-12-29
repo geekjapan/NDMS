@@ -500,6 +500,7 @@ impl Store {
             }
         }
         snapshot.installed.sort_by(|a, b| a.key.cmp(&b.key));
+        Self::validate_receipts(&snapshot)?;
         let bytes = serde_json::to_vec(&snapshot)?;
         if bytes.len() as u64 > MAX_RECEIPT_BYTES {
             return Err(Error::Invalid("Installed metadata exceeds the store limit"));
@@ -594,6 +595,11 @@ impl Store {
             |_| {},
         )?;
         let snapshot: Snapshot = serde_json::from_slice(&bytes)?;
+        Self::validate_receipts(&snapshot)?;
+        Ok(snapshot)
+    }
+
+    fn validate_receipts(snapshot: &Snapshot) -> Result<(), Error> {
         let mut keys = BTreeSet::new();
         let mut directories = BTreeSet::new();
         let mut sample_paths = BTreeSet::new();
@@ -635,7 +641,7 @@ impl Store {
         {
             return Err(Error::Invalid("Invalid installed catalog record"));
         }
-        Ok(snapshot)
+        Ok(())
     }
 
     fn collect_unreferenced(&self, snapshot: &Snapshot) {

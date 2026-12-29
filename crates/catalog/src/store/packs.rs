@@ -77,10 +77,14 @@ fn free_destination(
     reserved: &BTreeSet<PathBuf>,
 ) -> Result<PathBuf, Error> {
     let name = name.trim().trim_end_matches('.');
+    let fallback;
     let name = if valid_label(name) && name.len() <= 200 {
         name
-    } else {
+    } else if valid_label(id) {
         id
+    } else {
+        fallback = format!("Pack-{id}");
+        &fallback
     };
     for n in 1..=1024 {
         let path = if n == 1 {
@@ -103,7 +107,13 @@ impl Plan {
     /// Only desktop review may authorize writes outside the catalog. A receipt is not a grant.
     pub(super) fn place_packs(mut self, selected: Option<&Path>) -> Result<Self, Error> {
         let mut paths = BTreeMap::new();
-        let mut reserved = BTreeSet::new();
+        // Missing packs may come back. Their receipts still own their original names.
+        let mut reserved = self
+            .previous
+            .installed
+            .iter()
+            .filter_map(|item| item.sample_path.clone())
+            .collect::<BTreeSet<_>>();
         let mut placement = None;
         let changes = self
             .packages()
@@ -146,9 +156,7 @@ impl Plan {
             } else {
                 free_destination(&downloads, name, &key.id, &reserved)?
             };
-            if !reserved.insert(path.clone()) {
-                return Err(Error::Changed);
-            }
+            reserved.insert(path.clone());
             paths.insert(key.clone(), path);
         }
         if let Some(mut placement) = placement {

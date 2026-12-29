@@ -170,6 +170,11 @@ fn desktop_packs_use_only_an_explicit_default_and_keep_existing_content() {
     assert_eq!(fs::read(expected.join("打音.wav")).unwrap(), wav(0));
 
     let remove = store.plan_desktop_remove(selected).unwrap();
+    fs::write(expected.join("打音.wav"), wav(2)).unwrap();
+    assert!(store.apply(remove, "REMOVE", &cancel, |_| {}).is_err());
+    assert_eq!(fs::read(expected.join("打音.wav")).unwrap(), wav(2));
+    fs::write(expected.join("打音.wav"), wav(0)).unwrap();
+    let remove = store.plan_desktop_remove(selected).unwrap();
     fs::write(expected.join("extra.wav"), wav(3)).unwrap();
     assert!(store.apply(remove, "REMOVE", &cancel, |_| {}).is_err());
     assert_eq!(fs::read(expected.join("extra.wav")).unwrap(), wav(3));
@@ -183,10 +188,83 @@ fn desktop_packs_use_only_an_explicit_default_and_keep_existing_content() {
             .is_empty()
     );
     assert!(!expected.exists());
+    let mut retired = fs::read_dir(&downloads)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".ndms-retired-")
+        })
+        .map(|entry| fs::read(entry.path().join("打音.wav")).unwrap())
+        .collect::<Vec<_>>();
+    retired.sort();
+    assert_eq!(retired, vec![wav(0), wav(100)]);
     assert_eq!(fs::read(existing.join("own.wav")).unwrap(), wav(123));
     assert_eq!(
         fs::read(downloads.join("試験ドラム (2)")).unwrap(),
         b"other"
+    );
+}
+
+#[test]
+fn desktop_pack_keeps_a_missing_pack_path_reserved() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let home = base.join("Samples");
+    fs::create_dir(&home).unwrap();
+    let mut store = Store::new(base.join("catalog"));
+    store.set_sample_folder(Some(&home));
+    let mut index = local(&base, "1.0", None);
+    let mut key = keys().remove(0);
+    let cancel = Cancellation::default();
+    let plan = store
+        .plan_desktop_install(&catalog(&base, &index), std::slice::from_ref(&key))
+        .unwrap();
+    let items = store.apply(plan, "INSTALL", &cancel, |_| {}).unwrap();
+    let original = store.data_path(&items[0]);
+    let outside = base.join("Temporarily away");
+    fs::rename(&original, &outside).unwrap();
+    index["packs"][0]["id"] = json!("kit2");
+    key.id = "kit2".into();
+    let plan = store
+        .plan_desktop_install(&catalog(&base, &index), &[key])
+        .unwrap();
+    let items = store.apply(plan, "INSTALL", &cancel, |_| {}).unwrap();
+    assert_eq!(store.installed().unwrap(), items);
+    assert!(!original.exists());
+    fs::rename(outside, &original).unwrap();
+    assert_eq!(fs::read(original.join(".nota-pack")).unwrap(), b"kit");
+    assert_eq!(
+        fs::read(store.data_path(&items[1]).join(".nota-pack")).unwrap(),
+        b"kit2"
+    );
+}
+
+#[test]
+fn desktop_pack_reserved_names_do_not_invalidate_receipts() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let home = base.join("Samples");
+    fs::create_dir(&home).unwrap();
+    let mut store = Store::new(base.join("catalog"));
+    store.set_sample_folder(Some(&home));
+    let mut index = local(&base, "1.0", None);
+    index["packs"][0]["id"] = json!("aux");
+    index["packs"][0]["name"] = json!("NUL");
+    let mut key = keys().remove(0);
+    key.id = "aux".into();
+    let plan = store
+        .plan_desktop_install(&catalog(&base, &index), &[key])
+        .unwrap();
+    let items = store
+        .apply(plan, "INSTALL", &Cancellation::default(), |_| {})
+        .unwrap();
+    assert_eq!(store.installed().unwrap(), items);
+    assert_eq!(
+        fs::read(store.data_path(&items[0]).join(".nota-pack")).unwrap(),
+        b"aux"
     );
 }
 
@@ -288,6 +366,25 @@ fn desktop_pack_does_not_follow_a_replaced_downloads_directory() {
     let mut store = Store::new(base.join("catalog"));
     store.set_sample_folder(Some(&home));
     let catalog1 = catalog(&base, &local(&base, "1.0", None));
+    let plan = store.plan_desktop_install(&catalog1, &keys()[..1]).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        let moved = home.join("moved");
+        let mut replaced = false;
+        let result = store.apply(plan, "INSTALL", &Cancellation::default(), |_| {
+            if !replaced {
+                fs::rename(&downloads, &moved).unwrap();
+                std::os::unix::fs::symlink(&other, &downloads).unwrap();
+                replaced = true;
+            }
+        });
+        assert!(replaced && result.is_err());
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&moved).unwrap().count(), 0);
+        fs::remove_file(&downloads).unwrap();
+        fs::rename(&moved, &downloads).unwrap();
+    }
+    #[cfg(target_os = "linux")]
     let plan = store.plan_desktop_install(&catalog1, &keys()[..1]).unwrap();
     fs::rename(&downloads, home.join("old")).unwrap();
     std::os::unix::fs::symlink(&other, &downloads).unwrap();
