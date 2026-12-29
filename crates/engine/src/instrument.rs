@@ -1076,12 +1076,13 @@ impl MidiRender {
             return false;
         }
         if !previous.uses_player() {
-            self.mode = Schedule::Indexed;
-        } else if !self.continue_session_from(previous) {
+            self.continue_unchanged_schedule(previous);
+            return true;
+        }
+        if !self.continue_session_from(previous) {
             return false;
         }
         self.dispatched_stops = previous.dispatched_stops;
-        self.seam = previous.seam;
         true
     }
 
@@ -1132,8 +1133,12 @@ impl MidiRender {
     }
 
     pub(crate) fn continue_unchanged_schedule(&mut self, previous: &mut Self) {
-        if !self.player.has_note_edit() && previous.seam != Seam::Edited {
-            self.timeline.inherit_playback_ids(&mut previous.timeline);
+        if previous.seam != Seam::Edited {
+            self.player.inherit_note_edit(
+                &mut self.timeline,
+                &mut previous.player,
+                &mut previous.timeline,
+            );
         }
         if previous.uses_player() {
             self.continue_session_from(previous);

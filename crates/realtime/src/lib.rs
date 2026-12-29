@@ -2380,12 +2380,13 @@ impl AudioEndpoint {
                     GraphPosition::MidiNotes => Some(std::panic::catch_unwind(
                         std::panic::AssertUnwindSafe(|| {
                             graph.renderer.seek_for_graph_install(position);
+                            // A note-only publication keeps the input destinations,
+                            // including when clearing the clip requires a fresh seek.
+                            graph.notes_from = current.notes_from.or(Some(current.render_stamp));
                             if graph
                                 .renderer
                                 .continue_midi_notes_from(&mut current.renderer)
                             {
-                                graph.notes_from =
-                                    current.notes_from.or(Some(current.render_stamp));
                                 graph.external_routes_from = current.external_routes_from;
                             }
                         }),

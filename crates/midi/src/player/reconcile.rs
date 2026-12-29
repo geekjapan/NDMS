@@ -245,11 +245,6 @@ impl MidiTimeline {
     pub fn has_arrangement_notes(&self) -> bool {
         !self.edit.spans.is_empty()
     }
-
-    pub fn inherit_playback_ids(&mut self, previous: &mut Self) {
-        std::mem::swap(&mut self.edit.voices, &mut previous.edit.voices);
-        std::mem::swap(&mut self.edit.sources, &mut previous.edit.sources);
-    }
 }
 
 impl MidiPlayer {
@@ -377,8 +372,27 @@ impl MidiPlayer {
             .map(|(_, e)| *e)
     }
 
-    pub fn has_note_edit(&self) -> bool {
-        self.pending_edit.is_some()
+    /// A routing publication can follow a note edit before the first sample.
+    /// Retain both its playback IDs and any edges still awaiting delivery.
+    pub fn inherit_note_edit(
+        &mut self,
+        timeline: &mut MidiTimeline,
+        previous: &mut Self,
+        old: &mut MidiTimeline,
+    ) {
+        use std::mem::swap;
+
+        if self.pending_edit.is_some() {
+            // This publication already reconciled against the rendered notes.
+            return;
+        }
+        swap(&mut timeline.edit.voices, &mut old.edit.voices);
+        swap(&mut timeline.edit.sources, &mut old.edit.sources);
+        if previous.pending_edit.is_some() {
+            self.pending_edit = previous.pending_edit.take();
+            swap(&mut self.changes_at_edit, &mut previous.changes_at_edit);
+            swap(&mut self.held, &mut previous.held);
+        }
     }
 
     pub fn clear_note_edit(&mut self) {
