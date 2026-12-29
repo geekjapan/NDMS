@@ -1664,6 +1664,88 @@ fn assert_print_output(doc: &ProjectDocument, rate: u32, delay: usize, expected:
     }
 }
 
+fn ordinary_sends_project(root: &Path, pulse: usize) -> ProjectDocument {
+    let doc = project_with_audio(root, 1, 512, |_, frame| {
+        if frame == pulse { [0.125, 0.0] } else { [0.0; 2] }
+    });
+    let mut manifest = doc.manifest().clone();
+    let tracks = manifest["tracks"].as_array_mut().unwrap();
+    tracks[0]["volume"] = json!(1);
+    tracks[0]["pan"] = json!(-1);
+    tracks[0]["sends"] = json!([0.5]);
+    tracks.push(json!({"type":0,"devices":[
+        {"builtinKind":4,"params":[0,0,100,0,120,0,0,0,0,0,0,0,0,-14,0,1,-1]}
+    ]}));
+    tracks.push(json!({"type":2,"returnIndex":0,"pan":-1}));
+    doc.with_manifest(manifest).unwrap()
+}
+
+#[test]
+fn ordinary_sends_reach_the_return_after_the_direct_pulse_unless_main_aligns_them() {
+    let root = TempDir::new().unwrap();
+    let doc = ordinary_sends_project(root.path(), 257);
+    let mut manifest = doc.manifest().clone();
+    for explicit in [false, true] {
+        if explicit {
+            manifest["tracks"][1]["mainOutput"] = json!(-2);
+        }
+        let live = doc.with_manifest(manifest.clone()).unwrap();
+        let mut aligned = [[0.0; 2]; 512];
+        aligned[273] = [0.1875, 0.0];
+        let mut ordinary = [[0.0; 2]; 512];
+        ordinary[273] = [0.125, 0.0];
+        ordinary[289] = [0.0625, 0.0];
+        let mut legacy = [[0.0; 2]; 512];
+        legacy[257] = [0.125, 0.0];
+        legacy[273] = [0.0625, 0.0];
+        for (doc, expected) in [
+            (live.clone(), &ordinary),
+            (with_print(&live, 0, 273, Some(16)), &ordinary),
+            (with_print(&live, 0, 257, None), &legacy),
+            (with_print(&live, 0, 257, Some(0)), &aligned),
+        ] {
+            assert_print_output(&doc, RATE, 16, if explicit { &aligned } else { expected });
+        }
+
+        let frozen =
+            ndms_export::freeze_track(&live, 0, 512, RATE, &AtomicBool::new(false)).unwrap();
+        let pulse = if explicit { 257 } else { 273 };
+        assert_eq!(frozen.audio().frames[pulse], [0.125, 0.0]);
+        let mut replay = frozen.prepare(RATE).unwrap();
+        assert_eq!(replay.track_tap_latency(0), Some(pulse - 257));
+        assert_eq!(
+            replay.render(512, 17).unwrap().frames,
+            if explicit { aligned } else { ordinary }
+        );
+    }
+}
+
+#[test]
+fn whole_mix_keeps_the_last_sample_through_two_ordinary_groups_and_a_return() {
+    let root = TempDir::new().unwrap();
+    let doc = ordinary_sends_project(root.path(), 511);
+    let mut manifest = doc.manifest().clone();
+    let tracks = manifest["tracks"].as_array_mut().unwrap();
+    tracks[1]["mute"] = json!(true);
+    tracks[0]["groupId"] = json!(3);
+    tracks.push(json!({"type":3,"groupId":4}));
+    tracks.push(json!({"type":3}));
+    let doc = doc.with_manifest(manifest).unwrap();
+    let path = root.path().join("whole.wav");
+    let report = export_mix(
+        &doc,
+        &path,
+        &ExportOptions::default(),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let mut expected = vec![[0.0; 2]; 560];
+    expected[543] = [0.0625, 0.0];
+    expected[559] = [0.125, 0.0];
+    assert_eq!(report.frames, 560);
+    assert_eq!(Audio::read(&path).unwrap().frames, expected);
+}
+
 #[test]
 fn return_solo_uses_the_printed_delay_once_and_distinguishes_legacy_audio() {
     let delayed = json!({"builtinKind":4,"params":[0,0,100,0,120,0,0,0,0,0,0,0,0,-14,0,1,-1]});
