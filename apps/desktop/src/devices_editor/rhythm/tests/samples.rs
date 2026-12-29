@@ -1,0 +1,326 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use super::*;
+use crate::{Desktop, Workspace, browser::BrowserAudio};
+
+fn desktop(panel: &Panel) -> Desktop {
+    let mut app = Desktop::empty(None, vec![]);
+    app.workspace = Some(Workspace::new(
+        panel.session.document().clone(),
+        &panel.ctx,
+        false,
+    ));
+    app
+}
+
+fn session(app: &Desktop) -> &ProjectSession {
+    &app.workspace.as_ref().unwrap().session
+}
+
+fn signal(path: &Path, amplitude: f32) {
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: (0..4800)
+            .map(|i| [if i % 64 < 32 { amplitude } else { -amplitude }; 2])
+            .collect(),
+    }
+    .write_wav_with_channels(path, 1)
+    .unwrap();
+}
+
+fn hit(session: &ProjectSession, voice: u8) -> Vec<[f32; 2]> {
+    let doc = session.document();
+    ndms_instruments::render_rhythm_voice(doc, &doc.manifest()["tracks"][0], voice, 0.8)
+        .unwrap()
+        .frames
+}
+
+fn drop_files(panel: &Panel, app: &Desktop, label: &str, paths: &[PathBuf]) {
+    let session = session(app);
+    let at = tests::text_position(&panel.frame_for(session, vec![]).0, label);
+    drop_at(panel, session, at, paths);
+}
+
+fn drop_at(panel: &Panel, session: &ProjectSession, at: Pos2, paths: &[PathBuf]) {
+    let (_, edits) = panel.input(
+        session,
+        RawInput {
+            events: vec![Event::PointerMoved(at)],
+            dropped_files: paths
+                .iter()
+                .map(|path| egui::DroppedFile {
+                    path: Some(path.clone()),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+    );
+    assert!(edits.is_empty());
+}
+
+fn click(panel: &Panel, app: &Desktop, label: &str) -> Vec<Command> {
+    let session = session(app);
+    let at = tests::text_position(&panel.frame_for(session, vec![]).0, label);
+    panel
+        .frame_for(
+            session,
+            vec![
+                Event::PointerMoved(at),
+                pointer(at, true, Modifiers::NONE),
+                pointer(at, false, Modifiers::NONE),
+            ],
+        )
+        .1
+}
+
+fn graph(panel: &Panel, app: &Desktop) -> Pos2 {
+    panel
+        .frame_for(session(app), vec![])
+        .0
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(r)
+                if (r.rect.height() - 58.).abs() < 0.5 && r.rect.width() > 200. =>
+            {
+                Some(r.rect.center())
+            }
+            _ => None,
+        })
+        .expect("visible Rhythm graph")
+}
+
+fn finish(app: &mut Desktop, ctx: &Context, error: bool) {
+    app.tick_card_job(ctx);
+    let until = Instant::now() + Duration::from_secs(5);
+    while app.card_job.is_some() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(1));
+        app.tick_card_job(ctx);
+    }
+    let notice = app
+        .notice
+        .as_ref()
+        .expect("Rhythm drop did not reach the file job");
+    assert_eq!(notice.error, error, "{}", notice.message);
+}
+
+#[test]
+fn native_drop_uses_first_decodable_audio_and_selects_the_pad_in_one_undo() {
+    let mut panel = Panel::new(245.);
+    panel.edit(RhythmEdit::SetParameters {
+        values: vec![
+            (7, 0.1),
+            (10, 0.2),
+            (63, 0.3),
+            (64, 0.4),
+            (65, 1.),
+            (12, 0.6),
+        ],
+    });
+    let mut app = desktop(&panel);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("local-only.WAV");
+    let last = dir.path().join("last.wav");
+    let midi = dir.path().join("skip.mid");
+    let broken = dir.path().join("broken.wav");
+    signal(&path, 0.5);
+    signal(&last, -0.5);
+    signal(&midi, -0.5);
+    std::fs::write(&broken, b"bad RIFF").unwrap();
+    let track = session(&app).track_id(0).unwrap();
+    let before = session(&app).rhythm_state(track).unwrap();
+    let synth = hit(session(&app), 1);
+    drop_files(&panel, &app, "Snare", &[midi, broken, path.clone(), last]);
+    finish(&mut app, &panel.ctx, false);
+
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let after = session.rhythm_state(track).unwrap();
+    let mut expected = before.clone();
+    expected.selected_voice = 1;
+    expected.sample_sources[1] = true;
+    for (i, value) in [(7, 0.5), (10, 1.), (63, 0.), (64, 1.)] {
+        expected.parameters[i] = value;
+    }
+    assert_eq!(after, expected);
+    let row = &session.document().manifest()["tracks"][0]["instrument"]["voiceSamples"][0];
+    assert_eq!(row["voice"], 1);
+    let sample = session
+        .document()
+        .resident_sample(Path::new(row["sample"].as_str().unwrap()))
+        .unwrap();
+    assert_eq!(sample.0.frames[0], [0.5; 2]);
+    let loaded = hit(session, 1);
+    assert!(loaded != synth && loaded.iter().flatten().any(|v| v.abs() > 0.001));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rhythm_state(track).unwrap(), before);
+    assert!(hit(session, 1) == synth);
+    session.redo(session.stamp()).unwrap();
+    assert!(hit(session, 1) == loaded);
+    std::fs::remove_file(path).unwrap();
+    let bundle = dir.path().join("drums.nota");
+    ndms_storage::save_as(session.document(), &bundle).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+    assert!(
+        !reopened
+            .document()
+            .manifest()
+            .to_string()
+            .contains("local-only")
+    );
+    assert_eq!(
+        reopened
+            .rhythm_state(reopened.track_id(0).unwrap())
+            .unwrap(),
+        after
+    );
+    assert!(hit(&reopened, 1) == loaded);
+}
+
+#[test]
+fn browser_file_drag_reaches_the_rhythm_card_and_checks_folder_approval_at_release() {
+    let panel = Panel::new(245.);
+    let ctx = &panel.ctx;
+    crate::theme::install_offscreen(ctx, false);
+    let mut app = desktop(&panel);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    signal(&root.join("OneShot.wav"), 0.5);
+    app.browser.set_pack_roots(ctx, vec![root]);
+    let track = session(&app).track_id(0).unwrap();
+    let frame = |app: &mut Desktop, events| {
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        app.browser.pump(ctx, session, Some(track), 0.).unwrap();
+        app.device_editor.refresh(session, Some(track));
+        ctx.run(
+            RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(900., 1050.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::SidePanel::left("browser")
+                    .exact_width(400.)
+                    .show(ctx, |ui| {
+                        app.browser.show(ui, session, Some(track), 0.);
+                    });
+                CentralPanel::default().show(ctx, |ui| {
+                    let mut edits = vec![];
+                    app.device_editor.show(ui, session, Some(track), &mut edits);
+                    assert!(edits.is_empty());
+                });
+            },
+        )
+        .shapes
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while tests::find_text_position(&frame(&mut app, vec![]), "OneShot.wav").is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "browser did not list synthetic WAV"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let click = |pos, pressed| pointer(pos, pressed, Modifiers::NONE);
+    let at = tests::text_position(&frame(&mut app, vec![]), "Rhythm");
+    frame(
+        &mut app,
+        vec![Event::PointerMoved(at), click(at, true), click(at, false)],
+    );
+    for (voice, approved) in [("Clap", true), ("Tom", false)] {
+        let shapes = frame(&mut app, vec![]);
+        let source = tests::text_position(&shapes, "OneShot.wav");
+        let pad = tests::text_position(&shapes, voice);
+        frame(
+            &mut app,
+            vec![Event::PointerMoved(source), click(source, true)],
+        );
+        frame(
+            &mut app,
+            vec![Event::PointerMoved(source + egui::vec2(30., 0.))],
+        );
+        assert!(
+            egui::DragAndDrop::has_payload_of_type::<BrowserAudio>(ctx),
+            "{voice} at {source:?} to {pad:?}"
+        );
+        frame(&mut app, vec![Event::PointerMoved(pad)]);
+        frame(&mut app, vec![click(pad, false)]);
+        if !approved {
+            app.browser.set_pack_roots(ctx, vec![]);
+        }
+        finish(&mut app, ctx, !approved);
+        let state = session(&app).rhythm_state(track).unwrap();
+        assert_eq!(state.selected_voice, 2);
+        assert!(state.sample_sources[2]);
+        assert!(!state.sample_sources[6]);
+    }
+}
+
+#[test]
+fn contour_and_waveform_accept_replacements_and_bad_files_leave_history_alone() {
+    let panel = Panel::new(340.);
+    let mut app = desktop(&panel);
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("a.wav");
+    let other = dir.path().join("b.wav");
+    signal(&original, 0.5);
+    signal(&other, -0.5);
+    assert!(click(&panel, &app, "Hit contour").is_empty());
+    drop_at(&panel, session(&app), graph(&panel, &app), &[original]);
+    finish(&mut app, &panel.ctx, false);
+    let before = hit(session(&app), 0);
+    assert!(click(&panel, &app, "Sample region").is_empty());
+    drop_at(&panel, session(&app), graph(&panel, &app), &[other]);
+    finish(&mut app, &panel.ctx, false);
+    let after = hit(session(&app), 0);
+    assert!(before != after && after.iter().flatten().any(|v| v.abs() > 0.001));
+    let project = &mut app.workspace.as_mut().unwrap().session;
+    project.undo(project.stamp()).unwrap();
+    assert!(hit(project, 0) == before);
+    let old = project.stamp();
+    drop_files(&panel, &app, "Snare", &[dir.path().join("absent.wav")]);
+    finish(&mut app, &panel.ctx, true);
+    let project = &mut app.workspace.as_mut().unwrap().session;
+    assert_eq!(project.stamp(), old);
+    project.redo(old).unwrap();
+    assert!(hit(project, 0) == after);
+}
+
+#[test]
+fn stale_queued_or_decoding_files_do_not_overwrite_a_new_edit() {
+    let panel = Panel::new(340.);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hit.wav");
+    signal(&path, 0.5);
+    for started in [false, true] {
+        let mut app = desktop(&panel);
+        drop_files(&panel, &app, "Tom", std::slice::from_ref(&path));
+        if started {
+            app.tick_card_job(&panel.ctx);
+            assert!(app.card_job.is_some());
+        }
+        let project = &mut app.workspace.as_mut().unwrap().session;
+        let track = project.track_id(0).unwrap();
+        let stamp = project
+            .apply(
+                project.stamp(),
+                &[Command::EditRhythm {
+                    track,
+                    edit: RhythmEdit::SelectBank { bank: 2 },
+                }],
+            )
+            .unwrap();
+        finish(&mut app, &panel.ctx, true);
+        assert_eq!(session(&app).stamp(), stamp);
+        let state = session(&app).rhythm_state(track).unwrap();
+        assert_eq!(state.current_bank, 2);
+        assert_eq!(state.sample_sources, [false; 8]);
+        assert_eq!(state.selected_voice, 0);
+    }
+}

@@ -15,7 +15,7 @@ use super::{
     sampler::source,
     window::{ChildAddress, DockControls},
 };
-use crate::{mixer, theme};
+use crate::{browser, card_actions::rhythm::Source as SampleSource, mixer, theme};
 
 mod macros;
 #[cfg(test)]
@@ -130,14 +130,7 @@ pub(super) fn show(
                     text = text.color(theme::color(theme::GREEN));
                 }
                 let response = ui.selectable_label(usize::from(voice) == index, text);
-                crate::browser::ClipSample::drop_on(
-                    ui,
-                    response.rect,
-                    ndms_session::PreparedSampleTarget::RhythmVoice {
-                        track: chain.track,
-                        voice: index as u8,
-                    },
-                );
+                sample_drop(ui, &response, chain, index as u8);
                 response.context_menu(|ui| {
                     let voice = index as u8;
                     let loaded = voice_sample(card, voice).is_some();
@@ -320,6 +313,70 @@ fn normalized_number_with_touch(
     .inner
 }
 
+fn sample_drop(ui: &Ui, response: &Response, chain: Chain<'_>, voice: u8) {
+    if !ui.is_enabled() {
+        return;
+    }
+    let track = chain.track;
+    let rect = response.rect;
+    browser::ClipSample::drop_on(
+        ui,
+        rect,
+        ndms_session::PreparedSampleTarget::RhythmVoice { track, voice },
+    );
+    let audio = |path: &std::path::Path| {
+        path.extension().is_some_and(|ext| {
+            browser::AUDIO_EXTENSIONS
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        })
+    };
+    let browser = response.dnd_hover_payload::<browser::BrowserAudio>();
+    let hover = browser.is_some()
+        || (ui.rect_contains_pointer(rect)
+            && ui.input(|i| {
+                i.raw
+                    .hovered_files
+                    .iter()
+                    .any(|file| file.path.as_deref().is_some_and(audio))
+            }));
+    if hover {
+        ui.painter().rect_stroke(
+            rect,
+            2.,
+            Stroke::new(1.5, theme::color(theme::GREEN)),
+            StrokeKind::Inside,
+        );
+    }
+    let source = if let Some(payload) = browser
+        && ui.input(|i| i.pointer.primary_released())
+    {
+        egui::DragAndDrop::clear_payload(ui.ctx());
+        SampleSource::Browser(payload.0.clone())
+    } else {
+        if ui.input(|i| i.raw.dropped_files.is_empty())
+            || !crate::midi_drop::external_drop_position(ui).is_some_and(|point| {
+                ui.clip_rect().intersect(rect).contains(point)
+                    && ui.ctx().layer_id_at(point) == Some(ui.layer_id())
+            })
+        {
+            return;
+        }
+        let paths: Vec<_> = ui.input_mut(|i| {
+            i.raw
+                .dropped_files
+                .extract_if(.., |file| file.path.as_deref().is_some_and(audio))
+                .filter_map(|file| file.path)
+                .collect()
+        });
+        if paths.is_empty() {
+            return;
+        }
+        SampleSource::Files(paths)
+    };
+    source.enqueue(ui.ctx(), chain.session.stamp(), track, voice);
+}
+
 fn voice_sample(card: Card<'_>, voice: u8) -> Option<(&str, &str)> {
     super::array(&card.value["voiceSamples"])
         .iter()
@@ -399,7 +456,7 @@ fn sound(
                     }
                 }
             });
-            sound_graph(
+            if let Some(response) = sound_graph(
                 ui,
                 sample,
                 waveform.as_deref(),
@@ -407,7 +464,9 @@ fn sound(
                 chain,
                 lookup,
                 edit,
-            );
+            ) {
+                sample_drop(ui, &response, chain, voice);
+            }
         },
     );
     graph.header_response.on_hover_text(if sample {
@@ -460,7 +519,7 @@ fn sound_graph(
     chain: Chain<'_>,
     parameter: impl Fn(&str) -> Option<(usize, f64)>,
     edit: &mut impl FnMut(RhythmEdit),
-) {
+) -> Option<Response> {
     let stamp = chain.session.stamp();
     let ids = if sample {
         ["start", "length"]
@@ -468,7 +527,7 @@ fn sound_graph(
         ["decay", "tune"]
     };
     let [Some((a, x)), Some((b, y))] = ids.map(parameter) else {
-        return;
+        return None;
     };
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), 58.0),
@@ -622,6 +681,7 @@ fn sound_graph(
             .collect();
         painter.add(egui::Shape::line(line, Stroke::new(1.5, ink)));
     }
+    Some(response)
 }
 
 fn voice_fx(
