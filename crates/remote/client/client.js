@@ -58,6 +58,7 @@ let retryTimer;
 let pingTimer;
 let handshakeTimer;
 let lastPong;
+let awake;
 let surfaceKey;
 let trackKey;
 let sectionKey;
@@ -227,6 +228,7 @@ function forgetProject() {
 }
 
 function stopSocket() {
+  releaseScreen();
   clearTimeout(retryTimer);
   clearInterval(pingTimer);
   clearTimeout(handshakeTimer);
@@ -2480,13 +2482,48 @@ window.addEventListener('blur', () => {
   finishGestures(true, true);
   finishCc(true);
 });
+// Plain HTTP on a LAN cannot request a screen lock. Start silent playback inside the touch.
+async function keepAwake() {
+  if (!live() || document.hidden || (awake && !awake.video?.paused)) return;
+  const request = {};
+  awake = request;
+  if (window.isSecureContext && navigator.wakeLock) {
+    try {
+      const lock = await navigator.wakeLock.request('screen');
+      if (awake !== request) return lock.release().catch(() => {});
+      request.lock = lock;
+      lock.addEventListener('release', () => {
+        if (awake === request) awake = undefined;
+      }, { once: true });
+      return;
+    } catch {
+      if (awake !== request) return;
+    }
+  }
+  request.video = byId('keep-awake');
+  request.video.muted = true;
+  try { await request.video.play(); } catch {
+    if (awake === request) awake = undefined;
+  }
+}
+
+function releaseScreen() {
+  const current = awake;
+  awake = undefined;
+  current?.lock?.release().catch(() => {});
+  current?.video?.pause();
+}
+
+window.addEventListener('pointerdown', keepAwake, true);
 window.addEventListener('pagehide', () => {
+  releaseScreen();
   clearPresses(true);
   finishGestures(true);
   finishCc(true);
 });
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
+    releaseScreen();
     clearPresses(true);
     finishGestures(true);
     finishCc(true);

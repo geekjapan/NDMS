@@ -20,6 +20,7 @@ const assets = new Map([
   ['/style.css', ['style.css', 'text/css']],
   ['/manifest.webmanifest', ['manifest.webmanifest', 'application/manifest+json']],
   ['/sw.js', ['sw.js', 'text/javascript']],
+  ['/keepawake.mp4', ['keepawake.mp4', 'video/mp4']],
   ['/icon-192.png', ['icon-192.png', 'image/png']],
   ['/icon-512.png', ['icon-512.png', 'image/png']],
 ]);
@@ -194,6 +195,50 @@ test('remote gestures follow one connection and one project generation', { timeo
     const pointer = (target, type, pointerId) => target.dispatchEvent(type, {
       pointerId, pointerType: 'touch', button: 0, buttons: type === 'pointerdown' ? 1 : 0, bubbles: true,
     });
+    const header = page.locator('h1');
+    const video = page.locator('#keep-awake');
+    const hidePage = () => page.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+      delete document.hidden;
+    });
+    await page.evaluate(() => {
+      window.locks = [];
+      Object.defineProperty(navigator, 'wakeLock', {
+        configurable: true,
+        value: {
+          async request(type) {
+            const lock = new EventTarget();
+            lock.type = type;
+            lock.release = async () => {
+              lock.released = true;
+              lock.dispatchEvent(new Event('release'));
+            };
+            window.locks.push(lock);
+            return lock;
+          },
+        },
+      });
+    });
+    await header.tap();
+    await header.tap();
+    assert.deepEqual(await page.evaluate(() => window.locks.map(lock => lock.type)), ['screen']);
+    assert.equal(await video.evaluate(v => v.paused), true);
+    await page.evaluate(() => window.locks[0].release());
+    await header.tap();
+    await hidePage();
+    assert.equal(await page.evaluate(() => window.locks[1].released), true);
+    await page.evaluate(() => {
+      navigator.wakeLock.request = () => Promise.reject(new DOMException('Denied', 'NotAllowedError'));
+    });
+    await header.tap();
+    await page.waitForFunction(() => document.querySelector('video').currentTime > 0);
+    assert.ok(await video.evaluate(v => !v.paused && v.muted && v.loop && v.playsInline));
+    await hidePage();
+    assert.equal(await video.evaluate(v => v.paused), true);
+    await page.evaluate(() => Object.defineProperty(navigator, 'wakeLock', { value: undefined }));
+    await header.tap();
+    await page.waitForFunction(() => !document.querySelector('video').paused);
     await note.waitFor();
     assert.equal(await page.locator('html').getAttribute('data-theme'), 'light');
     assert.equal(await page.evaluate(() => document.body.scrollWidth <= innerWidth), true);
@@ -211,11 +256,7 @@ test('remote gestures follow one connection and one project generation', { timeo
 
     await pointer(note, 'pointerdown', 3);
     await until(() => held.has(pitch), 'second note reaches the host');
-    await page.evaluate(() => {
-      Object.defineProperty(document, 'hidden', { configurable: true, value: true });
-      document.dispatchEvent(new Event('visibilitychange'));
-      delete document.hidden;
-    });
+    await hidePage();
     await until(() => count('off') === 2, 'hidden page releases its notes');
     assert.equal(held.size, 0);
 
@@ -1128,6 +1169,7 @@ test('remote gestures follow one connection and one project generation', { timeo
     await page.getByText('123.0 BPM').waitFor();
     assert.equal((await readTheme()).scheme, 'light');
     await page.getByRole('button', { name: 'Disconnect', exact: true }).click();
+    assert.equal(await video.evaluate(v => v.paused), true);
     assert.deepEqual(await page.evaluate(() => Object.keys(sessionStorage)), []);
     assert.equal((await readTheme()).background, '#141619');
     await page.evaluate(() => Object.defineProperty(window, 'sessionStorage', {

@@ -213,7 +213,7 @@ async fn upgrade(State(service): State<Service>, ws: WebSocketUpgrade) -> Respon
         .on_upgrade(move |socket| connect(service, socket))
 }
 
-async fn asset(uri: axum::http::Uri) -> Response {
+async fn asset(uri: axum::http::Uri, request: HeaderMap) -> Response {
     let path = match uri.path() {
         "/" => "/index.html",
         path => path,
@@ -247,7 +247,37 @@ async fn asset(uri: axum::http::Uri) -> Response {
     ] {
         headers.insert(key, value.parse().unwrap());
     }
+    if content_type == "video/mp4" {
+        headers.insert("accept-ranges", "bytes".parse().unwrap());
+        if let Some(range) = request.get("range").and_then(|v| v.to_str().ok())
+            && let Some((start, end)) = video_range(range, bytes.len())
+        {
+            headers.insert(
+                "content-range",
+                format!("bytes {start}-{end}/{}", bytes.len())
+                    .parse()
+                    .unwrap(),
+            );
+            return (
+                StatusCode::PARTIAL_CONTENT,
+                headers,
+                Body::from(&bytes[start..=end]),
+            )
+                .into_response();
+        }
+    }
     (headers, Body::from(*bytes)).into_response()
+}
+
+fn video_range(range: &str, len: usize) -> Option<(usize, usize)> {
+    let (start, end) = range.strip_prefix("bytes=")?.split_once('-')?;
+    let last = len.checked_sub(1)?;
+    let (start, end) = match (start, end) {
+        ("", suffix) => (len.saturating_sub(suffix.parse().ok()?), last),
+        (start, "") => (start.parse().ok()?, last),
+        (start, end) => (start.parse().ok()?, last.min(end.parse().ok()?)),
+    };
+    (start <= end).then_some((start, end))
 }
 
 async fn connect(service: Service, mut socket: WebSocket) {

@@ -521,14 +521,49 @@ fn http(addr: SocketAddr, path: &str) -> String {
 }
 
 fn raw_http(addr: SocketAddr, request: &str) -> String {
+    String::from_utf8(http_bytes(addr, request)).unwrap()
+}
+
+fn http_bytes(addr: SocketAddr, request: &str) -> Vec<u8> {
     let mut stream = TcpStream::connect(addr).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
     stream.write_all(request.as_bytes()).unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
     response
+}
+
+#[test]
+fn keep_awake_video_serves_mobile_media_probes_and_full_playback() {
+    let mut hub = RemoteHub::new();
+    let addr = hub.start(0).unwrap();
+    let video = include_bytes!("../client/keepawake.mp4");
+    for (range, bytes) in [
+        ("", &video[..]),
+        ("Range: bytes=0-1\r\n", &video[..2]),
+        ("Range: bytes=2-\r\n", &video[2..]),
+        ("Range: bytes=-8\r\n", &video[video.len() - 8..]),
+    ] {
+        let response = http_bytes(
+            addr,
+            &format!(
+                "GET /keepawake.mp4 HTTP/1.1\r\nHost: {addr}\r\n{range}Connection: close\r\n\r\n"
+            ),
+        );
+        let offset = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let headers = std::str::from_utf8(&response[..offset]).unwrap();
+        assert!(headers.contains("content-type: video/mp4"));
+        assert!(headers.contains("accept-ranges: bytes"));
+        if range.is_empty() {
+            assert!(headers.starts_with("HTTP/1.1 200"));
+        } else {
+            assert!(headers.starts_with("HTTP/1.1 206"));
+            assert!(headers.contains("content-range: bytes "));
+        }
+        assert_eq!(&response[offset..], bytes);
+    }
 }
 
 #[test]

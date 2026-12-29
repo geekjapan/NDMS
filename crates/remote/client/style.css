@@ -54,6 +54,7 @@
 [hidden] { display: none !important; }
 #workspace[aria-busy="true"] { opacity: .6; }
 body { margin: 0; }
+#keep-awake { position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
 main { max-width: 52rem; margin: 0 auto; padding: max(1rem, env(safe-area-inset-top)) max(1rem, env(safe-area-inset-right)) max(1rem, env(safe-area-inset-bottom)) max(1rem, env(safe-area-inset-left)); }
 header, .track-bar, footer, .transport, .pair-row, .section-bar { display: flex; align-items: center; gap: .6rem; }
 header { justify-content: space-between; margin-bottom: 1.2rem; position: relative; }
