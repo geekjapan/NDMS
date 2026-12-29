@@ -31,7 +31,12 @@ impl Playback {
         if self.playing || self.custom_replacement.is_some() {
             return Err("Playback changed. Review the draft again.".into());
         }
-        self.custom_permissions.apply_stopped(session, reviewed)
+        let rate = self
+            .output
+            .as_ref()
+            .map_or(48_000, |output| output.sample_rate());
+        self.custom_permissions
+            .apply_stopped(session, reviewed, rate)
     }
 
     pub(crate) fn begin_custom_replacement(

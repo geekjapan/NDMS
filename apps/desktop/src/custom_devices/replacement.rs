@@ -195,6 +195,7 @@ impl Approvals {
         &mut self,
         session: &mut ProjectSession,
         reviewed: ReplacementReview,
+        rate: u32,
     ) -> Result<Notice, String> {
         reviewed.check(session)?;
         let target = reviewed.successor.target;
@@ -216,6 +217,12 @@ impl Approvals {
             reviewed.successor,
             key,
         )?;
+        // Preparation also checks rate-dependent memory and the full voice count
+        // against the renderer's block budget. It does not run the user's code.
+        consent
+            .program
+            .prepare(rate, ndms_engine::MIX_FRAMES)
+            .map_err(|error| error.to_string())?;
         let stamp = session
             .commit_preview(reviewed.preview)
             .map_err(|err| err.to_string())?;
