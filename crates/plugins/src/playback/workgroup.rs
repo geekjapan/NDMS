@@ -37,6 +37,9 @@ impl Binding {
     ) -> Result<(), PluginError> {
         while let Ok(update) = updates.try_recv() {
             match update {
+                Update::Prepare(uid) if matches!(self, Self::Active) => {
+                    host.set_audio_workgroup(Some(uid))?;
+                }
                 Update::Prepare(uid) => *self = Self::Prepared(uid),
                 Update::Activate => self.activate(host)?,
                 Update::Detach(done) => {
