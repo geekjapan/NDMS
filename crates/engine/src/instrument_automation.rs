@@ -3,12 +3,12 @@
 use std::collections::BTreeMap;
 
 use ndms_instruments::{
-    AutomationBounds, REGISTRATIONS, named_automation_parameter,
+    AutomationBounds, Instrument, REGISTRATIONS, named_automation_parameter,
     twin_authoring::{twin_automation_parameter_supported, twin_parameter_index},
 };
 use ndms_mixer::{Automation, Point};
 use ndms_project::ProjectDocument;
-use ndms_racks::RackKind;
+use ndms_racks::{InstrumentRack, RackKind, RackState};
 use ndms_transport::TempoMap;
 use serde_json::Value;
 
@@ -30,9 +30,7 @@ struct Lane {
 
 pub(crate) struct InstrumentAutomation {
     owns_lanes: bool,
-    release: u64,
     audio_tail: Option<u64>,
-    additive_tail: bool,
     lanes: Vec<Lane>,
 }
 
@@ -46,9 +44,7 @@ impl InstrumentAutomation {
     ) -> Result<Self, RenderError> {
         let mut prepared = Self {
             owns_lanes: false,
-            release: 0,
             audio_tail: None,
-            additive_tail: false,
             lanes: Vec::new(),
         };
         if !matches!(
@@ -58,15 +54,12 @@ impl InstrumentAutomation {
             return Ok(prepared);
         }
         let kind = track["instrument"]["kind"].as_i64().unwrap_or(0);
-        // A rack or Aurora can have delay/reverb after the amplitude envelope.
-        prepared.additive_tail = matches!(instrument, TrackInstrument::Rack(..)) || kind == 5;
         let lanes = track["automation"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|lane| instrument_lane(lane));
         let mut rack = None;
-        let mut bounds = BTreeMap::<(Option<usize>, usize), AutomationBounds>::new();
         let error = |reason| RenderError::InvalidSetting(format!("{location}: {reason}"));
         for lane in lanes {
             prepared.owns_lanes = true;
@@ -166,107 +159,25 @@ impl InstrumentAutomation {
             if prepared.lanes.iter().any(|lane| lane.address == address) {
                 return Err(error("duplicate built-in instrument automation parameter"));
             }
-            let [low, peak] = curve.points().iter().fold([1_f32, 0_f32], |[lo, hi], p| {
-                let value = p.value.clamp(0., 1.);
-                [lo.min(value), hi.max(value)]
-            });
-            let mut include = |parent, chain, kind, index, [a, b]: [f32; 2]| {
-                if matches!(kind, 8 | 15) {
-                    if let (Address::Macro(index), TrackInstrument::Rack(rack, _)) =
-                        (address, instrument)
-                        && !rack.supports_macro(index)
-                    {
-                        return;
-                    }
-                    // Just like apply(), the last lane driving a given control wins.
-                    bounds
-                        .entry((parent, chain))
-                        .or_default()
-                        .insert(index, [a.min(b).clamp(0., 1.), a.max(b).clamp(0., 1.)]);
-                } else {
-                    prepared.release =
-                        prepared
-                            .release
-                            .max(ndms_instruments::automation_release_frames(
-                                kind,
-                                index,
-                                a.max(b),
-                                sample_rate,
-                            ));
-                }
-            };
-            let mut include_chain = |chain: usize, index: usize, range: [f32; 2]| {
-                let Some(branch) = rack.as_ref().and_then(|rack| rack.chains.get(chain)) else {
-                    return;
-                };
-                if let Some(drum) = branch.instrument.payload.rack() {
-                    let TrackInstrument::Rack(prepared, _) = instrument else {
-                        return;
-                    };
-                    if !prepared
-                        .nested_drum(chain)
-                        .is_some_and(|rack| rack.supports_macro(index))
-                    {
-                        return;
-                    }
-                    for mapping in &drum.mappings {
-                        let pad = mapping.chain as usize;
-                        if mapping.macro_index == index as i32
-                            && mapping.device == -1
-                            && let Some(child) = drum.chains.get(pad)
-                            && matches!(child.instrument.kind, 8 | 15)
-                        {
-                            include(
-                                Some(chain),
-                                pad,
-                                child.instrument.kind,
-                                mapping.parameter as usize,
-                                range.map(|v| mapping.value(v)),
-                            );
-                        }
-                    }
-                } else {
-                    include(None, chain, branch.instrument.kind, index, range);
-                }
-            };
-            match (address, &rack) {
-                (Address::Instrument(index), _) => {
-                    include(None, 0, kind as i32, index, [low, peak])
-                }
-                (Address::ChainInstrument(chain, index), _) => {
-                    include_chain(chain, index, [low, peak])
-                }
-                (Address::Macro(index), Some(rack)) => {
-                    for mapping in &rack.mappings {
-                        if mapping.macro_index == index as i32 && mapping.device == -1 {
-                            include_chain(
-                                mapping.chain as usize,
-                                mapping.parameter as usize,
-                                [mapping.value(low), mapping.value(peak)],
-                            );
-                        }
-                    }
-                }
-                _ => {}
-            }
             prepared.lanes.push(Lane {
                 address,
                 curve,
                 applied: None,
             });
         }
-        if !bounds.is_empty() {
-            prepared.audio_tail = match instrument {
-                TrackInstrument::Leaf(leaf) => {
-                    Some(leaf.tail_frames_with_automation(&bounds[&(None, 0)]))
+        if !prepared.lanes.is_empty() {
+            prepared.audio_tail = match (instrument, rack) {
+                (TrackInstrument::Leaf(leaf), _) => {
+                    let mut bounds = AutomationBounds::new();
+                    for lane in &prepared.lanes {
+                        if let Address::Instrument(index) = lane.address {
+                            bounds.insert(index, lane.range());
+                        }
+                    }
+                    Some(leaf_tail(leaf, kind as i32, &bounds, sample_rate))
                 }
-                TrackInstrument::Rack(rack, _) => {
-                    Some(rack.audio_tail_frames_with(|parent, chain, leaf| {
-                        bounds.get(&(parent, chain)).map_or_else(
-                            || leaf.tail_frames(),
-                            |values| leaf.tail_frames_with_automation(values),
-                        )
-                    }))
+                (TrackInstrument::Rack(rack, _), Some(state)) => {
+                    Some(rack_tail(rack, &state, &prepared.lanes, sample_rate))
                 }
                 _ => None,
             };
@@ -279,17 +190,12 @@ impl InstrumentAutomation {
         instrument: &TrackInstrument,
         max_note_beats: f64,
     ) -> Option<u64> {
-        let base = match (self.audio_tail, instrument) {
+        match (self.audio_tail, instrument) {
             (Some(audio), TrackInstrument::Rack(rack, _)) => {
-                audio.checked_add(rack.midi_tail_frames(max_note_beats)?)?
+                audio.checked_add(rack.midi_tail_frames(max_note_beats)?)
             }
-            (Some(audio), _) => audio,
-            (None, _) => instrument.tail_frames(max_note_beats)?,
-        };
-        if self.additive_tail {
-            base.checked_add(self.release)
-        } else {
-            Some(base.max(self.release))
+            (Some(audio), _) => Some(audio),
+            (None, _) => instrument.tail_frames(max_note_beats),
         }
     }
 
@@ -345,6 +251,100 @@ impl InstrumentAutomation {
                 _ => {}
             }
             lane.applied = Some(value);
+        }
+    }
+}
+
+impl Lane {
+    fn range(&self) -> [f32; 2] {
+        self.curve.points().iter().fold([1., 0.], |[lo, hi], p| {
+            let value = p.value.clamp(0., 1.);
+            [lo.min(value), hi.max(value)]
+        })
+    }
+}
+
+fn leaf_tail(leaf: &Instrument, kind: i32, bounds: &AutomationBounds, sample_rate: f64) -> u64 {
+    let base = leaf.tail_frames_with_automation(bounds);
+    if matches!(kind, 8 | 15) {
+        return base;
+    }
+    let release = bounds
+        .iter()
+        .map(|(&index, &[_, peak])| {
+            ndms_instruments::automation_release_frames(kind, index, peak, sample_rate)
+        })
+        .max()
+        .unwrap_or(0);
+    if kind == 5 {
+        // Aurora's preset includes delay and reverb after the envelope.
+        base.saturating_add(release)
+    } else {
+        base.max(release)
+    }
+}
+
+fn rack_tail(rack: &InstrumentRack, state: &RackState, lanes: &[Lane], sample_rate: f64) -> u64 {
+    let mut bounds = BTreeMap::<(Option<usize>, usize), AutomationBounds>::new();
+    // Resolve the same mappings, in the same write order, as set_macro and apply.
+    let mut include = |chain: usize, index: usize, range: [f32; 2]| {
+        if let Some(drum) = rack.nested_drum(chain) {
+            if drum.supports_macro(index)
+                && let Some(state) = state.chains[chain].instrument.payload.rack()
+            {
+                map_macro(state, index, range, |pad, param, range| {
+                    bounds
+                        .entry((Some(chain), pad))
+                        .or_default()
+                        .insert(param, range);
+                });
+            }
+        } else {
+            bounds
+                .entry((None, chain))
+                .or_default()
+                .insert(index, range);
+        }
+    };
+    for lane in lanes {
+        match lane.address {
+            Address::ChainInstrument(chain, index) => include(chain, index, lane.range()),
+            Address::Macro(index) if rack.supports_macro(index) => {
+                map_macro(state, index, lane.range(), &mut include);
+            }
+            _ => {}
+        }
+    }
+    rack.audio_tail_frames_with(|parent, chain, leaf| {
+        let Some(values) = bounds.get(&(parent, chain)) else {
+            return leaf.tail_frames();
+        };
+        let state = parent
+            .and_then(|outer| state.chains[outer].instrument.payload.rack())
+            .unwrap_or(state);
+        leaf_tail(
+            leaf,
+            state.chains[chain].instrument.kind,
+            values,
+            sample_rate,
+        )
+    })
+}
+
+fn map_macro(
+    rack: &RackState,
+    index: usize,
+    range: [f32; 2],
+    mut include: impl FnMut(usize, usize, [f32; 2]),
+) {
+    for mapping in &rack.mappings {
+        if mapping.macro_index == index as i32 && mapping.device == -1 {
+            let [a, b] = range.map(|v| mapping.value(v).clamp(0., 1.));
+            include(
+                mapping.chain as usize,
+                mapping.parameter as usize,
+                [a.min(b), a.max(b)],
+            );
         }
     }
 }

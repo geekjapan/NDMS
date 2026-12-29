@@ -294,6 +294,7 @@ fn rack_release_replaces_the_source_once_before_parallel_chains_are_combined() {
     let bytes = rack.encode().unwrap();
     let mut release = lane("drel", 0.8);
     release["chain"] = json!(0);
+    release["slot"] = json!(-1);
     let other = song(3, &bytes, &[], 48000).duration_frames();
     assert_eq!(
         song(3, &bytes, &[release], 48000).duration_frames(),
