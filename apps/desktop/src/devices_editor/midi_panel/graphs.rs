@@ -5,6 +5,7 @@
 use eframe::egui::{self, Color32, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use super::{Panel, note, pitch};
+use crate::theme;
 
 pub(super) fn plot(ui: &mut Ui, height: f32, sense: Sense) -> (egui::Response, Painter) {
     let (response, painter) =
@@ -415,11 +416,30 @@ fn random_preview(ui: &Ui, panel: &Panel<'_>, bpm: f32) -> Vec<[f32; 8]> {
     notes
 }
 
+/// Milliseconds since the chord was last edited, or infinity.
+fn since_edit(ui: &Ui, panel: &Panel<'_>) -> f32 {
+    // The card size is not part of the sound.
+    let values = &panel.values[..24];
+    let now = ui.input(|input| input.time);
+    let edited = ui.data_mut(|data| {
+        let (known, edited) = data.get_temp_mut_or_insert_with(ui.id().with("chord-edit"), || {
+            (values.to_vec(), f64::NEG_INFINITY)
+        });
+        if known != values {
+            *known = values.to_vec();
+            *edited = now;
+        }
+        *edited
+    });
+    ((now - edited) * 1000.0) as f32
+}
+
 pub(super) fn chord(ui: &mut Ui, panel: &Panel<'_>, bpm: f32) {
     let last_root = panel.scope.len() >= 4 && panel.scope[0] >= 0.0;
     let root = if last_root { panel.scope[0] as i32 } else { 48 };
     let bypassed = panel.card.value["bypassed"] == true;
     let live = last_root && panel.scope[1] > 0.0 && !bypassed;
+    let since_edit = since_edit(ui, panel);
     let mut notes = Vec::new();
     if live {
         let n = ((panel.scope.len() - 4) / 2).min(panel.scope[3] as usize);
@@ -444,12 +464,24 @@ pub(super) fn chord(ui: &mut Ui, panel: &Panel<'_>, bpm: f32) {
             }
         }
         notes.sort_by_key(|&(pitch, _)| pitch);
-        let phase = (ui.input(|input| input.time) as f32 % (240.0 / bpm)) * 1000.0;
-        for (i, (_, sounding)) in notes.iter_mut().enumerate() {
-            *sounding = bypassed || phase >= i as f32 * panel.p(6);
+        // The strum plays once after an edit, then once per 4/4 bar of playback.
+        let strum = panel.p(6).round().clamp(0.0, 200.0);
+        let elapsed = if strum == 0.0 || bypassed {
+            None
+        } else if since_edit < strum * notes.len() as f32 + 250.0 {
+            Some(since_edit)
+        } else {
+            let id = egui::Id::new(crate::workspace_ui::PLAYING_BEAT_ID);
+            ui.data(|data| data.get_temp::<f64>(id))
+                .map(|beat| beat.rem_euclid(4.0) as f32 * 60_000.0 / bpm)
+        };
+        for (i, (_, lit)) in notes.iter_mut().enumerate() {
+            *lit = elapsed.is_none_or(|elapsed| elapsed >= i as f32 * strum);
         }
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(33));
+        if elapsed.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(33));
+        }
     }
     let caption = notes
         .iter()
@@ -464,6 +496,23 @@ pub(super) fn chord(ui: &mut Ui, panel: &Panel<'_>, bpm: f32) {
     ));
     let start = ((notes.first().map_or(root, |n| n.0).min(root) / 12) * 12).clamp(0, 92);
     let accent = panel.accent(ui);
+    let added = accent.gamma_multiply(0.5);
+    let keep_root = panel.on(7);
+    if !panel.mini {
+        ui.horizontal_wrapped(|ui| {
+            for (color, meaning) in [(accent, "played"), (added, "added")] {
+                ui.label(egui::RichText::new("■").color(color).size(9.0));
+                ui.label(theme::secondary(meaning));
+            }
+            ui.label(egui::RichText::new("□").color(accent).size(9.0));
+            ui.label(theme::secondary("root off"));
+            ui.label(theme::secondary(format!(
+                "{}–{}",
+                pitch(start),
+                pitch(start + 35)
+            )));
+        });
+    }
     let (well, painter) = plot(ui, if panel.mini { 38.0 } else { 65.0 }, Sense::hover());
     let r = well.rect.shrink(3.0);
     for pass in [false, true] {
@@ -482,15 +531,14 @@ pub(super) fn chord(ui: &mut Ui, panel: &Panel<'_>, bpm: f32) {
                 mark(r, x / 21.0, 1.0),
                 mark(r, (x + width) / 21.0, if black { 0.34 } else { 0.0 }),
             );
-            let active = notes.iter().find(|&&(pitch, _)| pitch == p);
-            let fill = match active {
-                Some((_, true)) => accent,
-                Some(_) => accent.gamma_multiply(0.35),
-                None if black => ui.visuals().extreme_bg_color,
-                None => ui.visuals().widgets.inactive.bg_fill,
+            let fill = match notes.contains(&(p, true)) {
+                true if keep_root && p == root => accent,
+                true => added,
+                _ if black => ui.visuals().extreme_bg_color,
+                _ => ui.visuals().widgets.inactive.bg_fill,
             };
             painter.rect_filled(key, 1.0, fill);
-            if p == root {
+            if p == root && !keep_root {
                 painter.rect_stroke(key, 1.0, Stroke::new(1.0, accent), StrokeKind::Inside);
             }
             if !panel.mini && p % 12 == 0 {
