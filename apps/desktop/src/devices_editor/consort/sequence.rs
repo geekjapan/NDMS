@@ -37,47 +37,59 @@ impl Step {
 
 pub(super) fn show(
     ui: &mut Ui,
-    card: Card<'_>,
-    chain: Chain<'_>,
+    controls: &mut Controls<'_, '_>,
     params: &[Parameter],
     state: &mut State,
-    play: Option<f32>,
-    commands: &mut Vec<Command>,
+    scope: &[f32],
 ) {
-    // Consort.h keeps the eight sequence controls directly before st1..st16.
-    let Some([mode, _, _, _, _, length, ratchet, _, steps @ ..]) = params.get(67..91) else {
+    let Some(
+        [
+            mode,
+            rate,
+            swing,
+            order,
+            latch,
+            length,
+            ratchet,
+            octaves,
+            steps @ ..,
+        ],
+    ) = params.get(67..91)
+    else {
         return;
     };
-    let mut set = |p: &Parameter, value: f64| {
-        if (p.value() - value).abs() > 1e-7 {
-            commands.push(Command::SetDeviceParameter {
-                device: card.id,
-                index: p.index,
-                value,
-            });
-        }
-    };
-    let mut count = 1 + (length.value() * 15.0).round() as usize;
+    let count = 1 + (length.value() * 15.0).round() as usize;
     let repeats = 2 + (ratchet.value() * 2.0).round() as usize;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        for (param, choices) in [(mode, ["Off", "Seq", "Arp"]), (ratchet, ["×2", "×3", "×4"])] {
-            for (i, name) in choices.iter().enumerate() {
-                let response =
-                    ui.selectable_label((param.value() * 2.0).round() as usize == i, *name);
-                instrument_control(ui, &response, card, chain, param.index);
-                if response.clicked() {
-                    set(param, i as f64 / 2.0);
-                }
+    let arp = (mode.value() * 2.0).round() == 2.0;
+    let play = scope.get(7).copied();
+    ui.push_id(controls.chain.session.stamp().revision, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            controls.choices(ui, mode, &["Off", "Seq", "Arp"]);
+            if arp {
+                controls.choices(ui, octaves, &["1 oct", "2 oct", "3 oct"]);
             }
-        }
-        ui.label("Steps");
-        let response = ui.add(egui::DragValue::new(&mut count).range(1..=16).speed(0.12));
-        instrument_control(ui, &response, card, chain, length.index);
-        if response.changed() {
-            set(length, (count - 1) as f64 / 15.0);
-        }
+            controls.choices(ui, ratchet, &["×2", "×3", "×4"]);
+            controls.number(ui, length, "Steps", 1., 16., 0);
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.label("Rate");
+            controls.choices(ui, rate, &["1/4", "1/8", "1/8T", "1/16", "1/16T", "1/32"]);
+            controls.number(ui, swing, "Swing %", 50., 75., 1);
+            controls.choices(ui, order, &["Fwd", "Back", "Rnd"]);
+            controls.toggle(ui, latch, "Latch");
+            if let Some(note) = scope.get(24).filter(|n| (0.0..=127.0).contains(*n)) {
+                ui.label(theme::secondary(format!(
+                    "Playing {}",
+                    crate::editor::note_name(*note as u8)
+                )));
+            }
+        });
     });
+    let card = controls.card;
+    let chain = controls.chain;
+    let mut set = |param: &Parameter, value| controls.set(param, value);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         for brush in Step::BRUSHES {
@@ -106,7 +118,7 @@ pub(super) fn show(
         pitches,
         count,
         play,
-        arp: (mode.value() * 2.0).round() == 2.0,
+        arp,
     };
     ui.label(theme::secondary(if lane.arp {
         "Pitch · Arp uses held notes"
