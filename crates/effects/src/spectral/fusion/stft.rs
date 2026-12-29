@@ -387,7 +387,7 @@ impl Path {
             bleed_state: scalar_pair(),
             harmonic_mask: scalar_pair(),
             synth_phase: scalar_pair(),
-            clear_reverse: Vec::new(),
+            clear_reverse: vec![algorithms::ClearBin::default(); bins],
             clear_noise_missing: 0,
             freeze_freq: scalar_pair(),
             phase_memory: [spectrum(bins), spectrum(bins)],
@@ -644,32 +644,28 @@ pub(super) struct Stft {
     analysed: [Analysis; 2],
     pending_clear: Option<Controls>,
     output: [Vec<Frame>; 2],
-    braid: Option<(time::Braid, Vec<Frame>)>,
+    braid: (time::Braid, Vec<Frame>),
     mosaic: Option<(time::Mosaic, ShapeBank)>,
     resonate: Option<resonate::Resonate>,
 }
 
 impl Stft {
-    pub(super) fn new(algorithm: Algorithm, rate: f64, size: usize) -> Self {
+    pub(super) fn new(rate: f64, size: usize) -> Self {
         let mut result = Self {
             path: Path::new(rate, size),
             analysed: std::array::from_fn(|_| Analysis::new(size / 2)),
             pending_clear: None,
             output: std::array::from_fn(|_| vec![[0.0; 2]; 2 * size]),
-            braid: (algorithm == Algorithm::Braid)
-                .then(|| (time::Braid::new(rate), vec![[0.0; 2]; size])),
-            mosaic: (algorithm == Algorithm::Mosaic).then(|| {
+            braid: (time::Braid::new(rate), vec![[0.0; 2]; size]),
+            mosaic: (size == Algorithm::Mosaic.window(0, rate)).then(|| {
                 (
                     time::Mosaic::new(rate, size, size / 4),
                     ShapeBank::new(32, rate, true),
                 )
             }),
-            resonate: (algorithm == Algorithm::Resonate)
+            resonate: (size == Algorithm::Resonate.window(0, rate))
                 .then(|| resonate::Resonate::new(rate, size)),
         };
-        if algorithm == Algorithm::Clear {
-            result.path.clear_reverse = vec![algorithms::ClearBin::default(); size / 2];
-        }
         result.reset(0);
         result
     }
@@ -683,10 +679,8 @@ impl Stft {
         for ring in &mut self.output {
             ring.fill([0.0; 2]);
         }
-        if let Some((braid, ring)) = &mut self.braid {
-            braid.reset();
-            ring.fill([0.0; 2]);
-        }
+        self.braid.0.reset();
+        self.braid.1.fill([0.0; 2]);
         if let Some((mosaic, shape)) = &mut self.mosaic {
             mosaic.reset(sample);
             shape.reset();
@@ -713,7 +707,8 @@ impl Stft {
         self.finish_clear_hop();
         let sample = self.path.sample as usize;
         let output_slot = sample & (self.output[0].len() - 1);
-        if let Some((braid, ring)) = &mut self.braid {
+        if ctl.algorithm == Algorithm::Braid {
+            let (braid, ring) = &mut self.braid;
             let [a, b] = inputs.read(0);
             let input_slot = sample & (ring.len() - 1);
             ring[input_slot] = braid.process(a, b, ctl.detail);
@@ -743,18 +738,20 @@ impl Stft {
             for (frame, input) in self.analysed.iter_mut().zip(&inputs.rings) {
                 self.path.record_hop(frame, input, ctl);
             }
-            if let Some((_, ring)) = &self.braid {
+            if ctl.algorithm == Algorithm::Braid {
                 let mut product = std::mem::take(&mut self.path.product);
-                self.path.transform(ring, &mut product);
+                self.path.transform(&self.braid.1, &mut product);
                 self.path.product = product;
             }
             let [a, b] = &mut self.analysed;
-            if let Some(resonate) = &mut self.resonate {
+            if ctl.algorithm == Algorithm::Resonate {
+                let resonate = self.resonate.as_mut().unwrap();
                 resonate.update_targets(ctl, a, b);
                 if let Some(contour) = contour {
                     resonate.observe(contour);
                 }
-            } else if let Some((mosaic, _)) = &mut self.mosaic {
+            } else if ctl.algorithm == Algorithm::Mosaic {
+                let (mosaic, _) = self.mosaic.as_mut().unwrap();
                 mosaic.record_hop(inputs.sample, a, b);
                 if let Some(contour) = contour {
                     mosaic.observe(contour);
@@ -779,10 +776,12 @@ impl Stft {
                 }
             }
         }
-        if let Some(resonate) = &mut self.resonate {
+        if ctl.algorithm == Algorithm::Resonate {
+            let resonate = self.resonate.as_mut().unwrap();
             let [delayed_a, delayed_b] = inputs.read(self.path.window.len());
             resonate.process(delayed_a, delayed_b, ctl)
-        } else if let Some((mosaic, shape)) = &mut self.mosaic {
+        } else if ctl.algorithm == Algorithm::Mosaic {
+            let (mosaic, shape) = self.mosaic.as_mut().unwrap();
             let [a, b] = &self.analysed;
             let shaped = mosaic.process(ctl, a, b, inputs);
             shape.mosaic_formants(shaped, ctl.formant_on, ctl.formant_semitones)
@@ -818,7 +817,7 @@ mod tests {
     #[test]
     fn clear_noise_uses_the_hop_sample_after_unaligned_reset() {
         let controls = clear_test_controls();
-        let mut stft = Stft::new(Algorithm::Clear, 48_000.0, 1_024);
+        let mut stft = Stft::new(48_000.0, 1_024);
         let mut inputs = Inputs::new(48_000.0);
         let hop = stft.path.hop as u64;
         for reset in [0, hop * 3 - 1, hop * 5 + 13] {
@@ -848,8 +847,8 @@ mod tests {
     #[test]
     fn clear_reverse_output_keeps_hop_controls_through_automation_and_reset() {
         let mut controls = clear_test_controls();
-        let mut deferred = Stft::new(Algorithm::Clear, 48_000.0, 1_024);
-        let mut eager = Stft::new(Algorithm::Clear, 48_000.0, 1_024);
+        let mut deferred = Stft::new(48_000.0, 1_024);
+        let mut eager = Stft::new(48_000.0, 1_024);
         let mut inputs = Inputs::new(48_000.0);
         let hop = deferred.path.hop as u64;
         let mut peak = 0.0_f32;

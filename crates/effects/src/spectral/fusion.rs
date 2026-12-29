@@ -130,7 +130,7 @@ pub(super) fn prepare(
             algorithm == Algorithm::ShapeSmooth,
         ))
     } else {
-        Morph::Stft(Box::new(Stft::new(algorithm, rate, latency)))
+        Morph::Stft(Box::new(Stft::new(rate, latency)))
     };
     Ok(Box::new(Fusion {
         p,
