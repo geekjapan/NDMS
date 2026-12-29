@@ -929,10 +929,7 @@ impl PluginInspector {
         #[cfg(target_os = "macos")]
         ui.collapsing("Apple Lowpass (Audio Unit)", |ui| {
             if ui
-                .add_enabled(
-                    self.scan.is_none(),
-                    egui::Button::new("Scan Apple Lowpass"),
-                )
+                .add_enabled(self.scan.is_none(), egui::Button::new("Scan Apple Lowpass"))
                 .clicked()
             {
                 self.scan_requested = true;
