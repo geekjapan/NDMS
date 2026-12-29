@@ -332,12 +332,8 @@ impl Pattern {
         let previous_page = self.page_beat;
         let mut scroll_to_pitch = None;
         let width = (ui.available_width() - ROW_HEADER - 18.0).max(MIN_STEP_WIDTH);
-        let beats_per_bar = target
-            .song
-            .meter
-            .at_beat(target.clip.start)
-            .marker
-            .beats_per_bar();
+        let meter = target.song.meter.at_beat(target.clip.start).marker;
+        let beats_per_bar = meter.beats_per_bar();
         let mut first = 0.0;
         let mut end = length;
         let mut beat_width = 0.0;
@@ -459,6 +455,8 @@ impl Pattern {
             ui.label(secondary("No visible rows. Add a row or turn off Scale."));
             return;
         }
+        let (ruler, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.), Sense::hover());
+        let mut grid_left = None;
         let height = if compact { 18.0 } else { 34.0 };
         let row_spacing = ui.spacing().item_spacing.y;
         let mut scroll = ScrollArea::both()
@@ -623,6 +621,7 @@ impl Pattern {
                                     cursor.is_some_and(|beat| visible.contains(&beat)),
                                     preview,
                                 );
+                                grid_left.get_or_insert(response.rect.left());
                                 rects.push(response.rect);
                                 if !cancelled
                                     && self.stroke.is_none()
@@ -690,6 +689,9 @@ impl Pattern {
                 });
             }
         });
+        if let Some(left) = grid_left {
+            pattern_ruler(ui, ruler, left, first..end, beat_width, meter, cursor);
+        }
         if self.held_row.is_some_and(|row| row.viewport == viewport) && self.audition.is_none() {
             self.held_row = None;
         }
@@ -716,6 +718,70 @@ impl Pattern {
             egui::Popup::close_id(ctx, menu.popup);
         }
     }
+}
+
+fn pattern_ruler(
+    ui: &Ui,
+    row: Rect,
+    left: f32,
+    page: std::ops::Range<f64>,
+    beat_width: f32,
+    meter: ndms_transport::MeterMarker,
+    cursor: Option<f64>,
+) {
+    let hint = Rect::from_min_max(row.min, pos2(left, row.bottom())).intersect(row);
+    if hint.is_positive() {
+        ui.painter().with_clip_rect(hint).text(
+            hint.left_center() + vec2(4., 0.),
+            egui::Align2::LEFT_CENTER,
+            "Drag to paint · Shift-drag for velocity",
+            crate::theme::numeric(10.),
+            MUTED,
+        );
+    }
+    let painter = ui.painter().with_clip_rect(row);
+    let x = |beat: f64| left + ((beat - page.start) as f32 * beat_width);
+    let unit = 4. / f64::from(meter.denominator);
+    let count = u64::from(meter.numerator);
+    let from = (page.start / unit - EPS).ceil() as u64;
+    let to = (page.end / unit - EPS).ceil() as u64;
+    let mut next_label = f32::NEG_INFINITY;
+    for tick in from..to {
+        let beat = tick % count;
+        let bar = tick / count + 1;
+        let px = x(tick as f64 * unit);
+        let height = if beat == 0 { 7. } else { 4. };
+        painter.vline(
+            px,
+            (row.bottom() - height)..=row.bottom(),
+            egui::Stroke::new(1., SUBTLE),
+        );
+        let bar_x = x(bar as f64 * meter.beats_per_bar());
+        if beat == 0 || (px >= next_label && bar_x - px > 30.) {
+            let label = if beat == 0 {
+                bar.to_string()
+            } else {
+                format!("{bar}.{}", beat + 1)
+            };
+            let bounds = painter.text(
+                pos2(px + 3., row.center().y - 1.),
+                egui::Align2::LEFT_CENTER,
+                label,
+                crate::theme::numeric(10.),
+                if beat == 0 { crate::theme::INK } else { MUTED },
+            );
+            next_label = bounds.right() + 2.;
+        }
+    }
+    if let Some(beat) = cursor.filter(|beat| page.contains(beat)) {
+        let at = pos2(x(beat), row.bottom() - 1.);
+        painter.add(egui::Shape::convex_polygon(
+            vec![at - vec2(4.5, 6.), at + vec2(4.5, -6.), at],
+            AMBER,
+            egui::Stroke::NONE,
+        ));
+    }
+    painter.hline(row.x_range(), row.bottom(), egui::Stroke::new(1., SUBTLE));
 }
 
 fn resolution_picker(

@@ -469,6 +469,41 @@ fn pattern_resizes_in_whole_meter_bars_without_retiming_a_split_step() {
 }
 
 #[test]
+fn pattern_ruler_follows_the_visible_page_and_source_playhead_without_editing_notes() {
+    let mut editor = PatternUi::new();
+    editor.width = 700.;
+    let first = editor.text("05", Some("C4"));
+    let second = editor.text("06", Some("C4"));
+    let label = editor.text("1.2", None);
+    assert!(label.y < first.y && label.x < second.x);
+    assert!(editor.click(label, Modifiers::NONE).is_empty());
+    editor.editor.set_pattern_playing(true);
+    editor.position = 9.375;
+    let (output, edits) = editor.draw(Vec::new(), Modifiers::NONE);
+    assert!(edits.is_empty());
+    let head = |output: &egui::FullOutput| {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            Shape::Path(path) if path.fill == AMBER && path.points.len() == 3 => {
+                Some(path.points[2])
+            }
+            _ => None,
+        })
+    };
+    let position = head(&output).expect("the beat ruler points at the sounding step");
+    assert!((position.x - second.x).abs() < 2.);
+    assert!(position.y < second.y && position.y > label.y);
+    let next = editor.text("Next", None);
+    assert!(editor.click(next, Modifiers::NONE).is_empty());
+    let (output, edits) = editor.draw(Vec::new(), Modifiers::NONE);
+    assert!(edits.is_empty());
+    assert!(head(&output).is_none());
+    assert!(labels(&output, "1.2").next().is_none());
+    assert!(labels(&output, "2").next().is_some());
+    assert!(labels(&output, "2.2").next().is_none());
+    assert!(!editor.session.can_undo());
+}
+
+#[test]
 fn pattern_highlights_the_source_step_at_the_repeated_clip_cursor() {
     let mut editor = PatternUi::new();
     let mut manifest = editor.session.document().manifest().clone();
