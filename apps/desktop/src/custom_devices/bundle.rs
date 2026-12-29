@@ -158,8 +158,11 @@ fn open_sample(
     Ok((file, metadata.len() as usize))
 }
 
-// Only read the duration here. Approval verifies every frame and the full fingerprint.
-pub(super) fn sample_seconds(document: &ProjectDocument, fingerprint: [u8; 32]) -> Option<f64> {
+// Read the header once for the card. Approval still checks every frame and fingerprint.
+pub(super) fn sample_info(
+    document: &ProjectDocument,
+    fingerprint: [u8; 32],
+) -> Option<(usize, f64)> {
     let (mut file, size) = open_sample(
         document,
         ProgramDigest::from_bytes(fingerprint),
@@ -170,7 +173,7 @@ pub(super) fn sample_seconds(document: &ProjectDocument, fingerprint: [u8; 32]) 
     let mut header = [0; WAV_HEADER];
     file.read_exact(&mut header).ok()?;
     let rate = ndms_custom::sample_wav::sample_rate(&header, bytes)?;
-    Some((bytes / 4) as f64 / f64::from(rate))
+    Some((bytes, (bytes / 4) as f64 / f64::from(rate)))
 }
 
 pub(super) fn samples(

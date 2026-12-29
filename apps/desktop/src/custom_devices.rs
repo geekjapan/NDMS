@@ -162,6 +162,7 @@ pub(crate) struct Review {
     pub(crate) validation: Result<ProgramDescription, String>,
     pub(crate) samples: [[u8; 32]; 8],
     pub(crate) sample_labels: Vec<String>,
+    pub(crate) sample_pcm_bytes: Option<usize>,
     generation: u64,
     master_chain: Option<ProgramDigest>,
     identity: BundleIdentity,
@@ -889,27 +890,33 @@ impl Review {
             .sample_fingerprints()
             .copied()
             .unwrap_or_default();
-        let sample_labels = if expected == Kind::Instrument && validation.is_ok() {
-            ndms_custom::compiler::sample_names(&source)
-                .unwrap_or_default()
-                .into_iter()
-                .zip(samples)
-                .map(|(name, fingerprint)| {
-                    if fingerprint == [0; 32] {
-                        name
-                    } else if let Some(seconds) = bundle::sample_seconds(document, fingerprint) {
-                        format!("{name} · {seconds:.2} s")
-                    } else {
-                        format!("{name} · Missing or invalid WAV")
+        let mut sample_labels = Vec::new();
+        let mut sample_pcm_bytes = Some(0);
+        if expected == Kind::Instrument && validation.is_ok() {
+            sample_labels = ndms_custom::compiler::sample_names(&source).unwrap_or_default();
+            // Playback loads each bound slot, including repeated or no longer declared samples.
+            for (slot, fingerprint) in samples.iter().enumerate() {
+                if *fingerprint == [0; 32] {
+                    continue;
+                }
+                let label = sample_labels.get_mut(slot);
+                if let Some((bytes, seconds)) = bundle::sample_info(document, *fingerprint) {
+                    sample_pcm_bytes = sample_pcm_bytes.map(|total| total + bytes);
+                    if let Some(name) = label {
+                        name.push_str(&format!(" · {seconds:.2} s"));
                     }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+                } else {
+                    sample_pcm_bytes = None;
+                    if let Some(name) = label {
+                        name.push_str(" · Missing or invalid WAV");
+                    }
+                }
+            }
+        }
         Arc::new(Self {
             target,
             sample_labels,
+            sample_pcm_bytes,
             source,
             validation,
             samples,

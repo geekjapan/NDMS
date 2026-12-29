@@ -95,6 +95,11 @@ fn f2392_named_sample_row_accepts_file_library_and_factory_drops() {
         let display = editor.frame(vec![]);
         if kind != "factory" {
             assert!(
+                super::text_positions(&display, "Sample PCM · 0.06 / 128 MiB")
+                    .next()
+                    .is_some()
+            );
+            assert!(
                 super::text_positions(&display, "sampleA · 2.00 s")
                     .next()
                     .is_some()
@@ -103,6 +108,88 @@ fn f2392_named_sample_row_accepts_file_library_and_factory_drops() {
         editor.app.dispatch(crate::Action::Undo, &editor.ctx);
         assert!(!editor.app.dirty());
     }
+}
+
+#[test]
+fn f2392_pcm_limit_rejects_one_extra_frame_without_changing_the_approved_sample() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let path = root.join("source.nota");
+    project(&path);
+    let mut editor = Editor::open(&path);
+    editor.click("Custom Instrument");
+    editor.click("Inspect saved source");
+    editor.click("Approve this version");
+    editor.frame(vec![]);
+    editor.click("Sample slots");
+    let stamp = editor.session().stamp();
+    let original = editor.session().document().manifest().clone();
+    let sound = editor.render();
+    let wav = root.join("too-long.wav");
+    sparse_wav(
+        &wav,
+        96_000,
+        (ndms_custom::MAX_SAMPLE_PCM_BYTES / 4 + 1) as u32,
+    );
+    pick(&mut editor, &wav);
+    finish(&mut editor);
+    assert_eq!(editor.session().stamp(), stamp);
+    assert_eq!(editor.session().document().manifest(), &original);
+    assert!(!editor.session().can_undo());
+    assert!(editor.approved(DeviceKind::Instrument, 0));
+    assert_eq!(editor.render(), sound);
+    let error = &editor.app.notice.as_ref().unwrap().message;
+    assert!(
+        error.contains("128 MiB") && error.contains("sample rate"),
+        "{error}"
+    );
+}
+
+#[test]
+fn f2392_pcm_display_counts_undeclared_and_repeated_slots_and_reports_missing_audio() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let path = root.join("source.nota");
+    project(&path);
+    let mut editor = Editor::open(&path);
+    let instrument = device(editor.session(), DeviceKind::Instrument);
+    let wav = root.join("two.wav");
+    sparse_wav(&wav, 8_000, 16_000);
+    let data = std::fs::read(wav).unwrap();
+    let edit = |slot| ndms_session::Command::SetCustomDeviceSample {
+        device: instrument.id,
+        slot,
+        wav: Some(data.clone()),
+    };
+    editor
+        .app
+        .dispatch(crate::Action::Commands(vec![edit(1), edit(7)]), &editor.ctx);
+    editor.click("Custom Instrument");
+    editor.click("Inspect saved source");
+    editor.click("Sample slots");
+    let display = editor.frame(vec![]);
+    assert!(
+        super::text_positions(&display, "Sample PCM · 0.12 / 128 MiB")
+            .next()
+            .is_some()
+    );
+    assert_eq!(super::text_positions(&display, "Unused slot").count(), 2);
+    let digest = ProgramDigest::of(&mono_wav());
+    std::fs::rename(
+        path.join(format!("custom/samples/{digest}.wav")),
+        root.join("missing.wav"),
+    )
+    .unwrap();
+    editor.click("Inspect saved source");
+    let display = editor.frame(vec![]);
+    assert!(
+        super::text_positions(
+            &display,
+            "Sample PCM unavailable. Check the bound WAV files."
+        )
+        .next()
+        .is_some()
+    );
 }
 
 #[test]
