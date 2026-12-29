@@ -472,7 +472,7 @@ fn hosted_keys_round_trip_and_undo_without_touching_plugin_data() {
 }
 
 #[test]
-fn reciprocal_hosted_track_keys_are_undoable_but_part_feedback_is_rejected() {
+fn reciprocal_hosted_track_and_part_keys_are_undoable() {
     use ndms_session::DeviceKind;
     let effect = json!({"builtinKind":-1,"pluginId":"vst2:4e444732"});
     let mut session = ProjectSession::new(
@@ -501,7 +501,9 @@ fn reciprocal_hosted_track_keys_are_undoable_but_part_feedback_is_rejected() {
         source: Some(first),
     };
     session.apply(session.stamp(), &[key(None), back]).unwrap();
-    assert!(session.apply(session.stamp(), &[key(Some(0))]).is_err());
+    // Nota reads a looped part from the block before (EngineRouting.cpp:147-174).
+    session.apply(session.stamp(), &[key(Some(0))]).unwrap();
+    session.undo(session.stamp()).unwrap();
     let main = |track, target| Command::SetTrackOutput {
         track,
         output: ndms_session::TrackOutput::Track { track: target },
@@ -516,6 +518,143 @@ fn reciprocal_hosted_track_keys_are_undoable_but_part_feedback_is_rejected() {
     assert_eq!(session.document().manifest(), &original);
     session.redo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &both);
+}
+
+/// Nota lets two tracks key each other. Both keys then carry the block before
+/// (EngineRouting.cpp:147-174, RenderSessionAndMonitor.cpp:460-470 at ea4778c2).
+#[test]
+fn f0442_tracks_that_key_each_other_hear_the_previous_block() {
+    use ndms_racks::{Chain, Child, EmbeddedSample, RackKind, RackState};
+
+    const BLOCK: usize = 128;
+    // One frame is 2^-15 beats at this tempo, so the note positions below are exact.
+    let beat = |frame: usize| frame as f64 / 32_768.;
+    let sample = |root, level| Chain {
+        trigger: root,
+        instrument: Child {
+            kind: 1,
+            ..Child::default()
+        },
+        sampler: Some(EmbeddedSample {
+            root,
+            loop_enabled: false,
+            channels: 1,
+            frames: 8192,
+            sample_rate: 48_000.,
+            samples: vec![level; 8192],
+        }),
+        ..Chain::default()
+    };
+    let compressor = json!({"builtinKind":1,"params":[-35,8,0.1,20,0,0,100,1]});
+    let mut inner = RackState::empty(RackKind::Audio);
+    inner.chains.push(Chain {
+        effects: vec![Child {
+            kind: 1,
+            params: vec![-35., 8., 0.1, 20., 0., 0., 100., 1.],
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    let mut song = ProjectDocument::new();
+    let mut states = vec![];
+    let drums = |level| {
+        let mut rack = RackState::empty(RackKind::Drum);
+        rack.chains = vec![sample(36, level), sample(42, 0.8)];
+        rack
+    };
+    for bytes in [
+        drums(0.05).encode().unwrap(),
+        drums(0.8).encode().unwrap(),
+        inner.encode().unwrap(),
+    ] {
+        let (next, reference, _) = song.with_retained_plugin_state(&bytes).unwrap();
+        song = next;
+        states.push(reference);
+    }
+    let build = |hit: usize, nested: bool| {
+        let device = if nested {
+            json!({"builtinKind":5,"state":states[2]})
+        } else {
+            compressor.clone()
+        };
+        let track = |state: &str, pitch: u8, start: usize, output, device| {
+            json!({
+                "type":1, "mainOutput":output, "instrument":{"kind":4,"state":state},
+                "devices":[device],
+                "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[{
+                    "pitch":pitch,"velocity":1.0,"start":beat(start),"length":0.2
+                }]}]
+            })
+        };
+        let manifest = json!({
+            "formatVersion":39, "transport":{"bpm":48_000. * 60. / 32_768.},
+            "tracks":[
+                track(&states[0], 36, 0, None, device),
+                track(&states[1], 42, hit, Some(-1), compressor.clone()),
+            ]
+        });
+        ProjectSession::new(song.with_manifest(manifest).unwrap())
+    };
+    let key = |session: &ProjectSession, to: usize, nested: bool, part| {
+        let source = session.track_id(1 - to);
+        if nested {
+            Command::EditRack {
+                rack: session
+                    .device_id_at_track_index(to, ndms_session::DeviceKind::Audio, 0)
+                    .unwrap(),
+                edit: ndms_session::RackEdit::SetSidechain {
+                    chain: 0,
+                    slot: 0,
+                    source,
+                    part,
+                    tap_pre: Some(true),
+                },
+            }
+        } else {
+            Command::SetTrackSidechain {
+                track: session.track_id(to).unwrap(),
+                device_index: Some(0),
+                source,
+                part,
+                tap_pre: Some(true),
+                gain_db: None,
+            }
+        }
+    };
+    let render = |session: &ProjectSession, block: usize| {
+        let mut graph = Renderer::prepare(session.document(), 48_000).unwrap();
+        let mut output = vec![[0.; 2]; 4096];
+        for block in output.chunks_mut(block) {
+            graph.process(block);
+        }
+        output
+    };
+    for nested in [false, true] {
+        for part in [None, Some(1)] {
+            for block in [BLOCK, 4 * BLOCK] {
+                let mut both = build(1024, nested);
+                let forward = key(&both, 0, nested, part);
+                let back = key(&both, 1, false, part.map(|_| 0));
+                both.apply(both.stamp(), &[forward]).unwrap();
+                let one_way = render(&both, block);
+                both.apply(both.stamp(), &[back]).unwrap();
+                let looped = render(&both, block);
+                assert_ne!(one_way, looped, "nested {nested}, part {part:?}");
+
+                // The same detector input, one block later in the song.
+                let mut later = build(1024 + block, nested);
+                let forward = key(&later, 0, nested, part);
+                later.apply(later.stamp(), &[forward]).unwrap();
+                assert!(
+                    looped == render(&later, block),
+                    "nested {nested}, part {part:?}"
+                );
+
+                both.undo(both.stamp()).unwrap();
+                assert_eq!(render(&both, block), one_way);
+            }
+        }
+    }
 }
 
 #[test]

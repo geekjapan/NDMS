@@ -63,7 +63,7 @@ fn flux_listens_to_rhythm_parts_and_clears_in_one_undo() {
 }
 
 #[test]
-fn flux_route_rejects_feedback_in_both_edit_orders_and_preserves_redo() {
+fn flux_route_may_close_a_loop_in_both_edit_orders_and_preserves_redo() {
     let mut session = fixture(json!([
         {"type":1,"instrument":{"kind":11}},
         {"type":0},
@@ -84,20 +84,25 @@ fn flux_route_rejects_feedback_in_both_edit_orders_and_preserves_redo() {
     session
         .apply(session.stamp(), std::slice::from_ref(&output))
         .unwrap();
+    // Nota accepts a key from the track's own destination and reads its previous
+    // block (EngineRouting.cpp:180-206, RenderSessionAndMonitor.cpp:460-470).
     let previous = session.document().manifest().clone();
-    let stamp = session.stamp();
-    assert!(session.apply(stamp, std::slice::from_ref(&key)).is_err());
-    assert_eq!(session.stamp(), stamp);
+    session
+        .apply(session.stamp(), std::slice::from_ref(&key))
+        .unwrap();
+    let looped = session.document().manifest().clone();
+    ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+    session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &previous);
-    session.undo(stamp).unwrap();
+    session.undo(session.stamp()).unwrap();
 
     session.apply(session.stamp(), &[key]).unwrap();
     let input_keyed = session.document().manifest().clone();
-    let stamp = session.stamp();
-    assert!(session.apply(stamp, &[output]).is_err());
-    assert_eq!(session.stamp(), stamp);
+    session.apply(session.stamp(), &[output]).unwrap();
+    assert_eq!(session.document().manifest(), &looped);
+    session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &input_keyed);
-    session.undo(stamp).unwrap();
+    session.undo(session.stamp()).unwrap();
     assert!(session.can_redo());
     for invalid in [
         Command::SetInstrumentSidechain {

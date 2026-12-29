@@ -913,10 +913,12 @@ impl Renderer {
         }
         let player = !preview && self.midi.as_ref().is_some_and(MidiRender::uses_player);
         // Post-FX MIDI wires are produced once per span, before the mixer pulls sources.
-        let split_wires =
-            output.len() > MIX_FRAMES && self.midi.as_ref().is_some_and(MidiRender::has_routes);
+        // Instrument parts keep one span for the keys that read their previous block.
+        let split_spans = output.len() > MIX_FRAMES
+            && (self.mixer.loops_part_keys()
+                || self.midi.as_ref().is_some_and(MidiRender::has_routes));
         if self.modulation.is_none()
-            && !split_wires
+            && !split_spans
             && (self.hybrid.is_none() || output.len() <= MIX_FRAMES)
             && (preview
                 || (self.metronome.is_none()
@@ -1334,6 +1336,7 @@ impl Renderer {
                     },
                 ),
             );
+            mixer.publish_part_keys(|part| part_output(tracks, &[], tracks.len(), part));
             if let Some(waves) = waves {
                 waves.finish(output.len());
             }

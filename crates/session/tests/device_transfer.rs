@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use ndms_engine::Renderer;
 use ndms_project::ProjectDocument;
 use ndms_session::{Command, DeviceKind, ProjectSession, TrackId};
 use serde_json::{Value, json};
@@ -166,13 +167,16 @@ fn midi_copy_keeps_source_automation_and_uses_independent_identity() {
 }
 
 #[test]
-fn dependent_modulation_and_new_feedback_reject_atomically() {
-    for (extra, destination) in [
+fn dependent_modulation_rejects_atomically_and_new_feedback_moves() {
+    // Nota keeps a key that closes a loop and reads its previous block
+    // (EngineDeviceTransfer.cpp:124, EngineRouting.cpp:147-174 at ea4778c2).
+    for (extra, destination, accepted) in [
         (
             json!({"cvLinks":[{"sourceKind":0,"targetTrack":-1,"targetKind":0,"device":0}]}),
             json!({"type":0}),
+            false,
         ),
-        (json!({}), json!({"type":0,"mainOutput":2})),
+        (json!({}), json!({"type":0,"mainOutput":2}), true),
     ] {
         let mut source = json!({"type":0,"devices":[{"builtinKind":1,"sidechainSource":2}]});
         source
@@ -192,20 +196,24 @@ fn dependent_modulation_and_new_feedback_reject_atomically() {
         session.undo(session.stamp()).unwrap();
         let before = session.document().manifest().clone();
         let stamp = session.stamp();
-        assert!(
-            session
-                .apply(
-                    stamp,
-                    &[Command::MoveDeviceToTrack {
-                        device,
-                        track: to,
-                        index: 0,
-                        copy: false
-                    }]
-                )
-                .is_err()
+        let moved = session.apply(
+            stamp,
+            &[Command::MoveDeviceToTrack {
+                device,
+                track: to,
+                index: 0,
+                copy: false,
+            }],
         );
-        assert_eq!(session.stamp(), stamp);
+        assert_eq!(moved.is_ok(), accepted);
+        if accepted {
+            let tracks = &session.document().manifest()["tracks"];
+            assert_eq!(tracks[1]["devices"], before["tracks"][0]["devices"]);
+            Renderer::prepare(session.document(), 48_000).unwrap();
+            session.undo(session.stamp()).unwrap();
+        } else {
+            assert_eq!(session.stamp(), stamp);
+        }
         assert_eq!(session.document().manifest(), &before);
         assert!(session.can_redo());
         assert_eq!(session.device_id(from, DeviceKind::Audio, 0), Some(device));
