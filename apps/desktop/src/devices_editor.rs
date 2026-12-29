@@ -2124,7 +2124,7 @@ impl DeviceEditor {
                     || (card.stage == DeviceKind::Audio
                         && matches!(
                             kind(card),
-                            Some(1..=3 | 6 | 8 | 9 | 11 | 12 | 16 | 19 | 20 | 22..=27 | 29)
+                            Some(1..=3 | 6..=9 | 11 | 12 | 16 | 17 | 19..=27 | 29)
                         ))
                     || matches!(
                         instrument_kind,

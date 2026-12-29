@@ -7,7 +7,7 @@ use ndms_session::{AutomationLaneKey, AutomationTarget, Command, TrackId};
 
 use super::{
     Panel, auto_filter, auto_shift, beat_repeat, chamber, color, compressor, crush, delay, eq3,
-    levels, modulation, orbit, reverb, utility, valve, vintage,
+    forge, levels, modulation, orbit, prism, reverb, utility, valve, vintage,
 };
 use crate::devices_editor::{
     Card, is_plugin, kind,
@@ -39,6 +39,8 @@ pub(super) fn layout(kind: u32) -> Option<Draw> {
         22 => super::lens::small,
         26 => super::vocoder::small,
         29 => super::fusion::small,
+        17 => forge::small,
+        21 => prism::small,
         _ => return None,
     })
 }
@@ -83,6 +85,9 @@ impl Panel<'_> {
 pub(super) struct Controls {
     pub(super) track: Option<TrackId>,
 }
+
+pub(super) const LFO_DIVISIONS: [&str; 8] =
+    ["2/1", "1/1", "1/2", "1/4", "1/8", "1/16", "1/32", "1/64"];
 
 #[derive(Clone, Copy)]
 pub(super) enum Scale {
@@ -356,6 +361,15 @@ impl Controls {
         }
         response
     }
+}
+
+/// Keep the inputs aligned even when their labels wrap to different heights.
+pub(super) fn number_row(ui: &mut Ui, show: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), 0.),
+        egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true),
+        show,
+    );
 }
 
 pub(super) fn cell<R>(ui: &mut Ui, show: impl FnOnce(&mut Ui) -> R) -> R {

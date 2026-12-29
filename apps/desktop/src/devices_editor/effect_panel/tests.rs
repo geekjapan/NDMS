@@ -9,6 +9,8 @@ use ndms_session::{DeviceKind, ProjectSession};
 use super::*;
 use crate::devices_editor::{parameters::parameters, tests as editor};
 
+mod authoring;
+
 pub(in crate::devices_editor) fn session(kind: u32) -> ProjectSession {
     ProjectSession::new(
         ProjectDocument::new()
