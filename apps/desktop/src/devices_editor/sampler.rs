@@ -2,7 +2,10 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Sampler card behavior follows Nota at ea4778c2.
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use eframe::egui::{self, ComboBox, DragValue, Ui};
 use ndms_instruments::{SamplerLoopMode, SamplerPlayback, SamplerProgram, SamplerSlicePolicy};
@@ -19,9 +22,60 @@ mod tests;
 mod wave;
 
 use source::{Input, Sample, Source};
+use wave::{Bounds, Change, MARKERS, Wave};
 
 pub(super) const KIND: i32 = 1;
-use wave::{Bounds, Change, MARKERS, Wave};
+
+#[derive(Clone)]
+pub(crate) struct FileDrop {
+    pub(crate) stamp: Stamp,
+    pub(crate) target: ndms_session::PreparedSampleTarget,
+    pub(crate) path: PathBuf,
+}
+
+impl FileDrop {
+    fn key() -> egui::Id {
+        egui::Id::new("sampler-file-drop")
+    }
+
+    pub(crate) fn take(ctx: &egui::Context) -> Option<Self> {
+        ctx.data_mut(|data| data.remove_temp::<Option<Self>>(Self::key()).flatten())
+    }
+
+    fn drop_on(
+        ui: &Ui,
+        rect: egui::Rect,
+        stamp: Stamp,
+        target: ndms_session::PreparedSampleTarget,
+    ) {
+        use crate::browser::{AudioDrop, BrowserAudio, ClipSample, kit_samples, take_audio_drop};
+        if !egui::DragAndDrop::has_payload_of_type::<kit_samples::Drag>(ui.ctx())
+            && let Some((AudioDrop::Library(path) | AudioDrop::File(path), _)) =
+                take_audio_drop(ui, rect)
+        {
+            let drop = Self {
+                stamp,
+                target,
+                path,
+            };
+            ui.data_mut(|data| data.insert_temp(Self::key(), Some(drop)));
+            ui.ctx().request_repaint();
+            return;
+        }
+        if ui.is_enabled()
+            && ui.rect_contains_pointer(rect)
+            && egui::DragAndDrop::has_payload_of_type::<BrowserAudio>(ui.ctx())
+        {
+            ui.painter().rect_stroke(
+                rect,
+                2.,
+                egui::Stroke::new(1.5, crate::theme::color(crate::theme::AMBER)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        ClipSample::drop_on(ui, rect, target);
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Editor {
@@ -386,7 +440,7 @@ impl Editor {
             },
             Target::Rack { destination, .. } => destination.clone(),
         };
-        crate::browser::ClipSample::drop_on(ui, panel.response.rect, destination);
+        FileDrop::drop_on(ui, panel.response.rect, stamp, destination);
         if program != *original {
             commands.push(Command::SetSamplerProgram {
                 device: card.id,

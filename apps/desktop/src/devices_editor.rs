@@ -55,6 +55,7 @@ pub(crate) use racks::take_drum_audition;
 mod replacement_tests;
 mod rhythm;
 mod sampler;
+pub(crate) use sampler::FileDrop as SamplerFileDrop;
 mod selection;
 pub(crate) mod sidechain;
 mod synth;
@@ -2457,6 +2458,7 @@ fn sample_selector(ui: &mut Ui, card: Card<'_>, tracks: &[Value], commands: &mut
     let caption = choices
         .get(current)
         .copied()
+        .or_else(|| card.value["sampler"]["ndmsPreparedSample"]["name"].as_str())
         .or_else(|| {
             Path::new(current)
                 .file_name()
@@ -2471,7 +2473,9 @@ fn sample_selector(ui: &mut Ui, card: Card<'_>, tracks: &[Value], commands: &mut
         });
     if choices.is_empty() {
         if current.is_empty() {
-            ui.label(theme::secondary("Import an audio clip to use its sample."));
+            ui.label(theme::secondary(
+                "Drop audio here from the browser or a file manager.",
+            ));
         }
         return;
     }
