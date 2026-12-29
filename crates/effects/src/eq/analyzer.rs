@@ -245,7 +245,7 @@ impl EqSpectrum {
         if !freeze && let Some(cursor) = wave.read_aligned(&mut self.bins) {
             // Match compares these curves. A separate clock read per FFT can put
             // just one of the signals over the refresh or stall threshold.
-            let now = Instant::now();
+            let now = crate::clock::now();
             let enabled = [mode != 2, mode == 1, has_key];
             for (index, (curve, signal)) in self.curves.iter_mut().zip(&self.bins).enumerate() {
                 if enabled[index] {

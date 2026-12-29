@@ -5,6 +5,10 @@ version.workspace = true
 edition = "2024"
 license = "AGPL-3.0-only"
 
+[features]
+# Lets the tests of other crates hold the time by which readings age.
+manual-clock = []
+
 [dependencies]
 num-complex = "0.4"
 rustfft = "6.4"

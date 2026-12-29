@@ -11,6 +11,9 @@ pub use builtin_actions::{
 };
 mod auto_pan;
 pub use auto_pan::orbit_lfo_preview;
+mod clock;
+#[cfg(any(test, feature = "manual-clock"))]
+pub use clock::ManualClock;
 mod color;
 #[path = "dynamics/compressor/observer.rs"]
 mod compressor_observer;

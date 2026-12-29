@@ -10,7 +10,7 @@ use std::{
     time::Instant,
 };
 
-use crate::{Frame, LayerWaves, observation::WaveWriter};
+use crate::{Frame, LayerWaves, clock, observation::WaveWriter};
 
 pub(super) const LENGTHS: [usize; 3] = [1536, 1536, 2048];
 
@@ -35,7 +35,7 @@ impl HistoryClock {
         if let now @ 1.. = self.simulated.load(Ordering::Relaxed) {
             return now;
         }
-        self.origin.elapsed().as_nanos() as u64 + 1
+        clock::now().duration_since(self.origin).as_nanos() as u64 + 1
     }
 
     fn idle_ns(&self, now: u64) -> u64 {
@@ -71,7 +71,7 @@ impl EchoMeter {
     pub fn new(rate: f64) -> Self {
         let mut meter = Self {
             clock: Arc::new(HistoryClock {
-                origin: Instant::now(),
+                origin: clock::now(),
                 published: AtomicU64::new(0),
                 stale_after: AtomicU64::new(STALE_NS),
                 // Enabling observation starts the first one-second watch period.
