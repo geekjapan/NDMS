@@ -308,16 +308,56 @@ fn pad_parameters_are_independent_and_closed_hat_chokes_open_hat() {
 }
 
 #[test]
-fn malformed_and_missing_pad_sources_are_errors() {
+fn malformed_and_unsafe_pad_sources_are_errors() {
     assert!(new(Some(&STATE[..1024]), Value::Null, 48000).is_err());
-    assert!(
-        new(
-            Some(STATE),
-            json!([{"voice":0,"sample":"samples/not-there.wav"}]),
-            48000
-        )
-        .is_err()
+    for rows in [
+        json!([{"voice":0,"sample":42}]),
+        json!([{"voice":0,"sample":"../outside.wav"}]),
+        json!([{"voice":0,"sample":"samples/synthetic.wav"},{"voice":0,"sample":"samples/synthetic.wav"}]),
+    ] {
+        assert!(new(Some(STATE), rows, 48000).is_err());
+    }
+}
+
+#[test]
+fn rhythm_blank_rows_leave_other_samples_and_unbacked_synth_voices_playable() {
+    let state = include_bytes!("rhythm/sample.bin");
+    let render = |rows, pitch| {
+        let mut rhythm = new(Some(state), rows, 48_000).unwrap();
+        let mut frames = [[0.; 2]; 512];
+        rhythm.process(&mut frames, &[note(0, pitch)]);
+        assert!(frames.iter().flatten().any(|value| value.abs() > 0.001));
+        frames
+    };
+    let synth = render(
+        json!([{"voice":0,"sample":"samples/synthetic.wav","synth":true}]),
+        36,
     );
+    let sample = render(
+        json!([{"voice":1,"sample":"samples/synthetic.wav"},{"voice":0,"sample":"samples/synthetic.wav","synth":true}]),
+        38,
+    );
+    let rows = json!([
+        {"voice":0,"sample":""}, {"voice":1}, {"voice":100,"sample":null},
+        {"voice":1,"sample":"samples/synthetic.wav"}, {"voice":1,"sample":""}
+    ]);
+    assert_eq!(render(rows.clone(), 36), synth);
+    assert_eq!(render(rows, 38), sample);
+}
+
+#[test]
+fn rhythm_missing_file_leaves_the_other_sample_playable() {
+    let valid = json!({"voice":0,"sample":"samples/synthetic.wav"});
+    let render = |rows| {
+        let mut rhythm = new(Some(STATE), rows, 48_000).unwrap();
+        let mut frames = [[0.; 2]; 512];
+        rhythm.process(&mut frames, &[note(0, 36), note(0, 38)]);
+        frames
+    };
+    let partial = json!([{"voice":1,"sample":"samples/not-there.wav"}, valid]);
+    let expected = render(json!([valid]));
+    assert_ne!(expected, render(Value::Null));
+    assert_eq!(render(partial), expected);
 }
 
 #[test]
