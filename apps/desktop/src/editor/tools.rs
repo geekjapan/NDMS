@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Note-tool behavior adapted from Nota's PianoRollView.Tools, Copyright (c) 2026 Nota DAW Team and contributors.
 
+mod drawing;
 mod generate;
 pub(super) mod note_actions;
+mod options;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,8 +13,11 @@ use ndms_session::SessionNote;
 
 use super::clip_set::{OpenClip, Placement, VisibleNote, paint_pitch};
 use super::*;
+pub(super) use options::DrawLength;
+pub(crate) use options::Options;
+use options::PaintPattern;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) enum Tool {
     #[default]
     Select,
@@ -34,15 +39,7 @@ const TOOLS: [(Tool, Key, &str); 7] = [
     (Tool::Mute, Key::Num7, "Mute"),
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PaintPattern {
-    Repeat,
-    Up,
-    Down,
-    Random,
-}
-
-const CHORDS: [(&str, &[u8]); 10] = [
+pub(super) const CHORDS: [(&str, &[u8]); 10] = [
     ("Off", &[0]),
     ("Major", &[0, 4, 7]),
     ("Minor", &[0, 3, 7]),
@@ -55,7 +52,7 @@ const CHORDS: [(&str, &[u8]); 10] = [
     ("Dominant 7", &[0, 4, 7, 10]),
 ];
 
-const STEPS: [(f64, &str); 5] = [
+pub(super) const STEPS: [(f64, &str); 5] = [
     (0.125, "1/32"),
     (0.25, "1/16"),
     (0.5, "1/8"),
@@ -66,19 +63,10 @@ const STEPS: [(f64, &str); 5] = [
 pub(super) struct Tools {
     pub(super) generate: generate::Generate,
     primary: Tool,
-    secondary: Tool,
     secondary_held: bool,
-    lasso: bool,
-    draw_step: Option<f64>,
-    draw_velocity: u8,
-    chord: usize,
-    paint_step: f64,
-    paint_pattern: PaintPattern,
-    paint_velocity: u8,
-    line_step: f64,
-    split_pointer: bool,
-    split_all: bool,
-    pub(super) keep_scale: bool,
+    pub(super) options: Options,
+    /// The options as the settings held them before this frame.
+    lent: Options,
     stroke: Option<StrokeGesture>,
     pending: Option<PendingSelection>,
     note_mutes: (Option<Stamp>, Vec<bool>),
@@ -94,6 +82,7 @@ struct StrokeGesture {
 }
 
 enum StrokePath {
+    Draw(drawing::Drawing),
     Endpoints,
     Paint { slots: BTreeMap<i64, u8>, seed: u64 },
     Sweep(BTreeSet<NoteId>),
@@ -126,19 +115,9 @@ impl Default for Tools {
         Self {
             generate: generate::Generate::default(),
             primary: Tool::Select,
-            secondary: Tool::Draw,
             secondary_held: false,
-            lasso: false,
-            draw_step: None,
-            draw_velocity: 100,
-            chord: 0,
-            paint_step: 0.25,
-            paint_pattern: PaintPattern::Repeat,
-            paint_velocity: 100,
-            line_step: 0.25,
-            split_pointer: false,
-            split_all: false,
-            keep_scale: false,
+            options: Options::default(),
+            lent: Options::default(),
             stroke: None,
             pending: None,
             note_mutes: (None, Vec::new()),
@@ -149,7 +128,7 @@ impl Default for Tools {
 impl Tools {
     pub(super) fn current(&self, secondary: bool) -> Tool {
         if secondary {
-            self.secondary
+            self.options.secondary
         } else {
             self.primary
         }
@@ -198,12 +177,12 @@ impl Tools {
         lanes::controller::gesture::Controls {
             grid,
             tool: if using_secondary {
-                self.secondary
+                self.options.secondary
             } else {
                 self.primary
             },
-            paint_step: self.paint_step,
-            line_step: self.line_step,
+            paint_step: self.options.paint_step,
+            line_step: self.options.line_step,
             shape: Default::default(),
             single_click_adds_point: false,
         }
@@ -234,7 +213,7 @@ impl Tools {
                 self.primary = tool;
             }
             if shortcut_pressed(ui, Modifiers::SHIFT, key) {
-                self.secondary = tool;
+                self.options.secondary = tool;
             }
         }
         if shortcut_pressed(ui, Modifiers::SHIFT, Key::Tab) {
@@ -244,7 +223,7 @@ impl Tools {
 
     pub(super) fn palette(&mut self, ui: &mut Ui, using_secondary: bool) {
         let active = if using_secondary {
-            self.secondary
+            self.options.secondary
         } else {
             self.primary
         };
@@ -252,7 +231,7 @@ impl Tools {
         for (tool, key, name) in TOOLS {
             let primary = editor_keys::label(ui.ctx(), Modifiers::NONE, key);
             let alternate = editor_keys::label(ui.ctx(), Modifiers::SHIFT, key);
-            let secondary = if self.secondary == tool {
+            let secondary = if self.options.secondary == tool {
                 " · secondary"
             } else {
                 ""
@@ -276,60 +255,68 @@ impl Tools {
                 self.primary = tool;
             }
             if response.secondary_clicked() {
-                self.secondary = tool;
+                self.options.secondary = tool;
             }
         }
         ui.menu_button("Tool options", |ui| {
             let tool = if using_secondary {
-                self.secondary
+                self.options.secondary
             } else {
                 self.primary
             };
             match tool {
                 Tool::Select => {
-                    ui.selectable_value(&mut self.lasso, false, "Marquee");
-                    ui.selectable_value(&mut self.lasso, true, "Lasso");
+                    ui.selectable_value(&mut self.options.lasso, false, "Marquee");
+                    ui.selectable_value(&mut self.options.lasso, true, "Lasso");
                 }
                 Tool::Draw => {
-                    step_menu(ui, "Draw length", &mut self.draw_step, true);
-                    velocity(ui, &mut self.draw_velocity);
+                    let length = &mut self.options.draw_step;
+                    ui.label("Draw length");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(length, None, "Last used")
+                            .on_hover_text("The length of the last note you touched");
+                        for (beats, name) in STEPS {
+                            ui.selectable_value(length, Some(DrawLength::Beats(beats)), name);
+                        }
+                        ui.selectable_value(length, Some(DrawLength::Bar), "1 bar");
+                    });
+                    velocity(ui, &mut self.options.draw_velocity);
                     ui.label("Chord");
                     ui.horizontal_wrapped(|ui| {
                         for (index, (name, _)) in CHORDS.iter().enumerate() {
-                            ui.selectable_value(&mut self.chord, index, *name);
+                            ui.selectable_value(&mut self.options.chord, index, *name);
                         }
                     });
                 }
                 Tool::Paint => {
-                    let mut step = Some(self.paint_step);
-                    step_menu(ui, "Paint step", &mut step, false);
-                    self.paint_step = step.unwrap_or(self.paint_step);
-                    velocity(ui, &mut self.paint_velocity);
+                    step_menu(ui, "Paint step", &mut self.options.paint_step);
+                    velocity(ui, &mut self.options.paint_velocity);
                     for (pattern, name) in [
                         (PaintPattern::Repeat, "Repeat"),
                         (PaintPattern::Up, "Up"),
                         (PaintPattern::Down, "Down"),
                         (PaintPattern::Random, "Random"),
                     ] {
-                        ui.selectable_value(&mut self.paint_pattern, pattern, name);
+                        ui.selectable_value(&mut self.options.paint_pattern, pattern, name);
                     }
                 }
                 Tool::Line => {
-                    let mut step = Some(self.line_step);
-                    step_menu(ui, "Line step", &mut step, false);
-                    self.line_step = step.unwrap_or(self.line_step);
+                    step_menu(ui, "Line step", &mut self.options.line_step);
                 }
                 Tool::Split => {
-                    ui.selectable_value(&mut self.split_pointer, false, "Cut at grid");
-                    ui.selectable_value(&mut self.split_pointer, true, "Cut at pointer");
-                    ui.checkbox(&mut self.split_all, "Every note under the cut");
+                    ui.selectable_value(&mut self.options.split_pointer, false, "Cut at grid");
+                    ui.selectable_value(&mut self.options.split_pointer, true, "Cut at pointer");
+                    ui.checkbox(&mut self.options.split_all, "Every note under the cut");
                 }
                 Tool::Erase | Tool::Mute => {
                     ui.label("Click or drag across notes.");
                 }
             }
             if matches!(tool, Tool::Draw | Tool::Paint | Tool::Line) {
-                ui.checkbox(&mut self.keep_scale, "Keep drawn notes in the scale");
+                ui.checkbox(
+                    &mut self.options.keep_scale,
+                    "Keep drawn notes in the scale",
+                );
             }
         });
     }
@@ -392,7 +379,7 @@ impl Editor {
         out: &mut Vec<Command>,
     ) -> bool {
         let tool = self.tools.current(using_secondary);
-        if !self.tools.active() && tool == Tool::Select && !self.tools.lasso {
+        if !self.tools.active() && tool == Tool::Select && !self.tools.options.lasso {
             return false;
         }
         let owned;
@@ -451,7 +438,8 @@ impl Editor {
                     seed: ui.input(|input| input.time.to_bits().max(1)),
                 },
                 Tool::Erase | Tool::Mute => StrokePath::Sweep(BTreeSet::new()),
-                Tool::Draw | Tool::Line | Tool::Split => StrokePath::Endpoints,
+                Tool::Draw => StrokePath::Draw(self.begin_draw(clips, grid, anchor, modifiers)),
+                Tool::Line | Tool::Split => StrokePath::Endpoints,
             };
             self.tools.stroke = Some(StrokeGesture {
                 stamp: target.session.stamp(),
@@ -467,7 +455,7 @@ impl Editor {
 
         let mut stroke = self.tools.stroke.take().expect("active note tool stroke");
         if began {
-            stroke.advance(stroke.anchor, grid, visible, self.tools.paint_step);
+            stroke.advance(stroke.anchor, grid, visible, self.tools.options.paint_step);
         }
         let (events, released, down, modifiers) = ui.input(|input| {
             (
@@ -492,7 +480,13 @@ impl Editor {
         });
         for pointer in events {
             if pointer != stroke.last {
-                stroke.advance(pointer, grid, visible, self.tools.paint_step);
+                stroke.advance(pointer, grid, visible, self.tools.options.paint_step);
+            }
+        }
+        if let StrokePath::Draw(drawing) = &mut stroke.path {
+            self.drag_drawn(drawing, clips, grid, stroke.last, modifiers);
+            if released {
+                self.draw_defaults = drawing.shaped().or(self.draw_defaults);
             }
         }
         let mut edits = Vec::new();
@@ -548,13 +542,13 @@ impl Editor {
             }
             _ if stroke.tool == Tool::Split => {
                 let raw = grid.beat(stroke.anchor.x);
-                let beat = if stroke.modifiers.alt || self.tools.split_pointer {
+                let beat = if stroke.modifiers.alt || self.tools.options.split_pointer {
                     raw
                 } else {
                     self.snap_roll(clips, raw)
                 };
                 if released || clips.multi() {
-                    let all = stroke.modifiers.shift || self.tools.split_all;
+                    let all = stroke.modifiers.shift || self.tools.options.split_all;
                     let hit = ClipSet::hit(visible, stroke.anchor);
                     let mut sources = BTreeSet::new();
                     for &clip in &clips.clips {
@@ -699,7 +693,6 @@ impl Editor {
         } else {
             clips.length
         };
-        let target = clips.active.target;
         let snap = |beat: f64| {
             if modifiers.alt {
                 beat
@@ -711,7 +704,7 @@ impl Editor {
         let anchor = grid.beat(stroke.anchor.x);
         let from = snap(anchor).clamp(left, end - MIN_LENGTH);
         let to = snap(grid.beat(stroke.last.x)).clamp(left, end - MIN_LENGTH);
-        let keep = if self.tools.keep_scale {
+        let keep = if self.tools.options.keep_scale {
             self.scale
         } else {
             scale::Scale::default()
@@ -725,7 +718,7 @@ impl Editor {
                 notes.push((
                     place.clip,
                     SessionNote {
-                        pitch: keep_pitch(pitch, keep),
+                        pitch,
                         start: place.source_start,
                         length: length.clamp(MIN_LENGTH, place.remaining),
                         velocity,
@@ -734,15 +727,21 @@ impl Editor {
                 ));
             }
         };
-        let velocity = f64::from(self.tools.draw_velocity) / 127.0;
+        let velocity = f64::from(self.tools.options.draw_velocity) / 127.0;
         match &stroke.path {
             StrokePath::Paint { slots, seed } => {
+                // Up, Down and Random walk the scale even when drawn notes are not kept in it.
+                let scale = if self.tools.options.paint_pattern == PaintPattern::Repeat {
+                    keep
+                } else {
+                    self.scale
+                };
                 let mut seed = *seed;
                 let mut previous = None;
                 for (&slot, &under) in slots {
-                    let pitch = match (self.tools.paint_pattern, previous) {
-                        (PaintPattern::Up, Some(pitch)) => pitch_step(pitch, 1, keep),
-                        (PaintPattern::Down, Some(pitch)) => pitch_step(pitch, -1, keep),
+                    let pitch = match (self.tools.options.paint_pattern, previous) {
+                        (PaintPattern::Up, Some(pitch)) => pitch_step(pitch, 1, scale),
+                        (PaintPattern::Down, Some(pitch)) => pitch_step(pitch, -1, scale),
                         (PaintPattern::Random, _) => {
                             seed ^= seed << 13;
                             seed ^= seed >> 7;
@@ -751,23 +750,36 @@ impl Editor {
                         }
                         _ => under,
                     };
-                    previous = Some(keep_pitch(pitch, keep));
+                    let pitch = keep_pitch(pitch, scale);
+                    previous = Some(pitch);
                     add(
-                        clips.placement(slot as f64 * self.tools.paint_step),
+                        clips.placement(slot as f64 * self.tools.options.paint_step),
                         pitch,
-                        self.tools.paint_step,
-                        f64::from(self.tools.paint_velocity) / 127.0,
+                        self.tools.options.paint_step,
+                        f64::from(self.tools.options.paint_velocity) / 127.0,
                     );
                 }
             }
-            _ if stroke.tool == Tool::Line => {
+            StrokePath::Draw(drawing) => {
+                let now = drawing.now;
+                let placement = if clips.multi() {
+                    clips.placement_near(now.near, now.start)
+                } else {
+                    clips.placement(now.start)
+                };
+                for pitch in drawing.pitches() {
+                    add(placement, pitch, now.length, now.velocity);
+                }
+            }
+            _ => {
                 let mut left = (from, pitch(stroke.anchor));
                 let mut right = (to, pitch(stroke.last));
                 if right.0 < left.0 {
                     std::mem::swap(&mut left, &mut right);
                 }
-                let step = self.tools.line_step;
-                add(clips.placement(left.0), left.1, step, velocity);
+                let step = self.tools.options.line_step;
+                let left_pitch = keep_pitch(left.1, keep);
+                add(clips.placement(left.0), left_pitch, step, velocity);
                 let span = right.0 - left.0;
                 let interior = ((span + 1e-9) / step).floor() as usize;
                 for slot in 1..interior {
@@ -776,62 +788,14 @@ impl Editor {
                         + (f64::from(right.1) - f64::from(left.1)) * offset / span;
                     add(
                         clips.placement(left.0 + offset),
-                        pitch.round() as u8,
+                        keep_pitch(pitch.round() as u8, keep),
                         step,
                         velocity,
                     );
                 }
                 if right != left {
-                    add(clips.placement(right.0), right.1, step, velocity);
-                }
-            }
-            _ => {
-                let moved = stroke.anchor.distance(stroke.last) > 3.0;
-                let start = if moved && modifiers.shift { to } else { from };
-                let placement = if clips.multi() {
-                    if clips.placement(anchor).is_none() {
-                        return Vec::new();
-                    }
-                    let raw = if moved && modifiers.shift {
-                        grid.beat(stroke.last.x)
-                    } else {
-                        anchor
-                    };
-                    clips.placement_near(raw, start)
-                } else {
-                    clips.placement(start)
-                };
-                let root = pitch(if moved && modifiers.shift {
-                    stroke.last
-                } else {
-                    stroke.anchor
-                });
-                let length = if moved
-                    && !modifiers.shift
-                    && !modifiers.command
-                    && stroke.last.x > stroke.anchor.x
-                {
-                    (to - from).max(MIN_LENGTH)
-                } else {
-                    self.tools
-                        .draw_step
-                        .unwrap_or_else(|| self.edit_grid(target).step())
-                };
-                let velocity = if moved && modifiers.command {
-                    (velocity + f64::from(stroke.anchor.y - stroke.last.y) / 127.0)
-                        .clamp(1.0 / 127.0, 1.0)
-                } else {
-                    velocity
-                };
-                let mut pitches = [false; 128];
-                for &offset in CHORDS[self.tools.chord].1 {
-                    if let Some(pitch) = root.checked_add(offset).filter(|&pitch| pitch < 128) {
-                        let pitch = keep_pitch(pitch, keep);
-                        if !pitches[usize::from(pitch)] {
-                            pitches[usize::from(pitch)] = true;
-                            add(placement, pitch, length, velocity);
-                        }
-                    }
+                    let right_pitch = keep_pitch(right.1, keep);
+                    add(clips.placement(right.0), right_pitch, step, velocity);
                 }
             }
         }
@@ -896,14 +860,11 @@ impl StrokeGesture {
     }
 }
 
-fn step_menu(ui: &mut Ui, label: &str, step: &mut Option<f64>, grid: bool) {
+fn step_menu(ui: &mut Ui, label: &str, step: &mut f64) {
     ui.label(label);
     ui.horizontal_wrapped(|ui| {
-        if grid {
-            ui.selectable_value(step, None, "Grid");
-        }
         for (beats, name) in STEPS {
-            ui.selectable_value(step, Some(beats), name);
+            ui.selectable_value(step, beats, name);
         }
     });
 }

@@ -10,7 +10,7 @@ use crate::editor::{SelectedClip, source_length, tools::Tool};
 
 const TICK: f64 = 1.0 / 1024.0;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(in crate::editor) enum LineShape {
     #[default]
     Line,

@@ -366,8 +366,9 @@ fn f0961_secondary_tools_follow_tab_and_keep_the_gesture_until_release() {
         vec![Event::PointerMoved(from), button(from, true)],
     );
     view.draw(&session, 0, 0., vec![Event::PointerMoved(to)]);
+    // The old level starts again behind the line (EnvelopeLine.cs:37-38).
     assert!(
-        matches!(view.editor.clip_envelope_preview(session.stamp()), Some((_,_,Command::SetClipEnvelope {points,..})) if points.len()==3 && points[0].value==0.)
+        matches!(view.editor.clip_envelope_preview(session.stamp()), Some((_,_,Command::SetClipEnvelope {points,..})) if points.len()==4 && points[0].value==0.)
     );
     view.draw(
         &session,

@@ -2596,7 +2596,8 @@ fn drawing_after_coincident_points_keeps_order_and_a_later_line_keeps_the_new_se
     let [Command::SetClipEnvelope { points, .. }] = commands.as_slice() else {
         panic!("the drawn point remains selected")
     };
-    assert_eq!(points.len(), 4);
+    // The line leaves a point at the old level before its start (EnvelopeLine.cs:29-34).
+    assert_eq!(points.len(), 5);
     assert_eq!((points[0].curve, points[1].curve), (0., 0.3));
     assert!(points[2].beat > 1.);
 }

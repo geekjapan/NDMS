@@ -6,8 +6,8 @@ use super::edits::{
     self, Bounds, CleanOptions, CopiedEnvelope, Item, Shape, ShapeOptions, TimeRange, Transform,
 };
 use super::{
-    ClipId, Frame, Key, Lane, Modifiers, Point, Pos2, Rect, Response, Stamp, Ui, egui, minimum,
-    pos2, side_panel,
+    ClipId, Frame, Key, Lane, Modifiers, Point, Pos2, Rect, Response, Scope, Stamp, Ui,
+    editor_keys, egui, minimum, pos2, side_panel, take_editor_key,
 };
 
 #[derive(Clone, Copy)]
@@ -118,7 +118,7 @@ impl Handle {
             if free || (at.x - from.x).abs() <= 3.0 {
                 beat
             } else {
-                frame.grid.snap(beat)
+                frame.snap(beat)
             }
         };
         let db = db && lane == Lane::Volume;
@@ -441,7 +441,7 @@ impl Controls {
             TimeAnchor::Last => last.beat,
             TimeAnchor::Set => self.anchor.clamp(0.0, bounds.length),
         };
-        if bounds.lane == Lane::Volume && self.value == ValueAnchor::Zero {
+        if bounds.lane != Lane::Pan && self.value == ValueAnchor::Zero {
             self.value = ValueAnchor::Middle;
         }
         let value = match self.value {
@@ -712,39 +712,61 @@ impl Controls {
         });
     }
 
+    /// The Edit keys act on the points while the envelope has the keyboard (EnvelopeKeys.cs),
+    /// as the user set them for every editor.
     pub fn keyboard(&mut self, response: &Response) {
-        use crate::arrangement::ClipClipboardAction;
-        let shortcut = response.ctx.input_mut(|input| {
-            if input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::V) {
+        let ctx = &response.ctx;
+        let between = ctx.input_mut(|input| {
+            let between = input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::V);
+            if between {
                 input
                     .events
                     .retain(|event| !matches!(event, egui::Event::Paste(_)));
-                return Some(Action::Paste {
-                    between: true,
-                    at: None,
-                });
             }
-            if input.consume_key(Modifiers::COMMAND, Key::A) {
-                return Some(Action::All);
-            }
-            if input.consume_key(Modifiers::COMMAND, Key::D) {
-                return Some(Action::Duplicate);
-            }
-            if input.consume_key(Modifiers::NONE, Key::Delete)
-                || input.consume_key(Modifiers::NONE, Key::Backspace)
-            {
-                return Some(Action::Delete);
-            }
-            match crate::arrangement::clipboard_shortcut(input)? {
-                ClipClipboardAction::Copy => Some(Action::Copy),
-                ClipClipboardAction::Cut => Some(Action::Cut),
-                ClipClipboardAction::Paste => Some(Action::Paste {
-                    between: false,
-                    at: None,
-                }),
-                ClipClipboardAction::PasteLinked => None,
-            }
+            between
         });
+        let mut shortcut = between.then_some(Action::Paste {
+            between: true,
+            at: None,
+        });
+        let paste = Action::Paste {
+            between: false,
+            at: None,
+        };
+        // The system clipboard's events stand for their default keys.
+        let system = [
+            (egui::Event::Cut, Key::X, Action::Cut),
+            (egui::Event::Copy, Key::C, Action::Copy),
+            (egui::Event::Paste(String::new()), Key::V, paste),
+        ]
+        .map(|(event, key, action)| {
+            let default = egui::KeyboardShortcut::new(Modifiers::COMMAND, key);
+            let bound = editor_keys::bindings(ctx, Scope::Envelope, Modifiers::COMMAND, key)
+                .contains(&Some(default));
+            (std::mem::discriminant(&event), bound.then_some(action))
+        });
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                let kind = std::mem::discriminant(event);
+                let Some((_, action)) = system.iter().find(|(event, _)| *event == kind) else {
+                    return true;
+                };
+                shortcut = shortcut.or(*action);
+                false
+            });
+        });
+        for (modifiers, key, action) in [
+            (Modifiers::COMMAND, Key::A, Action::All),
+            (Modifiers::COMMAND, Key::D, Action::Duplicate),
+            (Modifiers::NONE, Key::Backspace, Action::Delete),
+            (Modifiers::COMMAND, Key::X, Action::Cut),
+            (Modifiers::COMMAND, Key::C, Action::Copy),
+            (Modifiers::COMMAND, Key::V, paste),
+        ] {
+            if take_editor_key(ctx, Scope::Envelope, modifiers, key, true) {
+                shortcut = shortcut.or(Some(action));
+            }
+        }
         if self.pending.is_none() {
             self.pending = shortcut;
         }

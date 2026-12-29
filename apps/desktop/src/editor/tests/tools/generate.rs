@@ -405,3 +405,98 @@ fn randomize_measures_milliseconds_at_the_playing_tempo() {
         json!([{"beat": 0, "value": 60}, {"beat": 3, "value": 60}, {"beat": 4, "value": 240}]);
     assert_eq!(shifted(rising), steady);
 }
+
+/// The first clip repeats four beats over `length`, and holds a note after the loop.
+fn looped(length: f64) -> Roll {
+    let mut roll = Roll::with_note_fixture(false, |_| {});
+    let mut manifest = roll.session.document().manifest().clone();
+    manifest["tracks"][0]["midiClips"] = json!([{
+        "startBeat": 0, "lengthBeats": length,
+        "loop": {"begin": 0, "end": 4, "offset": 0, "duration": length},
+        "notes": [
+            {"pitch": 60, "start": 0.5, "length": 1.0, "velocity": 0.8},
+            {"pitch": 62, "start": 3.0, "length": 0.5, "velocity": 0.8},
+            {"pitch": 64, "start": 6.0, "length": 1.0, "velocity": 0.8}
+        ]
+    }]);
+    roll.session
+        .replace(roll.session.document().with_manifest(manifest).unwrap());
+    roll.selection.track = roll.session.track_id(0).unwrap();
+    assert!(roll.frame(Vec::new()).1.is_empty());
+    roll
+}
+
+fn apply_tool(roll: &mut Roll, tool: &str, transform: bool) -> Vec<Value> {
+    roll.generate(tool, transform);
+    let (_, commands) = roll.control("Apply");
+    roll.apply(&commands);
+    roll.notes(0).to_vec()
+}
+
+fn starts(notes: &[Value], pitch: u64) -> Vec<f64> {
+    notes
+        .iter()
+        .filter(|note| note["pitch"] == pitch)
+        .map(|note| note["start"].as_f64().unwrap())
+        .collect()
+}
+
+// MidiToolsView.cs:158-160 and MidiToolCatalog.cs:73-80: a tool fills the clip, not its loop.
+#[test]
+fn f0641_a_tool_fills_the_whole_length_of_a_repeated_clip() {
+    let mut roll = looped(16.);
+    let notes = apply_tool(&mut roll, "Euclidean", false);
+    let hits = starts(&notes, 36);
+    assert!(hits.iter().any(|&start| start >= 12.), "{hits:?}");
+    assert!(hits.iter().all(|&start| start < 16.), "{hits:?}");
+
+    // A note behind the loop stays when another one is transformed.
+    let mut roll = looped(16.);
+    let id = roll.ids(0)[0];
+    let before = roll.notes(0).to_vec();
+    roll.editor.selected_notes.insert(id);
+    let notes = apply_tool(&mut roll, "Velocity Shaper", true);
+    assert_eq!(notes.len(), 3);
+    assert_eq!(notes[1..], before[1..]);
+}
+
+// In a clip that is shorter than its loop, a tool ends at the clip's end. The notes behind it can
+// still play when the clip gets longer, so they stay.
+#[test]
+fn f0641_a_tool_leaves_the_part_of_a_loop_behind_the_clip() {
+    let mut roll = looped(2.);
+    let before = roll.notes(0).to_vec();
+    let notes = apply_tool(&mut roll, "Euclidean", false);
+    let hits = starts(&notes, 36);
+    assert!(
+        !hits.is_empty() && hits.iter().all(|&start| start < 2.),
+        "{hits:?}"
+    );
+    assert!(notes.contains(&before[1]), "{notes:?}");
+}
+
+// PianoRollView shows and edits all of a clip: past the loop as well.
+#[test]
+fn f0641_the_roll_of_a_repeated_clip_reaches_its_end() {
+    let mut roll = looped(16.);
+    roll.editor.grid_settings = serde_json::from_value(json!({"auto":false, "fixed":0})).unwrap();
+    roll.focus_grid();
+    let ids = roll.ids(0);
+    roll.editor.selected_notes.insert(ids[1]);
+    roll.editor.note = Some(ids[1]);
+    assert!(roll.frame(Vec::new()).1.is_empty());
+    for expected in [3.5, 4.0] {
+        let commands = roll
+            .frame(vec![Event::Key {
+                key: Key::D,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }])
+            .1;
+        roll.apply(&commands);
+        assert!(roll.frame(Vec::new()).1.is_empty());
+        assert_eq!(roll.notes(0).last().unwrap()["start"], expected);
+    }
+}

@@ -10,11 +10,12 @@ pub(super) enum Kind {
     Adsr,
 }
 
-const KINDS: [Kind; 3] = [
+const AUDIO: &[Kind] = &[
     Kind::Points(Lane::Volume),
     Kind::Points(Lane::Pan),
     Kind::Adsr,
 ];
+const MIDI: &[Kind] = &[Kind::Points(Lane::Velocity), Kind::Points(Lane::Volume)];
 
 impl Kind {
     fn label(self) -> &'static str {
@@ -43,10 +44,22 @@ impl Kind {
 }
 
 impl AudioTools {
+    fn kinds(&self) -> &'static [Kind] {
+        if self.roll.is_some() { MIDI } else { AUDIO }
+    }
+
     pub(super) fn lane(&self) -> Option<Lane> {
         match self.kind? {
             Kind::Points(lane) => Some(lane),
             Kind::Adsr => None,
+        }
+    }
+
+    /// Back to the clip's notes or sample.
+    pub(in crate::editor) fn close(&mut self, panel: &mut side_panel::Panel) {
+        if self.kind.take().is_some() {
+            self.clear_target();
+            panel.lead(None);
         }
     }
 
@@ -56,9 +69,9 @@ impl AudioTools {
 
     pub(super) fn reset(&mut self, target: SelectedClip<'_>, kind: Option<Kind>) -> Vec<Command> {
         self.clear_target();
-        KINDS
-            .into_iter()
-            .filter(|k| kind.is_none_or(|wanted| *k == wanted) && k.active(target.data))
+        self.kinds()
+            .iter()
+            .filter(|k| kind.is_none_or(|wanted| **k == wanted) && k.active(target.data))
             .map(|k| k.reset(target.id))
             .collect()
     }
@@ -71,23 +84,38 @@ impl AudioTools {
         out: &mut Vec<Command>,
     ) {
         let prior = self.kind;
+        let kinds = self.kinds();
+        let [material, envelope] = if self.roll.is_some() {
+            ["Notes", "Envelopes"]
+        } else {
+            ["Sample", "Envelope"]
+        };
         if panel.adsr_selected() {
             self.kind = Some(Kind::Adsr);
         }
-        if ui.selectable_label(self.kind.is_none(), "Sample").clicked() {
+        let shown = ui.selectable_label(self.kind.is_none(), material);
+        if self.roll.is_some() {
+            // The side panel has a section of the same name.
+            shown.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::SelectableLabel,
+                    true,
+                    self.kind.is_none(),
+                    "Edit notes",
+                )
+            });
+        }
+        if shown.clicked() {
             self.kind = None;
         }
-        if ui
-            .selectable_label(self.kind.is_some(), "Envelope")
-            .clicked()
-        {
-            self.kind = Some(self.last_kind.unwrap_or(KINDS[0]));
+        if ui.selectable_label(self.kind.is_some(), envelope).clicked() {
+            self.kind = Some(self.last_kind.unwrap_or(kinds[0]));
         }
         if let Some(kind) = &mut self.kind {
             egui::ComboBox::from_id_salt("clip-envelope-kind")
                 .selected_text(kind.label())
                 .show_ui(ui, |ui| {
-                    for choice in KINDS {
+                    for &choice in kinds {
                         ui.horizontal(|ui| {
                             ui.selectable_value(kind, choice, choice.label());
                             let detail = match choice {
@@ -103,7 +131,7 @@ impl AudioTools {
                 });
             self.last_kind = Some(*kind);
             ui.menu_button("Reset", |ui| {
-                for choice in KINDS {
+                for &choice in kinds {
                     if ui
                         .add_enabled(
                             choice.active(target.data),
@@ -118,7 +146,7 @@ impl AudioTools {
                 ui.separator();
                 if ui
                     .add_enabled(
-                        KINDS.iter().any(|k| k.active(target.data)),
+                        kinds.iter().any(|k| k.active(target.data)),
                         egui::Button::new("Reset all envelopes"),
                     )
                     .clicked()
@@ -130,6 +158,9 @@ impl AudioTools {
         }
         if prior != self.kind {
             self.clear_target();
+            if self.roll.is_some() && panel.picked == Section::Generate {
+                panel.pick(Section::Notes);
+            }
             panel.lead(self.kind.map(|kind| match kind {
                 Kind::Points(_) => Section::EnvelopePoints,
                 Kind::Adsr => Section::Adsr,

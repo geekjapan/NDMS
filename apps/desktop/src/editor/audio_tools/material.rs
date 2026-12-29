@@ -100,6 +100,22 @@ impl<'a> Material<'a> {
         material
     }
 
+    /// A MIDI clip's envelopes cover the whole clip in its own beats.
+    pub(in crate::editor) fn midi(target: SelectedClip<'_>) -> Self {
+        let start = target.clip.start;
+        let length = target.clip.end - start;
+        Self {
+            retained: None,
+            origin: start,
+            length,
+            shape_length: length,
+            region: None,
+            start,
+            duration: length,
+            shape_offset: 0.,
+        }
+    }
+
     fn phase(self, local: f64) -> f64 {
         self.region.map_or(local, |r| {
             r.begin + (local + r.offset).rem_euclid(r.end - r.begin)

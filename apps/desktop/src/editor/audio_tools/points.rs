@@ -12,7 +12,7 @@ pub(super) enum Edit {
     Level(f64),
     Gain(f64),
     Set(f64),
-    Line(Line),
+    Line(LineShape),
     Bend(f64, bool),
 }
 
@@ -20,7 +20,7 @@ pub(super) enum Edit {
 struct Segment {
     from: usize,
     to: usize,
-    line: Line,
+    line: LineShape,
 }
 
 fn segments(items: &[Item]) -> Vec<Segment> {
@@ -43,11 +43,11 @@ fn segments(items: &[Item]) -> Vec<Segment> {
             && items[to].point.beat - a.beat > jump
         {
             let line = if step {
-                Line::Steps
+                LineShape::Steps
             } else if a.curve != 0. {
-                Line::Curve
+                LineShape::Curve
             } else {
-                Line::Straight
+                LineShape::Line
             };
             result.push(Segment { from, to, line });
         }
@@ -79,9 +79,9 @@ impl Edit {
                     }
                     changed.extend_from_slice(&base[cursor..seg.from]);
                     let mut start = base[seg.from];
-                    start.point.curve = if line == Line::Curve { 0.4 } else { 0. };
+                    start.point.curve = if line == LineShape::Curve { 0.4 } else { 0. };
                     changed.push(start);
-                    if line == Line::Steps {
+                    if line == LineShape::Steps {
                         let end = base[seg.to];
                         changed.push(Item {
                             point: Point {
@@ -99,7 +99,7 @@ impl Edit {
             Self::Bend(amount, relative) => {
                 for seg in segments(&changed)
                     .into_iter()
-                    .filter(|s| s.line != Line::Steps)
+                    .filter(|s| s.line != LineShape::Steps)
                 {
                     let curve = &mut changed[seg.from].point.curve;
                     *curve = (if relative { *curve + amount } else { amount }).clamp(-1., 1.);
@@ -107,7 +107,7 @@ impl Edit {
             }
             Self::Move(delta, snap) => {
                 let by = if snap && delta != 0. {
-                    frame.grid.snap(first.beat + delta) - first.beat
+                    frame.snap(first.beat + delta) - first.beat
                 } else {
                     delta
                 };
@@ -213,7 +213,7 @@ fn level(lane: Lane, value: f64) -> String {
     match lane {
         Lane::Volume if value == 0. => "−∞ dB".into(),
         Lane::Volume => format!("{:.1} dB", 20. * value.log10()),
-        Lane::Pan => format!("{:.1}%", value * 100.),
+        Lane::Pan | Lane::Velocity => format!("{:.1}%", value * 100.),
     }
 }
 
@@ -345,7 +345,7 @@ pub(super) fn section(
     ));
     let mut bends = segments
         .iter()
-        .filter(|s| s.line != Line::Steps)
+        .filter(|s| s.line != LineShape::Steps)
         .map(|s| (items[s.from].point.curve * 100.).round_ties_even());
     let first = bends.next();
     let curve = match first {
@@ -358,9 +358,9 @@ pub(super) fn section(
         ui.add_enabled_ui(!segments.is_empty(), |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (line, name) in [
-                    (Line::Straight, "Straight"),
-                    (Line::Curve, "Curve"),
-                    (Line::Steps, "Step"),
+                    (LineShape::Line, "Straight"),
+                    (LineShape::Curve, "Curve"),
+                    (LineShape::Steps, "Step"),
                 ] {
                     if ui
                         .selectable_label(

@@ -654,11 +654,14 @@ pub(super) fn waveform(
         nearest(&mapping.markers, px).filter(|i| (1..mapping.markers.len() - 1).contains(i))
     };
     let song_at = |at| material.song_beat(at - played_start);
+    let envelope_rect = Rect::from_min_max(
+        pos2(screen_x(played_start), frame.rect.top()),
+        pos2(screen_x(played_start + length), frame.rect.bottom()),
+    );
     let edit_frame = audio_tools::Frame {
-        rect: Rect::from_min_max(
-            pos2(screen_x(played_start), frame.rect.top()),
-            pos2(screen_x(played_start + length), frame.rect.bottom()),
-        ),
+        rect: envelope_rect,
+        visible: envelope_rect,
+        grid_start: 0.0,
         material,
         grid,
         clock: None,
