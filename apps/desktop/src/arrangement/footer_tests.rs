@@ -170,13 +170,13 @@ fn f0170_master_volume_in_the_footer_sounds_while_dragged_and_writes_once() {
     let mut ui = project(1, 0);
     let before = ui.manifest().clone();
     let stamp = ui.workspace().session.stamp();
-    // The first frame still measures the tempo bounds beside the bar.
-    ui.frame(vec![]);
     let bar = node(&ui.frame(vec![]), "Arrangement volume Master").unwrap();
     let from = bar.center();
     ui.frame(vec![Event::PointerMoved(from), pointer(from, true)]);
     let to = from - vec2(bar.width() / 3., 0.);
-    ui.frame(vec![Event::PointerMoved(to)]);
+    // Touching the volume turns the Master lane from the tempo to it. The bar stays in place.
+    let held = ui.frame(vec![Event::PointerMoved(to)]);
+    assert_eq!(node(&held, "Arrangement volume Master"), Some(bar));
     let held: Vec<_> = crate::mixer::map_mix_previews(&ui.ctx, stamp).collect();
     let [(Fader::MasterVolume, value)] = held[..] else {
         panic!("{held:?}");

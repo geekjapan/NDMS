@@ -433,6 +433,15 @@ impl Arrangement {
                     span(header.left() + 12., above + compact::BAR_HEIGHT / 2. + 3.)
                 })
         };
+        // Touching the volume turns the lane to it, which takes the tempo bounds away. The bar
+        // stays under the pointer until it is let go.
+        let place = ui.id().with("volume-place");
+        let origin = ui.input(|input| input.pointer.press_origin());
+        let bar = ui
+            .data(|data| data.get_temp::<Rect>(place))
+            .filter(|held| origin.is_some_and(|at| held.contains(at)))
+            .unwrap_or(bar);
+        ui.data_mut(|data| data.insert_temp(place, bar));
         if bar.width() >= LEAST && bar.bottom() <= header.bottom() {
             let volume = mixer.master_volume.unwrap_or_else(|| {
                 session.document().manifest()["transport"]["masterVolume"]

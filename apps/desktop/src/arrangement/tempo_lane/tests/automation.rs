@@ -417,7 +417,20 @@ fn f1018_picker_pins_only_the_automated_device_parameter_for_each_channel() {
     open_picker(&mut ui, "Echo automation · Gain");
     let frame = ui.frame(vec![], Modifiers::NONE);
     let pin = rect(&frame, "Audio FX 2 · Gain, automated");
-    assert!(pin.bottom() <= rect(&frame, "Volume").top());
+    // The choice in the open list, not a closed picker that shows the same name.
+    let volume = frame
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find(|(_, node)| {
+            node.role() == egui::accesskit::Role::Button && node.label() == Some("Volume")
+        })
+        .and_then(|(_, node)| node.bounds())
+        .expect("Volume in the open list");
+    assert!(f64::from(pin.bottom()) <= volume.y0);
     ui.click(pin.center(), PointerButton::Primary);
 
     open_picker(&mut ui, "Room automation · Volume");
