@@ -567,27 +567,44 @@ fn f2252_raw_parameters_reject_an_unshared_instance_bad_edits_worker_failure_and
     let mut writes = vec![];
     let mut revoke = false;
     thread::scope(|scope| {
-        let caller=scope.spawn(||{
-            let denied=client.tool("get_device_state",json!({"device":{"index":2,"track":track,"chain":"audio"},"raw":true}),None);
-            assert_eq!(denied["result"]["isError"],true);
-            let page=result(&client.tool("describe_device",json!({"device":addr,"offset":1,"limit":1,"group":"OTHER"}),None));
-            assert_eq!(page["parameterCount"],2);
-            assert_eq!(page["parameters"].as_array().unwrap().len(),1);
-            assert_eq!(page["parameters"][0]["id"],"vst2-p8");
-            assert_eq!(page["parameters"][0]["details"]["display"],"0%");
-            let empty=result(&client.tool("describe_device",json!({"device":addr,"group":"missing"}),None));
-            assert_eq!(empty["parameters"],json!([]));
+        let caller = scope.spawn(|| {
+            let denied = client.tool(
+                "get_device_state",
+                json!({"device":{"index":2,"track":track,"chain":"audio"},"raw":true}),
+                None,
+            );
+            assert_eq!(denied["result"]["isError"], true);
+            let describe = |mut args: Value| {
+                args["device"] = addr.clone();
+                result(&client.tool("describe_device", args, None))
+            };
+            let first = describe(json!({"limit":1}));
+            assert!(first["notes"][0].as_str().unwrap().contains("offset 1"));
+            let page = describe(json!({"offset":1,"limit":1,"group":"OTHER"}));
+            assert_eq!(page["parameterCount"], 2);
+            assert_eq!(page["parameters"].as_array().unwrap().len(), 1);
+            assert_eq!(page["parameters"][0]["id"], "vst2-p8");
+            assert_eq!(page["parameters"][0]["details"]["display"], "0%");
+            assert_eq!(
+                describe(json!({"group":"missing"}))["parameters"],
+                json!([])
+            );
+            let send =
+                |raw| client.tool("set_device_params", json!({"device":addr,"raw":raw}), None);
             for raw in [
                 json!([{"id":"vst2-p19","value":0.25},{"index":2,"value":0.5}]),
                 json!([{"index":0,"value":0.5},{"index":1,"value":1.0}]),
             ] {
-                assert_eq!(client.tool("set_device_params",json!({"device":addr,"raw":raw}),None)["result"]["isError"],true);
+                assert_eq!(send(raw)["result"]["isError"], true);
             }
-            let good=result(&client.tool("set_device_params",json!({"device":addr,"raw":[{"id":"vst2-p8","value":0.25},{"index":0,"value":0.75}]}),None));
-            assert_eq!(good["parameters"][0]["value"],0.75);
-            assert_eq!(good["parameters"][1]["value"],0.25);
+            let good = result(&send(json!([
+                {"id":"vst2-p8","value":0.25},{"index":0,"value":0.75}
+            ])));
+            assert_eq!(good["parameters"][0]["value"], 0.75);
+            assert_eq!(good["parameters"][1]["value"], 0.25);
             for _ in 0..2 {
-                assert_eq!(client.tool("set_device_params",json!({"device":addr,"raw":[{"index":0,"value":0.1}]}),None)["result"]["isError"],true);
+                let reply = send(json!([{"index":0,"value":0.1}]));
+                assert_eq!(reply["result"]["isError"], true);
             }
         });
         let deadline = Instant::now() + TIMEOUT;
@@ -628,7 +645,15 @@ fn f2252_raw_parameters_reject_an_unshared_instance_bad_edits_worker_failure_and
     });
     assert_eq!(
         writes,
-        [vec![], vec![], vec![], vec![19, 8], vec![8, 19], vec![19]]
+        [
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![19, 8],
+            vec![8, 19],
+            vec![19]
+        ]
     );
     let after = session.document().manifest().clone();
     let bytes = ndms_session::read_hosted_plugin_state(

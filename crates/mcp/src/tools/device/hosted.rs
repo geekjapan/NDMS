@@ -14,7 +14,7 @@ enum Operation {
     Describe {
         offset: usize,
         limit: usize,
-        other: bool,
+        group: Option<String>,
     },
     Read {
         raw: bool,
@@ -118,9 +118,7 @@ impl PluginParameterRequest {
                         Operation::Describe {
                             offset: field("offset", 0)?,
                             limit,
-                            other: args["group"]
-                                .as_str()
-                                .is_none_or(|group| group.eq_ignore_ascii_case("other")),
+                            group: args["group"].as_str().map(str::to_owned),
                         }
                     }
                     "get_device_state" => {
@@ -223,7 +221,10 @@ impl PluginParameterRequest {
                 return Err("Invalid plug-in parameter list".into());
             }
             ids.push(id);
-            rows.push(json!({"index":index,"id":self.plugin.automation_parameter_id(id),"name":name,"min":min,"max":max}));
+            rows.push(json!({
+                "index":index, "id":self.plugin.automation_parameter_id(id),
+                "name":name, "min":min, "max":max
+            }));
         }
         let count = rows.len();
         let mut bytes = None;
@@ -241,14 +242,18 @@ impl PluginParameterRequest {
             Operation::Describe {
                 offset,
                 limit,
-                other,
+                group,
             } => {
                 let start = (*offset).min(count);
-                start..if *other {
-                    (start + limit).min(count)
-                } else {
-                    start
-                }
+                start
+                    ..if group
+                        .as_deref()
+                        .is_none_or(|g| g.eq_ignore_ascii_case("other"))
+                    {
+                        (start + limit).min(count)
+                    } else {
+                        start
+                    }
             }
             Operation::Read { raw } => 0..if *raw { count } else { 0 },
             Operation::Write(raw) => {
@@ -295,9 +300,24 @@ impl PluginParameterRequest {
         );
         identity["kind"] = Value::Null;
         identity["plugin"] = json!({"id":self.plugin,"name":self.name});
-        let response = match self.operation {
-            Operation::Describe { .. } => {
-                json!({"identity":identity,"profile":null,"parameterCount":count,"parameters":&rows[range],"notes":[],"skill":null})
+        let response = match &self.operation {
+            Operation::Describe { group, .. } => {
+                let mut notes = Vec::new();
+                if count == 0 {
+                    notes.push("The plug-in reports no parameters.".to_owned());
+                } else if group.is_none() && range.end < count {
+                    notes.push(format!(
+                        "Pass offset {} to read the next page of {count} parameters.",
+                        range.end
+                    ));
+                }
+                if self.rack.is_some() {
+                    notes.push("Use raw edits for rack chain devices.".to_owned());
+                }
+                json!({
+                    "identity":identity,"profile":null,"parameterCount":count,
+                    "parameters":&rows[range],"notes":notes,"skill":null
+                })
             }
             Operation::Read { raw: false } => state(identity, None, self.live),
             _ => state(identity, Some(rows), self.live),
