@@ -1678,19 +1678,8 @@ impl Editor {
                     return Err(DUPLICATE_OVERLAP);
                 }
             }
-            check_duplicate_destinations(clip.target.data, &spans)?;
-            if let Some(source) = clip.source {
-                for track in array(&clip.target.session.document().manifest()["tracks"]) {
-                    for other in array(&track["midiClips"]) {
-                        if other["clipSourceId"].as_u64() == Some(source)
-                            && !std::ptr::eq(other, clip.target.data)
-                        {
-                            check_duplicate_destinations(other, &spans)?;
-                        }
-                    }
-                }
-            }
-            pending.push((id, clip.ids.to_vec(), values));
+            let original_ids = overwrite::duplicate(clip.target, clip.ids, &spans, &mut commands)?;
+            pending.push((id, original_ids, values));
         }
         self.multi_clip.copy = Some(PendingCopies {
             before: clips.active.target.session.stamp(),
@@ -1859,6 +1848,7 @@ impl Editor {
                     tone
                 },
             );
+            self.placement.paint_overlap(painter, grid, shown);
             shown.paint_expression(
                 painter,
                 grid,

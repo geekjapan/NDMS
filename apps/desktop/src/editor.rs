@@ -13,6 +13,7 @@ mod fold;
 mod lanes;
 mod note_handles;
 mod note_menu;
+mod overwrite;
 mod pattern;
 mod pitch_expression;
 mod playhead;
@@ -96,6 +97,7 @@ pub(crate) struct Editor {
     target: Option<ClipId>,
     note: Option<NoteId>,
     selected_notes: BTreeSet<NoteId>,
+    placement: overwrite::Placement,
     note_index: usize,
     note_copy: Option<PendingNoteCopy>,
     duplicate_feedback: Option<&'static str>,
@@ -685,6 +687,7 @@ impl Editor {
             self.touched = None;
             self.draw_defaults = None;
             self.clip_views.clear();
+            self.placement = Default::default();
             self.note_clipboard = Default::default();
             self.target = None;
             self.clip_mode_target = None;
@@ -750,7 +753,7 @@ impl Editor {
             self.cancel_gestures();
             self.note_copy = None;
             ui.label(secondary("Select a clip in the arrangement."));
-            return (Vec::new(), None);
+            return (self.settle_note_placement(session.stamp()), None);
         };
         let midi = matches!(target.clip.content, ClipContent::Midi(_));
         let track_scope = (track_mode && midi).then_some(target.track.id);
@@ -882,6 +885,9 @@ impl Editor {
             };
             self.selected_notes.extend(selected);
             self.update_note_index(target);
+        }
+        if let Some(clips) = &clips {
+            self.prepare_placement(clips);
         }
         let mut commands = Vec::new();
         ui.push_id(id, |ui| {
@@ -1100,6 +1106,12 @@ impl Editor {
                 self.tools.select_created(*dest);
             }
         }
+        self.finish_placement(
+            session.stamp(),
+            target.id,
+            ui.input(|i| !i.focused),
+            &mut commands,
+        );
         (commands, Some(track.id))
     }
 
@@ -2132,17 +2144,13 @@ impl Editor {
                 },
             );
             if let Some(note) = clips.active.note(index) {
-                clip_set::VisibleNote {
+                let shown = clip_set::VisibleNote {
                     note,
                     offset: 0.,
                     rect,
-                }
-                .paint_expression(
-                    &body,
-                    grid,
-                    selected,
-                    expression_preview.get(&note.id),
-                );
+                };
+                self.placement.paint_overlap(&body, grid, shown);
+                shown.paint_expression(&body, grid, selected, expression_preview.get(&note.id));
             }
             if art_id != 0 && articulation.is_none() {
                 body.circle_filled(rect.left_center() + vec2(5.0, 0.0), 2.5, DANGER);
@@ -2621,21 +2629,10 @@ impl Editor {
                 *end = previous_end;
             }
         }
-        check_duplicate_destinations(target.data, &destinations)?;
-        if let Some(group) = target.data["clipSourceId"].as_u64().filter(|id| *id != 0) {
-            for track in array(&target.session.document().manifest()["tracks"]) {
-                for clip in array(&track["midiClips"]) {
-                    if clip["clipSourceId"].as_u64() == Some(group)
-                        && !std::ptr::eq(clip, target.data)
-                    {
-                        check_duplicate_destinations(clip, &destinations)?;
-                    }
-                }
-            }
-        }
+        let original_ids = overwrite::duplicate(target, ids, &destinations, &mut commands)?;
         self.note_copy = Some(PendingNoteCopy {
             before: target.session.stamp(),
-            original_ids: ids.to_vec(),
+            original_ids,
             values,
             focused,
         });
@@ -3775,41 +3772,6 @@ fn source_length(target: SelectedClip<'_>) -> f64 {
         .max(MIN_LENGTH)
 }
 
-fn check_duplicate_destinations(
-    clip: &Value,
-    destinations: &[Vec<(f64, f64)>; 128],
-) -> Result<(), &'static str> {
-    let length =
-        midi_loop(clip).map_or_else(|| number(&clip["lengthBeats"], 0.0), |region| region.end);
-    if destinations
-        .iter()
-        .filter_map(|spans| spans.last())
-        .any(|&(_, end)| end > length + 1e-9)
-    {
-        return Err(DUPLICATE_OUTSIDE);
-    }
-    for note in array(&clip["notes"]) {
-        let pitch = number(&note["pitch"], 60.0).clamp(0.0, 127.0) as usize;
-        let spans = &destinations[pitch];
-        if spans.is_empty() {
-            continue;
-        }
-        let (start, length) = MidiNoteGeometry::start_and_length(note);
-        let (Some(start), Some(length)) = (start, length) else {
-            return Err("The destination has a note with invalid timing.");
-        };
-        let end = start + length;
-        if length <= 0.0 || !end.is_finite() {
-            return Err("The destination has a note with invalid timing.");
-        }
-        let index = spans.partition_point(|&(start, _)| start < end - 1e-9);
-        if index > 0 && spans[index - 1].1 > start + 1e-9 {
-            return Err(DUPLICATE_OVERLAP);
-        }
-    }
-    Ok(())
-}
-
 #[derive(Clone, Copy)]
 struct RollGeometry<'a> {
     canvas: Rect,
@@ -4577,11 +4539,25 @@ mod tests {
             assert!(texts.contains(&message), "missing {message:?} in {texts:?}");
         };
         frame(&session, vec![press(Key::PageDown)]);
-        assert!(frame(&session, shortcut(Modifiers::COMMAND)).1.is_empty());
-        assert_feedback(
-            &frame(&session, Vec::new()).0,
-            "The duplicate would overlap a note at the same pitch.",
+        let (_, replacements) = frame(&session, shortcut(Modifiers::COMMAND));
+        session
+            .apply_manual(session.stamp(), &replacements)
+            .unwrap();
+        assert_eq!(session.note_ids(clip).unwrap().len(), 2);
+        assert_ne!(session.note_id(clip, 0), Some(note));
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["midiClips"][0]["notes"][1]["velocity"],
+            0.7
         );
+        frame(&session, Vec::new());
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        frame(&session, Vec::new());
+        frame(
+            &session,
+            vec![Event::PointerMoved(anchor), click(anchor, true)],
+        );
+        frame(&session, vec![click(anchor, false)]);
         frame(&session, vec![press(Key::PageUp)]);
         let grid_focus = ctx.memory(|memory| memory.focused()).expect("focused grid");
         ctx.memory_mut(|memory| memory.surrender_focus(grid_focus));

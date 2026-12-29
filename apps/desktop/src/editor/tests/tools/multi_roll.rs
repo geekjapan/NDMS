@@ -2261,3 +2261,67 @@ fn f0495_command_drag_copies_linked_expression_or_crosses_a_clip_seam() {
         assert_eq!(roll.session.document().manifest(), &expected);
     }
 }
+
+#[test]
+fn f0495_placed_notes_cover_only_their_owner_when_released_or_saved() {
+    for save in [false, true] {
+        let mut roll = selected_roll(false, false);
+        let (canvas, _) = grid(&mut roll);
+        let before = roll.session.document().manifest().clone();
+        let at_note = at(canvas, 5.75, 62);
+        assert!(roll.click(at_note, Modifiers::NONE).is_empty());
+        assert!(key(&mut roll, Key::C, Modifiers::COMMAND).is_empty());
+        let paste = key(&mut roll, Key::V, Modifiers::COMMAND);
+        roll.apply(&paste);
+        let placed = roll.ids(0)[2];
+        assert_eq!(roll.notes(0).len(), 3);
+        let stacked = roll.session.document().manifest().clone();
+        let edits = if save {
+            roll.editor.settle_note_placement(roll.session.stamp())
+        } else {
+            key(&mut roll, Key::Escape, Modifiers::NONE)
+        };
+        assert!(!edits.is_empty());
+        roll.apply(&edits);
+        assert_eq!(roll.ids(0)[1], placed);
+        assert_eq!(roll.notes(0).len(), 2);
+        assert_eq!(
+            roll.session.document().manifest()["tracks"],
+            before["tracks"]
+        );
+        assert!(
+            roll.editor
+                .settle_note_placement(roll.session.stamp())
+                .is_empty()
+        );
+        roll.session.undo(roll.session.stamp()).unwrap();
+        assert_eq!(roll.session.document().manifest(), &stacked);
+        roll.session.redo(roll.session.stamp()).unwrap();
+        assert_eq!(roll.ids(0)[1], placed);
+    }
+}
+
+#[test]
+fn f0495_move_then_click_truncates_linked_mpe_and_undo_restores_it() {
+    let mut roll = Roll::new();
+    let before = roll.session.document().manifest().clone();
+    let edits = roll.stroke(&[roll.at(3., 62), roll.at(1.25, 60)]);
+    assert!(!edits.is_empty());
+    roll.apply(&edits);
+    let stacked = roll.session.document().manifest().clone();
+    assert_eq!(roll.notes(0)[0]["length"], 1.);
+    let edits = roll.click(roll.at(3., 58), Modifiers::NONE);
+    assert!(!edits.is_empty());
+    roll.apply(&edits);
+    for i in [0, 1] {
+        let note = &roll.notes(i)[0];
+        close(&note["length"], 0.5);
+        assert_eq!(note["extension"]["tag"], 5 + i);
+        assert_eq!(note["mpe"]["extra"], "keep");
+        close(&note["mpe"]["pressure"][2], 0.375);
+    }
+    roll.session.undo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &stacked);
+    roll.session.undo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &before);
+}
