@@ -820,3 +820,106 @@ fn f1022_utility_field_records_intermediate_values_and_return_to_baseline() {
     assert_eq!(song.document().manifest(), &before);
     assert!(!song.can_undo());
 }
+
+#[test]
+fn f2014_tab_crosses_graph_and_knob_rows_in_both_directions() {
+    use egui::Key;
+    let ctx = editor::test_context();
+    let mut song = session(12);
+    let initial = song.document().manifest().clone();
+    let at = plot(&frame(&ctx, &song, vec![]).0).center();
+    frame(
+        &ctx,
+        &song,
+        click(at, PointerButton::Primary, Modifiers::ALT),
+    );
+    for (text, index, expected, mods) in [
+        ("", 0, 0., Modifiers::SHIFT),
+        ("-7 dB", 9, 5.0 / 24., Modifiers::NONE),
+        ("11 bits", 0, 10. / 23., Modifiers::NONE),
+        ("8 kHz", 1, 16_f64.ln() / 46.08_f64.ln(), Modifiers::NONE),
+        ("8 bits", 0, 7. / 23., Modifiers::SHIFT),
+        ("2 kHz", 1, 4_f64.ln() / 46.08_f64.ln(), Modifiers::NONE),
+    ] {
+        frame(&ctx, &song, vec![]);
+        assert!(ctx.wants_keyboard_input(), "{text}");
+        if !text.is_empty() {
+            frame(&ctx, &song, vec![Event::Text(text.into())]);
+        }
+        let edits = frame(&ctx, &song, key(Key::Tab, mods)).1;
+        if text.is_empty() {
+            assert!(edits.is_empty());
+        } else {
+            assert!(
+                matches!(&edits[..], [Command::SetDeviceParameter{index:i,value,..}] if *i==index && (*value-expected).abs()<1e-6),
+                "{text} {edits:?}"
+            );
+            song.apply(song.stamp(), &edits).unwrap();
+        }
+    }
+    frame(&ctx, &song, vec![]);
+    frame(&ctx, &song, vec![Event::Text("15 bits".into())]);
+    assert!(
+        frame(&ctx, &song, key(Key::Escape, Modifiers::NONE))
+            .1
+            .is_empty()
+    );
+    assert!(frame(&ctx, &song, vec![]).1.is_empty());
+    for _ in 0..5 {
+        song.undo(song.stamp()).unwrap();
+    }
+    assert_eq!(song.document().manifest(), &initial);
+}
+
+#[test]
+fn f2014_auto_filter_types_all_graphs_with_units_and_skips_closed_tabs() {
+    use egui::Key;
+    let ctx = editor::test_context();
+    let mut song = session(7);
+    let initial = song.document().manifest().clone();
+    let draw = |song: &ProjectSession, events| frame(&ctx, song, events);
+    for (label, entries) in [
+        (
+            "Filter",
+            &[("1.2 kHz", 0, 40f64.log(600.)), ("49%", 1, 0.49)][..],
+        ),
+        ("Envelope", &[("-37%", 5, 0.315)][..]),
+        ("LFO", &[("65%", 9, 0.65), ("270°", 24, 0.75)][..]),
+    ] {
+        let at = editor::text_position(&draw(&song, vec![]).0.shapes, label);
+        draw(&song, click(at, PointerButton::Primary, Modifiers::NONE));
+        let center = plot(&draw(&song, vec![]).0).center();
+        assert!(
+            draw(&song, click(center, PointerButton::Primary, Modifiers::ALT))
+                .1
+                .is_empty()
+        );
+        for (i, &(text, index, expected)) in entries.iter().enumerate() {
+            draw(&song, vec![]);
+            assert!(ctx.wants_keyboard_input(), "{text}");
+            draw(&song, vec![Event::Text(text.into())]);
+            let end = if i + 1 == entries.len() {
+                Key::Enter
+            } else {
+                Key::Tab
+            };
+            let edits = draw(&song, key(end, Modifiers::NONE)).1;
+            assert!(
+                matches!(&edits[..], [Command::SetDeviceParameter{index:i,value,..}] if *i==index && (*value-expected).abs()<1e-6),
+                "{text} {edits:?}"
+            );
+            song.apply(song.stamp(), &edits).unwrap();
+        }
+    }
+    for _ in 0..5 {
+        song.undo(song.stamp()).unwrap();
+    }
+    assert_eq!(song.document().manifest(), &initial);
+    for _ in 0..5 {
+        song.redo(song.stamp()).unwrap();
+    }
+    assert_eq!(
+        reopen(&song).document().manifest()["tracks"],
+        song.document().manifest()["tracks"]
+    );
+}

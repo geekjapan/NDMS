@@ -2,8 +2,9 @@
 // Graph value entry follows Nota at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use super::focus;
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect, Response, Ui};
-use ndms_session::Stamp;
+use ndms_session::{DeviceId, Stamp};
 
 pub(in crate::devices_editor) struct Field {
     pub label: &'static str,
@@ -59,12 +60,15 @@ fn anchor(center: Pos2, visible: Rect) -> Option<Rect> {
 pub(in crate::devices_editor) fn show(
     ui: &mut Ui,
     response: &Response,
-    stamp: Stamp,
+    owner: (DeviceId, Stamp),
     rect: Rect,
     fields: &[Field],
     hit: Option<usize>,
     mut apply: impl FnMut(usize, Edit<'_>) -> bool,
 ) -> Option<Stamp> {
+    let (device, stamp) = owner;
+    let scope = focus::Scope::new(ui, device, stamp);
+    scope.register(ui, response.id, rect, fields.len());
     let mut open = if option_clicked(ui, response) {
         hit
     } else {
@@ -107,8 +111,17 @@ pub(in crate::devices_editor) fn show(
             previous
         })
         .filter(|(owner, shown, _)| *owner == stamp && frame.saturating_sub(*shown) <= 1)
-        .map(|(_, _, entry)| entry);
-    let (mut next, mut changed) = (open, false);
+        .map(|(_, _, entry)| entry)
+        .or_else(|| {
+            scope.focus(ui, response.id).map(|handle| {
+                response.scroll_to_me(None);
+                Entry {
+                    handle,
+                    draft: None,
+                }
+            })
+        });
+    let mut changed = false;
     if let Some(Entry { handle, draft }) = active
         && let Some(description) = fields.get(handle)
         && let Some(bounds) = anchor(description.center, rect.intersect(ui.clip_rect()))
@@ -142,13 +155,7 @@ pub(in crate::devices_editor) fn show(
         });
         let (enter, step, outside) = ui.input_mut(|input| {
             let enter = input.consume_key(Modifiers::NONE, Key::Enter);
-            let step = if input.consume_key(Modifiers::SHIFT, Key::Tab) {
-                Some(-1)
-            } else if input.consume_key(Modifiers::NONE, Key::Tab) {
-                Some(1)
-            } else {
-                None
-            };
+            let step = focus::direction(input);
             let outside = input.pointer.any_pressed()
                 && input
                     .pointer
@@ -159,7 +166,7 @@ pub(in crate::devices_editor) fn show(
         if enter || step.is_some() || outside || open.is_some() {
             changed = draft != *initial && apply(handle, Edit::Type(&draft));
             if let Some(step) = step {
-                next = Some((handle as isize + step).rem_euclid(fields.len() as isize) as usize);
+                scope.step(ui, response.id, handle, step, changed);
             }
         } else if text.has_focus() {
             ui.data_mut(|data| {
@@ -177,13 +184,16 @@ pub(in crate::devices_editor) fn show(
             });
             return None;
         }
+    } else {
+        // Reserve the overlay's child UI id so later DragValues keep theirs.
+        ui.skip_ahead_auto_ids(1);
     }
     ui.memory_mut(|memory| memory.surrender_focus(field));
     let owner = Stamp {
         revision: stamp.revision.saturating_add(u64::from(changed)),
         ..stamp
     };
-    if let Some(handle) = next {
+    if let Some(handle) = open {
         ui.data_mut(|data| {
             data.insert_temp(
                 key,
@@ -206,7 +216,7 @@ pub(in crate::devices_editor) fn show(
 pub(in crate::devices_editor) fn instrument_pad(
     ui: &mut Ui,
     response: &Response,
-    stamp: Stamp,
+    owner: (DeviceId, Stamp),
     definitions: &[ndms_instruments::Parameter],
     axes: [(&'static str, (usize, f64), super::units::Quantity); 2],
     mut set: impl FnMut(usize, f64),
@@ -230,7 +240,7 @@ pub(in crate::devices_editor) fn instrument_pad(
     show(
         ui,
         response,
-        stamp,
+        owner,
         response.rect,
         &fields,
         Some(0),

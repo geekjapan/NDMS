@@ -21,6 +21,12 @@ impl Quantity {
     pub(in crate::devices_editor) fn effect(kind: i32, index: usize, rate: f64) -> Option<Self> {
         use Quantity::*;
         Some(match (kind, index) {
+            (7, 0) => Log(30., 18_000., "Hz", 0),
+            (7, 1 | 4 | 9 | 12..=14) => Linear(0., 100., "%", 0),
+            (7, 5) => Linear(-100., 100., "%", 0),
+            (7, 6) => Log(0.1, 500., "ms", 1),
+            (7, 7) => Log(1., 2000., "ms", 1),
+            (7, 24) => Linear(0., 360., "°", 0),
             (10, 2 | 5 | 10 | 15) | (12, 3..=5 | 7) | (30, 23 | 32) => Linear(0., 100., "%", 0),
             (10, 3) => Log(2., 300., "ms", 1),
             (10, 4) => Linear(-12., 12., "st", 0),

@@ -7,8 +7,8 @@ use eframe::egui::{self, Pos2, Sense, Shape, Stroke, Ui};
 use super::{Panel, Plot, compact::Controls, kind};
 use crate::devices_editor::parameters::{
     cv_control,
+    focus::Scope,
     graph_entry::{self, Edit, Field},
-    numbers::Numbers,
     units::Quantity,
 };
 use crate::theme::{AMBER, GRID, INK, MUTED, SOLO};
@@ -35,7 +35,7 @@ impl Panel<'_> {
         let changed = graph_entry::show(
             ui,
             &plot.response,
-            stamp,
+            (self.card.id, stamp),
             plot.rect,
             &descriptions,
             hit,
@@ -89,12 +89,7 @@ impl Dial {
 impl Panel<'_> {
     pub(super) fn dials(&mut self, ui: &mut Ui, dials: &[Dial]) {
         let controls = Controls::new(self);
-        let order = dials
-            .iter()
-            .filter(|d| d.enabled)
-            .map(|d| d.index)
-            .collect();
-        let numbers = Numbers::new(ui, Some(self.stamp), order);
+        let numbers = Scope::new(ui, self.card.id, self.stamp);
         let columns = ((ui.available_width() + ui.spacing().item_spacing.x) / 98.)
             .floor()
             .clamp(1., dials.len() as f32) as usize;
@@ -112,7 +107,7 @@ impl Panel<'_> {
         }
     }
 
-    fn dial(&mut self, ui: &mut Ui, controls: &Controls, numbers: &Numbers, dial: &Dial) {
+    fn dial(&mut self, ui: &mut Ui, controls: &Controls, numbers: &Scope, dial: &Dial) {
         let index = dial.index;
         let unit = self.quantity(index);
         let label = self.info[index].name;

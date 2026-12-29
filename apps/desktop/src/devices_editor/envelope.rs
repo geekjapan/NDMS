@@ -489,20 +489,27 @@ pub(super) fn show(
         let mut panel = |ui: &mut Ui, envelope: Envelope| {
             ui.push_id((selection, envelope.spec.title), |ui| {
                 let ctx = ui.ctx().clone();
-                draw(ui, envelope, span, stamp, scope, |slot, value, released| {
-                    let index = envelope.indices[slot];
-                    let edit = Command::SetDeviceParameter {
-                        device: card.id,
-                        index,
-                        value,
-                    };
-                    if ndms_instruments::named_automation_parameter(kind, index).is_some() {
-                        crate::record::parameters::touch(&ctx, stamp, edit.clone(), released);
-                    }
-                    if released && envelope.values[slot] != value {
-                        commands.push(edit);
-                    }
-                });
+                draw(
+                    ui,
+                    envelope,
+                    span,
+                    (card.id, stamp),
+                    scope,
+                    |slot, value, released| {
+                        let index = envelope.indices[slot];
+                        let edit = Command::SetDeviceParameter {
+                            device: card.id,
+                            index,
+                            value,
+                        };
+                        if ndms_instruments::named_automation_parameter(kind, index).is_some() {
+                            crate::record::parameters::touch(&ctx, stamp, edit.clone(), released);
+                        }
+                        if released && envelope.values[slot] != value {
+                            commands.push(edit);
+                        }
+                    },
+                );
             });
         };
         if kind == 6 && envelopes.len() == 2 && ui.available_width() >= 340.0 {
@@ -527,7 +534,7 @@ fn draw(
     ui: &mut Ui,
     envelope: Envelope,
     span: f64,
-    stamp: Stamp,
+    (device, stamp): (ndms_session::DeviceId, Stamp),
     scope: &[f32],
     mut edit: impl FnMut(usize, f64, bool),
 ) {
@@ -624,7 +631,7 @@ fn draw(
     graph_entry::show(
         ui,
         &response,
-        stamp,
+        (device, stamp),
         rect,
         &fields[..count],
         hit,

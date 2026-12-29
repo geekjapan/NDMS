@@ -557,7 +557,7 @@ fn correction(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32], bypassed: bool)
             let changed = graph_entry::show(
                 ui,
                 &plot.response,
-                stamp,
+                (panel.card.id, stamp),
                 bounds,
                 &[field],
                 Some(0),

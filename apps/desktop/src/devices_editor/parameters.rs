@@ -13,10 +13,11 @@ use serde_json::Value;
 use super::{Card, Chain, array, builtin_kind, midi_kind};
 use crate::{mixer, theme};
 
+pub(super) mod focus;
 pub(super) mod graph_entry;
 pub(super) mod numbers;
 pub(super) mod units;
-use numbers::Numbers;
+use focus::Scope;
 use units::Quantity;
 
 type CvControl = (usize, egui::Rect);
@@ -128,7 +129,7 @@ impl Parameter {
         &self,
         ui: &mut Ui,
         automation: Option<(Card<'_>, Chain<'_>, &[usize])>,
-        numbers: &Numbers,
+        numbers: &Scope,
         changed: impl FnOnce(usize, f64),
     ) {
         let label = if self.unit.is_empty() {
@@ -259,18 +260,12 @@ pub(super) fn parameter_groups(
     automation: Option<(Card<'_>, Chain<'_>, &[usize])>,
     mut changed: impl FnMut(usize, f64),
 ) {
+    let numbers = automation.map_or_else(
+        || Scope::local(ui),
+        |(card, chain, _)| Scope::new(ui, card.id, chain.session.stamp()),
+    );
     for (group, items) in params.chunks(12).enumerate() {
         let mut draw = |ui: &mut Ui| {
-            let order = items
-                .iter()
-                .filter(|p| matches!(p.control, Control::Physical(..)))
-                .map(|p| p.index)
-                .collect();
-            let numbers = Numbers::new(
-                ui,
-                automation.map(|(_, chain, _)| chain.session.stamp()),
-                order,
-            );
             for param in items {
                 param.show(ui, automation, &numbers, &mut changed);
             }

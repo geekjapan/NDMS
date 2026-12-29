@@ -201,7 +201,7 @@ pub(super) fn show(
             graph_entry::instrument_pad(
                 ui,
                 &response,
-                stamp,
+                (card.id, stamp),
                 registration.parameters,
                 [
                     (

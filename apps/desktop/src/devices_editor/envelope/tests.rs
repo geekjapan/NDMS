@@ -130,10 +130,10 @@ fn f2014_envelope_accepts_sustain_db_and_skips_locked_release() {
         let (id, text, expected) = if kind == 0 {
             ("sustain", "−6 dB", 10f64.powf(-6. / 20.))
         } else {
-            // Tab from sustain must skip the release shared with decay.
+            // The next envelope follows sustain when release shares decay.
             assert!(render(key(Key::Tab, Modifiers::NONE)).1.is_empty());
             render(vec![]);
-            ("fattack", "100 ms", 0.5)
+            ("aattack", "100 ms", 0.5)
         };
         render(vec![Event::Text(text.into())]);
         let edits = render(key(Key::Enter, Modifiers::NONE)).1;

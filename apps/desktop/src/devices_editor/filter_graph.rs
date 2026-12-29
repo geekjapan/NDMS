@@ -183,7 +183,7 @@ fn show_inner(
                 let changed = graph_entry::instrument_pad(
                     ui,
                     &response,
-                    stamp,
+                    (card.id, stamp),
                     registration.parameters,
                     [
                         ("Cutoff", filter.cutoff, cutoff),
