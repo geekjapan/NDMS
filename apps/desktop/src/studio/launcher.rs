@@ -13,7 +13,7 @@ use crate::mixer::group_link::{self, GroupLinks};
 use crate::settings::{Language, SessionGridOrientation, Shortcut, shown_key};
 use crate::song::{array, track_palette_index};
 use crate::theme::menu::{self, Glyph};
-use crate::theme::{self, AMBER, AMBER_WELL, CONTROL, GREEN, MUTED, PANEL, WARNING, WELL};
+use crate::theme::{self, MUTED, PANEL, WELL};
 use crate::workspace_ui::dock::TrackHeadersSide;
 
 use super::{
@@ -666,9 +666,9 @@ impl SessionGrid {
                 }
             }
             if let Err(error) = &runtime.launch {
-                ui.label(theme::secondary(language.text(error)).color(WARNING));
+                ui.label(theme::secondary(language.text(error)).color(theme::role("Warning")));
             } else if let Some(error) = launch.and_then(|launch| launch.scene_error.as_deref()) {
-                ui.label(theme::secondary(error).color(WARNING));
+                ui.label(theme::secondary(error).color(theme::role("Warning")));
             }
         });
 
@@ -1027,11 +1027,12 @@ impl SessionGrid {
             );
             queued |= cell == LaunchState::Queued;
             active |= cell == LaunchState::Active;
+            // SessionView.Grid.cs:620, 838
             colors.push(match cell {
-                LaunchState::Queued => AMBER,
-                LaunchState::Active => GREEN,
-                LaunchState::Ready if has_clip => MUTED,
-                LaunchState::Ready => theme::LINE,
+                LaunchState::Queued => theme::role("Warning"),
+                LaunchState::Active => theme::role("Success"),
+                LaunchState::Ready if has_clip => theme::track_color(member.effective_color),
+                LaunchState::Ready => theme::role("BorderDefault"),
             });
         }
         let (state, suffix) = if queued {
@@ -1769,8 +1770,12 @@ impl GridControls<'_> {
             egui::DragAndDrop::clear_payload(ui.ctx());
         } else {
             ui.ctx().set_cursor_icon(cursor);
-            ui.painter()
-                .rect_stroke(rect, 4., Stroke::new(2., AMBER), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(
+                rect,
+                4.,
+                Stroke::new(2., theme::role("Accent")),
+                egui::StrokeKind::Inside,
+            );
             egui::Tooltip::always_open(
                 ui.ctx().clone(),
                 ui.layer_id(),
@@ -1798,7 +1803,7 @@ impl GridControls<'_> {
             ui.painter().rect_stroke(
                 rect.expand(1.0),
                 4.0,
-                Stroke::new(1.0, AMBER),
+                Stroke::new(1.0, theme::role("TextPrimary")), // SessionView.Grid.cs:168
                 egui::StrokeKind::Outside,
             );
         }
@@ -1864,6 +1869,7 @@ impl GridControls<'_> {
             self.track_menu.language.text("Master"),
             "Out 1/2",
         );
+        mark(ui, &header, theme::role("Master")); // SessionView.Grid.cs:251
         if !self.runtime.session_recording
             && crate::devices_editor::TrackDrop::drop_on(
                 ui,
@@ -2268,7 +2274,7 @@ fn show_slot(
         None => {
             return ui.add_sized(
                 [width, ROW_HEIGHT],
-                Label::new(theme::secondary("Empty").color(MUTED)),
+                Label::new(theme::secondary("Empty").color(theme::role("TextMuted"))),
             );
         }
     };
@@ -2600,6 +2606,10 @@ fn queue_time(launch: &StudioLaunch) -> Option<f64> {
 }
 
 fn mark_color(ui: &Ui, response: &Response, index: usize) {
+    mark(ui, response, theme::track_color(index));
+}
+
+fn mark(ui: &Ui, response: &Response, ink: egui::Color32) {
     let rect = response.rect;
     if rect.width() >= 12.0 {
         ui.painter().rect_filled(
@@ -2608,7 +2618,7 @@ fn mark_color(ui: &Ui, response: &Response, index: usize) {
                 egui::vec2(rect.width() - 8.0, 2.0),
             ),
             1.0,
-            theme::track_color(index),
+            ink,
         );
     }
 }
@@ -2637,13 +2647,17 @@ fn launch_button(
         tooltip
     };
     let (mut fill, mut stroke) = match state {
-        LaunchState::Ready => (CONTROL, theme::LINE),
-        LaunchState::Queued => (AMBER_WELL, AMBER),
-        LaunchState::Active => (theme::mix(WELL, GREEN, 0.12), GREEN),
+        // SessionView.Grid.cs:619-620, 987
+        LaunchState::Ready => (theme::role("SurfaceRaised"), theme::role("BorderDefault")),
+        LaunchState::Queued => (theme::role("AccentSoft"), theme::role("Warning")),
+        LaunchState::Active => {
+            let success = theme::role("Success");
+            (theme::mix(theme::role("BgSunken"), success, 0.12), success)
+        }
     };
     if learning {
-        fill = AMBER_WELL;
-        stroke = AMBER;
+        fill = theme::role("AccentSoft");
+        stroke = theme::role("Accent");
     }
     // A delayed click must still target the same project revision and action.
     let response = ui
