@@ -323,3 +323,112 @@ fn matching_geometry_does_not_hide_changed_source_pcm() {
     assert!(original.matches(&changed));
     assert!(!original.same_source_pcm(&changed));
 }
+
+fn synthetic_vowel(rate: u32) -> Arc<Audio> {
+    let cycle: Vec<_> = (0..rate / 25)
+        .map(|i| {
+            let phase = std::f64::consts::TAU * 125. * i as f64 / rate as f64;
+            let v = (1..=24)
+                .map(|h| {
+                    let h = h as f64;
+                    let weight =
+                        0.08 + 1.0 / (1.0 + (h - 6.).powi(2)) + 0.65 / (1.0 + (h - 16.).powi(2));
+                    weight * (phase * h).sin()
+                })
+                .sum::<f64>();
+            [(v * 4000.).round() as f32 / 32768.; 2]
+        })
+        .collect();
+    Arc::new(Audio {
+        sample_rate: rate,
+        frames: cycle.repeat(50),
+    })
+}
+
+fn partial_levels(pcm: &[[f32; 2]], rate: u32, pitch: i32) -> [f64; 4] {
+    let fundamental = 125. * (pitch as f64 / 12.).exp2();
+    let middle = &pcm[rate as usize / 4..5 * rate as usize / 4];
+    [3, 6, 8, 16].map(|n| {
+        let step = std::f64::consts::TAU * fundamental * n as f64 / rate as f64;
+        let mut a = 0.;
+        let mut b = 0.;
+        for (i, sample) in middle.iter().enumerate() {
+            let (sin, cos) = (i as f64 * step).sin_cos();
+            a += f64::from(sample[0]) * cos;
+            b += f64::from(sample[0]) * sin;
+        }
+        2. * a.hypot(b) / middle.len() as f64
+    })
+}
+
+#[test]
+fn complex_pro_matches_nota_formants_across_sample_rates() {
+    let tempo = TempoMap::constant(120.0).unwrap();
+    let clock = ClipTempo::prepare(&tempo).unwrap();
+    // WarpStream.cpp ea4778c2, mono with resonances at 750 and 2000 Hz.
+    // Magnitudes at harmonics 3, 6, 8 and 16 of the transposed fundamental.
+    let cases = [
+        (
+            44_100,
+            96_000,
+            12,
+            3,
+            [0.107459, 0.017237, 0.030325, 0.000007],
+        ),
+        (
+            48_000,
+            96_000,
+            12,
+            3,
+            [0.129999, 0.017379, 0.088534, 0.000001],
+        ),
+        (
+            96_000,
+            44_100,
+            -12,
+            3,
+            [0.007639, 0.002615, 0.004644, 0.007086],
+        ),
+        (
+            48_000,
+            44_100,
+            12,
+            3,
+            [0.025900, 0.001114, 0.083031, 0.000013],
+        ),
+        (
+            44_100,
+            48_000,
+            -12,
+            3,
+            [0.000029, 0.011092, 0.000421, 0.032914],
+        ),
+        // Above 2x, phase draws depend on the C++ standard library. Reference seed 0.
+        #[cfg(all(target_env = "gnu", target_arch = "x86_64", target_os = "linux"))]
+        (
+            44_100,
+            96_000,
+            12,
+            5,
+            [0.102784, 0.016858, 0.075529, 0.000007],
+        ),
+    ];
+    for (src, dst, pitch, beats, reference) in cases {
+        let shape = json!({
+            "warpEnabled":1, "warpBeats":beats, "warpMode":4, "pitchSemitones":pitch,
+            "warpMarkers":[{"src":0,"beat":0},{"src":src*2,"beat":beats}]
+        });
+        let clip =
+            Clip::prepare_with_source(&shape, synthetic_vowel(src), 1, dst, &clock, true).unwrap();
+        assert_eq!(clip.end_frame(), u64::from(dst * beats / 2));
+        let mut pcm = vec![[0.; 2]; clip.end_frame() as usize];
+        clip.mix(&mut pcm, 0..clip.end_frame());
+        let levels = partial_levels(&pcm, dst, pitch);
+        for (actual, expected) in levels.into_iter().zip(reference) {
+            assert!(
+                (actual - expected).abs() < 0.0002,
+                "{src} Hz to {dst} Hz, {beats} beats: {levels:?}"
+            );
+        }
+    }
+}

@@ -115,6 +115,21 @@ impl Work {
         let lookahead = (stretch.input_latency()
             + (ratio * stretch.output_latency() as f64).ceil() as usize)
             .clamp(1, INPUT_LIMIT);
+        // WarpStream.cpp primes Signalsmith's phase randomisation before the first seek.
+        let silence = Input {
+            frames: &[],
+            start: 0,
+            reversed: false,
+        };
+        if let Some(block) = samples.get_mut(..BLOCK) {
+            stretch.process(&silence, BLOCK, block)?;
+        } else {
+            stretch.process(&silence, BLOCK, &mut vec![[0.; 2]; BLOCK])?;
+        }
+        stretch.seek(
+            &silence,
+            (stretch.input_latency() + stretch.output_latency() + 1).min(INPUT_LIMIT),
+        )?;
         let mut input_scratch = Vec::new();
         let reversed = plan.reverse_source();
         let start_frame = start.round() as i64;
