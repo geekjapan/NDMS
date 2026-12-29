@@ -49,7 +49,7 @@ struct Take {
 #[derive(Clone, Copy)]
 enum Source<'a> {
     Live(f32),
-    Saved(&'a str),
+    Saved(&'a saved::State),
 }
 
 struct View<'a> {
@@ -60,7 +60,17 @@ struct View<'a> {
 }
 
 pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
-    transport::show(ui, panel, true);
+    let state = saved::State::of_card(panel);
+    small_card(ui, panel, controls, state.as_ref());
+}
+
+fn small_card(
+    ui: &mut Ui,
+    panel: &mut Panel<'_>,
+    controls: &Controls,
+    state: Option<&saved::State>,
+) {
+    transport::show(ui, panel, state, true);
     ui.horizontal_wrapped(|ui| {
         controls.number(ui, panel, 0, ("Feedback %", "%"), Scale::Native, 0);
         controls.number(ui, panel, 1, ("Input dB", "db"), Scale::Native, 1);
@@ -69,8 +79,32 @@ pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
 }
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let state = saved::State::of_card(panel);
+    large_card(ui, panel, state.as_ref());
+}
+
+/// Strata in a rack chain, whose saved loop lives in the rack's own state.
+pub(super) fn rack(
+    ui: &mut Ui,
+    panel: &mut Panel<'_>,
+    state: Option<&std::sync::Arc<[u8]>>,
+    compact: bool,
+) {
+    let state = state.cloned().map(saved::State::Rack);
+    if compact {
+        ui.push_id("compact", |ui| {
+            ui.set_max_width(ui.available_width().min(260.0));
+            let controls = Controls::new(panel);
+            small_card(ui, panel, &controls, state.as_ref());
+        });
+    } else {
+        large_card(ui, panel, state.as_ref());
+    }
+}
+
+fn large_card(ui: &mut Ui, panel: &mut Panel<'_>, state: Option<&saved::State>) {
     let status = ui.id().with(("strata-export-failure", panel.card.id));
-    ui.push_id(panel.card.id, |ui| layers(ui, panel, status));
+    ui.push_id(panel.card.id, |ui| layers(ui, panel, state, status));
     if let Some((stamp, message)) = ui.data(|d| d.get_temp::<(Stamp, &'static str)>(status))
         && stamp == panel.stamp
     {
@@ -131,14 +165,14 @@ fn controls(
     });
 }
 
-fn layers(ui: &mut Ui, panel: &mut Panel<'_>, status: egui::Id) {
+fn layers(ui: &mut Ui, panel: &mut Panel<'_>, state: Option<&saved::State>, status: egui::Id) {
     if panel.observer.is_none() {
-        transport::show(ui, panel, false);
-        let Some(reference) = panel.card.value["state"].as_str() else {
+        transport::show(ui, panel, state, false);
+        let Some(state) = state else {
             ui.weak("No recorded layers");
             return;
         };
-        match saved::preview(ui, panel, reference) {
+        match saved::preview(ui, panel, state) {
             saved::Preview::Ready(loop_) => {
                 if loop_.layers.is_empty() {
                     ui.weak("No recorded layers");
@@ -148,7 +182,7 @@ fn layers(ui: &mut Ui, panel: &mut Panel<'_>, status: egui::Id) {
                     panel.device_action(5, 0, 0.0);
                 }
                 if loop_.layers.len() > 1 || !loop_.layers[0].recording {
-                    export_loop(ui, panel, Source::Saved(reference), status);
+                    export_loop(ui, panel, Source::Saved(state), status);
                 }
                 for (index, layer) in loop_.layers.iter().enumerate() {
                     draw_layer(
@@ -157,7 +191,7 @@ fn layers(ui: &mut Ui, panel: &mut Panel<'_>, status: egui::Id) {
                         index,
                         *layer,
                         View {
-                            source: Source::Saved(reference),
+                            source: Source::Saved(state),
                             phase: None,
                             progress: None,
                             shade: layer_shade(index, loop_.layers.len()),
@@ -181,7 +215,7 @@ fn layers(ui: &mut Ui, panel: &mut Panel<'_>, status: egui::Id) {
         return;
     };
     let count = (scope[3] as usize).min(LAYERS);
-    transport::show(ui, panel, false);
+    transport::show(ui, panel, state, false);
     if count == 0 {
         ui.weak("No recorded layers");
         return;
@@ -363,7 +397,7 @@ fn draw_layer(
                             frames,
                         })
                     }),
-                    Source::Saved(reference) => saved::export(panel, reference, index, &layer),
+                    Source::Saved(state) => saved::export(panel, state, index, &layer),
                 };
                 export = Some(audio);
                 ui.close();

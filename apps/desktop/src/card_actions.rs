@@ -47,7 +47,8 @@ enum Completed {
 }
 
 impl EffectTarget {
-    fn resolve(&self, session: &ProjectSession) -> Option<(usize, u32)> {
+    /// The project track, or none for the Master, and the built-in device kind.
+    fn resolve(&self, session: &ProjectSession) -> Option<(Option<usize>, u32)> {
         let stage = if matches!(self.request, EffectRequest::LoadGrain(_)) {
             DeviceKind::Instrument
         } else {
@@ -58,9 +59,14 @@ impl EffectTarget {
         {
             return None;
         }
-        let index = session.track_index(self.track)?;
-        let track = &session.document().manifest()["tracks"][index];
-        let node = devices_editor::stage_values(track, stage).get(self.slot)?;
+        let manifest = session.document().manifest();
+        let (index, owner) = if self.track == ndms_session::TrackId::MASTER {
+            (None, &manifest["master"])
+        } else {
+            let index = session.track_index(self.track)?;
+            (Some(index), &manifest["tracks"][index])
+        };
+        let node = devices_editor::stage_values(owner, stage).get(self.slot)?;
         if node["pluginId"].as_str().is_some_and(|id| !id.is_empty()) {
             return None;
         }
@@ -477,18 +483,27 @@ impl Desktop {
             });
             return Ok(());
         }
+        if let EffectRequest::RackStrata(child, _) = &target.request {
+            let place = strata::Place::in_rack(session, &target, *child)
+                .ok_or("The rack changed. Select it again.")?;
+            return self.strata_request(ctx, place, target.request);
+        }
         let (track, kind) = target
             .resolve(session)
             .ok_or("The device changed. Select it again.")?;
         if let EffectRequest::DeviceAction(action) = &target.request {
             if kind == 15 {
-                return self.strata_action(ctx, &target, track, *action);
+                let place = strata::Place::on_channel(session, &target)
+                    .ok_or("The device changed. Select it again.")?;
+                return self.strata_action(ctx, place, *action);
             }
             self.playback
-                .submit_card_action(session, Some(track), target.slot, kind, *action)
+                .submit_card_action(session, track, target.slot, kind, *action)
                 .map_err(str::to_owned)?;
             // Queue the meter reset against the current graph before editing Gain changes its stamp.
-            if (kind, action.id) == (4, 1) {
+            if (kind, action.id) == (4, 1)
+                && let Some(track) = track
+            {
                 let row = &session.document().manifest()["tracks"][track]["devices"][target.slot];
                 if row["params"][0].as_f64().unwrap_or_default() == 0.0 {
                     return Ok(());
@@ -548,12 +563,7 @@ impl Desktop {
                 target.slot,
                 path,
             ),
-            (15, EffectRequest::ExportWave(name, audio)) => {
-                self.export_card_wave(ctx, name, 2, move || Some(audio))
-            }
-            (15, EffectRequest::ExportWavePrepared(name, prepare)) => {
-                self.export_card_wave(ctx, name, 2, prepare)
-            }
+            (15, request) => self.export_strata(ctx, request),
             (22, EffectRequest::ExportMono(name, sample_rate, samples)) => {
                 self.export_card_wave(ctx, name, 1, move || {
                     Some(Audio {
@@ -602,7 +612,10 @@ impl Desktop {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err("Device file processing stopped.".into()),
         };
-        let rack_sample = self.card_job.take().and_then(|job| job.rack_sample);
+        let (rack_sample, storing_loop) = self
+            .card_job
+            .take()
+            .map_or((None, false), |job| (job.rack_sample, job.storing_loop));
         match result {
             Ok(Completed::Wave(path)) => self.status(format!("Exported {}", path.display())),
             Ok(Completed::Edit {
@@ -649,14 +662,15 @@ impl Desktop {
                     (false, Some(_)) => crate::GraphChange::PreserveRender,
                     (false, None) => crate::GraphChange::Replace,
                 };
-                let previous = rack_sample.map(|_| workspace.session.document_identity());
+                let previous = (rack_sample.is_some() || storing_loop)
+                    .then(|| workspace.session.document_identity());
                 let routing = (change == crate::GraphChange::Replace && self.playback.has_graph())
                     .then(|| crate::RoutingEdit::before(&workspace.session));
                 match workspace.session.commit_preview(*edit) {
                     Ok(after) => {
                         if let Some(previous) = previous {
                             self.device_editor
-                                .finish_rack_sample_assignment(&workspace.session, &previous);
+                                .finish_rack_child_edit(&workspace.session, &previous);
                         }
                         if after != expected {
                             let change = if routing.is_some_and(|before| {

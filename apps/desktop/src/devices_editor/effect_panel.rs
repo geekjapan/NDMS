@@ -69,6 +69,17 @@ pub(crate) enum Request {
         Option<std::path::PathBuf>,
     ),
     LoadGrain(std::path::PathBuf),
+    /// A request from Strata in a chain of the target rack.
+    RackStrata(RackStrata, Box<Request>),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RackStrata {
+    /// The Instrument Rack chain that holds a nested Drum Rack.
+    pub(crate) outer_chain: Option<usize>,
+    pub(crate) chain: usize,
+    pub(crate) slot: usize,
+    pub(crate) bypassed: bool,
 }
 
 pub(super) fn has_panel(kind: i32) -> bool {
@@ -112,6 +123,8 @@ pub(super) enum View<'a> {
         ndms_session::PreparedSampleTarget,
         Option<&'a ndms_effects::ChamberIrPreview>,
     ),
+    /// The loop stored in the rack, which has no project file of its own.
+    RackStrata(Option<&'a std::sync::Arc<[u8]>>),
     Compact(bool),
     Xl(f32),
 }
@@ -167,7 +180,7 @@ pub(super) fn show(
     let modular_small = match view {
         Some(View::Compact(small)) => Some(small),
         Some(View::Xl(_)) => Some(false),
-        Some(View::RackChamber(..)) | None => None,
+        Some(View::RackChamber(..) | View::RackStrata(_)) | None => None,
     };
     let compact = is_compact(card, modular_small);
     ui.push_id(("effect-panel", kind, stamp.generation, card.id), |ui| {
@@ -177,6 +190,8 @@ pub(super) fn show(
                     equalizer::show_as(ui, &mut panel, view.as_ref());
                 } else if let (20, Some(View::RackChamber(destination, ir))) = (kind, &view) {
                     chamber::rack(ui, &mut panel, destination.clone(), *ir, compact);
+                } else if let (15, Some(View::RackStrata(state))) = (kind, &view) {
+                    strata::rack(ui, &mut panel, *state, compact);
                 } else if kind == 19 {
                     shutter::show(ui, &mut panel, modular_small);
                 } else if let (7, Some(View::Xl(height))) = (kind, view.as_ref()) {

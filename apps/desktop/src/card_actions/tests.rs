@@ -344,6 +344,8 @@ fn local_strata_actions_validate_layers_and_do_not_expand_the_mcp_commands() {
 ))]
 mod capture {
     use super::*;
+    mod places;
+
     fn wait(app: &mut Desktop, ctx: &Context, condition: impl Fn(&Desktop) -> bool) {
         let start = Instant::now();
         loop {

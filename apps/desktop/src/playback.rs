@@ -408,6 +408,14 @@ pub(crate) struct DeviceMeters {
     midi_effects: Arc<HashMap<(usize, usize), ndms_engine::MidiEffectObserver>>,
 }
 
+pub(crate) fn node(session: &ProjectSession, track: TrackId) -> Option<ndms_engine::NodeId> {
+    if track == TrackId::MASTER {
+        Some(ndms_engine::NodeId::Master)
+    } else {
+        session.track_index(track).map(ndms_engine::NodeId::Track)
+    }
+}
+
 impl DeviceMeters {
     pub(crate) fn same_processors(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.effects, &other.effects)
@@ -453,11 +461,7 @@ impl DeviceMeters {
             return None;
         }
         let id = ndms_engine::EffectId {
-            node: if track == TrackId::MASTER {
-                ndms_engine::NodeId::Master
-            } else {
-                ndms_engine::NodeId::Track(session.track_index(track)?)
-            },
+            node: node(session, track)?,
             slot: Some(slot),
         };
         Some((self.rate, self.effects.get(&id)?))
@@ -559,7 +563,7 @@ impl DeviceMeters {
         u32::try_from(self.rack(session, track, address)?.voice_count(chain)?).ok()
     }
 
-    pub(crate) fn rack_utility(
+    pub(crate) fn rack_effect(
         &self,
         session: &ProjectSession,
         track: TrackId,
@@ -588,7 +592,7 @@ impl DeviceMeters {
         if self.graph != stamp(session) {
             return None;
         }
-        let node = ndms_engine::NodeId::Track(session.track_index(track)?);
+        let node = node(session, track)?;
         self.racks
             .iter()
             .find(|rack| rack.node == node && rack.address == address)

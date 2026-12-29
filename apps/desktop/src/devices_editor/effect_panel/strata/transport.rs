@@ -58,7 +58,7 @@ fn captions(panel: &Panel<'_>, mode: u32, count: usize, counting: bool) -> [Stri
     [record, overdub, play, stop].map(String::from)
 }
 
-pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, small: bool) {
+pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, state: Option<&saved::State>, small: bool) {
     let scope = panel.scope.get(..35);
     let live = scope.is_some() && panel.card.value["bypassed"] != true;
     let mode = scope.map_or(0, |s| s[0] as u32);
@@ -75,8 +75,8 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, small: bool) {
             beats = (s[32] as u32).max(1);
             phase = s[2].clamp(0.0, 1.0);
         }
-    } else if let Some(reference) = panel.card.value["state"].as_str()
-        && let Some(saved_bars) = saved::bars(ui, panel, reference)
+    } else if let Some(state) = state
+        && let Some(saved_bars) = saved::bars(ui, panel, state)
     {
         bars = saved_bars;
         beats = panel.session.document().manifest()["transport"]["timeSigNumerator"]
@@ -177,11 +177,6 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, small: bool) {
         });
     }
     if !live {
-        let on_track = panel.session.audio_device_slot(panel.card.id).is_some();
-        ui.weak(if on_track {
-            "Start playback with Strata enabled"
-        } else {
-            "Loop recording needs Strata on the track, outside a rack"
-        });
+        ui.weak("Start playback with Strata enabled");
     }
 }

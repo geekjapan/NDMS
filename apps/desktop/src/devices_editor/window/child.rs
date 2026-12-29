@@ -136,7 +136,7 @@ impl ChildWindow {
             .any(|(known, _)| std::ptr::eq(known.as_ptr(), document))
     }
 
-    pub(super) fn finish_sample_assignment(
+    pub(super) fn follow_document(
         &mut self,
         session: &ProjectSession,
         previous: &Weak<ProjectDocument>,
@@ -206,6 +206,7 @@ impl PageMode {
 
 enum NativePanel {
     Chamber(Box<ndms_effects::ChamberIrPreview>),
+    Strata(std::sync::Arc<[u8]>),
     Mosaic(Option<usize>, usize),
     Aurora(Vec<u8>),
     Sampler(sampler::RackSample),
@@ -336,18 +337,27 @@ impl Page {
                     }
                     _ => None,
                 };
-                let view = destination.clone().map(|destination| {
-                    let ir = match &self.panel {
-                        Some(NativePanel::Chamber(ir)) => Some(ir.as_ref()),
-                        _ => None,
-                    };
-                    effect_panel::View::RackChamber(destination, ir)
-                });
-                let utility = meters
-                    .filter(|_| self.builtin == 4 && parent.value["bypassed"] != true)
+                let view = match &destination {
+                    Some(destination) => {
+                        let ir = match &self.panel {
+                            Some(NativePanel::Chamber(ir)) => Some(ir.as_ref()),
+                            _ => None,
+                        };
+                        Some(effect_panel::View::RackChamber(destination.clone(), ir))
+                    }
+                    None if self.builtin == 15 => {
+                        Some(effect_panel::View::RackStrata(match &self.panel {
+                            Some(NativePanel::Strata(state)) => Some(state),
+                            _ => None,
+                        }))
+                    }
+                    None => None,
+                };
+                let live = meters
+                    .filter(|_| matches!(self.builtin, 4 | 15) && parent.value["bypassed"] != true)
                     .and_then(|m| {
                         let (rack, index, slot) = address.rack_audio(parent)?;
-                        m.rack_utility(chain.session, chain.track, rack, index, slot)
+                        m.rack_effect(chain.session, chain.track, rack, index, slot)
                     });
                 let request = effect_panel::show(
                     ui,
@@ -355,7 +365,7 @@ impl Page {
                     chain.session,
                     params,
                     &mut edits,
-                    utility.map(|(rate, observer, _)| (rate, observer)),
+                    live.map(|(rate, observer, _)| (rate, observer)),
                     view,
                 );
                 if let (Some(destination), Some(effect_panel::Request::LoadIr(path))) =
@@ -369,9 +379,34 @@ impl Page {
                         request: effect_panel::Request::LoadRackIr(destination, path.clone()),
                     });
                 }
-                if let Some(effect_panel::Request::DeviceAction(action)) = request
+                if self.builtin == 15 {
+                    if let (
+                        Some(request),
+                        ChildAddress::Rack {
+                            outer_chain,
+                            chain: index,
+                            slot,
+                            ..
+                        },
+                    ) = (request, address)
+                    {
+                        let child = effect_panel::RackStrata {
+                            outer_chain,
+                            chain: index,
+                            slot,
+                            bypassed: self.value["bypassed"] == true,
+                        };
+                        *effect_request = Some(crate::devices_editor::EffectTarget {
+                            stamp: chain.session.stamp(),
+                            track: chain.track,
+                            device: parent.id,
+                            slot: parent.slot,
+                            request: effect_panel::Request::RackStrata(child, Box::new(request)),
+                        });
+                    }
+                } else if let Some(effect_panel::Request::DeviceAction(action)) = request
                     && action.id == 1
-                    && let Some((_, _, actions)) = utility
+                    && let Some((_, _, actions)) = live
                 {
                     if !actions.enqueue(1, 0, 0.0) {
                         ui.label(
@@ -709,6 +744,12 @@ impl ChildAddress {
                                 .flatten()
                         })
                         .map(|ir| NativePanel::Chamber(Box::new(ir)))
+                } else if stage == DeviceKind::Audio && child.kind == 15 {
+                    child
+                        .payload
+                        .bytes()
+                        .filter(|bytes| !bytes.is_empty())
+                        .map(|bytes| NativePanel::Strata(bytes.into()))
                 } else {
                     self.instrument_chain(rack.kind)
                         .and_then(|(outer_chain, chain)| match child.kind {

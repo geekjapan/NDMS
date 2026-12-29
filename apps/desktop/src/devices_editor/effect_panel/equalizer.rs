@@ -315,7 +315,9 @@ pub(super) fn show_as(ui: &mut Ui, panel: &mut Panel<'_>, placement: Option<&sup
         Some(super::View::Xl(_)) => VIEW_XL,
         Some(super::View::Compact(true)) => VIEW_SMALL,
         Some(super::View::Compact(false)) => VIEW_LARGE,
-        Some(super::View::RackChamber(..)) | None => choice(panel, layout.view),
+        Some(super::View::RackChamber(..) | super::View::RackStrata(_)) | None => {
+            choice(panel, layout.view)
+        }
     };
     let height = match placement {
         Some(super::View::Xl(height)) => *height,

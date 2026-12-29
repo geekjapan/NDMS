@@ -15,6 +15,7 @@ use crate::{Action, Desktop, Inspector, Modal, Transition, settings::Language};
 mod grain;
 mod keys;
 mod sampler;
+mod strata;
 mod utility;
 
 const POP_OUT: &str = "Audio Effect Rack: このデバイスを別ウィンドウで開く";

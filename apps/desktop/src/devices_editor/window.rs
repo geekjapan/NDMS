@@ -286,13 +286,14 @@ impl DeviceEditor {
                 .is_some_and(|child| child.tracks_document(session.document()))
     }
 
-    pub(crate) fn finish_rack_sample_assignment(
+    /// Keeps the open child window on its slot after an edit that moved no rack devices.
+    pub(crate) fn finish_rack_child_edit(
         &mut self,
         session: &ProjectSession,
         previous: &std::sync::Weak<ndms_project::ProjectDocument>,
     ) {
         if let Some(child) = &mut self.child_window {
-            child.finish_sample_assignment(session, previous);
+            child.follow_document(session, previous);
         }
     }
 
