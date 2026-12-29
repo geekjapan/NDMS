@@ -54,7 +54,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["N
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSMenu", "NSMenuItem", "NSScreen", "NSBitmapImageRep", "NSImageRep", "NSGraphics", "objc2-core-graphics"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
 khronos-egl = { version = "6", features = ["dynamic"] }
