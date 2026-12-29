@@ -7,12 +7,36 @@ use ndms_plugins::{
     PluginEvent, PluginHost, PluginId, start_playback_for_callback,
 };
 use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
     fs,
     os::unix::fs::PermissionsExt,
     sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
+
+thread_local! {
+    static HEAP_OPERATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[global_allocator]
+static ALLOCATOR: Meter = Meter;
+
+struct Meter;
+
+// SAFETY: Pass each allocation and its original layout unchanged to System.
+unsafe impl GlobalAlloc for Meter {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = HEAP_OPERATIONS.try_with(|count| count.set(count.get() + 1));
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        let _ = HEAP_OPERATIONS.try_with(|count| count.set(count.get() + 1));
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -159,7 +183,7 @@ fn changing_device_before_the_install_receipt_still_detaches_the_active_worker()
 }
 
 #[test]
-fn a_delayed_observer_preserves_pipeline_and_detaches_with_full_events() {
+fn a_delayed_join_keeps_the_callback_allocation_free_and_detaches_with_full_events() {
     let fixture = Fixture::new();
     let hold = fixture.0.path().join("hold");
     fs::write(&hold, []).unwrap();
@@ -170,11 +194,13 @@ fn a_delayed_observer_preserves_pipeline_and_detaches_with_full_events() {
     fixture.wait("live\n");
     let mut impulse = [[0.0; 2]; BLOCK_FRAMES];
     impulse[0] = [0.25, -0.5];
+    let before = HEAP_OPERATIONS.get();
     assert_eq!(effect.latency_frames(), 145);
     assert_eq!(effect.process(&impulse), [[0.0; 2]; BLOCK_FRAMES]);
     assert_eq!(effect.process(&impulse), [[0.0; 2]; BLOCK_FRAMES]);
     assert_eq!(effect.process(&impulse), impulse);
     assert_eq!(effect.underruns(), 1);
+    assert_eq!(HEAP_OPERATIONS.get(), before);
     fs::remove_file(hold).unwrap();
     effect.wait_for_pending_wet(Instant::now() + WAIT).unwrap();
     assert_eq!(effect.take_previous_wet(), Some(impulse));
