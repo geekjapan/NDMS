@@ -163,6 +163,62 @@ fn button(pos: Pos2, pressed: bool) -> Event {
 }
 
 #[test]
+fn sampler_mod_dot_follows_the_live_lfo_and_disappears_at_rest() {
+    let mut h = Harness::new();
+    let device = h
+        .session
+        .device_id(h.track, DeviceKind::Instrument, 0)
+        .unwrap();
+    h.apply(&[Command::SetDeviceParameter {
+        device,
+        index: 30,
+        value: 1.,
+    }]);
+    let (_, shapes) = h.waveform();
+    assert!(h.click(card_test::text_position(&shapes, "Mod")).is_empty());
+    let before = h.session.stamp();
+    let stamp = ndms_realtime::GraphStamp {
+        generation: before.generation,
+        revision: before.revision,
+    };
+    let mut renderer = ndms_engine::Renderer::prepare(h.session.document(), 48_000).unwrap();
+    h.editor.device_meters = crate::playback::DeviceMeters::observe(&mut renderer, stamp).unwrap();
+    let (mut control, mut audio) = ndms_realtime::connect(renderer, stamp);
+    let dot = |h: &mut Harness| {
+        let (shapes, commands) = h.frame(vec![]);
+        assert!(commands.is_empty());
+        let points = shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Path(p) if p.points.len() == 128 => Some(&p.points),
+                _ => None,
+            })
+            .unwrap();
+        shapes.iter().find_map(|s| match &s.shape {
+            Shape::Circle(c) if c.radius == 3.5 && c.stroke.width == 1.5 => Some((
+                (c.center.x - points[0].x) / (points[64].x - points[0].x) * 0.5,
+                (c.center.y - points[0].y) / (points[32].y - points[0].y),
+            )),
+            _ => None,
+        })
+    };
+    assert!(dot(&mut h).is_none());
+    control.play();
+    let mut block = [[0.; 2]; 128];
+    for i in 1..=3 {
+        audio.process(&mut block);
+        let (phase, value) = dot(&mut h).expect("playing Sampler should mark the LFO curve");
+        let expected = i as f32 * 128. * 30. / 48_000.;
+        assert!((phase - expected).abs() < 0.001, "{phase} != {expected}");
+        assert!((value - (std::f32::consts::TAU * expected).sin()).abs() < 0.001);
+    }
+    control.stop();
+    audio.process(&mut block);
+    assert!(dot(&mut h).is_none());
+    assert_eq!(h.session.stamp(), before);
+}
+
+#[test]
 fn sampler_mod_view_tracks_pitch_edits_playback_and_undo() {
     let mut h = Harness::new();
     let (_, shapes) = h.waveform();

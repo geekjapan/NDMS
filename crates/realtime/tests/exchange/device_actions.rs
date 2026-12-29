@@ -42,6 +42,47 @@ fn clear_delay(kind: u32) -> BuiltinDeviceAction {
 }
 
 #[test]
+fn sampler_lfo_and_peak_follow_playback_without_callback_allocations() {
+    let mut pcm = silent().render(4096, 128).unwrap();
+    pcm.frames.fill([0.25, -0.25]);
+    let asset = ndms_project::PreparedAudio::stage(pcm.into(), 2).unwrap();
+    let manifest = json!({"formatVersion":39, "tracks":[{
+        "type":1, "instrument":{"kind":1,"sampler":{"sample":asset.path(),"root":60}},
+        "midiClips":[{"startBeat":0,"lengthBeats":2,
+            "notes":[{"pitch":60,"start":0,"length":1.5,"velocity":0.9}]}]
+    }]});
+    let doc = ProjectDocument::new()
+        .with_prepared_audio_asset(asset)
+        .unwrap()
+        .with_manifest(manifest)
+        .unwrap();
+    let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+    let reader = renderer.observe_instruments().unwrap().unwrap();
+    let (mut control, mut audio) = connect(renderer, FIRST);
+    let lfo = || reader.lfo_playback(0, 0, 0).unwrap();
+    let mut values = [0.; 16];
+    assert_eq!(lfo().phase, -1.);
+    control.play();
+    let mut block = [[0.; 2]; 128];
+    let mut previous = 0.;
+    for _ in 0..4 {
+        assert_eq!(memory_operations(|| audio.process(&mut block)), (0, 0));
+        let live = lfo();
+        assert!(live.phase > previous);
+        assert!((live.value - (std::f32::consts::TAU * live.phase).sin()).abs() < 1e-6);
+        previous = live.phase;
+        assert_eq!(reader.scope(0, &mut values), 10);
+        assert!(values[6] > 0.);
+        assert_eq!(reader.scope(0, &mut values), 10);
+        assert_eq!(values[6], 0.);
+        assert_eq!(lfo().phase, previous);
+    }
+    control.stop();
+    assert_eq!(memory_operations(|| audio.process(&mut block)), (0, 0));
+    assert_eq!(lfo().phase, -1.);
+}
+
+#[test]
 fn dropping_device_permission_only_withdraws_the_reviewed_request() {
     let (mut control, mut audio) = connect(renderer(), FIRST);
     let first = control.submit_device_action(FIRST, clear_delay(3)).unwrap();
