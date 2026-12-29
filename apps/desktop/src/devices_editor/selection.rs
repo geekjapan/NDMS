@@ -309,15 +309,15 @@ impl DeviceEditor {
                                 .as_ref()
                                 .and_then(|m| m.effect(session, chain.track, card.slot))
                                 .map(|(_, observer)| observer);
-                            if let Some(gain) =
-                                super::effect_panel::master_gain_match(ui, card, observer)
+                            if let Some(request) =
+                                super::effect_panel::master_levels(ui, card, observer)
                             {
                                 self.effect_request = Some(super::EffectTarget {
                                     stamp: session.stamp(),
                                     track: chain.track,
                                     device: card.id,
                                     slot: card.slot,
-                                    request: super::EffectRequest::MasterUtilityGain(gain),
+                                    request,
                                 });
                             }
                         }

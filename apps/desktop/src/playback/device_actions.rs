@@ -216,7 +216,7 @@ impl Playback {
     pub(crate) fn submit_card_action(
         &mut self,
         session: &ProjectSession,
-        track: usize,
+        track: Option<usize>,
         slot: usize,
         kind: u32,
         action: ndms_effects::DeviceAction,
@@ -225,7 +225,7 @@ impl Playback {
             return Err("This device does not support the selected action.");
         }
         let target = DeviceActionTarget::Audio {
-            track: Some(track),
+            track,
             slot,
             kind,
             action,

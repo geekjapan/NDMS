@@ -102,9 +102,9 @@ impl Desktop {
         {
             return Err("This action is unavailable for the current layers.".into());
         }
-        let request = self
-            .playback
-            .submit_card_action(session, track, target.slot, 15, action)?;
+        let request =
+            self.playback
+                .submit_card_action(session, Some(track), target.slot, 15, action)?;
         if before.recording || self.strata_capture.is_some() || !matches!(action.id, 2 | 3) {
             self.strata_capture = Some(Capture {
                 stamp: expected,

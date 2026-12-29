@@ -445,15 +445,35 @@ impl Desktop {
             }
             return self.begin_chamber_ir(ctx, target.stamp, destination, slot, path);
         }
-        if let EffectRequest::MasterUtilityGain(gain) = target.request {
+        if let EffectRequest::MasterUtilityGain(_) | EffectRequest::MasterUtilityReset =
+            target.request
+        {
             if target.track != ndms_session::TrackId::MASTER
                 || target.stamp != session.stamp()
                 || session.master_audio_device_id(target.slot) != Some(target.device)
             {
                 return Err("The device changed. Select it again.".into());
             }
-            self.edit(ctx, |session| {
-                session.set_master_utility_gain(target.stamp, target.device, gain)
+            let bypassed =
+                session.document().manifest()["master"]["devices"][target.slot]["bypassed"] == true;
+            if matches!(target.request, EffectRequest::MasterUtilityReset)
+                && !bypassed
+                && self.playback.device_meters(session).is_some()
+            {
+                let action = ndms_effects::DeviceAction {
+                    id: 1,
+                    index: 0,
+                    value: 0.0,
+                };
+                self.playback
+                    .submit_card_action(session, None, target.slot, 4, action)
+                    .map_err(str::to_owned)?;
+            }
+            self.edit(ctx, |session| match target.request {
+                EffectRequest::MasterUtilityGain(gain) => {
+                    session.set_master_utility_gain(target.stamp, target.device, gain)
+                }
+                _ => session.reset_master_utility_gain(target.stamp, target.device),
             });
             return Ok(());
         }
@@ -465,7 +485,7 @@ impl Desktop {
                 return self.strata_action(ctx, &target, track, *action);
             }
             self.playback
-                .submit_card_action(session, track, target.slot, kind, *action)
+                .submit_card_action(session, Some(track), target.slot, kind, *action)
                 .map_err(str::to_owned)?;
             // Queue the meter reset against the current graph before editing Gain changes its stamp.
             if (kind, action.id) == (4, 1) {

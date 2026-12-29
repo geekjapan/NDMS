@@ -44,7 +44,7 @@ mod vintage;
 mod vocoder;
 
 pub(super) use compact::view as compact_view;
-pub(super) use utility::master_gain_match;
+pub(super) use utility::master_levels;
 
 pub(super) fn supports_compact(kind: i32) -> bool {
     matches!(kind, 0 | 13) || u32::try_from(kind).ok().and_then(compact::layout).is_some()
@@ -62,6 +62,7 @@ pub(crate) enum Request {
     ExportMono(&'static str, u32, Vec<f32>),
     DeviceAction(ndms_effects::DeviceAction),
     MasterUtilityGain(ndms_effects::UtilityGain),
+    MasterUtilityReset,
     LoadIr(Option<std::path::PathBuf>),
     LoadRackIr(
         ndms_session::PreparedSampleTarget,

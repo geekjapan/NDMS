@@ -460,6 +460,68 @@ mod capture {
     }
 
     #[test]
+    fn master_utility_reset_clears_the_meters_while_the_song_is_stopped() {
+        for gain in [0.0, 6.0] {
+            let ctx = Context::default();
+            let mut app = Desktop::empty(None, vec![]);
+            let document = ndms_project::ProjectDocument::new()
+                .with_manifest(serde_json::json!({
+                    "formatVersion":39,
+                    "tracks":[{"type":1,"instrument":{"kind":0},
+                        "midiClips":[{"startBeat":0,"lengthBeats":64,"notes":[
+                            {"pitch":60,"start":0,"length":32,"velocity":0.8}
+                        ]}]}],
+                    "master":{"devices":[{"builtinKind":4,"params":[gain]}]}
+                }))
+                .unwrap();
+            app.workspace = Some(Workspace::new(document, &ctx, false));
+            let session = &app.workspace.as_ref().unwrap().session;
+            app.playback
+                .prepare_test_output(&ctx, session, Some(0.0))
+                .unwrap();
+            let master = ndms_session::TrackId::MASTER;
+            let level = |app: &Desktop| {
+                let session = &app.workspace.as_ref().unwrap().session;
+                let meters = app.playback.device_meters(session)?;
+                let mut scope = [0.0; ndms_effects::EFFECT_SCOPE_CAPACITY];
+                meters
+                    .effect(session, master, 0)?
+                    .1
+                    .read_desktop_scope(&mut scope);
+                Some(scope[35])
+            };
+            wait(&mut app, &ctx, |app| {
+                level(app).is_some_and(|db| (-60.0..0.0).contains(&db))
+            });
+            app.playback.stop();
+            wait(&mut app, &ctx, |app| ready(app) && !app.playback.playing);
+            assert!(level(&app).unwrap() > -60.0);
+
+            let session = &app.workspace.as_ref().unwrap().session;
+            let before = session.document().manifest().clone();
+            let request = EffectTarget {
+                stamp: session.stamp(),
+                track: master,
+                device: session.master_audio_device_id(0).unwrap(),
+                slot: 0,
+                request: EffectRequest::MasterUtilityReset,
+            };
+            app.card_request(&ctx, request).unwrap();
+            wait(&mut app, &ctx, |app| {
+                ready(app) && level(app).is_some_and(|db| db < -100.0)
+            });
+            let session = &mut app.workspace.as_mut().unwrap().session;
+            let params = &session.document().manifest()["master"]["devices"][0]["params"];
+            assert_eq!(params[0], 0.0);
+            assert_eq!(session.can_undo(), gain != 0.0);
+            if gain != 0.0 {
+                session.undo(session.stamp()).unwrap();
+            }
+            assert_eq!(session.document().manifest(), &before);
+        }
+    }
+
+    #[test]
     fn strata_first_loop_sets_song_tempo_with_one_undo_and_keeps_an_active_tempo_lane() {
         for (enabled, automated) in [(true, false), (false, false), (true, true)] {
             let (mut app, ctx) = running_with_tempo(enabled, automated);

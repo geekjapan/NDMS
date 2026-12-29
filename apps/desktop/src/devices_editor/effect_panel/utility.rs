@@ -389,11 +389,17 @@ fn gain_match(
         .flatten()
 }
 
-pub(in crate::devices_editor) fn master_gain_match(
+fn reset_button(ui: &mut Ui) -> bool {
+    ui.button("Reset")
+        .on_hover_text("Return Gain to 0 dB and reset meters")
+        .clicked()
+}
+
+pub(in crate::devices_editor) fn master_levels(
     ui: &mut Ui,
     card: super::Card<'_>,
     observer: Option<&ndms_effects::EffectObserver>,
-) -> Option<ndms_effects::UtilityGain> {
+) -> Option<super::Request> {
     let info = ndms_effects::builtin_parameters(4)?;
     let value = |index: usize| {
         let p = info[index];
@@ -413,8 +419,10 @@ pub(in crate::devices_editor) fn master_gain_match(
             value(14).round() as usize,
             (value(12) >= 0.5).then(|| value(13)),
         );
+        let reset = reset_button(ui);
         ui.label(format!("Gain {:+.1} dB", value(0)));
-        gain
+        gain.map(super::Request::MasterUtilityGain)
+            .or(reset.then_some(super::Request::MasterUtilityReset))
     })
     .inner
 }
@@ -529,11 +537,7 @@ fn levels(ui: &mut Ui, panel: &mut Panel<'_>) {
         ) {
             panel.set(0, f64::from(gain.db()));
         }
-        if ui
-            .button("Reset")
-            .on_hover_text("Return Gain to 0 dB and reset meters")
-            .clicked()
-        {
+        if reset_button(ui) {
             if live {
                 panel.device_action(1, 0, 0.0);
             } else {
@@ -853,7 +857,18 @@ mod tests {
         let stale = press(&mut app, "Gain match").unwrap();
         app.card_request(&ctx, request).unwrap();
         assert!(app.card_request(&ctx, stale).is_err());
+        let stale = press(&mut app, "Reset").unwrap();
+        let reset = press(&mut app, "Reset").unwrap();
+        app.card_request(&ctx, reset).unwrap();
+        assert!(app.card_request(&ctx, stale).is_err());
         let session = &mut app.workspace.as_mut().unwrap().session;
+        let manifest = session.document().manifest();
+        assert_eq!(manifest["master"]["devices"][1]["params"][0], 0.0);
+        assert_eq!(
+            manifest["master"]["devices"][0],
+            before["master"]["devices"][0]
+        );
+        session.undo(session.stamp()).unwrap();
         let after = session.document().manifest().clone();
         let master = &after["master"]["devices"];
         assert_eq!(master[0], before["master"]["devices"][0]);
