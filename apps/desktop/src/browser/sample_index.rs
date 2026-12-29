@@ -20,6 +20,12 @@ use super::{Entry, theme};
 pub(super) struct Signature {
     length: u64,
     modified: SystemTime,
+    #[cfg(any(unix, windows))]
+    #[serde(default)]
+    identity: (u64, u64),
+    #[cfg(unix)]
+    #[serde(default)]
+    changed: (i64, i64),
 }
 
 pub(super) fn signature(path: &Path) -> Option<Signature> {
@@ -27,9 +33,20 @@ pub(super) fn signature(path: &Path) -> Option<Signature> {
         return None;
     }
     let info = fs::symlink_metadata(path).ok()?;
-    info.is_file().then_some(Signature {
+    if !info.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    Some(Signature {
         length: info.len(),
         modified: info.modified().ok()?,
+        #[cfg(unix)]
+        identity: (info.dev(), info.ino()),
+        #[cfg(windows)]
+        identity: ndms_project::windows_files::file_identity(&File::open(path).ok()?).ok()?,
+        #[cfg(unix)]
+        changed: (info.ctime(), info.ctime_nsec()),
     })
 }
 
@@ -742,6 +759,36 @@ mod tests {
         other.set_pack_roots(&ctx, vec![]);
         finish(&mut other, &ctx);
         assert!(other.index.entries.is_empty() && load(&cache).unwrap().is_empty());
+    }
+
+    #[test]
+    fn f2267_replacing_a_sample_with_matching_length_and_time_expires_its_cached_timbre() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let file = root.join("Hit.wav");
+        let replacement = root.join("new.wav");
+        write(&file, 4_800, 0.03);
+        let before = fs::metadata(&file).unwrap();
+        let ctx = Context::default();
+        let mut browser = BrowserState::default();
+        browser.configure(Some(root.join("state")));
+        browser.approve_folder(&ctx, &root).unwrap();
+        finish(&mut browser, &ctx);
+        let old = browser.index.entries[&file].timbre;
+        write(&replacement, 4_800, 0.25);
+        File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        fs::rename(replacement, &file).unwrap();
+        let after = fs::metadata(&file).unwrap();
+        assert_eq!(before.len(), after.len());
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+        browser.requests.push(super::super::Request::Refresh);
+        finish(&mut browser, &ctx);
+        assert_ne!(browser.index.entries[&file].timbre, old);
     }
 
     #[test]
