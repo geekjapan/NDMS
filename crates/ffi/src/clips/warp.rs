@@ -197,9 +197,9 @@ pub extern "C" fn nota_clip_set_warp(
         let seed = if enabled != 0 && no_markers {
             let sample = source_sample(e, clip).ok_or(INVALID)?;
             let (offset, frames) = region(clip, sample).ok_or(INVALID)?;
-            let start = field(clip, "startBeat", 0.0);
+            // Nota measures the seed with samplesPerBeat, the tempo at the playhead.
             let duration = frames / f64::from(sample.sample_rate());
-            let width = e.beat_at_seconds(e.seconds_at_beat(start) + duration) - start;
+            let width = duration * e.bpm() / 60.0;
             (width.is_finite() && width > 0.0).then_some((offset, frames, width))
         } else {
             None

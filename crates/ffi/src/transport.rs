@@ -3,7 +3,7 @@
 // Legacy transport ABI and meter layout follow Nota ea4778c2.
 
 mod click;
-mod clock;
+pub(crate) mod clock;
 mod mapping;
 pub(crate) mod placement;
 mod presentation;

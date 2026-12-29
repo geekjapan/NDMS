@@ -88,6 +88,7 @@ mod track_authoring;
 pub use track_authoring::TrackSnapshot;
 pub mod twin;
 
+pub use audio_clock::whole_frames;
 pub use clip_edit::audio_warp_editable;
 pub use clipboard::ClipSnapshot;
 pub use command::SampleInstrumentKind;

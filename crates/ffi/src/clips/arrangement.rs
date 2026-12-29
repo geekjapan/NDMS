@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use ndms_session::whole_frames;
 use serde_json::{Value, json};
 
 use crate::state::Engine;
-use crate::transport::placement::split_fade_beats;
+use crate::transport::{clock, placement::split_fade_beats};
 use crate::{NotaEngine, NotaResult, access, change};
 
 use super::media::{region, source_sample};
@@ -242,8 +243,9 @@ fn retained_slice(
                 })
             })
             .collect::<Result<Vec<_>, NotaResult>>()?;
-        let tempo = ndms_transport::TempoMap::from_points(&points).map_err(|_| INVALID)?;
-        let local = |seconds| tempo.beat_at_seconds(seconds) - original_start;
+        let mut tempo = ndms_transport::TempoMap::from_points(&points).map_err(|_| INVALID)?;
+        tempo.prepare_playback();
+        let local = |seconds| clock::beat_at_seconds(&tempo, seconds) - original_start;
         (local(seconds_start), local(seconds_end))
     };
     Ok(RetainedSlice {
@@ -262,6 +264,17 @@ pub(crate) fn slice_clip(
     start: f64,
     end: f64,
 ) -> Result<Value, NotaResult> {
+    slice(engine, kind, clip, start, end)?.ok_or(INVALID)
+}
+
+/// `None` when the range holds less than one source frame.
+fn slice(
+    engine: &Engine,
+    kind: &str,
+    clip: &Value,
+    start: f64,
+    end: f64,
+) -> Result<Option<Value>, NotaResult> {
     let original_start = field(clip, "startBeat", 0.0);
     let original_end = clip_end(engine, kind, clip).ok_or(INVALID)?;
     if end <= start || start < original_start - EPS || end > original_end + EPS {
@@ -271,7 +284,7 @@ pub(crate) fn slice_clip(
     let mut to = end - original_start;
     let mut result = clip.clone();
     if kind == AUDIO && start == original_start && end == original_end {
-        return Ok(result);
+        return Ok(Some(result));
     }
     result["startBeat"] = json!(start);
     if !clip["loop"].is_null() {
@@ -364,14 +377,25 @@ pub(crate) fn slice_clip(
                     )
                 },
             );
-            let frame = |second: f64| ((second - origin_second) * rate).round().clamp(0.0, length);
-            let a = frame(first_second);
-            let b = frame(last_second);
-            if b - a < 1.0 {
-                return Err(INVALID);
+            // Nota drops the fraction of a frame at each cut and measures the kept length
+            // from the new head.
+            let cut = |seconds: f64| whole_frames(seconds * rate) as f64;
+            let head = if start > original_start + EPS {
+                cut(first_second - origin_second).min(length)
+            } else {
+                0.0
+            };
+            let kept = if end < original_end - EPS {
+                cut(last_second - first_second).min(length - head)
+            } else {
+                length - head
+            };
+            if kept < 1.0 {
+                return Ok(None);
             }
-            result["sourceOffsetFrames"] = json!(offset + if reverse { length - b } else { a });
-            result["lengthFrames"] = json!((b - a) as i64);
+            let dropped = if reverse { length - head - kept } else { head };
+            result["sourceOffsetFrames"] = json!(offset + dropped);
+            result["lengthFrames"] = json!(kept as i64);
             result.as_object_mut().ok_or(INVALID)?.remove("warpMarkers");
         }
         if result["adsr"].is_object() {
@@ -407,7 +431,7 @@ pub(crate) fn slice_clip(
             result[key] = Value::Array(lane_slice(points, from, to));
         }
     }
-    Ok(result)
+    Ok(Some(result))
 }
 
 pub(crate) fn overwrite(
@@ -426,10 +450,10 @@ pub(crate) fn overwrite(
             continue;
         }
         if start > a + EPS {
-            result.push(slice_clip(engine, kind, clip, a, start)?);
+            result.extend(slice(engine, kind, clip, a, start)?);
         }
         if end < b - EPS {
-            result.push(slice_clip(engine, kind, clip, end, b)?);
+            result.extend(slice(engine, kind, clip, end, b)?);
         }
     }
     Ok(result)

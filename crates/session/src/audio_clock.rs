@@ -18,7 +18,7 @@ pub(crate) fn beat_at_seconds(clock: &TempoMap, seconds: f64) -> f64 {
 }
 
 /// Source frames before a cut. Nota drops the fraction; rounding error must not drop a frame.
-pub(crate) fn whole_frames(frames: f64) -> u64 {
+pub fn whole_frames(frames: f64) -> u64 {
     if (frames - frames.round()).abs() < 1e-7 {
         frames.round() as u64
     } else {
