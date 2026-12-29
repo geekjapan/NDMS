@@ -17,14 +17,15 @@ use super::{
     capture::{Settings, Target},
 };
 
-pub(super) type OpenSlotCapture = fn(
-    &Path,
-    Origin,
-    &ndms_session::ProjectSession,
-    &Settings,
-    Option<u32>,
-    Target,
-) -> Result<(Capture, Option<ndms_io::OutputMonitor>), String>;
+pub(super) type OpenSlotCapture =
+    fn(
+        &Path,
+        Origin,
+        &ndms_session::ProjectSession,
+        &Settings,
+        Option<u32>,
+        Target,
+    ) -> Result<(Capture, Option<Vec<ndms_io::OutputMonitor>>), String>;
 use crate::{
     Desktop,
     playback::{Playback, SlotCountIn},
@@ -1579,7 +1580,7 @@ mod tests {
         settings: &Settings,
         monitor_rate: Option<u32>,
         target: Target,
-    ) -> Result<(Capture, Option<ndms_io::OutputMonitor>), String> {
+    ) -> Result<(Capture, Option<Vec<ndms_io::OutputMonitor>>), String> {
         OPENING.with_borrow_mut(|opening| {
             let (clock, blocks) = opening.as_mut().unwrap();
             if let Some(blocks) = blocks.pop() {

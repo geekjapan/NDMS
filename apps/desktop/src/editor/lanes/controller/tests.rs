@@ -226,7 +226,10 @@ fn graph(output: &FullOutput, name: &str) -> Rect {
         .shapes
         .iter()
         .find_map(|shape| match &shape.shape {
-            Shape::Rect(mark) if mark.fill == WELL && mark.rect.contains(caption.center()) => {
+            Shape::Rect(mark)
+                if mark.fill == crate::theme::color(WELL)
+                    && mark.rect.contains(caption.center()) =>
+            {
                 Some(mark.rect)
             }
             _ => None,
@@ -354,7 +357,8 @@ fn controller_lanes_edit_hide_and_restore_independent_data_and_heights() {
     );
     assert!(roll.lane("Sustain · CC 64").height() > 48.0);
     let output = roll.frame(Vec::new()).0;
-    text(&output, "Track automation");
+    text(&output, "Track automation overrides this lane");
+    assert!(text(&output, "On").bottom() < text(&output, "Off").top());
     assert_eq!(
         roll.clip(0),
         &before_move,
@@ -441,7 +445,7 @@ fn controller_lanes_scroll_in_a_short_piano_roll() {
     let primary = text(&output, BRIGHTNESS);
     assert!(primary.top() > add.y && primary.center().y < 255.0);
     assert!(output.shapes.iter().any(|shape| matches!(
-        &shape.shape, Shape::Rect(rect) if rect.fill == WELL && rect.rect.top() < add.y && rect.rect.height() >= 44.0
+        &shape.shape, Shape::Rect(rect) if rect.fill == crate::theme::color(WELL) && rect.rect.top() < add.y && rect.rect.height() >= 44.0
     )));
     assert!(roll.key(Key::Escape).is_empty());
     let output = roll.frame(Vec::new()).0;

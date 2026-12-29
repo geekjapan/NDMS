@@ -378,14 +378,15 @@ impl Desktop {
                 .or(roll)
                 .or_else(|| drum.or(pattern).map(|(track, pitch)| (track, pitch, 1.0)))
         });
-        let available = self.workspace.is_some()
+        let project_available = self.workspace.is_some()
             && !self.exit_approved
             && !self.show_welcome
             && self.modal.is_none()
             && !self.operation_modal_active()
             && self.pending_project_save.is_none()
-            && !self.settings.is_open()
             && self.after_export.is_none();
+        let available = project_available && !self.settings.is_open();
+        let gamepad_project = available || (project_available && self.settings.showing_gamepads());
         let editing = available && !self.recording.busy();
         let taking_keys =
             available && (self.recording.preparing_arm() || self.recording.accepts_live_input());
@@ -396,7 +397,7 @@ impl Desktop {
             .gamepad_take()
             .map(|(path, start)| (path.to_owned(), start));
         let gamepad_mapping_available = gamepad_enabled
-            && available
+            && gamepad_project
             && (detached.is_some()
                 || ctx.input(|input| {
                     input.focused && !input.events.contains(&Event::WindowFocused(false))
@@ -442,7 +443,7 @@ impl Desktop {
         let inactive_poll = ndms_io::gamepad::Poll::default();
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         let writing_parameters =
-            available && self.recording.arrangement_parameter_position().is_some();
+            gamepad_project && self.recording.arrangement_parameter_position().is_some();
 
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         let (mapped, commands, launches, tools) = self.midi_monitor.map_gamepads(
@@ -457,7 +458,7 @@ impl Desktop {
                 .as_ref()
                 .and_then(crate::Workspace::selected_track),
             (
-                available && !self.recording.busy(),
+                gamepad_project && !self.recording.busy(),
                 writing_parameters,
                 gamepad_mapping_available,
                 controller_slots.as_slice(),
@@ -621,14 +622,9 @@ impl Desktop {
                 _ => {}
             }
         }
-        typing.gamepad_events(
-            &mut output,
-            receiving,
-            &mut self.settings.current.gamepad_octave,
-            poll,
-            mapped,
-            now,
-        );
+        let mut octave = self.settings.current.gamepad_octave;
+        typing.gamepad_events(&mut output, receiving, &mut octave, poll, mapped, now);
+        self.settings.set_gamepad_octave(octave);
         self.recording
             .record_gamepad_notes(sampled_at.unwrap_or(now), output.notes, overrun);
         if let Some(error) = output.error {

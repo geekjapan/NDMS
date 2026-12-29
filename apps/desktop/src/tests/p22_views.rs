@@ -291,7 +291,13 @@ fn assert_mixer_peaks(ui: &Harness, levels: &[[f32; 2]], main: [f32; 2]) {
             _ => None,
         })
         .collect();
-    let mut rails: Vec<_> = bars.iter().filter(|bar| bar.fill == theme::WELL).collect();
+    let well = theme::role_color("Well", theme::color(theme::WELL));
+    let zones = [
+        theme::role_color("MeterSafe", theme::GREEN),
+        theme::role_color("MeterHot", theme::WARNING),
+        theme::role_color("MeterOver", theme::DANGER),
+    ];
+    let mut rails: Vec<_> = bars.iter().filter(|bar| bar.fill == well).collect();
     rails.sort_by(|a, b| {
         a.rect
             .left()
@@ -302,10 +308,7 @@ fn assert_mixer_peaks(ui: &Harness, levels: &[[f32; 2]], main: [f32; 2]) {
     for (rail, peak) in rails.into_iter().zip(levels.iter().flatten().copied()) {
         let width: f32 = bars
             .iter()
-            .filter(|bar| {
-                rail.rect.contains_rect(bar.rect)
-                    && [theme::GREEN, theme::WARNING, theme::DANGER].contains(&bar.fill)
-            })
+            .filter(|bar| rail.rect.contains_rect(bar.rect) && zones.contains(&bar.fill))
             .map(|bar| bar.rect.width())
             .sum();
         let db = 20.0 * peak.log10();

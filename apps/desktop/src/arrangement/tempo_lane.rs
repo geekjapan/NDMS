@@ -97,12 +97,16 @@ impl Lane<'_> {
                     pos2(self.scale.x(end), self.canvas.bottom()),
                 ),
                 0.0,
-                AMBER.gamma_multiply(0.17),
+                themed(AMBER).gamma_multiply(0.17),
             );
         }
-        let stroke = Stroke::new(1.5, AMBER);
+        let stroke = Stroke::new(1.5, themed(AMBER));
         let (Some(first), Some(last)) = (points.first(), points.last()) else {
-            painter.hline(self.canvas.x_range(), self.y(bpm), Stroke::new(1.0, MUTED));
+            painter.hline(
+                self.canvas.x_range(),
+                self.y(bpm),
+                Stroke::new(1.0, themed(MUTED)),
+            );
             return;
         };
         let from = self.position(*first);
@@ -139,7 +143,7 @@ impl Lane<'_> {
         for &point in points {
             let center = self.position(point);
             if self.canvas.expand(5.0).contains(center) {
-                painter.circle_filled(center, 3.5, AMBER);
+                painter.circle_filled(center, 3.5, themed(AMBER));
             }
         }
     }
@@ -240,9 +244,9 @@ impl Arrangement {
         });
         let (header, canvas) = columns.split(row);
         ui.painter()
-            .hline(row.x_range(), row.top(), Stroke::new(1.0, LINE));
+            .hline(row.x_range(), row.top(), Stroke::new(1.0, themed(LINE)));
         ui.painter()
-            .rect_filled(header.shrink2(vec2(0.0, 1.0)), 0.0, PANEL);
+            .rect_filled(header.shrink2(vec2(0.0, 1.0)), 0.0, themed(PANEL));
 
         let ranges = if target == LaneKind::Tempo {
             Some(
@@ -363,14 +367,16 @@ impl Arrangement {
         }
         if let Some(error) = &mapping.error {
             ui.scope_builder(egui::UiBuilder::new().max_rect(canvas.shrink(8.0)), |ui| {
-                ui.label(egui::RichText::new(error).size(11.0).color(WARNING));
+                ui.label(egui::RichText::new(error).size(11.0).color(themed(WARNING)));
             });
         }
         let x = canonical_scale.x(self.playhead);
         if canvas.x_range().contains(x) {
-            ui.painter()
-                .with_clip_rect(canvas)
-                .vline(x, canvas.y_range(), Stroke::new(1.0, AMBER));
+            ui.painter().with_clip_rect(canvas).vline(
+                x,
+                canvas.y_range(),
+                Stroke::new(1.0, themed(AMBER)),
+            );
         }
         if target == LaneKind::Tempo
             && let Some(range) = &mut self.tempo_lane.range

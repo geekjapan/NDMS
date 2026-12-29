@@ -100,7 +100,7 @@ impl Draft {
                 ui.end_row();
             });
             if let Some(error) = &self.error {
-                ui.colored_label(WARNING, error);
+                ui.colored_label(color(WARNING), error);
             }
             ui.horizontal(|ui| {
                 if let Some(bar) = self.from_bar.filter(|&bar| bar != 0)
@@ -175,13 +175,13 @@ impl MeterTrack {
         let tr = |text| language.text(text);
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
         let (mut header, lane) = columns.split(row);
-        ui.painter().rect_filled(row, 0.0, PANEL);
+        ui.painter().rect_filled(row, 0.0, color(PANEL));
         let painter = ui.painter().with_clip_rect(lane);
         grid.lines(&painter, lane, scale);
         ui.painter().hline(
             row.x_range(),
             row.bottom() - 0.5,
-            egui::Stroke::new(1.0, LINE),
+            egui::Stroke::new(1.0, color(LINE)),
         );
 
         header.min.x += 12.0;
@@ -295,7 +295,7 @@ impl MeterTrack {
                     painter.vline(
                         scale.x(meter.beat_at_bar(bar)),
                         lane.y_range(),
-                        egui::Stroke::new(2.0, AMBER),
+                        egui::Stroke::new(2.0, color(AMBER)),
                     );
                 }
                 None

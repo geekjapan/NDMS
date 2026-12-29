@@ -349,11 +349,19 @@ pub(super) fn compact_gain(
     let y = (area.bottom() - area.height() * levels::fraction(value as f32))
         .clamp(area.top() + 3.0, area.bottom() - 3.0);
     let tip = pos2(rails[1].right() + 1.0, y);
-    ui.painter()
-        .hline(rails[0].left()..=tip.x, y, Stroke::new(1.0, INK));
+    let ink = if response.hovered() || response.dragged() {
+        color(AMBER)
+    } else {
+        role_color("VizInk", color(INK))
+    };
+    ui.painter().hline(
+        rails[0].left()..=tip.x,
+        y,
+        Stroke::new(1.0, ink.gamma_multiply(0.55)),
+    );
     ui.painter().add(egui::Shape::convex_polygon(
         vec![tip, tip + vec2(6.0, -3.0), tip + vec2(6.0, 3.0)],
-        INK,
+        ink,
         Stroke::NONE,
     ));
     response.widget_info(|| {

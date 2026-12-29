@@ -600,3 +600,124 @@ fn f0170_master_resize_keeps_the_footer_pinned_and_reopens_on_either_side() {
         assert_eq!(std::fs::read(path).unwrap(), legacy);
     }
 }
+
+#[test]
+fn f1006_compact_lane_keys_toggle_independently_and_survive_reopen() {
+    let mut ui = bare();
+    let doc = ui.workspace().session.document();
+    let mut manifest = doc.manifest().clone();
+    let pan = json!([{"target":1, "points":[{"beat":0,"value":-0.4}]}]);
+    manifest["tracks"][0]["automation"] = pan.clone();
+    manifest["tracks"][1] = json!({"type":3, "name":"Bus", "automation":pan});
+    manifest["tracks"][2]["automation"] = json!([{"target":0,"points":[]}]);
+    manifest["tracks"].as_array_mut().unwrap().push(json!({
+        "type":2,"name":"Room","returnIndex":0,"automation":pan
+    }));
+    ui.app.workspace = Some(Workspace::new(
+        doc.with_manifest(manifest).unwrap(),
+        &ui.ctx,
+        false,
+    ));
+    let before = ui.workspace().session.stamp();
+    for (name, height) in [("Lead", 54.), ("Bus", 30.), ("Room", 30.)] {
+        let edge = grip(&ui.frame(vec![]), name);
+        drag(
+            &mut ui,
+            edge,
+            edge + vec2(0., height - 72.),
+            Modifiers::NONE,
+        );
+        let frame = ui.frame(vec![]);
+        let toggle = widget(&frame, &format!("{name} automation lane"));
+        let row = lane(&frame, name);
+        assert_eq!(row.height(), height);
+        assert!(toggle.top() >= row.top() && toggle.bottom() <= row.bottom() - 6.);
+        if name == "Bus" {
+            assert!(!widget(&frame, "Collapse Bus in Arrangement").intersects(toggle));
+        }
+        click(&mut ui, toggle.center(), Modifiers::NONE);
+        let shown = ui.frame(vec![]);
+        assert_eq!(widget(&shown, &format!("{name} automation · Pan")), row);
+        lane(&shown, "Other");
+        if height == 54. {
+            let picker = widget(&shown, "Lead automation destination");
+            assert!(picker.bottom() <= row.bottom() - 6.);
+            assert!(!picker.intersects(toggle));
+        }
+    }
+    let frame = ui.frame(vec![]);
+    assert!(
+        !frame
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Other automation lane"))
+    );
+    let toggle = control(&frame, "Bus automation lane").0;
+    ui.frame(vec![Event::AccessKitActionRequest(
+        egui::accesskit::ActionRequest {
+            target: toggle,
+            action: egui::accesskit::Action::Focus,
+            data: None,
+        },
+    )]);
+    key(&mut ui, egui::Key::Enter);
+    assert_eq!(
+        ui.workspace().arrangement.saved_lanes(&ui.workspace().song),
+        Some(vec![0, 3])
+    );
+    lane(&ui.frame(vec![]), "Bus");
+    assert_eq!(ui.workspace().session.stamp(), before);
+    assert!(!ui.workspace().session.can_undo());
+    let root = tempfile::tempdir().unwrap();
+    let bundle = root.path().join("Compact.nota");
+    assert!(ui.app.save_to(&ui.ctx, &bundle, false));
+    ui.app.workspace = Some(Workspace::new(
+        ProjectDocument::open(&bundle).unwrap(),
+        &ui.ctx,
+        false,
+    ));
+    let reopened = ui.frame(vec![]);
+    assert_eq!(widget(&reopened, "Lead automation · Pan").height(), 54.);
+    assert_eq!(widget(&reopened, "Room automation · Pan").height(), 30.);
+    lane(&reopened, "Bus");
+    lane(&reopened, "Other");
+}
+
+#[test]
+fn f0996_switch_labels_follow_only_pedal_lanes_even_on_short_rows() {
+    for (cc, name) in [
+        (64, "Sustain · CC 64"),
+        (69, "Hold 2 · CC 69"),
+        (128, "Pitch wheel"),
+    ] {
+        let mut ui = bare();
+        let doc = ui.workspace().session.document();
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"][0]["automation"] = json!([{
+            "target":7,"paramIndex":cc, "points":[{"beat":0,"value":0.},{"beat":1,"value":1.}]
+        }]);
+        ui.app.workspace = Some(Workspace::new(
+            doc.with_manifest(manifest).unwrap(),
+            &ui.ctx,
+            false,
+        ));
+        ui.app.dispatch(Action::ToggleAutomationMode, &ui.ctx);
+        let initial = ui.frame(vec![]);
+        let edge = grip(&initial, "Lead");
+        drag(&mut ui, edge, edge - vec2(0., 42.), Modifiers::NONE);
+        for frame in [initial, ui.frame(vec![])] {
+            let row = widget(&frame, &format!("Lead automation · {name}"));
+            let right = Rect::from_min_max(pos2(row.right() - 40., row.top()), row.max);
+            let mut top = right;
+            top.max.y = row.center().y;
+            let mut bottom = right;
+            bottom.min.y = row.center().y;
+            assert_eq!(paints_text(&frame, "On", top), cc != 128);
+            assert_eq!(paints_text(&frame, "Off", bottom), cc != 128);
+        }
+    }
+}

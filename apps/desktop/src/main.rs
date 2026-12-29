@@ -1338,8 +1338,8 @@ impl Desktop {
         {
             if !workspace.session.is_saved_revision() {
                 workspace.session.mark_saved();
-                self.midi_monitor.project_saved(&workspace.session);
             }
+            self.midi_monitor.project_saved(&workspace.session);
             self.status("No unsaved changes");
             return true;
         }
@@ -3323,7 +3323,10 @@ impl Desktop {
                 if self.export_ready()
                     && let Some(workspace) = &self.workspace
                 {
-                    self.modal = Some(Modal::Export(workspace_ui::ExportForm::new(workspace)));
+                    self.modal = Some(Modal::Export(workspace_ui::ExportForm::open(
+                        workspace,
+                        &self.playback,
+                    )));
                 }
             }
             Action::PasteBounced(stamp, location) => self.paste_bounced(ctx, stamp, location),

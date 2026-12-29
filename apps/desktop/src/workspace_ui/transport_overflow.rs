@@ -517,8 +517,11 @@ impl Bar<'_> {
         });
         // Like Nota, mark label-only compaction even though Remote stays on the bar.
         if !fit.hidden.is_empty() || !fit.remote_label {
-            ui.painter()
-                .circle_filled(button.rect.right_top() + vec2(-2.0, 2.0), 2.5, AMBER);
+            ui.painter().circle_filled(
+                button.rect.right_top() + vec2(-2.0, 2.0),
+                2.5,
+                color(AMBER),
+            );
         }
     }
 

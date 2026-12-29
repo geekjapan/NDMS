@@ -66,15 +66,16 @@ pub(in crate::devices_editor) fn show(
     hit: Option<usize>,
     apply: impl FnMut(usize, Edit<'_>) -> bool,
 ) -> Option<Stamp> {
-    show_inner(ui, response, owner, rect, fields, Menu::Handle(hit), apply)
+    show_with_menu(ui, response, owner, rect, fields, Menu::Handle(hit), apply)
 }
 
-enum Menu<'a> {
+pub(in crate::devices_editor) enum Menu<'a> {
+    WithActions(Option<usize>, &'a mut dyn FnMut(&mut Ui, usize)),
     Handle(Option<usize>),
     Pad(Card<'a>, Chain<'a>, usize),
 }
 
-fn show_inner(
+pub(in crate::devices_editor) fn show_with_menu(
     ui: &mut Ui,
     response: &Response,
     owner: (DeviceId, Stamp),
@@ -84,7 +85,12 @@ fn show_inner(
     mut apply: impl FnMut(usize, Edit<'_>) -> bool,
 ) -> Option<Stamp> {
     let (device, stamp) = owner;
+    let mut actions = None;
     let (hit, automation) = match menu {
+        Menu::WithActions(hit, draw) => {
+            actions = Some(draw);
+            (hit, None)
+        }
         Menu::Handle(hit) => (hit, None),
         Menu::Pad(card, chain, index) => {
             (Some(0), super::instrument_automation(card, chain, index))
@@ -102,6 +108,9 @@ fn show_inner(
             ui.close();
             return;
         };
+        if let Some(draw) = &mut actions {
+            draw(ui, handle);
+        }
         ui.label(field.label);
         if ui.button("Type value…").clicked() {
             open = Some(handle);
@@ -328,7 +337,7 @@ pub(in crate::devices_editor) fn instrument_pad(
     } else {
         Menu::Handle(Some(0))
     };
-    show_inner(
+    show_with_menu(
         ui,
         response,
         (card.id, chain.session.stamp()),

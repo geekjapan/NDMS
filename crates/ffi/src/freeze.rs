@@ -11,7 +11,7 @@ use std::{
 };
 
 use ndms_engine::{
-    RenderError,
+    FrozenPlaybackSources, RenderError,
     freeze_blob::{Frozen, MAX_FRAMES, Mapping, Routing, capture_profile, valid_rate},
 };
 use ndms_media::Audio;
@@ -21,8 +21,6 @@ use serde_json::Value;
 use crate::{NotaEngine, NotaResult, access, state::Engine};
 
 pub use paste::nota_track_paste_audio_frames;
-
-type PlaybackSource = ndms_engine::FrozenPlaybackSource;
 
 #[derive(Default)]
 pub(crate) struct FreezeState {
@@ -84,7 +82,7 @@ impl FreezeState {
         doc: &ProjectDocument,
         rate: impl Into<f64>,
         tracks: &[i32],
-    ) -> Result<Vec<PlaybackSource>, NotaResult> {
+    ) -> Result<FrozenPlaybackSources, NotaResult> {
         self.playback_sources(doc, rate.into(), |id| {
             tracks.iter().position(|&track| track == id)
         })
@@ -177,18 +175,16 @@ impl FreezeState {
         doc: &ProjectDocument,
         rate: f64,
         mut track_index: impl FnMut(i32) -> Option<usize>,
-    ) -> Result<Vec<PlaybackSource>, RenderError> {
+    ) -> Result<FrozenPlaybackSources, RenderError> {
         if self.frozen.is_empty() {
-            return Ok(Vec::new());
+            return Ok(FrozenPlaybackSources::default());
         }
         let tempo = ndms_transport::TempoMap::from_manifest(doc.manifest())?;
-        self.frozen
+        let states = self
+            .frozen
             .iter()
-            .filter_map(|(&id, frozen)| {
-                let index = track_index(id)?;
-                Some(frozen.playback_source(index, &tempo, rate))
-            })
-            .collect()
+            .filter_map(|(&id, frozen)| Some((track_index(id)?, frozen)));
+        FrozenPlaybackSources::from_states(states, &tempo, rate)
     }
 }
 
@@ -475,8 +471,10 @@ mod tests {
         };
         let mut expected = [[0.0; 2]; 512];
         expected[273] = [0.1875, 0.0];
-        let unmuted = render(None, false);
-        assert_eq!(unmuted.iter().map(|frame| frame[0]).sum::<f32>(), 0.1875);
+        let mut legacy_mix = [[0.0; 2]; 512];
+        legacy_mix[257] = [0.125, 0.0];
+        legacy_mix[273] = [0.0625, 0.0];
+        assert!(render(None, false) == legacy_mix);
         assert!(render(Some(0), false) == expected);
         assert!(render(Some(0), true) == expected);
         let legacy = render(None, true);

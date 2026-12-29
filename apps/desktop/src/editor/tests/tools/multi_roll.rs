@@ -845,7 +845,7 @@ fn track_mode_edits_the_whole_track_and_external_references_are_read_only() {
     roll.editor.reference_clips = std::mem::take(&mut roll.editor.tool_clips);
     let song = Song::read(&roll.session, &roll.assets);
     let own = track_color(song.tracks[0].color).gamma_multiply(0.8);
-    let ghost = mix(WELL, track_color(song.tracks[1].color), 0.25);
+    let ghost = mix(themed(WELL), track_color(song.tracks[1].color), 0.25);
     let painted = |output: &egui::FullOutput, fill| {
         output
             .shapes
@@ -1499,7 +1499,9 @@ fn expression_lane(roll: &mut Roll, name: &str) -> Rect {
         .into_iter()
         .find_map(|s| match s.shape {
             Shape::Rect(r)
-                if r.fill == WELL && r.rect.top() > canvas.bottom() && r.rect.height() > 15. =>
+                if r.fill == themed(WELL)
+                    && r.rect.top() > canvas.bottom()
+                    && r.rect.height() > 15. =>
             {
                 Some(r.rect)
             }
