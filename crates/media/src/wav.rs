@@ -68,9 +68,9 @@ impl WaveFormat {
         let block_align = le_u16(&fmt[12..14]);
         let bits = le_u16(&fmt[14..16]);
 
-        if !(matches!(channels, 1 | 2) || chamber && channels == 4) {
+        if !(matches!(channels, 1 | 2) || chamber && channels > 0) {
             return Err(MediaError::UnsupportedWav(if chamber {
-                "expected mono, stereo, or four-channel audio"
+                "expected at least one channel"
             } else {
                 "expected mono or stereo"
             }));
@@ -116,7 +116,7 @@ impl WaveFormat {
             (3, 64) => Encoding::Float64,
             _ => return Err(MediaError::UnsupportedWav("unknown encoding or bit depth")),
         };
-        if block_align != channels * encoding.bytes()
+        if channels.checked_mul(encoding.bytes()) != Some(block_align)
             || sample_rate.checked_mul(u32::from(block_align)) != Some(byte_rate)
         {
             return Err(MediaError::InvalidWav(
@@ -299,7 +299,7 @@ impl WavReader {
         Self::open_channels(file, max_bytes, false)
     }
 
-    /// Open an impulse-response WAV, preserving the interleaved order of four-channel sources.
+    /// Open an impulse-response WAV, preserving all channels in file order.
     pub fn open_chamber(file: File) -> Result<Self, MediaError> {
         Self::open_channels(file, u64::MAX, true)
     }
@@ -345,18 +345,60 @@ impl WavReader {
 
     /// Check the entire stream, including non-finite samples, without retaining the PCM.
     pub fn validate_samples(&mut self) -> Result<(), MediaError> {
+        if self.channels() > 4 {
+            let mut out = vec![0.; usize::from(self.channels()).max(8192)];
+            let mut start = 0;
+            while start < self.len() {
+                start += self.read_interleaved_frames(start, &mut out)?;
+            }
+            return Ok(());
+        }
         self.layout
             .decode::<4>(&mut self.input, 0, self.layout.frames, |_| {})
     }
 
     /// Decode at most `out.len()` frames, leaving any tail after EOF untouched.
     pub fn read_frames(&mut self, start: usize, out: &mut [[f32; 2]]) -> Result<usize, MediaError> {
-        if self.channels() == 4 {
-            return Err(MediaError::UnsupportedWav(
-                "use the four-channel WAV reader",
-            ));
+        if self.channels() > 2 {
+            return Err(MediaError::UnsupportedWav("use the interleaved WAV reader"));
         }
         self.read_channel_frames(start, out)
+    }
+
+    /// Read complete frames in source order, including channels used only for onset detection.
+    pub fn read_interleaved_frames(
+        &mut self,
+        start: usize,
+        out: &mut [f32],
+    ) -> Result<usize, MediaError> {
+        let channels = usize::from(self.channels());
+        let frames = (out.len() / channels).min(self.len().saturating_sub(start));
+        if frames == 0 {
+            return Ok(0);
+        }
+        let format = &self.layout.format;
+        let size = usize::from(format.encoding.bytes());
+        self.input.seek(SeekFrom::Start(
+            self.layout.data_offset + (start * format.frame_size()) as u64,
+        ))?;
+        // Split on samples so a frame can be larger than the scratch buffer.
+        let mut buffer = [0; 8192];
+        let mut index = 0;
+        for samples in out[..frames * channels].chunks_mut(buffer.len() / size) {
+            let bytes = &mut buffer[..samples.len() * size];
+            self.input.read_exact(bytes)?;
+            for (sample, bytes) in samples.iter_mut().zip(bytes.chunks_exact(size)) {
+                *sample = format.encoding.decode(bytes);
+                if !sample.is_finite() {
+                    return Err(MediaError::NonFiniteSample {
+                        frame: start + index / channels,
+                        channel: index % channels,
+                    });
+                }
+                index += 1;
+            }
+        }
+        Ok(frames)
     }
 
     pub fn read_quad_frames(

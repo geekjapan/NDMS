@@ -51,10 +51,24 @@ pub struct DecodedAudio {
 pub struct DecodedChamberIr {
     pub audio: Audio,
     pub right_input: Option<Audio>,
+    /// Peak per frame of discarded paths (empty when all channels are retained).
+    pub extra_peaks: Vec<f32>,
+    /// Source metadata, including the original channel count.
     pub metadata: AudioMetadata,
 }
 
-/// Decode a bounded Chamber source while retaining its four convolution paths in file order.
+impl DecodedChamberIr {
+    /// Number of paths persisted by Chamber.cpp:568.
+    pub fn retained_channels(&self) -> u16 {
+        match self.metadata.channels {
+            1 => 1,
+            2 | 3 => 2,
+            _ => 4,
+        }
+    }
+}
+
+/// Decode a bounded Chamber source while retaining up to four convolution paths in file order.
 pub fn decode_chamber_ir(
     file: File,
     max_frames: usize,
@@ -62,16 +76,19 @@ pub fn decode_chamber_ir(
 ) -> Result<DecodedChamberIr, ImportError> {
     let blocks = AudioBlocks::open_channels(file, true, true)?;
     let mut metadata = blocks.metadata();
-    if metadata.channels != 4 {
+    if metadata.channels <= 2 {
         let decoded = decode_blocks(blocks, max_frames, cancelled)?;
         return Ok(DecodedChamberIr {
             audio: decoded.audio,
             right_input: None,
+            extra_peaks: Vec::new(),
             metadata: decoded.metadata,
         });
     }
-    // Four-channel PCM consumes twice as much memory as a stereo source.
-    let max_frames = max_frames / 2;
+    let channels = usize::from(metadata.channels);
+    let retained = if channels >= 4 { 4 } else { 2 };
+    // The budget is in stereo frames. Account for all decoded channels.
+    let max_frames = max_frames.saturating_mul(2) / channels;
     if metadata
         .frames
         .is_some_and(|frames| frames > max_frames as u64)
@@ -79,42 +96,61 @@ pub fn decode_chamber_ir(
         return Err(ImportError::TooLarge);
     }
     let mut left = Vec::new();
-    let mut right = Vec::new();
-    let mut append = |frames: &[[f32; 4]]| {
+    let mut right = (retained == 4).then(Vec::new);
+    let mut extra_peaks = Vec::new();
+    let mut append = |samples: &[f32]| {
         if cancelled() {
             return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+        }
+        let frames = samples.chunks_exact(channels);
+        if !frames.remainder().is_empty() {
+            return Err(ImportError::InvalidAudio("truncated audio frame"));
         }
         if frames.len() > max_frames - left.len() {
             return Err(ImportError::TooLarge);
         }
         left.try_reserve(frames.len())
             .map_err(|_| ImportError::TooLarge)?;
-        right
-            .try_reserve(frames.len())
-            .map_err(|_| ImportError::TooLarge)?;
-        for &[ll, lr, rl, rr] in frames {
-            if ![ll, lr, rl, rr].iter().all(|sample| sample.is_finite()) {
+        if let Some(right) = &mut right {
+            right
+                .try_reserve(frames.len())
+                .map_err(|_| ImportError::TooLarge)?;
+        }
+        if channels > retained {
+            extra_peaks
+                .try_reserve(frames.len())
+                .map_err(|_| ImportError::TooLarge)?;
+        }
+        for frame in frames {
+            if !frame.iter().all(|sample| sample.is_finite()) {
                 return Err(ImportError::InvalidAudio("non-finite sample"));
             }
-            left.push([ll, lr]);
-            right.push([rl, rr]);
+            left.push([frame[0], frame[1]]);
+            if let Some(right) = &mut right {
+                right.push([frame[2], frame[3]]);
+            }
+            if channels > retained {
+                extra_peaks.push(
+                    frame[retained..]
+                        .iter()
+                        .fold(0f32, |peak, v| peak.max(v.abs())),
+                );
+            }
         }
         Ok(())
     };
     let count = match blocks.source {
         BlockSource::Wav(mut reader) => {
-            let mut block = vec![[0.0; 4]; reader.len().min(8192)];
+            let mut block = vec![0.0; reader.len().min((8192 / channels).max(1)) * channels];
             let mut offset = 0;
             while offset < reader.len() {
-                let count = reader.read_quad_frames(offset, &mut block)?;
-                append(&block[..count])?;
+                let count = reader.read_interleaved_frames(offset, &mut block)?;
+                append(&block[..count * channels])?;
                 offset += count;
             }
             offset as u64
         }
-        BlockSource::Compressed(stream) => {
-            stream.read_samples_up_to(u64::MAX, |samples| append(samples.as_chunks::<4>().0))?
-        }
+        BlockSource::Compressed(stream) => stream.read_samples_up_to(u64::MAX, append)?,
         BlockSource::Aiff(_) => unreachable!("AIFF sources currently have at most two channels"),
     };
     metadata.frames = Some(count);
@@ -124,7 +160,8 @@ pub fn decode_chamber_ir(
     };
     Ok(DecodedChamberIr {
         audio: audio(left),
-        right_input: Some(audio(right)),
+        right_input: right.map(audio),
+        extra_peaks,
         metadata,
     })
 }
@@ -607,10 +644,10 @@ impl PacketStream {
         let channels = match params.channels.map(|channels| channels.count()) {
             Some(1) => 1,
             Some(2) => 2,
-            Some(4) if chamber => 4,
+            Some(channels) if chamber && channels > 2 => channels as u16,
             _ => {
                 return Err(ImportError::Unsupported(if chamber {
-                    "expected mono, stereo, or four-channel audio"
+                    "expected at least one channel"
                 } else {
                     "expected mono or stereo"
                 }));

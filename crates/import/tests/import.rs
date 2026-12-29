@@ -86,6 +86,56 @@ fn decodes_real_flac_and_mp3_by_content_with_gapless_frame_positions() {
 }
 
 #[test]
+fn chamber_wav_accepts_wide_sources_without_changing_stereo_import() {
+    // Chamber.cpp:564-598 measures all input channels, then keeps the first 2 or 4.
+    for width in [3u16, 5, 6, 8, 4097] {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("wide.wav");
+        let open = || File::open(&file).unwrap();
+        let frames = 8;
+        let bytes = u32::from(width) * 4 * frames;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((bytes + 36).to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0\x03\0");
+        wav.extend(width.to_le_bytes());
+        wav.extend(48000u32.to_le_bytes());
+        wav.extend((48000 * u32::from(width) * 4).to_le_bytes());
+        wav.extend((width * 4).to_le_bytes());
+        wav.extend(b"\x20\0data");
+        wav.extend(bytes.to_le_bytes());
+        for i in 0..frames {
+            for c in 0..width {
+                wav.extend((i as f32 - f32::from(c)).to_le_bytes());
+            }
+        }
+        fs::write(&file, &wav).unwrap();
+        assert!(decode(&file).is_err());
+        let budget = bytes as usize / 8;
+        let decoded = decode_chamber_ir(open(), budget, || false).unwrap();
+        assert_eq!(decoded.metadata.channels, width);
+        assert_eq!(decoded.retained_channels(), if width == 3 { 2 } else { 4 });
+        assert_eq!(decoded.extra_peaks[0], f32::from(width - 1));
+        assert_eq!(decoded.audio.frames[7], [7., 6.]);
+        if width == 3 {
+            assert!(decoded.right_input.is_none());
+        } else {
+            assert_eq!(decoded.right_input.unwrap().frames[7], [5., 4.]);
+        }
+        assert!(matches!(
+            decode_chamber_ir(open(), budget - 1, || false),
+            Err(ImportError::TooLarge)
+        ));
+        assert!(
+            matches!(decode_chamber_ir(open(), budget, || true), Err(ImportError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted)
+        );
+        let pos = wav.len() - 4;
+        wav[pos..].copy_from_slice(&f32::NAN.to_le_bytes());
+        fs::write(&file, &wav).unwrap();
+        assert!(decode_chamber_ir(open(), budget, || false).is_err());
+    }
+}
+
+#[test]
 fn chamber_flac_retains_both_input_pairs_and_enforces_decode_limits() {
     let mut fixture = tempfile::tempfile().unwrap();
     // Generated from 64 frames of four-channel 48 kHz PCM16 with two sparse impulses.
