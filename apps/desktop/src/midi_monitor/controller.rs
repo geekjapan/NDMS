@@ -36,12 +36,13 @@ pub(super) struct PeerPacket {
 const STORAGE_KEY: &str = "midi-controller-mappings";
 const PROFILE_KEY: &str = "midi-controller-local-profile";
 
-#[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
+#[derive(Default, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 struct OwnerProfile {
     source: Option<Port>,
     choice: Option<String>,
     pickup: Option<bool>,
+    paused: bool,
 }
 
 pub(super) struct ScriptLearn {
@@ -66,7 +67,8 @@ pub(super) struct Controller {
     pub(super) preferences: Preferences,
     pub(super) profile: Runtime,
     pub(super) surface: surface::Surface,
-    owner_profile: OwnerProfile,
+    owner_profiles: Vec<OwnerProfile>,
+    pub(super) profile_save_pending: bool,
     profile_editor: Option<ProfileEditor>,
     profile_editor_frame: u64,
     pub(super) verified_profile_port: Option<Port>,
@@ -526,12 +528,18 @@ impl Controller {
             .and_then(|storage| eframe::get_value(storage, mappings))
             .unwrap_or_default();
         preferences.validate();
-        let owner_profile: OwnerProfile = storage
-            .and_then(|storage| eframe::get_value(storage, profile))
+        let owner_profiles = storage
+            .and_then(|storage| {
+                eframe::get_value(storage, profile).or_else(|| {
+                    eframe::get_value::<OwnerProfile>(storage, profile)
+                        .filter(|entry| entry.source.is_some())
+                        .map(|entry| vec![entry])
+                })
+            })
             .unwrap_or_default();
         let mut controller = Self {
             preferences,
-            owner_profile,
+            owner_profiles,
             ..Self::default()
         };
         controller.restore_owner_profile();
@@ -547,14 +555,42 @@ impl Controller {
         preferences.validate();
         preferences.discard_session_only_bindings();
         eframe::set_value(storage, mappings, &preferences);
-        eframe::set_value(storage, profile, &self.owner_profile);
+        eframe::set_value(storage, profile, &self.owner_profiles);
     }
 
     fn restore_owner_profile(&mut self) {
-        if self.owner_profile.source == self.preferences.source {
-            self.profile.choice.clone_from(&self.owner_profile.choice);
-            self.profile.pickup_choice = self.owner_profile.pickup;
+        let saved = self
+            .owner_profiles
+            .iter()
+            .find(|entry| entry.source == self.preferences.source);
+        self.profile.choice = saved.and_then(|entry| entry.choice.clone());
+        self.profile.pickup_choice = saved.and_then(|entry| entry.pickup);
+        self.listening_paused = saved.is_some_and(|entry| entry.paused);
+    }
+
+    pub(super) fn remember_profile(&mut self) {
+        if self.test.is_some() || self.preferences.source.is_none() {
+            return;
         }
+        let updated = OwnerProfile {
+            source: self.preferences.source.clone(),
+            choice: self.profile.choice.clone(),
+            pickup: self.profile.pickup_choice,
+            paused: self.listening_paused,
+        };
+        if let Some(saved) = self
+            .owner_profiles
+            .iter_mut()
+            .find(|entry| entry.source == updated.source)
+        {
+            if *saved == updated {
+                return;
+            }
+            *saved = updated;
+        } else {
+            self.owner_profiles.push(updated);
+        }
+        self.profile_save_pending = true;
     }
 
     pub(super) fn show_profile(&mut self, ui: &mut Ui, catalog: &Catalog) {
@@ -562,11 +598,7 @@ impl Controller {
         catalog.show_assignment(ui, &mut self.profile, self.verified_profile_port.as_ref());
         if previous != (self.profile.choice.clone(), self.profile.pickup_choice) {
             self.profile_configuration_changed();
-            self.owner_profile = OwnerProfile {
-                source: self.preferences.source.clone(),
-                choice: self.profile.choice.clone(),
-                pickup: self.profile.pickup_choice,
-            };
+            self.remember_profile();
             self.surface.reset_pickup();
         }
         self.rematch_profile(catalog);
@@ -783,6 +815,7 @@ impl Controller {
             if self.input.is_some() {
                 if self.listening_paused && ui.button("Resume monitoring").clicked() {
                     self.listening_paused = false;
+                    self.remember_profile();
                     self.sync_surface_claim();
                 }
                 if ui.add(quiet_button("Disconnect input")).clicked() {
@@ -1282,7 +1315,6 @@ impl Controller {
         self.minilab_pair = false;
         self.minilab_movement = None;
         self.arm(None);
-        self.listening_paused = false;
         self.activity.clear();
         self.held.clear();
         self.received = 0;
@@ -2451,6 +2483,7 @@ mod tests {
     mod feedback;
     mod gamepad_learn;
     mod hosted_learn;
+    mod port_profiles;
     mod rack_learn;
     mod tool_learn;
 
@@ -2646,13 +2679,18 @@ mod tests {
     fn f1055_owner_protocol_persists_without_opening_ports() {
         let mut controller = Controller::default();
         controller.preferences.source = Some(source());
-        controller.owner_profile = OwnerProfile {
-            source: controller.preferences.source.clone(),
-            choice: Some("hui".into()),
-            pickup: Some(true),
-        };
         let mut storage = Storage::default();
         controller.save(&mut storage);
+        eframe::set_value(
+            &mut storage,
+            PROFILE_KEY,
+            &OwnerProfile {
+                source: controller.preferences.source.clone(),
+                choice: Some("hui".into()),
+                pickup: Some(true),
+                ..Default::default()
+            },
+        );
         let mut restored = Controller::load(Some(&storage));
         let catalog = Catalog::default();
         restored.rematch_profile(&catalog);

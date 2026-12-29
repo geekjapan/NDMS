@@ -528,6 +528,8 @@ impl Monitor {
                 }
                 if let Some(enabled) = enabled {
                     set_listening(controller, *enabled);
+                } else if pickup.is_some() || profile.is_some() {
+                    controller.remember_profile();
                 }
                 controller_info(uid, name, controller, session)
             }
@@ -611,6 +613,7 @@ fn set_listening(controller: &mut Controller, enabled: bool) {
 
 fn set_listening_state(controller: &mut Controller, enabled: bool) {
     controller.listening_paused = !enabled;
+    controller.remember_profile();
     if !enabled {
         controller.script_learn = None;
         controller.profile.reset_pickup();

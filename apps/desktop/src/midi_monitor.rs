@@ -65,7 +65,6 @@ pub(crate) struct GamepadActivity {
 
 #[derive(Default)]
 pub struct Monitor {
-    profile_save_pending: bool,
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     controller: Controller,
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -139,12 +138,15 @@ impl Monitor {
         Self::default()
     }
 
-    pub(crate) fn save_pending_profile(&mut self, storage: &mut dyn eframe::Storage) -> bool {
-        if !std::mem::take(&mut self.profile_save_pending) {
-            return false;
+    pub(crate) fn save_pending_profile(&mut self, _storage: &mut dyn eframe::Storage) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        if std::mem::take(&mut self.controller.profile_save_pending)
+            | std::mem::take(&mut self.companion.profile_save_pending)
+        {
+            self.save(_storage);
+            return true;
         }
-        self.save(storage);
-        true
+        false
     }
 
     pub fn save(&self, _storage: &mut dyn eframe::Storage) {
@@ -290,7 +292,7 @@ impl Monitor {
             capture_active,
             verify_port,
         ) {
-            self.profile_save_pending = true;
+            self.controller.profile_save_pending = true;
             self.reload_profiles(|| true);
         }
     }
