@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::{
-    Access, BATCH_TOOLS, ClipKind, Command, DeviceKind, EditInput, ProjectSession, Toolsets,
-    TrackId, TrackKind, TransportView, Value, catalog, clip_at, device, json, number, parse_notes,
-    project_command, query, track_at,
+    Access, BATCH_TOOLS, ClipKind, Command, DeviceKind, EditInput, ProjectSession, SkillSource,
+    Toolsets, TrackId, TrackKind, TransportView, Value, catalog, clip_at, device, json, number,
+    parse_notes, project_command, query, track_at,
 };
 use ndms_assistant::ToolDescriptor;
 use ndms_session::DeviceId;
@@ -138,6 +138,18 @@ impl Toolsets {
                 read_only: tool.access != Access::Change,
             })
             .collect()
+    }
+
+    /// Query the local references, with the skills of `source`.
+    pub fn assistant_reference(
+        &self,
+        name: &str,
+        args: Value,
+        source: &SkillSource,
+    ) -> Option<Result<Value, String>> {
+        REFERENCES
+            .contains(&name)
+            .then(|| source.read(|skills| self.reference(name, args, skills)))
     }
 
     pub fn assistant_read(
