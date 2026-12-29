@@ -116,24 +116,6 @@ impl Envelope {
         !matches!(self.stage, Stage::Off | Stage::Release)
     }
 
-    pub(crate) fn stage_progress(self, sustain: f32) -> f32 {
-        let level = self.level;
-        let progress = match self.stage {
-            Stage::Attack => level,
-            Stage::Decay if sustain < 1.0 => (1.0 - level) / (1.0 - sustain),
-            Stage::Release => {
-                if self.previous == Stage::Release && self.from > 0.0 {
-                    1.0 - level / self.from
-                } else {
-                    1.0 - level
-                }
-            }
-            Stage::Off => 0.0,
-            _ => 1.0,
-        };
-        progress.clamp(0.0, 1.0)
-    }
-
     pub fn tick(&mut self, params: &Adsr) {
         self.advance::<false>(params);
     }

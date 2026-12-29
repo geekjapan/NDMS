@@ -474,3 +474,65 @@ fn f1121_operator_limits_harmonics_and_normalizes_short_reads_before_master_gain
     assert_eq!(short[0], 1.);
     assert!(short[1].is_nan());
 }
+
+#[test]
+fn f1121_aurora_follows_the_last_trigger_without_bending_the_progress_twice() {
+    let mut synth = instrument(
+        5,
+        &[
+            ("attack", 0.),
+            ("env2attack", 0.),
+            ("envexp", 1.),
+            ("env2exp", 0.),
+            ("mono", 0.),
+            ("release", 0.),
+        ],
+    );
+    let scope = synth.observe_synth_scope().unwrap();
+    let mut audio = [[0.; 2]; 1024];
+    let mut data = [0.; 10];
+    synth.process(&mut audio[..12], &[note(1, 69, true)]);
+    scope.read(&mut data);
+    assert_eq!([data[6], data[8]], [0.; 2]);
+    assert!((data[7] - 0.25).abs() < 1e-6, "{data:?}");
+    assert_eq!(data[9], 0.);
+    synth.process(&mut audio[..12], &[]);
+    scope.read(&mut data);
+    assert!((data[7] - 0.5).abs() < 1e-6);
+    assert!((data[9] - 1. / 3.).abs() < 1e-6);
+    synth.process(&mut audio, &[]);
+    synth.process(&mut audio[..12], &[note(2, 57, true)]);
+    synth.process(&mut audio, &[note(2, 57, false)]);
+    scope.read(&mut data);
+    assert_eq!(data[4], 1.);
+    assert!(data[0] >= 0.);
+    assert_eq!(data[6..], IDLE);
+}
+
+#[test]
+fn f1121_sampler_uses_time_progress_even_when_the_envelope_level_is_curved() {
+    let mut synth = Instrument::prepare_embedded_sampler(
+        ndms_media::Audio {
+            sample_rate: 48000,
+            frames: vec![[0.2; 2]; 4800],
+        },
+        60,
+        true,
+        None,
+        48000,
+    )
+    .unwrap();
+    synth.set_automated_parameter(10, 0.);
+    synth.set_automated_parameter(29, 1.);
+    let scope = synth.observe_synth_scope().unwrap();
+    let mut data = [0.; 10];
+    let mut block = [[0.; 2]; 6];
+    synth.process(&mut block, &[note(1, 60, true)]);
+    scope.read(&mut data);
+    assert!(data[2] > 0.55);
+    assert_eq!(data[8], 0.);
+    assert!((data[9] - 0.25).abs() < 1e-6, "{data:?}");
+    synth.process(&mut block, &[]);
+    scope.read(&mut data);
+    assert!((data[9] - 0.5).abs() < 1e-6);
+}
