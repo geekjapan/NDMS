@@ -97,6 +97,7 @@ fn synthetic_worker(gate: &Path) {
         unsafe { File::from_raw_fd(fd) }
     };
     let (mut input, mut output) = (stream(3), stream(4));
+    let instrument = gate.with_file_name("capture-midi").is_file();
     let mut info = PluginInfo {
         descriptor: PluginDescriptor {
             id: ID,
@@ -104,13 +105,13 @@ fn synthetic_worker(gate: &Path) {
             vendor: None,
             category: None,
             version: 1,
-            instrument: false,
+            instrument,
         },
         sample_rate: f64::from(RATE),
         latency_frames: INTRINSIC as u32,
         parameter_timing: ParameterTiming::SampleOffset,
         supports_offline_info: gate.with_file_name("report-latency").is_file(),
-        instrument: false,
+        instrument,
         parameters: vec![],
     };
     let mut offline_mode = false;
@@ -124,6 +125,20 @@ fn synthetic_worker(gate: &Path) {
             }
             Request::Process { .. } if gate.with_file_name("short-reply").is_file() => {
                 Reply::Audio(vec![[1.0; 2]; 63])
+            }
+            Request::Process { midi, .. } if instrument => {
+                let mut audio = vec![[0.0; 2]; BLOCK_FRAMES];
+                for event in &midi {
+                    if event.data[0] & 0xf0 == 0x90 {
+                        audio[event.frame_offset as usize] = [0.25; 2];
+                    }
+                }
+                if !midi.is_empty() {
+                    let tmp = gate.with_file_name("incoming-midi");
+                    fs::write(&tmp, serde_json::to_vec(&midi).unwrap()).unwrap();
+                    fs::rename(tmp, gate.with_file_name("received-midi")).unwrap();
+                }
+                Reply::Audio(audio)
             }
             Request::Process { input, .. } => {
                 if !gate.is_file() {
@@ -545,4 +560,122 @@ fn changed_live_latency_requires_preparation_and_keeps_fallback_aligned() {
             [0.5, 0.25].map(|sample| sample * FRAC_1_SQRT_2),
         )]
     );
+}
+
+#[test]
+fn instrument_worker_receives_the_same_member_messages_live_offline_and_in_a_rack() {
+    use ndms_engine::PreparedOfflineRackInstrument;
+    use ndms_racks::{Chain, Child, HostedInstrumentAddress, RackKind, RackState};
+
+    let address = HostedInstrumentAddress {
+        drum: None,
+        chain: 0,
+    };
+    for rack in [false, true] {
+        let mut doc = ProjectDocument::new();
+        let instrument = if rack {
+            let mut state = RackState::empty(RackKind::Instrument);
+            state.chains.push(Chain {
+                instrument: Child {
+                    plugin_id: ID.to_string(),
+                    ..Child::default()
+                },
+                ..Chain::default()
+            });
+            let (project, reference) = doc.with_plugin_state(&state.encode().unwrap()).unwrap();
+            doc = project;
+            json!({"kind":3,"state":reference})
+        } else {
+            json!({"kind":-1,"pluginId":ID.to_string()})
+        };
+        let doc = doc
+            .with_manifest(json!({
+                "formatVersion":39,"transport":{"bpm":120},
+                "tracks":[{"type":1,"instrument":instrument,"midiClips":[{"lengthBeats":1,
+                    "notes":[{"pitch":60,"start":5.0/24000.0,"length":32.0/24000.0,
+                        "mpe":{"bendRoute":[0,1536],"bend":[0,24],"pressure":[0,1],"slide":[0,0]}}]
+                }]}]
+            }))
+            .unwrap();
+
+        for live in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let worker = synthetic_worker_command(root.path());
+            fs::write(root.path().join("capture-midi"), []).unwrap();
+            let received = root.path().join("received-midi");
+            if live {
+                let (mut control, endpoint) = start_playback_for_callback(
+                    PlaybackConfig {
+                        worker,
+                        id: ID,
+                        sample_rate: RATE,
+                        initial_state: None,
+                        timeout: TIMEOUT,
+                    },
+                    BLOCK_FRAMES,
+                )
+                .unwrap();
+                assert!(
+                    matches!(next_event(&mut control),PluginEvent::Ready(info) if info.instrument)
+                );
+                let control = Arc::new(Mutex::new(control));
+                let insert = if rack {
+                    PreparedHostedInsert::new_rack_instrument(0, address, endpoint, control)
+                } else {
+                    PreparedHostedInsert::new_instrument(0, endpoint, control)
+                }
+                .unwrap();
+                let mut renderer =
+                    Renderer::prepare_with_hosted_inserts(&doc, RATE, vec![insert]).unwrap();
+                renderer.process(&mut [[0.0; 2]; BLOCK_FRAMES]);
+                let deadline = Instant::now() + TIMEOUT;
+                while !received.is_file() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "no MIDI packet from instrument worker"
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                }
+            } else {
+                let host = PluginHost::open(&worker, ID, RATE, TIMEOUT).unwrap();
+                let mut renderer = if rack {
+                    let insert = PreparedOfflineRackInstrument::new(0, address, host).unwrap();
+                    HostedOfflineRenderer::prepare_with_rack_plugins(
+                        &doc,
+                        RATE,
+                        vec![],
+                        vec![],
+                        vec![insert],
+                        &Default::default(),
+                        ndms_engine::StreamingPolicy::Memory,
+                    )
+                } else {
+                    let insert = PreparedOfflineHostedInsert::new_instrument(0, host).unwrap();
+                    HostedOfflineRenderer::prepare(&doc, RATE, vec![insert])
+                }
+                .unwrap();
+                let audio = renderer.render(128, 17).unwrap();
+                assert!(audio.frames.iter().flatten().any(|x| x.abs() > 1e-5));
+            }
+            let events: Vec<ndms_plugins::MidiEvent> =
+                serde_json::from_slice(&fs::read(received).unwrap()).unwrap();
+            let messages: Vec<_> = events
+                .iter()
+                .map(|event| (event.frame_offset, event.data, event.note_id))
+                .collect();
+            assert_eq!(
+                messages,
+                [
+                    (5, [0x91, 60, 127], Some(0)),
+                    (5, [0xe1, 127, 95], None),
+                    (5, [0xd1, 127, 0], None),
+                    (5, [0xb1, 74, 0], None),
+                    (37, [0x81, 60, 0], Some(0)),
+                    (37, [0xe1, 0, 64], None),
+                    (37, [0xd1, 0, 0], None),
+                    (37, [0xb1, 74, 64], None)
+                ]
+            );
+        }
+    }
 }
