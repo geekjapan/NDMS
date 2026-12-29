@@ -739,7 +739,6 @@ impl TrackMidi {
             .as_array()
             .map_or(&[][..], Vec::as_slice);
         let mut automation = MidiAutomation::prepare(doc, track, devices, location)?;
-        let automated = automation.iter().any(MidiAutomation::active);
         let prepare_leaf = |track: &Value, first| {
             MidiChain::prepare(track, rate, tempo)
                 .map(|chain| MidiStage::Leaf(first, chain))
@@ -748,10 +747,9 @@ impl TrackMidi {
                     source,
                 })
         };
-        if !automated
-            && !devices
-                .iter()
-                .any(|device| matches!(device["kind"].as_i64(), Some(6 | 7)))
+        if !devices
+            .iter()
+            .any(|device| matches!(device["kind"].as_i64(), Some(6 | 7)))
         {
             let leaf = prepare_leaf(track, 0)?;
             if matches!(&leaf, MidiStage::Leaf(_, chain) if chain.is_empty()) {
@@ -771,12 +769,6 @@ impl TrackMidi {
         for (index, device) in devices.iter().enumerate() {
             let kind = match device["kind"].as_i64() {
                 Some(kind @ (6 | 7)) => kind,
-                _ if automated => {
-                    leaf_track["midiEffects"] = Value::Array(vec![device.clone()]);
-                    stages.push(prepare_leaf(&leaf_track, index)?);
-                    first = index + 1;
-                    continue;
-                }
                 _ => continue,
             };
             if first < index {
@@ -856,7 +848,7 @@ impl TrackMidi {
                     return;
                 }
                 MidiStage::Rack(slot, _) if device == *slot => {
-                    stage.set_automated(child, parameter, value);
+                    stage.set_automated(0, child, parameter, value);
                     return;
                 }
                 _ => {}
@@ -962,25 +954,28 @@ impl TrackMidi {
                 intermediate.as_mut_slice()
             };
             output.clear();
-            let automation = (!matches!(sampling, Sampling::Stopped))
-                .then(|| stage.slot())
-                .flatten()
-                .and_then(|slot| self.automation.get(slot))
-                .filter(|automation| automation.active());
+            // Keep adjacent leaves in one chain so each device sees the
+            // duration produced upstream, including an unknown live duration.
+            let automation = match stage {
+                _ if matches!(sampling, Sampling::Stopped) => &[][..],
+                MidiStage::Leaf(first, chain) => &self.automation[*first..*first + chain.len()],
+                MidiStage::Rack(slot, _) => std::slice::from_ref(&self.automation[*slot]),
+                MidiStage::Custom(..) => &[],
+            };
             let mut offset = 0;
             let mut note_limit = MAX_BLOCK_NOTES;
             while offset < frames {
                 let frame = start.saturating_add(u64::from(offset));
                 let beat = clock.beat(frame);
                 let mut span = (frames - offset) as usize;
-                if let Some(automation) = automation {
+                for (slot, automation) in automation.iter().enumerate() {
                     automation.apply(
                         (clock, sampling),
                         frame,
                         beat,
                         &mut span,
                         |child, parameter, value| {
-                            stage.set_automated(child, parameter, value);
+                            stage.set_automated(slot, child, parameter, value);
                         },
                     );
                 }
@@ -1031,17 +1026,16 @@ impl TrackMidi {
 }
 
 impl MidiStage {
-    fn slot(&self) -> Option<usize> {
-        match self {
-            Self::Leaf(slot, _) | Self::Rack(slot, _) => Some(*slot),
-            Self::Custom(..) => None,
-        }
-    }
-
-    fn set_automated(&mut self, child: Option<(usize, usize)>, parameter: usize, value: f32) {
+    fn set_automated(
+        &mut self,
+        device: usize,
+        child: Option<(usize, usize)>,
+        parameter: usize,
+        value: f32,
+    ) {
         match (self, child) {
             (Self::Leaf(_, chain), None) => {
-                chain.set_parameter(0, parameter, value);
+                chain.set_parameter(device, parameter, value);
             }
             (Self::Rack(_, rack), None) => {
                 rack.set_macro(parameter, value);

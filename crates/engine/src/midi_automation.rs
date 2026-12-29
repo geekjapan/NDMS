@@ -206,10 +206,6 @@ impl MidiAutomation {
         Ok(groups)
     }
 
-    pub(crate) fn active(&self) -> bool {
-        self.lanes.iter().any(|lane| !lane.driven_by_cv)
-    }
-
     pub(crate) fn prepare_rack(
         &mut self,
         rack: &RackState,

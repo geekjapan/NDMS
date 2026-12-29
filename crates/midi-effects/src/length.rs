@@ -183,19 +183,23 @@ impl Length {
                         block,
                         out,
                     );
-                } else if mode == 2
-                    && !legato
-                    && let Some(held) = held
+                } else if let Some(held) = held
                     && let Some(index) = self
                         .sounding
                         .iter()
                         .position(|s| s.note.key(note) && s.off.is_none())
                 {
-                    let off = end(
-                        start,
-                        self.length(p, held.note, held_length, 2, block),
-                        clip,
-                    );
+                    // Live Gate % has no scheduled release yet. Changing mode or
+                    // legato during the press must still balance that onset.
+                    let off = if mode == 2 && !legato {
+                        end(
+                            start,
+                            self.length(p, held.note, held_length, 2, block),
+                            clip,
+                        )
+                    } else {
+                        beat
+                    };
                     self.sounding[index].off = Some(off.max(beat));
                 }
             }
@@ -224,7 +228,7 @@ impl Length {
         let mut index = 0;
         while index < self.sounding.len() {
             let old = self.sounding[index];
-            if old.off.is_some() && (legato || old.note.key(sound.note)) {
+            if legato || old.note.key(sound.note) {
                 self.sounding.swap_remove(index);
                 out.push(old.note.off(block.offset(beat), 0.0));
                 self.finished(old, beat);

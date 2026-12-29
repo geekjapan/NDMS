@@ -360,7 +360,13 @@ impl Arp {
         for r in 0..ratchet {
             let on = position + f64::from(r) * sub;
             let on_beat = song(on);
-            let off_beat = song(on + len * sub * f64::from(p[3].clamp(0.0, 2.0)));
+            let mut off_beat = song(on + len * sub * f64::from(p[3].clamp(0.0, 2.0)));
+            // At ties the host delivers releases first. Keep a zero gate paired.
+            if block.sample(off_beat) == block.sample(on_beat) {
+                off_beat = block
+                    .tempo
+                    .beat_at_sample(block.sample(on_beat) as f64 + 1., block.sample_rate);
+            }
             for i in selected.clone() {
                 let i = sequence_index(i, range, order);
                 let octave = i / held_len;
@@ -450,7 +456,7 @@ pub(crate) fn tail_beats(
         // Longer gates favour fewer repeats. Short gates can end later with more repeats.
         for ratchets in range(61 + i) {
             let substep = step / f64::from(ratchets.round().clamp(1.0, 8.0));
-            let duration = len * gate * substep;
+            let duration = (len * gate * substep).max(1. / spb);
             tail = tail.max(step - substep + duration);
             length = length.max(duration);
         }
