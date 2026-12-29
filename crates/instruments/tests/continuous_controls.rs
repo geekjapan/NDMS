@@ -32,6 +32,10 @@ fn stable_controls_match_a_saved_patch_and_leave_structural_choices_alone() {
         (14, "cutoff", "oversample"),
         (15, "cutoff", "truepoly"),
         (8, "tone", "motion"),
+        (2, "volume", "noisetype"),
+        (5, "resonance", "fil1type"),
+        (11, "filter", "target"),
+        (16, "volume", "model"),
     ] {
         let row = REGISTRATIONS.iter().find(|r| r.kind == kind).unwrap();
         let init: Vec<_> = row.parameters.iter().map(|p| p.default).collect();

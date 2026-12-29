@@ -134,6 +134,8 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
         .id;
     match (kind, id) {
         (0, _) if matches!(index, 1..=7 | 9..=11 | 14..=17) => Some(id),
+        (2, _) if matches!(index, 0..=5 | 7..=12 | 34 | 35 | 37..=39) => Some(id),
+        (11, _) if matches!(index, 0..=2 | 4 | 5 | 7..=12) => Some(id),
         (6, _) if volt::automatable(index) => Some(id),
         (7, _) if bass::automatable(index) => Some(id),
         (8, _) if matches!(index, 1 | 4 | 8 | 10 | 11 | 13 | 14 | 16..=20) => Some(id),
@@ -141,9 +143,19 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
         (13, _) if monolith::automatable(index) => Some(id),
         (14, _) if pentad::automatable(index) => Some(id),
         (15, _) if consort::automatable(index) => Some(id),
-        (5, "bend" | "cutoff")
+        (
+            5,
+            "gain" | "outpan" | "bend" | "cutoff" | "resonance" | "fil1env" | "fil1lfo" | "fil1key"
+            | "fil2freq" | "fil2reso" | "fil2env" | "fil2lfo" | "fil2key" | "attack" | "decay"
+            | "sustain" | "release" | "dcurve" | "rcurve" | "env2attack" | "env2decay"
+            | "env2sustain" | "env2release" | "env2dcurve" | "env2rcurve",
+        )
         | (12, "bank" | "bank_switch" | "volume")
-        | (16, "sym" | "dist" | "tremdepth" | "pedal") => Some(id),
+        | (
+            16,
+            "sym" | "dist" | "tremdepth" | "pedal" | "noise" | "relnoise" | "volume" | "pan"
+            | "drive" | "tremrate" | "phaserrate" | "phaserdepth" | "chorusmix",
+        ) => Some(id),
         (18, _) if twin_authoring::twin_automation_parameter_supported(index) => Some(id),
         _ => None,
     }
@@ -153,6 +165,13 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
 pub fn automation_release_frames(kind: i32, index: usize, peak: f32, sample_rate: f64) -> u64 {
     let (min, max) = match (kind, named_automation_parameter(kind, index)) {
         (0, Some("release")) => (0.002, 3.0),
+        (5, Some("release")) => (0.002, 4.),
+        // Flux's single envelope control shortens the release as its value rises.
+        // Listen and Space can open the three-second reverb even on a dry preset.
+        (11, Some("env" | "listen" | "space")) => {
+            return dsp::release_frames((1. / (1.2 * sample_rate)) as f32)
+                .saturating_add((3. * sample_rate).ceil() as u64);
+        }
         (6 | 7, Some("release")) => (0.002, 5.0),
         (13, Some("adecay")) => (0.004, 20.),
         (14, Some("arelease")) => {

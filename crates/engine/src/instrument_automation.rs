@@ -29,6 +29,7 @@ struct Lane {
 pub(crate) struct InstrumentAutomation {
     owns_lanes: bool,
     release: u64,
+    additive_tail: bool,
     lanes: Vec<Lane>,
 }
 
@@ -43,6 +44,7 @@ impl InstrumentAutomation {
         let mut prepared = Self {
             owns_lanes: false,
             release: 0,
+            additive_tail: false,
             lanes: Vec::new(),
         };
         if !matches!(
@@ -51,7 +53,9 @@ impl InstrumentAutomation {
         ) {
             return Ok(prepared);
         }
-        let kind = track["instrument"]["kind"].as_i64().unwrap_or(-1);
+        let kind = track["instrument"]["kind"].as_i64().unwrap_or(0);
+        // A rack or Aurora can have delay/reverb after the amplitude envelope.
+        prepared.additive_tail = matches!(instrument, TrackInstrument::Rack(..)) || kind == 5;
         let lanes = track["automation"]
             .as_array()
             .into_iter()
@@ -206,8 +210,7 @@ impl InstrumentAutomation {
         max_note_beats: f64,
     ) -> Option<u64> {
         let base = instrument.tail_frames(max_note_beats)?;
-        if matches!(instrument, TrackInstrument::Rack(..)) {
-            // The prepared rack bound already includes downstream insert tails.
+        if self.additive_tail {
             base.checked_add(self.release)
         } else {
             Some(base.max(self.release))

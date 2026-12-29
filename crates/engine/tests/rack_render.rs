@@ -888,3 +888,45 @@ fn coalesced_operator_gesture_keeps_phase_and_note_off_across_graph_install() {
         assert!((a[0] - b[0]).abs() < 2e-6, "frame {i}: {a:?} vs {b:?}");
     }
 }
+
+#[test]
+fn named_instrument_level_lanes_change_song_audio_without_allocations() {
+    for kind in [0, 2, 5, 6, 7, 8, 9, 11, 13, 14, 15, 16] {
+        let id = if matches!(kind, 0 | 5 | 11) {
+            "gain"
+        } else {
+            "volume"
+        };
+        let settings = if kind == 0 {
+            json!({})
+        } else {
+            json!({"kind":kind})
+        };
+        let frames = if kind == 8 { 32_768 } else { 4096 };
+        let sound = |suppressed: bool| {
+            let project=ProjectDocument::new().with_manifest(json!({
+                "formatVersion":39,"tracks":[{"type":1,"instrument":settings,
+                "midiClips":[{"startBeat":0,"lengthBeats":2,"notes":[note(63,110,0,36000)]}],
+                "automation":[{"target":3,"deviceIndex":-1,"pluginParamId":id,"suppressRead":suppressed,
+                    "points":[{"beat":0,"value":0.0}]}]}]
+            })).unwrap();
+            tap(&project, 0, frames, 127)
+        };
+        let plain = sound(true);
+        let muted = sound(false);
+        let peak = |frames: &[[f32; 2]]| {
+            frames
+                .iter()
+                .flatten()
+                .map(|x| x.abs())
+                .fold(0_f32, f32::max)
+        };
+        assert!(peak(&plain) > 1e-4, "kind {kind} silent before automation");
+        assert!(
+            peak(&muted) < peak(&plain) * 0.01,
+            "kind {kind} ignored {id} ({} / {})",
+            peak(&muted),
+            peak(&plain)
+        );
+    }
+}

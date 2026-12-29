@@ -573,6 +573,12 @@ impl Keys {
 impl VoiceEngine for Keys {
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
         match PARAMETERS.get(index).map(|param| param.id) {
+            Some("noise") => self.params.noise = value,
+            Some("relnoise") => self.params.relnoise = value,
+            Some(
+                id @ ("volume" | "pan" | "drive" | "tremrate" | "phaserrate" | "phaserdepth"
+                | "chorusmix"),
+            ) => self.fx.set_control(id, value, &self.params),
             Some("sym") => self.params.sym = value,
             Some("dist") => self.params.dist = value,
             Some("tremdepth") => {

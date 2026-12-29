@@ -821,11 +821,30 @@ impl Patch {
 
 impl VoiceEngine for Aurora {
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
-        if index == Bend as usize {
-            self.patch.bend =
-                pitch_ratio((f64::from(value) - 0.5) * 2.0 * f64::from(self.patch.bend_range));
-        } else if index == Cutoff as usize {
-            self.patch.filter[0].cutoff = exp_map(value, 20.0, 18_000.0).log2().exp2();
+        let Some(parameter) = PARAMETERS.get(index) else {
+            return;
+        };
+        let id = parameter.id;
+        let patch = &mut self.patch;
+        let v = f64::from(value);
+        let filter = &mut patch.filter[usize::from(id.starts_with("fil2"))];
+        let env = &mut patch.envelope[usize::from(id.starts_with("env2"))];
+        match id {
+            "gain" => self.effects.set_gain(value),
+            "outpan" => self.effects.set_pan(value),
+            "bend" => patch.bend = pitch_ratio((v - 0.5) * 2.0 * f64::from(patch.bend_range)),
+            "cutoff" | "fil2freq" => filter.cutoff = exp_map(value, 20., 18_000.).log2().exp2(),
+            "resonance" | "fil2reso" => filter.resonance = v,
+            "fil1env" | "fil2env" => filter.env = (v - 0.5) * 2.,
+            "fil1lfo" | "fil2lfo" => filter.lfo = (v - 0.5) * 2.,
+            "fil1key" | "fil2key" => filter.key = v,
+            "attack" | "env2attack" => env.attack = rate(value, 0.001, 2., patch.sample_rate),
+            "decay" | "env2decay" => env.decay = rate(value, 0.002, 3., patch.sample_rate),
+            "sustain" | "env2sustain" => env.sustain = value,
+            "release" | "env2release" => env.release = rate(value, 0.002, 4., patch.sample_rate),
+            "dcurve" | "env2dcurve" => env.set_subtractive(4, value, patch.sample_rate),
+            "rcurve" | "env2rcurve" => env.set_subtractive(5, value, patch.sample_rate),
+            _ => {}
         }
     }
 

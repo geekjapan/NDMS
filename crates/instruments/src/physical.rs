@@ -646,6 +646,36 @@ impl Physical {
 }
 
 impl VoiceEngine for Physical {
+    fn set_automated_parameter(&mut self, index: usize, value: f32) {
+        match index {
+            0 => self.mallet[0] = value,
+            1 => {
+                let contact = exp_map(1. - value, 0.0004, 0.010) * self.rate;
+                self.mallet[3] = (0.05 + 0.9 * value).clamp(0.02, 0.999);
+                self.mallet[4] = (-1. / contact.max(1.)).exp() as f32;
+            }
+            2 | 3 => self.mallet[index - 1] = value,
+            4 => self.noise_volume = value,
+            5 => self.noise_env_depth = f64::from((value - 0.5) * 2.) * 3.,
+            7 => self.noise_cutoff = exp_map(value, 60., 12000.),
+            8 => self.noise_resonance = (2. - 1.9 * f64::from(value)).clamp(0.05, 2.),
+            9..=12 => self.burst.set_subtractive(index - 9, value, self.rate),
+            34 => {
+                let angle = value * std::f32::consts::FRAC_PI_2;
+                self.pan = [angle.cos(), angle.sin()];
+            }
+            35 => self.volume = value,
+            37 => {
+                self.mix = [
+                    (2. * (1. - value)).min(1.),
+                    (2. * value).min(1.) * if self.serial { 4. } else { 1. },
+                ]
+            }
+            38 | 39 => self.burst.set_subtractive(index - 34, value, self.rate),
+            _ => {}
+        }
+    }
+
     fn active_voices(&self) -> Option<usize> {
         Some(
             self.voices
