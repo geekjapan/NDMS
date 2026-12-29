@@ -60,6 +60,27 @@ AppDir と Nix のデスクトップファイル名は `io.github.geekjapan.ndms
 
 対象ごとに前掲のツール、Rust ターゲット、OS の開発ライブラリを用意し、同じコミットのクリーンなチェックアウトを使う。外部通信は環境側で遮断する。以下はローカルのステージを検査する手順で、タグの作成、署名、CI の実行、公開は行わない。
 
+### Linux x86_64 の glibc 2.28 検査用に sysroot を用意する
+
+Ubuntu 24.04 x86_64 で GCC 13、Binutils、Clang 18、pkg-config と Ubuntu の archive keyring を使う例。作業パスに空白、二重引用符、バックスラッシュを含めない。依存を取得できる環境で、一般ユーザーとして次のコマンドだけを実行する。
+
+```sh
+SYSROOT=$(env -i PATH=/usr/bin:/bin tools/package/bionic_sysroot.sh)
+echo "$SYSROOT"
+(cd "$SYSROOT/../deb" && sha256sum -c SHA256SUMS)
+```
+
+スクリプトは毎回 `target/bionic-amd64.*/` に専用の APT 設定を作る。`https://archive.ubuntu.com/ubuntu` の `bionic main` に限定し、APT が署名とパッケージのハッシュを検証する。版を固定した 9 個の deb を `dpkg-deb -x` で展開し、絶対リンクを sysroot 内の相対リンクに直す。インストールは行わない。後からダウンロードしたファイルを再照合できるように `deb/SHA256SUMS` を残す。
+
+この sysroot は古い ABI に対するビルド・隔離試験専用。glibc 2.27、ALSA 1.1.3、GCC 7 の開発ファイル、GCC 8 系の共有ライブラリを使う。AppDir に sysroot や deb を入れない。取得後は外部通信を遮断する。次の書庫ビルドと同じシェルで、表示された絶対パスを `SYSROOT` に設定する。
+
+```sh
+export CXX_x86_64_unknown_linux_gnu=clang++
+export CXXFLAGS_x86_64_unknown_linux_gnu="--gcc-toolchain=$SYSROOT/usr"
+```
+
+Signalsmith を C++20 でコンパイルする。ホストの libstdc++ ヘッダーは glibc 2.27 にない `pthread_cond_clockwait` を使う。Clang に sysroot の GCC 7 ヘッダーを指定し、C と Rust のリンクには引き続き GNU GCC を使う。
+
 ### 書庫を一度作る
 
 全ターゲットの Cargo キャッシュを用意した環境で実行する。出力した SHA-256 とコミットを控える。
@@ -91,7 +112,7 @@ echo "$receipt_sha256"
 
 Linux AArch64 では `triple=aarch64-unknown-linux-gnu` とし、sysroot も切り替える。両 CPU とも GNU の `<arch>-linux-gnu-gcc`、`g++`、`ar` を同じ接頭辞で PATH に置く。sysroot にはヘッダー、起動用オブジェクト、glibc、ALSA などの開発ライブラリと pkg-config の定義が必要。シンボリックリンクがルート外に出ないものを使う。
 
-`--sysroot` は対象の C/C++、Rust のリンカー、pkg-config に適用する。試験リンクで解決した `libc.so.6` が指定範囲外なら中止する。`package.json` の `source.binary_build_source.linux_sysroot` に GNU ターゲット、GCC の版とその libc の SHA-256 を記録する。標準 C++ ライブラリなどはツールチェーン側からも選ばれるため、対象 OS と互換のものを使う。対象環境上で直接ビルドする場合は `--sysroot` を省略できる。
+`--sysroot` は対象の C/C++、Rust のリンカー、pkg-config に適用する。対象別の `CXX` に実行ファイル名を指定すると `g++` の代わりに使う。試験リンクで解決した `libc.so.6` が指定範囲外なら中止する。`package.json` の `source.binary_build_source.linux_sysroot` に GNU ターゲット、GCC と C++ コンパイラの版、その libc の SHA-256 を記録する。標準 C++ ライブラリなどはツールチェーン側からも選ばれるため、対象 OS と互換のものを使う。対象環境上で直接ビルドする場合は `--sysroot` を省略できる。
 
 macOS と Windows は表のターゲットに切り替え、`--sysroot` を省く。ステージはそれぞれ `NDMS.app`、`NDMS`。目録は `Contents/Resources/package.json`、`licenses/package.json` にある。SHA-256 は macOS の `shasum -a 256` または PowerShell の `(Get-FileHash -Algorithm SHA256 $path).Hash.ToLowerInvariant()` でも取得できる。
 
