@@ -248,3 +248,76 @@ fn f0075_a_recorded_bpm_drag_is_heard_and_written_while_session_or_arrangement_p
         }
     }
 }
+
+/// Two tracks that do not follow the beat: a chord that is held, and the echoes of a short note.
+fn ringing_song() -> Value {
+    let notes = |length: f64| {
+        json!([{"startBeat":0,"lengthBeats":64,"notes":[
+            {"pitch":48,"length":length},{"pitch":55,"length":length}
+        ]}])
+    };
+    json!({
+        "formatVersion":39, "transport":{"bpm":120}, "master":{"devices":[{"builtinKind":2}]},
+        "tracks":[
+            {"type":1,"instrument":{"kind":0},"midiClips":notes(64.0)},
+            {"type":1,"instrument":{"kind":0},"midiClips":notes(0.25),
+                "devices":[{"builtinKind":2},{"builtinKind":3,"params":[0.0]}]}
+        ]
+    })
+}
+
+/// Nota keeps the devices and the sample of the playhead (Transport.h 47-59).
+#[test]
+fn f0075_voices_and_echoes_play_on_while_the_bpm_field_moves() {
+    const BLOCKS: usize = 40;
+    enum Step {
+        Drag(f64),
+        Release(f64),
+        Undo(f64),
+        Wait,
+    }
+    let play = |steps: &[Step]| {
+        let song = ProjectDocument::new().with_manifest(ringing_song());
+        let mut rig = Rig::open(song.unwrap());
+        let session = &rig.app.workspace.as_ref().unwrap().session;
+        let mut clock = rig.app.playback.connect_stepped_test_clock(session);
+        rig.app.playback.play_recording_test_clock();
+        let mut audio = Vec::new();
+        for step in [Step::Wait].iter().chain(steps) {
+            let heard = match *step {
+                Step::Drag(bpm) => {
+                    rig.drag(bpm);
+                    bpm
+                }
+                Step::Release(bpm) => {
+                    rig.release(bpm);
+                    bpm
+                }
+                Step::Undo(bpm) => {
+                    rig.app.dispatch(Action::Undo, &rig.ctx);
+                    bpm
+                }
+                Step::Wait => 120.0,
+            };
+            rig.frame();
+            rig.app.playback.wait_for_prepared_graph();
+            rig.frame();
+            for _ in 0..BLOCKS {
+                clock.step();
+                audio.extend_from_slice(clock.samples());
+            }
+            assert_eq!(rig.frame().session_bpm, heard);
+        }
+        audio
+    };
+    let plain = play(&[Step::Wait, Step::Wait, Step::Wait, Step::Wait]);
+    let tail = &plain[plain.len() - 1024..];
+    assert!(tail.iter().any(|sample| sample.abs() > 1e-3));
+    let moved = play(&[
+        Step::Drag(150.0),
+        Step::Drag(90.0),
+        Step::Release(90.0),
+        Step::Undo(120.0),
+    ]);
+    assert_eq!(plain.iter().zip(&moved).position(|(a, b)| a != b), None);
+}
