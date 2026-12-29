@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 use ndms_instruments::mosaic_sfz::convert_sfz;
 use ndms_instruments::soundfont::{
-    MAX_SF2_INPUT_BYTES, Sf2Preset, Sf2PresetSelector, prepare_mosaic_soundfont,
+    MAX_SF2_INPUT_BYTES, Sf2Preset, Sf2PresetSelector, label_mosaic_import,
+    prepare_mosaic_soundfont,
 };
 use ndms_media::{Audio, WavReader};
 use ndms_project::PreparedAudio;
@@ -426,8 +427,12 @@ fn stage(
             let ignored = ignored(r.ignored.iter().map(|(&k, &v)| (k, v)));
             let label: fn(&Sf2Preset) -> String =
                 if script { preset_address } else { preset_label };
+            let mut program = import.program;
+            if !script {
+                label_mosaic_import(&mut program, None, &label(&import.preset));
+            }
             (
-                import.program,
+                program,
                 import
                     .samples
                     .into_iter()

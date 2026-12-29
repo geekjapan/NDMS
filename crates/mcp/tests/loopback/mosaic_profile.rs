@@ -89,6 +89,98 @@ fn mosaic_shared_units_match_nota_and_commit_as_one_edit() {
 }
 
 #[test]
+fn mosaic_reads_numbers_sent_as_text_like_nota() {
+    // Nota binds these arguments with JsonSerializerDefaults.Web, which accepts quoted numbers.
+    let mut session = mosaic();
+    let device = json!({"track":session.track_id(0).unwrap(),"chain":"instrument"});
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let edit = |values: Value| {
+            let args = json!({"device":device,"values":values,"raw":[]});
+            client.tool("set_device_params", args, None)
+        };
+        let read = || {
+            let args = json!({"device":device,"raw":true});
+            result(&client.tool("get_device_state", args, None))
+        };
+        result(&edit(
+            json!({"polyphony":128,"perKey":3,"releaseMs":325,"volumeDb":-6.5}),
+        ));
+        let numbers = read();
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+        result(&edit(
+            json!({"polyphony":"128","perKey":"3","releaseMs":"325","volumeDb":"-6.5"}),
+        ));
+        assert_eq!(read(), numbers);
+        for values in [
+            json!({"polyphony":"63"}),
+            json!({"perKey":"1.5"}),
+            json!({"releaseMs":"fast"}),
+            json!({"volumeDb":"NaN"}),
+            json!({"pedal":"true"}),
+        ] {
+            let denied = edit(values);
+            assert_eq!(denied["result"]["isError"], true, "{denied}");
+            assert_eq!(read(), numbers);
+        }
+    });
+}
+
+#[test]
+fn mosaic_loading_counts_files_only_for_the_current_project_and_track() {
+    let mut session = mosaic();
+    let track = session.track_id(0).unwrap();
+    let samples: Vec<_> = (0..3)
+        .map(|_| {
+            let audio = ndms_media::Audio {
+                sample_rate: 48_000,
+                frames: vec![[0.25; 2]; 480],
+            };
+            ndms_project::PreparedAudio::stage(std::sync::Arc::new(audio), 1).unwrap()
+        })
+        .collect();
+    let program = "mosaic 1\nfile bundleSample:0\nfile bundleSample:1\nfile bundleSample:2\n\
+        group name=Map\nzone f=0 g=0\nzone f=1 g=0\nzone f=2 g=0\n";
+    let (preview, _) = session
+        .preview_mosaic_program(
+            session.stamp(),
+            Some(track),
+            "Mosaic",
+            program,
+            samples,
+            &[],
+        )
+        .unwrap();
+    session.commit_preview(preview).unwrap();
+    let stamp = session.stamp();
+    let old = ndms_session::Stamp {
+        revision: stamp.revision - 1,
+        ..stamp
+    };
+    let mut server = McpServer::start(0).unwrap();
+    let mut read = |loading| {
+        server.set_mosaic_loading(loading);
+        let mut reading = String::new();
+        owner(&mut server, &mut session, |client| {
+            let args = json!({"device":{"track":track,"chain":"instrument"}});
+            let state = result(&client.tool("get_device_state", args, None));
+            assert_eq!(state["readouts"]["files"], 3);
+            reading = state["readouts"]["loading"].as_str().unwrap().into();
+        });
+        reading
+    };
+    assert_eq!(read(None), "ready");
+    // MosaicTools.cs:81
+    assert_eq!(read(Some((stamp, track, [1, 3]))), "loading 1/3");
+    assert_eq!(read(Some((old, track, [1, 3]))), "ready");
+    assert_eq!(
+        read(Some((stamp, ndms_session::TrackId::MASTER, [1, 3]))),
+        "ready"
+    );
+    assert_eq!(read(None), "ready");
+}
+
+#[test]
 fn mosaic_validates_named_and_raw_fields_before_changing_the_session() {
     let mut session = mosaic();
     let device = json!({"track":session.track_id(0).unwrap(),"chain":"instrument"});

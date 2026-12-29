@@ -268,19 +268,11 @@ impl Picker {
         parameters: Vec<(&'static str, f32)>,
         skipped: usize,
     ) -> Result<Prepared, String> {
-        if let Some(end) = program
-            .find("\nreport ")
-            .and_then(|start| program[start + 1..].find('\n').map(|n| start + 1 + n))
-        {
-            let label = self
-                .label()
-                .replace('%', "%25")
-                .replace(' ', "%20")
-                .replace('\n', "%0A")
-                .replace('\r', "%0D")
-                .replace('\t', "%09");
-            program.insert_str(end, &format!(" catalog={} label={label}", self.id));
-        }
+        ndms_instruments::soundfont::label_mosaic_import(
+            &mut program,
+            Some(self.id),
+            &self.label(),
+        );
         let layout = MosaicLayout::read(&program).map_err(|e| e.to_string())?;
         let mut summary = format!("Ready · {} zones · {skipped} skipped", layout.zones.len());
         if let Some(info) = layout.import

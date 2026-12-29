@@ -260,6 +260,23 @@ fn parameters(envelope: Option<Envelope>) -> Vec<(&'static str, f32)> {
     parameters
 }
 
+/// Keep the chosen preset or articulation beside the import report. Nota ignores extra report
+/// fields when it reads a program.
+pub fn label_mosaic_import(program: &mut String, catalog: Option<u64>, label: &str) {
+    let Some(end) = program
+        .find("\nreport ")
+        .and_then(|start| program[start + 1..].find('\n').map(|n| start + 1 + n))
+    else {
+        return;
+    };
+    let mut fields = String::new();
+    if let Some(id) = catalog {
+        write!(fields, " catalog={id}").unwrap();
+    }
+    write!(fields, " label={}", escape_metadata(label)).unwrap();
+    program.insert_str(end, &fields);
+}
+
 fn escape_metadata(value: &str) -> String {
     let mut output = String::with_capacity(value.len());
     for byte in value.bytes() {

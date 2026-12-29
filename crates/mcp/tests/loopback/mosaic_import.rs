@@ -179,6 +179,13 @@ fn mosaic_import_requires_explicit_grants_and_installs_both_formats() {
         })
     );
     assert!(!sf2_reply.to_string().contains("private-input"));
+    let args = json!({"device":{"track":track,"chain":"instrument"}});
+    owner(&mut server, &mut session, |client| {
+        let state = client.tool("get_device_state", args, None);
+        // MosaicTools.cs:92 names the preset too.
+        assert_eq!(result(&state)["readouts"]["preset"], "000:005 Synthetic");
+        assert!(!state.to_string().contains("private-input"));
+    });
     assert_plays(&session);
     session.undo(session.stamp()).unwrap();
     assert!(session.document().manifest()["tracks"][0]["instrument"]["mosaicSamples"].is_null());

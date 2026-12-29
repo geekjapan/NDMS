@@ -939,6 +939,16 @@ impl McpServer {
         }
     }
 
+    /// Report the files loaded and in total for a track's Mosaic while its graph is prepared.
+    /// The counts apply to this revision only.
+    pub fn set_mosaic_loading(&mut self, loading: Option<(Stamp, TrackId, [usize; 2])>) {
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .mosaic_loading = loading;
+    }
+
     /// Separately authorize control of monitoring previously approved record input.
     pub fn enable_monitor_control(&mut self, enabled: bool) {
         self.catalogs
@@ -1770,6 +1780,7 @@ impl Drop for McpServer {
             catalogs.diagnostics = None;
             catalogs.host.midi_effects = None;
             catalogs.host.instruments = None;
+            catalogs.host.mosaic_loading = None;
             catalogs.host.set_appearance_view(None);
         }
         *self.stamp.lock().expect("MCP stamp lock") = None;

@@ -337,29 +337,41 @@ impl Grants {
         {
             self.edit_base = Some((stamp, Arc::new(RoutingEdit::before(session))));
         }
-        if self.diagnostics
+        // The callback may install a graph at any point here, so both publications share one stamp.
+        if let Some(measured) = diagnostics
             && playback.transport_applied()
-            && let Some((running, meters)) = playback.sounding_meters(session)
+            && let Some((_, meters)) = playback.sounding_meters(session)
             && let Some((_, base)) = &self.edit_base
         {
             let base = Arc::clone(base);
-            let running = Stamp {
-                revision: running.revision,
-                ..stamp
-            };
-            server.set_instrument_reader(running, playback.playing, move |session, track| {
-                // A control edit since then moves these voices into the next graph. Any other
-                // edit rebuilds the instrument, so its old reading would be stale.
-                (session.stamp() == stamp
-                    || meters.transfers_voices() && base.instrument_controls(session))
-                .then(|| {
-                    meters
-                        .sounding_instrument(session.track_index(track)?)
-                        .cloned()
-                })
-                .flatten()
-            });
+            server.set_instrument_reader(
+                measured.stamp,
+                playback.playing,
+                move |session, track| {
+                    // A control edit since then moves these voices into the next graph. Any other
+                    // edit rebuilds the instrument, so its old reading would be stale.
+                    (session.stamp() == stamp
+                        || meters.transfers_voices() && base.instrument_controls(session))
+                    .then(|| {
+                        meters
+                            .sounding_instrument(session.track_index(track)?)
+                            .cloned()
+                    })
+                    .flatten()
+                },
+            );
         }
+        let loading = playback
+            .mosaic_progress(session)
+            .filter(|_| self.diagnostics)
+            .and_then(|(address, progress)| {
+                let ndms_instruments::MosaicAddress::Track(index) = address else {
+                    return None;
+                };
+                let files = [progress.files_done, progress.files_total];
+                Some((stamp, session.track_id(index)?, files))
+            });
+        server.set_mosaic_loading(loading);
         if self.diagnostics
             && let Some(meters) = playback.device_meters(session)
         {

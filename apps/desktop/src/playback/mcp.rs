@@ -312,6 +312,10 @@ impl Playback {
     )
 ))]
 impl Playback {
+    pub(crate) fn pending_mosaic(&self) -> &crate::song::MosaicPreparation {
+        &self.pending.as_ref().unwrap().mosaic
+    }
+
     pub(crate) fn live_test_note(&mut self, track: usize, pitch: u8, down: bool) {
         use ndms_midi::{MidiEvent, MidiEventKind};
         let kind = if down {

@@ -150,6 +150,7 @@ fn deserialize_kind<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Device
 struct Resolved<'a> {
     midi_observer: Option<ndms_midi_effects::MidiEffectObserver>,
     instrument_scope: Option<ndms_instruments::InstrumentScope>,
+    mosaic_loading: Option<[usize; 2]>,
     address: DeviceRef,
     id: DeviceId,
     node: &'a Value,
@@ -245,6 +246,7 @@ fn resolve(address: DeviceRef, session: &ProjectSession) -> Result<Resolved<'_>,
     Ok(Resolved {
         midi_observer: None,
         instrument_scope: None,
+        mosaic_loading: None,
         address,
         id,
         node,
@@ -271,11 +273,16 @@ impl Resolved<'_> {
         mut self,
         session: &ProjectSession,
         transport: crate::TransportView,
-        view: Option<&crate::host_request::InstrumentView>,
+        host: &HostPublications,
     ) -> Self {
-        if self.address.chain == DeviceKind::Instrument
-            && self.address.rack.is_none()
-            && let Some(view) = view
+        if self.address.chain != DeviceKind::Instrument || self.address.rack.is_some() {
+            return self;
+        }
+        self.mosaic_loading = host
+            .mosaic_loading
+            .filter(|&(stamp, track, _)| stamp == session.stamp() && track == self.address.track)
+            .map(|(_, _, files)| files);
+        if let Some(view) = &host.instruments
             && view.stamp.generation == session.stamp().generation
             && view.playing == transport.playing
         {
@@ -1037,11 +1044,7 @@ pub(super) fn query(
         }
         "get_device_state" => {
             let raw = args["raw"] == true;
-            let resolved = resolve_arg(args, session)?.observe_instrument(
-                session,
-                transport,
-                host.instruments.as_ref(),
-            );
+            let resolved = resolve_arg(args, session)?.observe_instrument(session, transport, host);
             let text_ids = text::parse(&args["text"])?;
             if !text_ids.is_empty()
                 && (resolved.address.chain != DeviceKind::Audio || resolved.address.rack.is_some())
@@ -1314,6 +1317,7 @@ pub(crate) fn edit_parameters(
         node,
         midi_observer: None,
         instrument_scope: None,
+        mosaic_loading: None,
         ..target
     };
     let raw = !staged.has_eq3_profile()
@@ -1346,10 +1350,10 @@ pub(crate) fn edit_parameters(
         )?;
     }
     // Like Nota's GetDeviceState after an edit, report what the instrument is playing now.
-    if let Some(view) = &host.instruments
+    if host.instruments.is_some()
         && let Ok(target) = resolve_arg(args, session)
     {
-        let edited = target.observe_instrument(session, transport, Some(view));
+        let edited = target.observe_instrument(session, transport, host);
         if edited.instrument_scope.is_some() {
             return respond(&edited, session.document(), None, session);
         }

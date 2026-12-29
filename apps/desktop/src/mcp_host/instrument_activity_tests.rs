@@ -369,3 +369,60 @@ fn a_replaced_instrument_never_reports_the_notes_of_the_one_before() {
     }
     app.stop_mcp();
 }
+
+#[test]
+fn a_mosaic_reports_its_files_while_they_load() {
+    let temp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let document = project(json!([track(17, json!([]))]));
+    let mut app = start(&ctx, temp.path(), "instruments,settings", document);
+    app.mcp.host.diagnostics = true;
+    play(&mut app, &ctx);
+    let samples = [0.25, 0.5, 0.75].map(|level| {
+        let audio = ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[level; 2]; 480],
+        };
+        PreparedAudio::stage(std::sync::Arc::new(audio), 2).unwrap()
+    });
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let mosaic = session.track_id(0).unwrap();
+    let (preview, _) = session
+        .preview_mosaic_program(
+            session.stamp(),
+            Some(mosaic),
+            "Mosaic",
+            "mosaic 1\nfile bundleSample:0\nfile bundleSample:1\nfile bundleSample:2\n\
+                group name=Map\nzone f=0 g=0\nzone f=1 g=0\nzone f=2 g=0\n",
+            samples.into(),
+            &[],
+        )
+        .unwrap();
+    session.commit_preview(preview).unwrap();
+    app.revision_changed_for_graph(&ctx, crate::GraphChange::Replace);
+
+    // Samples already in memory report nothing, so stand in for a graph at its first file.
+    let latest = std::sync::Arc::clone(&app.playback.pending_mosaic().latest);
+    let progress = ndms_instruments::MosaicProgress {
+        files_total: 3,
+        files_done: 1,
+        ..Default::default()
+    };
+    *latest.lock().unwrap() = Some((ndms_instruments::MosaicAddress::Track(0), progress));
+    let loading = |app: &mut Desktop| state(app, &ctx, mosaic)["readouts"]["loading"].take();
+    assert_eq!(loading(&mut app), "loading 1/3");
+    app.mcp.host.diagnostics = false;
+    assert_eq!(loading(&mut app), "ready");
+    app.mcp.host.diagnostics = true;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        tick(&mut app, &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        if app.playback.studio_ready(session) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{:?}", app.playback.error);
+    }
+    assert_eq!(loading(&mut app), "ready");
+    app.stop_mcp();
+}
