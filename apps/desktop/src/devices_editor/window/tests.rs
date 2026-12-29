@@ -2776,3 +2776,112 @@ fn f2013_rack_sampler_replacement_keeps_the_activated_fx_identity() {
     assert_eq!(session.rack_state(rack).unwrap(), after);
     assert_binding(&session);
 }
+
+#[test]
+fn rack_children_show_live_consort_notes_and_both_volt_envelopes() {
+    use crate::devices_editor::{DeviceEditor, tests::text_position};
+    let mut rack = ndms_racks::RackState::empty(ndms_racks::RackKind::Instrument);
+    for kind in [15, 6] {
+        rack.chains.push(ndms_racks::Chain {
+            instrument: ndms_racks::Child {
+                kind,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    }
+    let (doc, state) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let session = ProjectSession::new(
+        doc.with_manifest(json!({
+            "formatVersion": 39, "tracks": [{
+                "type": 1, "instrument": {"kind": 3, "state": state},
+                "midiClips": [{"startBeat": 0, "lengthBeats": 2, "active": true,
+                    "notes": [{"pitch": 61, "start": 0, "length": 1, "velocity": 0.8}]}]
+            }]
+        }))
+        .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let tracks = super::array(&session.document().manifest()["tracks"]);
+    let parent = super::find_card(&session, track, &tracks[0], device).unwrap();
+    let ctx = crate::devices_editor::tests::test_context();
+    ctx.set_embed_viewports(true);
+    let mut editor = DeviceEditor::default();
+    let stamp = session.stamp();
+    let graph = ndms_realtime::GraphStamp {
+        generation: stamp.generation,
+        revision: stamp.revision,
+    };
+    let mut renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+    editor.device_meters = crate::playback::DeviceMeters::observe(&mut renderer, graph).unwrap();
+    let (mut control, mut audio) = ndms_realtime::connect(renderer, graph);
+    control.play();
+    for _ in 0..12 {
+        audio.process(&mut [[0.0; 2]; 128]);
+    }
+    for chain in [0, 1] {
+        editor.open_child(
+            &ctx,
+            parent,
+            super::Chain {
+                session: &session,
+                track,
+                tracks,
+                node: &tracks[0],
+                len: 1,
+                language: Language::English,
+            },
+            super::ChildOpen {
+                address: super::ChildAddress::Rack {
+                    outer_chain: None,
+                    chain,
+                    stage: DeviceKind::Instrument,
+                    slot: 0,
+                },
+                mode: super::PageMode::Gui,
+            },
+        );
+        let mut draw = |events| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 850.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    editor.show_window(
+                        ctx,
+                        &session,
+                        Language::English,
+                        false,
+                        &mut Vec::new(),
+                        |_, _| {},
+                    )
+                },
+            )
+        };
+        draw(vec![]);
+        draw(vec![]);
+        let out = draw(vec![]);
+        if chain == 0 {
+            text_position(&out.shapes, &crate::editor::note_name(61));
+        } else {
+            let at = text_position(&out.shapes, "Env");
+            let click = |pressed| Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            draw(vec![Event::PointerMoved(at), click(true), click(false)]);
+            let env = draw(vec![]);
+            assert_eq!(env.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Circle(c) if (c.radius - 3.2).abs() < 0.01)).count(), 2);
+        }
+    }
+}

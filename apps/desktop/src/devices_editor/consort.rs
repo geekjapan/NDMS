@@ -437,7 +437,7 @@ pub(super) fn show(
     chain: Chain<'_>,
     params: &[Parameter],
     commands: &mut Vec<Command>,
-    live: Option<(&[f32], f64, &[f32])>,
+    scope: &[f32],
 ) {
     let Some(patch) = Patch::read(params) else {
         return;
@@ -462,7 +462,6 @@ pub(super) fn show(
         if escape && state.view == View::Overlay {
             state.view = View::Summary;
         }
-        let scope = live.map_or(&[][..], |(values, _, _)| values);
         voices(ui, scope);
         ui.toggle_value(&mut state.sequencer, "Sequencer");
         if state.sequencer {

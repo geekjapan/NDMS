@@ -1768,6 +1768,7 @@ impl DeviceEditor {
                     let live = self.device_meters.as_ref().and_then(|meters| {
                         meters.read(chain.session, chain.track, &mut scope, &mut audio)
                     });
+                    let observed = live.map_or(&[][..], |(scope, _, _)| scope);
                     match instrument_kind {
                         Some(0) => synth::show(ui, card, chain, &params, commands, live, true),
                         Some(1) => self.sampler.show(
@@ -1789,16 +1790,15 @@ impl DeviceEditor {
                             );
                         }
                         Some(volt::KIND) => {
+                            let live = volt::Live {
+                                scope: observed,
+                                spectrum: live.map(|(_, rate, audio)| (rate, audio)),
+                            };
                             volt::show(ui, card, chain, &params, commands, live, volt_view);
                         }
-                        Some(bass::KIND) => bass::show(
-                            ui,
-                            card,
-                            chain,
-                            &params,
-                            commands,
-                            live.map_or(&[][..], |(scope, _, _)| scope),
-                        ),
+                        Some(bass::KIND) => {
+                            bass::show(ui, card, chain, &params, commands, observed)
+                        }
                         Some(2) => physical::show(ui, card, chain, &params, commands, live),
                         Some(9) => operator::show(ui, card, chain, &params, commands, live),
                         Some(rhythm::KIND) => {
@@ -1817,7 +1817,7 @@ impl DeviceEditor {
                             }
                         }
                         Some(consort::KIND) => {
-                            consort::show(ui, card, chain, &params, commands, live)
+                            consort::show(ui, card, chain, &params, commands, observed)
                         }
                         Some(flux::KIND) => flux::show(
                             ui,
