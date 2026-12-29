@@ -514,7 +514,18 @@ fn streamed_stems_match_full_resampling_and_discard_incomplete_segments() {
         progress: &mut |_| {},
     };
     let expected = separate(&input, &mut backend, &mut job).unwrap();
+    let mut completed = Vec::new();
+    let mut job = Job {
+        cancellation: &token,
+        progress: &mut |p| {
+            if p.stage == Stage::Decode {
+                completed.push(p.completed);
+            }
+        },
+    };
     let files = separate_wav(&mut reader, range.clone(), &mut backend, &mut job).unwrap();
+    assert!(completed.is_sorted());
+    assert_eq!(completed.last(), Some(&(4 * range.len() as u64)));
     for (asset, stem) in files.iter().zip(Stem::ALL) {
         let actual = Audio::read(asset.path()).unwrap();
         let fitted = fit_stem(&expected, stem, &token).unwrap();

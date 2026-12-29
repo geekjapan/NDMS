@@ -86,6 +86,7 @@ pub fn separate(
             Ok(())
         },
     )?;
+    job.report(Stage::Decode, len, len)?;
     Ok(result)
 }
 
@@ -110,7 +111,7 @@ pub(crate) fn separate_blocks(
     }
     let std = (sum_squares / len.saturating_sub(1).max(1) as f64).sqrt();
     if std < 1.0e-8 {
-        return job.report(Stage::Decode, len, len);
+        return Ok(());
     }
     let mut tracks: [Audio; 4] = std::array::from_fn(|_| Audio {
         sample_rate: RATE,
@@ -213,7 +214,7 @@ pub(crate) fn separate_blocks(
         weights[SEGMENT - ready..].fill(0.);
         job.report(Stage::Inference, part + 1, segments)?;
     }
-    job.report(Stage::Decode, len, len)
+    Ok(())
 }
 
 fn triangle(i: usize) -> f32 {

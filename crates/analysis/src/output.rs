@@ -81,19 +81,42 @@ pub fn save_stems(
     cancellation: &Cancellation,
 ) -> Result<ProjectDocument, OutputError> {
     cancellation.check()?;
-    let temp = tempfile::tempdir()?;
-    let root = temp.path().canonicalize()?;
+    let mut assets = Vec::with_capacity(4);
+    for stem in Stem::ALL {
+        let block = fit_stem(stems, stem, cancellation)?;
+        assets.push(StreamedAudio::stage_wav_with(
+            |file| -> Result<(), OutputError> {
+                block.write_wav_to(file, 2)?;
+                Ok(())
+            },
+        )?);
+    }
+    let assets = assets.try_into().map_err(|_| OutputError::Invalid)?;
+    save_streamed_stems(&assets, destination, cancellation)
+}
+
+pub fn save_streamed_stems(
+    assets: &[StreamedAudio; 4],
+    destination: &Path,
+    cancellation: &Cancellation,
+) -> Result<ProjectDocument, OutputError> {
     let mut document = ProjectDocument::new();
     let mut tracks = Vec::new();
-    let frames = stems.source_frames;
-    let rate = stems.source_sample_rate;
-    if frames == 0 || rate == 0 {
-        return Err(OutputError::Invalid);
-    }
-    for stem in Stem::ALL {
-        let path = root.join(format!("{}.wav", stem.name()));
-        fit_stem(stems, stem, cancellation)?.write_wav(&path)?;
-        document = document.with_sample_file(&root, &path)?;
+    let frames = assets[0].source().frames;
+    let rate = assets[0].source().sample_rate;
+    for (stem, asset) in Stem::ALL.into_iter().zip(assets) {
+        cancellation.check()?;
+        let source = asset.source();
+        if frames == 0
+            || source.frames != frames
+            || source.sample_rate != rate
+            || source.channels != 2
+        {
+            return Err(OutputError::Invalid);
+        }
+        asset.check_backing()?;
+        document = document.with_staged_streamed_audio(asset.clone());
+        let path = asset.path();
         tracks.push(json!({
             "type": 0, "name": stem.name(), "volume": 1.0,
             "audioClips": [{"sample": path.to_str().ok_or(OutputError::Invalid)?,
