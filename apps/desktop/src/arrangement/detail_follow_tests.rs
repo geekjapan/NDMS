@@ -65,6 +65,15 @@ impl Harness {
         paints_text(&self.frame(vec![]), text, SCREEN)
     }
 
+    /// The track and the clip in the editor.
+    fn open_clip(&mut self) -> Option<String> {
+        let frame = self.frame(vec![]);
+        let update = frame.platform_output.accesskit_update.unwrap();
+        let picker = |node: &egui::accesskit::Node| node.label() == Some("Open clips");
+        let (_, node) = update.nodes.iter().find(|(_, node)| picker(node))?;
+        node.value().map(str::to_owned)
+    }
+
     /// The tab on screen: none when the panel is closed.
     fn tab(&self) -> Option<&'static str> {
         if self.app.devices_detail_visible {
@@ -104,10 +113,10 @@ fn f1992_a_selected_clip_opens_a_closed_panel_on_its_devices() {
     let mut ui = song();
     ui.double_click("Phrase");
     assert_eq!(ui.tab(), Some("Clip"));
-    assert!(ui.shows("Lead / Phrase"));
+    assert_eq!(ui.open_clip().as_deref(), Some("Lead / Phrase"));
     ui.click_on("Alternate");
     assert_eq!(ui.tab(), Some("Clip"));
-    assert!(ui.shows("Other / Alternate"));
+    assert_eq!(ui.open_clip().as_deref(), Some("Other / Alternate"));
 }
 
 #[test]
@@ -168,7 +177,7 @@ fn f1992_the_panel_reopens_on_the_tab_it_was_closed_on() {
         assert_eq!(ui.tab(), None);
         ui.toggle_detail();
         assert_eq!(ui.tab(), Some(tab));
-        assert!(ui.shows("Lead / Phrase"));
+        assert_eq!(ui.open_clip().as_deref(), Some("Lead / Phrase"));
     }
     ui.click_on("Devices");
     ui.toggle_detail();
@@ -198,7 +207,7 @@ fn f1992_the_heading_of_the_same_track_keeps_its_editor() {
     ui.double_click("Phrase");
     ui.heading("Lead");
     assert_eq!(ui.selected_clip(), None);
-    assert!(ui.shows("Lead / Phrase"));
+    assert_eq!(ui.open_clip().as_deref(), Some("Lead / Phrase"));
     assert_eq!(ui.tab(), Some("Clip"));
     ui.click_on("Phrase");
     ui.click_on("Pattern");
@@ -253,11 +262,15 @@ fn f1992_track_mode_opens_the_first_midi_clip_of_another_track() {
         ui.heading("Other");
         assert_eq!(ui.selected_clip(), None);
         assert_eq!(ui.tab(), Some("Clip"));
-        assert!(ui.shows("Other / Later"), "the first clip by index");
+        assert_eq!(
+            ui.open_clip().as_deref(),
+            Some("Other / Later"),
+            "the first clip by index"
+        );
         ui.heading("Bus");
         assert!(ui.shows(HINT));
         ui.heading("Lead");
-        assert!(ui.shows("Lead / Phrase"));
+        assert_eq!(ui.open_clip().as_deref(), Some("Lead / Phrase"));
         ui.click_on("Master");
         assert!(ui.shows(HINT));
     }

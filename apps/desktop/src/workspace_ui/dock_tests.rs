@@ -563,7 +563,7 @@ fn f1376_xl_dock_resizes_without_using_the_clip_height() {
     const XL: &str = "Reset XL editor height";
     let mut view = Harness::new(Preferences::default());
     // The XL panel keeps at least 180 of its 460 points (DeviceChainView.Xl.cs 29).
-    view.size.y = 1240.0;
+    view.size.y = 1340.0;
     view.app.settings.current.dock_sizes.clip = Some(280.0);
     view.app.show_devices_detail();
     let large_top = view.edge("Close dock").top();
@@ -598,15 +598,12 @@ fn f1376_xl_dock_resizes_without_using_the_clip_height() {
     let default = view.edge(XL).center();
     view.drag(XL, vec2(0.0, 80.0), vec2(0.0, 1.0));
     let resized = view.edge(XL).center();
-    assert!(
-        resized.y > default.y + 70.0,
-        "{default} {resized} {large_top}"
-    );
+    assert!(resized.y > default.y + 70.0, "{default} {resized}");
     view.size.y = 510.0;
     let short = view.edge(XL);
     assert!(short.top() > 0.0 && short.bottom() < view.size.y);
     assert!(view.edge("Close dock").bottom() < view.size.y);
-    view.size.y = 1240.0;
+    view.size.y = 1340.0;
     assert_eq!(view.edge(XL).center(), resized);
     assert_eq!(view.app.settings.current.dock_sizes.clip, Some(280.0));
 
