@@ -215,6 +215,7 @@ struct Graph {
     position: GraphPosition,
     hosted_attach: Option<Arc<AttachClaim>>,
     external_routes_from: Option<GraphStamp>,
+    notes_from: Option<GraphStamp>,
     previews: Arc<mix::Previews>,
     effect_previews: Arc<effect_preview::Previews>,
 }
@@ -615,6 +616,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
         position: GraphPosition::Sample,
         hosted_attach: None,
         external_routes_from: None,
+        notes_from: None,
         previews,
         effect_previews,
     };
@@ -1141,6 +1143,7 @@ impl Control {
                     .as_ref()
                     .map(|receipt| Arc::clone(&receipt.claim)),
                 external_routes_from: None,
+                notes_from: None,
                 previews,
                 effect_previews,
             })]);
@@ -1192,7 +1195,8 @@ impl Control {
         } else if stamp != self.intent.stamp && !continued_release {
             Err(LiveMidiSubmitError::Stale)
         } else {
-            self.live.enqueue(stamp, self.intent.seek_version, events)
+            self.live
+                .enqueue(stamp, self.intent.seek_version, !continued_release, events)
         };
         if result.is_err() {
             self.live.reject();
@@ -2241,6 +2245,7 @@ impl AudioEndpoint {
                             .filter(|intent| intent.renders(current.stamp))
                             .map_or(current.stamp, |intent| intent.stamp);
                         graph.external_routes_from = current.external_routes_from;
+                        graph.notes_from = current.notes_from;
                         self.session.event(
                             graph.stamp,
                             SessionEventKind::GraphReplaced {
@@ -2375,9 +2380,14 @@ impl AudioEndpoint {
                     GraphPosition::MidiNotes => Some(std::panic::catch_unwind(
                         std::panic::AssertUnwindSafe(|| {
                             graph.renderer.seek_for_graph_install(position);
-                            graph
+                            if graph
                                 .renderer
-                                .continue_midi_notes_from(&mut current.renderer);
+                                .continue_midi_notes_from(&mut current.renderer)
+                            {
+                                graph.notes_from =
+                                    current.notes_from.or(Some(current.render_stamp));
+                                graph.external_routes_from = current.external_routes_from;
+                            }
                         }),
                     )),
                     GraphPosition::Sound(instrument) => Some(std::panic::catch_unwind(
@@ -2548,6 +2558,7 @@ impl AudioEndpoint {
                 active,
                 intent,
                 graph.external_routes_from,
+                graph.notes_from,
                 live_count,
                 &mut graph.renderer,
             );

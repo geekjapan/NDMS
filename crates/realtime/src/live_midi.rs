@@ -40,6 +40,7 @@ struct Queued {
     stamp: GraphStamp,
     seek: u64,
     size: usize,
+    was_current: bool,
     event: LiveMidiEvent,
 }
 
@@ -55,6 +56,7 @@ impl LiveControl {
         &mut self,
         stamp: GraphStamp,
         seek: u64,
+        was_current: bool,
         events: &[LiveMidiEvent],
     ) -> Result<(), LiveMidiSubmitError> {
         if events.is_empty() {
@@ -68,6 +70,7 @@ impl LiveControl {
             stamp,
             seek,
             size: events.len(),
+            was_current,
             event,
         }));
         Ok(())
@@ -108,6 +111,7 @@ impl LiveAudio {
         active: GraphStamp,
         intent: super::Intent,
         external_routes_from: Option<GraphStamp>,
+        notes_from: Option<GraphStamp>,
         mut count: usize,
         renderer: &mut Renderer,
     ) {
@@ -134,7 +138,15 @@ impl LiveAudio {
                 .read_chunk(message.size)
                 .expect("atomic MIDI batch");
             count -= message.size;
-            let current = active == desired && intent.renders(message.stamp);
+            // A note-only publication keeps the same live instruments and inputs.
+            // Late releases submitted against an old stamp still need their owner check.
+            let current = active == desired
+                && (intent.renders(message.stamp)
+                    || message.was_current
+                        && notes_from.is_some_and(|first| {
+                            message.stamp.generation == active.generation
+                                && (first..=active).contains(&message.stamp)
+                        }));
             let continued = active.generation == desired.generation
                 && external_routes_from.is_some_and(|first| {
                     message.stamp.generation == first.generation
