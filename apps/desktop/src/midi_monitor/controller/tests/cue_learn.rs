@@ -151,14 +151,12 @@ fn f0418_cue_learn_updates_project_without_changing_main_and_reopens() {
         assert_eq!(manifest["transport"]["masterVolume"], initial_master);
     };
     check_values(&project);
-    project.undo(project.stamp()).unwrap();
-    assert_eq!(
+    assert_ne!(
         project.document().manifest()["mixer"]["cueVolume"],
         initial_cue_level
     );
-    assert_eq!(project.document().manifest()["tracks"][0]["cue"], true);
-    project.redo(project.stamp()).unwrap();
-    check_values(&project);
+    // Cue and its level are for listening, so they add no step (MixerView.Cue.cs:102).
+    assert!(!project.can_undo());
 
     let bundle = temp.path().join("Saved Cue.nota");
     let saved = ndms_storage::save_as(project.document(), &bundle).unwrap();

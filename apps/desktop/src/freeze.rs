@@ -301,7 +301,7 @@ impl Job {
         stamp: Stamp,
         operation: Operation,
         count: usize,
-        render: impl FnOnce(&AtomicBool, &mut dyn FnMut(Progress)) -> Result<EditPreview, Failure>
+        render: impl FnOnce(&Arc<AtomicBool>, &mut dyn FnMut(Progress)) -> Result<EditPreview, Failure>
         + Send
         + 'static,
     ) -> std::io::Result<Self> {
@@ -367,7 +367,7 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), ExportError> {
 impl<P: FnOnce(&ProjectDocument) -> Result<HostedPlan, String>> Capture<P> {
     fn render(
         self,
-        cancel: &AtomicBool,
+        cancel: &Arc<AtomicBool>,
         mut progress: impl FnMut(Progress),
     ) -> Result<EditPreview, Failure> {
         check_cancel(cancel)?;
@@ -434,7 +434,7 @@ impl<P: FnOnce(&ProjectDocument) -> Result<HostedPlan, String>> Capture<P> {
                 _ => None,
             } {
                 let asset =
-                    PreparedAudio::stage(frozen.into_audio()?, 2).map_err(ExportError::from)?;
+                    PreparedAudio::stage(frozen.into_audio(), 2).map_err(ExportError::from)?;
                 check_cancel(cancel)?;
                 return self
                     .snapshot
