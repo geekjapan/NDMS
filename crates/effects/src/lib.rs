@@ -251,6 +251,11 @@ pub trait Processor: Send + std::any::Any {
         false
     }
 
+    /// Carry live audio into a newly prepared edit of this insert.
+    fn continue_morph_from(&mut self, _previous: &mut dyn Processor) -> bool {
+        false
+    }
+
     /// Whether an idle stopped instrument should keep running this insert.
     fn needs_stopped_idle_render(&self) -> bool {
         self.has_pending_update()
@@ -706,6 +711,17 @@ impl Effect {
 
     pub fn action_sender(&self) -> Option<&ActionSender> {
         self.actions.as_ref().map(ActionQueue::sender)
+    }
+
+    /// Continue a Chamber or Fusion edit at the same position in an unchanged strip.
+    pub fn continue_morph_from(&mut self, previous: &mut Self) -> bool {
+        if self.id != previous.id || self.sample_rate != previous.sample_rate {
+            return false;
+        }
+        match (&mut self.processor, &mut previous.processor) {
+            (Some(next), Some(old)) => next.continue_morph_from(old.as_mut()),
+            _ => false,
+        }
     }
 
     /// Preserve DSP state for an unchanged effect when its observations can stay attached.

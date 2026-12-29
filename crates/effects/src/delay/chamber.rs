@@ -630,6 +630,28 @@ fn channel_envelope(channels: &[&[f32]]) -> [f32; 512] {
 }
 
 impl Processor for Chamber {
+    fn continue_morph_from(&mut self, previous: &mut dyn Processor) -> bool {
+        let Some(old) = (previous as &mut dyn std::any::Any).downcast_mut::<Self>() else {
+            return false;
+        };
+        if !self.convolution.can_accept_graph() {
+            return false;
+        }
+        // Keep the new state, worker and observer. Carry the tank, pre-delay,
+        // filters and gain ramps through the edit along with the convolution.
+        std::mem::swap(self, old);
+        std::mem::swap(&mut self.params, &mut old.params);
+        std::mem::swap(&mut self.binary_state, &mut old.binary_state);
+        std::mem::swap(&mut self.meter, &mut old.meter);
+        std::mem::swap(&mut self.convolution, &mut old.convolution);
+        if self.mix.conv_active && !self.sleep.idle {
+            self.convolution.continue_from(&mut old.convolution);
+        }
+        self.preview_generation = (self.preview_generation + 1) % 1_000_000;
+        self.sleep = Sleep::default();
+        true
+    }
+
     fn prepare_offline_span(&mut self, span: &mut usize) {
         self.convolution.prepare_offline_span(self.rate, span);
     }
@@ -749,7 +771,7 @@ impl Processor for Chamber {
                 let peak = wave.iter().copied().fold(1e-12, f32::max);
                 envelope(output, wave.len(), |frame| wave[frame], peak.recip());
             }
-            _ => return self.convolution.current.waves.read(layer, output),
+            _ => return self.convolution.selected().waves.read(layer, output),
         }
         output.len()
     }
@@ -758,7 +780,7 @@ impl Processor for Chamber {
         let choice = (self.params[6] * 16.0).round() as usize;
         let user = self
             .convolution
-            .current
+            .selected()
             .waves
             .user_ir
             .as_ref()

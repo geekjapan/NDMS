@@ -19,6 +19,7 @@ pub(super) struct Path {
     pub impulse: usize,
 }
 
+#[derive(Default)]
 pub(super) struct Kernel {
     pub latency: usize,
     pub length: usize,

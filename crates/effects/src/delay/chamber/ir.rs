@@ -279,6 +279,7 @@ const SPECS: [Spec; 16] = [
 ];
 
 pub(super) struct Source {
+    pub fingerprint: u64,
     pub name: String,
     pub channels: Vec<Vec<f32>>,
     pub rate: f64,
@@ -287,6 +288,7 @@ pub(super) struct Source {
 impl Source {
     pub(super) fn silent(rate: f64) -> Self {
         Self {
+            fingerprint: 0,
             name: String::new(),
             channels: vec![vec![0.0; 4]],
             rate,
@@ -383,6 +385,10 @@ pub(super) fn decode(bytes: Option<&[u8]>) -> Result<Option<Source>, EffectError
         .split_off(..name_len)
         .ok_or_else(|| invalid_state("truncated file name"))?;
     let name = String::from_utf8_lossy(name).into_owned();
+    // Compare decoded audio across prepared graphs without scanning PCM in the callback.
+    use std::hash::{DefaultHasher, Hasher};
+    let mut audio = DefaultHasher::new();
+    audio.write(bytes);
     let rate = f64::from(f32::from_bits(word(&mut bytes)?));
     let count = word(&mut bytes)? as usize;
     let frames = word(&mut bytes)? as usize;
@@ -405,6 +411,7 @@ pub(super) fn decode(bytes: Option<&[u8]>) -> Result<Option<Source>, EffectError
         }
     }
     Ok(Some(Source {
+        fingerprint: audio.finish(),
         name,
         channels,
         rate,
@@ -460,6 +467,7 @@ fn synthesize(spec: &Spec) -> Source {
         })
         .collect();
     Source {
+        fingerprint: 0,
         name: spec.name.to_owned(),
         channels,
         rate: RATE,
