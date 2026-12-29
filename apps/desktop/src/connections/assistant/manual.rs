@@ -138,6 +138,12 @@ impl AssistantPanel {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn start_manual_topic(&mut self, reference: &str) -> AssistantAction {
+        self.manual_reader
+            .begin(manual_topic(reference).expect("bundled manual topic"))
+    }
+
     pub(crate) fn manual_anchor(&self) -> Option<&'static str> {
         self.manual_reader.anchor()
     }
@@ -227,24 +233,31 @@ impl AssistantPanel {
 }
 
 pub(crate) fn outline(ui: &Ui, response: &Response, anchor: &'static str) {
-    let current = ui
-        .ctx()
-        .data(|data| data.get_temp::<&'static str>(egui::Id::new("manual-anchor")));
+    outline_rect(ui, response.rect, anchor);
+}
+
+pub(crate) fn current_anchor(ctx: &egui::Context) -> Option<&'static str> {
+    ctx.data(|data| data.get_temp::<&'static str>(egui::Id::new("manual-anchor")))
+}
+
+pub(crate) fn outline_rect(ui: &Ui, rect: egui::Rect, anchor: &str) {
+    let current = current_anchor(ui.ctx());
     let current = match current {
         Some("ui:view.arrangement" | "cmd:view.arrangement") => Some("ui:arrangement"),
         Some("ui:view.session" | "cmd:view.session") => Some("ui:session"),
         Some("ui:view.modular" | "cmd:view.modular") => Some("ui:modular"),
         Some("ui:transport.mixer" | "cmd:view.mixer") => Some("ui:mixer"),
-        Some("ui:browser.search" | "ui:browser.collapse" | "cmd:view.toggleBrowser") => {
-            Some("ui:browser")
+        Some("ui:browser.collapse" | "cmd:view.toggleBrowser") => Some("ui:browser"),
+        Some("ui:detail.devices" | "ui:detail.freeze" | "ui:detail.live-freeze") => {
+            Some("ui:detail")
         }
-        Some("ui:detail.devices") => Some("ui:detail"),
+        Some("cmd:transport.loop") => Some("ui:transport.loop"),
         current => current,
     };
     if current != Some(anchor) {
         return;
     }
-    let rect = response.rect.intersect(ui.clip_rect());
+    let rect = rect.intersect(ui.clip_rect());
     if rect.is_positive() {
         ui.painter().rect_stroke(
             rect,

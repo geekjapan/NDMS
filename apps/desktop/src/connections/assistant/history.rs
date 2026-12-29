@@ -410,7 +410,9 @@ impl History {
                     current_text_value: Some(title.clone()),
                     ..egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Chat history")
                 });
-            if ui.add(theme::quiet_button("New chat")).clicked() {
+            let clear=ui.add(theme::quiet_button("New chat"));
+            super::manual::outline(ui,&clear,"ui:assistant.clear");
+            if clear.clicked() {
                 requested = Some(Destination::New);
             }
             let changed = self.pending_first_write || self.pending_migration.is_some()

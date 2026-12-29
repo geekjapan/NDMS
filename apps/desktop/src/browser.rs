@@ -1360,6 +1360,7 @@ impl BrowserState {
             "Search files and tags",
             0.0,
         );
+        crate::connections::assistant_manual::outline(ui, &search, "ui:browser.search");
         let mut filter_changed = search.changed();
         let mut mode = if self.files.key == Some(KeyAction::EditPath) {
             Mode::Browse

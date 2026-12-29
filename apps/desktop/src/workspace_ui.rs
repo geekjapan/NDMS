@@ -702,7 +702,10 @@ impl Desktop {
                                 button
                             };
                             let assistant = tr("Assistant");
-                            if dock_key("💬", assistant, self.assistant_visible())
+                            let assistant_button =
+                                dock_key("💬", assistant, self.assistant_visible());
+                            if assistant_button
+                                .clone()
                                 .on_hover_text(format!(
                                     "{assistant}  ·  {}",
                                     self.settings.current.label(ctx, Shortcut::ToggleAssistant)
@@ -712,10 +715,13 @@ impl Desktop {
                                 actions.push(Action::ToggleAssistant);
                             }
                             let scripts = tr("Scripts");
-                            if dock_key("🔑", scripts, self.scripts_visible)
-                                .on_hover_text(scripts)
-                                .clicked()
-                            {
+                            let scripts_button = dock_key("🔑", scripts, self.scripts_visible);
+                            crate::connections::assistant_manual::outline(
+                                ui,
+                                &assistant_button,
+                                "ui:transport.assistant",
+                            );
+                            if scripts_button.on_hover_text(scripts).clicked() {
                                 self.toggle_scripts_dock(ctx);
                             }
                         }
@@ -917,6 +923,7 @@ impl Desktop {
                 tr("Record"),
             )
         });
+        crate::connections::assistant_manual::outline(ui, &record, "ui:transport.record");
         if record.clicked() {
             actions.push(Action::Recording(crate::record::RecordingAction::Toggle));
         }

@@ -827,3 +827,85 @@ fn f2024_manual_search_walkthrough_reveals_view_without_an_edit() {
     assert!(!session.can_undo());
     assert_eq!(view.app.playback.beat, playhead);
 }
+
+impl Offscreen {
+    fn guide(&mut self, reference: &str) {
+        self.app.dispatch(Action::OpenAssistant, &self.ctx);
+        self.frame(vec![]);
+        let action = self.app.assistant.start_manual_topic(reference);
+        self.app.dispatch(Action::Assistant(action), &self.ctx);
+        self.frame(vec![]);
+    }
+    fn highlighted(&mut self, label: &str) {
+        let frame = self.frame_output(vec![]);
+        let nodes = frame.platform_output.accesskit_update.unwrap().nodes;
+        let label = if label == "Loop" {
+            nodes
+                .iter()
+                .filter_map(|(_, n)| n.label())
+                .find(|l| l.starts_with("Loop "))
+                .unwrap()
+        } else {
+            label
+        };
+        let target = bounds(&nodes, label);
+        assert!(frame.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Rect(rect) if rect.stroke.color==crate::theme::AMBER && rect.stroke.width==2. && rect.rect.contains(target.center()))),"missing outline for {label}");
+    }
+}
+
+#[test]
+fn f2024_record_click_loop_and_shed_remote_are_highlighted_without_starting_transport() {
+    for (width, topic, control) in [
+        (
+            1600.,
+            "nota-manual:en/editing/automation#recording-automation",
+            "Record",
+        ),
+        (
+            1600.,
+            "nota-manual:en/basics/transport#metronome-and-count-in",
+            "Click",
+        ),
+        (1900., "nota-manual:en/basics/transport#loop", "Loop"),
+        (
+            620.,
+            "nota-manual:en/control/nota-remote#connecting",
+            "More transport controls",
+        ),
+    ] {
+        let mut v = Offscreen::new(vec2(width, 860.));
+        let before = v.app.workspace.as_ref().unwrap().session.stamp();
+        v.guide(topic);
+        v.highlighted(control);
+        assert!(!v.app.recording.busy() && !v.app.playback.playing);
+        assert_eq!(v.app.workspace.as_ref().unwrap().session.stamp(), before);
+    }
+}
+
+#[test]
+fn f2024_open_the_named_preferences_page_but_only_hint_at_file_commands() {
+    for topic in [
+        "nota-manual:en/preferences/shortcuts#change-a-key",
+        "nota-manual:en/preferences/connections",
+        "nota-manual:en/start-here/first-launch#the-start-window",
+    ] {
+        let mut v = Offscreen::new(vec2(1400., 900.));
+        let before = v.app.workspace.as_ref().unwrap().session.stamp();
+        v.guide(topic);
+        if topic.ends_with("change-a-key") {
+            assert!(v.app.settings.showing_shortcuts());
+        } else if topic.ends_with("connections") {
+            assert!(v.app.settings.is_open());
+            assert!(
+                v.frame(vec![])
+                    .iter()
+                    .any(|(_, n)| n.label() == Some("Connect to GitHub") && n.is_disabled())
+            );
+        } else {
+            assert!(v.app.modal.is_none() && !v.app.show_welcome);
+            v.activate("Next");
+            assert!(v.app.modal.is_none());
+        }
+        assert_eq!(v.app.workspace.as_ref().unwrap().session.stamp(), before);
+    }
+}

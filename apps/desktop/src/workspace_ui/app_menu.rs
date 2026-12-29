@@ -169,6 +169,7 @@ impl Desktop {
                 translation.text("Menu"),
             )
         });
+        crate::connections::assistant_manual::outline(ui, &button, "ui:transport.menu");
         let center = button.rect.center();
         let foreground = ui.style().interact(&button).fg_stroke.color;
         for offset in [-4.0, 0.0, 4.0] {
@@ -275,6 +276,9 @@ impl Desktop {
         let tr = |s: &'static str| translation.text(s);
         let before = actions.len();
         let file = ui.menu_button(tr("File"), |ui| self.file_menu(ui, actions));
+        if !self.collapsed_app_menu(ctx) {
+            crate::connections::assistant_manual::outline(ui, &file.response, "ui:transport.menu");
+        }
         if initial_focus {
             file.response.request_focus();
         }

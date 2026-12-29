@@ -220,6 +220,9 @@ impl Desktop {
                 | "ui:browser.collapse"
                 | "cmd:view.toggleBrowser" => {
                     self.browser_visible = true;
+                    if anchor == "ui:browser.search" {
+                        self.browser.reveal_manual_tab("ui:browser.tab.files");
+                    }
                     None
                 }
                 anchor if self.browser.reveal_manual_tab(anchor) => {
@@ -233,7 +236,10 @@ impl Desktop {
                 | "ui:transport.stop"
                 | "ui:transport.tempo"
                 | "ui:transport.time-signature"
-                | "ui:transport.automation" => None,
+                | "ui:transport.automation"
+                | "ui:status.version"
+                | "ui:assistant.clear" => None,
+                a if a.starts_with("ui:transport.") => None,
                 "ui:detail" | "ui:detail.devices"
                     if self
                         .workspace
@@ -260,9 +266,26 @@ impl Desktop {
                 "cmd:file.open" => Some("Choose File › Open project."),
                 "cmd:file.save" => Some("Choose File › Save."),
                 "cmd:file.export" => Some("Choose File › Export audio."),
-                "ui:assistant.clear" => Some("Use New chat at the top of the Assistant."),
+                "cmd:view.palette" => Some("Choose View › Command palette."),
+                "cmd:transport.loop" => Some("Use Loop on the transport bar."),
+                "cmd:transport.retryTake" => Some("Choose Transport › Retry take."),
                 anchor if anchor.starts_with("cmd:prefs.") => {
-                    Some("Open Settings and choose the page named in this step.")
+                    // Only reveal settings. A manual page must never execute a project command.
+                    let command = crate::palette::commands::CATALOG
+                        .iter()
+                        .find(|item| Some(item.3) == anchor.strip_prefix("cmd:"));
+                    if let Some(&(id, title, ..)) = command
+                        && let Ok(
+                            action @ (Action::OpenPaletteSettings(..)
+                            | Action::DeviceWindow
+                            | Action::OpenAssistant),
+                        ) = self.command_action(id, ctx, egui::ViewportId::ROOT)
+                    {
+                        self.dispatch(action, ctx);
+                        Some(title)
+                    } else {
+                        Some("Open Settings and choose the page named in this step.")
+                    }
                 }
                 anchor if anchor.starts_with("ui:device.") => Some(
                     "Open the selected track’s Devices tab and locate the device named in this step.",
