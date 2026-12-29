@@ -117,6 +117,17 @@ pub struct TwinClip {
     pub motion: Vec<TwinClipMotion>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct MotionLane {
+    pub target: Option<usize>,
+    pub smooth: bool,
+    pub values: [Option<f32>; STEPS],
+}
+
+pub fn motion_target(index: usize) -> bool {
+    super::automation::motion_target(index)
+}
+
 pub fn twin_parameter_index(id: &str) -> Option<usize> {
     PARAMETERS.iter().position(|parameter| parameter.id == id)
 }
@@ -423,6 +434,19 @@ impl TwinProgram {
             self.write_parameters(&[(index, value)])?;
         }
         Ok(self.bytes)
+    }
+
+    /// Keep empty slots and gaps so the editor can address all four lanes by number.
+    pub fn motion_lanes(&self, pattern: u8) -> Result<[MotionLane; LANES], InstrumentError> {
+        let index = pattern_index(pattern)?;
+        let (_, patterns) = read_state(Some(&self.bytes))?;
+        Ok(patterns.0[index].lanes.each_ref().map(|lane| MotionLane {
+            target: lane.target,
+            smooth: lane.smooth,
+            values: lane
+                .values
+                .map(|v| (v != UNSET).then_some(f32::from(v) / 65534.)),
+        }))
     }
 
     pub fn pattern(&self, pattern: u8) -> Result<TwinPattern, InstrumentError> {

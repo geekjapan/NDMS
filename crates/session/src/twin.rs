@@ -143,12 +143,38 @@ impl From<native::TwinPattern> for TwinPattern {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum TwinSequenceEdit {
     Record(Vec<(u8, Vec<u8>, u8)>),
+    MotionTarget {
+        lane: u8,
+        target: Option<usize>,
+    },
+    Smooth {
+        lane: u8,
+        smooth: bool,
+    },
+    MotionValue {
+        lane: u8,
+        step: u8,
+        value: Option<f32>,
+    },
+    ClearMotion(u8),
     Length(u8),
     Rest(u8),
-    AddNote { step: u8, pitch: u8 },
-    RemoveNote { step: u8, pitch: u8 },
-    Velocity { step: u8, velocity: u8 },
-    Gate { step: u8, gate: u8 },
+    AddNote {
+        step: u8,
+        pitch: u8,
+    },
+    RemoveNote {
+        step: u8,
+        pitch: u8,
+    },
+    Velocity {
+        step: u8,
+        velocity: u8,
+    },
+    Gate {
+        step: u8,
+        gate: u8,
+    },
 }
 
 impl TwinSequenceEdit {
@@ -195,6 +221,26 @@ impl TwinSequenceEdit {
                 step: step @ 0..64,
                 gate: gate @ 1..=101,
             } => (6, i32::from(step), f32::from(gate) / 100.0),
+            Self::MotionTarget {
+                lane: lane @ 0..4,
+                target,
+            } if target.is_none_or(native::motion_target) => (
+                11,
+                i32::from(lane) << 16 | target.map_or(0xffff, |i| i as i32),
+                0.,
+            ),
+            Self::Smooth {
+                lane: lane @ 0..4,
+                smooth,
+            } => (12, i32::from(lane), f32::from(smooth)),
+            Self::MotionValue {
+                lane: lane @ 0..4,
+                step: step @ 0..64,
+                value,
+            } if value.is_none_or(|v| (0.0..=1.).contains(&v)) => {
+                (13, note(lane, step), value.unwrap_or(-1.))
+            }
+            Self::ClearMotion(lane @ 0..4) => (15, i32::from(lane), 0.),
             _ => return Err(SessionError::InvalidEdit("invalid Twin sequence edit")),
         };
         program.edit_pattern_action(usize::from(pattern), action, arg, value)?;
@@ -305,6 +351,17 @@ impl ProjectSession {
             .track_index(track)
             .ok_or(SessionError::UnknownTrack(track))?;
         Ok(program(self.document(), index)?.parameters()?)
+    }
+
+    pub fn twin_motion_lanes(
+        &self,
+        track: TrackId,
+        pattern: u8,
+    ) -> Result<[native::MotionLane; 4], SessionError> {
+        let index = self
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        Ok(program(self.document(), index)?.motion_lanes(pattern)?)
     }
 
     pub fn twin_pattern(&self, track: TrackId, pattern: u8) -> Result<TwinPattern, SessionError> {
