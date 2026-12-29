@@ -37,6 +37,7 @@ fn nested_midi_cv_target_keeps_the_song_audible() {
             peak = pcm.iter().fold(peak, |max, sample| max.max(sample.abs()));
         }
         nota_engine_destroy(engine);
+        println!("linked={linked} notes={notes:?} failed={failed}/40 peak={peak}");
         assert_eq!(failed, 0, "linked={linked}, peak={peak}");
         assert_eq!(notes, [NotaResult::Ok; 2]);
         assert!(peak > 0.0);
@@ -211,6 +212,7 @@ fn midi_rack_macro_cv_reads_and_restores_rack_state() {
     let connect = |index| nota_track_add_cv_link_to_target(e, track, lfo, 2, track, 0, index);
     assert_eq!(connect(8), -1);
     assert_eq!(connect(0), 0);
+    assert_eq!(topology::first_target_ports(e, track), [1; 8]);
     assert_eq!(nota_track_cv_link_base(e, track, 0), 0.375);
     nota_midirack_macro_set(e, track, 0, 0, 0.625);
     assert_eq!(nota_track_cv_link_base(e, track, 0), 0.625);
@@ -308,6 +310,10 @@ fn approved_custom_cv_only_exposes_verified_slots_and_keeps_other_devices_runnin
         nota_engine_custom_set_trusted(e, track, chain, slot, 1);
         assert_eq!(connect(1), -1);
         assert_eq!(connect(0), 0, "kind={kind}");
+        assert_eq!(
+            topology::first_target_ports(e, track),
+            [if kind == 0 { 3 } else { 1 }]
+        );
         assert_eq!(nota_track_cv_link_base(e, track, 0), 0.5);
         assert_eq!(nota_track_note_on(e, other, 60, 0.8), NotaResult::Ok);
         assert_eq!(
@@ -324,6 +330,7 @@ fn approved_custom_cv_only_exposes_verified_slots_and_keeps_other_devices_runnin
         assert_eq!(connect(0), 0);
         assert_eq!(nota_track_cv_link_base(e, track, 0), 0.25);
         nota_engine_custom_set_trusted(e, track, chain, slot, 0);
+        assert!(topology::first_target_ports(e, track).is_empty());
         assert_eq!(nota_track_note_on(e, other, 60, 0.8), NotaResult::Ok);
         assert_eq!(nota_track_cv_link_count(e, track), 1);
         assert_eq!(nota_track_remove_cv_link(e, track, 0), NotaResult::Ok);

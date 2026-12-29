@@ -117,7 +117,7 @@ impl CvTarget {
                 chain: (DRUM_BASE - host) as usize,
                 slot: INSTRUMENT,
             },
-            ..=MIDI_BASE => Self::Midi((MIDI_BASE - host) as usize),
+            host if host <= MIDI_BASE => Self::Midi((MIDI_BASE - host) as usize),
             _ => Self::Audio(host as usize),
         }
     }

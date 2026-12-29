@@ -653,3 +653,16 @@ pub unsafe extern "C" fn nota_routing_cv_parameter_ports(
         ports.len() as i32
     })
 }
+
+#[cfg(test)]
+pub(super) fn first_target_ports(handle: *const NotaEngine, track: i32) -> Vec<u8> {
+    let target = access(handle, None, None, |engine| {
+        links_snapshot(engine, track).next().map(|link| link.target)
+    })
+    .expect("registered CV endpoints");
+    let mut ports = [0; 8];
+    let count = unsafe {
+        nota_routing_cv_parameter_ports(handle, &target, 0, ports.as_mut_ptr(), ports.len() as i32)
+    };
+    ports[..count as usize].to_vec()
+}
