@@ -17,13 +17,111 @@ pub(super) struct History {
     converted: Option<(String, String)>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Shortcut {
+    Undo,
+    Redo,
+    Duplicate,
+    Delete,
+}
+
 impl Editor {
-    pub(in super::super) fn toolbar(
-        &mut self,
-        ui: &mut Ui,
-        source: &mut String,
-        kind: Kind,
-    ) -> bool {
+    pub(in super::super) fn capture(&mut self, ctx: &egui::Context) {
+        let Some(area) = self.focus_area.and_then(|id| ctx.read_response(id)) else {
+            return;
+        };
+        let Some(focused) = ctx
+            .memory(|m| m.focused())
+            .and_then(|id| ctx.read_response(id))
+        else {
+            return;
+        };
+        if !focused.enabled()
+            || focused.layer_id != area.layer_id
+            || !focused.interact_rect.is_positive()
+            || !area.interact_rect.contains_rect(focused.interact_rect)
+            || egui::TextEdit::load_state(ctx, focused.id).is_some()
+            || egui::Popup::is_any_open(ctx)
+        {
+            return;
+        }
+        let action = ctx.input_mut(|input| {
+            use egui::{Key, Modifiers};
+            if !input.focused {
+                return None;
+            }
+            let mut command = |key, modifiers| {
+                input.consume_key(Modifiers::COMMAND | modifiers, key)
+                    || input.consume_key(Modifiers::CTRL | modifiers, key)
+            };
+            if command(Key::Z, Modifiers::SHIFT) || command(Key::Y, Modifiers::NONE) {
+                Some(Shortcut::Redo)
+            } else if command(Key::Z, Modifiers::NONE) {
+                Some(Shortcut::Undo)
+            } else if self.selected.is_some() && command(Key::D, Modifiers::NONE) {
+                Some(Shortcut::Duplicate)
+            } else if self.selected.is_some()
+                && (input.consume_key(Modifiers::NONE, Key::Delete)
+                    || input.consume_key(Modifiers::NONE, Key::Backspace))
+            {
+                Some(Shortcut::Delete)
+            } else {
+                None
+            }
+        });
+        if let Some(action) = action {
+            self.shortcut = Some(action);
+            area.request_focus();
+        }
+    }
+}
+
+impl Editor {
+    pub(in super::super) fn show(&mut self, ui: &mut Ui, source: &mut String, kind: Kind) -> bool {
+        self.capture(ui.ctx());
+        let scope = ui.scope_builder(
+            egui::UiBuilder::new().sense(egui::Sense::focusable_noninteractive()),
+            |ui| {
+                let mut changed = self.toolbar(ui, source, kind);
+                if DevicePatch::looks_like(source) {
+                    let remaining = ui.clip_rect().bottom() - ui.next_widget_position().y;
+                    changed |= egui::ScrollArea::vertical()
+                        .id_salt("custom-patch-board")
+                        .max_height((remaining - 6.0 * ui.spacing().interact_size.y).max(236.0))
+                        .show(ui, |ui| self.edit(ui, source, kind))
+                        .inner;
+                    egui::CollapsingHeader::new("Patch JSON")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            changed |= super::super::source_text(ui, self, source);
+                        });
+                } else {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.strong("Script");
+                        changed |= super::super::source_text(ui, self, source);
+                    });
+                }
+                changed
+            },
+        );
+        self.shortcut = None;
+        let area = scope.response;
+        self.focus_area = Some(area.id);
+        if let Some(pos) = ui.input(|i| {
+            i.pointer
+                .primary_clicked()
+                .then(|| i.pointer.interact_pos())
+                .flatten()
+        }) && area.interact_rect.contains(pos)
+            && ui.ctx().layer_id_at(pos) == Some(area.layer_id)
+            && ui.memory(|m| m.focused()).is_none()
+        {
+            area.request_focus();
+        }
+        scope.inner
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui, source: &mut String, kind: Kind) -> bool {
         if self.history.editing != ui.memory(|m| m.focused()) {
             self.history.editing = None;
         }
@@ -31,9 +129,9 @@ impl Editor {
             let undo = ui.add_enabled(!self.history.undo.is_empty(), egui::Button::new("Undo patch edit"));
             let redo = ui.add_enabled(!self.history.redo.is_empty(), egui::Button::new("Redo patch edit"));
             let history = &mut self.history;
-            let step = if project_focus(ui, undo).clicked() {
+            let step = if project_focus(ui, undo).clicked() || self.shortcut == Some(Shortcut::Undo) {
                 history.undo.pop().map(|s| (s, &mut history.redo))
-            } else if project_focus(ui, redo).clicked() {
+            } else if project_focus(ui, redo).clicked() || self.shortcut == Some(Shortcut::Redo) {
                 history.redo.pop().map(|s| (s, &mut history.undo))
             } else {
                 None

@@ -10,6 +10,7 @@ mod palette;
 mod parameters;
 
 use edit::Edit;
+use history::Shortcut;
 use ndms_custom::Kind;
 use ndms_session::device_patch::definitions;
 
@@ -39,6 +40,8 @@ pub(super) struct Editor {
     palette: palette::Palette,
     pending: Option<PendingWire>,
     history: history::History,
+    focus_area: Option<egui::Id>,
+    shortcut: Option<Shortcut>,
     error: Option<String>,
     view: Option<View>,
     query: String,
@@ -783,14 +786,16 @@ impl Editor {
                     "audio.in" | "audio.out" | "midi.in" | "midi.out" | "voice.note" | "script"
                 );
                 let copy = ui.add_enabled(can_copy, egui::Button::new("Duplicate box"));
-                if project_focus(ui, copy).clicked() {
+                if project_focus(ui, copy).clicked()
+                    || (can_copy && self.shortcut == Some(Shortcut::Duplicate))
+                {
                     edit = Some(Edit::Place {
                         block: document["blocks"][index].clone(),
                         at: rects[index].min + Vec2::splat(24.0),
                     });
                 }
                 let remove = ui.button("Remove box");
-                if project_focus(ui, remove).clicked() {
+                if project_focus(ui, remove).clicked() || self.shortcut == Some(Shortcut::Delete) {
                     edit = Some(Edit::Remove(index));
                 }
             });
@@ -920,6 +925,12 @@ mod tests {
                 },
                 |ctx| {
                     let mut actions = Vec::new();
+                    self.selection
+                        .draft
+                        .as_mut()
+                        .unwrap()
+                        .patch_editor
+                        .capture(ctx);
                     self.app.shortcuts(ctx, &mut actions);
                     assert!(actions.is_empty(), "wiring activated a desktop shortcut");
                     egui::CentralPanel::default().show(ctx, |ui| {

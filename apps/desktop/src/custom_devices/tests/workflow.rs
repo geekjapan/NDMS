@@ -100,6 +100,7 @@ impl Editor {
                 ..Default::default()
             },
             |ctx| {
+                editor.capture_patch_shortcuts(ctx);
                 egui::SidePanel::right("custom-roundtrip")
                     .exact_width(480.0)
                     .show(ctx, |ui| {

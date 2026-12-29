@@ -814,28 +814,7 @@ fn edit_source(
             .color(WARNING),
         );
     }
-    let editor = &mut draft.patch_editor;
-    let mut changed = editor.toolbar(ui, &mut draft.source, kind);
-    let patch_source = ndms_session::device_patch::DevicePatch::looks_like(&draft.source);
-    if patch_source {
-        // Keep the JSON disclosure and draft actions reachable below the graph.
-        let remaining = ui.clip_rect().bottom() - ui.next_widget_position().y;
-        changed |= egui::ScrollArea::vertical()
-            .id_salt("custom-patch-board")
-            .max_height((remaining - 6.0 * ui.spacing().interact_size.y).max(236.0))
-            .show(ui, |ui| editor.edit(ui, &mut draft.source, kind))
-            .inner;
-        egui::CollapsingHeader::new("Patch JSON")
-            .default_open(true)
-            .show(ui, |ui| {
-                changed |= source_text(ui, editor, &mut draft.source);
-            });
-    } else {
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.strong("Script");
-            changed |= source_text(ui, editor, &mut draft.source);
-        });
-    }
+    let changed = draft.patch_editor.show(ui, &mut draft.source, kind);
     if changed {
         draft.validation = None;
         draft.submitted = false;
@@ -942,6 +921,20 @@ fn starter(kind: Kind) -> &'static str {
   kind: 'instrument',
   voice: { process() { return [0, 0]; } },
 });"
+        }
+    }
+}
+
+impl super::DeviceEditor {
+    pub(crate) fn capture_patch_shortcuts(&mut self, ctx: &egui::Context) {
+        let Some(current) = self.custom.current.as_mut() else {
+            return;
+        };
+        if current.replacement.is_none()
+            && let Some(draft) = current.draft.as_mut()
+            && !draft.submitted
+        {
+            draft.patch_editor.capture(ctx);
         }
     }
 }

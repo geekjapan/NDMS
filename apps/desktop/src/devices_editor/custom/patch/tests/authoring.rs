@@ -311,3 +311,24 @@ fn f2379_draft_diff_counts_boxes_and_wire_changes_but_ignores_positions() {
     ui.click("Undo patch edit");
     assert!(ui.shows_text(summary));
 }
+
+#[test]
+fn f2379_box_keyboard_commands_stay_in_the_draft_and_leave_text_undo_alone() {
+    use eframe::egui::{Key, Modifiers};
+    let mut ui = Headless::new(super::SOURCE);
+    ui.click("Select gain");
+    ui.key(Key::D, Modifiers::COMMAND);
+    assert_eq!(ui.graph()["blocks"][4]["id"], "gain1");
+    let copied = ui.graph();
+    ui.key(Key::Delete, Modifiers::NONE);
+    assert_eq!(ui.graph()["blocks"].as_array().unwrap().len(), 4);
+    ui.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(ui.graph(), copied);
+    ui.key(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+    assert_eq!(ui.graph()["blocks"].as_array().unwrap().len(), 4);
+    ui.key(Key::Z, Modifiers::COMMAND);
+    ui.click("Find patch nodes");
+    ui.frame(vec![eframe::egui::Event::Text("level".into())]);
+    ui.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(ui.graph(), copied);
+}
