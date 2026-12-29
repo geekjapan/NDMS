@@ -1383,3 +1383,35 @@ fn f2344_continue_saves_each_visual_change_and_history_without_approving_it() {
         edited.source()
     );
 }
+
+#[test]
+fn f2344_overview_navigation_is_transient_and_input_click_edits_the_box() {
+    let mut app = Headless::new();
+    app.panel
+        .stage_mcp_patch(&app.session, None, PATCH, "")
+        .unwrap();
+    app.click("Review tool patch");
+    let before = app.session.stamp();
+    app.click("Overview");
+    let start = app.center("start\nevent.run");
+    let map = app.center("Patch overview");
+    app.drag(map, map + egui::vec2(12., 0.));
+    let moved = app.center("start\nevent.run");
+    assert!(moved.x < start.x - 40.);
+    assert_eq!(app.panel.draft.as_ref().unwrap().asset.source, PATCH);
+    assert!(app.control("Undo patch edit").1.is_disabled());
+    app.click("Fit all");
+    app.click("start.fired output");
+    app.click("tempo.run input");
+    assert!(app.sees("missing operation input"));
+    app.click("tempo.bpm input");
+    app.type_into("Number", "143.25");
+    app.click("Apply value");
+    assert_eq!(app.patch()["blocks"][1]["params"]["bpm"], json!(143.25));
+    assert!(!app.sees("missing operation input"));
+    app.click("Show as script");
+    assert!(app.sees("nota.set_tempo({\"bpm\":143.25})"));
+    assert_eq!(app.session.stamp(), before);
+    app.click("Undo patch edit");
+    assert!(app.sees("missing operation input"));
+}

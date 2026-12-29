@@ -14,6 +14,7 @@ const CARD: Vec2 = vec2(168., 44.);
 #[derive(Default)]
 pub(super) struct Board {
     view: Option<View>,
+    overview: bool,
     pub(super) moving: Option<(String, Vec2)>,
     pub(super) reveal: bool,
 }
@@ -35,13 +36,16 @@ impl Graph {
         slot(index)
     }
 
-    pub(super) fn free_position(&self) -> Pos2 {
+    pub(super) fn free_position(&self, kind: &str, tools: &[Arc<CallableTool>]) -> Pos2 {
+        let size = Ports::new(kind, tools).size();
         let taken: Vec<_> = self
             .blocks()
             .iter()
             .enumerate()
             .map(|(i, b)| {
-                Rect::from_min_size(self.position(b["id"].as_str().unwrap(), i), CARD).expand(4.)
+                let at = self.position(b["id"].as_str().expect("checked ID"), i);
+                let ports = Ports::new(b["type"].as_str().expect("checked type"), tools);
+                Rect::from_min_size(at, ports.size()).expand(4.)
             })
             .collect();
         (0..)
@@ -49,7 +53,7 @@ impl Graph {
             .find(|&at| {
                 !taken
                     .iter()
-                    .any(|r| r.intersects(Rect::from_min_size(at, CARD)))
+                    .any(|r| r.intersects(Rect::from_min_size(at, size)))
             })
             .unwrap()
     }
@@ -121,6 +125,7 @@ impl Editor {
             if ui.button("Fit all").clicked() {
                 *view = fit();
             }
+            ui.toggle_value(&mut self.board.overview, "Overview");
             ui.label(format!("{:.0}%", view.zoom * 100.));
         });
         let (area, background) = ui.allocate_exact_size(size, Sense::click_and_drag());
@@ -141,6 +146,7 @@ impl Editor {
         let mut moved = None;
         let mut sockets = HashMap::new();
         let mut target = None;
+        let mut boxes = Vec::new();
         for (id, kind, at, ports) in cards {
             let mut rect = Rect::from_min_size(screen(at), CARD * zoom);
             let response = ui.interact(
@@ -189,6 +195,9 @@ impl Editor {
             } else {
                 theme::SOLO
             };
+            if self.board.overview {
+                boxes.push((Rect::from_min_size(at, ports.size()), color));
+            }
             if area.intersects(body) {
                 painter.rect(
                     body,
@@ -289,7 +298,24 @@ impl Editor {
                             },
                         );
                     }
-                    if output && (response.clicked() || response.drag_started()) {
+                    if !output
+                        && wire == WireKind::Value
+                        && self.output.is_none()
+                        && response.clicked()
+                    {
+                        self.selected = Some(id.into());
+                        self.field = None;
+                        if !graph
+                            .connections()
+                            .any(|(_, to, k)| to == (id, name) && k == Some(wire))
+                        {
+                            self.field = Some(Self::field_text(
+                                graph.block(id).expect("visible block"),
+                                name,
+                                tools,
+                            ));
+                        }
+                    } else if output && (response.clicked() || response.drag_started()) {
                         self.output = Some((id.into(), ports.outputs[row].0));
                         self.selected = Some(id.into());
                         self.field = None;
@@ -342,11 +368,53 @@ impl Editor {
             }
         }
         painter.set(layer, Shape::Vec(wires));
+        if self.board.overview {
+            view.overview(ui, size, bounds, &boxes);
+        }
         if let Some((id, at)) = moved {
             graph.place(&id, at);
             return true;
         }
         false
+    }
+}
+
+impl View {
+    fn overview(&mut self, ui: &mut Ui, size: Vec2, bounds: Rect, boxes: &[(Rect, egui::Color32)]) {
+        let viewport = Rect::from_center_size(self.center, size / self.zoom);
+        let world = bounds.union(viewport).expand(40.);
+        let (area, response) = ui.allocate_exact_size(vec2(168., 104.), Sense::click_and_drag());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                response.enabled(),
+                "Patch overview",
+            )
+        });
+        let scale = (area.shrink(4.).size() / world.size()).min_elem();
+        let project = |r: Rect| {
+            Rect::from_center_size(
+                area.center() + (r.center() - world.center()) * scale,
+                r.size() * scale,
+            )
+        };
+        let painter = ui.painter_at(area);
+        painter.rect_filled(area, 4., theme::WELL);
+        for &(rect, color) in boxes {
+            painter.rect_filled(project(rect), 1.5, color);
+        }
+        painter.rect_stroke(
+            project(viewport),
+            0.,
+            Stroke::new(1., theme::INK),
+            StrokeKind::Inside,
+        );
+        if (response.clicked() || response.dragged())
+            && let Some(mouse) = response.interact_pointer_pos()
+        {
+            self.center = world.center() + (mouse - area.center()) / scale;
+        }
+        response.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
 }
 

@@ -99,6 +99,7 @@ pub(super) struct Editor {
     pub(super) failed: Option<String>,
     error: Option<&'static str>,
     preview: Option<Result<String, String>>,
+    show_script: bool,
     undo: VecDeque<Snapshot>,
     redo: Vec<Snapshot>,
     focus_area: Option<egui::Id>,
@@ -188,7 +189,7 @@ impl Graph {
             })
     }
 
-    fn add(&mut self, kind: &str) -> Result<String, &'static str> {
+    fn add(&mut self, kind: &str, tools: &[Arc<CallableTool>]) -> Result<String, &'static str> {
         if self.blocks().len() >= MAX_TOOL_PATCH_BLOCKS {
             return Err("Patch exceeds its block limit.");
         }
@@ -199,7 +200,7 @@ impl Graph {
             .map(|number| format!("block{number}"))
             .find(|id| self.block(id).is_none() && self.0["layout"].get(id).is_none())
             .ok_or("No free block ID.")?;
-        let position = self.free_position();
+        let position = self.free_position(kind, tools);
         self.place(&id, position);
         self.0["blocks"]
             .as_array_mut()
@@ -334,6 +335,7 @@ impl Editor {
     pub(super) fn tools_changed(&mut self) {
         self.failed = None;
         self.preview = None;
+        self.show_script = false;
     }
 
     fn reset_transient(&mut self) {
@@ -344,6 +346,7 @@ impl Editor {
         self.error = None;
         self.failed = None;
         self.preview = None;
+        self.show_script = false;
     }
 
     fn step(&mut self, source: &mut String, redo: bool) {
@@ -529,7 +532,7 @@ impl Editor {
                 .add_enabled(!matches.is_empty(), egui::Button::new("Add block"))
                 .clicked()
             {
-                match graph.add(&self.palette) {
+                match graph.add(&self.palette, tools) {
                     Ok(id) => {
                         self.board.reveal = true;
                         self.selected = Some(id);
@@ -585,7 +588,9 @@ impl Editor {
         }
         if changed {
             let next = serde_json::to_string_pretty(&graph.0).expect("patch JSON");
-            if Fingerprint::of(&next).is_ok() {
+            if next == *source {
+                self.error = None;
+            } else if Fingerprint::of(&next).is_ok() {
                 if self.undo.len() == HISTORY_LIMIT {
                     self.undo.pop_front();
                 }
@@ -597,6 +602,7 @@ impl Editor {
                 self.error = None;
                 self.failed = None;
                 self.preview = None;
+                self.show_script = false;
             } else {
                 self.error = Some("Edited patch exceeds its source size limit.");
             }
@@ -605,22 +611,47 @@ impl Editor {
             ui.colored_label(theme::DANGER, error);
         }
         if ui.button("Show as script").clicked() {
+            self.show_script = true;
+        }
+        if self.preview.is_none() && (!source.is_empty() || self.show_script) {
             self.preview = Some(
                 preview_tool_patch_with_tools(source, tools).map_err(|error| error.to_string()),
             );
         }
         match &self.preview {
-            Some(Ok(script)) => {
-                egui::ScrollArea::vertical()
+            Some(Ok(script)) if self.show_script => {
+                egui::ScrollArea::both()
                     .id_salt("tool-patch-preview")
                     .max_height(160.0)
-                    .show(ui, |ui| ui.code(script));
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(script).monospace())
+                                .selectable(true)
+                                .extend(),
+                        )
+                    });
             }
             Some(Err(error)) => {
                 ui.colored_label(theme::DANGER, super::super::display_source(error));
             }
-            None => {}
+            _ => {}
         }
+    }
+
+    fn field_text(block: &Value, field: &str, tools: &[Arc<CallableTool>]) -> (String, String) {
+        let value = block["params"]
+            .get(field)
+            .map(|value| {
+                if Input::new(block, field, tools).kind == PatchValueKind::Text
+                    && let Some(text) = value.as_str()
+                {
+                    text.to_owned()
+                } else {
+                    value.to_string()
+                }
+            })
+            .unwrap_or_default();
+        (field.to_owned(), value)
     }
 
     fn inspector(
@@ -721,19 +752,7 @@ impl Editor {
                     )
                     .clicked()
                 {
-                    let value = block["params"]
-                        .get(*field)
-                        .map(|value| {
-                            if Input::new(block, field, tools).kind == PatchValueKind::Text
-                                && let Some(text) = value.as_str()
-                            {
-                                text.to_owned()
-                            } else {
-                                value.to_string()
-                            }
-                        })
-                        .unwrap_or_default();
-                    self.field = Some(((*field).to_owned(), value));
+                    self.field = Some(Self::field_text(block, field, tools));
                 }
             }
         });
@@ -816,8 +835,8 @@ mod tests {
         let tools = [host.callable_tool(&session, &review, &declaration).unwrap()];
 
         let mut graph = Graph::parse("", "Synthetic").unwrap();
-        let text = graph.add("value.text").unwrap();
-        let callable = graph.add("user.measure").unwrap();
+        let text = graph.add("value.text", &[]).unwrap();
+        let callable = graph.add("user.measure", &tools).unwrap();
         assert!(
             graph
                 .connect(
@@ -829,7 +848,7 @@ mod tests {
                 .is_err()
         );
         assert!(graph.wires().is_empty());
-        let number = graph.add("value.number").unwrap();
+        let number = graph.add("value.number", &[]).unwrap();
         graph
             .connect(
                 (&number, "out"),
@@ -839,7 +858,7 @@ mod tests {
             )
             .unwrap();
 
-        let another_call = graph.add("user.measure").unwrap();
+        let another_call = graph.add("user.measure", &tools).unwrap();
         graph
             .connect(
                 (&callable, "result"),
@@ -871,12 +890,12 @@ mod tests {
     #[test]
     fn editing_graph_rejects_duplicate_and_cyclic_wires_and_removes_incident_connections() {
         let mut graph = Graph::parse("", "Synthetic").unwrap();
-        let run = graph.add("event.run").unwrap();
-        let first = graph.add("logic.print").unwrap();
-        let last = graph.add("logic.print").unwrap();
+        let run = graph.add("event.run", &[]).unwrap();
+        let first = graph.add("logic.print", &[]).unwrap();
+        let last = graph.add("logic.print", &[]).unwrap();
         graph.set_field(&first, "value", Some(json!("first")));
         graph.set_field(&last, "value", Some(json!("last")));
-        assert!(graph.add("event.run").is_err());
+        assert!(graph.add("event.run", &[]).is_err());
         graph
             .connect((&run, "fired"), (&first, "run"), WireKind::Event, &[])
             .unwrap();
