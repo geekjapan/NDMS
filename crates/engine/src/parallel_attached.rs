@@ -87,7 +87,11 @@ impl HybridObserver {
         let active = playing
             && !self.shared.stopped.load(Ordering::Acquire)
             && self.shared.active_workers.load(Ordering::Acquire) > 0;
-        let treated = if active { self.tracks } else { 0 };
+        let treated = if active {
+            self.tracks - self.shared.suspended_tracks.load(Ordering::Relaxed)
+        } else {
+            0
+        };
         HybridStatistics {
             active,
             live_tracks: self.total - treated,
@@ -123,10 +127,43 @@ impl HybridLease {
         }
     }
 
+    pub(crate) fn begin_span(&self, renderer: &Renderer, preview: bool) {
+        let shared = &self.control.shared;
+        let live = preview || !renderer.arrangement_running || renderer.tempo.sample_phase() != 0.0;
+        let midi = renderer.midi.as_ref();
+        let player = midi.filter(|midi| midi.uses_player());
+        let mut suspended = 0;
+        for track in &self.control.tracks {
+            let index = track.index;
+            let bypass = live
+                || match &renderer.tracks[index] {
+                    TrackSource::Clips(_) => {
+                        self.sources[index].as_ref().is_some_and(|s| s.preview)
+                            || player.is_some_and(|midi| !midi.player.arrangement_source(index))
+                    }
+                    TrackSource::Instrument(instrument) => {
+                        instrument.bypassed
+                            || renderer.midi_preview
+                            || player.is_some()
+                            || midi.is_some_and(|midi| midi.live.has_engaged_input())
+                    }
+                    _ => true,
+                };
+            if track.suspended.load(Ordering::Relaxed) != bypass {
+                track.suspended.store(bypass, Ordering::Relaxed);
+            }
+            suspended += usize::from(bypass);
+        }
+        shared.suspended_tracks.store(suspended, Ordering::Relaxed);
+        shared.request.store(renderer.position, Ordering::Release);
+    }
+
     fn source(&self, index: usize) -> Option<&PreparedTrack> {
         let source = self.sources[index].as_ref()?;
-        (!source.preview && !self.control.shared.stopped.load(Ordering::Acquire))
-            .then(|| self.control.tracks[source.slot].as_ref())
+        let track = &self.control.tracks[source.slot];
+        (!track.suspended.load(Ordering::Relaxed)
+            && !self.control.shared.stopped.load(Ordering::Acquire))
+        .then_some(track)
     }
 
     pub(crate) fn read_instrument(&self, index: usize, frame: u64, output: &mut [Frame]) {
@@ -134,7 +171,6 @@ impl HybridLease {
             return;
         };
         let shared = &self.control.shared;
-        shared.request.store(frame, Ordering::Release);
         let mut scratch = [[0.0; 2]; MIX_FRAMES];
         let scratch = &mut scratch[..output.len()];
         if matches!(
@@ -157,7 +193,6 @@ impl HybridLease {
             return false;
         };
         let shared = &self.control.shared;
-        shared.request.store(frame, Ordering::Release);
         let policy = if track.disk {
             let end = frame.saturating_add(output.len() as u64);
             for clip in &track.clips {
@@ -226,15 +261,14 @@ impl Renderer {
         let tracks = project.manifest()["tracks"]
             .as_array()
             .map_or(&[][..], Vec::as_slice);
-        if tracks.len() != self.tracks.len()
-            || self.loop_window.is_some()
-            || self.session_audio.is_some()
-            || self.session_clock_conflict
-            || self.tempo.has_tempo_lane()
-        {
+        if tracks.len() != self.tracks.len() {
             return Ok(None);
         }
-
+        let fixed_instrument_clock = self.loop_window.is_none()
+            && self.session_audio.is_none()
+            && !self.session_clock_conflict
+            && !self.tempo.has_tempo_lane()
+            && self.modulation.is_none();
         let mut receives = vec![false; tracks.len()];
         for &(_, index) in &self.hardware_monitor_routes {
             if let Some(live) = receives.get_mut(index) {
@@ -263,7 +297,7 @@ impl Renderer {
                     && (matches!(source, TrackSource::Clips(clips) if !clips.is_empty()
                         && clips.iter().all(ndms_clip::Clip::supports_lookahead))
                         // Keep MIDI route sources live so the receiver follows current events.
-                        || (self.modulation.is_none() && instrument_eligible(source, track)
+                        || (fixed_instrument_clock && instrument_eligible(source, track)
                             && !self
                                 .midi
                                 .as_ref()

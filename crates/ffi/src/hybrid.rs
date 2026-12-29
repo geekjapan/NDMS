@@ -498,7 +498,7 @@ mod tests {
     }
 
     #[test]
-    fn tempo_lanes_remain_serial_and_a_rejected_graph_releases_its_workers() {
+    fn tempo_lanes_cache_clip_sources_and_a_rejected_graph_releases_its_workers() {
         let doc = fixture();
         let rate = 48_000;
         let config = Configuration {
@@ -511,12 +511,18 @@ mod tests {
         ]}]);
         let mapped = doc.with_manifest(manifest).unwrap();
         let mut candidate = Renderer::prepare(&mapped, rate).unwrap();
-        assert!(config.attach(&mut candidate, &mapped, 0).unwrap().is_none());
+        let observer = config.attach(&mut candidate, &mapped, 0).unwrap().unwrap();
         let expected = Renderer::prepare(&mapped, rate)
             .unwrap()
             .render(1024, 131)
             .unwrap();
-        assert_eq!(candidate.render(1024, 131).unwrap().frames, expected.frames);
+        let mut pcm = [[0.0; 2]; 1024];
+        for block in pcm.chunks_mut(131) {
+            candidate.process(block);
+        }
+        assert_eq!(pcm.as_slice(), expected.frames);
+        assert_eq!(observer.stats(true).anticipative_tracks, 1);
+        assert!(observer.stats(true).cache_hits > 0);
 
         let stamp = GraphStamp {
             generation: 0,

@@ -979,6 +979,9 @@ impl Renderer {
         mut monitor: Option<&mut MonitorSource<'_>>,
     ) {
         let start = self.position;
+        if let Some(hybrid) = &self.hybrid {
+            hybrid.begin_span(self, preview);
+        }
         self.position = start.saturating_add(output.len() as u64);
         if let Some((clock, realtime)) = &self.external_midi_clock {
             clock.begin_span(start, output.len(), self.sample_rate, *realtime);
@@ -1001,7 +1004,6 @@ impl Renderer {
                 tracks,
                 tempo,
                 midi,
-                midi_preview,
                 sample_rate,
                 faulted,
                 custom_fault,
@@ -1104,12 +1106,6 @@ impl Renderer {
                         match track {
                             TrackSource::Instrument(instrument) => {
                                 if let Some(midi) = midi.as_mut() {
-                                    let can_read_hybrid = hybrid.is_some()
-                                        && !instrument.bypassed
-                                        && !preview
-                                        && !*midi_preview
-                                        && !midi.uses_player()
-                                        && !midi.live.has_engaged_input();
                                     let events = midi.process(
                                         instrument,
                                         tempo,
@@ -1120,7 +1116,7 @@ impl Renderer {
                                     );
                                     *faulted |= events.is_none();
                                     *custom_fault |= instrument.custom_faulted();
-                                    if can_read_hybrid && let Some(hybrid) = hybrid {
+                                    if let Some(hybrid) = hybrid {
                                         hybrid.read_instrument(index, start, frames);
                                     }
                                     if let Some(events) = events
@@ -1131,32 +1127,29 @@ impl Renderer {
                                     }
                                 }
                             }
-                            TrackSource::Clips(clips)
-                                if !preview
-                                    && session_audio.is_some()
-                                    && midi.as_ref().is_some_and(MidiRender::uses_player) =>
-                            {
-                                if let Some(midi) = midi.as_ref()
+                            TrackSource::Clips(clips) if !preview => {
+                                let origin = start as f64 + tempo.sample_phase();
+                                let arrangement = |offset: usize, output: &mut [Frame]| {
+                                    let frame = start.saturating_add(offset as u64);
+                                    if !hybrid
+                                        .as_ref()
+                                        .is_some_and(|cache| cache.read_clips(index, frame, output))
+                                    {
+                                        for clip in clips {
+                                            clip.mix_at(output, origin + offset as f64);
+                                        }
+                                    }
+                                };
+                                if let Some(midi) = midi.as_ref().filter(|midi| midi.uses_player())
                                     && let Some(slots) = session_audio.as_ref()
                                 {
-                                    midi.render_audio(
-                                        index,
-                                        start as f64 + tempo.sample_phase(),
-                                        frames,
-                                        clips,
-                                        &slots[index],
-                                    );
+                                    midi.render_audio(index, frames, &slots[index], arrangement);
+                                } else if *arrangement_running {
+                                    arrangement(0, frames);
                                 }
                             }
                             source if !preview && *arrangement_running => {
-                                if matches!(source, TrackSource::Clips(_))
-                                    && tempo.sample_phase() == 0.0
-                                    && let Some(hybrid) = hybrid
-                                    && hybrid.read_clips(index, start, frames)
-                                {
-                                    return;
-                                }
-                                source.process_audio(start, tempo.sample_phase(), frames)
+                                source.process_audio(start, frames)
                             }
                             _ => {}
                         }
@@ -2427,13 +2420,9 @@ enum TrackSource {
 }
 
 impl TrackSource {
-    fn process_audio(&self, start: u64, phase: f64, frames: &mut [Frame]) {
+    fn process_audio(&self, start: u64, frames: &mut [Frame]) {
         match self {
-            Self::Clips(clips) => {
-                for clip in clips {
-                    clip.mix_at(frames, start as f64 + phase);
-                }
-            }
+            Self::Clips(clips) => parallel::mix_clips(clips, start, frames),
             Self::ParallelAudio(block) => block.copy_to(start, frames),
             Self::Frozen { audio, .. } => {
                 if let Ok(start) = usize::try_from(start)

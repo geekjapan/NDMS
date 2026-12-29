@@ -1185,10 +1185,9 @@ impl MidiRender {
     pub fn render_audio(
         &self,
         track: usize,
-        start: f64,
         frames: &mut [Frame],
-        clips: &[Clip],
         slots: &[SessionClip],
+        mut arrangement: impl FnMut(usize, &mut [Frame]),
     ) {
         let first = self
             .audio
@@ -1200,11 +1199,7 @@ impl MidiRender {
             let offset = segment.frame_offset as usize;
             let output = &mut frames[offset..][..segment.frames as usize];
             match segment.source {
-                SessionAudioSource::Arrangement => {
-                    for clip in clips {
-                        clip.mix_at(output, start + offset as f64);
-                    }
-                }
+                SessionAudioSource::Arrangement => arrangement(offset, output),
                 SessionAudioSource::Silence => {}
                 SessionAudioSource::Slot {
                     scene, local_frame, ..

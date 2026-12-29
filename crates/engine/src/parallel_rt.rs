@@ -5,7 +5,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering, fence},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -67,6 +67,7 @@ struct Shared {
     workgroup: std::sync::OnceLock<crate::workgroup::DeviceWorkgroup>,
     #[cfg(test)]
     deferred_passes: AtomicU64,
+    suspended_tracks: AtomicUsize,
     active_workers: AtomicU64,
     worker_pages: AtomicU64,
     synchronous_pages: AtomicU64,
@@ -375,6 +376,7 @@ struct PreparedTrack {
     index: usize,
     clips: Vec<Clip>,
     disk: bool,
+    suspended: AtomicBool,
     pages: Box<[Page]>,
 }
 
@@ -383,6 +385,7 @@ impl PreparedTrack {
         Self {
             index,
             disk: clips.iter().any(Clip::has_disk_pages),
+            suspended: AtomicBool::new(false),
             clips,
             pages: (0..CACHE_PAGES).map(|_| Page::default()).collect(),
         }
@@ -598,7 +601,7 @@ fn run_worker_with_instruments(
                     {
                         continue 'running;
                     }
-                    if track.slot(page).ready(page) {
+                    if track.suspended.load(Ordering::Relaxed) || track.slot(page).ready(page) {
                         continue;
                     }
                     if !budget.can_start_page(shared.device_grant.load(Ordering::Acquire)) {

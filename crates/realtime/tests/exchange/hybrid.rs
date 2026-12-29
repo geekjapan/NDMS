@@ -272,3 +272,132 @@ fn cross_track_modulation_still_reaches_inserts_on_cached_sources() {
     assert_ne!(expected.0, render(&baseline, false).0);
     assert_eq!(expected, render(&project, true));
 }
+
+#[test]
+fn looping_preserves_seams_and_fractional_landings() {
+    let source = impulse();
+    for start in [125.0, 125.25] {
+        let mut manifest = source.manifest().clone();
+        manifest["transport"] = json!({"bpm":120,"loopOn":true,
+            "loopStart":start / 24_000.0,"loopEnd":625.0 / 24_000.0});
+        let doc = source.with_manifest(manifest).unwrap();
+        let render = |auto: bool| {
+            let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+            let observer = auto.then(|| {
+                renderer
+                    .enable_device_hybrid(&doc, 0, Default::default())
+                    .unwrap()
+                    .unwrap()
+            });
+            let (mut control, mut audio) = connect(renderer, FIRST);
+            control.play();
+            let pass = control.start_session_pass(FIRST).unwrap();
+            let mut pcm = [0.; 2 * 1850];
+            let mut events = Vec::new();
+            for block in pcm.chunks_mut(2 * 279) {
+                assert_eq!(
+                    memory_operations(|| audio.process_interleaved(block, 2)),
+                    (0, 0)
+                );
+                while let Some(event) = control.poll_session_event() {
+                    if matches!(event.kind, SessionEventKind::Wrapped { .. }) {
+                        events.push(event.kind);
+                    }
+                }
+            }
+            assert_eq!(
+                control.snapshot().session_recording_position,
+                Some((pass.id(), 1850))
+            );
+            assert_eq!(
+                events,
+                vec![
+                    SessionEventKind::Wrapped {
+                        end: 625,
+                        landing: 125
+                    };
+                    3
+                ]
+            );
+            assert_ne!(pcm[2 * 757], 0.);
+            if let Some(observer) = observer {
+                let stats = observer.stats(true);
+                assert!(stats.cache_hits > 0);
+                assert_eq!(stats.anticipative_tracks, usize::from(start == 125.0));
+            }
+            let state = control.snapshot();
+            assert!(state.playing && !state.render_faulted && !state.faulted);
+            assert_eq!(state.position, 350);
+            (pcm, state.session_beat)
+        };
+        assert_eq!(render(false), render(true));
+    }
+}
+
+#[test]
+fn queued_audio_slot_takes_only_its_track_live_and_stops_on_the_same_frame() {
+    let source = impulse();
+    let mut manifest = source.manifest().clone();
+    let mut row = manifest["tracks"][0].clone();
+    let mut sibling = row.clone();
+    sibling["pan"] = json!(-1.0);
+    row["pan"] = json!(1.0);
+    manifest["session"]["launchQuant"] = json!(0.01);
+    row["sessionSlots"] = json!([{"scene":0,"lengthBeats":0.03125,"loop":false,
+        "velocityAmount":1.0,"audio":row["audioClips"][0]}]);
+    manifest["tracks"] = json!([row, sibling]);
+    let doc = source.with_manifest(manifest).unwrap();
+    let render = |auto: bool| {
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        let observer = auto.then(|| {
+            renderer
+                .enable_device_hybrid(&doc, 0, Default::default())
+                .unwrap()
+                .unwrap()
+        });
+        let (mut control, mut audio) = connect(renderer, FIRST);
+        control.play();
+        let mut pcm = [0.; 2 * 1200];
+        let mut events = Vec::new();
+        for (start, end) in [(0, 113), (113, 320), (320, 846), (846, 1056), (1056, 1200)] {
+            if start == 113 {
+                control.queue_slot_with_velocity(FIRST, 0, 0, 0.5).unwrap();
+            }
+            assert_eq!(
+                memory_operations(|| audio.process_interleaved(&mut pcm[2 * start..2 * end], 2)),
+                (0, 0)
+            );
+            if start == 113 {
+                assert_eq!(
+                    control.poll_session_receipt().unwrap().outcome,
+                    SessionOutcome::SlotQueued {
+                        track: 0,
+                        scene: 0,
+                        frame: 240
+                    }
+                );
+            }
+            if let Some(observer) = &observer {
+                let stats = observer.stats(true);
+                assert_eq!(
+                    stats.anticipative_tracks,
+                    if (240..990).contains(&end) { 1 } else { 2 },
+                    "end={end} stats={stats:?}"
+                );
+                assert!(stats.cache_hits > 0);
+            }
+            while let Some(event) = control.poll_session_event() {
+                if let SessionEventKind::Transition(change) = event.kind {
+                    events.push((change.frame, change.started));
+                }
+            }
+        }
+        assert_eq!(events, [(240, true), (990, false)]);
+        assert_ne!(pcm[257 * 2], 0.0);
+        assert_eq!(pcm[513 * 2 + 1], 0.0);
+        assert_ne!(pcm[(240 + 513) * 2 + 1], 0.0);
+        (pcm, control.snapshot())
+    };
+    let serial = render(false);
+    assert_eq!(serial, render(true));
+}
