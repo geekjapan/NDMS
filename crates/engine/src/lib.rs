@@ -1425,9 +1425,14 @@ impl Renderer {
         self.mixer.pan_law()
     }
 
+    /// Preserve a single Master pan-law ramp across device conversion spans.
+    pub fn begin_master_pan_callback(&mut self, frames: usize) {
+        self.mixer.begin_master_pan_callback(frames);
+    }
+
     /// Keep one pan-law ramp and one worker budget across device conversion spans.
     pub fn begin_device_output_callback(&mut self, frames: usize) {
-        self.mixer.begin_master_pan_callback(frames);
+        self.begin_master_pan_callback(frames);
         #[cfg(any(
             unix,
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
