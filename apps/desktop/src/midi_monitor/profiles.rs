@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ndms_custom::ProgramDigest;
+use ndms_io::MidiIdentity;
 use serde_json::{Value, json};
 
 use super::mapping::{Control, Kind, Port};
@@ -21,6 +22,7 @@ mod command_picker;
 mod editor;
 mod feedback;
 mod functions;
+mod handshake;
 mod high_resolution;
 pub(super) use high_resolution::Address;
 mod runtime;
@@ -28,6 +30,7 @@ mod wizard;
 pub(super) use arturia::{MINILAB_MAIN, MINILAB_MCU, minilab_main_output, paired_minilab};
 pub(super) use editor::{Editor, Overrides};
 pub(super) use feedback::Transport;
+pub(super) use handshake::Setup;
 pub(super) use runtime::{Pickup, ProfileInput, Runtime, Target};
 pub(super) use wizard::Wizard;
 
@@ -175,6 +178,10 @@ pub(super) struct Profile {
     source: String,
     user: bool,
     pickup: bool,
+    identity: Option<handshake::IdentityMatch>,
+    pub setup: Setup,
+    /// The port carries only controls, so nothing on it plays a note.
+    pub claims_port: bool,
     patterns: Vec<PortPattern>,
     controls: BTreeMap<Control, Declaration>,
     extended: BTreeMap<Address, Declaration>,
@@ -189,6 +196,11 @@ impl Profile {
         self.assignments()
             .filter(|_| self.protocol.is_none())
             .map(|(address, _)| address)
+    }
+
+    /// The profile speaks for the whole port or changes the device's own mode.
+    pub fn takes_over_device(&self) -> bool {
+        self.protocol.is_some() || self.claims_port || !self.setup.is_empty()
     }
 
     pub fn has_editable_assignments(&self) -> bool {
@@ -647,6 +659,9 @@ impl Catalog {
                 source: "Nota ea4778c2 Mackie Control and HUI protocol codecs".into(),
                 user: false,
                 pickup,
+                identity: None,
+                setup: Setup::default(),
+                claims_port: false,
                 patterns: patterns
                     .iter()
                     .filter_map(|pattern| PortPattern::parse(pattern))
@@ -715,18 +730,39 @@ impl Catalog {
     }
 
     pub fn matched(&self, name: &str) -> Option<&Arc<Profile>> {
+        self.identified(name, None)
+    }
+
+    /// The best profile for a port. The user's own come first, then a device that answered with
+    /// the identity a profile names, then the port name. A later profile must be better to win.
+    pub fn identified(&self, name: &str, reply: Option<&MidiIdentity>) -> Option<&Arc<Profile>> {
         let name = name.to_ascii_lowercase();
+        let score = |profile: &Profile| {
+            let named = profile.matches(&name);
+            let specificity = profile
+                .identity
+                .as_ref()
+                .filter(|_| named || profile.patterns.is_empty())
+                .filter(|identity| reply.is_some_and(|reply| identity.matches(reply)))
+                .map(|identity| identity.specificity());
+            (named || specificity.is_some()).then_some((profile.user, specificity))
+        };
         self.profiles
             .iter()
-            .find(|profile| profile.learned_port.is_none() && profile.matches(&name))
+            .filter(|profile| profile.learned_port.is_none())
+            .filter_map(|profile| Some((score(profile)?, profile)))
+            .reduce(|best, next| if next.0 > best.0 { next } else { best })
+            .map(|(_, profile)| profile)
     }
 
     pub fn matched_port(&self, port: &Port) -> Option<&Arc<Profile>> {
-        self.matched(&port.name).or_else(|| {
-            self.profiles
-                .iter()
-                .find(|profile| profile.learned_port.as_ref() == Some(port))
-        })
+        self.matched(&port.name).or_else(|| self.learned(port))
+    }
+
+    fn learned(&self, port: &Port) -> Option<&Arc<Profile>> {
+        self.profiles
+            .iter()
+            .find(|profile| profile.learned_port.as_ref() == Some(port))
     }
 
     pub fn show_assignment(
@@ -839,9 +875,17 @@ fn parse(
     {
         return Err("Only the generic protocol is supported.");
     }
-    let patterns = root["match"]["portNames"]
-        .as_array()
-        .ok_or("Expected match.portNames.")?;
+    let identity = match root["match"].get("identity") {
+        Some(identity) => handshake::IdentityMatch::read(identity)
+            .map_err(&mut *warn)
+            .ok(),
+        None => None,
+    };
+    let patterns = match &root["match"]["portNames"] {
+        Value::Array(patterns) => patterns.as_slice(),
+        Value::Null if identity.is_some() => &[],
+        _ => return Err("Expected match.portNames."),
+    };
     let exact = root["match"].get("exactPortName");
     let learned_port = if learned {
         let name = exact
@@ -879,17 +923,10 @@ fn parse(
             end: true,
         });
     }
-    if patterns.is_empty() {
+    if patterns.is_empty() && identity.is_none() {
         return Err("No supported port-name pattern.");
     }
-    for key in ["init", "release", "claimAll"] {
-        if root.get(key).is_some() {
-            warn(&format!("Ignored unsupported {key} field."));
-        }
-    }
-    if root["match"].get("identity").is_some() {
-        warn("Ignored MIDI identity matching.");
-    }
+    let setup = Setup::read(&root, warn);
     let mut declarations = BTreeMap::new();
     let mut hardware = feedback::Hardware::default();
     if let Some(entries) = root["controls"].as_array() {
@@ -947,6 +984,9 @@ fn parse(
         source: source.unwrap_or_default().into(),
         user,
         pickup: root["pickup"] != false,
+        identity,
+        setup,
+        claims_port: root["claimAll"] == true,
         patterns,
         controls,
         extended,
@@ -1158,6 +1198,101 @@ mod tests {
     }
 
     #[test]
+    fn f1055_identity_beats_the_port_name_and_a_closer_identity_beats_a_vaguer_one()
+    -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let maker = "00 20 6B";
+        let entries = [
+            ("a-name", json!({"portNames":["^stage"]})),
+            ("b-maker", json!({"identity":{"manufacturer":maker}})),
+            (
+                "c-model",
+                json!({"identity":{"manufacturer":maker,"family":"0200","model":"04,00"}}),
+            ),
+            (
+                "d-other-port",
+                json!({"portNames":["^daw"],"identity":{"manufacturer":maker,"family":"0200","model":"0400"}}),
+            ),
+            (
+                "e-later",
+                json!({"identity":{"manufacturer":maker,"family":"0200","model":"0400"}}),
+            ),
+        ];
+        let paths = entries.map(|(name, matches)| {
+            let path = directory.path().join(format!("{name}.json"));
+            let profile = json!({
+                "format":1,"id":name,"name":name,"match":matches,
+                "controls":[{"role":"fader","index":1,"message":"cc","channel":1,"number":3}],
+            });
+            std::fs::write(&path, profile.to_string()).unwrap();
+            path
+        });
+        let mut files = ProfileFiles::default();
+        files.select(paths.into());
+        let catalog = Catalog::load(&files);
+        assert!(catalog.warnings.is_empty(), "{:?}", catalog.warnings);
+        let reply = |model| {
+            let message = [
+                0xf0, 0x7e, 0, 6, 2, 0, 0x20, 0x6b, 2, 0, model, 0, 1, 2, 3, 4, 0xf7,
+            ];
+            MidiIdentity::parse(&message)
+        };
+        let id = |name, reply: Option<MidiIdentity>| {
+            let found = catalog.identified(name, reply.as_ref());
+            found.map(|profile| profile.id.as_str())
+        };
+        assert_eq!(id("Stage Keys", None), Some("a-name"));
+        assert_eq!(id("Unknown", None), None);
+        assert_eq!(id("Stage Keys", reply(4)), Some("c-model"));
+        assert_eq!(id("Stage Keys", reply(5)), Some("b-maker"));
+        assert_eq!(id("DAW Port", reply(4)), Some("c-model"));
+        assert_eq!(id("X-Touch Mini", reply(4)), Some("c-model"));
+        assert_eq!(id("X-Touch Mini", None), Some("behringer.x-touch-mini"));
+        let foreign =
+            MidiIdentity::parse(&[0xf0, 0x7e, 0, 6, 2, 0x42, 2, 0, 4, 0, 1, 2, 3, 4, 0xf7]);
+        assert_eq!(id("Unknown", foreign), None);
+        Ok(())
+    }
+
+    #[test]
+    fn f1055_a_profile_without_usable_messages_says_which_one_was_left_out() {
+        let read = |matches: Value, init: Value| {
+            let profile = json!({
+                "format":1,"id":"user.setup","name":"Setup","match":matches,"init":init,
+                "controls":[{"role":"fader","index":1,"message":"cc","channel":1,"number":3}],
+            });
+            let mut warnings = Vec::new();
+            let result = parse(
+                profile.to_string().as_bytes(),
+                true,
+                String::new(),
+                false,
+                &mut |warning: &str| warnings.push(warning.to_owned()),
+            );
+            (result.map(|profile| profile.setup.init), warnings)
+        };
+        let named = json!({"portNames":["^setup"]});
+        let messages = json!([
+            "9F 0C 7F", "9F 0C", "0C 7F", "F0 01", "F0 90 F7", "zz", 4, "C0 05"
+        ]);
+        let (init, warnings) = read(named.clone(), messages);
+        assert_eq!(init, Ok(vec![vec![0x9f, 0x0c, 0x7f], vec![0xc0, 5]]));
+        assert_eq!(warnings.len(), 6);
+        assert_eq!(warnings[0], "Skipped init message \"9F 0C\".");
+
+        let mut unusable = named;
+        unusable["identity"] = json!({"manufacturer":"00 20"});
+        let (init, warnings) = read(unusable, json!([]));
+        assert_eq!(init, Ok(vec![]), "the port name still matches");
+        assert!(warnings[0].contains("manufacturer"), "{warnings:?}");
+        let (init, _) = read(
+            json!({"identity":{"manufacturer":"42","model":"1"}}),
+            json!([]),
+        );
+        assert!(init.is_err());
+    }
+
+    #[test]
     fn f1055_launchkey_routes_on_matched_daw_pair_only() -> io::Result<()> {
         let catalog = Catalog::default();
         for port in [
@@ -1204,10 +1339,10 @@ mod tests {
         files.select(vec![path]);
         let local = Catalog::load(&files);
         assert_eq!(local.matched(input).unwrap().name, "Local Launchkey");
-        assert_eq!(
-            local.warnings,
-            ["local.json: Ignored unsupported init field."]
-        );
+        assert!(local.warnings.is_empty());
+        let setup = &local.matched(input).unwrap().setup;
+        assert_eq!(setup.init, [[0x9f, 0x0c, 0x7f]]);
+        assert!(setup.release.is_empty());
         assert!(runtime.rematch(&local, input, true));
         assert!(!runtime.launchkey_mode(input, output));
         Ok(())

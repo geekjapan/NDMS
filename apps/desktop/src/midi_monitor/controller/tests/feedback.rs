@@ -25,6 +25,7 @@ fn controller(input_name: &str, output_name: &str, fail_at: Option<usize>) -> Co
             present: true,
             fail_at,
             packets: Vec::new(),
+            copy: None,
         }))),
         ..Controller::default()
     };

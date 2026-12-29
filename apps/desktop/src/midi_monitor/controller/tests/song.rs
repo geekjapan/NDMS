@@ -757,6 +757,7 @@ fn mcp_surface_selection_requires_the_exact_saved_profile_and_shared_physical_in
         present: true,
         fail_at: None,
         packets: Vec::new(),
+        copy: None,
     })));
     assert!(monitor.mcp(&set("none"), &session, Some(&uid)).is_err());
     let FeedbackOutput::Synthetic(ref output) = monitor.controller.feedback.take().unwrap().output

@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use ndms_io::MidiIdentity;
 use ndms_session::{AutomationTarget, DeviceId, ProjectSession, TrackId};
 
 use crate::midi_monitor::hosted;
@@ -111,6 +112,8 @@ impl ProfileInput {
 pub(in crate::midi_monitor) struct Runtime {
     pub choice: Option<String>,
     pub active: Option<Arc<Profile>>,
+    /// What the device behind the port answered.
+    pub identity: Option<MidiIdentity>,
     pub pickup_choice: Option<bool>,
     bank: usize,
     mode: Mode,
@@ -144,8 +147,9 @@ impl Runtime {
         verified_port: Option<&Port>,
     ) -> bool {
         let matched = match self.choice.as_deref() {
-            None => verified_port
-                .map_or_else(|| catalog.matched(name), |port| catalog.matched_port(port)),
+            None => catalog
+                .identified(name, self.identity.as_ref())
+                .or_else(|| catalog.learned(verified_port?)),
             Some(id) => catalog.explicit(id),
         }
         .filter(|profile| {
@@ -295,6 +299,12 @@ impl Runtime {
 
     pub fn bank_origin(&self, session: &ProjectSession) -> usize {
         self.bank.min(tracks(session).len().saturating_sub(1))
+    }
+
+    pub fn claims_port(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|profile| profile.protocol.is_some() || profile.claims_port)
     }
 
     pub fn protocol(&self) -> Option<Protocol> {
@@ -695,6 +705,9 @@ mod tests {
                 source: "synthetic".into(),
                 user: false,
                 pickup: false,
+                identity: None,
+                setup: Default::default(),
+                claims_port: false,
                 patterns: vec![],
                 extended: BTreeMap::new(),
                 original_controls: None,

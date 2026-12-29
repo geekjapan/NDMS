@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Controller feedback behavior adapted from Nota DAW Team and contributors.
 
+mod handshake;
 mod pages;
 pub(super) mod song;
 pub(super) use song::controller_menu;
@@ -99,6 +100,8 @@ pub(super) struct Controller {
     input_head: Option<MidiInputPoll>,
     feedback: Option<Feedback>,
     recent_feedback: SentFeedback,
+    identity_reader: ndms_io::MidiIdentityReader,
+    identity_changed: bool,
     project_stamp: Option<Stamp>,
     cutoff: u64,
     was_enabled: bool,
@@ -313,7 +316,7 @@ impl Controller {
             input.set_surface_claim(
                 self.test.is_none()
                     && !self.listening_paused
-                    && (self.profile.protocol().is_some() || self.profile_learning()),
+                    && (self.profile.claims_port() || self.profile_learning()),
             );
         }
     }
@@ -952,8 +955,7 @@ impl Controller {
             {
                 match MidiOutput::open(port.id) {
                     Ok(output) => {
-                        self.feedback = Some(Feedback::new(FeedbackOutput::Hardware(output)));
-                        self.error = None;
+                        self.start_feedback(FeedbackOutput::Hardware(output), Instant::now());
                     }
                     Err(error) => self.error = Some(error.to_string()),
                 }
@@ -963,6 +965,15 @@ impl Controller {
             ui.label(secondary(
                 "Feedback sends mapped MIDI values to the selected output.",
             ));
+        }
+        if self.input.is_some()
+            && let Some(profile) = &self.profile.active
+            && !profile.setup.is_empty()
+        {
+            ui.label(secondary(format!(
+                "Feedback also sends the setup messages of {}.",
+                profile.name
+            )));
         }
         ui.horizontal(|ui| {
             ui.add(
@@ -1717,6 +1728,7 @@ impl Controller {
             }
         }
         self.sync_surface_claim();
+        self.sync_setup(Instant::now());
         self.sync_launchkey_mode();
         let capturing_profile = self.profile_learning();
         let protocol = self.profile.protocol();
@@ -1794,6 +1806,7 @@ impl Controller {
         );
         let mut disconnected = false;
         let mut drained = false;
+        let mut reply = None;
         let source = self.preferences.source.clone();
         // Rack and Session edits become visible to routing only after this poll.
         let mut learned_source = None;
@@ -1837,6 +1850,7 @@ impl Controller {
                 MidiInputPoll::Event(packet) => {
                     self.last = Some(packet);
                     self.received = self.received.saturating_add(1);
+                    reply = self.identity_reader.read(&packet).or(reply);
                     let raw = Signal::decode(packet);
                     if let Some(editor) = &mut self.profile_editor {
                         if let Some(signal) = raw
@@ -2420,6 +2434,9 @@ impl Controller {
             self.stop_feedback();
             self.error = Some(format!("MIDI feedback stopped: {error}"));
         }
+        if let Some(reply) = reply {
+            self.identify(reply);
+        }
         if disconnected {
             self.disconnect();
         }
@@ -2439,6 +2456,7 @@ pub(super) struct TestPort {
     surface: surface::Feedback,
     sent: SentFeedback,
     launchkey: LaunchkeyMode,
+    handshake: handshake::Handshake,
 }
 
 fn append_reply(reply: &mut Vec<u8>, bytes: &[u8]) {
@@ -2451,6 +2469,7 @@ struct Feedback {
     output: FeedbackOutput,
     sent: SentFeedback,
     launchkey: LaunchkeyMode,
+    handshake: handshake::Handshake,
     surface: surface::Feedback,
     minilab: minilab::Feedback,
 }
@@ -2461,6 +2480,7 @@ impl Feedback {
             output,
             sent: SentFeedback::default(),
             launchkey: LaunchkeyMode::default(),
+            handshake: handshake::Handshake::default(),
             surface: surface::Feedback::default(),
             minilab: minilab::Feedback::default(),
         }
@@ -2486,6 +2506,9 @@ impl Drop for Feedback {
         let _ = self
             .launchkey
             .sync(false, |bytes| self.output.send_protocol(&bytes));
+        let _ = self
+            .handshake
+            .sync(None, |bytes| self.output.send_protocol(bytes));
     }
 }
 
@@ -2526,6 +2549,8 @@ struct TestOutput {
     present: bool,
     fail_at: Option<usize>,
     packets: Vec<Vec<u8>>,
+    /// Hears what is sent while the output closes.
+    copy: Option<std::sync::mpsc::Sender<Vec<u8>>>,
 }
 
 #[cfg(test)]
@@ -2542,6 +2567,9 @@ impl TestOutput {
             });
         }
         self.packets.push(bytes.to_vec());
+        if let Some(copy) = &self.copy {
+            let _ = copy.send(bytes.to_vec());
+        }
         Ok(())
     }
 }
@@ -2696,6 +2724,7 @@ mod tests {
     mod device_learn;
     mod feedback;
     mod gamepad_learn;
+    mod handshake;
     mod hosted_learn;
     mod port_profiles;
     mod rack_learn;

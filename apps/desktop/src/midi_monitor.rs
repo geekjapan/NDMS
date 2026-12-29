@@ -658,6 +658,9 @@ impl Monitor {
                 },
                 Some((recording, budget, peer.filter(|_| selected_port))),
             );
+            if owner.take_identity_change() {
+                owner.rematch_profile(&self.profiles);
+            }
             commands.extend(next_commands);
             edits.extend(next_edits);
             launches.extend(next_launches);
