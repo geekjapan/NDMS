@@ -160,6 +160,35 @@ fn a_saved_instrument_lane_keeps_its_id_and_skips_hidden_neighbors() {
 }
 
 #[test]
+fn reject_display_parameters_before_a_script_observes_a_new_lane() {
+    let host = host();
+    let session = project(json!([{"type":1,"instrument":{"kind":18}}]));
+    let stamp = session.stamp();
+    let cancel = Cancellation::default();
+    for call in [
+        r#"nota.add_instrument_param_automation({trackId,paramId:"view"})"#,
+        r#"nota.add_automation_lane({trackId,target:"device_param",deviceIndex:-1,paramIndex:20})"#,
+    ] {
+        let source = format!(
+            r#"tool({{can:"destroy",run() {{
+            const trackId=nota.get_overview().tracks[0].id;
+            try {{ {call}; }} catch (error) {{
+                if (error.name!=="NotaError") throw error;
+            }}
+        }}}})"#
+        );
+        assert!(
+            matches!(
+                stage(&host, &session, &source, &cancel),
+                Err(ScriptError::Rejected(_))
+            ),
+            "{call}"
+        );
+        assert_eq!(session.stamp(), stamp);
+    }
+}
+
+#[test]
 fn unsupported_lanes_keep_their_slots_and_caught_edit_errors_reject_the_batch() {
     let host = host();
     let mut session = project(json!([{

@@ -12,6 +12,30 @@ fn session(tracks: Value) -> ProjectSession {
 }
 
 #[test]
+fn display_settings_cannot_create_numeric_instrument_lanes() {
+    let mut project = session(json!([
+        {"type":1,"instrument":{"kind":18}},
+        {"type":1,"instrument":{"kind":0}}
+    ]));
+    let [twin, synth] = [0, 1].map(|index| project.track_id(index).unwrap());
+    let before = project.document().manifest().clone();
+    let stamp = project.stamp();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut project, |client| {
+        for track in [twin, synth] {
+            let reply = client.tool(
+                "add_instrument_param_automation",
+                json!({"trackId":track, "paramId":"view"}),
+                None,
+            );
+            assert_eq!(reply["result"]["isError"], true, "{reply}");
+            assert_eq!(recent(&reply), &json!(stamp));
+        }
+    });
+    assert_eq!(project.document().manifest(), &before);
+}
+
+#[test]
 fn named_lane_reuses_its_index_by_id_and_number_after_reopening() {
     let mut session = session(json!([{
         "type":1, "instrument":{"kind":7}, "automation":[{"target":1,"points":[]}]

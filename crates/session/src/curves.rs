@@ -147,6 +147,15 @@ impl LaneAddress {
         })
     }
 
+    fn require_audio_target(&self) -> Result<(), SessionError> {
+        if self.kind == 2 && self.device == -1 {
+            return Err(SessionError::InvalidEdit(
+                "instrument parameter cannot be automated",
+            ));
+        }
+        Ok(())
+    }
+
     fn matching(&self, owner: &Value) -> Result<Option<usize>, SessionError> {
         let mut matches = items(&owner["automation"])
             .iter()
@@ -247,10 +256,8 @@ pub(crate) fn automation(
     }
     let address = LaneAddress::read(edit, target)?;
     // Numeric instrument placeholders can be retained or cleared, but have no audio target.
-    if address.kind == 2 && address.device == -1 && value.is_some() {
-        return Err(SessionError::InvalidEdit(
-            "instrument parameter cannot be automated",
-        ));
+    if value.is_some() {
+        address.require_audio_target()?;
     }
     validate_point(value, address.range.0, address.range.1)?;
     let index = address.matching(automation_owner(&edit.manifest, address.track))?;
@@ -341,6 +348,7 @@ pub(crate) fn add_automation(
         ));
     }
     let address = LaneAddress::read(edit, target)?;
+    address.require_audio_target()?;
     let node = automation_owner(&edit.manifest, address.track);
     if address.kind == 2
         && address.device >= 0
