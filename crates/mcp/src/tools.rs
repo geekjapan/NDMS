@@ -869,7 +869,7 @@ static TOOLS: &[Tool] = &[
     tool!("get_automation_points", ["arrangement"], Read, "Read an automation lane's points.", "trackId":"integer", "laneIndex":"integer"),
     tool!("set_automation_points", ["arrangement"], Change, "Replace a supported existing automation lane's breakpoints atomically.", "trackId":"integer", "laneIndex":"integer", "points":"points"),
     tool!("set_track_group", ["arrangement"], Change, "Move a track into a group. Use -1 for top level.", "trackId":"integer", "groupId":"integer"),
-    tool!("set_send", ["mixer"], Change, "Set a track's send level to a return bus.", "trackId":"integer", "returnBus":"integer", "level":"number"),
+    tool!("set_send", ["mixer"], Change, "Set a track's send level to a return bus. Levels clamp to 0..1.", "trackId":"integer", "returnBus":"integer", "level":"number"),
     tool!("search_manual", ["ai"], Reference, "Search the bundled manual offline.", "query":"string", "limit":"integer?"),
     tool!(
         "get_overview",
@@ -1527,10 +1527,10 @@ fn project_command(name: &str, args: &Value) -> Result<Command, String> {
         }),
         "set_send" => {
             let bus = u8::try_from(index(args, "returnBus")?).map_err(|_| "Unknown return bus")?;
-            let value = number(&args["level"], f64::NAN);
-            if !(0.0..=1.0).contains(&value) {
-                return Err("level must be between 0 and 1".into());
-            }
+            let value = args["level"]
+                .as_f64()
+                .ok_or("Invalid send level")?
+                .clamp(0., 1.);
             Ok(Command::SetSend { track, bus, value })
         }
         "set_track_group" => Ok(Command::SetTrackGroup {

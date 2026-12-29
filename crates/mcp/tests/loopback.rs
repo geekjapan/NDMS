@@ -4691,3 +4691,61 @@ fn instrument_macro_inherits_only_a_uniform_curve_on_new_destinations() {
         assert_eq!(mappings()[3]["curve"], "lin");
     });
 }
+
+#[test]
+fn track_send_clamps_at_the_mcp_boundary_and_keeps_track_history() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let call = |name, args| result(&client.tool(name, args, None));
+        let track = call("add_audio_track", json!({}));
+        call("add_return_track", json!({}));
+        let read = || call("get_send", json!({"trackId":track,"bus":0}));
+        for (level, expected) in [(1.5, 1.), (-0.25, 0.), (0.25, 0.25)] {
+            assert_eq!(
+                call(
+                    "set_send",
+                    json!({"trackId":track,"returnBus":0,"level":level})
+                ),
+                Value::Null
+            );
+            assert_eq!(read(), expected);
+        }
+        assert_eq!(call("undo", json!({})), true);
+        assert_eq!(read(), 0.);
+        assert_eq!(call("redo", json!({})), true);
+        for invalid in [
+            json!({"returnBus":7,"level":0.5}),
+            json!({"returnBus":0,"level":"1"}),
+        ] {
+            let mut args = invalid;
+            args["trackId"] = track.clone();
+            assert_eq!(
+                client.tool("set_send", args, None)["result"]["isError"],
+                true
+            );
+            assert_eq!(read(), 0.25);
+        }
+        call("set_track_mute", json!({"trackId":track,"mute":true}));
+        assert_eq!(call("get_overview", json!({}))["tracks"][0]["muted"], true);
+        call("set_track_solo", json!({"trackId":track,"solo":true}));
+        let solo = call("get_overview", json!({}));
+        assert_eq!(solo["tracks"][0]["muted"], false);
+        assert_eq!(solo["tracks"][0]["soloed"], true);
+        call("set_track_solo", json!({"trackId":track,"solo":false}));
+        let before = call("get_overview", json!({}));
+        assert_eq!(before["tracks"][0]["muted"], true);
+        assert_eq!(before["tracks"][0]["soloed"], false);
+        assert_eq!(call("remove_track", json!({"trackId":track})), true);
+        assert_eq!(
+            call("get_overview", json!({}))["tracks"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(call("undo", json!({})), true);
+        assert_eq!(call("get_overview", json!({})), before);
+        assert_eq!(read(), 0.25);
+    });
+}
