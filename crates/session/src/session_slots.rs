@@ -9,6 +9,7 @@ use ndms_transport::TempoMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::audio_clock::{beat_at_seconds, seconds_at};
 use crate::clip_edit::{audio_geometry, check_region};
 use crate::edit::{
     Candidate, list, object, set_number, validate_note_expression_length, validate_number,
@@ -782,8 +783,7 @@ fn free_start(
     clip: &Value,
     mut start: f64,
 ) -> Result<f64, SessionError> {
-    let clock = TempoMap::from_manifest(&edit.manifest)?;
-    let mut media = SessionMedia::new(&edit.document, clock);
+    let mut media = SessionMedia::new(&edit.document, edit.audio_clock()?);
     let mut spans = Vec::new();
     for other in items(&edit.manifest["tracks"][track][kind.field()]) {
         let span = media.arrangement_clip(other, kind, f64::INFINITY)?;
@@ -840,8 +840,8 @@ fn audio_clip_length(
         SessionAudioDuration::Beats(beats) => Ok(beats),
         SessionAudioDuration::Seconds(seconds) => {
             if let Some(start) = arrangement_start {
-                let map = TempoMap::from_manifest(&edit.manifest)?;
-                return Ok(map.beat_at_seconds(map.seconds_at(start) + seconds) - start);
+                let clock = edit.audio_clock()?;
+                return Ok(beat_at_seconds(&clock, seconds_at(&clock, start) + seconds) - start);
             }
             let bpm = number(&edit.manifest["transport"], "bpm", 120.)?;
             Ok(seconds * bpm / 60.)

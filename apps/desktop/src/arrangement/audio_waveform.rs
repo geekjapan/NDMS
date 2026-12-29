@@ -111,21 +111,25 @@ impl<'a> AudioWaveform<'a> {
             if *low < 0. || *high > mapping.beats {
                 return None;
             }
-            let (before, after) = if self.reverse {
-                (mapping.beats - high, *low)
+            // Beats of material before the clip's start, and from its start to the far end.
+            let (before, ahead) = if self.reverse {
+                (mapping.beats - high, *high)
             } else {
-                (*low, mapping.beats - high)
+                (*low, mapping.beats - low)
             };
             (
                 (self.start - before).max(0.),
-                end + after,
+                self.start + ahead,
                 mapping.beats.min(1e-4),
             )
         } else {
             return None;
         };
         let (start, end) = match edge {
-            TrimEdge::Start => (target.clamp(first, (end - minimum).max(first)), end),
+            TrimEdge::Start => (
+                target.clamp(first, (end - minimum).max(first)),
+                end.min(last),
+            ),
             TrimEdge::End => (
                 self.start,
                 target.clamp((self.start + minimum).min(last), last),
@@ -133,7 +137,14 @@ impl<'a> AudioWaveform<'a> {
         };
         let delta = start - self.start;
         let length = end - start;
-        if delta.abs() < 1e-9 && (length - self.length).abs() < 1e-9 {
+        // A kept clip can play more or fewer beats of its material than it spans in the song.
+        let spans_window = match &self.source {
+            Source::Warped { window, .. } if self.region.is_none() => {
+                (window[1] - window[0] - self.length).abs() < 1e-9
+            }
+            _ => true,
+        };
+        if delta.abs() < 1e-9 && (length - self.length).abs() < 1e-9 && spans_window {
             return None;
         }
         let mut commands = Vec::new();
@@ -168,19 +179,7 @@ impl<'a> AudioWaveform<'a> {
         }
         self.start = start;
         self.length = length;
-        let midi_count = item
-            .track
-            .clips
-            .iter()
-            .rev()
-            .take_while(|clip| matches!(clip.content, ClipContent::Midi(_)))
-            .count();
-        commands.push(Command::SetArrangementClipPlacement {
-            track: item.track.id,
-            index: midi_count + item.index,
-            start_beat: start,
-            length_beats: Some(length),
-        });
+        commands.push(item.placement(start, length));
         Some(TrimEdit {
             start,
             end,
@@ -211,7 +210,8 @@ impl<'a> AudioWaveform<'a> {
         });
         let (shape_offset, shape_length) = self.loop_timing.unwrap_or((0., duration));
         let anchor = self.start - shape_offset;
-        let begin = tempo.seconds_at(anchor);
+        let seconds = |beat| tempo.playback_sample_at(beat, 1.);
+        let begin = seconds(anchor);
         let local = |x| {
             let song = scale.beat(x);
             retained
@@ -231,7 +231,7 @@ impl<'a> AudioWaveform<'a> {
             }
             Source::Linear { offset, end, rate } => {
                 let frames = retained.map_or_else(
-                    || tempo.seconds_at(anchor + phase) - begin,
+                    || seconds(anchor + phase) - begin,
                     |time| time.elapsed(phase),
                 ) * rate;
                 if self.reverse {

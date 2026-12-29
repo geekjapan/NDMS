@@ -64,7 +64,9 @@ pub(crate) const CATALOG: &[Item] = &[
     (ClipTrackMode, "Toggle clip editor track mode", "Piano roll", "roll.trackMode", "track mode whole track all clips every clip piano roll トラックモード切替"),
     (EditSelected, "Edit selected clips together", "Piano roll", "roll.editSelected", "multi clip several open piano roll 選択したクリップをまとめて編集"),
     (FadeSplits, "Fade at splits", "Arrangement", "edit.fadeSplits", "crossfade declick 分割点をフェード"),
+    (EditScript, "Edit custom device script…", "Devices", "device.editScript", "custom device script code DSP editor カスタムデバイスのスクリプトを編集"),
     (ImportCustom, "Import custom device…", "Devices", "device.importSaved", "custom device patch import share file カスタムデバイスを読み込み"),
+    (ImportPreset, "Import preset…", "Devices", "device.importPreset", "notapreset patch sound load file プリセットを読み込み"),
     (ShowScripts, "Show scripts", "View", "view.scripts", "code javascript tools user tool automate スクリプトを表示"),
     (FocusNext, "Focus next device", "Devices", "device.focusNext", " 次のデバイスを選択"),
     (FocusPrevious, "Focus previous device", "Devices", "device.focusPrevious", " 前のデバイスを選択"),
@@ -136,6 +138,7 @@ pub(crate) const CATALOG: &[Item] = &[
     (PluginSettings, "Settings: Plug-ins", "Settings", "prefs.plugins", "preferences vst3 au scan folders 設定：プラグイン"),
     (Downloads, "Downloads…", "Settings", "prefs.downloads", "preferences store models sample packs ダウンロード"),
     (LibrarySettings, "Settings: Library", "Settings", "prefs.library", "preferences folders 設定：ライブラリ"),
+    (ConnectionsSettings, "Settings: Connections", "Settings", "prefs.connections", "GitHub sign-in account connect submit themes 設定：外部サービス連携"),
     (AppearanceSettings, "Settings: Appearance", "Settings", "prefs.appearance", "preferences theme dark light skin accent scale text size waveform 設定：外観"),
     (LayoutSettings, "Settings: Layout", "Settings", "prefs.layout", "preferences layout detail panel placement bottom center track headers left right clip editor panel side 設定：レイアウト"),
     (GraphicsSettings, "Settings: Graphics", "Settings", "prefs.graphics", "preferences graphics gpu cpu rendering direct3d opengl vulkan metal video card black window 設定：グラフィックス"),
@@ -164,6 +167,7 @@ impl Shortcut {
             McpSettings => Page::Connection(ConnectionPage::Mcp),
             PluginSettings => Page::Plugins,
             LibrarySettings => Page::Library,
+            ConnectionsSettings => Page::Connections,
             AppearanceSettings => Page::Appearance,
             LayoutSettings => Page::Layout,
             GraphicsSettings => Page::Graphics,
@@ -233,9 +237,6 @@ impl Desktop {
                 } else {
                     Action::RollCommand(stamp, clip, id)
                 }
-            }
-            PopOutDetail if !workspace.editor.is_floating() && self.view != View::Arrangement => {
-                return Err("Open Arrangement first.");
             }
             PopOutDetail | MidiLearn => Action::WindowCommand(id),
             EditCut | EditCopy | EditPaste | EditDuplicate | EditDelete | EditCopyAcross
@@ -326,12 +327,20 @@ impl Desktop {
                 }
                 Action::PanelCommands(stamp, commands)
             }
+            EditScript if !self.device_editing_blocked() => Action::EditCustomScript(
+                stamp,
+                self.device_editor
+                    .script_target(workspace)
+                    .ok_or("Select a track with a Custom audio effect first.")?,
+            ),
             ImportCustom
                 if self.browser.saved_devices.available() && !self.device_editing_blocked() =>
             {
                 Action::ImportCustomDevice
             }
             ImportCustom => return Err("The custom device library is unavailable."),
+            ImportPreset if self.browser.mcp_preset_store_available() => Action::ImportPreset,
+            ImportPreset => return Err("Saved preset storage is unavailable."),
             ShowScripts if !self.scripts_visible => Action::OpenScripts,
             ShowScripts => Action::WindowCommand(id),
             FocusNext | FocusPrevious if workspace.selected_track().is_some() => {

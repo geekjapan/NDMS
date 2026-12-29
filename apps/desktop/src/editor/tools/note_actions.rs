@@ -122,8 +122,31 @@ impl Editor {
         members.sort_by(|a, b| a.note.start.total_cmp(&b.note.start));
         let first = members[0];
         let mut end = first.note.end;
+        // Joining deletes all but the first note. Unknown extension fields must agree.
+        let extensions = |data: &Value| {
+            data.as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(name, _)| {
+                    !matches!(
+                        name.as_str(),
+                        "start"
+                            | "length"
+                            | "pitch"
+                            | "velocity"
+                            | "articulation"
+                            | "muted"
+                            | "mpe"
+                            | "ndmsAbiExprId"
+                    )
+                })
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect::<serde_json::Map<_, _>>()
+        };
+        let original = extensions(first.data());
         for n in &members {
             if n.clip.target.id != first.clip.target.id
+                || extensions(n.data()) != original
                 || n.note.pitch != first.note.pitch
                 || n.note.start > end + 1e-8
                 || number(&n.data()["velocity"], 1.) != number(&first.data()["velocity"], 1.)

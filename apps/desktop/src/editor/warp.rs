@@ -19,7 +19,7 @@ use super::{
 use crate::edit_grid::{EditGrid, GridSettings, PhraseBars};
 use crate::song::{ClipContent, Waveform, array};
 use crate::theme::{
-    AMBER, GRID, SUBTLE, WELL, WaveformStyle, color as themed, secondary, track_color,
+    AMBER, GRID, MUTED, SUBTLE, WELL, WaveformStyle, color as themed, secondary, track_color,
 };
 use serde_json::Value;
 
@@ -843,17 +843,18 @@ pub(super) fn waveform(
         painter.vline(
             screen_x(played_start + local),
             rect.y_range(),
-            Stroke::new(1.0, themed(SUBTLE)),
+            Stroke::new(1.0, themed(AMBER)),
         );
     }
     for mark in &mapping.markers {
         if !rect.expand(6.).x_range().contains(x(mark.beat)) {
             continue;
         }
+        // AudioClipEditorView.cs:790-791: a marker is neutral until the hand holds it.
         let color = if moved == Some(mark.beat) && drag.is_some() {
-            themed(SUBTLE)
-        } else {
             themed(AMBER)
+        } else {
+            themed(MUTED)
         };
         painter.vline(x(mark.beat), rect.y_range(), Stroke::new(1.0, color));
     }
@@ -1535,7 +1536,7 @@ mod tests {
                 Shape::LineSegment {
                     points: [a, b],
                     stroke,
-                } if stroke.color == themed(AMBER) && a.x == b.x => Some(a.lerp(b, 0.5)),
+                } if stroke.color == themed(MUTED) && a.x == b.x => Some(a.lerp(b, 0.5)),
                 _ => None,
             });
             let (left, middle, right) = (
