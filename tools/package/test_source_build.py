@@ -2,6 +2,7 @@
 
 import io
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tarfile
@@ -113,6 +114,24 @@ class SourceBuildTest(unittest.TestCase):
                     replaced.addfile(member, original.extractfile(member) if member.isfile() else None)
         with self.assertRaisesRegex(ValueError, "differs from Cargo.lock"):
             self.build("reject", source_archive=altered)
+
+    def test_linux_sysroot_is_used_by_the_build_and_cannot_fall_back_to_host_libc(self):
+        if self.target not in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"):
+            self.skipTest("requires Linux GNU")
+        gnu = self.target.replace("-unknown", "")
+        if not shutil.which(gnu + "-gcc") or not shutil.which(gnu + "-g++"):
+            self.skipTest("requires GNU target compilers")
+        lib = Path("/usr/lib") / gnu
+        if not (lib / "libc.so.6").is_file():
+            self.skipTest("requires a multiarch sysroot")
+        root = self.root / "empty"
+        root.mkdir()
+        with self.assertRaisesRegex(ValueError, "sysroot"):
+            self.build("reject", sysroot=root)
+        binaries, archive, record = self.build("native", sysroot=Path("/"))
+        build = self.verify(binaries, archive, record)
+        self.assertEqual(build["linux_sysroot"]["libc_sha256"], sha256(lib / "libc.so.6"))
+        self.assertEqual(subprocess.check_output([binaries / self.names[0]]).strip(), b"42")
 
     def test_source_build_does_not_inherit_ancestor_cargo_overrides(self):
         config = self.root / ".cargo"

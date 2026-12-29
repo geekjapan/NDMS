@@ -442,6 +442,7 @@ def assemble(args):
             if args.from_source:
                 binaries, archive, record = compile_source(
                     ROOT, args.target, work, file_names(kind), source_archive=args.source_archive,
+                    sysroot=args.sysroot,
                 )
                 document = stage_package(args.target, binaries, stage, source_build=(archive, record))
             else:
@@ -480,6 +481,7 @@ def main():
         else:
             operation.add_argument("--from-source", action="store_true",
                                    help="build from a clean Git archive and include that archive")
+            operation.add_argument("--sysroot", type=Path, help="Linux GNU target sysroot for --from-source")
             operation.add_argument("--source-archive", type=Path,
                                    help="with --from-source, reuse an offline archive matching HEAD and Cargo.lock")
             operation.add_argument("binaries", type=Path, nargs="?",
@@ -491,6 +493,8 @@ def main():
     if args.operation in ("stage", "build"):
         if args.from_source == (args.binaries is not None):
             parser.error("Specify either a binary directory or --from-source")
+        if args.sysroot and (not args.from_source or TARGETS[args.target][0] != "linux"):
+            parser.error("--sysroot requires --from-source and a Linux target")
         if args.source_archive and not args.from_source:
             parser.error("--source-archive requires --from-source")
     try:

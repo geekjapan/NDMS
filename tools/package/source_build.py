@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import os
 from pathlib import Path
+import shlex
 import shutil
 import tarfile
 
@@ -122,12 +123,56 @@ def prepare_source(repo, archive, *, source_archive=None, destination=None):
     return checkout, count, len(crates)
 
 
-def compile_source(repo, target, work, names, *, source_archive=None):
+def linux_toolchain(target, root, work):
+    root = root.resolve()
+    work = work.resolve()
+    gnu = target.replace("-unknown", "")
+    libraries = [root / name for name in (f"usr/lib/{gnu}", f"lib/{gnu}", "usr/lib64", "lib64", "usr/lib", "lib")]
+    libraries = [path for path in libraries if path.is_dir() and path.resolve().is_relative_to(root)]
+    if not libraries or not (root / "usr/include").is_dir() or not (root / "usr/include").resolve().is_relative_to(root):
+        raise ValueError("Linux sysroot needs target libraries and usr/include")
+    tools = {}
+    flags = [f"--sysroot={root}", *(f"-B{path}/" for path in libraries)]
+    for tool in ("gcc", "g++", "ar"):
+        name = f"{gnu}-{tool}"
+        compiler = shutil.which(name)
+        if not compiler:
+            raise ValueError(f"Missing GNU tool for the Linux sysroot: {name}")
+        if tool == "ar":
+            tools[tool] = compiler
+            continue
+        wrapper = work / name
+        wrapper.write_text("#!/bin/sh\nexec " + shlex.join([compiler, *flags]) + ' "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o755)
+        tools[tool] = str(wrapper)
+
+    # Native GCC can prefer the host multiarch directory even with --sysroot.
+    probe = work / "sysroot.c"
+    probe.write_text("int main(void) { return 0; }\n", encoding="ascii")
+    linked = text(tools["gcc"], "-Wl,-t", probe, "-o", work / "sysroot-probe")
+    libc = {Path(line).resolve() for line in linked.splitlines() if line.endswith("/libc.so.6")}
+    if len(libc) != 1 or not all(path.is_relative_to(root) for path in libc):
+        raise ValueError("Compiler did not link libc.so.6 from the requested sysroot")
+    pkg_dirs = [path / "pkgconfig" for path in libraries] + [root / "usr/share/pkgconfig"]
+    settings = {
+        "CC": tools["gcc"], "CXX": tools["g++"], "AR": tools["ar"],
+        "PKG_CONFIG_SYSROOT_DIR": str(root), "PKG_CONFIG_PATH": "",
+        "PKG_CONFIG_LIBDIR": os.pathsep.join(str(path) for path in pkg_dirs),
+    }
+    suffix = target.replace("-", "_")
+    env = {f"{key}_{form}": value for key, value in settings.items() for form in (target, suffix)}
+    env[f"CARGO_TARGET_{suffix.upper()}_LINKER"] = tools["gcc"]
+    return env, {"gnu_target": gnu, "gcc": text(tools["gcc"], "-dumpfullversion").strip(),
+                 "libc_sha256": sha256(libc.pop())}
+
+
+def compile_source(repo, target, work, names, *, source_archive=None, sysroot=None):
     # A target-specific AWS-LC override takes precedence over Cargo's generic setting.
     for suffix in ("", "_" + target.replace("-", "_").lower()):
         if (any("AWS_LC_SYS_" + name + suffix in os.environ for name in ("SYSTEM_DIR", "SYSTEM_BINDINGS"))
                 or os.environ.get("AWS_LC_SYS_USE_SYSTEM" + suffix, "0").lower() not in ("0", "false", "no")):
             raise ValueError("Source builds require the bundled AWS-LC library")
+    toolchain = linux_toolchain(target, sysroot, work) if sysroot is not None else None
     archive = work / ARCHIVE
     extracted = work / "source"
     checkout, count, locked = prepare_source(repo, archive, source_archive=source_archive, destination=extracted)
@@ -148,6 +193,9 @@ def compile_source(repo, target, work, names, *, source_archive=None):
     }
     env = {**os.environ, "RUSTC": rustc, "CARGO_BUILD_BUILD_DIR": str(target_dir),
            "CARGO_HOME": str(work / "cargo-home")}
+    if toolchain:
+        overrides, record["linux_sysroot"] = toolchain
+        env.update(overrides)
     command(*args, "--target-dir", target_dir, cwd=extracted, env=env)
     if checkout != source(repo):
         raise ValueError("Source checkout changed during compilation")
