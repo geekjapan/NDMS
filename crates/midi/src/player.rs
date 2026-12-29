@@ -1572,6 +1572,7 @@ impl MidiPlayer {
                 }
             }
 
+            let seam = self.session_seam || self.indexed_seam.is_some();
             if std::mem::take(&mut self.session_seam) {
                 for (source, chase) in self.sources.iter().zip(&mut self.chase) {
                     *chase |= matches!(source, Source::Arrangement);
@@ -1793,6 +1794,9 @@ impl MidiPlayer {
                 match self.sources[index] {
                     Source::Silence => {}
                     Source::Arrangement => {
+                        if !seam {
+                            track.schedule_loop_resets(&clock, &mut sink)?;
+                        }
                         if chase
                             && track.arrangements.iter().any(|clip| {
                                 clip.active && clip.start <= beat && beat < clip.start + clip.length

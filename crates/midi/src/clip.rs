@@ -245,6 +245,13 @@ impl Controller {
         (64..=69).contains(&self.number)
     }
 
+    fn end_reset(&self, dest: Destination, length: f64) -> Option<MidiEvent> {
+        (matches!(self.number, 64..=69 | 128)
+            && self.points[0].beat <= length
+            && value_at(&self.points, length, self.switch()) != 0.0)
+            .then(|| dest.event(self.channel, self.kind(0.0)))
+    }
+
     fn kind(&self, value: f32) -> MidiEventKind {
         match self.number {
             128 => MidiEventKind::PitchBend {
@@ -307,7 +314,36 @@ pub(crate) enum Placement {
     Session { start: f64, gain: f32 },
 }
 
+impl crate::Track {
+    pub(crate) fn schedule_loop_resets(
+        &self,
+        clock: &Clock<'_>,
+        sink: &mut Sink<'_>,
+    ) -> Result<(), MidiError> {
+        let first = self
+            .loop_resets
+            .partition_point(|&(beat, _)| clock.sample(beat, 0.0) < sink.window.start as f64);
+        for &(beat, event) in &self.loop_resets[first..] {
+            let sample = clock.sample(beat, 0.0);
+            if sample >= sink.window.end as f64 {
+                break;
+            }
+            sink.put_at_sample(sample, event)?;
+        }
+        Ok(())
+    }
+}
+
 impl Clip {
+    pub fn end_resets(&self, dest: Destination) -> impl Iterator<Item = (f64, MidiEvent)> {
+        self.controllers.iter().filter_map(move |controller| {
+            Some((
+                self.start + self.length,
+                controller.end_reset(dest, self.length)?,
+            ))
+        })
+    }
+
     pub fn channels(&self) -> u16 {
         let mut channels = 0;
         for note in &self.notes {
@@ -392,9 +428,14 @@ impl Clip {
             Placement::Arrangement => (self.start, false, 1.0),
             Placement::Session { start, gain } => (start, true, gain),
         };
+        let controllers = if session || self.loop_region.is_none() {
+            self.controllers.as_slice()
+        } else {
+            &[]
+        };
         if !self.active
             || self.length <= 0.0
-            || (self.notes.is_empty() && self.controllers.is_empty() && self.events.is_empty())
+            || (self.notes.is_empty() && self.events.is_empty() && controllers.is_empty())
         {
             return Ok(());
         }
@@ -575,7 +616,7 @@ impl Clip {
                     })?;
                 }
             }
-            for controller in &self.controllers {
+            for controller in controllers {
                 let start = clock.frame(occurrence.origin + occurrence.begin, 0.0);
                 let end = clock.frame(occurrence.origin + occurrence.end, 0.0);
                 let mut curve = CurveWindow {

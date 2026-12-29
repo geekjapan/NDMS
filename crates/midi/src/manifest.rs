@@ -183,10 +183,26 @@ pub(crate) fn parse(
         } else {
             0
         };
+        // Nota's indexed scan resets controllers before expanding loop notes.
+        // Its linear scan skips the entire controller pass for arrangement loops.
+        let mut loop_resets = Vec::new();
+        if arrangements.len() > 16
+            || track["audioClips"]
+                .as_array()
+                .is_some_and(|clips| clips.len() > 16)
+        {
+            for clip in &arrangements {
+                if clip.active && clip.length > 0.0 && clip.loop_region.is_some() {
+                    loop_resets.extend(clip.end_resets(destination));
+                }
+            }
+            loop_resets.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
         tracks.push(Track {
             destination,
             kind,
             arrangements,
+            loop_resets,
             slots,
             no_stop,
             channels,
