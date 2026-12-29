@@ -519,3 +519,21 @@ fn f2014_volt_steps_from_the_graph_to_cutoff_and_back() {
         song.apply(song.stamp(), &edits).unwrap();
     }
 }
+
+/// SamplerViews.cs:704,746-747 draws 30 Hz to 18 kHz and drags the cutoff by the octaves crossed.
+#[test]
+fn the_sampler_picture_spans_less_than_its_cutoff() {
+    let sampler = filter("sampler", 0, &[("filtertype", 1.0 / 3.0), ("cutoff", 0.5)]);
+    assert!((sampler.axis_hz(0.0) - 30.0).abs() < 1e-9);
+    assert!((sampler.axis_hz(1.0) - 18_000.0).abs() < 1e-6);
+    assert!(sampler.fraction(20.0) < 0.0);
+    assert!(sampler.fraction(20_000.0) > 1.0);
+    // From the left edge to the right, the cutoff passes the 600-fold range that is drawn.
+    let crossed = sampler.hz(sampler.travel()) / sampler.hz(0.0);
+    assert!((crossed - 600.0).abs() < 1e-6);
+    for slug in ["volt", "mosaic"] {
+        let other = filter(slug, 0, &[]);
+        assert_eq!(other.travel(), 1.0);
+        assert_eq!(other.axis_hz(0.25), other.hz(0.25));
+    }
+}

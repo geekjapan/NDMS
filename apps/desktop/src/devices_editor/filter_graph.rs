@@ -261,7 +261,7 @@ fn nudged(ui: &Ui, response: &egui::Response, plot: Rect, at: Pos2, filter: &Fil
     };
     let moved = (at - last) / plot.size();
     let next = [
-        (x + speed * f64::from(moved.x)).clamp(0.0, 1.0),
+        (x + speed * filter.travel() * f64::from(moved.x)).clamp(0.0, 1.0),
         (y - speed * f64::from(moved.y)).clamp(0.0, 1.0),
     ];
     ui.data_mut(|data| data.insert_temp(key, (at, next)));
@@ -323,7 +323,7 @@ fn draw(
     let mut edited = Vec::new();
     let mut secondary = Vec::new();
     for i in 0..=steps {
-        let hz = filter.hz(i as f64 / steps as f64);
+        let hz = filter.axis_hz(i as f64 / steps as f64);
         let response = filter.response(hz);
         let point = |db| egui::pos2(x_at(hz), y_at(db));
         points.push(point(response.gain_db));
@@ -399,7 +399,7 @@ fn draw(
     painter.galley(cutoff_pos, label, Color32::PLACEHOLDER);
 
     if let Some(at) = hover {
-        let hz = filter.hz(f64::from((at.x - plot.left()) / plot.width()).clamp(0.0, 1.0));
+        let hz = filter.axis_hz(f64::from((at.x - plot.left()) / plot.width()).clamp(0.0, 1.0));
         let db = filter.response(hz).gain_db;
         let y = y_at(db);
         clipped.vline(at.x, plot.y_range(), Stroke::new(1.0, muted));

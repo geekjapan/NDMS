@@ -10,7 +10,7 @@ pub(crate) const SPECTRUM_SAMPLES: usize = 2048;
 const BANDS: usize = 128;
 
 pub(super) fn bands(rate: f64, samples: &[f32], filter: &Filter) -> Option<[f32; BANDS]> {
-    spectrum_bands(rate, samples, |x| filter.hz(x))
+    spectrum_bands(rate, samples, |x| filter.axis_hz(x))
 }
 
 pub(crate) fn spectrum_bands<const N: usize>(

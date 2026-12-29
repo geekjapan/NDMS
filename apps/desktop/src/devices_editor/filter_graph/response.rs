@@ -13,7 +13,10 @@ pub(super) fn choices(slug: &str) -> &'static [&'static str] {
 pub(super) struct Filter {
     pub(super) cutoff: (usize, f64),
     pub(super) resonance: (usize, f64),
+    /// The cutoff at each end of its control.
     span: [f64; 2],
+    /// The frequency at each edge of the picture.
+    axis: [f64; 2],
     model: Model,
     dry: bool,
 }
@@ -179,6 +182,7 @@ impl Filter {
                     cutoff,
                     resonance,
                     span: [20.0, 20_000.0],
+                    axis: [20.0, 20_000.0],
                     dry: false,
                     model: Model::Twin {
                         mm_cutoff: 20.0 * 1000.0_f64.powf(side("mmcut")?),
@@ -196,6 +200,12 @@ impl Filter {
             cutoff: parameter(cutoff)?,
             resonance: parameter(resonance)?,
             span,
+            // SamplerViews.cs:704 shows less than the cutoff's 20 Hz to 20 kHz.
+            axis: if slug == "sampler" {
+                [30.0, 18_000.0]
+            } else {
+                span
+            },
             dry: slug == "sampler" && matches!(model, Model::Svf { mode: 0, .. }),
             model,
         })
@@ -210,8 +220,18 @@ impl Filter {
         self.span[0] * (self.span[1] / self.span[0]).powf(position)
     }
 
+    /// The frequency at a fraction of the picture's width.
+    pub(super) fn axis_hz(&self, fraction: f64) -> f64 {
+        self.axis[0] * (self.axis[1] / self.axis[0]).powf(fraction)
+    }
+
     pub(super) fn fraction(&self, hz: f64) -> f64 {
-        (hz / self.span[0]).ln() / (self.span[1] / self.span[0]).ln()
+        (hz / self.axis[0]).ln() / (self.axis[1] / self.axis[0]).ln()
+    }
+
+    /// How far the cutoff control moves while a pointer crosses the whole picture.
+    pub(super) fn travel(&self) -> f64 {
+        (self.axis[1] / self.axis[0]).ln() / (self.span[1] / self.span[0]).ln()
     }
 
     // The response assumes fixed cutoff and resonance and excludes voice modulation and drive.
