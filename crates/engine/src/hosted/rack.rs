@@ -334,7 +334,9 @@ pub(super) fn bind(
         host,
     } in effects
     {
-        let bucket = &mut inserts.racks.entry(owner).or_default().effects;
+        let rack = inserts.racks.entry(owner).or_default();
+        rack.align_workers = true;
+        let bucket = &mut rack.effects;
         let std::collections::btree_map::Entry::Vacant(binding) = bucket.entry(address) else {
             return Err(HostedInsertError::Duplicate(owner).into());
         };
@@ -358,7 +360,9 @@ pub(super) fn bind(
             node: NodeId::Track(track),
             slot: None,
         };
-        let bucket = &mut inserts.racks.entry(owner).or_default().instruments;
+        let rack = inserts.racks.entry(owner).or_default();
+        rack.align_workers = true;
+        let bucket = &mut rack.instruments;
         let std::collections::btree_map::Entry::Vacant(binding) = bucket.entry(address) else {
             return Err(HostedInsertError::Duplicate(owner).into());
         };

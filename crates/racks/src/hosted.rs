@@ -158,6 +158,10 @@ pub trait CustomEffect: ndms_effects::Processor {
 pub struct RackHosts {
     pub custom: BTreeMap<HostedEffectAddress, Box<dyn CustomEffect>>,
     pub allow_unavailable: bool,
+    /// Lines the chains up as if the plug-ins ran in this process. Workers add time that a plug-in
+    /// does not report, and Nota has no such time. A live graph leaves this off, because a plug-in
+    /// that attaches must not move the sound that already plays.
+    pub align_workers: bool,
     pub mosaic: Option<ndms_instruments::MosaicLoader>,
     pub effects: HostedEffects,
     pub instruments: HostedInstruments,

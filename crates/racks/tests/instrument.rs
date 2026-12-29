@@ -763,3 +763,119 @@ fn an_observed_loop_and_echo_play_on_in_an_equal_rack() {
     );
     assert!(after.chain_level(1).unwrap() > 0.0, "the echo rings on");
 }
+
+/// RackInstrument.h:95 and RackState.cpp:340-350. Nota adds up what the devices report and does
+/// not line the chains up. Its plug-ins run in its own process, so there is no time of a worker.
+#[test]
+fn f1858_chains_stay_where_nota_plays_them_next_to_a_slow_worker() {
+    use ndms_racks::{HostedInstrument, HostedInstrumentAddress, RackHosts};
+    use std::collections::VecDeque;
+
+    struct Click {
+        queue: VecDeque<[f32; 2]>,
+        worker: usize,
+    }
+    impl HostedInstrument for Click {
+        fn identifier(&self) -> &str {
+            "vst2:0000002a"
+        }
+        fn process(
+            &mut self,
+            frames: &mut [[f32; 2]],
+            events: &[MidiEvent],
+            _: ProcessContext<'_>,
+        ) {
+            for (at, frame) in frames.iter_mut().enumerate() {
+                let starts = events.iter().any(|event| {
+                    event.frame_offset as usize == at
+                        && matches!(event.kind, MidiEventKind::NoteOn { .. })
+                });
+                self.queue.push_back([f32::from(u8::from(starts)); 2]);
+                *frame = self.queue.pop_front().unwrap();
+            }
+        }
+        fn latency_frames(&self) -> usize {
+            self.queue.len()
+        }
+        fn pipeline_frames(&self) -> usize {
+            self.worker
+        }
+        fn reset(&mut self) {}
+    }
+
+    let mut state = RackState::empty(RackKind::Instrument);
+    state.chains = vec![
+        Chain {
+            instrument: Child {
+                plugin_id: "vst2:0000002a".into(),
+                ..Child::default()
+            },
+            ..Chain::default()
+        };
+        2
+    ];
+    state.chains[1].gain = 0.5;
+    let project = ProjectDocument::new();
+    let tempo = TempoMap::constant(120.0).unwrap();
+    // The first plug-in reports 5 frames and has a worker that adds 8. The other one reports 3.
+    let render = |align_workers| {
+        let mut hosts = RackHosts {
+            align_workers,
+            ..Default::default()
+        };
+        for (chain, (reported, worker)) in [(5, 8), (3, 0)].into_iter().enumerate() {
+            hosts.instruments.insert(
+                HostedInstrumentAddress { drum: None, chain },
+                Box::new(Click {
+                    queue: vec![[0.0; 2]; reported + worker].into(),
+                    worker,
+                }),
+            );
+        }
+        let mut rack = InstrumentRack::prepare_with_hosted(
+            &project,
+            &state,
+            ndms_effects::PrepareSpec {
+                sample_rate: RATE,
+                max_block: 16,
+            },
+            &tempo,
+            Some(0),
+            hosts,
+        )
+        .unwrap();
+        rack.enable_part_tap(1).unwrap();
+        let (mut heard, mut taps) = (Vec::new(), Vec::new());
+        for block in 0..4 {
+            let mut frames = [[0.0; 2]; 16];
+            let events = [note(0, 60, 127)];
+            let events = if block == 0 { &events[..] } else { &[] };
+            rack.process(&mut frames, events, context(block * 16));
+            let sounds = |frames: &[[f32; 2]]| {
+                frames
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, frame)| frame[0] != 0.0)
+                    .map(|(at, frame)| (block as usize * 16 + at, frame[0]))
+                    .collect::<Vec<_>>()
+            };
+            heard.extend(sounds(&frames));
+            taps.extend(sounds(rack.part_output(1, true).unwrap()));
+        }
+        (rack.latency_frames(), rack.reported_latency(), heard, taps)
+    };
+    assert_eq!(
+        render(true),
+        (
+            5 + 8,
+            5,
+            vec![(3 + 8, 0.5), (5 + 8, 1.0)],
+            vec![(3 + 8, 1.0)]
+        )
+    );
+    // A live graph keeps the chains where they are, so that a plug-in can attach unheard.
+    assert_eq!(
+        render(false),
+        (13, 5, vec![(3, 0.5), (13, 1.0)], vec![(3, 1.0)])
+    );
+}
