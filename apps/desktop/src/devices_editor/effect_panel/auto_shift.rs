@@ -5,7 +5,7 @@
 use eframe::egui::{self, Align2, ComboBox, FontId, Rect, Stroke, Ui};
 
 use super::{Panel, physical::Dial, tabs_with_default};
-use crate::theme::{AMBER, AMBER_WELL, INK, MUTED, SOLO, color as themed, role};
+use crate::theme::role;
 
 pub(super) const NOTES: [&str; 12] = [
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
@@ -323,12 +323,13 @@ pub(super) fn learn(ui: &mut Ui, panel: &mut Panel<'_>) {
         ))
     };
     if let Some(best) = result(16) {
+        // AutoShiftDeviceBody.cs:551
         let label = ui.colored_label(
-            if active > 0.5 {
-                themed(AMBER)
+            role(if active > 0.5 {
+                "AccentBright"
             } else {
-                themed(MUTED)
-            },
+                "TextSecondary"
+            }),
             best,
         );
         if let Some(next) = result(19) {
@@ -361,7 +362,7 @@ pub(super) fn learn(ui: &mut Ui, panel: &mut Panel<'_>) {
             }
         }
     } else {
-        ui.weak("Listening…");
+        ui.colored_label(role("AccentBright"), "Listening…");
     }
     if ui.button("Cancel").clicked() {
         panel.device_action(1, 2, 0.0);
@@ -531,12 +532,16 @@ fn histogram(ui: &mut Ui, panel: &mut Panel<'_>, key: usize, mask: u16) {
     for (i, name) in NOTES.into_iter().enumerate() {
         let x = rect.left() + w * (i as f32 + 0.5);
         let selected = mask & (1 << i) != 0;
+        // AutoShiftViews.cs:268-269
+        let sung = scope_value(panel.scope, HISTOGRAM + i).is_some_and(|l| l > 0.08);
         let color = if i == key && selected {
-            themed(AMBER)
+            role("VizInk")
         } else if selected {
-            themed(INK)
+            role("VizInk").gamma_multiply_u8(0x8C)
+        } else if sung {
+            role("TextTertiary")
         } else {
-            themed(SOLO)
+            role("BorderDefault")
         };
         let base = rect.bottom() - 18.0;
         if selected {
@@ -559,7 +564,14 @@ fn histogram(ui: &mut Ui, panel: &mut Panel<'_>, key: usize, mask: u16) {
                 Align2::CENTER_BOTTOM,
                 name,
                 FontId::monospace(9.0),
-                if selected { color } else { themed(MUTED) },
+                // AutoShiftDeviceBody.cs:501
+                role(if selected {
+                    "AccentBright"
+                } else if sung {
+                    "TextSecondary"
+                } else {
+                    "TextDisabled"
+                }),
             );
         }
     }
@@ -641,6 +653,8 @@ fn trace(ui: &mut Ui, panel: &Panel<'_>, mask: u16, midi: bool) {
     let x = |i: usize| egui::lerp(x0..=rect.right() - 2.0, i as f32 / (HISTORY - 1) as f32);
 
     let painter = ui.painter().with_clip_rect(rect);
+    // AutoShiftViews.cs:143,150,199
+    let accent = role("Accent");
     for (i, note) in lanes.into_iter().enumerate() {
         let at = center_y(i);
         let targeted = target_note == Some(note);
@@ -651,7 +665,7 @@ fn trace(ui: &mut Ui, panel: &Panel<'_>, mask: u16, midi: bool) {
                     egui::pos2(rect.right(), at + lane_height / 2.0),
                 ),
                 0.0,
-                themed(AMBER_WELL),
+                accent.gamma_multiply_u8(0x14),
             );
         }
         painter.hline(
@@ -660,7 +674,7 @@ fn trace(ui: &mut Ui, panel: &Panel<'_>, mask: u16, midi: bool) {
             Stroke::new(
                 1.0,
                 if targeted {
-                    themed(AMBER)
+                    accent.gamma_multiply_u8(0x40)
                 } else {
                     role("VizGrid")
                 },
@@ -673,7 +687,7 @@ fn trace(ui: &mut Ui, panel: &Panel<'_>, mask: u16, midi: bool) {
                 note_name(note),
                 FontId::monospace(9.0),
                 if targeted {
-                    themed(AMBER)
+                    role("AccentBright")
                 } else {
                     role("TextAxis")
                 },
@@ -706,7 +720,12 @@ fn trace(ui: &mut Ui, panel: &Panel<'_>, mask: u16, midi: bool) {
             painter.rect_filled(
                 Rect::from_min_max(egui::pos2(x1, y - 4.0), egui::pos2(x2, y + 4.0)),
                 1.5,
-                themed(AMBER).gamma_multiply(0.48),
+                // AutoShiftViews.cs:166-168
+                if start + len == midi_notes.len() {
+                    accent.gamma_multiply_u8(0x4C)
+                } else {
+                    role("VizInk").gamma_multiply_u8(0x2E)
+                },
             );
             start += len;
         }
@@ -755,7 +774,7 @@ fn trace(ui: &mut Ui, panel: &Panel<'_>, mask: u16, midi: bool) {
                 format!("Input {} {cents:+.0} ¢", note_name(input.round() as i32)),
             );
             if let Some(note) = target_note {
-                ui.colored_label(themed(AMBER), format!("Target {}", note_name(note)));
+                ui.colored_label(role("AccentBright"), format!("Target {}", note_name(note)));
             }
             if let Some(output) = scope_value(scope, 2).filter(|&n| valid_pitch(n)) {
                 ui.label(format!("Output {}", note_name(output.round() as i32)));
