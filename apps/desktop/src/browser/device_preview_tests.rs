@@ -1005,3 +1005,84 @@ fn f1817_holding_space_does_not_retrigger_or_stop_the_preview() {
     assert_stopped(&ctx, &mut app);
     assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
 }
+
+fn activate_device(ctx: &Context, app: &mut Desktop, tab: Tab, label: &str) {
+    app.browser.tab = tab;
+    search_devices(ctx, app, label);
+    let frame = desktop_draw(ctx, app, vec![]);
+    let pos = text_position(&frame, label).unwrap_or_else(|| panic!("missing {label}"));
+    row_click(ctx, app, pos, false);
+    row_click(ctx, app, pos, false);
+}
+
+#[test]
+fn fx_without_selection_creates_only_an_audio_track_in_one_edit() {
+    let ctx = context();
+    let mut app = editable_target(&ctx, Tab::MidiEffects);
+    let ws = app.workspace.as_mut().unwrap();
+    ws.arrangement.selection = None;
+    let before = ws.session.document().manifest().clone();
+    let stamp = ws.session.stamp();
+    activate_device(&ctx, &mut app, Tab::MidiEffects, "Arp");
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+    activate_device(&ctx, &mut app, Tab::AudioEffects, "EQ-8");
+    let ws = app.workspace.as_mut().unwrap();
+    assert_eq!(ws.session.stamp().revision, stamp.revision + 1);
+    let after = ws.session.document().manifest().clone();
+    let audio = &after["tracks"][1];
+    assert_eq!(ws.selected_track(), Some(ws.session.track_id(1).unwrap()));
+    assert_eq!(audio["type"], 0);
+    assert_eq!(audio["devices"][0]["builtinKind"], 0);
+    assert!(crate::song::array(&audio["clips"]).is_empty());
+    assert_eq!(after["tracks"][0], before["tracks"][0]);
+    ws.session.undo(ws.session.stamp()).unwrap();
+    assert_eq!(*ws.session.document().manifest(), before);
+    ws.session.redo(ws.session.stamp()).unwrap();
+    assert_eq!(*ws.session.document().manifest(), after);
+}
+
+#[test]
+fn fx_without_selection_uses_the_last_successful_instrument_until_undone() {
+    for (tab, label, chain) in [
+        (Tab::AudioEffects, "EQ-8", "devices"),
+        (Tab::MidiEffects, "Arp", "midiEffects"),
+    ] {
+        for create in [false, true] {
+            let ctx = context();
+            let mut app = editable_target(&ctx, Tab::Instruments);
+            if create {
+                app.workspace.as_mut().unwrap().arrangement.selection = None;
+            }
+            activate_device(&ctx, &mut app, Tab::Instruments, "Aurora");
+            let ws = app.workspace.as_mut().unwrap();
+            let index = usize::from(create);
+            assert_eq!(
+                ws.selected_track(),
+                Some(ws.session.track_id(index).unwrap())
+            );
+            ws.arrangement.selection = None;
+            let before = ws.session.document().manifest().clone();
+            activate_device(&ctx, &mut app, tab, label);
+            let ws = app.workspace.as_mut().unwrap();
+            let after = ws.session.document().manifest().clone();
+            assert_eq!(
+                crate::song::array(&after["tracks"][index][chain]).len(),
+                1,
+                "{label}"
+            );
+            assert_eq!(after["tracks"].as_array().unwrap().len(), index + 1);
+            ws.session.undo(ws.session.stamp()).unwrap();
+            assert_eq!(*ws.session.document().manifest(), before);
+            ws.session.redo(ws.session.stamp()).unwrap();
+            assert_eq!(*ws.session.document().manifest(), after);
+            if create && tab == Tab::MidiEffects {
+                app.dispatch(Action::Undo, &ctx);
+                app.dispatch(Action::Undo, &ctx);
+                app.workspace.as_mut().unwrap().arrangement.selection = None;
+                activate_device(&ctx, &mut app, Tab::AudioEffects, "EQ-8");
+                let ws = app.workspace.as_ref().unwrap();
+                assert_eq!(ws.session.document().manifest()["tracks"][1]["type"], 0);
+            }
+        }
+    }
+}
