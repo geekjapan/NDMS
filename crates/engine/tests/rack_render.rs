@@ -803,3 +803,49 @@ fn nested_midi_cv_transposes_only_the_addressed_scale_before_synthesis() {
         }
     }
 }
+
+#[test]
+fn cv_reaches_volt_cutoff_in_an_instrument_chain_and_a_nested_pad() {
+    for nested in [false, true] {
+        let folder = tempfile::tempdir().unwrap();
+        let mut rack = RackState::empty(RackKind::Instrument);
+        let mut child = Child {
+            kind: 6,
+            ..Child::default()
+        };
+        if nested {
+            let mut drum = RackState::empty(RackKind::Drum);
+            drum.chains.push(Chain {
+                trigger: 36,
+                instrument: child,
+                ..Chain::default()
+            });
+            child = Child {
+                kind: 4,
+                payload: Payload::Rack(Box::new(drum)),
+                ..Child::default()
+            };
+        }
+        rack.chains.push(Chain {
+            instrument: child,
+            ..Chain::default()
+        });
+        let bytes = rack.encode().unwrap();
+        let mut track = instrument(3, "rack.bin", json!([note(36, 91, 17, 900)]));
+        let dry = project(
+            folder.path(),
+            json!([track.clone()]),
+            &[("rack.bin", &bytes)],
+        );
+        let original = tap(&dry, 0, 1024, 128);
+        assert!(original.iter().any(|sample| sample[0] != 0.0));
+        let host = if nested { -100000 } else { -1 };
+        track["modulators"] = json!([{"id":0,"kind":4,"depth":0.05}]);
+        track["cvLinks"] = json!([{"source":0,"targetKind":1,"device":host,"targetChain":0,"targetSlot":-1,"param":16}]);
+        let wet = project(folder.path(), json!([track]), &[("rack.bin", &bytes)]);
+        let filtered = tap(&wet, 0, 1024, 73);
+        assert!(filtered.iter().any(|sample| sample[0] != 0.0));
+        assert_ne!(filtered, original);
+        assert_eq!(filtered, tap(&wet, 0, 1024, 128));
+    }
+}

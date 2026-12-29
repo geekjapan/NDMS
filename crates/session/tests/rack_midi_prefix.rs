@@ -55,3 +55,57 @@ fn editing_a_short_rack_prefix_preserves_constructor_defaults() {
         [1.0]
     );
 }
+
+#[test]
+fn rack_midi_edits_and_cv_bases_share_one_history_entry() {
+    let mut rack = RackState::empty(RackKind::Midi);
+    rack.chains.push(Chain {
+        midi: vec![Child {
+            kind: 2,
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    let (document, reference) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([
+        {"type":1,"midiEffects":[{"kind":6,"state":reference}]},
+        {"type":0,"modulators":[{"id":0,"kind":4}],"cvLinks":[{
+            "source":0,"targetTrack":0,"targetKind":2,"device":-1000,
+            "targetChain":0,"targetSlot":-1000,"param":2,"base":0.0
+        }]}
+    ]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let rack = session
+        .device_id(session.track_id(0).unwrap(), DeviceKind::Midi, 0)
+        .unwrap();
+    let base = |session: &ProjectSession| {
+        session.document().manifest()["tracks"][1]["cvLinks"][0]["base"]
+            .as_f64()
+            .unwrap()
+    };
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetRackDeviceParameter {
+                rack,
+                chain: 0,
+                kind: DeviceKind::Midi,
+                slot: 0,
+                index: 2,
+                value: 7.0,
+            }],
+        )
+        .unwrap();
+    assert_eq!(base(&session), 7.0);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(base(&session), 0.0);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(base(&session), 7.0);
+    assert_eq!(
+        session.rack_state(rack).unwrap().chains[0].midi[0].params[2],
+        7.0
+    );
+}

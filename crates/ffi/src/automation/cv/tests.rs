@@ -130,3 +130,65 @@ fn midi_reorder_follows_the_host_and_leaves_instrument_rack_links_alone() {
     assert_eq!(nota_routing_cv_id(e, owner, 0), original[2]);
     nota_engine_destroy(e);
 }
+
+#[test]
+fn rack_knobs_update_only_matching_cv_bases_across_tracks_and_save() {
+    use crate::{
+        devices::midi::{nota_midi_effect_set_param, nota_track_add_midi_effect},
+        midi_rack::{nota_rack_chain_midi_param_get, nota_rack_chain_midi_param_set},
+        rack::nota_rack_chain_instrument_param_set,
+    };
+    let e = nota_engine_create();
+    let owner = crate::nota_engine_add_audio_track(e);
+    let track = nota_engine_add_instrument_rack_track(e);
+    assert_eq!(nota_rack_add_chain(e, track, 6), 0);
+    assert_eq!(nota_rack_chain_midi_add(e, track, 0, 2), 0);
+    assert_eq!(nota_track_add_midi_effect(e, track, 2), 0);
+    let lfo = nota_track_add_modulator(e, owner, 0);
+    let local = nota_track_add_modulator(e, track, 0);
+    for (source, id) in [(owner, lfo), (track, local)] {
+        assert_eq!(
+            nota_track_add_nested_cv_link(
+                e, source, 0, id, -1, -1, -1, -1, 2, track, -1, 0, -1000, 2
+            ),
+            0
+        );
+    }
+    assert_eq!(
+        nota_track_add_nested_cv_link(e, owner, 0, lfo, -1, -1, -1, -1, 1, track, -1, 0, -1, 16),
+        1
+    );
+    assert_eq!(
+        nota_track_add_cv_link_to_target(e, owner, lfo, 2, track, 0, 2),
+        2
+    );
+    let bases = || [0, 1, 2].map(|index| nota_track_cv_link_base(e, owner, index));
+    let initial = bases();
+    nota_rack_chain_midi_param_set(e, track, 0, 0, 2, 30.0);
+    assert_eq!(bases(), [24.0, initial[1], initial[2]]);
+    assert_eq!(nota_track_cv_link_base(e, track, 0), 24.0);
+    nota_rack_chain_instrument_param_set(e, track, 0, 16, 0.25);
+    assert_eq!(
+        nota_midi_effect_set_param(e, track, 0, 2, -5.0),
+        NotaResult::Ok
+    );
+    assert_eq!(bases(), [24.0, 0.25, -5.0]);
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("rack.nota");
+    assert!(access(e, false, false, |engine| ndms_storage::save_as(
+        engine.document(),
+        &path
+    )
+    .is_ok()));
+    let reopened = ndms_project::ProjectDocument::open(&path).unwrap();
+    let links = &reopened.manifest()["tracks"][0]["cvLinks"];
+    assert_eq!(
+        [0, 1, 2].map(|index| links[index]["base"].as_f64().unwrap() as f32),
+        bases()
+    );
+    ndms_engine::Renderer::prepare(&reopened, 48_000).unwrap();
+    assert_eq!(nota_track_remove_cv_link(e, owner, 0), NotaResult::Ok);
+    assert_eq!(nota_rack_chain_midi_param_get(e, track, 0, 0, 2), 24.0);
+    nota_engine_destroy(e);
+}
