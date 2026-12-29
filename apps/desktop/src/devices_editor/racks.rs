@@ -307,9 +307,21 @@ struct RackDetails {
 
 struct ChainDetails {
     name: String,
+    audible: bool,
     devices: Vec<ChildDetails>,
     controls: ChainControls,
     drum_wave: Option<Vec<[f32; 2]>>,
+}
+
+impl ChainDetails {
+    fn title(&self) -> egui::RichText {
+        let name = egui::RichText::new(&self.name);
+        if self.audible {
+            name
+        } else {
+            name.color(theme::color(theme::SUBTLE))
+        }
+    }
 }
 
 struct ChildDetails {
@@ -334,6 +346,7 @@ struct ChildAddress {
 
 impl RackDetails {
     fn from_state(rack: &RackState) -> Self {
+        let any_solo = rack.chains.iter().any(|chain| chain.solo);
         let chains = rack
             .chains
             .iter()
@@ -360,6 +373,7 @@ impl RackDetails {
                 devices.extend(child_devices(&chain.effects, DeviceKind::Audio));
                 ChainDetails {
                     name,
+                    audible: !chain.mute && (!any_solo || chain.solo),
                     devices,
                     controls: ChainControls::from_state(chain),
                     drum_wave: chain
@@ -396,7 +410,7 @@ impl RackDetails {
             ui.label(theme::secondary("No chains."));
         }
         for (index, chain) in self.chains.iter().enumerate() {
-            let header = egui::CollapsingHeader::new(collapse_title(ui, &chain.name))
+            let header = egui::CollapsingHeader::new(collapse_title(ui, chain.title()))
                 .id_salt(index)
                 .show(ui, |ui| {
                     chain.controls.show(
@@ -533,10 +547,11 @@ impl RackDetails {
     }
 }
 
-fn collapse_title(ui: &Ui, title: &str) -> egui::WidgetText {
+fn collapse_title(ui: &Ui, title: impl Into<egui::WidgetText>) -> egui::WidgetText {
     let spacing = ui.spacing();
     let width = (ui.available_width() - spacing.indent - spacing.button_padding.x).max(0.0);
-    egui::WidgetText::from(title)
+    title
+        .into()
         .into_galley(
             ui,
             Some(egui::TextWrapMode::Truncate),
