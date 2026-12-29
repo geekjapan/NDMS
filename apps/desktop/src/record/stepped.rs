@@ -5,9 +5,7 @@
 
 use std::sync::mpsc;
 
-use eframe::egui::Context;
-
-use super::{Capture, Phase, RecordingState, capture};
+use super::{Phase, RecordingState, capture};
 use crate::Desktop;
 
 /// More transport than any of these tests needs. Reaching it means that the state never came.
@@ -94,9 +92,9 @@ impl Desktop {
         target_os = "macos",
         all(target_os = "linux", target_pointer_width = "64")
     ))]
-    pub(crate) fn recording_tick_until_take_ends(&mut self, ctx: &Context) -> bool {
+    pub(crate) fn recording_tick_until_take_ends(&mut self, ctx: &eframe::egui::Context) -> bool {
         let mut ended = None;
-        self.recording_tick_with(ctx, Capture::start, |finalize, _| {
+        self.recording_tick_with(ctx, super::Capture::start, |finalize, _| {
             let (send, receive) = mpsc::channel();
             ended = Some((finalize, send));
             receive
