@@ -431,6 +431,9 @@ fn check_return_export(solo: bool) {
                 dock.app.tick_export(&dock.ctx);
                 std::thread::sleep(Duration::from_millis(2));
             }
+            if mode == files::ExportMode::Mix {
+                assert_eq!(files::TEST_SUGGESTION.take(), "Nota Export.wav");
+            }
             let file = match mode {
                 files::ExportMode::Mix => target,
                 files::ExportMode::Stems => target.join("01 Audio 11.wav"),

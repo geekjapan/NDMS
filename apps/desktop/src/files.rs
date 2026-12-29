@@ -122,6 +122,10 @@ thread_local! {
     pub(crate) static TEST_DESTINATION: std::cell::RefCell<Option<PathBuf>> = const {
         std::cell::RefCell::new(None)
     };
+    /// The name that the last file dialog offered.
+    pub(crate) static TEST_SUGGESTION: std::cell::RefCell<String> = const {
+        std::cell::RefCell::new(String::new())
+    };
 }
 
 pub fn choose_destination(
@@ -132,6 +136,7 @@ pub fn choose_destination(
 ) -> Option<PathBuf> {
     #[cfg(test)]
     if let Some(path) = TEST_DESTINATION.with_borrow_mut(Option::take) {
+        TEST_SUGGESTION.set(format!("{suggestion}.{extension}"));
         return Some(path);
     }
     let description = match extension {

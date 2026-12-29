@@ -2377,7 +2377,8 @@ impl Desktop {
                 language.text("Export mix"),
                 &match request.map(ndms_mcp::HostRequest::action) {
                     Some(ndms_mcp::HostAction::Export(spec)) => spec.mix_title().to_owned(),
-                    _ => workspace.title(),
+                    // MainWindow.Files.cs 93. Another export does not suggest another name.
+                    _ => "Nota Export".to_owned(),
                 },
                 options.format.extension(),
                 parent,
