@@ -1324,6 +1324,12 @@ fn prepare_source(
     }
     if *kind != 1 {
         let mut instrument = json!({"kind": kind});
+        if *kind == 10
+            && let Some(address) = address
+            && let Some(sample) = crate::grain::sample(doc, address)?
+        {
+            instrument["sampler"] = sample;
+        }
         if *kind == 17
             && let Some(address) = address
         {

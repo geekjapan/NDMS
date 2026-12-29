@@ -167,6 +167,7 @@ pub(super) fn field(record: &str, key: &str) -> Shape {
             "sampler" => Object("SamplerDto"),
             "voiceSamples" => Array("VoiceSampleDto"),
             "mosaicSamples" => Array("MosaicSampleRef"),
+            "rackGrainSamples" => Array("RackGrainSample"),
             "wavetables" => Array("WavetableDto"),
             "externalMidi" => Object("ExternalMidiDto"),
             _ => Opaque,
@@ -177,6 +178,10 @@ pub(super) fn field(record: &str, key: &str) -> Shape {
         },
         "MosaicSampleRef" => match key {
             "sample" => Leaf,
+            _ => Opaque,
+        },
+        "RackGrainSample" => match key {
+            "deviceIndex" | "chain" | "sample" | "rootNote" => Leaf,
             _ => Opaque,
         },
         "VoiceSampleDto" => match key {

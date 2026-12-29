@@ -155,6 +155,8 @@ struct Instrument<'a> {
     #[serde(borrow)]
     mosaic_samples: Option<Vec<SampleRef<'a>>>,
     #[serde(borrow)]
+    rack_grain_samples: Option<Vec<SampleRef<'a>>>,
+    #[serde(borrow)]
     wavetables: Option<Vec<SampleRef<'a>>>,
 }
 
@@ -378,6 +380,11 @@ impl Report<'_> {
             self.samples(
                 format_args!("{location}.mosaicSamples"),
                 instrument.mosaic_samples.as_deref(),
+                true,
+            );
+            self.samples(
+                format_args!("{location}.rackGrainSamples"),
+                instrument.rack_grain_samples.as_deref(),
                 true,
             );
             self.samples(
