@@ -330,3 +330,73 @@ fn direct_mapping_cancel_and_confirm_keep_the_original_curve_and_range() {
     assert!(click(&ctx, &mut editor, &session, track, "Done").is_empty());
     assert_eq!(session.rack_state(rack).unwrap(), before);
 }
+
+#[test]
+fn mapping_instrument_and_midi_controls_uses_their_raw_slots_and_survives_folding() {
+    let (mut session, track, rack) = graph_rack(DeviceKind::Instrument, 3);
+    let edit = |edit| Command::EditRack { rack, edit };
+    apply(
+        &mut session,
+        &[
+            edit(RackEdit::SetChainInstrument {
+                chain: 0,
+                instrument_kind: 8,
+            }),
+            edit(RackEdit::AddChild {
+                chain: 0,
+                kind: DeviceKind::Midi,
+                builtin_kind: 2,
+            }),
+        ],
+    );
+    let ctx = test_context();
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, &session, track);
+    for label in ["Macros", "Macro 1", "Map", "Chain 1", "Scale"] {
+        assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+    }
+    let transpose = click(&ctx, &mut editor, &session, track, "Transpose · semitones");
+    apply(&mut session, &transpose);
+    let midi = session.rack_state(rack).unwrap();
+    assert_eq!(
+        (midi.mappings[0].device, midi.mappings[0].parameter),
+        (-1000, 2)
+    );
+    load(&mut editor, &session, track);
+    for label in ["Scale", "Chain 1", "Chain 1", "Pendulum"] {
+        assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+    }
+    let rate = click(&ctx, &mut editor, &session, track, "rate · normalized");
+    apply(&mut session, &rate);
+    let both = session.rack_state(rack).unwrap();
+    assert_eq!(
+        (both.mappings[1].device, both.mappings[1].parameter),
+        (-1, 1)
+    );
+    assert!((both.mappings[1].min - 0.42).abs() < 0.0001);
+    assert_eq!(both.mappings[1].max, 1.0);
+    assert_eq!(both.chains[0].midi, midi.chains[0].midi);
+    load(&mut editor, &session, track);
+    for label in ["Done", "Macros", "Replace chain instrument", "Volt"] {
+        assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+    }
+    assert!(click(&ctx, &mut editor, &session, track, "Cancel").is_empty());
+    assert_eq!(session.rack_state(rack).unwrap(), both);
+    for label in ["Replace chain instrument", "Volt"] {
+        assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+    }
+    let replace = click(&ctx, &mut editor, &session, track, "Confirm replace");
+    apply(&mut session, &replace);
+    let replaced = session.rack_state(rack).unwrap();
+    assert_eq!(replaced.mappings, midi.mappings);
+    assert_eq!(replaced.chains[0].instrument.kind, 6);
+    assert_saved_rack(&session, track, DeviceKind::Instrument, rack);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), both);
+    assert_saved_rack(&session, track, DeviceKind::Instrument, rack);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), replaced);
+}

@@ -392,10 +392,10 @@ impl RackDetails {
                         .and_then(authoring::drum::wave_peaks),
                 }
             })
-            .collect();
+            .collect::<Vec<_>>();
         Self {
+            controls: RackControls::from_state(rack, &chains),
             chains,
-            controls: RackControls::from_state(rack),
             factory_kit_id: (rack.kind == RackKind::Drum)
                 .then(|| ndms_session::FactoryKitRecipe::identify_rack(rack))
                 .flatten(),
@@ -773,8 +773,9 @@ pub(super) fn child_parameters(child: &Child, stage: DeviceKind) -> Result<Vec<P
         {
             child.params.clone()
         }
-        DeviceKind::Instrument if matches!(child.kind, 0 | 6 | 7) => {
-            let params = ndms_instruments::parameter_values(child.kind, child.payload.bytes())
+        DeviceKind::Instrument if matches!(child.kind, 0..=2 | 5..=11 | 13..=18) => {
+            let state = child.payload.bytes().filter(|bytes| !bytes.is_empty());
+            let params = ndms_instruments::parameter_values(child.kind, state)
                 .map_err(|error| error.to_string());
             return parameters(stage, &json!({"kind": child.kind}), Some(&params));
         }

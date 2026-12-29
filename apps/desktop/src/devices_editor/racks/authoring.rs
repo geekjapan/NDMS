@@ -350,16 +350,21 @@ impl<'a> RackEditor<'a> {
     }
 
     pub(super) fn remove(&mut self, subject: String, edit: RackEdit) {
-        self.confirm("Remove", subject, edit);
+        self.confirm("Remove", subject, [edit]);
     }
 
-    fn confirm(&mut self, verb: &'static str, subject: String, edit: RackEdit) {
+    fn confirm(
+        &mut self,
+        verb: &'static str,
+        subject: String,
+        edits: impl IntoIterator<Item = RackEdit>,
+    ) {
         *self.confirmation = Some(ConfirmRackEdit {
             stamp: self.stamp,
             track: self.track,
             subject,
             verb,
-            commands: vec![self.command(edit)],
+            commands: edits.into_iter().map(|edit| self.command(edit)).collect(),
         });
     }
 }
@@ -382,7 +387,7 @@ pub(super) struct RackControls {
 }
 
 impl RackControls {
-    pub(super) fn from_state(state: &RackState) -> Self {
+    pub(super) fn from_state(state: &RackState, chains: &[ChainDetails]) -> Self {
         Self {
             kind: state.kind,
             gain: state.volume,
@@ -397,7 +402,7 @@ impl RackControls {
             thru: state.thru,
             swing: state.swing,
             humanize: state.humanize,
-            macros: Macros::from_state(state),
+            macros: Macros::from_state(state, chains),
         }
     }
 
@@ -648,7 +653,17 @@ impl ChainControls {
                     instrument_kind,
                 };
                 if self.has_instrument {
-                    edit.confirm("Replace", format!("{display} instrument"), set);
+                    // A direct replacement preserves parameter numbers. Detach the old
+                    // instrument first so its macro targets cannot drive the new one.
+                    let clear = RackEdit::SetChainInstrument {
+                        chain,
+                        instrument_kind: -1,
+                    };
+                    edit.confirm(
+                        "Replace",
+                        format!("{display} instrument and clear its macro mappings"),
+                        [clear, set],
+                    );
                 } else {
                     edit.apply(set);
                 }

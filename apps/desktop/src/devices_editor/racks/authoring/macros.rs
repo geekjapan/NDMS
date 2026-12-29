@@ -6,7 +6,7 @@ use eframe::egui::{self, Stroke, Ui};
 use ndms_racks::{MacroMapping, RackKind, RackState};
 use ndms_session::{DeviceKind, RackEdit, RackMappingCurve, RackMappingTarget, RackMixParameter};
 
-use super::super::{ChildAddress, ChildDetails, collapse_title, parameter_groups};
+use super::super::{ChainDetails, ChildAddress, ChildDetails, collapse_title, parameter_groups};
 use super::zones::{Bar, bar};
 use super::{ChainControls, RackControls, RackEditor, edit_name, scalar};
 use crate::{mixer, theme};
@@ -58,7 +58,9 @@ impl RackControls {
         child: &ChildDetails,
         edit: &mut RackEditor<'_>,
     ) {
-        if let Some(nested) = &child.rack {
+        if address.kind == DeviceKind::Instrument
+            && let Some(nested) = &child.rack
+        {
             let macros = &nested.controls.macros;
             for (parameter, &value) in macros.values.iter().enumerate() {
                 self.macros.pick_scalar(
@@ -120,7 +122,7 @@ impl Macros {
         }
     }
 
-    pub(super) fn from_state(rack: &RackState) -> Self {
+    pub(super) fn from_state(rack: &RackState, chains: &[ChainDetails]) -> Self {
         let mut targets = Vec::new();
         if matches!(rack.kind, RackKind::Audio | RackKind::Midi) {
             targets.push(Target {
@@ -182,28 +184,29 @@ impl Macros {
                             max: 1.0,
                         },
                     ));
-                } else if matches!(instrument.kind, 0 | 6 | 7)
-                    && let Some(registered) = ndms_instruments::REGISTRATIONS
-                        .iter()
-                        .find(|entry| entry.kind == instrument.kind)
-                    && ndms_instruments::parameter_values(
-                        instrument.kind,
-                        instrument.payload.bytes(),
-                    )
-                    .is_ok()
+                } else if let Some(params) = chains[chain]
+                    .devices
+                    .iter()
+                    .find(|child| {
+                        child
+                            .address
+                            .is_some_and(|a| a.kind == DeviceKind::Instrument)
+                    })
+                    .and_then(|child| child.parameters.as_ref().ok())
                 {
-                    targets.extend(registered.parameters.iter().enumerate().map(
-                        |(parameter, info)| Target {
+                    for param in params {
+                        let parameter = param.index;
+                        targets.push(Target {
                             label: format!(
                                 "{label} • Instrument • {}",
-                                super::device_name(info.id)
+                                super::device_name(param.name())
                             ),
                             address: (chain as i32, -1, parameter as i32),
                             edit: RackMappingTarget::Instrument { chain, parameter },
                             min: 0.0,
                             max: 1.0,
-                        },
-                    ));
+                        });
+                    }
                 }
             }
 
@@ -252,7 +255,9 @@ impl Macros {
                 if targets.len() >= MAPPING_LIMIT {
                     break;
                 }
-                if child.payload.bytes().is_none_or(|bytes| !bytes.is_empty()) {
+                if !child.plugin_id.is_empty()
+                    || child.payload.bytes().is_none_or(|bytes| !bytes.is_empty())
+                {
                     continue;
                 }
                 let Some(kind) = super::super::super::midi_kind(child.kind) else {
@@ -422,7 +427,7 @@ impl Macros {
             max: f64::from(max),
         };
         if self.mapped(target).is_some() {
-            edit.confirm("Reassign", target.label.clone(), request);
+            edit.confirm("Reassign", target.label.clone(), [request]);
         } else {
             edit.apply(request);
             if let Some(common) = self.common_curve(index)
