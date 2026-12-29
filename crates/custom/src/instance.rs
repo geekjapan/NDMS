@@ -758,14 +758,6 @@ impl Instance {
             }
             return Err(error);
         }
-        if self
-            .wanted_samples
-            .iter()
-            .zip(&self.samples)
-            .any(|(wanted, sample)| *wanted != [0; 32] && sample.is_none())
-        {
-            return Err(Error::Format("unresolved custom instrument sample"));
-        }
         validate_events(events, output.len())?;
         let result = self
             .instrument(output.len(), events, context)
