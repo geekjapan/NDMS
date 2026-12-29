@@ -1,26 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod fs;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod interrupted;
 mod previous;
 mod project_date;
 mod recovery;
 mod versions;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod working_copy;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use interrupted::{RestoredSave, RestoredState, restore_interrupted_save, save_in_steps};
 pub use previous::{RetainedCopy, RetainedKind, retained_copies};
 pub use project_date::{format_project_modified_date, project_modified_date};
 pub use recovery::{RecoveryInfo, RecoverySession, RecoveryStore};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use versions::annotate_version_pinned;
 pub use versions::{
     HistoryIndex, ReviewedHistory, Version, VersionAnnotation, VersionChanges, VersionSidecar,
-    annotate_version, checkout_version, checkout_version_pinned, commit_version, read_history,
-    remove_versions, save_version, save_version_pinned,
+    annotate_version, annotate_version_pinned, bundle_identity, checkout_version,
+    checkout_version_pinned, commit_version, read_history, remove_versions, save_version,
+    save_version_pinned,
 };
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use working_copy::{Replacement, WorkingCopy};
 
 use std::io;
@@ -53,9 +50,18 @@ pub enum HistoryError {
     #[error("project changed on disk. Save to a new destination to keep both copies: {0}")]
     ChangedProject(PathBuf),
     #[error(
-        "this disk cannot replace a project in one step. Nothing changed. Save to a new destination: {0}"
+        "another program has a file of this project open. Nothing changed. Close it there and save again: {0}"
     )]
-    NoExchange(PathBuf),
+    InUse(PathBuf),
+    #[error(
+        "a save of {path} did not finish, and {reason}. Nothing changed. Look at {places}",
+        places = places.iter().map(|place| place.display().to_string()).collect::<Vec<_>>().join(", ")
+    )]
+    Interrupted {
+        path: PathBuf,
+        reason: &'static str,
+        places: Vec<PathBuf>,
+    },
     #[error(
         "project was exchanged but could not be verified. Check {path} and the retained copy at {previous}: {source}"
     )]

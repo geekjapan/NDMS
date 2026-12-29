@@ -320,7 +320,7 @@ fn nota_candidate(root: &Path) -> Result<Option<StoredRecovery>, HistoryError> {
 pub(super) struct FileStamp {
     length: u64,
     modified: SystemTime,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     identity: (u64, u64, i64, i64),
 }
 
@@ -339,6 +339,16 @@ impl FileStamp {
                 metadata.ctime(),
                 metadata.ctime_nsec(),
             ),
+            #[cfg(windows)]
+            identity: {
+                use ndms_project::windows_files::{change_times, file_identity, open_attributes};
+                open_attributes(path)
+                    .and_then(|file| {
+                        let (volume, index) = file_identity(&file)?;
+                        Ok((volume, index, change_times(&file)?.0, 0))
+                    })
+                    .map_err(|e| io::io_at(path, e))?
+            },
         })
     }
 }

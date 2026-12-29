@@ -23,9 +23,10 @@ use windows_sys::Win32::{
     Foundation::{OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, UNICODE_STRING},
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_TRAVERSE, GetDriveTypeW,
-        GetFileInformationByHandle, SYNCHRONIZE,
+        FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_TRAVERSE, FileBasicInfo, GetDriveTypeW, GetFileInformationByHandle,
+        GetFileInformationByHandleEx, SYNCHRONIZE,
     },
     System::{
         IO::IO_STATUS_BLOCK,
@@ -46,6 +47,34 @@ fn handle_information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
         return Err(io::Error::last_os_error());
     }
     Ok(info)
+}
+
+/// Opens a file or folder for its attributes alone, without following a link. Others may still
+/// read, write, rename and delete it.
+pub fn open_attributes(path: &Path) -> io::Result<File> {
+    File::options()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+/// When the contents or attributes last changed, and when the contents did, in 100 ns ticks.
+pub fn change_times(file: &File) -> io::Result<(i64, i64)> {
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: the live handle and writable FILE_BASIC_INFO match the information class.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&mut info as *mut FILE_BASIC_INFO).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((info.ChangeTime, info.LastWriteTime))
 }
 
 /// A local file's volume serial and file index, from the opened object.

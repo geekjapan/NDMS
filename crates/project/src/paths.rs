@@ -50,29 +50,11 @@ pub(crate) fn file_version(_file: &fs::File, metadata: &fs::Metadata) -> Option<
 
 #[cfg(windows)]
 pub(crate) fn file_version(file: &fs::File, _metadata: &fs::Metadata) -> Option<FileVersion> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
-    };
-
-    let identity = crate::windows_files::file_identity(file).ok()?;
-    let mut info = FILE_BASIC_INFO::default();
-    // SAFETY: the live handle and writable FILE_BASIC_INFO match the information class.
-    if unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FileBasicInfo,
-            (&mut info as *mut FILE_BASIC_INFO).cast(),
-            size_of::<FILE_BASIC_INFO>() as u32,
-        )
-    } == 0
-    {
-        return None;
-    }
+    let (changed, modified) = crate::windows_files::change_times(file).ok()?;
     Some(FileVersion {
-        identity,
-        changed: (info.ChangeTime, 0),
-        modified: (info.LastWriteTime, 0),
+        identity: crate::windows_files::file_identity(file).ok()?,
+        changed: (changed, 0),
+        modified: (modified, 0),
     })
 }
 
