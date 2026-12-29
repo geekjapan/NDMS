@@ -208,13 +208,8 @@ impl AppearanceView {
             });
             themes.extend(users.into_iter().map(|theme| {
                 let data = theme.data();
-                let missing_fonts = ["family", "values"]
-                    .into_iter()
-                    .filter_map(|role| data["font"][role].as_str())
-                    .filter(|family| system_fonts.is_some_and(|fonts| {
-                        !fonts.iter().any(|name| name.eq_ignore_ascii_case(family.trim()))
-                    }))
-                    .count();
+                let missing_fonts =
+                    system_fonts.map_or(0, |fonts| theme.missing_fonts(fonts).count());
                 let warnings = theme.validation()["warnings"].as_array().map_or(0, Vec::len);
                 json!({
                     "id":UserThemeView::selector(theme.id()),"name":data["name"],"kind":data["kind"],"source":"user",

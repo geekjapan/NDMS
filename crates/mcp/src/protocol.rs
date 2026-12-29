@@ -30,6 +30,8 @@ pub(crate) enum Dispatch {
 
 pub(crate) enum Reference {
     Tool(&'static str, Value),
+    /// A theme file to check, with the font families that the owner shared.
+    Theme(Value, std::sync::Arc<[String]>),
     Resource(String),
 }
 
@@ -45,6 +47,11 @@ impl Reference {
         match self {
             Self::Tool(name, args) => {
                 tool_response(id, tools::reference(name, &args, library), None)
+            }
+            Self::Theme(args, fonts) => {
+                let theme = args["theme"].as_str().unwrap_or_default();
+                let result = crate::theme_validation::query_with_fonts(theme, &fonts);
+                tool_response(id, result, None)
             }
             Self::Resource(uri) => match library.read_resource(&uri) {
                 Some(resource) => success(id, json!({"contents": [resource]})),
@@ -422,10 +429,13 @@ pub(crate) fn dispatch(
                 };
             }
             if tool.access == Access::Reference {
-                return Dispatch::Reference {
-                    id,
-                    request: Reference::Tool(tool.name, arguments),
+                let request = match &catalogs.host.system_fonts {
+                    Some(fonts) if tool.name == "validate_theme" => {
+                        Reference::Theme(arguments, fonts.clone())
+                    }
+                    _ => Reference::Tool(tool.name, arguments),
                 };
+                return Dispatch::Reference { id, request };
             }
             let target = if (tool.access == Access::AutomationChange
                 || matches!(tool.name, "describe_device" | "set_automation_points"))
