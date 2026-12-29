@@ -457,6 +457,10 @@ impl Inspector {
             selection.knobs.clear();
             self.faceplate.refresh();
         }
+        // The grant outlives this card, so a reselected device still knows why it stopped.
+        if let Some((telemetry, _)) = Target::from(device).readback(ui.ctx(), stamp) {
+            selection.telemetry = Some(telemetry);
+        }
         if let Some((path, reviewed)) = Confirmation::show(&mut selection.export, ui) {
             self.request = Some(Action::Export {
                 stamp,
@@ -489,7 +493,23 @@ impl Inspector {
             ui.label(theme::secondary(
                 "No program is loaded. Choose Write source to create one.",
             ));
-        } else if selection.telemetry.is_none() {
+        } else if let Some(telemetry) = &selection.telemetry {
+            if let Some(status) =
+                crate::custom_devices::fault_status(telemetry).filter(|status| !status.waiting)
+            {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(status.message).color(WARNING));
+                    if status.can_clear && ui.button("Clear DSP fault").clicked() {
+                        self.request = Some(Action::ClearFault {
+                            stamp,
+                            device: device.into(),
+                        });
+                    }
+                });
+            }
+        } else if self.faceplate.source_missing(ui, session, device) {
+            // The faceplate below says that the program is gone. There is nothing to approve.
+        } else {
             ui.label(theme::secondary(
                 "Custom DSP needs approval. You can remember approval for this exact source and samples.",
             ));
@@ -859,14 +879,10 @@ impl Inspector {
                 "Approved · DSP load {:.1}%",
                 telemetry.load() * 100.0
             )));
-            if let Some(status) = crate::custom_devices::fault_status(telemetry) {
-                ui.label(RichText::new(status.message).color(WARNING));
-                if status.can_clear && ui.button("Clear DSP fault").clicked() {
-                    self.request = Some(Action::ClearFault {
-                        stamp,
-                        device: device.into(),
-                    });
-                }
+            if let Some(status) =
+                crate::custom_devices::fault_status(telemetry).filter(|status| status.waiting)
+            {
+                ui.label(theme::secondary(status.message));
             }
         }
     }

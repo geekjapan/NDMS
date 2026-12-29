@@ -512,8 +512,16 @@ impl CustomTelemetry {
         self.voices.load(Ordering::Relaxed)
     }
 
+    /// The reason goes at once, before the next block restarts the program, as
+    /// `CustomDeviceCore::clearFault` in Nota DAW does.
     pub fn request_clear(&self) {
         self.reset.fetch_add(1, Ordering::Relaxed);
+        self.overrun_ms.store(0, Ordering::Relaxed);
+        let _ = self
+            .fault
+            .fetch_update(Ordering::Release, Ordering::Relaxed, |code| {
+                matches!(code, 1 | 2 | 5 | 6).then_some(0)
+            });
     }
 
     fn record(
