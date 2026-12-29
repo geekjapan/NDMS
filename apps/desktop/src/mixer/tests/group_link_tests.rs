@@ -98,7 +98,7 @@ fn mixer_and_session_share_nested_group_links_through_undo_and_nota_reopen() {
 }
 
 #[test]
-fn strip_arming_uses_the_outer_link_set_with_alt_bypass_and_one_undo() {
+fn strip_arming_uses_the_outer_link_set_with_alt_bypass_and_no_undo_step() {
     let mut dock = Dock::new(project(), vec2(1700.0, 850.0));
     let mixer = dock.frame(vec![]);
     dock.frame(vec![click(&mixer, "Link tracks in Outer")]);
@@ -107,7 +107,12 @@ fn strip_arming_uses_the_outer_link_set_with_alt_bypass_and_one_undo() {
     dock.frame(vec![click(&mixer, "Arm Lead")]);
     assert_eq!(armed_tracks(&dock), ["Lead", "Double", "Audio"]);
     assert_eq!(dock.session().stamp().revision, linked_stamp.revision + 1);
+    // Undo takes back the link, not the arms (EngineRecordingInputs.cpp:36-45).
     dock.app.dispatch(crate::Action::Undo, &dock.ctx);
+    assert_eq!(armed_tracks(&dock), ["Lead", "Double", "Audio"]);
+    dock.app.dispatch(crate::Action::Redo, &dock.ctx);
+    let mixer = dock.frame(vec![]);
+    dock.frame(vec![click(&mixer, "Arm Other")]);
     assert_eq!(armed_tracks(&dock), ["Other"]);
 
     dock.app.view = crate::View::Session;
@@ -131,7 +136,8 @@ fn strip_arming_uses_the_outer_link_set_with_alt_bypass_and_one_undo() {
     dock.frame(vec![click(&session, "Arm Lead")]);
     assert_eq!(armed_tracks(&dock), ["Other"]);
     dock.app.dispatch(crate::Action::Undo, &dock.ctx);
-    assert_eq!(armed_tracks(&dock), ["Lead", "Other"]);
+    assert_eq!(armed_tracks(&dock), ["Other"]);
+    dock.app.dispatch(crate::Action::Redo, &dock.ctx);
 
     let session = dock.frame(vec![]);
     dock.frame_with_modifiers(vec![click(&session, "Arm Double")], egui::Modifiers::ALT);
@@ -205,7 +211,7 @@ fn arrangement_group_context_menu_edits_the_shared_link_flag() {
 }
 
 #[test]
-fn f0377_arrangement_arm_uses_shared_linked_buttons_and_one_undo() {
+fn f0377_arrangement_arm_uses_shared_linked_buttons_and_no_undo_step() {
     let mut dock = Dock::new(project(), vec2(1700.0, 850.0));
     dock.app.show_mixer = false;
     let output = dock.frame(vec![]);
@@ -218,7 +224,10 @@ fn f0377_arrangement_arm_uses_shared_linked_buttons_and_one_undo() {
     assert_eq!(armed_tracks(&dock), ["Lead", "Double"]);
     assert_eq!(dock.session().stamp().revision, previous.revision + 1);
 
-    dock.app.dispatch(crate::Action::Undo, &dock.ctx);
+    // Arming writes the live track (EngineRecordingInputs.cpp:36-45).
+    assert!(!dock.session().can_undo());
+    let output = dock.frame(vec![]);
+    dock.frame(vec![click(&output, "Arrangement arm Other")]);
     assert_eq!(armed_tracks(&dock), ["Other"]);
     let output = dock.frame(vec![]);
     dock.frame_with_modifiers(
@@ -341,8 +350,8 @@ fn f0377_arm_during_a_take_keeps_the_other_tracks_armed() {
         std::thread::yield_now();
     }
     assert_eq!(armed_tracks(&dock), ["Lead", "Double", "Other"]);
+    // Arming writes the live track (EngineRecordingInputs.cpp:36-45).
+    assert!(!dock.session().can_undo());
     dock.app.dispatch(crate::Action::Undo, &dock.ctx);
-    assert_eq!(armed_tracks(&dock), ["Other"]);
-    dock.app.dispatch(crate::Action::Redo, &dock.ctx);
     assert_eq!(armed_tracks(&dock), ["Lead", "Double", "Other"]);
 }
