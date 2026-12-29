@@ -2403,6 +2403,31 @@ fn sample_zoom_resolves_two_transients_inside_one_overview_bin_in_both_direction
                 output.shapes.iter().any(|s|matches!(&s.shape,Shape::Mesh(m) if m.vertices.iter().any(|v| (v.pos.x-x(frame)).abs()<0.75 && v.pos.y < mid - rect.height()*0.23)))
             };
             if has_peak(1.) && !has_peak(5.) && has_peak(9.) {
+                // Seek on the second impulse. The cursor must cross its peak in
+                // the same repaint, including in the reversed warp.
+                let ruler = pos2(x(9.), rect.top() + 4.);
+                let (seeking, edits) = view.draw(
+                    &session,
+                    index,
+                    10.,
+                    vec![Event::PointerMoved(ruler), button(ruler, true)],
+                );
+                assert!(edits.is_empty());
+                let expected = if index == 0 {
+                    2. + 9.5 / 24_000.
+                } else {
+                    6. - 9.5 / 24_000.
+                };
+                let beat = view.editor.take_seek().expect("ruler seek");
+                assert!((beat - expected).abs() < 1e-6, "{beat} vs {expected}");
+                assert!(seeking.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, Shape::LineSegment { points: [a,b], stroke }
+                        if stroke.color == SUBTLE && a.x == b.x && (a.x-ruler.x).abs() < 0.5
+                        && a.y.min(b.y) <= rect.top()+1. && a.y.max(b.y) >= rect.bottom()-1.)
+                }));
+                let (_, edits) = view.draw(&session, index, beat, vec![button(ruler, false)]);
+                assert!(edits.is_empty());
+                assert!(!session.can_undo());
                 break;
             }
             assert!(
