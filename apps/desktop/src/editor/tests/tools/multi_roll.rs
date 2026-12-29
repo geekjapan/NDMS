@@ -2466,3 +2466,127 @@ fn f0495_repeated_paste_keeps_the_last_copy_selected_and_undo_drops_old_overlap(
     assert!(key(&mut roll, Key::Escape, Modifiers::NONE).is_empty());
     assert_eq!(roll.session.document().manifest(), &before);
 }
+
+#[test]
+fn f0138_q_and_strength_restart_on_the_roll_bar_even_across_meter_changes() {
+    for markers in [false, true] {
+        let mut roll = Roll::with_note_fixture(false, |notes| {
+            notes[1]["start"] = json!(2.78);
+            notes[1]["length"] = json!(0.5);
+            notes[2]["start"] = json!(3.24);
+        });
+        let mut manifest = roll.session.document().manifest().clone();
+        let transport = &mut manifest["transport"];
+        transport["timeSigNumerator"] = json!(3);
+        transport["timeSigDenominator"] = json!(4);
+        if markers {
+            transport["meterMarkers"] = json!([
+                {"bar":0,"numerator":3,"denominator":4},
+                {"bar":1,"numerator":7,"denominator":8}
+            ]);
+        }
+        manifest["tracks"][0]["midiClips"][0]["startBeat"] = json!(3.5);
+        manifest["tracks"][0]["midiClips"][1]["startBeat"] = json!(8);
+        roll.session =
+            ProjectSession::new(roll.session.document().with_manifest(manifest).unwrap());
+        roll.selection.track = roll.session.track_id(0).unwrap();
+        roll.editor.grid_settings.snap = false;
+        roll.editor.clip_panel.quantize_strength = 50;
+        let before = roll.session.document().manifest().clone();
+        let ids = roll.ids(0);
+        roll.frame(Vec::new());
+        roll.focus();
+        assert!(key(&mut roll, Key::Q, Modifiers::NONE).is_empty());
+        assert!(roll.control("Quantize").1.is_empty());
+        assert!(roll.control("1/2").1.is_empty());
+        roll.choose(Key::Escape);
+        roll.click(roll.at(3., 58), Modifiers::NONE);
+        roll.click(roll.at(3.5, 62), Modifiers::SHIFT);
+        let changes = key(&mut roll, Key::Q, Modifiers::NONE);
+        roll.apply(&changes);
+        let after = roll.session.document().manifest().clone();
+        for clip in 0..2 {
+            let notes = roll.notes(clip);
+            assert_eq!(notes[0], before["tracks"][0]["midiClips"][clip]["notes"][0]);
+            close(&notes[1]["start"], 3.);
+            close(&notes[2]["start"], 3.);
+        }
+        assert_eq!(roll.editor.selected_notes, BTreeSet::from([ids[1], ids[2]]));
+        assert!(key(&mut roll, Key::Q, Modifiers::NONE).is_empty());
+        roll.undo();
+        assert_eq!(roll.session.document().manifest(), &before);
+        roll.session.redo(roll.session.stamp()).unwrap();
+        assert_eq!(roll.session.document().manifest(), &after);
+        roll.undo();
+        assert!(roll.control("Quantize").1.is_empty());
+        let (_, half) = roll.control("Quantize notes");
+        roll.apply(&half);
+        close(&roll.notes(0)[1]["start"], 2.89);
+        close(&roll.notes(0)[2]["start"], 3.12);
+        roll.undo();
+    }
+}
+
+#[test]
+fn f0138_q_ignores_detailed_transform_amount_swing_and_ends() {
+    let mut roll = Roll::with_note_fixture(false, |notes| {
+        notes[2]["start"] = json!(2.69);
+        notes[2]["length"] = json!(0.42);
+    });
+    let before = roll.session.document().manifest().clone();
+    roll.click(roll.at(2.9, 62), Modifiers::NONE);
+    roll.generate("Quantize", true);
+    assert!(roll.control("More…").1.is_empty());
+    super::multi_clip::set_numeric(&mut roll, "100.0%", 50.);
+    super::multi_clip::set_numeric(&mut roll, "0.000×", 0.5);
+    assert!(roll.control("Quantize Ends").1.is_empty());
+    assert!(roll.control("More…").1.is_empty());
+    assert!(roll.editor.piano_preview(roll.session.stamp()).is_some());
+    roll.choose(Key::Escape);
+    roll.frame(Vec::new());
+    roll.click(roll.at(2.9, 62), Modifiers::NONE);
+    assert_eq!(roll.editor.selected_notes, BTreeSet::from([roll.ids(0)[2]]));
+    let changes = key(&mut roll, Key::Q, Modifiers::NONE);
+    roll.apply(&changes);
+    let mut expected = before.clone();
+    for clip in 0..2 {
+        expected["tracks"][0]["midiClips"][clip]["notes"][2]["start"] = json!(2.75);
+    }
+    assert_eq!(roll.session.document().manifest(), &expected);
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+}
+
+#[test]
+fn f0138_multi_clip_q_uses_the_numerator_and_nearest_grid_inside_each_owner() {
+    let mut roll = roll_with_clips(false, false, |m| {
+        m["transport"]["timeSigNumerator"] = json!(7);
+        m["transport"]["timeSigDenominator"] = json!(8);
+        m["tracks"][0]["midiClips"][0]["startBeat"] = json!(4.25);
+        m["tracks"][0]["midiClips"][1]["startBeat"] = json!(9);
+        [(0, 1), (1, 0)]
+    });
+    let before = roll.session.document().manifest().clone();
+    roll.editor.clip_panel.quantize_step = 4;
+    let (canvas, _) = grid(&mut roll);
+    let other = roll.session.track_id(1).unwrap();
+    roll.editor
+        .multi_clip
+        .locked
+        .insert(roll.session.clip_id(other, ClipKind::Midi, 0).unwrap());
+    roll.click(canvas.center(), Modifiers::NONE);
+    assert!(key(&mut roll, Key::A, Modifiers::COMMAND).is_empty());
+    assert_eq!(roll.editor.selected_notes.len(), 3);
+    let commands = key(&mut roll, Key::Q, Modifiers::NONE);
+    roll.apply(&commands);
+    // Onsets 4.75 and 7.75. Beat 4 precedes the clip, so use beats 6 and 7.
+    close(&roll.notes(0)[0]["start"], 1.75);
+    close(&roll.notes(0)[1]["start"], 2.75);
+    close(&roll.notes(1)[0]["start"], 2.);
+    assert_eq!(
+        roll.session.document().manifest()["tracks"][1],
+        before["tracks"][1]
+    );
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+}
