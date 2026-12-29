@@ -26,6 +26,24 @@ pub(crate) struct Identities {
     children: BTreeMap<RackHostedAddress, ChildIdentity>,
 }
 
+impl Identities {
+    pub(crate) fn insert_effect(&mut self, drum: Option<usize>, chain: usize, index: usize) {
+        self.children = std::mem::take(&mut self.children)
+            .into_iter()
+            .map(|(mut address, identity)| {
+                if address.drum == drum
+                    && address.chain == chain
+                    && let Some(slot) = &mut address.slot
+                    && *slot >= index
+                {
+                    *slot += 1;
+                }
+                (address, identity)
+            })
+            .collect();
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct RackHostedAddress {
     pub drum: Option<usize>,

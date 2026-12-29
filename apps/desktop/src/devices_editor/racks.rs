@@ -696,12 +696,7 @@ fn child_device(child: &Child, address: ChildAddress) -> ChildDetails {
         may_activate,
         plugin,
         editor_builtin: can_detach.then_some(child.kind),
-        can_copy: child.plugin_id.is_empty()
-            && !matches!(
-                (stage, child.kind),
-                (DeviceKind::Audio, 5 | 28) | (DeviceKind::Midi, 6)
-            )
-            && stage.supports_builtin_effect(child.kind),
+        can_copy: ndms_session::DeviceSnapshot::supports_rack_child(stage, child),
         rack: rack.map(RackDetails::from_state),
         address,
         parameters,

@@ -190,3 +190,256 @@ fn conflicting_plugin_identity_and_missing_payload_cannot_be_cut() {
         assert!(session.snapshot_device(Source::Track(id)).is_err());
     }
 }
+
+#[test]
+fn audio_and_midi_racks_keep_payloads_and_sidechains_without_stealing_existing_routes() {
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+    let mut audio = RackState::empty(RackKind::Audio);
+    audio.chains.push(Chain {
+        effects: vec![
+            Child {
+                kind: 1,
+                ..Child::default()
+            },
+            Child {
+                plugin_id: "unavailable".into(),
+                payload: Payload::Bytes(vec![0, 255, 12]),
+                preview: vec![6, 7],
+                ..Child::default()
+            },
+        ],
+        ..Default::default()
+    });
+    let mut midi = RackState::empty(RackKind::Midi);
+    midi.chains.push(Chain {
+        midi: vec![Child {
+            kind: 0,
+            payload: Payload::Bytes(vec![81, 20]),
+            ..Child::default()
+        }],
+        ..Default::default()
+    });
+    let (doc, a) = ProjectDocument::new()
+        .with_plugin_state(&audio.encode().unwrap())
+        .unwrap();
+    let (doc, m) = doc.with_plugin_state(&midi.encode().unwrap()).unwrap();
+    let mut session = ProjectSession::new(doc.with_manifest(json!({"formatVersion":39,"tracks":[
+        {"type":1,"midiEffects":[{"kind":6,"state":m}],"devices":[{"builtinKind":1},{"builtinKind":5,"state":a}],
+         "nestedSidechains":[{"host":1,"chain":0,"slot":0,"source":2,"gainDb":-6}],
+         "nestedCcRoutes":[{"host":-1000,"chain":0,"index":0,"destDevice":0,"param":0}]},
+        {"type":1,"midiEffects":[{"kind":6,"state":m}],"devices":[{"builtinKind":5,"state":a}],
+         "nestedSidechains":[{"host":0,"chain":0,"slot":0,"source":0}],
+         "nestedCcRoutes":[{"host":-1000,"chain":0,"index":0,"destDevice":0,"destChain":0,"destSlot":0,"param":0}],
+         "automation":[{"target":3,"deviceIndex":0,"chain":0,"slot":1,"pluginParamId":"abc"}]},
+        {"type":0}
+    ]})).unwrap());
+    let from = session.track_id(0).unwrap();
+    let to = session.track_id(1).unwrap();
+    let other = session.device_id(to, DeviceKind::Audio, 0).unwrap();
+    let clips = session
+        .snapshot_track_devices([
+            session.device_id(from, DeviceKind::Audio, 1).unwrap(),
+            session.device_id(from, DeviceKind::Midi, 0).unwrap(),
+        ])
+        .unwrap();
+    assert!(clips.iter().all(|clip| !clip.can_paste_in_rack()));
+    assert!(clips[1].has_midi_route());
+    let before = session.document().manifest().clone();
+    session
+        .apply(
+            session.stamp(),
+            &[
+                paste(to, 0, clips[0].clone()),
+                paste(to, 0, clips[1].clone()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(session.device_id(to, DeviceKind::Audio, 1), Some(other));
+    let result = session.document().manifest().clone();
+    assert_eq!(result["tracks"][0], before["tracks"][0]);
+    let track = &result["tracks"][1];
+    assert_eq!(
+        track["nestedSidechains"],
+        json!([
+            {"host":1,"chain":0,"slot":0,"source":0},
+            {"host":0,"chain":0,"slot":0,"source":2,"gainDb":-6}
+        ])
+    );
+    assert_eq!(
+        track["nestedCcRoutes"],
+        json!([{"host":-1001,"chain":0,"index":0,"destDevice":1,"destChain":0,"destSlot":0,"param":0}])
+    );
+    assert_eq!(
+        track["automation"],
+        json!([{"target":3,"deviceIndex":1,"chain":0,"slot":1,"pluginParamId":"abc"}])
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &result);
+    let temp = tempfile::tempdir().unwrap();
+    let restored = reopen(&session, temp.path());
+    let to = restored.track_id(1).unwrap();
+    for (kind, state) in [(DeviceKind::Audio, audio), (DeviceKind::Midi, midi)] {
+        let rack = restored.device_id(to, kind, 0).unwrap();
+        assert_eq!(restored.rack_state(rack).unwrap(), state);
+    }
+}
+
+#[test]
+fn pasting_before_a_hosted_rack_child_moves_only_the_original_identity() {
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+    use ndms_session::{PluginId, RackEdit};
+    let plugin_id = PluginId::AppleLowPass;
+    let mut state = RackState::empty(RackKind::Audio);
+    state.chains.push(Chain {
+        effects: vec![Child {
+            plugin_id: plugin_id.to_string(),
+            payload: Payload::Bytes(vec![0, 1, 2]),
+            preview: vec![3, 4],
+            bypassed: true,
+            ..Child::default()
+        }],
+        ..Default::default()
+    });
+    let (doc, reference) = ProjectDocument::new()
+        .with_plugin_state(&state.encode().unwrap())
+        .unwrap();
+    let mut session = ProjectSession::new(
+        doc.with_manifest(json!({"formatVersion":39,"tracks":[
+            {"type":0,"devices":[{"builtinKind":5,"state":reference}]}
+        ]}))
+        .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::EditRack {
+                rack,
+                edit: RackEdit::ActivateHostedEffect {
+                    chain: 0,
+                    slot: 0,
+                    plugin_id,
+                },
+            }],
+        )
+        .unwrap();
+    let old = session.rack_effect_id(rack, 0, 0).unwrap();
+    let clip = session
+        .snapshot_device(Source::Rack {
+            rack,
+            outer_chain: None,
+            chain: 0,
+            kind: DeviceKind::Audio,
+            slot: 0,
+        })
+        .unwrap();
+    let into_rack = Command::PasteDeviceClipboard {
+        destination: Destination::Rack {
+            rack,
+            outer_chain: None,
+            chain: 0,
+            index: 0,
+        },
+        snapshot: clip.clone(),
+    };
+    session
+        .apply(session.stamp(), &[into_rack, paste(track, 0, clip)])
+        .unwrap();
+    assert_eq!(session.rack_effect_id(rack, 0, 1), Some(old));
+    assert_eq!(session.rack_effect_id(rack, 0, 0), None);
+    let state = session.rack_state(rack).unwrap();
+    assert_eq!(state.chains[0].effects[0], state.chains[0].effects[1]);
+    let row = &session.document().manifest()["tracks"][0]["devices"][0];
+    assert_eq!(row["pluginId"], plugin_id.to_string());
+    assert_eq!(
+        std::fs::read(
+            session
+                .document()
+                .resolve_bundle_file(row["state"].as_str().unwrap())
+                .unwrap()
+        )
+        .unwrap(),
+        [0, 1, 2]
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_effect_id(rack, 0, 0), Some(old));
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.rack_effect_id(rack, 0, 1), Some(old));
+    assert_eq!(session.rack_effect_id(rack, 0, 0), None);
+}
+
+#[test]
+fn instrument_rack_keeps_internal_cc_and_nested_drum_plugin_opaque() {
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+    let mut drum = RackState::empty(RackKind::Drum);
+    drum.chains.push(Chain {
+        instrument: Child {
+            plugin_id: "missing instrument".into(),
+            payload: Payload::Bytes(vec![245, 0, 90]),
+            ..Child::default()
+        },
+        ..Default::default()
+    });
+    let mut root = RackState::empty(RackKind::Instrument);
+    root.chains.push(Chain {
+        instrument: Child {
+            kind: 4,
+            payload: Payload::Rack(Box::new(drum)),
+            ..Child::default()
+        },
+        midi: vec![Child {
+            kind: 0,
+            ..Child::default()
+        }],
+        effects: vec![Child {
+            kind: 4,
+            ..Child::default()
+        }],
+        ..Default::default()
+    });
+    let (doc, reference) = ProjectDocument::new()
+        .with_plugin_state(&root.encode().unwrap())
+        .unwrap();
+    let routes = json!([{"host":-1,"chain":0,"index":0,"destDevice":-1,"destChain":0,"destSlot":0,"param":1}]);
+    let mut session = ProjectSession::new(
+        doc.with_manifest(json!({"formatVersion":39,"tracks":[
+            {"type":1,"instrument":{"kind":3,"state":reference},"nestedCcRoutes":routes},
+            {"type":1,"instrument":{"kind":0}}
+        ]}))
+        .unwrap(),
+    );
+    let from = session.track_id(0).unwrap();
+    let to = session.track_id(1).unwrap();
+    let rack = session.device_id(from, DeviceKind::Instrument, 0).unwrap();
+    let clip = session.snapshot_device(Source::Track(rack)).unwrap();
+    assert!(!clip.has_midi_route());
+    session
+        .apply(session.stamp(), &[paste(to, 0, clip)])
+        .unwrap();
+    let copy = session.device_id(to, DeviceKind::Instrument, 0).unwrap();
+    assert_ne!(rack, copy);
+    assert_eq!(session.rack_state(copy).unwrap(), root);
+    assert_eq!(
+        session.document().manifest()["tracks"][1]["nestedCcRoutes"],
+        routes
+    );
+    assert!(
+        session
+            .rack_hosted_id(
+                copy,
+                ndms_session::RackHostedAddress {
+                    drum: Some(0),
+                    chain: 0,
+                    slot: None
+                }
+            )
+            .is_none()
+    );
+    let before = session.stamp();
+    let snapshot = session.snapshot_device(Source::Track(copy)).unwrap();
+    assert!(session.apply(before, &[paste(from, 0, snapshot)]).is_err());
+    assert_eq!(session.stamp(), before);
+}

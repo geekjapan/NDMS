@@ -21,7 +21,7 @@ use crate::{
 
 use super::{
     code, field, get, instrument::install_instrument, node, position, read_native_state_with_limit,
-    remap, replaceable_rack, validate_builtin_instrument_replacement, validate_sidechain_capacity,
+    remap, validate_builtin_instrument_replacement, validate_sidechain_capacity,
     validate_sidechain_part,
 };
 
@@ -62,6 +62,7 @@ struct Snapshot {
     track_row: Option<Value>,
     key: Option<Sidechain>,
     rack_keys: Vec<RackSidechain>,
+    internal_cc: Vec<Value>,
     cc: bool,
 }
 
@@ -156,16 +157,25 @@ impl DeviceSnapshot {
         clipboard_code(kind, row).is_ok()
     }
 
-    pub fn can_paste_in_rack(&self) -> bool {
-        match self.0.kind {
-            DeviceKind::Midi => (0..=5).contains(&self.0.child.kind),
+    pub fn supports_rack_child(kind: DeviceKind, child: &Child) -> bool {
+        match kind {
             DeviceKind::Audio => {
-                self.0.child.plugin_id.is_empty()
-                    && self.0.child.kind != 28
-                    && self.0.child.payload.bytes() == Some(&[])
+                child.is_hosted_effect()
+                    || (child.plugin_id.is_empty()
+                        && !matches!(child.kind, 5 | 28)
+                        && kind.supports_builtin_effect(child.kind))
             }
+            DeviceKind::Midi => (0..=5).contains(&child.kind) && child.plugin_id.is_empty(),
             DeviceKind::Instrument => false,
         }
+    }
+
+    pub fn can_paste_in_rack(&self) -> bool {
+        let child = &self.0.child;
+        Self::supports_rack_child(self.0.kind, child)
+            && (self.0.kind != DeviceKind::Audio
+                || child.is_hosted_effect()
+                || child.payload.bytes() == Some(&[]))
     }
 
     pub fn has_external_key(&self) -> bool {
@@ -222,6 +232,7 @@ impl ProjectSession {
         let manifest = self.document().manifest();
         let ids = &self.current.ids;
         let mut rack_keys = Vec::new();
+        let mut internal_cc = Vec::new();
         let (kind, child, track_row, key, cc) = match source {
             DeviceClipboardSource::Track(id) => {
                 let pos = ids
@@ -229,7 +240,14 @@ impl ProjectSession {
                     .ok_or(SessionError::UnknownDevice(id))?;
                 let row = node(manifest, pos);
                 let builtin = clipboard_code(pos.kind, row)?;
-                if builtin == -1 || custom(pos.kind, builtin) {
+                let rack_kind = match (pos.kind, builtin) {
+                    (DeviceKind::Audio, 5) => Some(RackKind::Audio),
+                    (DeviceKind::Midi, 6) => Some(RackKind::Midi),
+                    (DeviceKind::Instrument, 3) => Some(RackKind::Instrument),
+                    (DeviceKind::Instrument, 4) => Some(RackKind::Drum),
+                    _ => None,
+                };
+                if builtin == -1 || custom(pos.kind, builtin) || rack_kind.is_some() {
                     for field in ["state", "preview"] {
                         if row[field].as_str().is_some_and(|path| {
                             !path.is_empty() && !path.starts_with("plugin-states/")
@@ -261,26 +279,36 @@ impl ProjectSession {
                 )?
                 .unwrap_or_default();
                 budget.0 -= preview.len() as u64;
-                if pos.kind == DeviceKind::Instrument && matches!(builtin, 3 | 4) {
-                    let kind = if builtin == 3 {
-                        RackKind::Instrument
-                    } else {
-                        RackKind::Drum
-                    };
+                let mut drops_cc = false;
+                if let Some(kind) = rack_kind {
                     let root = if state.is_empty() {
                         RackState::empty(kind)
                     } else {
                         RackState::decode(kind, &state)?
                     };
-                    if !replaceable_rack(&root) {
-                        return Err(unsupported());
+                    let host = rack_edit::host(pos)?;
+                    let bus = &manifest["tracks"][pos.track];
+                    if kind != RackKind::Midi {
+                        rack_keys = capture_rack_sidechains(self, bus, host, root, budget)?;
                     }
-                    rack_keys = capture_rack_sidechains(
-                        self,
-                        &manifest["tracks"][pos.track],
-                        root,
-                        budget,
-                    )?;
+                    if matches!(kind, RackKind::Instrument | RackKind::Midi) {
+                        for (row, route) in items(&bus["nestedCcRoutes"])
+                            .iter()
+                            .zip(links::nested_cc_routes(bus)?)
+                        {
+                            if route.host != host {
+                                continue;
+                            }
+                            if host == -1 && instrument_rack_host(i64::from(route.dest_device)) {
+                                serde_json::to_writer(&mut *budget, row).map_err(|_| {
+                                    SessionError::InvalidEdit("device clipboard is too large")
+                                })?;
+                                internal_cc.push(row.clone());
+                            } else {
+                                drops_cc = true;
+                            }
+                        }
+                    }
                 }
                 let child = Child {
                     kind: builtin,
@@ -313,11 +341,12 @@ impl ProjectSession {
                 } else {
                     None
                 };
-                let cc = pos.kind == DeviceKind::Midi
-                    && row["ccDestDevice"]
-                        .as_i64()
-                        .is_some_and(|target| target != -2)
-                    && row["ccDestParam"].as_u64().is_some();
+                let cc = drops_cc
+                    || pos.kind == DeviceKind::Midi
+                        && row["ccDestDevice"]
+                            .as_i64()
+                            .is_some_and(|target| target != -2)
+                        && row["ccDestParam"].as_u64().is_some();
                 let track_row = if row.is_null() {
                     json!({})
                 } else {
@@ -349,7 +378,7 @@ impl ProjectSession {
                     DeviceKind::Midi => row.midi.get(slot),
                     DeviceKind::Instrument => None,
                 }
-                .filter(|child| child.plugin_id.is_empty() && supported(kind, child.kind))
+                .filter(|child| DeviceSnapshot::supports_rack_child(kind, child))
                 .ok_or_else(unsupported)?
                 .clone();
                 let bus = &manifest["tracks"][pos.track];
@@ -397,6 +426,7 @@ impl ProjectSession {
             track_row,
             key,
             rack_keys,
+            internal_cc,
             cc,
         })))
     }
@@ -409,6 +439,7 @@ fn instrument_rack_host(host: i64) -> bool {
 fn capture_rack_sidechains(
     session: &ProjectSession,
     bus: &Value,
+    host: i32,
     mut root: RackState,
     budget: &mut ClipboardBudget,
 ) -> Result<Vec<RackSidechain>, SessionError> {
@@ -417,9 +448,9 @@ fn capture_rack_sidechains(
     items(&bus["nestedSidechains"])
         .iter()
         .zip(links::nested_sidechains(bus)?)
-        .filter(|(_, route)| instrument_rack_host(i64::from(route.host)))
+        .filter(|(_, route)| route.host == host || host == -1 && route.host <= DRUM_BASE)
         .map(|(row, route)| {
-            let rack = if route.host == -1 {
+            let rack = if route.host == host {
                 &mut root
             } else {
                 let outer = (i64::from(DRUM_BASE) - i64::from(route.host)) as usize;
@@ -477,7 +508,13 @@ fn clipboard_code(kind: DeviceKind, row: &Value) -> Result<i32, SessionError> {
         return Ok(-1);
     }
     let builtin = code(row, kind)?;
-    if custom(kind, builtin) || supported(kind, builtin) {
+    let supported = match kind {
+        DeviceKind::Audio | DeviceKind::Midi => kind.supports_builtin_effect(builtin),
+        DeviceKind::Instrument => {
+            u32::try_from(builtin).is_ok_and(DeviceKind::supports_builtin_instrument)
+        }
+    };
+    if custom(kind, builtin) || supported {
         Ok(builtin)
     } else {
         Err(unsupported())
@@ -489,16 +526,6 @@ fn custom(kind: DeviceKind, builtin: i32) -> bool {
         (kind, builtin),
         (DeviceKind::Audio, 28) | (DeviceKind::Midi, 7) | (DeviceKind::Instrument, 20)
     )
-}
-
-fn supported(kind: DeviceKind, builtin: i32) -> bool {
-    match kind {
-        DeviceKind::Audio => !matches!(builtin, 5 | 28) && kind.supports_builtin_effect(builtin),
-        DeviceKind::Midi => builtin != 6 && kind.supports_builtin_effect(builtin),
-        DeviceKind::Instrument => {
-            u32::try_from(builtin).is_ok_and(DeviceKind::supports_builtin_instrument)
-        }
-    }
 }
 
 fn unsupported() -> SessionError {
@@ -548,7 +575,10 @@ pub(super) fn paste(
                 midi,
                 &map,
             )?;
-            rack_edit::stage(edit, pos, &root)
+            if !midi && let Some(identities) = edit.ids.1.get_mut(&rack) {
+                identities.insert_effect(outer_chain, chain, index);
+            }
+            rack_edit::stage_with_hosted(edit, pos, rack, &root, None)
         }
     }
 }
@@ -580,6 +610,9 @@ fn paste_track(
     );
     let fields = crate::edit::object(&mut row, "device")?;
     fields.insert(key.into(), json!(child.kind));
+    if !child.plugin_id.is_empty() {
+        fields.insert("pluginId".into(), json!(child.plugin_id));
+    }
     for field in [
         "state",
         "preview",
@@ -625,22 +658,47 @@ fn paste_track(
             row[field] = json!(edit.stage_tracked_state(bytes)?);
         }
     }
-    let source = row["sidechainSource"]
+    let mut source = row["sidechainSource"]
         .as_u64()
         .map(|source| source as usize);
     if clip.kind == DeviceKind::Instrument {
-        return replace_instrument(edit, track, row, source, &clip.rack_keys);
+        replace_instrument(edit, track, row)?;
+        if !clip.internal_cc.is_empty() {
+            list(&mut edit.manifest["tracks"][track], "nestedCcRoutes")?
+                .extend(clip.internal_cc.iter().cloned());
+        }
+    } else {
+        if index < count {
+            let map: Vec<_> = (0..count)
+                .map(|old| Some(old + usize::from(old >= index)))
+                .collect();
+            remap(edit, track, clip.kind, &map)?;
+        }
+        list(&mut edit.manifest["tracks"][track], field(clip.kind))?.insert(index, row);
+        edit.ids.0[track]
+            .device_chain_mut(clip.kind)
+            .insert(index, DeviceId::new());
     }
-    if index < count {
-        let map: Vec<_> = (0..count)
-            .map(|old| Some(old + usize::from(old >= index)))
-            .collect();
-        remap(edit, track, clip.kind, &map)?;
+    for key in &clip.rack_keys {
+        let mut row = key.row.clone();
+        if clip.kind == DeviceKind::Audio {
+            row["host"] = json!(index);
+        }
+        if let Some(id) = key.source {
+            let resolved = edit.track_index(id)?;
+            if resolved == track {
+                return Err(SessionError::InvalidEdit(
+                    "rack sidechain needs a different track",
+                ));
+            }
+            if let Some(part) = &key.part {
+                row["part"] = json!(part.resolve(edit, Some(resolved))?);
+            }
+            row["source"] = json!(resolved);
+            source = Some(resolved);
+        }
+        list(&mut edit.manifest["tracks"][track], "nestedSidechains")?.push(row);
     }
-    list(&mut edit.manifest["tracks"][track], field(clip.kind))?.insert(index, row);
-    edit.ids.0[track]
-        .device_chain_mut(clip.kind)
-        .insert(index, DeviceId::new());
     if source.is_some() {
         validate_sidechain_capacity(edit, source)?;
         edit.validate_audio_routes = true;
@@ -652,30 +710,8 @@ fn replace_instrument(
     edit: &mut Candidate<'_>,
     track: usize,
     row: Value,
-    mut source: Option<usize>,
-    rack_keys: &[RackSidechain],
 ) -> Result<(), SessionError> {
     validate_builtin_instrument_replacement(edit, track)?;
-    let keys = rack_keys
-        .iter()
-        .map(|key| {
-            let mut row = key.row.clone();
-            if let Some(id) = key.source {
-                let resolved = edit.track_index(id)?;
-                if resolved == track {
-                    return Err(SessionError::InvalidEdit(
-                        "rack sidechain needs a different track",
-                    ));
-                }
-                if let Some(part) = &key.part {
-                    row["part"] = json!(part.resolve(edit, Some(resolved))?);
-                }
-                row["source"] = json!(resolved);
-                source = source.or(Some(resolved));
-            }
-            Ok(row)
-        })
-        .collect::<Result<Vec<_>, SessionError>>()?;
     if items(&edit.manifest["tracks"][track]["automation"])
         .iter()
         .any(|lane| {
@@ -696,12 +732,10 @@ fn replace_instrument(
     )?;
     install_instrument(&mut edit.manifest, track, row)?;
     let bus = &mut edit.manifest["tracks"][track];
-    if !keys.is_empty() || !bus["nestedSidechains"].is_null() {
+    if !bus["nestedSidechains"].is_null() {
         let routes = list(bus, "nestedSidechains")?;
         routes.retain(|row| !row["host"].as_i64().is_some_and(instrument_rack_host));
-        routes.extend(keys);
     }
-    validate_sidechain_capacity(edit, source)?;
     edit.ids.0[track].instrument = Some(DeviceId::new());
     edit.validate_audio_routes = true;
     Ok(())
