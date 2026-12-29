@@ -391,6 +391,7 @@ pub struct CustomTelemetry {
     touches: [AtomicU32; ndms_custom::MAX_PARAMETERS],
     automated: [AtomicU32; ndms_custom::MAX_PARAMETERS],
     taps: [Tap; TAPS],
+    silent_samples: u8,
 }
 
 impl Default for CustomTelemetry {
@@ -407,6 +408,7 @@ impl Default for CustomTelemetry {
             touches: std::array::from_fn(|_| AtomicU32::new(0)),
             automated: std::array::from_fn(|_| AtomicU32::new(f32::NAN.to_bits())),
             taps: std::array::from_fn(|_| Tap::default()),
+            silent_samples: 0,
         }
     }
 }
@@ -445,6 +447,19 @@ impl Tap {
 }
 
 impl CustomTelemetry {
+    /// `slots` has one bit for each sample slot whose WAV could not be loaded.
+    pub fn with_silent_samples(slots: u8) -> Self {
+        Self {
+            silent_samples: slots,
+            ..Self::default()
+        }
+    }
+
+    pub fn silent_samples(&self) -> impl Iterator<Item = usize> {
+        let slots = self.silent_samples;
+        (0..8).filter(move |slot| slots & (1 << slot) != 0)
+    }
+
     /// Replace the live touches on this grant. Offline graphs have private telemetry.
     pub fn preview_parameters(&self, values: impl Iterator<Item = (u8, f32)>) {
         let mut touched = 0;

@@ -1787,6 +1787,19 @@ impl Playback {
             && self.custom_permissions.defer_live_audio(device)
     }
 
+    pub(crate) fn forget_expected_custom_starters(&mut self) {
+        self.custom_permissions.forget_expected_starters();
+    }
+
+    /// See [`custom_devices::Approvals::expect_starters`].
+    pub(crate) fn expect_custom_starters(
+        &mut self,
+        session: &ProjectSession,
+        tracks: Vec<TrackId>,
+    ) {
+        self.custom_permissions.expect_starters(session, tracks);
+    }
+
     /// See [`custom_devices::Approvals::cover_own_edit`].
     pub(crate) fn cover_own_custom_edit(
         &mut self,
@@ -3603,7 +3616,6 @@ impl Playback {
         recording: RecordingActivity,
         mut on_launch: impl FnMut(StudioPlayback),
     ) {
-        self.custom_permissions.release_unused_samples();
         let hold_hosted_attach =
             recording.transport || recording.strata || self.arrangement_bus_recording;
         if self.external_midi.graph_dirty

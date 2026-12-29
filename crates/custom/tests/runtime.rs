@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ndms_custom::{
-    Approval, Error, Frame, Kind, MAX_SAMPLE_PCM_BYTES, MAX_SAMPLE_SECONDS, ProcessContext,
-    Program, ProgramDigest, SavedState, compiler::compile,
+    Approval, Error, Frame, Kind, MAX_SAMPLE_SECONDS, ProcessContext, Program, ProgramDigest,
+    SavedState, compiler::compile,
 };
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -853,8 +853,9 @@ fn verified_pcm_validates_before_replacing_stereo_data() {
     assert_eq!(Arc::strong_count(&stereo), 2);
 }
 
+/// Nota limits the length of each slot and never their sum (CustomInstrument.cpp:100-105).
 #[test]
-fn verified_pcm_duration_and_budget_apply_across_slots() {
+fn verified_pcm_duration_applies_to_each_slot_alone() {
     let program = load(&voice_program());
     let mut instrument = program.prepare(RATE, BLOCK).unwrap();
     let fingerprint = [1; 32];
@@ -871,39 +872,28 @@ fn verified_pcm_duration_and_budget_apply_across_slots() {
         instrument.set_verified_sample_arc(0, 8_000, 1, Arc::clone(&pcm), fingerprint),
         Err(Error::Limit("sample duration"))
     );
-    for slot in 0..6 {
+    // Together the slots hold more than 128 MiB.
+    assert!(8 * size_of_val(&*pcm) > 128 << 20);
+    for slot in 0..8 {
         instrument
             .set_verified_sample_arc(slot, 8_001, 1, Arc::clone(&pcm), fingerprint)
             .unwrap();
     }
-    assert_eq!(
-        instrument.set_verified_sample_arc(6, 8_001, 1, Arc::clone(&pcm), fingerprint),
-        Err(Error::Limit("sample byte limit"))
-    );
+    assert_eq!(Arc::strong_count(&pcm), 9);
+    // A borrowed sample is copied while other slots stay full. It has a smaller limit.
     instrument
-        .set_verified_sample_arc(5, 8_001, 1, Arc::clone(&pcm), fingerprint)
+        .set_verified_sample(6, RATE, 1, &[0.0], fingerprint)
         .unwrap();
-    assert_eq!(
-        instrument.set_verified_sample(6, RATE, 1, &[0.0], fingerprint),
-        Err(Error::Limit("sample byte limit"))
-    );
     assert_eq!(
         instrument.set_verified_sample(6, 8_001, 1, &pcm, fingerprint),
         Err(Error::Limit("sample duration"))
     );
-    let remaining = MAX_SAMPLE_PCM_BYTES / size_of::<f32>() - 6 * pcm.len();
-    let shorter = Arc::<[f32]>::from(vec![0.0; remaining / 2]);
-    for slot in 6..8 {
-        instrument
-            .set_verified_sample_arc(slot, 8_001, 1, Arc::clone(&shorter), fingerprint)
-            .unwrap();
-    }
+    let large = vec![0.0; (16 << 20) / size_of::<f32>() + 1];
     assert_eq!(
-        instrument.set_verified_sample_arc(7, 8_001, 1, Arc::clone(&pcm), fingerprint),
+        instrument.set_verified_sample(6, 384_000, 1, &large, fingerprint),
         Err(Error::Limit("sample byte limit"))
     );
-    assert_eq!(Arc::strong_count(&shorter), 3);
-    assert_eq!(Arc::strong_count(&pcm), 7);
+    assert_eq!(Arc::strong_count(&pcm), 8);
 }
 
 #[test]

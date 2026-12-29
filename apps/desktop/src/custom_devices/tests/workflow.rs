@@ -8,6 +8,7 @@ mod export;
 mod library;
 mod patch;
 mod samples;
+mod starter;
 
 use super::{DeviceKind, Notice, ProgramDigest, ProjectSession, RATE, device, mono_wav, project};
 

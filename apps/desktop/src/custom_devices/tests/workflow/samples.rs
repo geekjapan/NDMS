@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::{DeviceKind, Editor, ProgramDigest, device, mono_wav, project};
+use crate::custom_devices::Review;
 
 fn sparse_wav(path: &Path, rate: u32, frames: u32) {
     let mut wav = mono_wav();
@@ -175,6 +176,83 @@ fn f2392_missing_wav_keeps_the_other_slot_audible_and_can_be_repaired() {
     assert_eq!(read(&reopened).state.to_bytes(), saved);
     approve(&mut reopened);
     assert_eq!(reopened.render(), expected);
+}
+
+/// Nota leaves a slot silent when its WAV cannot be read (CustomDeviceService.cs:385-405).
+#[test]
+fn f2392_a_damaged_wav_silences_only_its_own_slot() {
+    use ndms_session::Command;
+    use std::fs;
+
+    let kind = DeviceKind::Instrument;
+    let wav = level_wav(0.25);
+    let mut other = wav.clone();
+    other[44..48].copy_from_slice(&0.75_f32.to_le_bytes());
+    for damaged in [&b"invalid"[..], &wav[..48], &other] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (mut session, _) = project(&root.join("input.nota"));
+        let device = device(&session, kind).id;
+        let source = "const a=sample(); const b=sample();
+            export default device({kind:'instrument',voice:{process(){
+                return [a.read(0), b.read(0)];
+            }}});";
+        let commands = [
+            Command::SetCustomDeviceSource {
+                device,
+                source: source.into(),
+            },
+            Command::SetCustomDeviceSample {
+                device,
+                slot: 1,
+                wav: Some(wav.clone()),
+            },
+        ];
+        session.apply(session.stamp(), &commands).unwrap();
+        let path = root.join("pair.nota");
+        crate::files::save_copy(session.document(), &path, false).unwrap();
+        let file = path.join(format!("custom/samples/{}.wav", ProgramDigest::of(&wav)));
+        fs::write(&file, damaged).unwrap();
+
+        let mut editor = Editor::open(&path);
+        let warning = "Sample slot 2 is silent. Its WAV is missing or damaged.";
+        let warned = |editor: &mut Editor| {
+            let shapes = editor.frame(vec![]);
+            super::text_positions(&shapes, warning).next().is_some()
+        };
+        let approve = |editor: &mut Editor| {
+            editor.click("Inspect saved source");
+            assert!(!editor.approved(kind, 0));
+            editor.click("Approve this version");
+            editor.frame(vec![]);
+            assert!(editor.approved(kind, 0));
+        };
+        editor.click("Custom Instrument");
+        approve(&mut editor);
+        let pan = std::f32::consts::FRAC_1_SQRT_2;
+        assert_eq!(editor.render(), [[pan, 0.0]; 128]);
+        assert!(warned(&mut editor));
+
+        // The user's edit of the other slot keeps the approval and the silent slot.
+        let half = root.join("half.wav");
+        fs::write(&half, level_wav(0.5)).unwrap();
+        editor.click("Sample slots");
+        pick(&mut editor, &half);
+        finish(&mut editor);
+        assert!(editor.approved(kind, 0));
+        assert_eq!(editor.render(), [[pan * 0.5, 0.0]; 128]);
+        editor.app.dispatch(crate::Action::Undo, &editor.ctx);
+        assert_eq!(fs::read(&file).unwrap(), damaged);
+
+        // Once the file is repaired, a new approval loads it.
+        fs::write(&file, &wav).unwrap();
+        editor.frame(vec![]);
+        editor.frame(vec![]);
+        editor.click("Sample slots");
+        approve(&mut editor);
+        assert_eq!(editor.render(), [[pan, pan * 0.25]; 128]);
+        assert!(!warned(&mut editor));
+    }
 }
 
 fn level_wav(level: f32) -> Vec<u8> {
@@ -370,7 +448,7 @@ fn f2392_named_sample_row_accepts_file_library_and_factory_drops() {
         let display = editor.frame(vec![]);
         if kind != "factory" {
             assert!(
-                super::text_positions(&display, "Sample PCM · 0.06 / 128 MiB")
+                super::text_positions(&display, "Sample PCM · 0.06 MiB")
                     .next()
                     .is_some()
             );
@@ -386,7 +464,7 @@ fn f2392_named_sample_row_accepts_file_library_and_factory_drops() {
 }
 
 #[test]
-fn f2392_pcm_limit_rejects_one_extra_frame_without_changing_the_approved_sample() {
+fn f2392_a_rejected_file_does_not_change_the_approved_sample() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let path = root.join("source.nota");
@@ -400,12 +478,8 @@ fn f2392_pcm_limit_rejects_one_extra_frame_without_changing_the_approved_sample(
     let stamp = editor.session().stamp();
     let original = editor.session().document().manifest().clone();
     let sound = editor.render();
-    let wav = root.join("too-long.wav");
-    sparse_wav(
-        &wav,
-        96_000,
-        (ndms_custom::MAX_SAMPLE_PCM_BYTES / 4 + 1) as u32,
-    );
+    let wav = root.join("too-slow.wav");
+    sparse_wav(&wav, 7_999, 16);
     pick(&mut editor, &wav);
     finish(&mut editor);
     assert_eq!(editor.session().stamp(), stamp);
@@ -414,10 +488,80 @@ fn f2392_pcm_limit_rejects_one_extra_frame_without_changing_the_approved_sample(
     assert!(editor.approved(DeviceKind::Instrument, 0));
     assert_eq!(editor.render(), sound);
     let error = &editor.app.notice.as_ref().unwrap().message;
-    assert!(
-        error.contains("128 MiB") && error.contains("sample rate"),
-        "{error}"
-    );
+    assert!(error.contains("sample rate"), "{error}");
+}
+
+/// Nota limits the length of each slot and never their sum (CustomInstrument.cpp:100-105).
+#[test]
+fn f2392_the_slots_of_an_instrument_have_no_common_size_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let path = root.join("source.nota");
+    project(&path);
+    let mut editor = Editor::open(&path);
+    let instrument = device(editor.session(), DeviceKind::Instrument);
+    let wav = root.join("long.wav");
+    sparse_wav(&wav, 48_000, 90 * 48_000);
+    let data = std::fs::read(wav).unwrap();
+    let session = &mut editor.app.workspace.as_mut().unwrap().session;
+    for slot in 1..8 {
+        let preview = session
+            .command_snapshot()
+            .preview_custom_sample(instrument.id, slot, &data)
+            .unwrap();
+        session.commit_preview(preview).unwrap();
+    }
+    // The command that scripts use has a limit for its own WAV only.
+    let command = ndms_session::Command::SetCustomDeviceSample {
+        device: instrument.id,
+        slot: 7,
+        wav: Some(mono_wav()),
+    };
+    session.apply_manual(session.stamp(), &[command]).unwrap();
+    session.undo(session.stamp()).unwrap();
+    let preview = session
+        .command_snapshot()
+        .preview_custom_sample(instrument.id, 0, &data)
+        .unwrap();
+    session.commit_preview(preview).unwrap();
+    let review = Review::read(session, instrument).unwrap();
+    assert!(review.sample_pcm_bytes.unwrap() > 128 << 20);
+    editor.click("Custom Instrument");
+    editor.click("Inspect saved source");
+    editor.click("Approve this version");
+    editor.frame(vec![]);
+    assert!(editor.approved(DeviceKind::Instrument, 0));
+    editor.render();
+}
+
+#[test]
+#[ignore = "loads ten minutes of audio at 96 kHz and twice at 48 kHz"]
+fn f2392_ten_minutes_fit_in_every_slot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let path = root.join("source.nota");
+    project(&path);
+    let mut editor = Editor::open(&path);
+    let instrument = device(editor.session(), DeviceKind::Instrument);
+    for (slot, rate) in [(0, 96_000), (1, 48_000), (2, 48_000)] {
+        let wav = root.join(format!("{slot}.wav"));
+        // Nota keeps the first ten minutes of a longer file.
+        sparse_wav(&wav, rate, 610 * rate);
+        let data = crate::custom_devices::import::sample(&wav).unwrap();
+        assert_eq!(data.len(), 600 * rate as usize * 4 + 44);
+        let session = &mut editor.app.workspace.as_mut().unwrap().session;
+        let preview = session
+            .command_snapshot()
+            .preview_custom_sample(instrument.id, slot, &data)
+            .unwrap();
+        session.commit_preview(preview).unwrap();
+    }
+    editor.click("Custom Instrument");
+    editor.click("Inspect saved source");
+    editor.click("Approve this version");
+    editor.frame(vec![]);
+    assert!(editor.approved(DeviceKind::Instrument, 0));
+    editor.render();
 }
 
 #[test]
@@ -444,7 +588,7 @@ fn f2392_pcm_display_counts_undeclared_and_repeated_slots_and_reports_missing_au
     editor.click("Sample slots");
     let display = editor.frame(vec![]);
     assert!(
-        super::text_positions(&display, "Sample PCM · 0.12 / 128 MiB")
+        super::text_positions(&display, "Sample PCM · 0.12 MiB")
             .next()
             .is_some()
     );

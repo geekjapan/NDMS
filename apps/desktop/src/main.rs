@@ -1949,6 +1949,22 @@ impl Desktop {
         ctx.request_repaint();
     }
 
+    /// Give the Custom instruments that the user adds the bundled program, and approve them
+    /// with the edit that follows.
+    fn fill_custom_starters<'a>(
+        &mut self,
+        commands: &'a [Command],
+    ) -> std::borrow::Cow<'a, [Command]> {
+        let (commands, tracks) = custom_devices::starter::fill(commands);
+        if !tracks.is_empty()
+            && let Some(workspace) = &self.workspace
+        {
+            self.playback
+                .expect_custom_starters(&workspace.session, tracks);
+        }
+        commands
+    }
+
     fn edit_device_commands(
         &mut self,
         ctx: &Context,
@@ -1956,6 +1972,7 @@ impl Desktop {
         commands: &[Command],
         manual: bool,
     ) -> bool {
+        let commands = &*self.fill_custom_starters(commands);
         let insertion = commands.iter().find_map(hosted_insertion);
         let destination = match commands {
             [
@@ -2003,6 +2020,7 @@ impl Desktop {
             }
             result
         });
+        self.playback.forget_expected_custom_starters();
         if accepted
             && manual
             && let Some(workspace) = &self.workspace

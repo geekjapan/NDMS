@@ -217,12 +217,13 @@ impl Approvals {
         }
         let instance = self.next_instance_for(target)?;
         let key = reviewed.successor.key()?;
-        let mut consent = self.build_consent(
+        let mut consent = Consent::build(
             reviewed.preview.document(),
             reviewed.stamp(),
             instance,
             reviewed.successor,
             key,
+            &[],
         )?;
         // Preparation also checks rate-dependent memory and the full voice count
         // against the renderer's block budget. It does not run the user's code.
@@ -273,12 +274,13 @@ impl Approvals {
     ) -> Result<(ApprovedReplacement, Plan), String> {
         let outgoing = self.check_replacement(session, &reviewed)?;
         let latency = outgoing.program.latency_frames();
-        let consent = self.build_consent(
+        let consent = Consent::build(
             reviewed.preview.document(),
             reviewed.stamp(),
             outgoing.instance,
             reviewed.successor.clone(),
             reviewed.successor.key()?,
+            &[],
         )?;
         if consent.program.latency_frames() != latency {
             return Err(

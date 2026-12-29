@@ -8,6 +8,7 @@ use ndms_session::{Command, ProjectSession, TrackKind};
 
 use crate::custom_devices::{
     Review,
+    bundle::PACKAGE_SAMPLE_BYTES,
     export::Destination,
     library::{Card, Library},
 };
@@ -287,7 +288,7 @@ fn f2392_ten_minute_sample_roundtrips_through_saved_device_library() {
 #[test]
 #[ignore = "writes and verifies two 128 MiB PCM payloads at 96 kHz"]
 fn f2392_exact_pcm_limit_is_not_charged_for_the_wav_header() {
-    roundtrip_large_sample(96_000, ndms_custom::MAX_SAMPLE_PCM_BYTES as u32, Card::Save);
+    roundtrip_large_sample(96_000, PACKAGE_SAMPLE_BYTES as u32, Card::Save);
 }
 
 fn roundtrip_large_sample(rate: u32, pcm_bytes: u32, first_save: Card) {
@@ -404,35 +405,21 @@ fn roundtrip_large_sample(rate: u32, pcm_bytes: u32, first_save: Card) {
     receiver.undo(receiver.stamp()).unwrap();
     assert!(receiver.track_id(0).is_none());
 
-    if pcm_bytes as usize == ndms_custom::MAX_SAMPLE_PCM_BYTES {
-        assert!(
-            session
-                .command_snapshot()
-                .preview_custom_sample(instrument.id, 1, &mono_wav())
-                .is_err()
-        );
-    } else {
+    // A short edit coexists with the large WAV. The slots have no common limit.
+    let edit = Command::SetCustomDeviceSample {
+        device: instrument.id,
+        slot: 1,
+        wav: Some(mono_wav()),
+    };
+    session.apply_manual(session.stamp(), &[edit]).unwrap();
+    let changed = Review::read(&session, instrument).unwrap();
+    if pcm_bytes as usize == PACKAGE_SAMPLE_BYTES {
+        // A device file has one.
         let stamp = session.stamp();
-        assert!(
-            session
-                .apply_manual(
-                    stamp,
-                    &[Command::SetCustomDeviceSample {
-                        device: instrument.id,
-                        slot: 1,
-                        wav: Some(mono_wav()),
-                    }]
-                )
-                .is_err()
-        );
-        assert_eq!(stamp, session.stamp());
-        // A short local edit coexists with the large WAV. Use Saved restores both slots at once.
-        let preview = session
-            .command_snapshot()
-            .preview_custom_sample(instrument.id, 1, &mono_wav())
-            .unwrap();
-        session.commit_preview(preview).unwrap();
-        let changed = Review::read(&session, instrument).unwrap();
+        let saved = reopened.apply_card(&session, stamp, instrument, &changed, None, Card::Save);
+        assert!(saved.err().unwrap().contains("128 MiB"));
+    } else {
+        // Use Saved restores both slots at once.
         let stamp = session.stamp();
         let preview = reopened
             .apply_card(

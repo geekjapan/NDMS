@@ -11,14 +11,15 @@ use serde::{Deserialize, Serialize};
 
 use super::{Review, bundle};
 use bundle::{
-    SAMPLE_BYTES, SOURCE_LIMIT, WAV_HEADER, open_regular, read_bounded, valid_package_sample,
+    PACKAGE_SAMPLE_BYTES, SOURCE_LIMIT, WAV_HEADER, open_regular, read_bounded,
+    valid_package_sample,
 };
 
 const FORMAT: &str = "nota.device";
 const FORMAT_VERSION: u32 = 1;
 const SLOTS: usize = 8;
 pub(super) const PACKAGE_LIMIT: usize =
-    SOURCE_LIMIT * 6 + (SAMPLE_BYTES + SLOTS * WAV_HEADER).div_ceil(3) * 4 + 16_384;
+    SOURCE_LIMIT * 6 + (PACKAGE_SAMPLE_BYTES + SLOTS * WAV_HEADER).div_ceil(3) * 4 + 16_384;
 
 pub(crate) struct DraftFile {
     pub(crate) source: String,
@@ -152,7 +153,7 @@ impl Package {
             return Err("The device file contains WAVs with no matching slot.".into());
         }
         let mut loaded = Vec::new();
-        let mut remaining = SAMPLE_BYTES;
+        let mut remaining = PACKAGE_SAMPLE_BYTES;
         for (slot, fingerprint) in samples.iter().enumerate() {
             if fingerprint.is_empty() {
                 continue;
@@ -204,7 +205,7 @@ pub(super) fn from_project(
     if let Some(last) = review.samples.iter().rposition(|digest| *digest != [0; 32]) {
         let mut slots = Vec::with_capacity(last + 1);
         let mut data = BTreeMap::new();
-        let mut remaining = SAMPLE_BYTES;
+        let mut remaining = PACKAGE_SAMPLE_BYTES;
         for fingerprint in &review.samples[..=last] {
             if *fingerprint == [0; 32] {
                 slots.push(String::new());

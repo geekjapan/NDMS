@@ -7,7 +7,7 @@ use crate::intrinsics::{self, SampleView};
 use crate::midi::{Midi, PassedNotes, Timing};
 use crate::verify::{self, MAX_BLOCK_COST, MAX_COST_PER_ENTRY};
 use crate::vm::{self, Machine, Signal, VoiceMemory};
-use crate::{Error, Frame, MAX_SAMPLE_PCM_BYTES, MAX_SAMPLE_SECONDS, Program, SavedState};
+use crate::{Error, Frame, MAX_SAMPLE_SECONDS, Program, SavedState};
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 use std::sync::Arc;
 
@@ -15,6 +15,7 @@ pub(crate) const MAX_EVENTS_PER_BLOCK: usize = 2048;
 /// Notes that one block of a MIDI effect may send (CustomMidiEffect.h:107).
 pub const MAX_MIDI_NOTES_PER_BLOCK: usize = 1024;
 const MAX_BORROWED_SAMPLE_BYTES: usize = 16 << 20;
+const MAX_BORROWED_SAMPLE_SECONDS: usize = 30;
 const MAX_BPM: f64 = 1000.0;
 const CALL_BUDGET: usize = 2 * MAX_COST_PER_ENTRY;
 
@@ -582,23 +583,16 @@ impl Instance {
             self.wanted_samples[slot] = fingerprint;
             return Ok(());
         }
-        let (max_seconds, max_bytes) = if shared {
-            (MAX_SAMPLE_SECONDS, MAX_SAMPLE_PCM_BYTES)
+        let max_seconds = if shared {
+            MAX_SAMPLE_SECONDS
         } else {
-            (30, MAX_BORROWED_SAMPLE_BYTES)
+            MAX_BORROWED_SAMPLE_SECONDS
         };
         let frames = pcm.len() / channels;
         if frames > rate as usize * max_seconds {
             return Err(Error::Limit("sample duration"));
         }
-        let used: usize = self
-            .samples
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| *index != slot)
-            .filter_map(|(_, sample)| sample.as_ref().map(|sample| sample.data.len()))
-            .sum();
-        if pcm.len() > (max_bytes / size_of::<f32>()).saturating_sub(used) {
+        if !shared && size_of_val(pcm) > MAX_BORROWED_SAMPLE_BYTES {
             return Err(Error::Limit("sample byte limit"));
         }
         if pcm.iter().any(|sample| !sample.is_finite()) {
