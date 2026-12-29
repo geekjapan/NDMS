@@ -210,7 +210,7 @@ impl Typing {
         let result = control.enqueue_live_midi(graph, &batch);
         if matches!(kind, MidiEventKind::NoteOff { .. }) && result == Err(LiveMidiSubmitError::Full)
         {
-            control.seek(control.snapshot().position);
+            control.release_voices();
         }
         result
     }
