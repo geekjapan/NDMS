@@ -594,6 +594,10 @@ pub enum Command {
         track: TrackId,
         name: String,
     },
+    #[serde(skip)]
+    ResetTrackName {
+        track: TrackId,
+    },
     CreateTrack {
         kind: TrackKind,
         name: String,
