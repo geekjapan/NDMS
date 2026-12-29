@@ -79,6 +79,46 @@ fn compare_paths(doc: &ProjectDocument, frames: usize) -> Vec<Frame> {
 }
 
 #[test]
+fn stopped_chamber_finishes_at_the_parked_position_on_audio_tracks_and_master() {
+    let strip = json!({
+        "devices":[{"builtinKind":20},{"builtinKind":22}],
+        "automation":[{"target":2,"deviceIndex":0,"paramIndex":6,"points":[
+            {"beat":0,"value":0.375},{"beat":0.01,"value":0.375},{"beat":0.01,"value":0}
+        ]}]
+    });
+    for manifest in [
+        json!({"formatVersion":39,"tracks":[strip]}),
+        json!({"formatVersion":39,"tracks":[],"master":strip}),
+    ] {
+        let doc = ProjectDocument::new().with_manifest(manifest).unwrap();
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        let observer = renderer.observe_effects().remove(0).observer.unwrap();
+        let mut block = [[0.0; 2]; 128];
+        renderer.process(&mut block);
+        renderer.stop_with_session_changes(128, |_| {});
+        let mut scope = [0.0; 22];
+        for _ in 0..2000 {
+            if !renderer.has_live_preview() {
+                break;
+            }
+            HEAP_OPS.set(Some(0));
+            renderer.process_live_preview(&mut block, None);
+            assert_eq!(HEAP_OPS.replace(None), Some(0));
+            assert_eq!(block, [[0.0; 2]; 128]);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(observer.read_scope(&mut scope), 22);
+        assert_eq!(scope[8], 0.0, "IR still building");
+        assert_eq!(scope[12], 0.8, "IR followed a point past the stop");
+        assert_eq!(renderer.position(), 128);
+        assert!(
+            !renderer.has_live_preview(),
+            "the analyzer kept the graph running"
+        );
+    }
+}
+
+#[test]
 fn silent_volt_with_inserts_advances_and_renders_a_scheduled_note() {
     let note_frame = 2_400;
     let document = ProjectDocument::new()
