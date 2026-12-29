@@ -365,13 +365,73 @@ impl Default for State {
     }
 }
 
+fn voices(ui: &mut Ui, scope: &[f32]) {
+    if scope.len() >= 20 {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(32));
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        ui.strong("Voices");
+        if let [mode, active, ..] = scope {
+            let count = *active as usize;
+            ui.label(theme::secondary(match *mode as usize {
+                0 => "Mono".to_owned(),
+                1 => format!("Duo {count}/2"),
+                2 => format!("Para {count}/4"),
+                _ => format!("Poly {count}/16"),
+            }));
+        }
+        ui.allocate_ui_with_layout(
+            egui::vec2(145.0, 18.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                for i in 0..4 {
+                    let note = scope
+                        .get(12 + i)
+                        .copied()
+                        .filter(|v| (0.0..=127.0).contains(v));
+                    let lit = note.is_some() && scope.get(16 + i).is_some_and(|v| *v > 0.01);
+                    let label =
+                        note.map_or_else(|| "—".to_owned(), |n| crate::editor::note_name(n as u8));
+                    let (ink, fill, stroke) = if lit {
+                        (theme::AMBER, theme::AMBER_WELL, theme::AMBER)
+                    } else {
+                        (
+                            if note.is_some() {
+                                theme::MUTED
+                            } else {
+                                theme::SUBTLE
+                            },
+                            theme::WELL,
+                            theme::LINE,
+                        )
+                    };
+                    ui.add_sized(
+                        [34.0, 18.0],
+                        Button::new(RichText::new(label).small().color(theme::color(ink)))
+                            .fill(theme::color(fill))
+                            .stroke(Stroke::new(1.0, theme::color(stroke)))
+                            .sense(Sense::hover()),
+                    )
+                    .on_hover_text(if scope.first() == Some(&3.0) {
+                        format!("Most recent sounding voices · {}", i + 1)
+                    } else {
+                        format!("Oscillator {}", i + 1)
+                    });
+                }
+            },
+        );
+    });
+}
+
 pub(super) fn show(
     ui: &mut Ui,
     card: Card<'_>,
     chain: Chain<'_>,
     params: &[Parameter],
     commands: &mut Vec<Command>,
-    _live: Option<(&[f32], f64, &[f32])>,
+    live: Option<(&[f32], f64, &[f32])>,
 ) {
     let Some(patch) = Patch::read(params) else {
         return;
@@ -396,6 +456,8 @@ pub(super) fn show(
         if escape && state.view == View::Overlay {
             state.view = View::Summary;
         }
+        let scope = live.map_or(&[][..], |(values, _, _)| values);
+        voices(ui, scope);
         let previous = state.view;
         ui.horizontal_wrapped(|ui| {
             ui.strong("Patch bay");

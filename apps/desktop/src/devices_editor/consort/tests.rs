@@ -367,3 +367,46 @@ fn consort_keyboard_and_accesskit_can_wire_jacks_and_keep_automation_addressable
         .unwrap();
     assert_eq!(AutomationLaneKey::from_lane(&lanes[0]), Some(expected));
 }
+
+#[test]
+fn voice_cells_follow_rendered_oscillators_and_clear_with_stale_meters() {
+    use ndms_engine::{LiveMidiEvent, Renderer};
+    use ndms_midi::{MidiEvent, MidiEventKind};
+    let mut h = Harness::new(248.0);
+    h.seed(&[("unison", 0.0)]);
+    let mut renderer = Renderer::prepare(h.session.document(), 48_000).unwrap();
+    let stamp = h.session.stamp();
+    let graph = ndms_realtime::GraphStamp {
+        generation: stamp.generation,
+        revision: stamp.revision,
+    };
+    h.editor.device_meters = crate::playback::DeviceMeters::observe(&mut renderer, graph).unwrap();
+    let (idle, _) = h.frame(vec![]);
+    position(&idle, "Para 0/4");
+    let events = [60, 65].map(|pitch| {
+        LiveMidiEvent::new(MidiEvent {
+            frame_offset: 0,
+            track: 0,
+            role: 0,
+            channel: 0,
+            kind: MidiEventKind::NoteOn {
+                note_id: u64::from(pitch),
+                pitch,
+                velocity: 0.8,
+            },
+        })
+    });
+    renderer.queue_live_midi(&events).unwrap();
+    renderer.process_live_preview(&mut [[0.0; 2]; 1024], None);
+    let (active, commands) = h.frame(vec![]);
+    assert!(commands.is_empty());
+    position(&active, "Para 2/4");
+    for note in ["C4", "F4"] {
+        let pos = position(&active, note);
+        assert!(active.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Rect(r) if r.rect.contains(pos) && r.fill == theme::color(theme::AMBER_WELL))));
+    }
+    h.seed(&[("voicemode", 0.5)]);
+    let (stale, _) = h.frame(vec![]);
+    assert!(editor::find_text_position(&stale.shapes, "C4").is_none());
+}
