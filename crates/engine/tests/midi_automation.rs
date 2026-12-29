@@ -542,3 +542,58 @@ fn a_gate_after_automated_length_uses_the_generated_note_pair() {
     match_pcm(&expected, &render(&doc.with_manifest(manual).unwrap(), 128));
     match_pcm(&render(&automated, 31), &expected);
 }
+
+#[test]
+fn instrument_rack_gate_shortens_clip_notes_and_extends_upstream_releases() {
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.chains.push(Chain {
+        instrument: Child {
+            kind: 0,
+            ..Child::default()
+        },
+        midi: vec![Child {
+            kind: 3,
+            params: vec![1., 1., 2.],
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    let (doc, state) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut lane = constant_lane(4, 50.);
+    lane["deviceIndex"] = json!(-1);
+    lane["chain"] = json!(0);
+    lane["slot"] = json!(-1000);
+    let mut manifest = fixture(&doc, json!([]), json!([lane]), 64)
+        .manifest()
+        .clone();
+    manifest["tracks"][0]["instrument"] = json!({"kind":3,"state":state});
+    let gate = doc.with_manifest(manifest.clone()).unwrap();
+    let direct = fixture(
+        &doc,
+        json!([{"kind":3,"params":[1,1,2,250,50]}]),
+        json!([]),
+        64,
+    );
+    match_pcm(&render(&gate, 73), &render(&direct, 128));
+
+    // A two-second generated note has no clip duration to reuse in the gate.
+    manifest["tracks"][0]["midiEffects"] = json!([{"kind":3,"params":[1,1,1,2000]}]);
+    manifest["tracks"][0]["automation"][0]["points"][0]["value"] = json!(200.);
+    let long = doc.with_manifest(manifest).unwrap();
+    let mut renderer = Renderer::prepare(&long, 48_000).unwrap();
+    let frames = renderer.duration_frames() as usize;
+    let audio = renderer.render(frames.max(210_000) + 1024, 97).unwrap();
+    assert!(
+        audio.frames[191_000..192_000]
+            .iter()
+            .any(|frame| frame[0].abs() > 0.01)
+    );
+    assert!(frames >= 192_480, "predicted release at {frames}");
+    assert!(
+        audio.frames[frames..]
+            .iter()
+            .all(|frame| frame[0].abs() < 1e-5)
+    );
+}
