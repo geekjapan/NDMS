@@ -905,6 +905,17 @@ fn panels_fit_from_the_inspector_to_a_wide_window() {
                 let graph = plot(&output);
                 assert!(graph.width() >= 100., "{kind} {label} {width}: {graph:?}");
                 assert!(graph.right() <= width, "{kind} {label} {width}: {graph:?}");
+                // One place to type each value.
+                let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+                let mut fields: Vec<_> = nodes
+                    .iter()
+                    .filter(|(_, node)| node.supports_action(Action::SetValue))
+                    .filter_map(|(_, node)| node.label())
+                    .collect();
+                fields.sort_unstable();
+                let shown = fields.len();
+                fields.dedup();
+                assert_eq!(fields.len(), shown, "{kind} {label} {width}: {fields:?}");
             }
         }
     }

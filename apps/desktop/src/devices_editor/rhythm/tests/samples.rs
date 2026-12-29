@@ -249,7 +249,7 @@ fn alt_click_types_the_nearer_region_line_and_the_hit_decay() {
     let panel = Panel::new(340.);
     let mut app = desktop(&panel);
     let track = session(&app).track_id(0).unwrap();
-    let mut type_at = |app: &mut Desktop, across: f32, text: &str| {
+    let type_at = |app: &mut Desktop, across: f32, text: &str| {
         let at = graph(&panel, app) + egui::vec2(across, 0.);
         let press = |pressed| pointer(at, pressed, Modifiers::ALT);
         let events = vec![Event::PointerMoved(at), press(true), press(false)];
