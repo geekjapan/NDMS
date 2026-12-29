@@ -48,17 +48,50 @@ enum Completed {
 
 impl EffectTarget {
     fn resolve(&self, session: &ProjectSession) -> Option<(usize, u32)> {
+        if self.stamp != session.stamp() {
+            return None;
+        }
+        let index = session.track_index(self.track)?;
+        if let EffectRequest::RackWave {
+            outer_chain,
+            chain,
+            slot,
+            export,
+        } = &self.request
+        {
+            // Slot numbers are local to the exact stamped rack. A child may
+            // export a capture, never dispatch an edit to its parent device.
+            if ![DeviceKind::Audio, DeviceKind::Instrument]
+                .into_iter()
+                .any(|stage| session.device_id(self.track, stage, self.slot) == Some(self.device))
+            {
+                return None;
+            }
+            let root = session.rack_state(self.device).ok()?;
+            let rack = match outer_chain {
+                Some(outer) => root.chains.get(*outer)?.instrument.payload.rack()?,
+                None => &root,
+            };
+            let child = rack.chains.get(*chain)?.effects.get(*slot)?;
+            if !child.plugin_id.is_empty() || child.bypassed {
+                return None;
+            }
+            return match (child.kind, export.as_ref()) {
+                (22, EffectRequest::ExportMono(..)) => Some((index, 22)),
+                (15, EffectRequest::ExportWave(..) | EffectRequest::ExportWavePrepared(..)) => {
+                    Some((index, 15))
+                }
+                _ => None,
+            };
+        }
         let stage = if matches!(self.request, EffectRequest::LoadGrain(_)) {
             DeviceKind::Instrument
         } else {
             DeviceKind::Audio
         };
-        if self.stamp != session.stamp()
-            || session.device_id(self.track, stage, self.slot)? != self.device
-        {
+        if session.device_id(self.track, stage, self.slot)? != self.device {
             return None;
         }
-        let index = session.track_index(self.track)?;
         let track = &session.document().manifest()["tracks"][index];
         let node = devices_editor::stage_values(track, stage).get(self.slot)?;
         if node["pluginId"].as_str().is_some_and(|id| !id.is_empty()) {
@@ -489,7 +522,11 @@ impl Desktop {
         if self.card_job.is_some() || self.strata_capture.is_some() {
             return Err("Another device file is still being processed.".into());
         }
-        match (kind, target.request) {
+        let request = match target.request {
+            EffectRequest::RackWave { export, .. } => *export,
+            other => other,
+        };
+        match (kind, request) {
             (10, EffectRequest::LoadGrain(path)) => {
                 let root = path
                     .file_name()

@@ -29,6 +29,19 @@ fn audio(kind: i32) -> Child {
 // Put a bypassed sibling ahead of the observed insert to exercise slot
 // addressing even when that sibling publishes no telemetry.
 fn show(kind: RackKind, nested: bool, stage: DeviceKind, child: Child, stale: bool) -> FullOutput {
+    let (output, editor, _) = render_child(kind, nested, stage, child, stale, None);
+    assert!(editor.effect_request.is_none());
+    output
+}
+
+fn render_child(
+    kind: RackKind,
+    nested: bool,
+    stage: DeviceKind,
+    child: Child,
+    stale: bool,
+    click: Option<&str>,
+) -> (FullOutput, DeviceEditor, ProjectSession) {
     let mut chain = Chain {
         trigger: 60,
         ..Default::default()
@@ -133,10 +146,11 @@ fn show(kind: RackKind, nested: bool, stage: DeviceKind, child: Child, stale: bo
             mode: PageMode::Gui,
         },
     );
-    let mut draw = || {
+    let mut draw = |events| {
         let mut commands = vec![];
         let output = ctx.run(
             RawInput {
+                events,
                 screen_rect: Some(Rect::from_min_size(
                     egui::Pos2::ZERO,
                     egui::vec2(1280., 1000.),
@@ -157,10 +171,25 @@ fn show(kind: RackKind, nested: bool, stage: DeviceKind, child: Child, stale: bo
         assert!(commands.is_empty());
         output
     };
-    draw();
-    draw();
+    draw(vec![]);
+    draw(vec![]);
     renderer.process(&mut vec![[0.; 2]; 16_384]);
-    draw()
+    let frame = draw(vec![]);
+    if let Some(label) = click {
+        let pos = crate::devices_editor::tests::text_position(&frame.shapes, label);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(vec![
+            egui::Event::PointerMoved(pos),
+            button(true),
+            button(false),
+        ]);
+    }
+    (frame, editor, session)
 }
 
 fn labels(frame: &FullOutput) -> Vec<&str> {
@@ -251,4 +280,55 @@ fn rack_scale_displays_the_note_processed_by_its_own_slot() {
         let text = labels(&frame);
         assert!(text.contains(&"In C4  →  Out C4"), "{kind:?} {text:?}");
     }
+}
+
+#[test]
+fn rack_lens_exports_only_the_clicked_window_and_rejects_moved_slots() {
+    let ctx = test_context();
+    let mut lens = audio(22);
+    lens.params[0] = 0.5;
+    lens.params[15] = 0.;
+    lens.params[25] = 1.;
+    let capture = || {
+        render_child(
+            RackKind::Audio,
+            false,
+            DeviceKind::Audio,
+            lens.clone(),
+            false,
+            Some("Export WAV"),
+        )
+    };
+    let (_, mut editor, session) = capture();
+    let target = editor.effect_request.take().expect("rack capture request");
+    let mut app = crate::Desktop::empty(None, vec![]);
+    app.workspace = Some(crate::Workspace::new(
+        ndms_project::ProjectDocument::new(),
+        &ctx,
+        false,
+    ));
+    app.workspace.as_mut().unwrap().session = session;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lens.wav");
+    crate::files::TEST_DESTINATION.with_borrow_mut(|value| *value = Some(path.clone()));
+    app.card_request(&ctx, target).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while app.card_job.is_some() {
+        assert!(std::time::Instant::now() < deadline);
+        app.tick_card_job(&ctx);
+        std::thread::yield_now();
+    }
+    let (wav, channels) = ndms_import::decode(&path).unwrap();
+    assert_eq!(
+        (wav.sample_rate, channels, wav.frames.len()),
+        (48_000, 1, 16)
+    );
+    assert!(wav.frames.iter().any(|v| v[0] != 0.));
+    assert!(!app.dirty());
+    let (_, mut editor, session) = capture();
+    let mut target = editor.effect_request.take().unwrap();
+    app.workspace.as_mut().unwrap().session = session;
+    target.slot += 1;
+    assert!(app.card_request(&ctx, target).is_err());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }

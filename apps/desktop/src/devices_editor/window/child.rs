@@ -363,36 +363,69 @@ impl Page {
                     }),
                     view,
                 );
-                if let (Some(destination), Some(effect_panel::Request::LoadIr(path))) =
-                    (destination, &request)
-                {
-                    *effect_request = Some(crate::devices_editor::EffectTarget {
-                        stamp: chain.session.stamp(),
-                        track: chain.track,
-                        device: parent.id,
-                        slot: parent.slot,
-                        request: effect_panel::Request::LoadRackIr(destination, path.clone()),
-                    });
-                }
-                if let Some(effect_panel::Request::DeviceAction(action)) = request
-                    && let Some((_, rack, index, slot)) = insert
-                    && let Some(actions) = rack.effect_actions(index, slot)
-                    && let Ok(action_id) = i32::try_from(action.id)
-                {
-                    if !actions.enqueue(action_id, action.index, action.value) {
-                        ui.label(
-                            egui::RichText::new("Device action queue full")
-                                .color(theme::color(theme::WARNING)),
-                        );
-                    } else if (self.builtin, action.id) == (4, 1)
-                        && card.value["params"][0].as_f64().unwrap_or_default() != 0.0
-                    {
-                        edits.push(Command::SetDeviceParameter {
-                            device: id,
-                            index: 0,
-                            value: 0.0,
-                        });
+                use effect_panel::Request;
+                let file_request = |request| crate::devices_editor::EffectTarget {
+                    stamp: chain.session.stamp(),
+                    track: chain.track,
+                    device: parent.id,
+                    slot: parent.slot,
+                    request,
+                };
+                match (request, address, destination) {
+                    (Some(Request::LoadIr(path)), _, Some(destination)) => {
+                        *effect_request =
+                            Some(file_request(Request::LoadRackIr(destination, path)));
                     }
+                    (
+                        Some(
+                            export @ (Request::ExportMono(..)
+                            | Request::ExportWave(..)
+                            | Request::ExportWavePrepared(..)),
+                        ),
+                        ChildAddress::Rack {
+                            outer_chain,
+                            chain,
+                            slot,
+                            ..
+                        },
+                        _,
+                    ) => {
+                        *effect_request = Some(file_request(Request::RackWave {
+                            outer_chain,
+                            chain,
+                            slot,
+                            export: Box::new(export),
+                        }));
+                    }
+                    (Some(Request::DeviceAction(action)), _, _) => {
+                        let Some(actions) = insert
+                            .and_then(|(_, rack, index, slot)| rack.effect_actions(index, slot))
+                        else {
+                            ui.label(
+                                egui::RichText::new("Action unavailable for this rack slot")
+                                    .color(theme::color(theme::WARNING)),
+                            );
+                            return;
+                        };
+                        let Ok(action_id) = i32::try_from(action.id) else {
+                            return;
+                        };
+                        if !actions.enqueue(action_id, action.index, action.value) {
+                            ui.label(
+                                egui::RichText::new("Device action queue full")
+                                    .color(theme::color(theme::WARNING)),
+                            );
+                        } else if (self.builtin, action.id) == (4, 1)
+                            && card.value["params"][0].as_f64().unwrap_or_default() != 0.0
+                        {
+                            edits.push(Command::SetDeviceParameter {
+                                device: id,
+                                index: 0,
+                                value: 0.0,
+                            });
+                        }
+                    }
+                    _ => {}
                 }
             }
             DeviceKind::Midi => {
