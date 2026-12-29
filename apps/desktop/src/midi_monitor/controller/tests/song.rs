@@ -1313,12 +1313,6 @@ fn f0772_phone_learn_requires_local_consent_and_binds_only_the_first_new_touch()
             .iter()
             .any(|cmd| matches!(cmd, Command::SetPan { value: -0.5, .. }))
     );
-    monitor.learn_phone_for_test(&session, "Stop");
-    assert!(
-        monitor
-            .phone_commands(&session, movement(), true, Some(u64::MAX), false)
-            .is_empty()
-    );
     monitor.learn_phone_for_test(&session, "Master");
     monitor.set_phone_connected(false);
     monitor.set_phone_connected(true);
@@ -1327,5 +1321,11 @@ fn f0772_phone_learn_requires_local_consent_and_binds_only_the_first_new_touch()
             .phone_controls(&session, false, true)
             .pending
             .is_none()
+    );
+    monitor.learn_phone_for_test(&session, "Stop");
+    assert!(
+        monitor
+            .phone_commands(&session, movement(), true, Some(u64::MAX), false)
+            .is_empty()
     );
 }
