@@ -25,7 +25,6 @@ enum Recipe {
 
 struct Source {
     id: &'static str,
-    title: &'static str,
     recipe: Recipe,
     roots: (u8, u8, usize),
     layers: &'static [&'static str],
@@ -37,7 +36,6 @@ struct Source {
 const SOURCES: [Source; 6] = [
     Source {
         id: "felt-piano",
-        title: "Felt Piano",
         recipe: Recipe::Piano,
         roots: (24, 96, 4),
         layers: &["p", "f"],
@@ -47,7 +45,6 @@ const SOURCES: [Source; 6] = [
     },
     Source {
         id: "glass-mallets",
-        title: "Glass Mallets",
         recipe: Recipe::Mallets,
         roots: (48, 96, 6),
         layers: &["p", "f"],
@@ -57,7 +54,6 @@ const SOURCES: [Source; 6] = [
     },
     Source {
         id: "nylon",
-        title: "Nylon Guitar",
         recipe: Recipe::Nylon,
         roots: (40, 79, 3),
         layers: &["p", "f"],
@@ -67,7 +63,6 @@ const SOURCES: [Source; 6] = [
     },
     Source {
         id: "brass-pluck",
-        title: "Brass Pluck",
         recipe: Recipe::Brass,
         roots: (36, 84, 6),
         layers: &["p", "f"],
@@ -77,7 +72,6 @@ const SOURCES: [Source; 6] = [
     },
     Source {
         id: "warm-pad",
-        title: "Warm Pad",
         recipe: Recipe::Pad,
         roots: (36, 84, 12),
         layers: &["mf"],
@@ -87,7 +81,6 @@ const SOURCES: [Source; 6] = [
     },
     Source {
         id: "music-box",
-        title: "Music Box",
         recipe: Recipe::MusicBox,
         roots: (60, 96, 4),
         layers: &["mf"],
@@ -284,7 +277,7 @@ impl FactoryMosaicPreset {
         samples.sort_by_key(|sample| (sample.release, sample.layer, sample.root, sample.rr));
         let mut text = format!(
             "mosaic 1\nname {}\nsource factory {}\n",
-            source.title.replace(' ', "%20"),
+            self.name.replace(' ', "%20"),
             source.id
         );
         for token in source.layers {

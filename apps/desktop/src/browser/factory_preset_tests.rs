@@ -700,6 +700,12 @@ fn f1760_all_mosaic_browser_programs_keep_parameters_and_samples_on_disk() {
         assert!(!state.modified);
         let document = loaded.document();
         let device = &document.manifest()["tracks"][0]["instrument"];
+        let program = saved_mosaic_program(document);
+        let name = program
+            .lines()
+            .find_map(|line| line.strip_prefix("name "))
+            .unwrap();
+        assert_eq!(name.replace("%20", " "), row.name());
         let actual = ndms_instruments::read_parameter_values(document, device).unwrap();
         assert_eq!(actual.len(), 34);
         for ((id, value), saved) in expected.parameters().into_iter().zip(actual) {
@@ -722,4 +728,68 @@ fn f1760_all_mosaic_browser_programs_keep_parameters_and_samples_on_disk() {
         checked += 1;
     }
     assert_eq!(checked, 10);
+}
+
+fn saved_mosaic_program(document: &ProjectDocument) -> String {
+    let reference = document.manifest()["tracks"][0]["instrument"]["state"]
+        .as_str()
+        .unwrap();
+    let bytes = std::fs::read(document.resolve_bundle_file(reference).unwrap()).unwrap();
+    ndms_instruments::mosaic_program_text(Some(&bytes))
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn f1760_existing_user_program_name_survives_init_undo_redo_and_save() {
+    let ctx = context();
+    let original = "mosaic 1\nname My%20Custom%20Piano\nsource factory felt-piano\nfile bundleSample:0\ngroup\nzone f=0 root=60\n";
+    let state = ndms_instruments::with_mosaic_program(None, original).unwrap();
+    let (doc, state) = ProjectDocument::new().with_plugin_state(&state).unwrap();
+    let audio = ndms_project::PreparedAudio::stage(
+        std::sync::Arc::new(ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.01, -0.01]; 128],
+        }),
+        2,
+    )
+    .unwrap();
+    let manifest = json!({"formatVersion":39, "tracks":[{
+        "type":1, "name":"My track", "instrument":{
+            "kind":17,"state":state,"mosaicSamples":[{"sample":audio.path()}]
+        }
+    }]});
+    let doc = doc
+        .with_prepared_audio_asset(audio)
+        .unwrap()
+        .with_manifest(manifest)
+        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let old = temp.path().join("Prior.nota");
+    ndms_storage::save_as(&doc, &old).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::open(&old).unwrap());
+    assert_eq!(saved_mosaic_program(session.document()), original);
+    let track = session.track_id(0).unwrap();
+    let init = ndms_session::preset::browser_factory_catalog()
+        .find(|row| row.id == "mosaic/Init")
+        .unwrap();
+    device_drop::Source::Factory(init).queue(
+        &ctx,
+        session.stamp(),
+        device_drop::Target::track(track),
+    );
+    let plan = take_mosaic_request(&ctx).plan(&session).unwrap();
+    session.apply_manual(plan.stamp, &plan.commands).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(saved_mosaic_program(session.document()), original);
+    session.redo(session.stamp()).unwrap();
+    let new = temp.path().join("Saved.nota");
+    ndms_storage::save_as(session.document(), &new).unwrap();
+    let reopened = ProjectDocument::open(&new).unwrap();
+    assert_eq!(saved_mosaic_program(&reopened), original);
+    assert_eq!(reopened.manifest()["tracks"][0]["name"], "My track");
+    assert_eq!(
+        saved_mosaic_program(&ProjectDocument::open(&old).unwrap()),
+        original
+    );
 }
