@@ -354,7 +354,7 @@ fn f2418_a_take_keeps_its_automation_instead_of_undoing_an_older_fader() {
 
 /// The audio callback ends a take that follows playback when the project revision changes.
 #[test]
-fn f2418_a_take_that_follows_playback_refuses_undo_because_a_new_graph_would_end_it() {
+fn f2418_a_take_that_follows_playback_refuses_undo_when_only_a_new_graph_could_apply_it() {
     let mut take = Take::after(|_, track| vec![Command::SetVolume { track, value: 0.5 }]);
     let stamp = take.session().stamp();
     let graph = |revision| GraphStamp {
@@ -442,4 +442,327 @@ fn f2418_solo_during_automation_recording_stays_when_undo_drops_the_pass() {
     );
     assert_eq!(solo(&row(&app)), [false, true]);
     assert!(session(&app).can_redo());
+}
+
+/// A recording of the Master over a steady tone, timed by the silent output like a real device.
+struct LiveTake {
+    app: Desktop,
+    ctx: Context,
+    _folder: tempfile::TempDir,
+}
+
+const TONE: [f32; 2] = [0.25, -0.125];
+
+impl LiveTake {
+    /// Record after `actions` on the first track, which plays the tone under this automation.
+    fn after(
+        playing: bool,
+        count_in_bars: u8,
+        lanes: Value,
+        actions: impl FnOnce(TrackId) -> Vec<Action>,
+    ) -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![TONE; 960_000],
+        }
+        .write_wav(&folder.path().join("tone.wav"))
+        .unwrap();
+        let document = ProjectDocument::new()
+            .with_asset_roots(&[folder.path().to_owned()])
+            .unwrap()
+            .with_manifest(json!({
+                "formatVersion": 39, "transport": {"bpm": 120}, "tracks": [
+                    {"type": 0, "volume": 1.0, "automation": lanes, "audioClips": [
+                        {"sample": "tone.wav", "startBeat": 0, "lengthFrames": 960_000, "gain": 1}
+                    ]},
+                    {"type": 0, "armed": true, "recordInput": -1}
+                ]
+            }))
+            .unwrap();
+        let ctx = Context::default();
+        let mut app = Desktop::empty(None, Vec::new());
+        app.workspace = Some(Workspace::new(document, &ctx, false));
+        app.recording.recovery_root = Some(folder.path().to_owned());
+        app.recording.settings.count_in_bars = count_in_bars;
+        let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+        for action in actions(track) {
+            app.dispatch(action, &ctx);
+        }
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.playback.connect_recording_test_clock(session);
+        if playing {
+            app.playback.play_recording_test_clock();
+        }
+        let mut take = Self {
+            app,
+            ctx,
+            _folder: folder,
+        };
+        take.run("playback", |app| {
+            let ready = app
+                .playback
+                .input_clock()
+                .is_some_and(|(_, frame)| frame > 0);
+            app.playback
+                .studio_ready(&app.workspace.as_ref().unwrap().session)
+                && (ready || !playing)
+        });
+        take.app.recording_action(RecordingAction::Start, &take.ctx);
+        assert!(
+            take.app.recording.capturing(),
+            "{:?}",
+            take.app.recording.message
+        );
+        take
+    }
+
+    /// Run the parts of a window frame that drive audio until `ready`.
+    fn run(&mut self, waiting_for: &str, ready: impl Fn(&mut Desktop) -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            let app = &mut self.app;
+            let activity = crate::playback::RecordingActivity {
+                transport: app.recording.holds_transport(),
+                strata: false,
+            };
+            let workspace = app.workspace.as_mut().unwrap();
+            let tempo = &workspace.song.tempo;
+            let session = &mut workspace.session;
+            app.playback
+                .tick(&self.ctx, session, tempo, 40., activity, |_| {});
+            app.recording_tick(&self.ctx);
+            let session = &app.workspace.as_ref().unwrap().session;
+            app.playback.apply_mix_previews(session, &[], None);
+            if ready(app) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "waiting for {waiting_for}: {:?} {:?}",
+                app.recording.message,
+                app.playback.error
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn elapsed(app: &Desktop) -> f64 {
+        let Phase::Capturing(capture) = &app.recording.phase else {
+            panic!("the take stopped: {:?}", app.recording.message);
+        };
+        capture.arrangement_beat().map_or(0., |_| capture.elapsed())
+    }
+
+    fn record_more(&mut self) {
+        let end = Self::elapsed(&self.app) + 0.1;
+        self.run("the take", |app| Self::elapsed(app) >= end);
+    }
+
+    fn session(&self) -> &ProjectSession {
+        &self.app.workspace.as_ref().unwrap().session
+    }
+
+    fn volume(&self) -> f64 {
+        self.session().document().manifest()["tracks"][0]["volume"]
+            .as_f64()
+            .unwrap()
+    }
+
+    /// What a graph made from the current project plays while the tone is steady.
+    fn level(&self) -> [f32; 2] {
+        let document = crate::playback::Playback::live_recording_document(self.session()).unwrap();
+        let mut renderer = ndms_engine::Renderer::prepare(&document, 48_000).unwrap();
+        renderer.render(9_600, 480).unwrap().frames[9_599]
+    }
+
+    /// Stop and return the take, which must have no fault or gap.
+    fn stop(&mut self) -> Vec<[f32; 2]> {
+        self.app.recording_action(RecordingAction::Stop, &self.ctx);
+        self.run("the review", |app| !app.recording.capturing());
+        let Phase::Review(review) = &self.app.recording.phase else {
+            panic!("no take: {:?}", self.app.recording.message);
+        };
+        assert_eq!(review.report.problem, None);
+        let audio = &review.recording.takes()[0].audio[0];
+        assert_eq!(audio.missing_frames, 0);
+        ndms_media::Audio::read(&audio.path).unwrap().frames
+    }
+}
+
+/// The steady levels in a recording, in order.
+fn levels(audio: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    let mut levels: Vec<[f32; 2]> = audio
+        .chunk_by(|a, b| a == b)
+        .filter(|run| run.len() > 1_000)
+        .map(|run| run[0])
+        .collect();
+    levels.dedup();
+    levels
+}
+
+/// Nota swaps the graph under a running take (EngineHistory.cpp:96-130, EngineLifecycle.cpp:462).
+/// Here the running graph takes the new value, so the take records it without a gap.
+#[test]
+fn f2418_a_take_that_follows_playback_records_the_fader_undo_moves() {
+    for (playing, bars) in [(true, 0), (false, 0), (false, 1)] {
+        let context = format!("playing {playing}, {bars} bars");
+        let mut take = LiveTake::after(playing, bars, json!([]), |track| {
+            vec![Action::Commands(vec![Command::SetVolume {
+                track,
+                value: 0.5,
+            }])]
+        });
+        let mut expected = Vec::new();
+        // The first Undo of a take with a count-in arrives before its first beat.
+        if bars == 0 {
+            take.record_more();
+            expected.push(take.level());
+        }
+        for (action, volume) in [
+            (Action::Undo, 1.0),
+            (Action::Redo, 0.5),
+            (Action::Undo, 1.0),
+        ] {
+            take.app.dispatch(action, &take.ctx);
+            assert_eq!(take.volume(), volume, "{context}");
+            take.record_more();
+            expected.push(take.level());
+        }
+        let (quiet, loud) = (
+            expected[expected.len() - 2][0],
+            expected[expected.len() - 1][0],
+        );
+        assert_eq!(quiet * 2., loud, "{context}");
+        let audio = take.stop();
+        assert_eq!(levels(&audio), expected, "{context}");
+        // After the clip's own fade in, each change ramps between the two levels without a dropout.
+        let mut steady = audio.iter().skip_while(|[left, _]| *left < quiet);
+        assert!(
+            steady.all(|[left, _]| (quiet..=loud).contains(left)),
+            "{context}"
+        );
+
+        // The take lands on the project that Undo left, as one step of its own.
+        let clips = |take: &LiveTake| {
+            let row = &take.session().document().manifest()["tracks"][1];
+            row["audioClips"].as_array().map_or(0, Vec::len)
+        };
+        assert_eq!((clips(&take), take.volume()), (1, 1.0));
+        take.app.dispatch(Action::Undo, &take.ctx);
+        assert_eq!((clips(&take), take.volume()), (0, 1.0));
+        assert!(!take.session().can_undo());
+        take.app.dispatch(Action::Redo, &take.ctx);
+        assert_eq!((clips(&take), take.volume()), (1, 1.0));
+        if !playing {
+            continue;
+        }
+
+        // A later edit replaces the value that the take held on the old graph.
+        let track = take.session().track_id(0).unwrap();
+        let quieter = Command::SetVolume { track, value: 0.25 };
+        take.app
+            .dispatch(Action::Commands(vec![quieter]), &take.ctx);
+        take.run("the later fader", |app| {
+            (app.playback.peak[0] - loud * 0.25).abs() < 1e-6
+        });
+    }
+}
+
+#[test]
+fn f2418_a_take_that_follows_playback_refuses_steps_that_need_a_new_graph() {
+    type Edit = fn(TrackId) -> Vec<Command>;
+    let edits: [(&str, Edit); 3] = [
+        ("mute with a fader", |track| {
+            vec![
+                Command::SetMute { track, value: true },
+                Command::SetVolume { track, value: 0.5 },
+            ]
+        }),
+        ("tempo", |_| vec![Command::SetTempo { bpm: 90. }]),
+        ("track order", |track| {
+            vec![Command::MoveTrack { track, index: 1 }]
+        }),
+    ];
+    for (name, edit) in edits {
+        let mut take = LiveTake::after(true, 0, json!([]), |track| {
+            vec![Action::Commands(edit(track))]
+        });
+        take.record_more();
+        let stamp = take.session().stamp();
+        take.app.dispatch(Action::Undo, &take.ctx);
+        assert_eq!(take.session().stamp(), stamp, "{name}");
+        assert_eq!(
+            take.app.notice.as_ref().unwrap().message,
+            "Finish recording before changing the project or transport."
+        );
+        take.record_more();
+        let audio = take.stop();
+        assert!(audio.len() >= 9_600, "{name}");
+        assert_eq!(levels(&audio).len(), 1, "{name}");
+    }
+}
+
+#[test]
+fn f2418_a_take_that_follows_playback_records_every_mixer_control_in_a_step() {
+    let mut take = LiveTake::after(true, 0, json!([]), |track| {
+        vec![Action::Commands(vec![
+            Command::SetVolume { track, value: 0.5 },
+            Command::SetPan { track, value: 0.5 },
+            Command::SetMasterVolume { volume: 0.75 },
+            Command::SetMasterPan { pan: -0.25 },
+            Command::RenameTrack {
+                track,
+                name: "Tone".into(),
+            },
+            Command::SetTrackColor {
+                track,
+                color_index: 3,
+            },
+        ])]
+    });
+    let mut expected = Vec::new();
+    take.record_more();
+    expected.push(take.level());
+    for action in [Action::Undo, Action::Redo, Action::Undo] {
+        take.app.dispatch(action, &take.ctx);
+        take.record_more();
+        expected.push(take.level());
+    }
+    assert_ne!(expected[0], expected[1]);
+    assert_eq!(levels(&take.stop()), expected);
+    let track = &take.session().document().manifest()["tracks"][0];
+    assert!(track["name"] != "Tone" && track["colorIndex"] != 3);
+}
+
+/// Undo moves an automated fader's own value, but the lane keeps deciding what sounds until the
+/// user takes the fader over by hand.
+#[test]
+fn f2418_a_take_that_follows_playback_leaves_an_automated_fader_to_its_lane() {
+    for by_hand in [false, true] {
+        let lane = json!([{"target": 0, "points": [{"beat": 0, "value": 0.5}]}]);
+        let mut take = LiveTake::after(true, 0, lane, |track| {
+            let mut actions = vec![Action::Commands(vec![Command::SetVolume {
+                track,
+                value: 0.25,
+            }])];
+            if !by_hand {
+                actions.push(Action::ReenableAutomation);
+            }
+            actions
+        });
+        take.record_more();
+        let mut expected = vec![take.level()];
+        take.app.dispatch(Action::Undo, &take.ctx);
+        assert_eq!(take.volume(), 1.0);
+        take.record_more();
+        expected.push(take.level());
+        expected.dedup();
+        assert_eq!(expected.len(), if by_hand { 2 } else { 1 });
+        assert_eq!(
+            levels(&take.stop()),
+            expected,
+            "taken over by hand: {by_hand}"
+        );
+    }
 }

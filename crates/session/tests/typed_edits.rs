@@ -1251,19 +1251,19 @@ fn f2418_history_separates_mixer_steps_from_every_other_edit() {
     };
     let check = |song: &mut ProjectSession, only_mixer: bool, name: &str| {
         assert_eq!(
-            song.history_moves_only_the_mixer(false).unwrap(),
+            song.next_mixer_step(false).unwrap().is_some(),
             only_mixer,
             "undo {name}"
         );
-        assert!(!song.history_moves_only_the_mixer(true).unwrap());
+        assert!(!song.next_mixer_step(true).unwrap().is_some());
         let edited = song.document().manifest().clone();
         song.undo(song.stamp()).unwrap();
         assert_eq!(
-            song.history_moves_only_the_mixer(true).unwrap(),
+            song.next_mixer_step(true).unwrap().is_some(),
             only_mixer,
             "redo {name}"
         );
-        assert!(!song.history_moves_only_the_mixer(false).unwrap());
+        assert!(!song.next_mixer_step(false).unwrap().is_some());
         song.redo(song.stamp()).unwrap();
         assert_eq!(song.document().manifest(), &edited, "{name}");
     };
@@ -1298,9 +1298,13 @@ fn f2418_history_separates_mixer_steps_from_every_other_edit() {
     ];
     for (index, edit) in mixer.iter().enumerate() {
         let mut song = start();
-        assert!(!song.history_moves_only_the_mixer(false).unwrap());
+        assert!(!song.next_mixer_step(false).unwrap().is_some());
         let commands = edit(&song);
         song.apply(song.stamp(), &commands).unwrap();
+        // Only the batch that mutes a track changes more than faders, a name or a color.
+        let step = song.next_mixer_step(false).unwrap().unwrap();
+        assert_eq!(step.reroutes, index == 4, "mixer {index}");
+        assert_eq!(step.faders.len(), usize::from(index != 5), "mixer {index}");
         check(&mut song, true, &format!("mixer {index}"));
     }
 

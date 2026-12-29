@@ -7,7 +7,7 @@ pub(super) use input::Input;
 use ndms_engine::{MixTarget, NodeId};
 use ndms_realtime::Control;
 use ndms_remote::{Fader, HostCapabilities, RemoteEvent};
-use ndms_session::{ProjectSession, TrackId};
+use ndms_session::{AutomationTarget, ProjectSession, TrackId};
 use std::collections::BTreeMap;
 
 use super::{Playback, array, stamp};
@@ -86,11 +86,30 @@ impl Playback {
     ) {
         if let Some(output) = &mut self.output {
             let control = output.control();
+            let held = &self.held_mix;
             // Keep the audible touch until its committed graph arrives, unless preparation failed.
-            if !preview_mix(control, session, touches, master_pan) && self.pending.is_none() {
+            if !preview_mix(control, session, held, touches, master_pan) && self.pending.is_none() {
                 control.clear_mix_previews();
             }
         }
+    }
+
+    /// Whether the running graph can stand for the next revision once `hold_mix` moves its faders.
+    pub(crate) fn can_hold_mix(&self, session: &ProjectSession) -> bool {
+        self.output.is_some()
+            && self.graph_target == Some(stamp(session))
+            && self.pending.is_none()
+            && self.hosted_install.is_none()
+            && self.custom_replacement.is_none()
+            && self.unpublished_non_routing_edit.is_none()
+            && self.listener_graph.transport.is_empty()
+    }
+
+    /// Keep these faders on the running graph until the next graph brings its own values.
+    pub(crate) fn hold_mix(&mut self, faders: Vec<(AutomationTarget, f64)>) {
+        self.held_mix
+            .retain(|(held, _)| faders.iter().all(|(target, _)| target != held));
+        self.held_mix.extend(faders);
     }
 
     pub(crate) fn clear_mix_previews(&mut self) {
@@ -103,12 +122,27 @@ impl Playback {
 fn preview_mix(
     control: &mut Control,
     session: &ProjectSession,
+    held: &[(AutomationTarget, f64)],
     touches: &[(Fader, f64)],
     master_pan: Option<f32>,
 ) -> bool {
-    let values = touches
-        .iter()
-        .filter_map(|&(target, value)| {
+    let held = held.iter().filter_map(|&(target, value)| {
+        let target = match target {
+            AutomationTarget::Volume { track } => {
+                MixTarget::Volume(NodeId::Track(session.track_index(track)?))
+            }
+            AutomationTarget::Pan { track } => {
+                MixTarget::Pan(NodeId::Track(session.track_index(track)?))
+            }
+            AutomationTarget::MasterVolume => MixTarget::Volume(NodeId::Master),
+            AutomationTarget::MasterPan => MixTarget::Pan(NodeId::Master),
+            _ => return None,
+        };
+        Some((target, value as f32))
+    });
+    // The last value for a target wins, so a live touch moves a held fader.
+    let values = held
+        .chain(touches.iter().filter_map(|&(target, value)| {
             let target = match target {
                 Fader::Volume(track) => {
                     MixTarget::Volume(NodeId::Track(session.track_index(track)?))
@@ -117,7 +151,7 @@ fn preview_mix(
                 Fader::MasterVolume => MixTarget::Volume(NodeId::Master),
             };
             Some((target, value as f32))
-        })
+        }))
         .chain(master_pan.map(|pan| (MixTarget::Pan(NodeId::Master), pan)))
         .collect::<Vec<_>>();
     control.preview_mix(stamp(session), &values)
@@ -187,7 +221,13 @@ mod tests {
         .unwrap();
         assert!(render(&mut audio, 4) > 1e-3);
         for fader in [Fader::Volume(track), Fader::MasterVolume] {
-            assert!(preview_mix(&mut control, &session, &[(fader, 0.0)], None));
+            assert!(preview_mix(
+                &mut control,
+                &session,
+                &[],
+                &[(fader, 0.0)],
+                None
+            ));
             assert_eq!(render(&mut audio, 2), 0.0);
             control.clear_mix_previews();
             assert!(render(&mut audio, 2) > 1e-3);
@@ -196,15 +236,22 @@ mod tests {
         // the touch restores the script; stopping the script restores the project.
         let script = (Fader::Volume(track), 0.0);
         let finger = (Fader::Volume(track), 0.8);
-        assert!(preview_mix(&mut control, &session, &[script, finger], None));
+        assert!(preview_mix(
+            &mut control,
+            &session,
+            &[],
+            &[script, finger],
+            None
+        ));
         assert!(render(&mut audio, 2) > 1e-3);
-        assert!(preview_mix(&mut control, &session, &[script], None));
+        assert!(preview_mix(&mut control, &session, &[], &[script], None));
         assert_eq!(render(&mut audio, 2), 0.0);
-        assert!(preview_mix(&mut control, &session, &[], None));
+        assert!(preview_mix(&mut control, &session, &[], &[], None));
         assert!(render(&mut audio, 2) > 1e-3);
         assert!(preview_mix(
             &mut control,
             &session,
+            &[],
             &[(Fader::Pan(track), -1.0)],
             None,
         ));

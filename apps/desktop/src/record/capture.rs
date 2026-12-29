@@ -1944,17 +1944,19 @@ impl Capture {
         }
     }
 
-    /// Whether a mixer step in the history leaves this take as it is. A new graph ends a take
-    /// that follows playback, and recorded automation starts from the values before the step.
+    /// Whether a mixer step in the history leaves this take as it is. Recorded automation starts
+    /// from the values before the step.
     pub(super) fn survives_mixer_history(&self) -> bool {
-        self.arrangement_beat.is_some()
-            && !self.stopping()
-            && self.rolling.is_none()
-            && self.count_in.is_none()
-            && self.bus.is_none()
-            && !self.is_session()
-            && !self.monitoring
-            && self.parameter_writes.is_empty()
+        self.arrangement_beat.is_some() && !self.stopping() && self.parameter_writes.is_empty()
+    }
+
+    /// Whether this take depends on the running graph, so that a new graph would end it.
+    pub(super) fn follows_playback(&self) -> bool {
+        self.rolling.is_some()
+            || self.count_in.is_some()
+            || self.bus.is_some()
+            || self.is_session()
+            || self.monitoring
     }
 
     pub(super) fn belongs_to(&self, stamp: Stamp) -> bool {
@@ -2045,7 +2047,7 @@ impl Capture {
             return;
         }
         let Some(plan) = &self.count_in else { return };
-        match playback.arrangement_count_in_playing(plan) {
+        match playback.arrangement_count_in_playing(plan, self.origin.stamp) {
             Some(false) => {}
             Some(true) => self.complete_arrangement_count_in(),
             None => {
@@ -2148,7 +2150,7 @@ impl Capture {
         let Some(rolling) = &mut self.rolling else {
             return;
         };
-        let playing = playback.arrangement_rolling_playing(&rolling.timing.plan);
+        let playing = playback.arrangement_rolling_playing(self.origin.stamp);
         rolling.heard |= playing == Some(true);
         if self.stop.is_none()
             && (rolling.timing.plan.clock.rolling_cancelled()
