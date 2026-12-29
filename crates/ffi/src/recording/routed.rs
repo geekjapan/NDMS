@@ -13,7 +13,7 @@ pub(super) struct Press {
     source: i32,
     token: u64,
     pitch: u8,
-    velocity: u8,
+    velocity: f32,
     start: Option<f64>,
     expression: [Option<f32>; 3],
 }
@@ -57,7 +57,7 @@ fn held(press: &Press, beat: f64) -> HeldNote {
             pitch: i32::from(press.pitch),
             source: press.source,
             start_beat: beat,
-            velocity: f32::from(press.velocity) / 127.0,
+            velocity: press.velocity,
         },
         token: Some(press.token),
         down: true,
@@ -199,7 +199,7 @@ fn apply(
                 source,
                 token: note_id,
                 pitch,
-                velocity: ndms_midi::velocity_byte(velocity).max(1),
+                velocity,
                 start: playing.then_some(beat),
                 expression: [None; 3],
             };
@@ -433,7 +433,7 @@ mod tests {
                     "type": 1, "instrument": {"kind": 0},
                     "midiClips": [{
                         "active": true, "startBeat": 0.0, "lengthBeats": 1.0,
-                        "notes": [{"pitch": 60, "start": 0.002, "length": 0.0625, "velocity": 0.8}]
+                        "notes": [{"pitch": 60, "start": 0.002, "length": 0.0625, "velocity": 100.0 / 127.0}]
                     }]
                 }))
                 .unwrap();
@@ -482,6 +482,7 @@ mod tests {
                                 note["pitch"].as_i64().unwrap(),
                                 note["start"].as_f64().unwrap(),
                                 note["length"].as_f64().unwrap(),
+                                note["velocity"].as_f64().unwrap() as f32,
                             )
                         }),
                 );
@@ -491,6 +492,9 @@ mod tests {
         );
         nota_engine_destroy(handle);
         notes.sort_by_key(|note| note.0);
-        assert_eq!(notes, [(60, 0.002, 0.0625), (64, 0.0, 0.25)]);
+        assert_eq!(
+            notes,
+            [(60, 0.002, 0.0625, 100.0 / 127.0), (64, 0.0, 0.25, 0.8)]
+        );
     }
 }

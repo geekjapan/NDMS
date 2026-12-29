@@ -1281,7 +1281,7 @@ impl MidiPlacement {
 
 struct Held {
     start: i128,
-    velocity: u8,
+    velocity: f32,
     articulation: Option<u16>,
     expression: [Vec<f64>; 3],
 }
@@ -1316,6 +1316,16 @@ impl ControllerSweep {
         }
         self.moves
             .extend(moves.into_iter().map(|(frame, value)| (frame, Some(value))));
+    }
+}
+
+/// A 7-bit strike keeps the double nearest to `n / 127`. Every other strike keeps its own value.
+fn velocity_value(velocity: f32) -> f64 {
+    let byte = ndms_midi::velocity_byte(velocity);
+    if ndms_midi::normalized_velocity(byte) == velocity {
+        f64::from(byte) / 127.0
+    } else {
+        f64::from(velocity)
     }
 }
 
@@ -1358,7 +1368,7 @@ fn fold_midi(
             let note_start = beat(note.start);
             let mut value = json!({
                 "start": note_start - start_beat, "length": beat(end) - note_start, "pitch": pitch,
-                "channel": channel + 1, "velocity": f64::from(note.velocity) / 127.0,
+                "channel": channel + 1, "velocity": velocity_value(note.velocity),
                 "releaseVelocity": f64::from(release) / 127.0
             });
             if let Some(index) = note.articulation {
@@ -1395,7 +1405,7 @@ fn fold_midi(
         match event {
             MidiEventKind::NoteOn { note_id, pitch, velocity } => {
                 let key = (channel, pitch, note_id);
-                let note = Held { start: frame, velocity: ndms_midi::velocity_byte(velocity).max(1), articulation: articulation[usize::from(channel)], expression: Default::default() };
+                let note = Held { start: frame, velocity, articulation: articulation[usize::from(channel)], expression: Default::default() };
                 if let Some(previous) = held.insert(key, note) {
                     finish(&mut placement.notes, key, previous, frame, 0);
                 }

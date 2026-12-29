@@ -132,7 +132,9 @@ struct WireSlotCapture {
 
 #[derive(Deserialize, Serialize)]
 enum WireKind {
+    /// Read from journals written before velocities were kept as real numbers.
     On(u64, u8, u8),
+    Strike(u64, u8, f32),
     Off(u64, u8, u8),
     Cc(u8, u8),
     PolyPressure(u8, u8),
@@ -177,7 +179,7 @@ impl TryFrom<Event> for WireEvent {
                         note_id,
                         pitch,
                         velocity,
-                    } => WireKind::On(note_id, pitch, ndms_midi::velocity_byte(velocity)),
+                    } => WireKind::Strike(note_id, pitch, velocity),
                     NoteOff {
                         note_id,
                         pitch,
@@ -279,6 +281,11 @@ impl TryFrom<WireEvent> for Event {
                         note_id,
                         pitch,
                         velocity: ndms_midi::normalized_velocity(velocity),
+                    },
+                    WireKind::Strike(note_id, pitch, velocity) => MidiEventKind::NoteOn {
+                        note_id,
+                        pitch,
+                        velocity,
                     },
                     WireKind::Off(note_id, pitch, velocity) => MidiEventKind::NoteOff {
                         note_id,

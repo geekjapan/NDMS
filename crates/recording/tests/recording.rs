@@ -2514,3 +2514,96 @@ fn same_sample_tap_at_the_take_boundary_survives_save() {
     });
     assert_eq!(edges, [(127, 60, true), (128, 60, false)]);
 }
+
+#[test]
+fn recorded_velocity_keeps_its_real_value_through_loops_save_and_recovery() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = session(&[TrackKind::Instrument]);
+    let mut plan = config();
+    plan.audio.clear();
+    plan.loop_frames = Some(4096);
+    plan.midi.push(MidiRoute {
+        track: 0,
+        mode: MidiMode::Overdub,
+    });
+    let struck = |note_id, pitch, velocity| MidiEventKind::NoteOn {
+        note_id,
+        pitch,
+        velocity,
+    };
+    let (mut stream, recorder) = open(scratch.path(), plan).unwrap();
+    let events = [
+        midi(100, 0, struck(1, 48, 0.3333)),
+        midi(200, 0, struck(2, 50, 0.001)),
+        midi(300, 0, off(2, 50)),
+        // The loop splits this note, and the channel reset releases its continuation.
+        midi(4500, 0, MidiEventKind::AllNotesOff),
+        midi(4600, 0, struck(3, 52, 0.70001)),
+    ];
+    assert_eq!(stream.midi.push(7, 0, &events), events.len());
+    let finished = recorder.finish(4800).unwrap();
+    let recovered = recover(finished.directory()).unwrap();
+    for (name, take) in [("finished", finished), ("recovered", recovered)] {
+        let path = scratch.path().join(format!("{name}.nota"));
+        take.commit(&source, source.stamp(), &path).unwrap();
+        let saved = ProjectDocument::open(&path).unwrap();
+        let notes = saved.manifest()["tracks"][0]["midiClips"][0]["notes"]
+            .as_array()
+            .unwrap();
+        let mut velocities: Vec<_> = notes
+            .iter()
+            .map(|note| {
+                (
+                    note["pitch"].as_u64().unwrap(),
+                    note["velocity"].as_f64().unwrap() as f32,
+                )
+            })
+            .collect();
+        velocities.sort_by_key(|note| note.0);
+        assert_eq!(
+            velocities,
+            [(48, 0.3333), (48, 0.3333), (50, 0.001), (52, 0.70001)],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_journal_with_seven_bit_velocities_remains_recoverable() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = session(&[TrackKind::Instrument]);
+    let mut plan = config();
+    plan.audio.clear();
+    plan.midi.push(MidiRoute {
+        track: 0,
+        mode: MidiMode::Overdub,
+    });
+    let directory = scratch.path().join("journal");
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::write(
+        directory.join("config.json"),
+        serde_json::to_vec(&plan).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(directory.join("lock"), []).unwrap();
+    let edge = |frame: u64, kind| json!({"Midi": {"frame": frame, "track": 0, "role": 0, "channel": 2, "kind": kind}});
+    std::fs::write(
+        directory.join("events.jsonl"),
+        format!(
+            "{}\n{}\n",
+            edge(0, json!({"On": [1, 60, 100]})),
+            edge(400, json!({"Off": [1, 60, 32]}))
+        ),
+    )
+    .unwrap();
+    let saved = recover(&directory)
+        .unwrap()
+        .commit(&source, source.stamp(), &scratch.path().join("old.nota"))
+        .unwrap();
+    let note = &saved.manifest()["tracks"][0]["midiClips"][0]["notes"][0];
+    assert_eq!(note["pitch"], 60);
+    assert_eq!(
+        note["velocity"].as_f64().unwrap() as f32,
+        ndms_midi::normalized_velocity(100)
+    );
+}
