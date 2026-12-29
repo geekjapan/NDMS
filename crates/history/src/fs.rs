@@ -200,22 +200,46 @@ pub(crate) fn verify_opened(file: &File, path: &Path) -> Result<(), HistoryError
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct LockedFile(File);
+
+impl std::ops::Deref for LockedFile {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        // A process launched concurrently can inherit the open file description
+        // until exec. End the lock when this operation finishes, even then.
+        let _ = self.0.unlock();
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn lock_directory(path: &Path) -> Result<File, HistoryError> {
-    let directory = open_directory(path)?;
-    try_lock(&directory, path)?;
+pub(crate) fn lock_directory(path: &Path) -> Result<LockedFile, HistoryError> {
+    let directory = try_lock(open_directory(path)?, path)?;
     verify_opened(&directory, path)?;
     Ok(directory)
 }
 
-pub(crate) fn try_lock(file: &File, path: &Path) -> Result<(), HistoryError> {
+pub(crate) fn try_lock_shared(file: File) -> Result<LockedFile, std::fs::TryLockError> {
+    file.try_lock_shared()?;
+    Ok(LockedFile(file))
+}
+
+pub(crate) fn try_lock(file: File, path: &Path) -> Result<LockedFile, HistoryError> {
     file.try_lock().map_err(|error| match error {
         std::fs::TryLockError::WouldBlock => HistoryError::Busy(path.to_owned()),
         std::fs::TryLockError::Error(error) => io_at(path, error),
-    })
+    })?;
+    Ok(LockedFile(file))
 }
 
-pub(crate) fn lock_file(root: &Path, name: &str) -> Result<File, HistoryError> {
+pub(crate) fn lock_file(root: &Path, name: &str) -> Result<LockedFile, HistoryError> {
     let relative = Path::new(name);
     let path = root.join(relative);
     if let Some(metadata) = checked_metadata(root, relative)?
@@ -243,8 +267,7 @@ pub(crate) fn lock_file(root: &Path, name: &str) -> Result<File, HistoryError> {
     if !file.metadata().map_err(|e| io_at(&path, e))?.is_file() {
         return Err(HistoryError::UnsafePath(path));
     }
-    try_lock(&file, &path)?;
-    Ok(file)
+    try_lock(file, &path)
 }
 
 pub(crate) fn destination_stage(
@@ -514,6 +537,22 @@ fn copy_tree_at(root: &Path, relative: &Path, to: &Path, depth: usize) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn releasing_a_history_lock_does_not_wait_for_an_inherited_descriptor() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let writer = lock_file(root, "busy").unwrap();
+        let inherited = writer.try_clone().unwrap();
+        assert!(matches!(
+            lock_file(root, "busy"),
+            Err(HistoryError::Busy(_))
+        ));
+        drop(writer);
+        let _next = lock_file(root, "busy").unwrap();
+        drop(inherited);
+    }
 
     #[test]
     fn publication_never_replaces_a_destination_created_during_staging() {

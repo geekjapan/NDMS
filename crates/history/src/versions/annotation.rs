@@ -22,7 +22,7 @@ pub(super) struct Index<'a> {
     bundle: &'a File,
     dir: File,
     path: PathBuf,
-    lock: Option<File>,
+    lock: Option<io::LockedFile>,
 }
 
 impl<'a> Index<'a> {
@@ -46,8 +46,7 @@ impl<'a> Index<'a> {
             Ok(lock) => {
                 let lock = File::from(lock);
                 regular_single_link(&lock, &lock_path)?;
-                io::try_lock(&lock, &lock_path)?;
-                Some(lock)
+                Some(io::try_lock(lock, &lock_path)?)
             }
             Err(rustix::io::Errno::NOENT) if !create_lock => None,
             Err(error) => return Err(io::io_at(&lock_path, error.into())),

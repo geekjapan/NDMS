@@ -4,7 +4,7 @@ mod switch;
 
 use super::*;
 use serde_json::json;
-use std::fs::{self, File};
+use std::fs;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -99,8 +99,7 @@ fn external_edits_replaced_directories_and_busy_copies_are_not_overwritten() {
     let doc = initial(temp.path());
     let target = WorkingCopy::from_saved(&doc).unwrap();
     let edit = change(&doc, 137);
-    let lock = File::open(doc.root()).unwrap();
-    lock.try_lock().unwrap();
+    let lock = io::lock_directory(doc.root()).unwrap();
     assert!(matches!(target.save(&edit), Err(HistoryError::Busy(_))));
     drop(lock);
     let file = doc.root().join("layout.json");

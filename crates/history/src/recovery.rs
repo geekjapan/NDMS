@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, Metadata, TryLockError};
+use std::fs::{self, Metadata, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -36,7 +36,7 @@ pub struct RecoveryInfo {
 #[derive(Debug)]
 pub struct RecoverySession {
     root: PathBuf,
-    _lock: File,
+    _lock: io::LockedFile,
     last_capture: Option<CaptureKey>,
 }
 
@@ -88,13 +88,11 @@ impl RecoveryStore {
         }
         let root = io::real_dir(&self.root)?;
         let lock = io::file_if_present(&root, Path::new(LOCK))?;
-        if let Some(lock) = &lock {
-            match lock.try_lock_shared() {
-                Ok(()) => {}
-                Err(TryLockError::WouldBlock) => return Ok(None),
-                Err(TryLockError::Error(error)) => return Err(io::io_at(&root.join(LOCK), error)),
-            }
-        }
+        let _reader = match lock.map(io::try_lock_shared).transpose() {
+            Ok(reader) => reader,
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(error)) => return Err(io::io_at(&root.join(LOCK), error)),
+        };
         let candidate = match load_state(&root)? {
             Some(state) if state.active => state.candidate,
             Some(_) => None,
