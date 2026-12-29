@@ -303,7 +303,9 @@ fn mosaic_continuous_controls_keep_the_zone_playing_and_match_saved_settings() {
         Instrument::prepare(&doc, &track(instrument.clone()), RATE).unwrap()
     };
     assert_eq!(named_automation_parameter(17, 9), Some("cutoff"));
-    assert_eq!(named_automation_parameter(17, 19), None);
+    assert_eq!(named_automation_parameter(17, 19), Some("polyphony"));
+    assert_eq!(named_automation_parameter(17, 30), None);
+    assert_eq!(named_automation_parameter(17, row.parameters.len()), None);
     let mut count = 0;
     for (index, param) in row.parameters.iter().enumerate() {
         if named_automation_parameter(17, index).is_none() {
@@ -342,5 +344,178 @@ fn mosaic_continuous_controls_keep_the_zone_playing_and_match_saved_settings() {
         playing.process(&mut a, &[]);
         assert!(a.iter().flatten().any(|x| x.abs() > 0.0001));
     });
-    eprintln!("mosaic: {count} controls");
+    assert_eq!(count, 33);
+}
+
+fn automated_mosaic(program: &str, values: &[f32]) -> Instrument {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    sample(&root.join("fixture.wav"));
+    let instrument = json!({"kind":17,"state":"plugin-states/device.bin"});
+    let doc = open(root, &instrument, &state(values, program));
+    Instrument::prepare(&doc, &track(instrument), RATE).unwrap()
+}
+
+const ZONES: &str =
+    "mosaic 1\nfile fixture.wav\nzone f=0 root=60 lm=1\nzone f=0 root=60 trig=1 pan=-0.3\n";
+
+#[test]
+fn mosaic_pitch_filter_and_release_zone_follow_the_native_render() {
+    let mut m = automated_mosaic(ZONES, &[]);
+    let mut pcm = [[0.; 2]; 4096];
+    let on = event(MidiEventKind::NoteOn {
+        note_id: 60,
+        pitch: 60,
+        velocity: 0.75,
+    });
+    let change = |m: &mut Instrument, updates: &[(usize, f32)]| {
+        for &(i, v) in updates {
+            m.set_automated_parameter(i, v);
+        }
+    };
+    without_allocations(|| {
+        m.set_automated_parameter(25, 0.77);
+        m.process(&mut pcm[..256], &[on]);
+        change(&mut m, &[(2, 0.75), (3, 0.7), (8, 0.33), (9, 0.67)]);
+        m.process(&mut pcm[256..512], &[]);
+        change(&mut m, &[(15, 0.32), (16, 1.), (17, 0.37), (33, 1.)]);
+        m.process(&mut pcm[512..1024], &[]);
+        change(&mut m, &[(22, 1.), (23, 0.8), (24, 0.2)]);
+        m.process(&mut pcm[1024..1536], &[note_off(60)]);
+        change(&mut m, &[(2, 0.55), (8, 0.)]);
+        m.process(&mut pcm[1536..], &[]);
+    });
+    for (frame, expected) in MOSAIC_NATIVE {
+        let actual = pcm[frame][0];
+        assert!(
+            (expected - actual).abs() < 2e-6,
+            "frame {frame}: {actual} vs {expected}"
+        );
+    }
+}
+
+#[test]
+fn mosaic_glide_bend_and_filter_hold_across_host_block_boundaries() {
+    let play = |block: usize| {
+        let mut m = automated_mosaic(ZONES, &[]);
+        let mut pcm = vec![[0.; 2]; 4096];
+        without_allocations(|| {
+            for (i, v) in [
+                (11, 0.5),
+                (14, 0.49),
+                (8, 0.33),
+                (9, 0.62),
+                (16, 1.),
+                (27, 0.),
+            ] {
+                m.set_automated_parameter(i, v);
+            }
+            m.process(
+                &mut pcm[..131],
+                &[
+                    note_on(60),
+                    event(MidiEventKind::PitchBend { value: 16383 }),
+                ],
+            );
+            m.set_automated_parameter(27, 0.5);
+            m.process(&mut pcm[131..150], &[note_on(72)]);
+            for part in pcm[150..].chunks_mut(block) {
+                m.set_automated_parameter(27, 0.5);
+                m.process(part, &[]);
+            }
+        });
+        pcm
+    };
+    let reference = play(128);
+    assert!(reference.iter().flatten().any(|x| x.abs() > 0.01));
+    assert!(reference == play(73));
+}
+
+#[test]
+fn mosaic_pedal_lift_triggers_the_new_release_layer_once_and_extends_the_tail() {
+    let row = REGISTRATIONS.iter().find(|r| r.kind == 17).unwrap();
+    let mut values: Vec<_> = row.parameters.iter().map(|p| p.default).collect();
+    values[7] = 0.;
+    values[22] = 0.;
+    let mut m = automated_mosaic(ZONES, &values);
+    let mut pcm = [[0.; 2]; 512];
+    without_allocations(|| {
+        m.process(
+            &mut pcm,
+            &[
+                note_on(60),
+                event(MidiEventKind::ControlChange {
+                    controller: 64,
+                    value: 127,
+                }),
+            ],
+        );
+        m.process(&mut pcm, &[note_off(60)]);
+        assert_eq!(m.active_voices(), Some(1));
+        m.set_automated_parameter(26, 0.);
+        m.set_automated_parameter(22, 1.);
+        m.set_automated_parameter(2, 0.);
+        m.process(&mut pcm, &[]);
+        assert_eq!(m.active_voices(), Some(1));
+        assert!(pcm.iter().flatten().any(|x| x.abs() > 0.01));
+        m.set_automated_parameter(26, 0.);
+        m.process(&mut pcm, &[]);
+        assert_eq!(m.active_voices(), Some(1));
+        assert!(m.tail_frames() >= 12288);
+    });
+}
+const MOSAIC_NATIVE: [(usize, f32); 20] = [
+    (16, 0.03929892),
+    (17, 0.05184816),
+    (60, -0.05944375),
+    (255, -0.05944375),
+    (256, -0.00072652),
+    (275, 0.007053055),
+    (511, -0.006025334),
+    (512, -0.005990265),
+    (515, -0.003539034),
+    (740, 0.0003329552),
+    (1023, -0.000967044),
+    (1024, -0.0008997843),
+    (1025, -0.0007595929),
+    (1055, -0.0003566194),
+    (1535, 0.0002783628),
+    (1536, -0.0417667),
+    (1600, 0.05129243),
+    (2047, 0.01588252),
+    (3000, -0.01345509),
+    (4095, 0.),
+];
+
+#[test]
+fn mosaic_limits_and_fades_are_applied_to_subsequent_strikes() {
+    let mut m = automated_mosaic(ZONES, &[]);
+    let mut samples = [[0.; 2]; 64];
+    without_allocations(|| {
+        m.set_automated_parameter(21, 0.);
+        m.set_automated_parameter(20, 1.);
+        for _ in 0..4 {
+            m.process(&mut samples, &[note_on(60)]);
+        }
+        assert_eq!(m.active_voices(), Some(4));
+        m.set_automated_parameter(20, 0.);
+        m.process(&mut samples, &[]);
+        assert_eq!(m.active_voices(), Some(4));
+        m.process(&mut samples[..32], &[note_on(60)]);
+        assert_eq!(m.active_voices(), Some(5));
+        m.process(&mut samples, &[]);
+        assert_eq!(m.active_voices(), Some(1));
+        m.set_automated_parameter(19, 0.);
+        for pitch in 61..=77 {
+            m.process(&mut samples, &[note_on(pitch)]);
+        }
+        assert_eq!(m.active_voices(), Some(16));
+        m.set_automated_parameter(11, 1.);
+        m.process(&mut samples, &[note_on(78)]);
+        assert_eq!(m.active_voices(), Some(17));
+        for _ in 0..3 {
+            m.process(&mut samples, &[]);
+        }
+        assert_eq!(m.active_voices(), Some(1));
+    });
 }

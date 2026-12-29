@@ -151,8 +151,7 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
             | "env2sustain" | "env2release" | "env2dcurve" | "env2rcurve",
         )
         | (12, "bank" | "bank_switch" | "volume") => Some(id),
-        (16, id) if id != "view" => Some(id),
-        (17, _) if mosaic::automatable(index) => Some(id),
+        (16 | 17, id) if id != "view" => Some(id),
         (18, _) if twin_authoring::twin_automation_parameter_supported(index) => Some(id),
         _ => None,
     }
