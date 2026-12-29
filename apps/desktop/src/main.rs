@@ -5285,6 +5285,7 @@ impl Desktop {
                 && !self.browser.files_have_focus(ctx)
                 && let Some(ws) = &self.workspace
                 && self.studio.session_selection(&ws.session).is_some()
+                && self.studio.session_keys_available(ctx, &ws.session)
             {
                 if ctx.input_mut(|input| shortcuts.consume(input, RenameSession)) {
                     if !self.recording.busy() {

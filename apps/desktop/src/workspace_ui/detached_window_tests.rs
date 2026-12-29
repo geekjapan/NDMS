@@ -2373,3 +2373,44 @@ fn f1880_reopening_after_a_single_hit_shows_every_settings_page_without_scrollin
         assert!(pages.contains(&label.as_str()), "{pages:?}");
     }
 }
+
+#[test]
+fn f2003_child_window_rejoins_from_its_own_key_after_composition_ends() {
+    let mut ui = DesktopWindows::new();
+    let mods = Modifiers::COMMAND;
+    let mut prefs = serde_json::to_value(&ui.app.settings.current).unwrap();
+    prefs["alternate_shortcuts"]["view.popOutDetail"] =
+        serde_json::json!(egui::KeyboardShortcut::new(mods, Key::F9));
+    ui.app.settings.current = serde_json::from_value(prefs).unwrap();
+    ui.open_clip_and_mixer();
+    let before = ui.app.workspace.as_ref().unwrap().session.stamp();
+    for phase in [
+        egui::ImeEvent::Preedit("あ".into()),
+        egui::ImeEvent::Commit("あ".into()),
+    ] {
+        ui.frame(raw(
+            clip_id(),
+            true,
+            vec![
+                Event::Ime(phase),
+                key(Key::F9, mods),
+                Event::Key {
+                    key: Key::F9,
+                    physical_key: Some(Key::F9),
+                    pressed: false,
+                    modifiers: mods,
+                    repeat: false,
+                },
+            ],
+        ));
+        assert!(ui.app.workspace.as_ref().unwrap().editor.is_floating());
+    }
+    ui.idle(clip_id());
+    ui.frame(raw(clip_id(), true, vec![key(Key::F9, mods)]));
+    ui.idle(ROOT);
+    let ws = ui.app.workspace.as_ref().unwrap();
+    assert!(!ws.editor.is_floating());
+    assert!(ui.root.viewport_output.contains_key(&mixer_id()));
+    assert!(!ui.root.viewport_output.contains_key(&clip_id()));
+    assert_eq!(ws.session.stamp(), before);
+}

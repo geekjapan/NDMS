@@ -146,3 +146,31 @@ fn f2154_cancel_only_clears_the_focused_clip_and_preserves_the_selected_track() 
     assert_eq!(data(&ui), &before);
     assert!(!ui.workspace().session.can_undo());
 }
+
+#[test]
+fn f2154_rebinding_both_delete_keys_preserves_other_tracks_and_history() {
+    let mut ui = Harness::new(48.);
+    let key = |k| KeyboardShortcut::new(Modifiers::NONE, k);
+    ui.app.settings.current = serde_json::from_value(json!({
+        "shortcuts":{"edit.delete":key(Key::F6)},
+        "alternate_shortcuts":{"edit.delete":key(Key::F7)}
+    }))
+    .unwrap();
+    let before = data(&ui).clone();
+    for new in [Key::F6, Key::F7] {
+        focus_clip(&mut ui);
+        for old in [Key::Delete, Key::Backspace] {
+            press(&mut ui, old, Modifiers::NONE);
+            assert_eq!(data(&ui), &before);
+        }
+        press(&mut ui, new, Modifiers::NONE);
+        assert!(ui.workspace().song.tracks[0].clips.is_empty());
+        let deleted = data(&ui).clone();
+        assert_eq!(deleted["tracks"][1], before["tracks"][1]);
+        ui.app.dispatch(Action::Undo, &ui.ctx);
+        assert_eq!(data(&ui), &before);
+        ui.app.dispatch(Action::Redo, &ui.ctx);
+        assert_eq!(data(&ui), &deleted);
+        ui.app.dispatch(Action::Undo, &ui.ctx);
+    }
+}
