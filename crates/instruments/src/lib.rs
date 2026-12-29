@@ -133,10 +133,10 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
         .get(index)?
         .id;
     match (kind, id) {
-        (0, _) if matches!(index, 1..=7 | 9..=11 | 14..=17) => Some(id),
+        (0, _) if id != "view" => Some(id),
         (1, _) if sampler::automatable(index) => Some(id),
         (2, _) if matches!(index, 0..=5 | 7..=12 | 34 | 35 | 37..=39) => Some(id),
-        (11, _) if matches!(index, 0..=2 | 4 | 5 | 7..=12) => Some(id),
+        (11, _) => Some(id),
         (6, _) if volt::automatable(index) => Some(id),
         (7, _) if bass::automatable(index) => Some(id),
         (8, _) if matches!(index, 1 | 4 | 8 | 10 | 11 | 13 | 14 | 16..=20) => Some(id),
@@ -170,8 +170,8 @@ pub fn automation_release_frames(kind: i32, index: usize, peak: f32, sample_rate
         (1 | 17, Some("release")) => (0.002, 6.),
         (5, Some("release")) => (0.002, 4.),
         // Flux's single envelope control shortens the release as its value rises.
-        // Listen and Space can open the three-second reverb even on a dry preset.
-        (11, Some("env" | "listen" | "space")) => {
+        // Routing React to Space can open the reverb even on a dry preset.
+        (11, Some("env" | "listen" | "space" | "target")) => {
             return dsp::release_frames((1. / (1.2 * sample_rate)) as f32)
                 .saturating_add((3. * sample_rate).ceil() as u64);
         }

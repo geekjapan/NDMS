@@ -276,6 +276,7 @@ pub(crate) struct Flux {
     last_frequency: f64,
     rng: u32,
     control_offset: usize,
+    timbre_changed: bool,
     timbre: Timbre,
     quiet_frames: usize,
 }
@@ -337,6 +338,7 @@ impl Flux {
             last_frequency: 0.0,
             rng: RNG_SEED,
             control_offset: 0,
+            timbre_changed: false,
             timbre: Timbre::default(),
             quiet_frames: 0,
         })
@@ -382,10 +384,6 @@ impl Flux {
     }
 
     fn update_timbre(&mut self, connected: bool) {
-        self.motion_phase = phase_wrap(
-            self.motion_phase
-                + CONTROL_FRAMES as f64 / (self.motion_beats * self.samples_per_beat).max(1.0),
-        );
         let react = if connected { self.react.amount } else { 0.0 };
         let vector_x = if self.target == 3 { react * 0.32 } else { 0.0 };
         let vector_y = if self.target == 3 {
@@ -465,8 +463,10 @@ impl VoiceEngine for Flux {
         match index {
             0 | 1 => self.vector[index] = v,
             2 => self.listen = value,
+            3 => self.target = steps(value, 3.),
             4 => self.age = v,
             5 => self.motion = v,
+            6 => self.motion_beats = MOTION_BEATS[steps(value, 5.)],
             7 => self.cutoff = v,
             8 => self.amp = flux_envelope(v, self.sample_rate),
             9 => self.space_amount = value,
@@ -475,6 +475,7 @@ impl VoiceEngine for Flux {
             12 => self.gain = value * 0.5,
             _ => {}
         }
+        self.timbre_changed |= matches!(index, 0 | 1 | 3..=5 | 7 | 9);
     }
 
     // Nota keeps Flux's Motion, drift and RNG clocks running through silence.
@@ -553,11 +554,20 @@ impl VoiceEngine for Flux {
         let inverse_rate = 1.0 / self.sample_rate;
         let hiss = (self.age * 0.0025) as f32;
         let connected = key.is_some();
+        self.timbre_changed |= connected != self.key_connected;
         self.key_connected = connected;
         let key = key.unwrap_or_default();
         for (index, frame) in output.iter_mut().enumerate() {
             if self.control_offset == 0 {
+                self.motion_phase = phase_wrap(
+                    self.motion_phase
+                        + CONTROL_FRAMES as f64
+                            / (self.motion_beats * self.samples_per_beat).max(1.0),
+                );
+            }
+            if self.control_offset == 0 || self.timbre_changed {
                 self.update_timbre(connected);
+                self.timbre_changed = false;
             }
             self.control_offset = (self.control_offset + 1) % CONTROL_FRAMES;
             let input = key.get(index).copied().unwrap_or([0.0; 2]);

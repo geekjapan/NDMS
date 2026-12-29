@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+#[path = "physical/support.rs"]
+#[allow(dead_code)]
+mod support;
+
+use ndms_instruments::{Instrument, REGISTRATIONS, named_automation_parameter};
+use ndms_project::ProjectDocument;
+use serde_json::json;
+use support::{RATE, data, no_allocations, note};
+
+fn parameters(kind: i32) -> &'static [ndms_instruments::Parameter] {
+    REGISTRATIONS
+        .iter()
+        .find(|r| r.kind == kind)
+        .unwrap()
+        .parameters
+}
+
+fn index(kind: i32, id: &str) -> usize {
+    parameters(kind).iter().position(|p| p.id == id).unwrap()
+}
+
+fn prepared(kind: i32, patch: &[(&str, f32)]) -> Instrument {
+    let mut values: Vec<_> = parameters(kind).iter().map(|p| p.default).collect();
+    for &(id, value) in patch {
+        values[index(kind, id)] = value;
+    }
+    Instrument::prepare_with_state(
+        &ProjectDocument::new(),
+        &json!({"kind":kind}),
+        Some(&data(values)),
+        RATE,
+    )
+    .unwrap()
+}
+
+// Nota ea4778c2, 48 kHz. Change controls off the 64-frame grid, restore the
+// patch at 1403 without retriggering, then release the same key at 1799.
+fn held_note(kind: i32, edits: &[(&str, f32)], expected: &[(usize, [f32; 2])]) {
+    let mut instrument = prepared(kind, &[]);
+    let mut pcm = [[0.; 2]; 2560];
+    let sidechain = [[0.25; 2]; 2560];
+    let key = (kind == 11).then_some(sidechain.as_slice());
+    let play = |instrument: &mut Instrument, pcm: &mut [[f32; 2]], events: &[_]| {
+        instrument.process_with_key(pcm, events, key);
+    };
+    no_allocations(|| {
+        instrument.set_transport(0., 24000., true);
+        play(&mut instrument, &mut pcm[..509], &[note(0, 69, 127)]);
+        for &(id, value) in edits {
+            instrument.set_automated_parameter(index(kind, id), value);
+        }
+        play(&mut instrument, &mut pcm[509..1403], &[]);
+        for &(id, _) in edits {
+            let i = index(kind, id);
+            instrument.set_automated_parameter(i, parameters(kind)[i].default);
+        }
+        play(&mut instrument, &mut pcm[1403..1799], &[]);
+        play(&mut instrument, &mut pcm[1799..], &[note(0, 69, 0)]);
+    });
+    for &(frame, reference) in expected {
+        for (sample, target) in pcm[frame].into_iter().zip(reference) {
+            assert!(
+                (sample - target).abs() < 2e-6,
+                "{kind} frame {frame}: {sample} vs {target}"
+            );
+        }
+    }
+}
+
+#[test]
+fn synth_reconfigures_the_oscillator_stack_and_keeps_both_filter_histories() {
+    held_note(
+        0,
+        &[
+            ("wave", 1.),
+            ("filtype", 0.67),
+            ("octave", 0.75),
+            ("unison", 1.),
+            ("voicemode", 1.),
+        ],
+        &[
+            (508, [0.013014345; 2]),
+            (509, [-0.03202027, -0.049196016]),
+            (1103, [-0.02367778, -0.027038107]),
+            (1403, [-0.056800913, -0.064897664]),
+            (1597, [0.04815674; 2]),
+            (1811, [0.038749635; 2]),
+        ],
+    );
+}
+
+#[test]
+fn flux_retargets_the_sidechain_immediately_but_advances_motion_on_its_grid() {
+    held_note(
+        11,
+        &[("target", 0.33), ("motrate", 1.)],
+        &[
+            (508, [-0.006024467, -0.005815196]),
+            (509, [-0.006862243, -0.006943851]),
+            (512, [-0.0086252075, -0.008578618]),
+            (1103, [0.019881727, 0.019738127]),
+            (1403, [0.003597574, 0.003877379]),
+            (1911, [0.04456119, 0.04524215]),
+        ],
+    );
+}
+
+#[test]
+fn synth_and_flux_offer_all_sound_controls() {
+    for (kind, count) in [(0, 19), (11, 13)] {
+        for (i, parameter) in parameters(kind).iter().enumerate() {
+            assert_eq!(
+                named_automation_parameter(kind, i),
+                (i < count).then_some(parameter.id)
+            );
+        }
+        assert_eq!(named_automation_parameter(kind, usize::MAX), None);
+    }
+}
+
+#[test]
+fn synth_legato_returns_to_the_key_held_in_poly_mode_and_releases_every_voice() {
+    let mut synth = prepared(0, &[]);
+    let mut pcm = [[0.; 2]; 1024];
+    let mode = index(0, "voicemode");
+    no_allocations(|| {
+        synth.process(&mut pcm, &[note(0, 69, 127)]);
+        synth.set_automated_parameter(mode, 1.);
+        synth.process(&mut pcm, &[note(0, 62, 127), note(100, 62, 0)]);
+        assert!(pcm[900..].iter().any(|s| s[0].abs() > 0.01));
+        synth.set_automated_parameter(mode, 0.);
+        synth.process(&mut pcm, &[note(0, 60, 127)]);
+        synth.set_automated_parameter(mode, 0.5);
+        synth.process(&mut pcm, &[note(0, 60, 0), note(10, 69, 0)]);
+        assert!(pcm[900..].iter().all(|s| *s == [0.; 2]));
+    });
+}
+
+#[test]
+fn routing_flux_to_space_includes_the_reverb_in_a_dry_patch_tail() {
+    let mut flux = prepared(11, &[("space", 0.)]);
+    let dry = flux.tail_frames();
+    let target = index(11, "target");
+    flux.set_automated_parameter(target, 2. / 3.);
+    assert_eq!(flux.tail_frames(), dry + u64::from(RATE) * 3);
+    assert!(
+        ndms_instruments::automation_release_frames(11, target, 2. / 3., RATE.into())
+            >= flux.tail_frames()
+    );
+    flux.set_automated_parameter(target, 1.);
+    assert_eq!(flux.tail_frames(), dry);
+}

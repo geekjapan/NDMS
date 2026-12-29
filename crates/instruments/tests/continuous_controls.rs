@@ -24,7 +24,7 @@ fn prepared(kind: i32, values: &[f32]) -> Instrument {
 #[test]
 fn stable_controls_match_a_saved_patch_and_leave_structural_choices_alone() {
     for (kind, control, configuration) in [
-        (0, "cutoff", "wave"),
+        (0, "cutoff", "view"),
         (6, "fil2freq", "osc1wave"),
         (7, "filfreq", "filtype"),
         (9, "drel", "algo"),
@@ -40,7 +40,11 @@ fn stable_controls_match_a_saved_patch_and_leave_structural_choices_alone() {
         let row = REGISTRATIONS.iter().find(|r| r.kind == kind).unwrap();
         let init: Vec<_> = row.parameters.iter().map(|p| p.default).collect();
         let index = |id| row.parameters.iter().position(|p| p.id == id).unwrap();
-        assert_eq!(named_automation_parameter(kind, index(configuration)), None);
+        let expected = (kind == 11).then_some(configuration);
+        assert_eq!(
+            named_automation_parameter(kind, index(configuration)),
+            expected
+        );
         assert_eq!(
             named_automation_parameter(kind, index(control)),
             Some(control)
