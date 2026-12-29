@@ -587,6 +587,15 @@ impl BrowserState {
         });
     }
 
+    /// Lists plug-ins from earlier scans that this project has not reviewed.
+    pub(crate) fn list_unreviewed(&mut self, plugins: Vec<ndms_plugins::PluginDescriptor>) {
+        self.devices.unreviewed = plugins;
+    }
+
+    pub(crate) fn take_plugin_review(&mut self) -> Option<ndms_plugins::PluginId> {
+        self.devices.review.take()
+    }
+
     pub(crate) fn mark_clip_source(&mut self, path: Option<PathBuf>) {
         self.clip_source = path;
     }

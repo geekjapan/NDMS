@@ -1394,6 +1394,8 @@ impl Desktop {
         }));
         let stamp = workspace.session.stamp();
         let plugins = self.device_editor.browser_plugin_catalog(stamp.generation);
+        self.browser
+            .list_unreviewed(self.settings.unreviewed_plugins(ctx, &plugins));
         let side = self.settings.preview().dock_placement.browser;
         self.browser.side = side;
         let edge = dock::Edge::Browser(side);
@@ -1465,6 +1467,17 @@ impl Desktop {
             .inner;
         if !commands.is_empty() {
             actions.push(Action::PanelCommands(stamp, commands));
+        }
+        if let Some(id) = self.browser.take_plugin_review()
+            && let Some(format) = id.binary_format()
+            && let Some(path) = self.settings.unreviewed_file(id)
+        {
+            self.device_editor.select_discovered_plugin(
+                &workspace.session,
+                format,
+                path.to_owned(),
+            );
+            self.settings.open_plugins();
         }
         if let Some(insert) = self.browser.modular.insert.take() {
             actions.push(Action::AddBrowserModulator(insert));

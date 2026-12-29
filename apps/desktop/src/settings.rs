@@ -2449,6 +2449,7 @@ pub struct Settings {
     shortcut_editor: shortcuts::Editor,
     plugin_visibility_editor: plugin_visibility::Editor,
     plugin_scan_editor: plugin_scan::Editor,
+    browser_scans: plugin_scan::Editor,
     plugin_scan_root: Option<PathBuf>,
     pub(crate) plugin_catalog: std::sync::Arc<plugin_scan::Store>,
     midi_inventory: Option<Result<ndms_io::MidiInventory, String>>,
@@ -2783,6 +2784,34 @@ impl Settings {
 
     pub(crate) fn open_plugins(&mut self) {
         self.open_page(Page::Plugins);
+    }
+
+    /// Lists plug-ins from earlier scans whose file is unchanged and not yet approved.
+    /// The list is display metadata. It never allows a plug-in to load.
+    pub(crate) fn unreviewed_plugins(
+        &mut self,
+        ctx: &Context,
+        approved: &[ndms_plugins::PluginDescriptor],
+    ) -> Vec<ndms_plugins::PluginDescriptor> {
+        self.browser_scans
+            .refresh_history(ctx, &self.plugin_catalog, || {
+                self.current
+                    .plugin_scan_paths
+                    .roots(self.plugin_scan_root.as_deref())
+            });
+        let mut known: std::collections::HashSet<_> =
+            approved.iter().map(|plugin| plugin.id).collect();
+        self.browser_scans
+            .previous()
+            .filter(|(plugin, _)| known.insert(plugin.id))
+            .map(|(plugin, _)| plugin.clone())
+            .collect()
+    }
+
+    pub(crate) fn unreviewed_file(&self, id: ndms_plugins::PluginId) -> Option<&Path> {
+        self.browser_scans
+            .previous()
+            .find_map(|(plugin, path)| (plugin.id == id).then_some(path))
     }
 
     pub(crate) fn open_shortcuts(&mut self) {
@@ -3244,6 +3273,9 @@ impl Settings {
                 setup.normalize();
                 !setup.is_empty()
             });
+            if draft.plugin_scan_paths != self.current.plugin_scan_paths {
+                self.browser_scans = plugin_scan::Editor::default();
+            }
             self.current = Preferences {
                 mcp_listener: self.current.mcp_listener.take(),
                 last_update_check: self.current.last_update_check,

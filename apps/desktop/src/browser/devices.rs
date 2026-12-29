@@ -29,6 +29,9 @@ use crate::theme;
 use crate::workspace_ui::project_focus;
 
 const OTHER: &str = "Other";
+const REVIEW_REQUIRED: &str = "Review required";
+const REVIEW_HINT: &str =
+    "Found by an earlier scan. Review its file before using it in this project.";
 const INSTRUMENTS: &[(&str, &[&str])] = &[
     (
         "Synths",
@@ -125,6 +128,9 @@ pub(super) struct State {
     last_row_click: Option<(egui::Id, f64)>,
     confirm_trash: Option<SavedEntry>,
     trash_page: Option<TrashPage>,
+    /// Plug-ins from earlier scans. They are listed, but nothing here can add or load them.
+    pub(super) unreviewed: Vec<PluginDescriptor>,
+    pub(super) review: Option<PluginId>,
 }
 
 #[derive(Clone, Default)]
@@ -262,6 +268,7 @@ struct Row {
     category: &'static str,
     alias: &'static str,
     vendor: Option<String>,
+    unreviewed: bool,
 }
 
 impl Row {
@@ -361,7 +368,7 @@ impl Row {
 pub(super) fn palette_builtins(
     stage: DeviceKind,
 ) -> impl Iterator<Item = (i32, String, &'static str, &'static str)> {
-    catalog(stage, &[])
+    catalog(stage, &[], &[])
         .into_iter()
         .filter_map(|row| match row.source {
             Source::Builtin(kind) => Some((kind, row.name, row.alias, row.category)),
@@ -425,7 +432,11 @@ fn builtin_type(slug: &str) -> &'static str {
     }
 }
 
-fn catalog(stage: DeviceKind, plugins: &[PluginDescriptor]) -> Vec<Row> {
+fn catalog(
+    stage: DeviceKind,
+    plugins: &[PluginDescriptor],
+    unreviewed: &[PluginDescriptor],
+) -> Vec<Row> {
     let (categories, prefix) = match stage {
         DeviceKind::Instrument => (INSTRUMENTS, "instrument"),
         DeviceKind::Audio => (AUDIO, "audio"),
@@ -459,10 +470,13 @@ fn catalog(stage: DeviceKind, plugins: &[PluginDescriptor]) -> Vec<Row> {
                     .unwrap_or(OTHER),
                 alias,
                 vendor: None,
+                unreviewed: false,
             }
         })
         .collect();
-    rows.extend(plugins.iter().filter_map(|plugin| {
+    let listed = plugins.iter().map(|plugin| (plugin, false));
+    let unreviewed = unreviewed.iter().map(|plugin| (plugin, true));
+    rows.extend(listed.chain(unreviewed).filter_map(|(plugin, unreviewed)| {
         if crate::settings::plugin_visibility::plugin_stage(plugin)? != stage {
             return None;
         }
@@ -478,6 +492,7 @@ fn catalog(stage: DeviceKind, plugins: &[PluginDescriptor]) -> Vec<Row> {
                 PluginId::AppleLowPass => Some("Apple".into()),
                 _ => plugin.vendor.clone(),
             },
+            unreviewed,
         })
     }));
     rows
@@ -514,10 +529,12 @@ fn visible_rows(
     rows.retain(|row| row.enabled(visibility) && row.matches(stage, page, filter, options, terms));
     if !groups.is_empty() {
         rows.sort_by_key(|row| {
-            page.plugins
+            let priority = page
+                .plugins
                 .priority
                 .iter()
-                .position(|format| row.format() == Some(*format))
+                .position(|format| row.format() == Some(*format));
+            (row.unreviewed, priority)
         });
         let mut shown = BTreeSet::new();
         rows.retain(|row| {
@@ -733,7 +750,7 @@ impl State {
         };
         let mut changed = false;
         let mut commands = Vec::new();
-        let mut rows = catalog(stage, target.plugins);
+        let mut rows = catalog(stage, target.plugins, &self.unreviewed);
         if ui.available_height() < 360.0 {
             ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
         }
@@ -967,6 +984,7 @@ impl State {
                             };
                             preview_rows.record(&response, item, play);
                             if !target.blocked
+                                && !row.unreviewed
                                 && row.enabled(target.plugin_visibility)
                                 && response.drag_started_by(egui::PointerButton::Primary)
                             {
@@ -1012,7 +1030,11 @@ impl State {
                             {
                                 self.notice = None;
                                 self.last_row_click = None;
-                                if stage == DeviceKind::Instrument && !target.blocked {
+                                if let Source::Plugin(id) = row.source
+                                    && row.unreviewed
+                                {
+                                    self.review = (!target.blocked).then_some(id);
+                                } else if stage == DeviceKind::Instrument && !target.blocked {
                                     row.drag_source(stage).queue(
                                         ui.ctx(),
                                         target.session.stamp(),
@@ -1283,7 +1305,10 @@ impl State {
         let stages = [DeviceKind::Instrument, DeviceKind::Audio, DeviceKind::Midi];
         for (page, stage) in self.pages.iter_mut().zip(stages) {
             if page.category == Some(OTHER)
-                && !offers_other(&catalog(stage, target.plugins), target.plugin_visibility)
+                && !offers_other(
+                    &catalog(stage, target.plugins, &self.unreviewed),
+                    target.plugin_visibility,
+                )
             {
                 page.category = None;
             }
@@ -1456,8 +1481,17 @@ fn device_row(
         || row.detail.to_owned(),
         |vendor| format!("{} · {vendor}", row.detail),
     );
+    let (detail, tag) = if row.unreviewed {
+        (format!("{detail} · {REVIEW_REQUIRED}"), REVIEW_REQUIRED)
+    } else {
+        (detail, row.detail)
+    };
     let width = width.max(0.0);
-    let mut button = Button::new(RichText::new(&name).size(13.0))
+    let mut title = RichText::new(&name).size(13.0);
+    if row.unreviewed {
+        title = title.color(theme::MUTED);
+    }
+    let mut button = Button::new(title)
         .sense(egui::Sense::click_and_drag())
         .truncate();
     let assigned = options.tags.assigned_tags(&row.key);
@@ -1484,7 +1518,7 @@ fn device_row(
     }
     if options.type_tags {
         let tag = ui.fonts_mut(|fonts| {
-            [&detail[..], row.detail].into_iter().find(|tag| {
+            [&detail[..], tag].into_iter().find(|tag| {
                 let label = fonts.layout_no_wrap((*tag).into(), font.clone(), theme::MUTED);
                 available
                     >= label.size().x
@@ -1506,15 +1540,17 @@ fn device_row(
     if !marks.text.is_empty() {
         button = button.right_text(marks);
     }
-    let action = if stage == DeviceKind::Instrument {
-        "Double-click to add"
-    } else {
-        "Add"
+    let (action, hint) = match (stage, row.unreviewed) {
+        (DeviceKind::Instrument, false) => {
+            ("Double-click to add", "Drag to a track or device chain")
+        }
+        (_, false) => ("Add", "Drag to a track or device chain"),
+        (DeviceKind::Instrument, true) => ("Double-click to review", REVIEW_HINT),
+        (_, true) => ("Review", REVIEW_HINT),
     };
-    let response = ui.add_sized([width, 20.0], button).on_hover_text(format!(
-        "{action} {} · {detail}\nDrag to a track or device chain",
-        row.name
-    ));
+    let response = ui
+        .add_sized([width, 20.0], button)
+        .on_hover_text(format!("{action} {} · {detail}\n{hint}", row.name));
     if stage == DeviceKind::Instrument {
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
         ui.ctx().accesskit_node_builder(response.id, |node| {
@@ -1590,7 +1626,7 @@ mod tests {
             .collect();
         let options = Preferences::default();
         let results = |page: &Page, terms: &[&str]| {
-            let mut rows = catalog(DeviceKind::Audio, &descriptors);
+            let mut rows = catalog(DeviceKind::Audio, &descriptors, &[]);
             visible_rows(
                 &mut rows,
                 DeviceKind::Audio,

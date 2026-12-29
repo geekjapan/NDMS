@@ -15,6 +15,9 @@ mod category_tests;
 mod device_preview_tests;
 #[path = "factory_preset_tests.rs"]
 mod factory_preset_tests;
+#[cfg(target_os = "linux")]
+#[path = "scan_history_tests.rs"]
+mod scan_history_tests;
 
 fn context() -> Context {
     let ctx = Context::default();
