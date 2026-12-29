@@ -576,6 +576,7 @@ impl Index {
                 cancel: Default::default(),
                 receive,
                 prioritize,
+                thread: Scan::default(),
             }),
             skipped: skipped.into_iter().collect(),
             total,
