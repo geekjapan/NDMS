@@ -557,6 +557,85 @@ fn pattern_off_grid_only_shows_a_mark_until_a_hit_is_painted() {
 }
 
 #[test]
+fn pattern_wheel_groups_notches_for_400_ms_and_preserves_pressure() {
+    let mut editor = PatternUi::new();
+    let mut manifest = editor.session.document().manifest().clone();
+    let note = &mut manifest["tracks"][0]["midiClips"][0]["notes"][0];
+    note["mpe"]["pressure"] = json!([0.0, 0.2, 0.125, 0.8]);
+    note["releaseVelocity"] = json!(0.7);
+    editor.session =
+        ProjectSession::new(editor.session.document().with_manifest(manifest).unwrap());
+    editor.selection.track = editor.session.track_id(0).unwrap();
+    let before = editor.notes().clone();
+    let point = editor.text("01", Some("C4"));
+    let nudge = |editor: &mut PatternUi| {
+        let commands = editor
+            .draw(
+                vec![
+                    Event::PointerMoved(point),
+                    Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: vec2(0., 1.),
+                        modifiers: Modifiers::CTRL,
+                    },
+                ],
+                Modifiers::CTRL,
+            )
+            .1;
+        editor.apply(&commands);
+    };
+    nudge(&mut editor);
+    editor.frame += 20;
+    nudge(&mut editor);
+    let pair = editor.notes().clone();
+    assert!((pair[0]["velocity"].as_f64().unwrap() - (0.4 + 8.0 / 127.0)).abs() < 1e-9);
+    assert_eq!(pair[0]["mpe"], before[0]["mpe"]);
+    assert_eq!(pair[0]["releaseVelocity"], before[0]["releaseVelocity"]);
+    editor.frame += 25;
+    nudge(&mut editor);
+    editor.session.undo(editor.session.stamp()).unwrap();
+    assert_eq!(editor.notes(), &pair);
+    editor.session.undo(editor.session.stamp()).unwrap();
+    assert_eq!(editor.notes(), &before);
+    editor.session.redo(editor.session.stamp()).unwrap();
+    editor.reopen();
+    assert_eq!(editor.notes(), &pair);
+}
+
+#[test]
+fn pattern_diagonal_paint_samples_the_first_position_inside_each_crossed_step() {
+    for reverse in [false, true] {
+        let mut editor = PatternUi::new();
+        let mut start = editor.text("02", Some("C4"));
+        let mut end = editor.text("05", Some("C4"));
+        if reverse {
+            std::mem::swap(&mut start, &mut end);
+        }
+        start.y += 12.;
+        end.y -= 12.;
+        assert!(editor.pointer(start, true, Modifiers::NONE).is_empty());
+        let commands = editor.pointer(end, false, Modifiers::NONE);
+        editor.apply(&commands);
+        let mut velocities: Vec<_> = array(editor.notes())[3..]
+            .iter()
+            .map(|n| n["velocity"].as_f64().unwrap())
+            .collect();
+        if reverse {
+            velocities.reverse();
+        }
+        assert_eq!(velocities.len(), 4);
+        let initial = velocities[0];
+        // The pointer enters steps two, three and four at 1/6, 1/2 and 5/6 of the line.
+        for (velocity, rise) in velocities[1..].iter().zip([4., 12., 20.]) {
+            assert!(
+                (velocity - initial - rise / 34.).abs() < 0.025,
+                "{velocities:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn pattern_command_wheel_nudges_a_hit_and_escape_cancels_a_stroke() {
     let mut editor = PatternUi::new();
     let point = editor.text("01", Some("C4"));
