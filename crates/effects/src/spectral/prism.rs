@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::parameter_index;
+use crate::idle::{SleepGate, replay};
 use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, ProcessContext, Processor};
 use std::f32::consts::SQRT_2;
 use std::f64::consts::PI;
@@ -372,7 +373,7 @@ struct Prism {
     xovers: [f32; 2],
     mix: f32,
     output: f32,
-    quiet: usize,
+    gate: SleepGate,
     reduction: [f32; 3],
     meter: Option<PrismMeter>,
 }
@@ -420,7 +421,7 @@ pub(super) fn prepare(
         xovers: [0.0; 2],
         mix: 1.0,
         output: 1.0,
-        quiet: 0,
+        gate: SleepGate::default(),
         reduction: [0.0; 3],
         meter: None,
     };
@@ -444,14 +445,8 @@ impl Prism {
         self.xovers
             .map(|value| Crossover::at(value.exp(), self.rate))
     }
-}
 
-impl Processor for Prism {
-    fn is_idle(&self) -> bool {
-        self.quiet > 16_384
-    }
-
-    fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+    fn run(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         self.reduction = [0.0; 3];
         let p = self.params;
         let count = 3 - (p[2] * 2.0).round() as usize;
@@ -464,21 +459,7 @@ impl Processor for Prism {
             .filter(|key| key.frames.len() >= frames.len());
         let sc_gain = sc.map_or(1.0, |key| 10.0_f32.powf(key.gain_db / 20.0));
         let latency = self.latency_frames();
-        let in_silent = frames.iter().flatten().all(|value| value.abs() <= 1.0e-5);
-        let key_silent = sc.is_none_or(|key| {
-            key.frames
-                .iter()
-                .flatten()
-                .all(|value| value.abs() <= 1.0e-5)
-        });
         let delay_len = self.delay.len();
-        if in_silent && key_silent && self.is_idle() {
-            for _ in frames {
-                self.delay[self.write] = [[0.0; 2]; 3];
-                self.write = (self.write + 1) % delay_len;
-            }
-            return;
-        }
 
         if let Some(meter) = &mut self.meter {
             meter.boost = [0.0; 3];
@@ -501,7 +482,6 @@ impl Processor for Prism {
         }
         let targets = [low.ln(), high.ln()];
         let mut c = self.coefficients();
-        let mut out_silent = true;
         for (index, frame) in frames.iter_mut().enumerate() {
             if self.control == 0 {
                 self.control = 16;
@@ -565,7 +545,6 @@ impl Processor for Prism {
                 } else {
                     value
                 };
-                out_silent &= frame[channel].abs() <= 1.0e-5;
                 if let Some(meter) = &mut self.meter {
                     peaks[channel] = peaks[channel].max(frame[channel].abs());
                     if value.abs() > frame[channel].abs() {
@@ -620,11 +599,50 @@ impl Processor for Prism {
                 band.mean_square = 0.0;
             }
         }
-        self.quiet = if in_silent && out_silent {
-            self.quiet.saturating_add(frames.len())
-        } else {
-            0
-        };
+    }
+}
+
+impl Processor for Prism {
+    fn is_idle(&self) -> bool {
+        self.gate.is_asleep()
+    }
+
+    fn set_ramp_frames(&mut self, frames: usize) {
+        self.gate.call.announce(frames);
+    }
+
+    fn skip_silence(&mut self, frames: usize) {
+        self.gate.skip(frames);
+    }
+
+    fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        if frames.is_empty() {
+            return;
+        }
+        let remaining = self.gate.enter(frames.len());
+        let silent = crate::quiet_audio(frames)
+            && context.sidechain.is_none_or(|key| {
+                key.frames.len() < frames.len() || crate::quiet_audio(&key.frames[..frames.len()])
+            });
+        if silent && self.gate.sleeps() {
+            self.reduction = [0.0; 3];
+            for _ in frames {
+                self.delay[self.write] = [[0.0; 2]; 3];
+                self.write = (self.write + 1) % self.delay.len();
+            }
+            self.gate.sleep();
+            return;
+        }
+        let slept = self.gate.wake();
+        if slept > 0 {
+            let meter = self.meter.take();
+            replay(slept, remaining, context, |silence, context, _| {
+                self.run(silence, context);
+            });
+            self.meter = meter;
+        }
+        self.run(frames, context);
+        self.gate.observe(silent && crate::quiet_audio(frames));
     }
 
     fn scope_layout(&self) -> Option<crate::ScopeLayout> {
@@ -687,7 +705,7 @@ impl Processor for Prism {
         self.delay.fill([[0.0; 2]; 3]);
         self.write = 0;
         self.control = 0;
-        self.quiet = 0;
+        self.gate = SleepGate::default();
         self.xovers = [
             crossover_hz(self.params[3]).ln() as f32,
             crossover_hz(self.params[4]).ln() as f32,
@@ -714,11 +732,8 @@ impl Processor for Prism {
 
     fn set_parameter(&mut self, index: u32, value: f32) {
         if let Some(parameter) = self.params.get_mut(index as usize) {
-            let value = value.clamp(0.0, 1.0);
-            if *parameter != value {
-                *parameter = value;
-                self.quiet = 0;
-            }
+            *parameter = value.clamp(0.0, 1.0);
+            self.gate.stay_awake();
         }
     }
 }

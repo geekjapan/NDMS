@@ -66,26 +66,29 @@ impl Harness {
     }
 
     fn frame(&mut self, events: Vec<Event>) -> TreeUpdate {
-        self.ctx
-            .run(
-                egui::RawInput {
-                    events,
-                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, self.size)),
-                    ..Default::default()
-                },
-                |ctx| {
-                    let mut deferred = Vec::new();
-                    let mut drawn = Vec::new();
-                    self.app.shortcuts(ctx, &mut deferred);
-                    self.app.draw(ctx, &mut drawn);
-                    for action in drawn.into_iter().chain(deferred) {
-                        self.app.dispatch(action, ctx);
-                    }
-                },
-            )
+        self.output(events)
             .platform_output
             .accesskit_update
             .unwrap()
+    }
+
+    fn output(&mut self, events: Vec<Event>) -> egui::FullOutput {
+        self.ctx.run(
+            egui::RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, self.size)),
+                ..Default::default()
+            },
+            |ctx| {
+                let mut deferred = Vec::new();
+                let mut drawn = Vec::new();
+                self.app.shortcuts(ctx, &mut deferred);
+                self.app.draw(ctx, &mut drawn);
+                for action in drawn.into_iter().chain(deferred) {
+                    self.app.dispatch(action, ctx);
+                }
+            },
+        )
     }
 
     fn click(&mut self, tree: &TreeUpdate, label: &str) -> TreeUpdate {
@@ -248,4 +251,285 @@ fn maximized_view_keeps_modal_and_floating_mixer_and_refuses_floating_clip() {
     assert!(node(&rejected, "Dock clip editor").is_some());
     assert!(node(&rejected, "Arrangement").is_some());
     assert!(node(&rejected, RESTORE).is_none());
+}
+
+impl Harness {
+    fn session_clip() -> Self {
+        let mut h = Self::new();
+        let mut data = manifest("Arrangement only");
+        data["sceneCount"] = json!(2);
+        data["tracks"][0]["sessionSlots"] = json!([{
+            "scene":0, "name":"Session only", "lengthBeats":4, "notes":[]
+        }]);
+        h.app
+            .replace(ProjectDocument::new().with_manifest(data).unwrap(), &h.ctx);
+        h.app.view = View::Session;
+        h.app.editor_visible = true;
+        h.app.devices_detail_visible = false;
+        let ws = h.app.workspace.as_mut().unwrap();
+        let track = ws.session.track_id(0).unwrap();
+        ws.arrangement.selection = Some(crate::arrangement::Selection {
+            track,
+            clip: Some(0),
+        });
+        h.app
+            .studio
+            .select_slot_for_test(ws.session.stamp(), track, 0);
+        h
+    }
+}
+
+#[test]
+fn f2008_session_clip_and_pattern_restore_the_split_from_menu_header_and_keyboard() {
+    let mut h = Harness::session_clip();
+    let tree = h.frame(vec![]);
+    assert!(node(&tree, "Keys / Session only").is_some());
+    let mut menu = h.view_menu(&tree);
+    menu.nodes.retain(|(_, n)| n.toggled().is_some());
+    let full = h.click(&menu, EXPAND);
+    assert!(node(&full, RESTORE).is_some());
+    assert!(node(&full, "Reset browser width").is_none());
+    let split = h.shortcut();
+    assert!(node(&split, "Reset browser width").is_some());
+    let pattern = h.click(&split, "Pattern");
+    let full = h.shortcut();
+    for tree in [&pattern, &full, &h.click(&full, RESTORE)] {
+        assert_eq!(
+            node(tree, "Pattern").unwrap().1.toggled(),
+            Some(accesskit::Toggled::True)
+        );
+        assert!(node(tree, "Keys / Session only").is_some());
+    }
+    h.shortcut();
+    let ws = h.app.workspace.as_ref().unwrap();
+    h.app
+        .studio
+        .select_slot_for_test(ws.session.stamp(), ws.session.track_id(0).unwrap(), 1);
+    let empty = h.frame(vec![]);
+    assert!(node(&empty, RESTORE).is_none() && node(&empty, EXPAND).is_none());
+    assert!(node(&empty, "Reset browser width").is_some());
+}
+
+#[test]
+fn f2003_session_detaches_from_devices_without_editing_the_arrangement() {
+    let mut h = Harness::session_clip();
+    let first = h.frame(vec![]);
+    let devices = h.click(&first, "Devices");
+    let floating = h.click(&devices, "Open detail in its own window");
+    assert!(node(&floating, "Dock clip editor").is_some());
+    assert!(node(&floating, "Keys / Session only").is_some());
+    assert!(node(&floating, "Open clips").is_none());
+    let docked = h.click(&floating, "Dock clip editor");
+    assert_eq!(
+        node(&docked, "Devices").unwrap().1.toggled(),
+        Some(accesskit::Toggled::True)
+    );
+    assert!(!h.app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
+fn f2003_session_menu_and_alternate_key_round_trip_the_clip() {
+    let mut h = Harness::session_clip();
+    let mut prefs = serde_json::to_value(&h.app.settings.current).unwrap();
+    prefs["alternate_shortcuts"]["view.popOutDetail"] =
+        json!(egui::KeyboardShortcut::new(Modifiers::COMMAND, Key::F9));
+    h.app.settings.current = serde_json::from_value(prefs).unwrap();
+    let clip = h.frame(vec![]);
+    let menu = h.view_menu(&clip);
+    let label = menu
+        .nodes
+        .iter()
+        .filter_map(|(_, n)| n.label().or(n.value()))
+        .find(|label| label.starts_with("Open detail in its own window ") && label.contains("F9"))
+        .unwrap();
+    let floating = h.click(&menu, label);
+    assert!(node(&floating, "Dock clip editor").is_some());
+    assert!(node(&floating, "Keys / Session only").is_some());
+    h.frame(vec![Event::Key {
+        key: Key::F9,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    }]);
+    let docked = h.frame(vec![]);
+    assert!(node(&docked, "Dock clip editor").is_none());
+    assert!(node(&docked, "Keys / Session only").is_some());
+    assert!(!h.app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
+fn f2154_cycle_detail_follows_panel_focus_and_preserves_the_clip() {
+    let mut h = Harness::new();
+    let first = h.frame(vec![]);
+    let pos = bounds(&first, "Devices").center();
+    h.frame(vec![Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        h.frame(vec![Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+    assert!(h.app.devices_detail_visible);
+    for expected in [false, true] {
+        assert!(
+            h.app.detail_has_focus(&h.ctx),
+            "detail focus before {expected}"
+        );
+        h.frame(
+            [true, false]
+                .map(|pressed| Event::Key {
+                    key: Key::Tab,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                })
+                .into(),
+        );
+        h.frame(vec![]);
+        assert_eq!(h.app.devices_detail_visible, expected);
+    }
+    assert_eq!(
+        h.app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .arrangement
+            .selection
+            .as_ref()
+            .unwrap()
+            .clip,
+        Some(0)
+    );
+}
+
+#[test]
+fn f2024_docked_outlines_stay_above_the_panel_contents() {
+    let mut h = Harness::new();
+    h.size = vec2(1500., 1000.);
+    h.app.dispatch(Action::ToggleAssistant, &h.ctx);
+    h.frame(vec![]);
+    for topic in [
+        "nota-manual:en/editing/piano-roll#notes",
+        "nota-manual:en/views/mixer#compact-strips",
+    ] {
+        let action = h.app.assistant.start_manual_topic(topic);
+        h.app.dispatch(Action::Assistant(action), &h.ctx);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let shapes = h.output(vec![]).shapes;
+        let (index, outline) = shapes
+            .iter()
+            .enumerate()
+            .find_map(|(index, shape)| {
+                crate::connections::assistant_manual::outlines(std::slice::from_ref(shape))
+                    .first()
+                    .map(|rect| (index, *rect))
+            })
+            .expect(topic);
+        assert!(outline.width() > 600., "{topic}: {outline:?}");
+        for edge in [
+            outline.center_top(),
+            outline.center_bottom(),
+            outline.left_center(),
+            outline.right_center(),
+        ] {
+            let cover = shapes[index + 1..].iter().find(|shape| {
+                shape.clip_rect.contains(edge)
+                    && matches!(&shape.shape, egui::Shape::Rect(rect)
+                        if rect.fill.is_opaque() && rect.rect.contains(edge))
+            });
+            assert!(cover.is_none(), "{topic}: {edge:?} is under {cover:?}");
+        }
+    }
+}
+
+#[test]
+fn f2024_step_card_stays_in_view_when_the_editor_shortens_the_assistant() {
+    let mut h = Harness::new();
+    h.size = vec2(1500., 760.);
+    h.app.dispatch(Action::ToggleAssistant, &h.ctx);
+    let tree = h.frame(vec![]);
+    let search = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.placeholder() == Some("Search manual"))
+        .unwrap()
+        .0;
+    h.frame(vec![Event::AccessKitActionRequest(
+        accesskit::ActionRequest {
+            action: accesskit::Action::Focus,
+            target: search,
+            data: None,
+        },
+    )]);
+    h.frame(vec![Event::Text("write a few notes".into())]);
+    let tree = h.frame(vec![]);
+    let tree = h.click(&tree, "Search");
+    h.click(&tree, "Show me");
+    for step in ["Step 1 of 3", "Step 2 of 3", "Step 3 of 3"] {
+        h.frame(vec![]);
+        let tree = h.frame(vec![]);
+        let pane = Rect::from_min_max(
+            bounds(&tree, "Close Assistant").left_bottom(),
+            bounds(&tree, "Open clips").right_top(),
+        );
+        for label in [step, "Done"] {
+            let rect = bounds(&tree, label);
+            assert!(
+                rect.top() >= pane.top() && rect.bottom() <= pane.bottom(),
+                "{label} at {rect:?} is outside {pane:?}"
+            );
+        }
+        if step != "Step 3 of 3" {
+            h.click(&tree, "Next");
+        }
+    }
+}
+
+#[test]
+fn f2008_assistant_stays_beside_the_filled_editor_and_guides_restore_what_they_need() {
+    let mut h = Harness::new();
+    h.size = vec2(1500., 1000.);
+    h.app.scripts_visible = true;
+    h.frame(vec![]);
+    let before = h.app.workspace.as_ref().unwrap().session.stamp();
+    let full = h.shortcut();
+    assert!(node(&full, RESTORE).is_some());
+    h.app.dispatch(Action::ToggleAssistant, &h.ctx);
+    h.frame(vec![]);
+    let tree = h.frame(vec![]);
+    let close = bounds(&tree, "Close Assistant");
+    assert!(close.left() > bounds(&tree, "Open clips").right());
+    let scripts = bounds(&tree, "Close Scripts");
+    assert!(scripts.left() > bounds(&tree, "Open clips").right());
+    assert!(scripts.bottom() <= close.top());
+    for label in SPLIT_CONTROLS {
+        assert!(node(&tree, label).is_none(), "{label}");
+    }
+
+    let guide = |h: &mut Harness, topic: &str| {
+        let action = h.app.assistant.start_manual_topic(topic);
+        h.app.dispatch(Action::Assistant(action), &h.ctx);
+        h.frame(vec![]);
+        h.frame(vec![])
+    };
+    let tree = guide(&mut h, "nota-manual:en/editing/piano-roll#clip-boundaries");
+    assert!(h.app.clip_maximized);
+    assert!(node(&tree, "Step 1 of 1").is_some() || node(&tree, "Done").is_some());
+    let tree = guide(&mut h, "nota-manual:en/views/mixer#compact-strips");
+    assert!(!h.app.clip_maximized);
+    assert!(node(&tree, "Hide mixer").is_some());
+    h.click(&tree, "Done");
+    h.shortcut();
+    assert!(h.app.clip_maximized);
+    let tree = guide(&mut h, "nota-manual:en/ai/separate-stems");
+    assert!(!h.app.clip_maximized);
+    assert!(node(&tree, "Arrangement").is_some());
+    let ws = h.app.workspace.as_ref().unwrap();
+    assert_eq!(ws.session.stamp(), before);
+    assert_eq!(ws.arrangement.selection.unwrap().clip, Some(0));
 }

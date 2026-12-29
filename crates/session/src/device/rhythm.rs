@@ -33,8 +33,8 @@ const VOICES: usize = 8;
 const BANKS: usize = 4;
 const STEPS: usize = 16;
 const BANK_BYTES: usize = VOICES * STEPS * 3;
-const MACRO_START: usize = 85;
-const BANK_PARAM: usize = 93;
+pub(super) const MACRO_START: usize = 85;
+pub(super) const BANK_PARAM: usize = 93;
 const PARAM_COUNT: usize = 95;
 const MASK_TAGS: [&[u8]; 2] = [b"RFX1", b"RMC1"];
 

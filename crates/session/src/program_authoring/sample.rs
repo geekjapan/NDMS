@@ -205,7 +205,7 @@ fn references_sample(
     }
 }
 
-fn sample_bytes(bytes: &[u8], limit: usize, seconds: usize) -> Option<usize> {
+pub(crate) fn sample_bytes(bytes: &[u8], limit: usize, seconds: usize) -> Option<usize> {
     let data = bytes.get(HEADER..)?;
     let rate = ndms_custom::sample_wav::sample_rate(bytes, data.len())?;
     (data.len() <= limit

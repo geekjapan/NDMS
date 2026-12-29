@@ -10,6 +10,7 @@ use serde_json::json;
 use crate::settings::Language;
 use crate::studio::{StudioInput, StudioState};
 
+mod cables;
 mod cv;
 mod racks;
 mod scope;
@@ -176,7 +177,7 @@ fn frame(
                     Language::English,
                     crate::studio::ModularCards {
                         headers: None,
-                        shortcuts: None,
+                        shortcuts: Some(&Default::default()),
                         activity: None,
                         editor: devices,
                         editable,

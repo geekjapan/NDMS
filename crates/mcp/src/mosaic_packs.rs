@@ -386,7 +386,7 @@ pub fn mosaic_escape(value: &str) -> String {
     encoded
 }
 
-fn mosaic_unescape(token: &str) -> Option<String> {
+pub fn mosaic_unescape(token: &str) -> Option<String> {
     let mut output = Vec::with_capacity(token.len());
     let mut input = token.as_bytes().iter().copied();
     while let Some(byte) = input.next() {
