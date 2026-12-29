@@ -65,7 +65,7 @@ use library::{Entry, Preferences, Scan, normalize, scan, supported};
 use navigation::{Files, KeyAction, Mode, Row};
 use presets::PresetState;
 
-pub(crate) const AUDIO_EXTENSIONS: &[&str] = &["wav", "aif", "aiff", "flac", "mp3"];
+pub(crate) const AUDIO_EXTENSIONS: &[&str] = &["wav", "wave", "aif", "aiff", "flac", "mp3"];
 
 pub(crate) struct BrowserAudio(pub PathBuf);
 
@@ -5723,11 +5723,13 @@ mod tests {
 
     #[test]
     fn a_local_drop_uses_the_arrangement_lane_and_beat_under_the_pointer() {
-        check_local_drop("wav", |path| {
-            let audio = drop_audio();
-            audio.write_wav(path).unwrap();
-            audio
-        });
+        for extension in ["wav", "wave"] {
+            check_local_drop(extension, |path| {
+                let audio = drop_audio();
+                audio.write_wav(path).unwrap();
+                audio
+            });
+        }
     }
 
     // AudioFile.cpp:28 and AudioImport.cpp:53

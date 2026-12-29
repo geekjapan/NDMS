@@ -434,7 +434,7 @@ impl Desktop {
         let Some(path) = path.or_else(|| {
             crate::chooser::FileDialog::new()
                 .set_title("Load a Chamber impulse response")
-                .add_filter("Audio", &["wav", "aif", "aiff", "flac", "mp3"])
+                .add_filter("Audio", crate::browser::AUDIO_EXTENSIONS)
                 .pick_file()
         }) else {
             return Ok(());
