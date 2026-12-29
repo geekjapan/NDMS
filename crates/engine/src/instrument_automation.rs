@@ -251,11 +251,17 @@ impl InstrumentAutomation {
         clock: AutomationClock<'_>,
         frame: u64,
         span: usize,
+        has_events: bool,
     ) {
         const { assert!(crate::MIX_FRAMES <= ndms_instruments::AURORA_BEND_FRAMES) }
         for lane in &mut self.aurora_bends {
             let block = match (lane.address, &mut *instrument) {
                 (Address::Instrument(_), TrackInstrument::Leaf(leaf)) => {
+                    if !has_events && span > 1 && leaf.active_voices() == Some(0) {
+                        let end = clock.beat(frame.saturating_add(span as u64 - 1));
+                        lane.applied = Some(lane.curve.value_at(end).clamp(0.0, 1.0));
+                        continue;
+                    }
                     leaf.aurora_bend_block(span)
                 }
                 (Address::ChainInstrument(chain, _), TrackInstrument::Rack(rack, _)) => {

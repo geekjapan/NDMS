@@ -242,15 +242,20 @@ fn parallel_voices_and_rack_children_keep_independent_bend_values() {
 #[test]
 fn bend_readback_follows_the_last_sample_until_suppression_or_cv_takes_over() {
     let doc = ramp(5);
-    let mut rendered = Renderer::prepare(&doc, RATE).unwrap();
-    let mut pcm = [[0.; 2]; 1092];
-    rendered.process(&mut pcm);
-    assert_eq!(
-        rendered.instrument_automation_value(0, 144),
-        Some(0.5 + 67. / 256.)
-    );
-
     let mut manifest = doc.manifest().clone();
+    let mut delayed = manifest.clone();
+    delayed["tracks"][0]["midiClips"][0]["notes"][0] = note(69, 127, 2100, 4500);
+    let mut pcm = [[0.; 2]; 1092];
+    for (project, silent) in [(&doc, false), (&doc.with_manifest(delayed).unwrap(), true)] {
+        let mut rendered = Renderer::prepare(project, RATE).unwrap();
+        rendered.process(&mut pcm);
+        assert_eq!(pcm.iter().flatten().all(|&x| x == 0.), silent);
+        assert_eq!(
+            rendered.instrument_automation_value(0, 144),
+            Some(0.5 + 67. / 256.)
+        );
+    }
+
     manifest["tracks"][0]["automation"][0]["suppressRead"] = json!(true);
     let suppressed = doc.with_manifest(manifest.clone()).unwrap();
     let dry = song(5, json!([]), json!([note(69, 127, 0, 4500)]));
