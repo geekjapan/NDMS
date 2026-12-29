@@ -227,9 +227,14 @@ impl ScriptPanel {
         self.mcp_drafts.iter().cloned().chain(reviewing).collect()
     }
 
-    pub(crate) fn unsaved_drafts(&self) -> bool {
+    fn unsaved_proposals(&self) -> bool {
         !self.mcp_drafts.decided.is_empty()
             || self.open_proposals().iter().any(|draft| !draft.saved)
+    }
+
+    /// Whether closing the project now would lose a proposal or typed text.
+    pub(crate) fn unsaved_drafts(&self) -> bool {
+        self.unsaved_proposals() || self.draft.as_ref().is_some_and(Draft::unsaved)
     }
 
     fn proposed_items(&self) -> Vec<ScriptDraft> {
@@ -244,18 +249,28 @@ impl ScriptPanel {
         &self,
         session: &'a ProjectSession,
     ) -> Cow<'a, ProjectDocument> {
-        let stored = self.unsaved_drafts().then(|| {
-            session.document_with_script_drafts(&self.proposed_items(), &self.mcp_drafts.decided)
-        });
-        match stored {
-            Some(Ok(Some(document))) => Cow::Owned(document),
-            _ => Cow::Borrowed(session.document()),
+        let mut document = Cow::Borrowed(session.document());
+        if let Some(draft) = self.draft.as_ref().filter(|draft| draft.unsaved())
+            && let Ok(command) = draft.typed(session)
+            && let Ok(preview) = session.preview(session.stamp(), &[command])
+        {
+            document = Cow::Owned(preview.document().clone());
         }
+        if self.unsaved_proposals()
+            && let Ok(Some(stored)) = ndms_session::document_with_script_drafts(
+                &document,
+                &self.proposed_items(),
+                &self.mcp_drafts.decided,
+            )
+        {
+            document = Cow::Owned(stored);
+        }
+        document
     }
 
     /// Write the waiting proposals beside their scripts before the project is saved.
     pub(crate) fn keep_drafts(&mut self, session: &mut ProjectSession) -> Result<bool, String> {
-        if !self.unsaved_drafts() {
+        if !self.unsaved_proposals() {
             return Ok(false);
         }
         self.sync_project(session);
@@ -277,8 +292,41 @@ impl ScriptPanel {
         Ok(before != after)
     }
 
-    /// Reviews end with a save. Proposals that this copy does not hold go on waiting.
+    /// Put typed text in the project before it is written and when Scripts closes, as Nota does
+    /// (MainWindow.Files.cs 361, MainWindow.Scripts.cs 79 and ScriptsPanel.cs 228-231). The editor
+    /// stays open. Text that has not been reviewed is not approved.
+    pub(crate) fn keep_typed_text(&mut self, session: &mut ProjectSession) -> Result<bool, String> {
+        if !self.draft.as_ref().is_some_and(Draft::unsaved) {
+            return Ok(false);
+        }
+        self.sync_project(session);
+        let Some(draft) = self.draft.as_ref().filter(|draft| draft.unsaved()) else {
+            return Ok(false);
+        };
+        if draft.updating_project_from_library {
+            self.recheck_library_twin()?;
+        }
+        let before = session.stamp();
+        let command = self.draft.as_ref().expect("typed text").typed(session)?;
+        self.store_draft(session, command, false)?;
+        let typed_name = self.draft.as_ref().expect("typed text").asset.name.clone();
+        self.adopt_stored_draft(session)?;
+        // The project holds the name without outer spaces. The field keeps what was typed.
+        let draft = self.draft.as_mut().expect("typed text");
+        if draft.asset.name == typed_name.trim() {
+            draft.saved.name.clone_from(&typed_name);
+            draft.asset.name = typed_name;
+        }
+        Ok(before != session.stamp())
+    }
+
+    /// Reviews end with a save. Proposals that this copy does not hold go on waiting, and an
+    /// editor stays open on the script it was editing.
     pub(crate) fn reset_for_saved_copy(&mut self, session: &ProjectSession) {
+        let editor = self
+            .draft
+            .take_if(|draft| draft.mcp_review.is_none())
+            .map(|draft| draft.after_save(session));
         let waiting: Vec<_> = self
             .open_proposals()
             .into_iter()
@@ -297,6 +345,7 @@ impl ScriptPanel {
             draft.revocable = false;
             self.mcp_drafts.put(draft);
         }
+        self.draft = editor;
     }
 
     pub(in crate::scripting) fn follow_scripts(&mut self, session: &ProjectSession) {
@@ -357,15 +406,58 @@ impl ScriptPanel {
 }
 
 impl Desktop {
-    /// Store waiting script drafts with the project that is about to be written.
-    pub(crate) fn keep_script_drafts(&mut self, ctx: &Context) {
+    /// Store typed text and waiting script drafts with the project that is about to be written.
+    /// The error says what only the open window still holds.
+    pub(crate) fn keep_script_drafts(&mut self, ctx: &Context) -> Result<(), String> {
+        let typed = self.keep_typed_script(ctx);
         let Some(workspace) = &mut self.workspace else {
-            return;
+            return typed;
         };
         match self.scripts.keep_drafts(&mut workspace.session) {
             Ok(true) => self.revision_changed_for_graph(ctx, GraphChange::Presentation),
             Ok(false) => {}
-            Err(error) => self.error("Could not save the script drafts", error),
+            Err(error) => {
+                return Err(format!("Could not save the script drafts. {error}"));
+            }
         }
+        typed
+    }
+
+    /// Leaving the project would drop text that it could not take.
+    pub(crate) fn can_leave_script_text(
+        &mut self,
+        kept: &Result<(), String>,
+        next: Option<&crate::Transition>,
+    ) -> bool {
+        match kept {
+            Err(error) if next.is_some() => {
+                self.error("Could not save project", error);
+                false
+            }
+            _ => true,
+        }
+    }
+
+    /// The project was written without this text. Say so in place of the success message.
+    pub(crate) fn report_script_text(&mut self, kept: Result<(), String>) {
+        if let Err(error) = kept {
+            self.error("Saved without the open script", error);
+        }
+    }
+
+    pub(crate) fn keep_typed_script(&mut self, ctx: &Context) -> Result<(), String> {
+        let Some(workspace) = &mut self.workspace else {
+            return Ok(());
+        };
+        match self.scripts.keep_typed_text(&mut workspace.session) {
+            Ok(true) => self.revision_changed_for_graph(ctx, GraphChange::Presentation),
+            Ok(false) => {}
+            Err(error) => {
+                return Err(format!(
+                    "The text in the script editor is not saved. {error}"
+                ));
+            }
+        }
+        Ok(())
     }
 }

@@ -1341,7 +1341,10 @@ impl Desktop {
         next: Option<&Transition>,
         note: Option<&str>,
     ) -> bool {
-        self.keep_script_drafts(ctx);
+        let kept = self.keep_script_drafts(ctx);
+        if !self.can_leave_script_text(&kept, next) {
+            return false;
+        }
         let Some(workspace) = &mut self.workspace else {
             return false;
         };
@@ -1359,6 +1362,7 @@ impl Desktop {
             }
             self.midi_monitor.project_saved(&workspace.session);
             self.status("No unsaved changes");
+            self.report_script_text(kept);
             return true;
         }
         let document = workspace.session.document();
@@ -1375,7 +1379,9 @@ impl Desktop {
                 return false;
             }
         };
-        self.finish_saved_copy(ctx, saved, Some(&backup), next)
+        let saved = self.finish_saved_copy(ctx, saved, Some(&backup), next);
+        self.report_script_text(kept);
+        saved
     }
 
     fn finish_note_placement(&mut self, ctx: &Context) -> bool {
@@ -1660,7 +1666,10 @@ impl Desktop {
         next: Option<&Transition>,
         note: Option<&str>,
     ) -> bool {
-        self.keep_script_drafts(ctx);
+        let kept = self.keep_script_drafts(ctx);
+        if !self.can_leave_script_text(&kept, next) {
+            return false;
+        }
         let Some(workspace) = &self.workspace else {
             return false;
         };
@@ -1690,7 +1699,9 @@ impl Desktop {
                 return false;
             }
         };
-        self.finish_saved_copy(ctx, document, None, next)
+        let saved = self.finish_saved_copy(ctx, document, None, next);
+        self.report_script_text(kept);
+        saved
     }
 
     fn open_checked_out_version(&mut self, ctx: &Context, document: ProjectDocument) {

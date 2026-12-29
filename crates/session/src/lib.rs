@@ -126,7 +126,7 @@ pub use rack_edit::parse_rack_midi_note;
 pub use rack_transactions::{
     RackEdit, RackMappingCurve, RackMappingTarget, RackMixParameter, rack_mapping_range,
 };
-pub use script_drafts::{ScriptDraft, script_drafts};
+pub use script_drafts::{ScriptDraft, document_with_script_drafts, script_drafts};
 pub use session_scenes::{
     SessionLandingRule, SessionScenePatch, SessionSlotPatch, SessionTakeLength,
     SessionTimeSignature,
