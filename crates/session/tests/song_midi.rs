@@ -141,8 +141,8 @@ fn relearning_replaces_only_duplicate_rows_for_that_target_and_undo_restores_the
         .unwrap();
     let rows = session.document().midi_map_rows();
     assert_eq!(rows.len(), original.len() - 1);
-    assert_eq!(rows[0]["Future"], original[0]["Future"]);
-    assert_eq!(rows.last().unwrap(), &other);
+    assert_eq!(rows.last().unwrap()["Future"], original[0]["Future"]);
+    assert_eq!(rows[rows.len() - 2], other);
     let learned = session.song_midi_mappings().collect::<Vec<_>>();
     assert_eq!(learned.len(), 2);
     assert_eq!(learned[0].mapping.source, learned[1].mapping.source);
