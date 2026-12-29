@@ -531,3 +531,117 @@ fn missing_soundfont_copy_waits_for_relink_and_does_not_leave_dead_slots() {
             .all(|&v| v == 0.)
     );
 }
+
+#[test]
+fn nested_mosaic_relink_survives_sibling_removal_and_slot_renumbering() {
+    use ndms_instruments::with_mosaic_program;
+    use ndms_racks::Payload;
+    use ndms_session::{Command, DeviceKind, MosaicEdit, RackEdit};
+    use std::fs::{self, File};
+
+    let mut drum = RackState::empty(RackKind::Drum);
+    for (trigger, program) in [
+        (36, "mosaic 1\nfile bundleSample:0\nzone f=0\n"),
+        (
+            37,
+            "mosaic 1\nsource sf2 samples:Lost.sf2 0:5\nfile samples:Lost.sf2 sf2=0\nzone f=0 root=61\n",
+        ),
+    ] {
+        drum.chains.push(Chain {
+            trigger,
+            instrument: Child {
+                kind: 17,
+                payload: Payload::Bytes(with_mosaic_program(None, program).unwrap()),
+                ..Child::default()
+            },
+            ..Chain::default()
+        });
+    }
+    let mut root = RackState::empty(RackKind::Instrument);
+    root.chains.push(Chain {
+        instrument: Child {
+            kind: 4,
+            payload: Payload::Rack(Box::new(drum)),
+            ..Child::default()
+        },
+        ..Chain::default()
+    });
+    let other = PreparedAudio::stage(
+        Arc::new(Audio {
+            sample_rate: 48000,
+            frames: vec![[0.25; 2]; 4800],
+        }),
+        1,
+    )
+    .unwrap();
+    let (doc, state) = ProjectDocument::new()
+        .with_plugin_state(&root.encode().unwrap())
+        .unwrap();
+    let doc = doc.with_prepared_audio_asset(other.clone()).unwrap().with_manifest(json!({
+        "formatVersion":39, "tracks":[{"type":1,"instrument":{"kind":3,"state":state,
+            "mosaicSamples":[{"sample":other.path()}]},
+            "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[{"pitch":37,"start":0,"length":1,"velocity":0.8}]}]}]
+    })).unwrap();
+    let mut session = ProjectSession::new(doc);
+    let rack = session
+        .device_id(session.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+        .unwrap();
+    let layout = session.rack_mosaic_layout_at(rack, Some(0), 1).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Moved.sf2");
+    fs::write(&path, soundfont::synthetic_sf2()).unwrap();
+    let preset = PreparedFactoryMosaicPreset::relink_soundfont(
+        Arc::new(layout),
+        &path,
+        File::open(&path).unwrap(),
+        || false,
+    )
+    .unwrap();
+    let edit = |edit| Command::EditNestedDrumRack {
+        rack,
+        outer_chain: 0,
+        edit,
+    };
+    session
+        .apply(
+            session.stamp(),
+            &[edit(RackEdit::LoadMosaicPreset { chain: 1, preset })],
+        )
+        .unwrap();
+    assert!(session.document().prepared_audio(other.path()).is_some());
+    let render = |doc: &ProjectDocument| {
+        Renderer::prepare(doc, 48_000)
+            .unwrap()
+            .render(2400, 120)
+            .unwrap()
+            .frames
+    };
+    let pcm = render(session.document());
+    assert!(pcm.iter().flatten().any(|s| s.abs() > 0.001));
+    session
+        .apply(
+            session.stamp(),
+            &[edit(RackEdit::EditMosaic {
+                chain: 0,
+                edit: MosaicEdit::ResetCard,
+            })],
+        )
+        .unwrap();
+    assert!(session.document().prepared_audio(other.path()).is_none());
+    assert_eq!(render(session.document()), pcm);
+    session.undo(session.stamp()).unwrap();
+    assert!(session.document().prepared_audio(other.path()).is_some());
+    session.redo(session.stamp()).unwrap();
+    fs::remove_file(&path).unwrap();
+    let bundle = dir.path().join("Rack.nota");
+    ndms_storage::save_as(session.document(), &bundle).unwrap();
+    let reopened = ProjectDocument::open(&bundle).unwrap();
+    assert_eq!(
+        reopened.manifest()["tracks"][0]["instrument"]["mosaicSamples"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(render(&reopened), pcm);
+}
