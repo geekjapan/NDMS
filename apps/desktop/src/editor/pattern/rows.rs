@@ -187,11 +187,13 @@ impl Rows {
             )));
             input.state.store(ui.ctx(), input.response.id);
         }
+        let current = row.name.clone().unwrap_or_else(|| note_name(pitch));
+        let changed = menu.name.trim() != current;
         if ui.button("Rename").clicked()
-            || (enter && (input.response.has_focus() || input.response.lost_focus()))
+            || enter && input.response.has_focus()
+            || input.response.lost_focus() && (enter || changed)
         {
-            let current = row.name.clone().unwrap_or_else(|| note_name(pitch));
-            if menu.name.trim() != current {
+            if changed {
                 self.edit(
                     PatternRowEdit::Rename {
                         pitch,
@@ -202,6 +204,7 @@ impl Rows {
                 );
             }
             ui.close();
+            return;
         }
         if !self.pads {
             ui.separator();
