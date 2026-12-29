@@ -605,7 +605,8 @@ function updateTransport(project) {
 function refresh() {
   const project = model.project;
   const current = track();
-  const items = (project?.tracks ?? []).filter(playable);
+  const items = (project?.tracks ?? []).filter(item => playable(item) ||
+    (model.screen === 'Macros' && item.id === current?.id));
   const key = JSON.stringify(items.map(({ id, name }) => [id, name]));
   if (trackKey !== key) {
     trackKey = key;
@@ -634,7 +635,8 @@ function refresh() {
   const shape = view === 'Mixer' ? [mixShape, Boolean(model.mix?.m), project.tracks, [...model.openGroups]] :
     view === 'Scenes' ? [sceneShape, model.scene?.n, scenesAcross(), [...model.openGroups],
       project.tracks.map(({ id, kind, grp, name, color }) => [id, kind, grp, name, color])] :
-    view === 'Macros' ? [macro?.id, macro?.di, macro?.pg, macro?.k.map(knob => knob.n), macro?.devs, macro?.pgs] :
+    view === 'Macros' ? [current?.id, current?.name, project.tracks.map(({ id, kind }) => [id, kind]),
+      macro?.id, macro?.di, macro?.pg, macro?.k.map(knob => knob.n), macro?.devs, macro?.pgs] :
     view === 'XY' ? [current?.id, xyShape(model.xy)] :
     view === 'CC' ? [current?.id, current?.kind, ccSelection, ccEditing, showArt, showArt && model.art] :
     view === 'Keys' ? [current?.id, current?.kind, current?.mpe, model.keys, projectKey(), deviceForm()] :
@@ -2235,7 +2237,7 @@ function updateMacroFullscreenNavigation() {
 
 for (const [id, step] of [['macro-fullscreen-prev', -1], ['macro-fullscreen-next', 1]]) {
   byId(id).addEventListener('click', () => {
-    if (macroFullscreen.open && model.screen === 'Macros') edit({ t: 'nav', s: 'page', i: step });
+    if (macroFullscreen.open && model.screen === 'Macros') navigateMacros('page', step);
   });
 }
 macroFullscreen.addEventListener('close', () => {
@@ -2247,6 +2249,26 @@ macroFullscreen.addEventListener('close', () => {
 
 function restoreMacroFollow() {
   try { return localStorage.getItem(macroFollowStorage) !== 'false'; } catch { return true; }
+}
+
+function navigateMacros(s, i) {
+  const macro = macros();
+  if (!macro || model.screen !== 'Macros') return;
+  edit({ t: 'nav', s, i, id: macro.id, di: macro.di, pg: macro.pg ?? 0, rev: model.project.rev });
+}
+
+function macroSteps(kind, current, count, label) {
+  const row = node('div', undefined, 'macro-steps');
+  const arrow = step => {
+    const control = button(step < 0 ? '‹' : '›', () => {
+      if (control.isConnected) navigateMacros(kind, step);
+    });
+    control.disabled = !canControl() || !macros() || current < 0 || current + step < 0 || current + step >= count;
+    control.setAttribute('aria-label', (step < 0 ? 'Previous ' : 'Next ') + kind);
+    return control;
+  };
+  row.append(arrow(-1), label, arrow(1));
+  return row;
 }
 
 function buildMacros() {
@@ -2261,7 +2283,11 @@ function buildMacros() {
   follow.setAttribute('aria-label', 'Follow the controller');
   follow.setAttribute('aria-pressed', String(model.macroFollow));
   heading.append(node('h2', 'Macros'), follow);
-  surface.append(heading);
+  const row = node('div', undefined, 'section-bar macro-nav');
+  const order = model.project.tracks.filter(item => item.kind !== 'return');
+  row.append(macroSteps('track', order.findIndex(item => item.id === model.project.you),
+    order.length, node('strong', track()?.name ?? 'No track')));
+  surface.append(heading, row);
   const macro = macros();
   if (!macro || !macro.k.length) {
     surface.append(node('p', 'No macro controls on this track.', 'empty'));
@@ -2286,16 +2312,15 @@ function buildMacros() {
     open.disabled = true;
     heading.append(open);
   }
-  const row = node('div', undefined, 'section-bar macro-nav');
   const device = document.createElement('select');
   device.setAttribute('aria-label', 'Macro device');
   device.disabled = !canControl();
   for (const [index, name] of (macro.devs ?? []).entries()) device.add(new Option(name, index));
   device.value = macro.di;
   device.addEventListener('change', () => {
-    if (device.isConnected) edit({ t: 'nav', s: 'deviceAt', i: Number(device.value) });
+    if (device.isConnected) navigateMacros('deviceAt', Number(device.value));
   });
-  row.append(device);
+  row.append(macroSteps('device', macro.di, macro.devs?.length ?? 0, device));
   if (macro.pgs?.length) {
     const page = document.createElement('select');
     page.setAttribute('aria-label', 'Macro page');
@@ -2303,12 +2328,12 @@ function buildMacros() {
     for (const [index, name] of macro.pgs.entries()) page.add(new Option(name, index));
     page.value = macro.pg;
     page.addEventListener('change', () => {
-      if (page.isConnected) edit({ t: 'nav', s: 'pageAt', i: Number(page.value) });
+      if (page.isConnected) navigateMacros('pageAt', Number(page.value));
     });
     row.append(page);
   }
   const bank = node('div', undefined, 'macro-bank');
-  surface.append(row, display, bank);
+  surface.append(display, bank);
   for (const [i, knob] of macro.k.entries()) {
     if (!knob.n) continue;
     const row = node('div', undefined, 'macro-row');

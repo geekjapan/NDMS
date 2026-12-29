@@ -557,6 +557,15 @@ test('remote gestures follow one connection and one project generation', { timeo
     const full = page.getByRole('dialog');
     const device = page.getByLabel('Macro device');
     const macroPage = page.getByLabel('Macro page');
+    const macroStep = name => page.getByRole('button', { name, exact: true });
+    assert.ok(await macroStep('Previous track').isDisabled());
+    assert.ok(await macroStep('Previous device').isDisabled());
+    const beforeSteps = seen.length;
+    await macroStep('Next track').click();
+    await macroStep('Next device').click();
+    await until(() => seen.slice(beforeSteps).filter(({ t }) => t === 'nav').length === 2, 'step through tracks and devices');
+    assert.deepEqual(seen.slice(beforeSteps).filter(({ t }) => t === 'nav'),
+      ['track', 'device'].map(s => ({ t: 'nav', s, i: 1, id: 5, di: 0, pg: 0, rev: revision, g: generation })));
     const knobBoxes = () => page.getByRole('slider').evaluateAll(inputs => inputs.map(input => {
       const { x, y, width, height } = input.getBoundingClientRect();
       return { x, y, width, height };
