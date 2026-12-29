@@ -15,7 +15,7 @@ pub(in crate::studio::routing::graph) struct Controls {
     pub(in crate::studio::routing::graph) stage: DeviceKind,
     pub(in crate::studio::routing::graph) slot: usize,
     pub(in crate::studio::routing::graph) has_small: bool,
-    bypassed: bool,
+    pub(in crate::studio::routing::graph) bypassed: bool,
     hosted: bool,
     previous: Option<usize>,
     next: Option<usize>,

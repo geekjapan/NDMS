@@ -44,6 +44,8 @@ pub(crate) use labels::ClipNames;
 mod loop_brace;
 mod loop_outline;
 mod meter_track;
+mod modular;
+pub(crate) use modular::ModularHeaders;
 mod sections;
 mod selection;
 pub(crate) use sections::ArrangementCommand;

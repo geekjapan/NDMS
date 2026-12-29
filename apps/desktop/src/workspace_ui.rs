@@ -196,7 +196,6 @@ impl Desktop {
 
     pub fn draw(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         crate::devices_editor::TrackDrop::cancel_interrupted_drag(ctx);
-        detached_keys::set_palette_keys(ctx, &self.settings.current);
         crate::settings::editor_keys::install(ctx, &self.settings.current);
         documentation::set_language(ctx, &self.settings.preview().translation());
         let anchor = self.assistant.manual_anchor();
@@ -948,6 +947,7 @@ impl Desktop {
         let language = self.settings.preview().ui_language();
         let translation = self.settings.preview().translation();
         let tr = |s: &'static str| translation.text(s);
+        let modular_shortcuts = self.detached_keys_available();
         let session_can_start =
             self.view == View::Session && !self.playback.playing && self.play_ready();
         let freeze_availability = self.freeze_availability();
@@ -1078,6 +1078,9 @@ impl Desktop {
                             &mixer::CueOutput::read(&self.playback),
                         )
                     } else {
+                        workspace.arrangement.track_headers =
+                            self.settings.preview().dock_placement.track_headers;
+                        workspace.arrangement.freeze_availability = freeze_availability;
                         self.studio.show_modular(
                             ui,
                             &workspace.session,
@@ -1085,6 +1088,21 @@ impl Desktop {
                             self.playback.cue_output().as_deref(),
                             language,
                             crate::studio::ModularCards {
+                                headers: Some(crate::arrangement::ModularHeaders {
+                                    arrangement: &mut workspace.arrangement,
+                                    song: &workspace.song,
+                                    menu: track_menu,
+                                    show_cue: mixer::CueOutput::read(&self.playback)
+                                        .show_track_keys(crate::song::array(
+                                            &workspace.session.document().manifest()["tracks"],
+                                        )),
+                                    processing: self
+                                        .browser
+                                        .arrangement_audio_imports(&workspace.session)
+                                        .processing_tracks,
+                                }),
+                                shortcuts: modular_shortcuts.then_some(&self.settings.current),
+                                activity: self.playback.routing_activity(&workspace.session),
                                 editor: &mut self.device_editor,
                                 editable: kit_drops_allowed,
                                 cv_readback: self
@@ -1094,6 +1112,7 @@ impl Desktop {
                         )
                     };
                     modular_palette = input.modular_palette;
+                    actions.extend(input.window_actions);
                     if kit_drops_allowed && let Some(drop) = input.kit_drop {
                         drop.enqueue(ctx, &workspace.session);
                     }
