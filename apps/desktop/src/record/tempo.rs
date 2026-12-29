@@ -299,7 +299,85 @@ impl TempoRecording {
     }
 }
 
+/// A tempo tapped while a take still depends on the project revision it started from.
+pub(super) struct TappedTempo {
+    generation: u64,
+    bpm: f64,
+}
+
+impl super::RecordingState {
+    fn holds_tempo(&self) -> bool {
+        self.busy() || self.retry.is_some() || !self.slot_landings.is_empty()
+    }
+}
+
 impl Desktop {
+    /// Changing the tempo mid-take would replace the playing graph and end the take.
+    pub(crate) fn set_tapped_tempo(&mut self, bpm: f64, ctx: &Context) {
+        let Some(stamp) = self.workspace.as_ref().map(|w| w.session.stamp()) else {
+            return;
+        };
+        let language = self.settings.preview().ui_language();
+        let label = language.text("Tap tempo");
+        if self.recording.holds_tempo() {
+            self.recording.tapped_tempo = Some(TappedTempo {
+                generation: stamp.generation,
+                bpm,
+            });
+            let when = language.text("Applies after recording");
+            self.status(format!("{label} · {bpm:.0} BPM · {when}"));
+            return;
+        }
+        self.recording.tapped_tempo = None;
+        if self.tempo_gesture(stamp, Some(Gesture::Set(bpm)), ctx) {
+            self.status(format!("{label} · {bpm:.0} BPM"));
+        }
+    }
+
+    pub(super) fn commit_tapped_tempo(&mut self, ctx: &Context) {
+        if self.recording.holds_tempo() || self.strata_busy() || self.pending_project_save.is_some()
+        {
+            return;
+        }
+        let Some(TappedTempo { generation, bpm }) = self.recording.tapped_tempo.take() else {
+            return;
+        };
+        let Some(stamp) = self
+            .workspace
+            .as_ref()
+            .map(|w| w.session.stamp())
+            .filter(|stamp| stamp.generation == generation)
+        else {
+            return;
+        };
+        self.apply_manual_tempo(stamp, bpm, ctx);
+    }
+
+    /// The playhead keeps its beat and launched Session slots keep playing.
+    fn apply_manual_tempo(&mut self, stamp: Stamp, bpm: f64, ctx: &Context) -> bool {
+        if self.strata_busy() {
+            return false;
+        }
+        let Some(workspace) = &mut self.workspace else {
+            return false;
+        };
+        match workspace
+            .session
+            .apply_manual(stamp, &[Command::SetTempo { bpm }])
+        {
+            Ok(after) => {
+                if after != stamp {
+                    self.revision_changed_for_graph(ctx, GraphChange::ListenerTempo);
+                }
+                true
+            }
+            Err(error) => {
+                self.error("Could not edit project", error);
+                false
+            }
+        }
+    }
+
     pub(crate) fn tempo_gesture(
         &mut self,
         stamp: Stamp,
@@ -349,13 +427,7 @@ impl Desktop {
                 }
                 _ => return false,
             };
-            let mut accepted = false;
-            self.edit(ctx, |session| {
-                let result = session.apply_manual(stamp, &[Command::SetTempo { bpm }]);
-                accepted = result.is_ok();
-                result
-            });
-            return accepted;
+            return self.apply_manual_tempo(stamp, bpm, ctx);
         }
 
         let beat = self.playback.beat;

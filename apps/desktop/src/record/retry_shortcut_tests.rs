@@ -152,9 +152,12 @@ fn f0152_palette_shortcut_and_transport_menu_restart_only_an_active_take() {
             let output = frame(&mut app, &ctx, vec![], false);
             let tree = output.platform_output.accesskit_update.unwrap();
             assert!(tree.nodes.iter().all(|(_, node)| {
-                node.label().is_none_or(|text| {
-                    !text.ends_with("Piano roll · Transform") && text != "Tap tempo   ·   Transport"
-                })
+                node.label()
+                    .is_none_or(|text| !text.ends_with("Piano roll · Transform"))
+            }));
+            // A tapped tempo is held until the take ends.
+            assert!(tree.nodes.iter().any(|(_, node)| {
+                node.label() == Some("Tap tempo   ·   Transport") && !node.is_disabled()
             }));
             let output = frame(&mut app, &ctx, query(), false);
             let tree = output.platform_output.accesskit_update.unwrap();

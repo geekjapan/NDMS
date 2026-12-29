@@ -287,6 +287,52 @@ fn f0140_palette_taps_set_bpm_from_activation_time_and_keep_the_playhead() {
     }
 }
 
+#[test]
+fn f0140_palette_taps_during_a_take_wait_for_it_to_finish() {
+    let ctx = Context::default();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = desktop(&ctx);
+    app.recording.use_test_recording_input(tmp.path());
+    let workspace = app.workspace.as_mut().unwrap();
+    let session = &mut workspace.session;
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[ndms_session::Command::SetArmed { track, value: true }],
+        )
+        .unwrap();
+    app.playback.connect_recording_test_clock(session);
+    workspace.refresh();
+    app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !app.recording.can_retry_take() {
+        app.recording_tick(&ctx);
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    for time in [10.0, 10.6] {
+        open(&mut app, &ctx);
+        let (nodes, _) = frame(&mut app, &ctx, vec![egui::Event::Text("bpm tap".into())]);
+        assert!(!node(&nodes, "Tap tempo   ·   Transport").is_disabled());
+        let enter = vec![key(Key::Enter, Modifiers::NONE)];
+        let (_, actions) = frame_at(&mut app, &ctx, enter, Some(time));
+        for action in actions {
+            app.dispatch(action, &ctx);
+        }
+        app.recording_tick(&ctx);
+        assert!(app.recording.capturing());
+        assert_eq!(app.workspace.as_ref().unwrap().song.base_bpm, 120.0);
+    }
+    app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+    while app.recording.capturing() {
+        app.recording_tick(&ctx);
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert!((app.workspace.as_ref().unwrap().song.base_bpm - 100.0).abs() < 1e-9);
+}
+
 fn activate_device(app: &mut Desktop, ctx: &Context, modifiers: Modifiers) {
     let (_, mut actions) = frame(app, ctx, vec![key(Key::Enter, modifiers)]);
     assert!(matches!(actions.as_slice(), [Action::InsertPaletteItem(_)]));

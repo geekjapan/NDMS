@@ -885,7 +885,10 @@ impl Desktop {
                     landing.track,
                     landing.scene,
                 ) {
-                    Ok(frame) if landing.follow.is_some() => {
+                    // A new graph drops launches the callback has not taken yet.
+                    Ok(frame)
+                        if landing.follow.is_some() || self.recording.tapped_tempo.is_some() =>
+                    {
                         landing.launched = Some(frame);
                         true
                     }
@@ -1171,6 +1174,123 @@ mod tests {
             assert!(Instant::now() < until, "the recorded slot did not start");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn f0140_a_tapped_tempo_waits_until_the_recorded_slots_land_and_relaunch() {
+        let ctx = Context::default();
+        let root = tempfile::tempdir().unwrap();
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39, "transport": {"bpm":120},
+                "session": {"launchQuant":0}, "sceneCount": 1,
+                "tracks": [
+                    {"type":0,"armed":true,"inputFirst":1,"inputWidth":1},
+                    {"type":1,"armed":true,"instrument":{"kind":0}}
+                ]
+            }))
+            .unwrap();
+        let mut app = Desktop::empty(None, Vec::new());
+        app.workspace = Some(Workspace::new(document.clone(), &ctx, false));
+        app.recording.recovery_root = Some(root.path().to_owned());
+        let session = &app.workspace.as_ref().unwrap().session;
+        let tracks = [session.track_id(0).unwrap(), session.track_id(1).unwrap()];
+        let stamp = session.stamp();
+        app.playback.connect_recording_test_clock(session);
+        app.playback.play_recording_test_clock();
+        let until = Instant::now() + Duration::from_secs(12);
+        let tick = |app: &mut Desktop| {
+            assert!(Instant::now() < until, "{:?}", app.recording.message);
+            let workspace = app.workspace.as_mut().unwrap();
+            let end = workspace.end_beat();
+            app.playback.tick(
+                &ctx,
+                &mut workspace.session,
+                &workspace.song.tempo,
+                end,
+                crate::playback::RecordingActivity {
+                    transport: app.recording.holds_transport(),
+                    strata: false,
+                },
+                |_| {},
+            );
+            app.recording_tick(&ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let bpm = |app: &Desktop| app.workspace.as_ref().unwrap().song.base_bpm;
+        while app
+            .plan_slot(tracks[0], 0)
+            .map_or(true, |(_, count)| count.is_some())
+        {
+            tick(&mut app);
+        }
+        let (audio, _) = app.plan_slot(tracks[0], 0).unwrap();
+        app.start_slot_plan(stamp, audio, None, None, Capture::synthetic_slot)
+            .unwrap();
+        let midi = loop {
+            let plan = app.plan_slot_join(tracks[1], 0).unwrap();
+            if plan.start_frame > audio.start_frame {
+                break plan;
+            }
+            tick(&mut app);
+        };
+        app.start_slot_join(midi, Capture::synthetic_slot).unwrap();
+        app.dispatch(Action::TapTempo(10.0), &ctx);
+        app.dispatch(Action::TapTempo(10.4), &ctx);
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+
+        app.dispatch(
+            Action::Recording(RecordingAction::StopSlot(tracks[0])),
+            &ctx,
+        );
+        while app.recording.active_slot.is_some() {
+            tick(&mut app);
+        }
+        assert!(app.recording.busy());
+        assert_eq!(bpm(&app), 120.0);
+        app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+        let mut waited = false;
+        while bpm(&app) == 120.0 {
+            waited |= app
+                .recording
+                .slot_landings
+                .iter()
+                .any(|landing| landing.launched.is_some());
+            tick(&mut app);
+        }
+        assert!(waited, "the tempo did not wait for the slot to launch");
+        assert_eq!(bpm(&app), 150.0);
+        assert!(!app.recording.busy() && app.recording.slot_landings.is_empty());
+        while !app
+            .playback
+            .slot_recording_clock(&app.workspace.as_ref().unwrap().session)
+            .is_some_and(|clock| clock.session_slots_active)
+        {
+            tick(&mut app);
+        }
+
+        let rows = |app: &Desktop| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            session.document().manifest()["tracks"].clone()
+        };
+        let recorded = rows(&app);
+        let sample = Path::new(
+            recorded[0]["sessionSlots"][0]["audio"]["sample"]
+                .as_str()
+                .unwrap(),
+        );
+        let (wav, _) = ndms_media::Audio::read_with_channels(sample).unwrap();
+        assert_eq!(wav.frames, vec![[0.25; 2]; 2_048]);
+        let onset = &recorded[1]["sessionSlots"][0]["notes"][0]["start"];
+        assert!((onset.as_f64().unwrap() - 0.005).abs() < 1e-12);
+
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(bpm(&app), 120.0);
+        assert_eq!(rows(&app), recorded);
+        app.dispatch(Action::Undo, &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.document().manifest(), document.manifest());
+        assert!(!session.can_undo());
     }
 
     fn verify_take(revoke_midi: bool) {

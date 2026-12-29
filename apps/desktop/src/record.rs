@@ -46,6 +46,8 @@ mod loop_mode_tests;
 #[cfg(test)]
 mod retry_shortcut_tests;
 #[cfg(test)]
+mod tapped_tempo_tests;
+#[cfg(test)]
 mod transport_tests;
 
 const RECORDING_STOP_GRACE: Duration = Duration::from_millis(500);
@@ -59,6 +61,7 @@ pub(crate) struct RecordingState {
     phase: Phase,
     loop_preview: live_midi::LoopPreview,
     pending_arms: Option<arming::PendingArms>,
+    tapped_tempo: Option<tempo::TappedTempo>,
     message: Option<String>,
     recovery_root: Option<PathBuf>,
     active_slot: Option<slot::Active>,
@@ -1062,6 +1065,7 @@ impl Desktop {
         });
         self.update_loop_preview(ctx);
         self.commit_recording_arms(ctx, None);
+        self.commit_tapped_tempo(ctx);
     }
 
     fn recording_tick_with(

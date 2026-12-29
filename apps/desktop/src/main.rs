@@ -2136,7 +2136,6 @@ impl Desktop {
             && !self.settings.is_open()
             && !self.ime_active
             && !self.ime_input
-            && !self.recording.capturing()
             && self.after_export.is_none()
     }
 
@@ -3915,15 +3914,8 @@ impl Desktop {
                 self.tap_tempo_until = time + 3.0;
                 let bpm = self.tap_tempo.tap(time * 1000.0);
                 ctx.request_repaint();
-                if let Some(bpm) = bpm
-                    && let Some(stamp) = self
-                        .workspace
-                        .as_ref()
-                        .map(|workspace| workspace.session.stamp())
-                    && self.tempo_gesture(stamp, Some(record::tempo::Gesture::Set(bpm)), ctx)
-                {
-                    let label = self.settings.preview().ui_language().text("Tap tempo");
-                    self.status(format!("{label} · {bpm:.0} BPM"));
+                if let Some(bpm) = bpm {
+                    self.set_tapped_tempo(bpm, ctx);
                 }
             }
             Action::ToggleMetronome => {
