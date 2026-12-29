@@ -753,6 +753,7 @@ impl Graphics {
     ) -> Options {
         use glow::HasContext as _;
 
+        self.adapters = Probe::Idle;
         self.driver = if let Some(state) = &creation.wgpu_render_state {
             let info = state.adapter.get_info();
             let api = match info.backend {
@@ -762,13 +763,21 @@ impl Graphics {
                 wgpu::Backend::Dx12 => "Direct3D 12",
                 other => other.to_str(),
             };
+            let device = match info.device_type {
+                wgpu::DeviceType::Cpu => "CPU",
+                wgpu::DeviceType::IntegratedGpu => "Integrated GPU",
+                wgpu::DeviceType::DiscreteGpu => "Discrete GPU",
+                wgpu::DeviceType::VirtualGpu => "Virtual GPU",
+                wgpu::DeviceType::Other => "",
+            };
             Some(Driver {
                 renderer: info.name,
                 vendor: api.into(),
-                version: format!(
-                    "{:?} · {} {}",
-                    info.device_type, info.driver, info.driver_info
-                ),
+                version: [device, &info.driver, &info.driver_info]
+                    .into_iter()
+                    .filter(|field| !field.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · "),
             })
         } else {
             creation.gl.as_ref().map(|gl| {
@@ -817,6 +826,9 @@ impl Graphics {
         ctx: &egui::Context,
         previous_frame: Option<f32>,
     ) {
+        if matches!(self.adapters, Probe::Running(..)) {
+            self.adapters.poll(ctx);
+        }
         if let Some(pending) = &self.startup.pending {
             if previous_frame.is_some() {
                 pending.complete();
@@ -942,7 +954,7 @@ impl Graphics {
             if adapters.is_none() {
                 ui.small(tr("Checking graphics adapters…"));
             }
-            if cfg!(windows) && adapters.is_some_and(|a| a.cards > 1) {
+            if cfg!(windows) && adapters.is_some_and(|a| a.can_choose_card) {
                 ui.separator();
                 ui.strong(tr("Graphics card"));
                 ui.add_enabled_ui(options.rendering.allows_card(), |ui| {
@@ -1188,12 +1200,20 @@ mod tests {
         crate::theme::install_offscreen(&ctx, false);
         let mut settings = Settings::default();
         settings.graphics.startup = Startup::load(Some(root.path()), false);
+        settings.open_graphics();
+        let without_adapters = settings_frame(&ctx, &mut settings, vec![]);
+        assert!(!settings_nodes(&without_adapters).any(|(_, node)| {
+            matches!(
+                node.label(),
+                Some("EGL" | "GLX" | "Vulkan" | "Metal" | "Graphics card")
+            )
+        }));
         settings.graphics.adapters = Probe::Ready(adapters::Adapters {
             methods: vec![Rendering::Egl, Rendering::Glx, Rendering::Vulkan],
             ..Default::default()
         });
-        settings.open_graphics();
         let view = settings_frame(&ctx, &mut settings, vec![]);
+        assert!(settings_nodes(&view).any(|(_, node)| node.label() == Some("GLX")));
         let view = settings_click(&ctx, &mut settings, &view, "EGL");
         settings_click(&ctx, &mut settings, &view, "Cancel");
         assert!(!root.path().join("graphics.json").exists());

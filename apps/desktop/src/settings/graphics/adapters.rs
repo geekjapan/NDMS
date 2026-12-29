@@ -17,12 +17,16 @@ pub(crate) fn probe_adapters() -> eframe::Result {
         .map_err(|error| eframe::Error::AppCreation(error.into()))
 }
 
-#[derive(Default)]
 pub(super) enum Probe {
-    #[default]
     Idle,
     Running(Child, Instant),
     Ready(Adapters),
+}
+
+impl Default for Probe {
+    fn default() -> Self {
+        Self::Ready(Adapters::default())
+    }
 }
 
 impl Probe {
@@ -74,7 +78,7 @@ impl Drop for Probe {
 #[derive(Default, Deserialize, Serialize)]
 pub(super) struct Adapters {
     pub methods: Vec<Rendering>,
-    pub cards: usize,
+    pub can_choose_card: bool,
 }
 
 impl Adapters {
@@ -93,6 +97,7 @@ impl Adapters {
             backends,
             ..Default::default()
         });
+        let (mut integrated, mut discrete) = (false, false);
         for adapter in instance.enumerate_adapters(backends) {
             let info = adapter.get_info();
             let method = match info.backend {
@@ -103,7 +108,8 @@ impl Adapters {
                     Rendering::Software
                 }
                 wgpu::Backend::Dx12 => {
-                    available.cards += 1;
+                    integrated |= info.device_type == wgpu::DeviceType::IntegratedGpu;
+                    discrete |= info.device_type == wgpu::DeviceType::DiscreteGpu;
                     Rendering::Direct3D
                 }
                 _ => continue,
@@ -112,6 +118,7 @@ impl Adapters {
                 available.methods.push(method);
             }
         }
+        available.can_choose_card = integrated && discrete;
         available
     }
 }
