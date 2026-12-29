@@ -21,7 +21,7 @@ pub(crate) use translations::Translation;
 mod user_theme_tests;
 use shortcuts::Slot;
 
-use crate::{editor::EnvelopeCommand, scripting::PaletteTool, theme};
+use crate::{edit_grid::GridCommand, editor::EnvelopeCommand, scripting::PaletteTool, theme};
 
 const MAX_PERFORMANCE_MIDI_INPUTS: usize = 16;
 
@@ -67,6 +67,16 @@ pub enum Shortcut {
     LoopRecordMode,
     ZoomOut,
     ZoomIn,
+    #[serde(rename = "grid.narrower")]
+    GridNarrower,
+    #[serde(rename = "grid.wider")]
+    GridWider,
+    #[serde(rename = "grid.triplets")]
+    GridTriplets,
+    #[serde(rename = "grid.snap")]
+    GridSnap,
+    #[serde(rename = "grid.adaptive")]
+    GridAdaptive,
     #[serde(rename = "browser.back")]
     BrowserBack,
     #[serde(rename = "browser.forward")]
@@ -191,7 +201,9 @@ fn shortcut_commands<'a>() -> impl Iterator<Item = (Shortcut, &'a str)> {
 }
 
 fn command_bindings() -> impl Iterator<Item = (Shortcut, &'static str, KeyboardShortcut)> {
-    COMMANDS.iter().copied().chain(
+    let grids = GridCommand::ALL
+        .map(|(_, id, key, name)| (id, name, KeyboardShortcut::new(Modifiers::COMMAND, key)));
+    COMMANDS.iter().copied().chain(grids).chain(
         PIANO.map(|(id, label, key)| (id, label, KeyboardShortcut::new(Modifiers::NONE, key))),
     )
 }
@@ -1857,6 +1869,19 @@ impl Preferences {
                     .is_none_or(|binding| shortcuts::valid_capture(id, Slot::Alternative, binding))
         });
         prefs.cleared_shortcuts.retain(|&id| !id.is_fixed());
+        // An older profile can already use a grid key, including on an unbound envelope action.
+        for (_, id, key, _) in GridCommand::ALL {
+            let binding = KeyboardShortcut::new(Modifiers::COMMAND, key);
+            if !prefs.is_edited(id)
+                && (prefs.shortcuts.values().any(|&chord| chord == binding)
+                    || prefs
+                        .alternate_shortcuts
+                        .values()
+                        .any(|&chord| chord == Some(binding)))
+            {
+                prefs.cleared_shortcuts.insert(id);
+            }
+        }
         prefs
     }
 
@@ -1932,6 +1957,9 @@ impl Preferences {
                         | Record
                         | RetryTake
                         | Metronome
+                        | GridTriplets
+                        | GridSnap
+                        | GridAdaptive
                 ) && matches!(event, Event::Key { repeat: true, .. }));
             !matches
         });
@@ -4005,7 +4033,14 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                ctx.input_mut(|input| prefs.clip_grid.shortcut(input));
+                let mut actions = Vec::new();
+                GridCommand::shortcuts(ctx, &prefs, &mut actions);
+                for action in actions {
+                    let crate::Action::StepGrid(command, _) = action else {
+                        unreachable!()
+                    };
+                    prefs.clip_grid.apply(command);
+                }
             },
         );
         prefs.phrase_bars = PhraseBars::Sixteen;

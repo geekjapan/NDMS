@@ -1017,10 +1017,7 @@ impl Editor {
                 Page::Automation => self.lanes.automation(ui, target, &mut commands),
             }
         });
-        if self.grid_available
-            && ui.rect_contains_pointer(bounds)
-            && ui.input(|input| input.pointer.any_pressed())
-        {
+        if ui.rect_contains_pointer(bounds) && ui.input(|input| input.pointer.any_pressed()) {
             GridTarget::Clip.activate(ui.ctx());
         }
         if self.page == Page::Clip && midi && previous_track_mode == self.clip_panel.track_mode {

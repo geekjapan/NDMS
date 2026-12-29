@@ -2,11 +2,12 @@
 // Grid settings and resolution follow Nota SnapGrid.cs and PhraseLines.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use eframe::egui::{self, Key, Modifiers, Ui};
+use eframe::egui::{self, Key, Ui};
 use ndms_transport::{MeterMap, MeterMarker, MeterRegion};
 use serde::{Deserialize, Serialize};
 
-use crate::theme::MUTED;
+use crate::settings::{Preferences, Shortcut};
+use crate::{Action, theme::MUTED};
 
 const FIXED: [Step; 8] = [
     Step(0),
@@ -21,6 +22,62 @@ const FIXED: [Step; 8] = [
 const FIRST_BAR: i8 = 5;
 const MIN_ADAPTIVE: i8 = -9;
 const MAX_LINES: usize = 4096;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GridCommand {
+    Narrower,
+    Wider,
+    Triplets,
+    Snap,
+    Adaptive,
+}
+
+impl GridCommand {
+    pub(crate) const ALL: [(Self, Shortcut, Key, &'static str); 5] = [
+        (
+            Self::Narrower,
+            Shortcut::GridNarrower,
+            Key::Num1,
+            "Narrow grid",
+        ),
+        (Self::Wider, Shortcut::GridWider, Key::Num2, "Widen grid"),
+        (
+            Self::Triplets,
+            Shortcut::GridTriplets,
+            Key::Num3,
+            "Toggle triplet grid",
+        ),
+        (
+            Self::Snap,
+            Shortcut::GridSnap,
+            Key::Num4,
+            "Toggle snap to grid",
+        ),
+        (
+            Self::Adaptive,
+            Shortcut::GridAdaptive,
+            Key::Num5,
+            "Toggle adaptive grid",
+        ),
+    ];
+
+    pub(crate) fn shortcuts(ctx: &egui::Context, prefs: &Preferences, actions: &mut Vec<Action>) {
+        let host = ctx.viewport_id();
+        ctx.input_mut(|input| {
+            if !input.focused
+                || input.viewport().minimized == Some(true)
+                || input.events.contains(&egui::Event::WindowFocused(false))
+            {
+                return;
+            }
+            for (command, shortcut, ..) in Self::ALL {
+                if prefs.consume(input, shortcut) {
+                    actions.push(Action::StepGrid(command, host));
+                }
+            }
+        });
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 enum Density {
@@ -230,21 +287,13 @@ impl GridSettings {
         };
     }
 
-    pub(crate) fn shortcut(&mut self, input: &mut egui::InputState) {
-        if input.consume_key(Modifiers::COMMAND, Key::Num1) {
-            self.adjust(-1);
-        }
-        if input.consume_key(Modifiers::COMMAND, Key::Num2) {
-            self.adjust(1);
-        }
-        if input.consume_key(Modifiers::COMMAND, Key::Num3) {
-            self.toggle_feel(Feel::Triplet);
-        }
-        if input.consume_key(Modifiers::COMMAND, Key::Num4) {
-            self.snap = !self.snap;
-        }
-        if input.consume_key(Modifiers::COMMAND, Key::Num5) {
-            self.auto = !self.auto;
+    pub(crate) fn apply(&mut self, command: GridCommand) {
+        match command {
+            GridCommand::Narrower => self.adjust(-1),
+            GridCommand::Wider => self.adjust(1),
+            GridCommand::Triplets => self.toggle_feel(Feel::Triplet),
+            GridCommand::Snap => self.snap = !self.snap,
+            GridCommand::Adaptive => self.auto = !self.auto,
         }
     }
 

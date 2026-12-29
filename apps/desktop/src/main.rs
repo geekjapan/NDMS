@@ -439,6 +439,7 @@ enum Action {
     ShowPlayhead,
     ArrangementCommand(arrangement::ArrangementCommand),
     MoveSession(palette::SessionStep),
+    StepGrid(edit_grid::GridCommand, egui::ViewportId),
     ArrangementNotice(String),
     ToggleAutomationMode,
     MetronomePreset {
@@ -3484,6 +3485,11 @@ impl Desktop {
             Action::OpenPaletteSettings(page, host) => self.open_palette_settings(page, host, ctx),
             Action::ShowWorkspaceView(view) => self.show_workspace_view(view, ctx),
             Action::MoveSession(step) => self.move_session_selection(step, ctx),
+            Action::StepGrid(command, host) => {
+                if let Some(target) = self.grid_target(ctx, host) {
+                    self.settings.current.grid_mut(target).apply(command);
+                }
+            }
             Action::RunPaletteCommand(command, stamp, host) => {
                 self.run_palette_command(command, stamp, host, ctx);
             }
@@ -5216,7 +5222,6 @@ impl Desktop {
         self.app_menu_shortcut(ctx);
         use settings::Shortcut::*;
         let text_active = focused_text(ctx);
-        let grid_target = self.grid_target(ctx);
         let shortcuts = &self.settings.current;
         let can_toggle_fullscreen = self.can_toggle_fullscreen(ctx);
         let can_toggle_clip = self.can_toggle_clip_maximized(ctx);
@@ -5442,16 +5447,8 @@ impl Desktop {
         if let Some(popup) = rename_popup {
             egui::Popup::close_id(ctx, popup);
         }
-        if !popup_open
-            && !self.show_welcome
-            && text_active.is_none()
-            && let Some(target) = grid_target
-        {
-            ctx.input_mut(|input| {
-                if input.focused {
-                    self.settings.current.grid_mut(target).shortcut(input);
-                }
-            });
+        if !popup_open && !self.show_welcome && text_active.is_none() && self.workspace.is_some() {
+            edit_grid::GridCommand::shortcuts(ctx, shortcuts, actions);
         }
         if actions.len() > prior_actions
             && let Some(id) = text_active

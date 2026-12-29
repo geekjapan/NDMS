@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+use crate::edit_grid::{EditGrid, GridSettings};
+
+fn press(ui: &mut DesktopWindows, host: ViewportId, button: Key, modifiers: Modifiers) {
+    let mut release = key(button, modifiers);
+    if let Event::Key { pressed, .. } = &mut release {
+        *pressed = false;
+    }
+    ui.frame(raw(host, true, vec![key(button, modifiers), release]));
+    ui.idle(host);
+}
+
+fn step(settings: GridSettings) -> f64 {
+    EditGrid {
+        meter: &ndms_transport::MeterMap::default(),
+        settings,
+        zoom: 32.,
+    }
+    .step(0.)
+}
+
+#[test]
+fn f0268_default_grid_steps_follow_the_focused_editor_without_project_edits() {
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+    for (host, fixed) in [(ROOT, 1.), (clip_id(), 0.25)] {
+        let grids = |ui: &DesktopWindows| {
+            let prefs = &ui.app.settings.current;
+            if host == ROOT {
+                (prefs.arrangement_grid, prefs.clip_grid)
+            } else {
+                (prefs.clip_grid, prefs.arrangement_grid)
+            }
+        };
+        let (initial, other) = grids(&ui);
+        assert_eq!(step(initial), 0.5);
+        for (key, expected) in [
+            (Key::Num1, 0.25),
+            (Key::Num2, 0.5),
+            (Key::Num5, fixed),
+            (Key::Num2, fixed * 2.),
+            (Key::Num1, fixed),
+            (Key::Num3, fixed * 2. / 3.),
+        ] {
+            press(&mut ui, host, key, Modifiers::COMMAND);
+            let (current, untouched) = grids(&ui);
+            assert!(
+                (step(current) - expected).abs() < 1e-9,
+                "{host:?} {key:?} {current:?}"
+            );
+            assert_eq!(untouched, other);
+        }
+        press(&mut ui, host, Key::Num4, Modifiers::COMMAND);
+        assert!(!grids(&ui).0.snap);
+        assert_eq!(grids(&ui).1, other);
+    }
+    assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
+fn f0268_rebound_grid_keys_replace_the_defaults_in_both_windows() {
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+    ui.app.settings.current = serde_json::from_value(serde_json::json!({
+        "shortcuts": {"grid.snap": egui::KeyboardShortcut::new(Modifiers::NONE, Key::F6)},
+        "alternate_shortcuts": {"grid.snap": egui::KeyboardShortcut::new(Modifiers::NONE, Key::F7)},
+        "cleared_shortcuts": ["grid.adaptive"]
+    }))
+    .unwrap();
+    for host in [ROOT, clip_id()] {
+        let snap = |ui: &DesktopWindows| {
+            let prefs = &ui.app.settings.current;
+            (prefs.arrangement_grid.snap, prefs.clip_grid.snap)
+        };
+        press(&mut ui, host, Key::Num4, Modifiers::COMMAND);
+        press(&mut ui, host, Key::Num5, Modifiers::COMMAND);
+        ui.frame(raw(
+            host,
+            false,
+            vec![key(Key::F6, Modifiers::NONE), Event::WindowFocused(false)],
+        ));
+        assert_eq!(snap(&ui), (true, true));
+        assert_eq!(step(ui.app.settings.current.arrangement_grid), 0.5);
+        assert_eq!(step(ui.app.settings.current.clip_grid), 0.5);
+        press(&mut ui, host, Key::F6, Modifiers::NONE);
+        assert_eq!(snap(&ui), (host != ROOT, host == ROOT));
+        press(&mut ui, host, Key::F7, Modifiers::NONE);
+        assert_eq!(snap(&ui), (true, true));
+    }
+}

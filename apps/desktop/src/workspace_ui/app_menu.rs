@@ -224,7 +224,7 @@ impl Desktop {
         return_focus: Option<egui::Id>,
     ) {
         let ctx = &ui.ctx().clone();
-        let grid_target = self.grid_target(ctx);
+        let grid_target = self.grid_target(ctx, ctx.viewport_id());
         let translation = self.settings.preview().translation();
         let tr = |s: &'static str| translation.text(s);
         let before = actions.len();

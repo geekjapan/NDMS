@@ -175,22 +175,19 @@ impl Desktop {
         }
     }
 
-    pub(super) fn grid_target(&self, ctx: &Context) -> Option<GridTarget> {
+    pub(super) fn grid_target(&self, ctx: &Context, host: ViewportId) -> Option<GridTarget> {
         let workspace = self.workspace.as_ref()?;
-        let clip_ready = self.editor_visible
-            && !self.devices_detail_visible
-            && !workspace.editor.is_floating()
-            && workspace.editor.grid_available;
-        if self.clip_maximized {
-            clip_ready.then_some(GridTarget::Clip)
-        } else if clip_ready && GridTarget::last(ctx) == GridTarget::Clip {
-            Some(GridTarget::Clip)
-        } else if self.view == View::Arrangement {
-            Some(GridTarget::Arrangement)
-        } else if clip_ready {
+        let clip_active = if workspace.editor.is_floating() {
+            host == ViewportId::from_hash_of(CLIP_WINDOW_ID)
+        } else {
+            self.editor_visible
+                && !self.devices_detail_visible
+                && (self.clip_maximized || GridTarget::last(ctx) == GridTarget::Clip)
+        };
+        if clip_active && workspace.editor.grid_available {
             Some(GridTarget::Clip)
         } else {
-            None
+            Some(GridTarget::Arrangement)
         }
     }
 
@@ -2013,9 +2010,9 @@ impl Desktop {
         if active
             && editing
             && detached_keys::edits(ctx, window_shortcuts, &mut window_actions)
-            && workspace.editor.grid_available
+            && let Some(prefs) = window_shortcuts
         {
-            ctx.input_mut(|input| workspace.editor.grid_settings.shortcut(input));
+            crate::edit_grid::GridCommand::shortcuts(ctx, prefs, &mut window_actions);
         }
         if can_toggle_devices {
             self.settings.current.detached_clip_show_devices = show_devices;
