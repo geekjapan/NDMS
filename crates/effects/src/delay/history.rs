@@ -114,7 +114,7 @@ impl EchoMeter {
         let gap = self.clock.idle_ns(now);
         if gap > 0 {
             let skipped = (gap as f64 * 1e-9 * rate) as usize;
-            self.fill_silence(skipped.min(self.bucket.saturating_mul(LENGTHS[0] + 1)));
+            self.fill_gap(skipped.min(self.bucket.saturating_mul(LENGTHS[0] + 1)));
         }
     }
 
@@ -155,35 +155,37 @@ impl EchoMeter {
 
     pub fn silence(&mut self, frames: usize, rate: f64) {
         self.begin(frames, rate);
-        for _ in 0..frames {
-            self.push([0.0; 2], [0.0; 2], [0.0; 2], 0.0, 0.0);
+        if !matches!(self.capture, Capture::Idle) {
+            self.fill_gap(frames);
         }
         self.end();
     }
 
+    // Rendered zeros close a pending column exactly like sample-by-sample push.
     pub fn push_silence(&mut self, frames: usize, rate: f64) {
         self.begin(frames, rate);
         if !matches!(self.capture, Capture::Idle) {
-            self.fill_silence(frames);
+            let first = self.bucket - self.count;
+            if frames >= first {
+                self.wave.push_repeated(2, 0.0, first.min(LENGTHS[2]));
+                self.flush_column();
+                self.fill_gap(frames - first);
+            } else {
+                self.fill_gap(frames);
+            }
         }
         self.end();
     }
 
-    fn fill_silence(&mut self, frames: usize) {
+    // LevelHistory::fill advances the rings during sleep, but leaves the
+    // pending peaks for the next column closed by actual samples.
+    fn fill_gap(&mut self, frames: usize) {
         self.wave.push_repeated(2, 0.0, frames.min(LENGTHS[2]));
-
-        let until_column = self.bucket - self.count;
-        if frames >= until_column {
-            self.flush_column();
-            let remaining = frames - until_column;
-            let columns = remaining / self.bucket;
-            for layer in 0..2 {
-                self.wave
-                    .push_repeated(layer, 20.0 * 1e-6_f32.log10(), columns);
-            }
-            self.count = remaining % self.bucket;
-        } else {
-            self.count += frames;
+        self.count += frames;
+        let columns = self.count / self.bucket;
+        self.count %= self.bucket;
+        for layer in 0..2 {
+            self.wave.push_repeated(layer, -120.0, columns);
         }
     }
 
@@ -403,7 +405,11 @@ mod tests {
                 meter.push([0.25, -0.5], [-0.75, 0.25], [0.125, -0.25], -0.25, 0.5);
                 meter.end();
             }
-            samplewise.silence(silent_frames, rate);
+            samplewise.begin(silent_frames, rate);
+            for _ in 0..silent_frames {
+                samplewise.push([0.0; 2], [0.0; 2], [0.0; 2], 0.0, 0.0);
+            }
+            samplewise.end();
             batched.push_silence(silent_frames, rate);
 
             assert_eq!(
