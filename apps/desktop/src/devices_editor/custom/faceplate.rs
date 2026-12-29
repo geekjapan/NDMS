@@ -13,6 +13,7 @@ use crate::custom_devices::{Device, Review};
 use crate::{theme, workspace_ui::project_focus};
 
 mod inspector;
+pub(super) mod parameter;
 
 #[derive(Default)]
 pub(super) struct Editor {
@@ -684,7 +685,7 @@ fn live(
                     };
                     let original = snapshot.review.normalized(parameter);
                     if let Some(normalized) =
-                        parameter_widget(&mut child, kind, control, i, parameter, original)
+                        parameter::show(&mut child, kind, control, parameter, original)
                         && normalized as f32 != original as f32
                     {
                         commands.push(Command::SetCustomDeviceParameter {
@@ -697,112 +698,6 @@ fn live(
             }
         }
     });
-}
-
-fn parameter_widget(
-    ui: &mut Ui,
-    kind: ControlKind,
-    control: &Control,
-    index: usize,
-    parameter: &Parameter,
-    original: f64,
-) -> Option<f64> {
-    let label = control.caption();
-    if kind == ControlKind::Switch {
-        let mut on = original >= 0.5;
-        let response = ui.checkbox(&mut on, label);
-        return project_focus(ui, response)
-            .changed()
-            .then_some(f64::from(on));
-    }
-    ui.add(egui::Label::new(label).truncate());
-    if matches!(kind, ControlKind::Menu | ControlKind::Segments) && !parameter.choices.is_empty() {
-        let initial = parameter.display(original) as usize;
-        let mut value = initial;
-        let selected = parameter.choices.get(value).map_or("", String::as_str);
-        let options = |ui: &mut Ui| {
-            for (i, text) in parameter.choices.iter().enumerate() {
-                let response = ui.selectable_value(&mut value, i, text);
-                project_focus(ui, response);
-            }
-        };
-        if kind == ControlKind::Menu {
-            egui::ComboBox::from_id_salt(index)
-                .selected_text(selected)
-                .width(ui.available_width())
-                .show_ui(ui, options);
-        } else {
-            ui.horizontal(options);
-        }
-        return (value != initial).then(|| parameter.normalized(value as f64));
-    }
-
-    let key = ui.make_persistent_id(("faceplate-value", original.to_bits()));
-    let mut value = ui
-        .data(|data| data.get_temp(key))
-        .unwrap_or_else(|| parameter.display(original));
-    let response = match kind {
-        ControlKind::Knob => {
-            let (rect, mut response) = ui.allocate_exact_size(
-                vec2(f32::from(control.size), f32::from(control.size)),
-                Sense::click_and_drag(),
-            );
-            response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Reset {label}"))
-            });
-            if let Some(delta) = drag_displacement(&response) {
-                let normalized = (original + f64::from(delta.x - delta.y) / 150.0).clamp(0.0, 1.0);
-                value = parameter.display(normalized);
-                response.mark_changed();
-            }
-            if response.double_clicked()
-                || (response.clicked() && !response.clicked_by(egui::PointerButton::Primary))
-            {
-                value = parameter.default;
-                response.mark_changed();
-            }
-            let style = ui.style().interact(&response);
-            let angle = std::f32::consts::PI * (0.75 + 1.5 * parameter.normalized(value) as f32);
-            let center = rect.center();
-            let radius = rect.width() * 0.45;
-            ui.painter()
-                .circle(center, radius, style.bg_fill, style.bg_stroke);
-            ui.painter().line_segment(
-                [
-                    center,
-                    center + vec2(angle.cos(), angle.sin()) * radius * 0.8,
-                ],
-                style.fg_stroke,
-            );
-            if control.show_value {
-                ui.add(egui::Label::new(format!("{value:.2} {}", parameter.unit)).truncate());
-            }
-            response
-        }
-        ControlKind::Slider => {
-            ui.spacing_mut().slider_width = (ui.available_width() - 52.0).max(8.0);
-            let mut slider = egui::Slider::new(&mut value, parameter.minimum..=parameter.maximum)
-                .show_value(control.show_value)
-                .suffix(&parameter.unit);
-            if matches!(parameter.curve, Curve::Stepped | Curve::Toggle) {
-                slider = slider.step_by(1.0);
-            }
-            ui.add(slider)
-        }
-        _ => ui.add(
-            egui::DragValue::new(&mut value)
-                .range(parameter.minimum..=parameter.maximum)
-                .suffix(&parameter.unit),
-        ),
-    };
-    let response = project_focus(ui, response);
-    if response.dragged() {
-        ui.data_mut(|data| data.insert_temp(key, value));
-        None
-    } else {
-        ui.data_mut(|data| data.remove::<f64>(key));
-        (response.changed() || response.drag_stopped()).then(|| parameter.normalized(value))
-    }
 }
 
 fn tap(ui: &mut Ui, rect: Rect, control: &Control, telemetry: Option<&CustomTelemetry>) {

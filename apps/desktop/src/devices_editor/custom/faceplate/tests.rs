@@ -56,7 +56,9 @@ impl Card {
             "format":"nota.patch", "formatVersion":1, "kind":"audioEffect",
             "blocks":[{"id":"in","type":"audio.in"},{"id":"out","type":"audio.out"}],
             "wires":[{"from":"in.out","to":"out.in"}],
-            "params":[{"id":"armed","unit":"toggle"},{"id":"gain","min":0,"max":1}],
+            "params":[{"id":"armed","unit":"toggle"},{"id":"gain","min":0,"max":1},
+                {"id":"mix","unit":"%","default":0.25},
+                {"id":"mode","choices":["Off","Low","High"]}],
             "card":{"customKey":3,"controls":controls}
         });
         session
@@ -385,4 +387,82 @@ fn custom_faceplate_inspector_rebinds_parameters_knobs_and_taps() {
     let params = &review.validation.as_ref().unwrap().parameters;
     assert_eq!(review.normalized(&params[0]), 0.0);
     assert_eq!(review.normalized(&params[1]), 0.5);
+}
+
+#[test]
+fn custom_faceplate_percentage_and_choice_readouts_follow_the_parameter() {
+    let mut card = Card::new(json!([
+        {"type":"knob","param":"mix","x":8,"y":8},
+        {"type":"knob","param":"mode","x":80,"y":8},
+        {"type":"segments","param":"mode","x":8,"y":96,"w":168}
+    ]));
+    let output = card.frame(vec![]);
+    text_position(&output.shapes, "25\u{2009}%");
+    card.click("High");
+    let review = Review::read(&card.session, card.target).unwrap();
+    let params = &review.validation.as_ref().unwrap().parameters;
+    assert_eq!(review.normalized(&params[3]), 1.0);
+    let output = card.frame(vec![]);
+    let knob = card.bounds("Reset mode");
+    let high = text_position(&output.shapes, "High");
+    assert!(high.y < knob.bottom() + 16.0);
+    let mix = card.bounds("Reset mix");
+    card.drag(mix.center(), vec2(0.0, -75.0));
+    text_position(&card.frame(vec![]).shapes, "75\u{2009}%");
+}
+
+#[test]
+fn custom_faceplate_choices_work_for_a_toggle_without_explicit_labels() {
+    let mut card = Card::new(json!([
+        {"type":"segments","param":"armed","x":8,"y":8,"w":144},
+        {"type":"menu","param":"armed","x":8,"y":72,"w":144}
+    ]));
+    card.click("On");
+    let read = |card: &Card| {
+        let review = Review::read(&card.session, card.target).unwrap();
+        review.normalized(&review.validation.as_ref().unwrap().parameters[0])
+    };
+    assert_eq!(read(&card), 1.0);
+    let last = |card: &mut Card, label: &str| {
+        let shapes = card.frame(vec![]).shapes;
+        let pos = shapes
+            .iter()
+            .rev()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap();
+        card.frame(vec![
+            Event::PointerMoved(pos),
+            button(pos, true),
+            button(pos, false),
+        ]);
+    };
+    last(&mut card, "On");
+    card.frame(vec![]);
+    last(&mut card, "Off");
+    assert_eq!(read(&card), 0.0);
+    card.session.undo(card.session.stamp()).unwrap();
+    assert_eq!(read(&card), 1.0);
+}
+
+#[test]
+fn custom_faceplate_short_value_bar_accepts_percentage_entry_and_undo() {
+    let mut card = Card::new(json!([
+        {"type":"slider","param":"mix","x":8,"y":8,"w":168,"h":18}
+    ]));
+    card.type_in("25%", "75");
+    card.key(egui::Key::Enter, egui::Modifiers::NONE);
+    let output = card.frame(vec![]);
+    text_position(&output.shapes, "75%");
+    let value = |card: &Card| {
+        let review = Review::read(&card.session, card.target).unwrap();
+        review.normalized(&review.validation.as_ref().unwrap().parameters[2])
+    };
+    assert_eq!(value(&card), 0.75);
+    card.session.undo(card.session.stamp()).unwrap();
+    assert_eq!(value(&card), 0.25);
 }

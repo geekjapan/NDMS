@@ -613,14 +613,8 @@ impl Inspector {
                                 .entry(parameter.id)
                                 .or_insert_with(|| parameter.display(current));
                             let response = ui.add(
-                                egui::Slider::new(value, parameter.minimum..=parameter.maximum)
-                                    .text(&parameter.name)
-                                    .suffix(&parameter.unit)
-                                    .step_by(match parameter.curve {
-                                        ndms_custom::Curve::Stepped
-                                        | ndms_custom::Curve::Toggle => 1.0,
-                                        _ => 0.0,
-                                    }),
+                                faceplate::parameter::slider(value, parameter)
+                                    .text(&parameter.name),
                             );
                             let normalized = parameter.normalized(*value) as f32;
                             if (response.drag_stopped()
