@@ -557,8 +557,7 @@ const MAX_ECHOES: f64 = 30.;
 const HANGOVER: u64 = 16_384;
 
 pub(super) fn automation_release(index: usize, peak: f32, sr: f64) -> u64 {
-    // The renderer takes the maximum across lanes, without the saved program.
-    // An amp curve may switch back to RC, and either endpoint can open the delay.
+    // A single-lane caller has no information about the rest of the patch.
     let release = match index {
         53 => peak,
         148..=150 => 1.,
@@ -626,10 +625,22 @@ impl Patch {
         *field = value;
     }
 
-    fn connected(&self, destination: usize) -> bool {
-        self.slots.iter().any(|&[src, dst, _]| {
-            (1..SOURCES).contains(&steps(src, 63.)) && steps(dst, 63.) == destination
-        })
+    fn delay_routes(&self, bounds: &crate::AutomationBounds) -> [bool; 3] {
+        let mut routes = [false; 3];
+        for (slot, &[src, dst, amount]) in self.slots.iter().enumerate() {
+            let start = 109 + 3 * slot;
+            let range = |field, saved| bounds.get(&(start + field)).copied().unwrap_or([saved; 2]);
+            let [first, last] = range(0, src).map(|v| steps(v, 63.));
+            if first >= SOURCES || last == 0 || range(2, amount) == [0.5; 2] {
+                continue;
+            }
+            // Jack selectors are continuous lanes and can cross a delay jack mid-ramp.
+            let [first, last] = range(1, dst).map(|v| steps(v, 63.));
+            for (offset, routed) in routes.iter_mut().enumerate() {
+                *routed |= (first..=last).contains(&(DST_DELAY + offset));
+            }
+        }
+        routes
     }
 
     fn refresh(&mut self) {
@@ -1512,20 +1523,44 @@ impl VoiceEngine for Consort {
     }
 
     fn tail_frames(&self) -> u64 {
-        let mut tail = self.params.amp_contour(self.circuit.sample_rate).tail();
-        if self.params.dlymix > 0.0 || self.patch.connected(DST_DELAY + 2) {
-            let repeats = if self.params.dlyfb >= 0.999 || self.patch.connected(DST_DELAY + 1) {
-                MAX_ECHOES
-            } else if self.params.dlyfb > 0.0 {
-                (1e-5_f64.ln() / f64::from(self.params.dlyfb).ln())
-                    .ceil()
-                    .min(MAX_ECHOES)
+        self.tail_frames_with_automation(&crate::AutomationBounds::new())
+    }
+
+    fn tail_frames_with_automation(&self, bounds: &crate::AutomationBounds) -> u64 {
+        let sr = self.circuit.sample_rate;
+        let p = &self.params;
+        let range = |index, saved| bounds.get(&index).copied().unwrap_or([saved; 2]);
+        let peak = |index, saved| range(index, saved)[1];
+        let crosses_center = |[lo, hi]: [f32; 2]| lo <= 0.5 && hi >= 0.5;
+        let rc = peak(150, p.aenvexp) >= 0.5
+            && crosses_center(range(148, p.adcurve))
+            && crosses_center(range(149, p.arcurve));
+        let mut tail = voice::Contour::amp(
+            [p.aattack, p.adecay, p.asustain, peak(53, p.arelease)],
+            [0.5, 0.5, f32::from(rc)],
+            sr,
+        )
+        .tail()
+        .saturating_add(HANGOVER);
+        let [time, feedback, mix] = self.patch.delay_routes(bounds);
+        if peak(64, p.dlymix) > 0. || mix {
+            let fb = peak(63, p.dlyfb);
+            let flight = if time {
+                2.
             } else {
-                1.0
+                exp_map(peak(61, p.dlytime), 0.02, 1.5)
+                    + f64::from((peak(62, p.dlyspacing) - 0.5).max(0.))
             };
-            tail = tail.saturating_add((2.0 * self.circuit.sample_rate * repeats) as u64);
+            let seconds = if feedback || fb >= 0.999 {
+                2. * MAX_ECHOES
+            } else if fb > 0. {
+                (flight * (1e-5_f64.ln() / f64::from(fb).ln()).ceil()).min(2. * MAX_ECHOES)
+            } else {
+                flight
+            };
+            tail = tail.saturating_add((seconds * sr).ceil() as u64);
         }
-        tail.saturating_add(HANGOVER)
+        tail
     }
 
     fn set_samples_per_beat(&mut self, samples_per_beat: f64) {

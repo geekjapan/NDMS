@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::BTreeMap;
+
 use ndms_instruments::{
-    REGISTRATIONS, named_automation_parameter,
+    AutomationBounds, REGISTRATIONS, named_automation_parameter,
     twin_authoring::{twin_automation_parameter_supported, twin_parameter_index},
 };
 use ndms_mixer::{Automation, Point};
@@ -29,6 +31,7 @@ struct Lane {
 pub(crate) struct InstrumentAutomation {
     owns_lanes: bool,
     release: u64,
+    audio_tail: Option<u64>,
     additive_tail: bool,
     lanes: Vec<Lane>,
 }
@@ -44,6 +47,7 @@ impl InstrumentAutomation {
         let mut prepared = Self {
             owns_lanes: false,
             release: 0,
+            audio_tail: None,
             additive_tail: false,
             lanes: Vec::new(),
         };
@@ -62,6 +66,7 @@ impl InstrumentAutomation {
             .flatten()
             .filter(|lane| instrument_lane(lane));
         let mut rack = None;
+        let mut bounds = BTreeMap::<(Option<usize>, usize), AutomationBounds>::new();
         let error = |reason| RenderError::InvalidSetting(format!("{location}: {reason}"));
         for lane in lanes {
             prepared.owns_lanes = true;
@@ -161,34 +166,83 @@ impl InstrumentAutomation {
             if prepared.lanes.iter().any(|lane| lane.address == address) {
                 return Err(error("duplicate built-in instrument automation parameter"));
             }
-            let peak = curve.points().iter().map(|p| p.value).fold(0.0, f32::max);
-            let mut include = |kind, index, value| {
-                prepared.release =
-                    prepared
-                        .release
-                        .max(ndms_instruments::automation_release_frames(
-                            kind,
-                            index,
-                            value,
-                            sample_rate,
-                        ));
-            };
-            match (address, &rack) {
-                (Address::Instrument(index), _) => include(kind as i32, index, peak),
-                (Address::ChainInstrument(chain, index), Some(rack)) => {
-                    include(rack.chains[chain].instrument.kind, index, peak);
+            let [low, peak] = curve.points().iter().fold([1_f32, 0_f32], |[lo, hi], p| {
+                let value = p.value.clamp(0., 1.);
+                [lo.min(value), hi.max(value)]
+            });
+            let mut include = |parent, chain, kind, index, [a, b]: [f32; 2]| {
+                if matches!(kind, 8 | 15) {
+                    if let (Address::Macro(index), TrackInstrument::Rack(rack, _)) =
+                        (address, instrument)
+                        && !rack.supports_macro(index)
+                    {
+                        return;
+                    }
+                    // Just like apply(), the last lane driving a given control wins.
+                    bounds
+                        .entry((parent, chain))
+                        .or_default()
+                        .insert(index, [a.min(b).clamp(0., 1.), a.max(b).clamp(0., 1.)]);
+                } else {
+                    prepared.release =
+                        prepared
+                            .release
+                            .max(ndms_instruments::automation_release_frames(
+                                kind,
+                                index,
+                                a.max(b),
+                                sample_rate,
+                            ));
                 }
-                (Address::Macro(index), Some(rack)) => {
-                    let low = curve.points().iter().map(|p| p.value).fold(1.0, f32::min);
-                    for mapping in &rack.mappings {
+            };
+            let mut include_chain = |chain: usize, index: usize, range: [f32; 2]| {
+                let Some(branch) = rack.as_ref().and_then(|rack| rack.chains.get(chain)) else {
+                    return;
+                };
+                if let Some(drum) = branch.instrument.payload.rack() {
+                    let TrackInstrument::Rack(prepared, _) = instrument else {
+                        return;
+                    };
+                    if !prepared
+                        .nested_drum(chain)
+                        .is_some_and(|rack| rack.supports_macro(index))
+                    {
+                        return;
+                    }
+                    for mapping in &drum.mappings {
+                        let pad = mapping.chain as usize;
                         if mapping.macro_index == index as i32
                             && mapping.device == -1
-                            && let Some(branch) = rack.chains.get(mapping.chain as usize)
+                            && let Some(child) = drum.chains.get(pad)
+                            && matches!(child.instrument.kind, 8 | 15)
                         {
                             include(
-                                branch.instrument.kind,
+                                Some(chain),
+                                pad,
+                                child.instrument.kind,
                                 mapping.parameter as usize,
-                                mapping.value(low).max(mapping.value(peak)),
+                                range.map(|v| mapping.value(v)),
+                            );
+                        }
+                    }
+                } else {
+                    include(None, chain, branch.instrument.kind, index, range);
+                }
+            };
+            match (address, &rack) {
+                (Address::Instrument(index), _) => {
+                    include(None, 0, kind as i32, index, [low, peak])
+                }
+                (Address::ChainInstrument(chain, index), _) => {
+                    include_chain(chain, index, [low, peak])
+                }
+                (Address::Macro(index), Some(rack)) => {
+                    for mapping in &rack.mappings {
+                        if mapping.macro_index == index as i32 && mapping.device == -1 {
+                            include_chain(
+                                mapping.chain as usize,
+                                mapping.parameter as usize,
+                                [mapping.value(low), mapping.value(peak)],
                             );
                         }
                     }
@@ -201,6 +255,22 @@ impl InstrumentAutomation {
                 applied: None,
             });
         }
+        if !bounds.is_empty() {
+            prepared.audio_tail = match instrument {
+                TrackInstrument::Leaf(leaf) => {
+                    Some(leaf.tail_frames_with_automation(&bounds[&(None, 0)]))
+                }
+                TrackInstrument::Rack(rack, _) => {
+                    Some(rack.audio_tail_frames_with(|parent, chain, leaf| {
+                        bounds.get(&(parent, chain)).map_or_else(
+                            || leaf.tail_frames(),
+                            |values| leaf.tail_frames_with_automation(values),
+                        )
+                    }))
+                }
+                _ => None,
+            };
+        }
         Ok(prepared)
     }
 
@@ -209,7 +279,13 @@ impl InstrumentAutomation {
         instrument: &TrackInstrument,
         max_note_beats: f64,
     ) -> Option<u64> {
-        let base = instrument.tail_frames(max_note_beats)?;
+        let base = match (self.audio_tail, instrument) {
+            (Some(audio), TrackInstrument::Rack(rack, _)) => {
+                audio.checked_add(rack.midi_tail_frames(max_note_beats)?)?
+            }
+            (Some(audio), _) => audio,
+            (None, _) => instrument.tail_frames(max_note_beats)?,
+        };
         if self.additive_tail {
             base.checked_add(self.release)
         } else {

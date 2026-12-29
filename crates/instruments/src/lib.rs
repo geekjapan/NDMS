@@ -161,7 +161,11 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
     }
 }
 
-/// Upper bound for the part of a voice release controlled by a normalized lane.
+/// Inclusive normalized extrema by parameter index. Missing controls retain their prepared values.
+pub type AutomationBounds = std::collections::BTreeMap<usize, [f32; 2]>;
+
+/// Upper bound when only a single lane is known. For controls that interact,
+/// use the prepared instrument's `tail_frames_with_automation` instead.
 pub fn automation_release_frames(kind: i32, index: usize, peak: f32, sample_rate: f64) -> u64 {
     let (min, max) = match (kind, named_automation_parameter(kind, index)) {
         (0, Some("release")) => (0.002, 3.0),
@@ -256,6 +260,9 @@ pub(crate) trait VoiceEngine: Send {
         self.reset();
     }
     fn tail_frames(&self) -> u64;
+    fn tail_frames_with_automation(&self, _: &AutomationBounds) -> u64 {
+        self.tail_frames()
+    }
     fn action_filter(&self) -> Option<fn(u32, i32) -> bool> {
         None
     }
@@ -908,6 +915,13 @@ impl Instrument {
         self.device
             .as_ref()
             .is_some_and(|device| device.plays_one_shot())
+    }
+
+    /// Evaluate interacting controls together, without changing the prepared voice.
+    pub fn tail_frames_with_automation(&self, bounds: &AutomationBounds) -> u64 {
+        self.device
+            .as_ref()
+            .map_or(0, |device| device.tail_frames_with_automation(bounds))
     }
 
     /// Upper bound at the prepared sample rate for a released voice.

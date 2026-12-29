@@ -633,9 +633,18 @@ impl VoiceEngine for Pendulum {
     }
 
     fn tail_frames(&self) -> u64 {
-        self.controls
-            .gate_frames
-            .saturating_add(crate::dsp::release_frames(self.controls.release))
+        self.tail_frames_with_automation(&crate::AutomationBounds::new())
+    }
+
+    fn tail_frames_with_automation(&self, bounds: &crate::AutomationBounds) -> u64 {
+        // A strike keeps its gate even if the release lane peaks later.
+        let gate = bounds
+            .get(&9)
+            .map_or(self.controls.gate_frames, |v| gate_frames(v[1], self.rate));
+        let release = bounds
+            .get(&12)
+            .map_or(self.controls.release, |v| rate(v[1], 0.02, 3., self.rate));
+        gate.saturating_add(crate::dsp::release_frames(release))
     }
 
     fn set_transport(&mut self, beat: f64, samples_per_beat: f64, playing: bool) {

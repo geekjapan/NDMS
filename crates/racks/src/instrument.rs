@@ -743,6 +743,38 @@ impl InstrumentRack {
             .saturating_add(self.midi_tail_frames(0.0).unwrap_or(0))
     }
 
+    /// Re-evaluate each source before adding its own inserts and taking the longest
+    /// parallel chain. The first index identifies the parent of a nested drum rack.
+    /// The caller adds the rack's MIDI tail separately.
+    pub fn audio_tail_frames_with(
+        &self,
+        mut leaf_tail: impl FnMut(Option<usize>, usize, &Instrument) -> u64,
+    ) -> u64 {
+        fn audio_tail(
+            rack: &InstrumentRack,
+            parent: Option<usize>,
+            leaf_tail: &mut impl FnMut(Option<usize>, usize, &Instrument) -> u64,
+        ) -> u64 {
+            rack.branches
+                .iter()
+                .enumerate()
+                .map(|(chain, branch)| {
+                    let source = match &branch.source {
+                        Some(Source::Instrument(leaf)) => leaf_tail(parent, chain, leaf),
+                        Some(Source::Drum(nested)) => audio_tail(nested, Some(chain), leaf_tail),
+                        Some(Source::Hosted(_)) | None => 0,
+                    };
+                    branch
+                        .effects
+                        .iter()
+                        .fold(source, |sum, effect| sum.saturating_add(effect.tail()))
+                })
+                .max()
+                .unwrap_or(0)
+        }
+        audio_tail(self, None, &mut leaf_tail)
+    }
+
     pub fn midi_tail_frames(&self, max_note_beats: f64) -> Option<u64> {
         let mut tail = 0;
         for branch in &self.branches {

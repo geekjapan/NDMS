@@ -155,3 +155,129 @@ fn inverted_rack_macro_combines_with_the_right_chain_and_restored_macro() {
     let expected = song(3, &rack.encode().unwrap(), &[], 48000).duration_frames();
     assert_eq!(end, expected);
 }
+
+#[test]
+fn consort_delay_follows_saved_and_moving_jacks_and_keeps_the_last_echo() {
+    // A digital echo with no feedback arrives long after the dry source is silent.
+    let settings = [
+        (6, 0.),
+        (53, 0.),
+        (54, 0.6), // A positive square LFO throughout the echo.
+        (55, 0.),
+        (61, 1.),
+        (62, 0.5),
+        (63, 0.),
+        (66, 1.),
+        (109, 1. / 63.),
+    ];
+    let base = chain(15, &settings);
+    let dry = prepare(&base, false, vec![], 48000).duration_frames();
+    for rack in [false, true] {
+        for lanes in [
+            vec![lane("dlymix", 1.)],
+            vec![lane("c1dst", 18. / 63.), lane("c1amt", 1.)],
+            vec![
+                lane("c12src", 1. / 63.),
+                lane("c12dst", 18. / 63.),
+                lane("c12amt", 1.),
+            ],
+        ] {
+            let mut renderer = prepare(&base, rack, lanes, 48000);
+            let end = renderer.duration_frames();
+            assert_eq!(end, dry + 72000);
+            let audio = renderer.render(end as usize, 113).unwrap();
+            assert!(
+                audio.frames[72000..78000]
+                    .iter()
+                    .flatten()
+                    .any(|s| s.abs() > 0.001)
+            );
+            assert_eq!(audio.frames.last(), Some(&[0.; 2]));
+        }
+    }
+    let mut ramp = lane("c1dst", 17. / 63.);
+    ramp["points"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"beat":1.,"value":19. / 63.}));
+    assert!(prepare(&base, false, vec![ramp], 48000).duration_frames() >= dry + 72000);
+}
+
+#[test]
+fn consort_simultaneous_release_and_echo_match_the_same_saved_patch() {
+    let mut both = lane("dlymix", 1.);
+    both["suppressRead"] = json!(true);
+    for rate in [44100, 96000] {
+        let base = chain(15, &[(53, 0.), (63, 0.)]);
+        let expected = chain(
+            15,
+            &[(53, 0.65), (61, 0.5), (62, 0.6), (63, 0.2), (64, 0.8)],
+        );
+        let dry = prepare(&base, false, vec![], rate).duration_frames();
+        let wet = prepare(&expected, false, vec![], rate).duration_frames();
+        assert!(wet > dry + u64::from(rate));
+        let lanes = vec![
+            lane("dlytime", 0.5),
+            lane("dlyspacing", 0.6),
+            lane("dlymix", 0.8),
+            lane("dlyfb", 0.2),
+            lane("arelease", 0.65),
+        ];
+        for rack in [false, true] {
+            assert_eq!(
+                prepare(&base, rack, lanes.clone(), rate).duration_frames(),
+                wet
+            );
+            assert_eq!(
+                prepare(&base, rack, vec![both.clone()], rate).duration_frames(),
+                dry
+            );
+            let off = vec![lane("dlymix", 0.), lane("arelease", 0.)];
+            assert_eq!(prepare(&expected, rack, off, rate).duration_frames(), dry);
+        }
+    }
+}
+
+#[test]
+fn nested_drum_macro_keeps_parallel_sources_and_serial_reverb() {
+    let mut drum = RackState::empty(RackKind::Drum);
+    let mut pad = chain(8, &[(9, 0.), (12, 0.)]);
+    pad.trigger = 62;
+    pad.effects.push(Child {
+        kind: 2,
+        ..Child::default()
+    });
+    drum.chains.push(pad);
+    let mapping = MacroMapping {
+        macro_index: 0,
+        chain: 0,
+        device: -1,
+        parameter: 12,
+        min: 0.,
+        max: 1.,
+        curve: 0,
+    };
+    drum.mappings.push(mapping);
+    let mut outer = RackState::empty(RackKind::Instrument);
+    outer.chains.push(Chain {
+        instrument: Child {
+            kind: 4,
+            payload: Payload::Rack(Box::new(drum)),
+            ..Child::default()
+        },
+        ..Chain::default()
+    });
+    outer.chains.push(chain(0, &[]));
+    outer.mappings.push(MacroMapping {
+        parameter: 0,
+        ..mapping
+    });
+    let render = |value: f32, lanes: &[Value]| {
+        let mut rack = outer.clone();
+        rack.macro_values[0] = value;
+        song(3, &rack.encode().unwrap(), lanes, 48000).duration_frames()
+    };
+    let expected = render(0.8, &[]);
+    assert!(expected > render(0., &[]) + 40000);
+    assert_eq!(render(0., &[lane("macro1", 0.8)]), expected);
+}
