@@ -212,7 +212,7 @@ fn f0691_held_at_start_keeps_its_pitch_and_velocity_until_focus_loss() {
 
 #[test]
 fn f0120_record_targets_the_selection_or_last_recordable_row_without_follow_selection() {
-    for (selected, expected) in [(1, 1), (0, 2), (3, 2)] {
+    for (selected, expected) in [(Some(1), 1), (Some(0), 2), (Some(3), 2), (None, 2)] {
         let (ctx, mut app, _root) = fixture(json!([
             {"type":3,"editLink":true},
             {"type":1,"groupId":0},
@@ -220,8 +220,11 @@ fn f0120_record_targets_the_selection_or_last_recordable_row_without_follow_sele
             {"type":2,"returnIndex":0}
         ]));
         let ws = app.workspace.as_mut().unwrap();
-        ws.arrangement
-            .select(ws.session.track_id(selected).unwrap());
+        if let Some(index) = selected {
+            ws.arrangement.select(ws.session.track_id(index).unwrap());
+        } else {
+            ws.arrangement.selection = None;
+        }
         assert!(!app.settings.current.arm_on_select);
         app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
         assert!(
@@ -584,4 +587,79 @@ fn f0120_rolling_record_auto_arms_and_keeps_the_original_press_time() {
         "missing pickup {clip} starting at {boundary}"
     );
     assert!(start + notes[0]["length"].as_f64().unwrap() > boundary);
+}
+
+#[test]
+fn f0691_release_then_reattack_at_record_start_does_not_seed_a_duplicate() {
+    let (ctx, mut app, _root) = fixture(json!([{"type":1,"armed":true}]));
+    frame(&mut app, &ctx, vec![key(Key::A, true), key(Key::D, true)]);
+    app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
+    frame(
+        &mut app,
+        &ctx,
+        vec![key(Key::D, false), key(Key::A, false), key(Key::A, true)],
+    );
+    std::thread::sleep(Duration::from_millis(10));
+    frame(&mut app, &ctx, vec![key(Key::A, false), key(Key::A, true)]);
+    std::thread::sleep(Duration::from_millis(10));
+    frame(&mut app, &ctx, vec![key(Key::A, false)]);
+    assert_eq!(app.playback.keyboard_pitches(), 0);
+    std::thread::sleep(Duration::from_millis(10));
+    let saved = finish(app, &ctx);
+    let clip = &saved["tracks"][0]["midiClips"][0];
+    let notes = clip["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 2, "{clip}");
+    assert!(
+        notes
+            .iter()
+            .all(|note| note["pitch"] == 60 && note["length"].as_f64().unwrap() > 0.)
+    );
+    let end = |i: usize| notes[i]["start"].as_f64().unwrap() + notes[i]["length"].as_f64().unwrap();
+    assert!((end(0) - notes[1]["start"].as_f64().unwrap()).abs() < 1e-6);
+    assert!(end(1) < clip["lengthBeats"].as_f64().unwrap());
+}
+
+#[test]
+fn f0691_rolling_punch_omits_pre_punch_keys_and_closes_the_replayed_note() {
+    let (ctx, mut app, _root) = fixture(json!([{"type":1,"armed":true,"instrument":{"kind":0}}]));
+    let session = &app.workspace.as_ref().unwrap().session;
+    app.playback.connect_recording_test_clock(session);
+    app.playback.seek(1.);
+    app.playback.play_recording_test_clock();
+    until_audio(&mut app, &ctx, |app| {
+        app.playback
+            .studio_ready(&app.workspace.as_ref().unwrap().session)
+            && app.playback.beat > 1.
+    });
+    app.recording.settings.punch_enabled = true;
+    app.recording.settings.punch_in = 0.5;
+    app.recording.settings.punch_out = 16.;
+    frame(&mut app, &ctx, vec![key(Key::W, true)]);
+    app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
+    frame(&mut app, &ctx, vec![]);
+    until_audio(
+        &mut app,
+        &ctx,
+        |app| matches!(&app.recording.phase, Phase::Capturing(capture) if capture.arrangement_beat().is_some() && capture.elapsed()>0.26),
+    );
+    let Phase::Capturing(capture) = &app.recording.phase else {
+        panic!("missing take")
+    };
+    let punch = capture.arrangement_beat().unwrap() + 0.5;
+    frame(&mut app, &ctx, vec![key(Key::W, false), key(Key::W, true)]);
+    std::thread::sleep(Duration::from_millis(15));
+    frame(&mut app, &ctx, vec![key(Key::W, false)]);
+    std::thread::sleep(Duration::from_millis(15));
+    let saved = finish(app, &ctx);
+    let clip = &saved["tracks"][0]["midiClips"][0];
+    let notes = clip["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 1, "{clip}");
+    assert_eq!(notes[0]["pitch"], 61);
+    assert!(
+        clip["startBeat"].as_f64().unwrap() + notes[0]["start"].as_f64().unwrap() >= punch - 1e-6
+    );
+    assert!(
+        notes[0]["start"].as_f64().unwrap() + notes[0]["length"].as_f64().unwrap()
+            < clip["lengthBeats"].as_f64().unwrap()
+    );
 }
