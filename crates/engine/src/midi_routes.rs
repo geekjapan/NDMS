@@ -2,7 +2,7 @@
 // One-hop MIDI fan-in semantics adapted from Nota's RenderMidiAndSynth.cpp.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
+use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind, MidiTimeline};
 
 use crate::{LiveMidiEvent, RenderError, TrackSource};
 
@@ -232,6 +232,7 @@ impl MidiRoutes {
         suppress_note_replays: bool,
         (external, wire_note_releases): (bool, bool),
         custom_instrument: bool,
+        timeline: Option<&MidiTimeline>,
     ) -> Option<&mut Vec<MidiEvent>> {
         self.merged.clear();
         let inputs = &self.inputs[track];
@@ -255,7 +256,7 @@ impl MidiRoutes {
         let mut emitted_dimensions = [0_u8; 128];
         for event in opening.drain(..) {
             let heard = self.merged.len();
-            valid &= owners.apply(event.track, event, &mut self.merged);
+            valid &= owners.apply(event.track, event, timeline, &mut self.merged);
             if event.track == track {
                 // The output already heard its own track before it gained a source.
                 self.merged.truncate(heard);
@@ -317,7 +318,7 @@ impl MidiRoutes {
                 if !push_bounded(&mut self.merged, event) {
                     return None;
                 }
-            } else if !owners.apply(source, event, &mut self.merged) {
+            } else if !owners.apply(source, event, timeline, &mut self.merged) {
                 return None;
             }
         }
@@ -561,7 +562,13 @@ impl NoteOwners {
         })
     }
 
-    fn apply(&mut self, source: usize, mut event: MidiEvent, merged: &mut Vec<MidiEvent>) -> bool {
+    fn apply(
+        &mut self,
+        source: usize,
+        mut event: MidiEvent,
+        timeline: Option<&MidiTimeline>,
+        merged: &mut Vec<MidiEvent>,
+    ) -> bool {
         if let MidiEventKind::NoteOn {
             note_id,
             pitch,
@@ -580,11 +587,14 @@ impl NoteOwners {
                 pitch,
                 velocity,
             } => {
-                let voice_id = if self.external {
-                    note_id
-                } else {
-                    self.next | (note_id & LIVE_NOTE_ID)
-                };
+                // A routed clip note already has a project-wide ID. The receiving
+                // instrument resolves its bend range and controller through that ID.
+                let voice_id =
+                    if self.external || timeline.and_then(|t| t.bend_route(note_id)).is_some() {
+                        note_id
+                    } else {
+                        self.next | (note_id & LIVE_NOTE_ID)
+                    };
                 self.next = (self.next + 1) & (LIVE_NOTE_ID - 1);
                 let note = RoutedNote {
                     source,
@@ -890,6 +900,7 @@ mod tests {
                         value
                     },
                 },
+                None,
                 &mut merged
             ));
         }
@@ -936,6 +947,7 @@ mod tests {
                     frame_offset: 0,
                     kind,
                 },
+                None,
                 &mut out
             ));
             out.first().map(|event| event.kind)

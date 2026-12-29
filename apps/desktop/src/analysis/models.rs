@@ -2,6 +2,7 @@
 // Model rows adapted from Nota PreferencesWindow.Models.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+mod download;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -22,7 +23,7 @@ pub(super) struct Manager {
     store: Option<Store>,
     restore: bool,
     installed: Inventory,
-    removing: Option<Package>,
+    pending: Option<Change>,
     identities: [(String, String); 2],
     confirmed: bool,
 }
@@ -33,10 +34,11 @@ pub(super) struct Import {
     folder: PathBuf,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Change {
     Inspect,
     Install,
+    Download(Package),
     Remove(Package),
 }
 
@@ -45,6 +47,7 @@ impl Change {
         match self {
             Self::Inspect => "Checking installed models",
             Self::Install => "Installing verified local files",
+            Self::Download(_) => "Downloading model files",
             Self::Remove(_) => "Removing managed files",
         }
     }
@@ -53,7 +56,7 @@ impl Change {
 impl Manager {
     pub(super) fn close(&mut self) {
         self.visible = false;
-        self.removing = None;
+        self.pending = None;
         self.confirmed = false;
     }
 
@@ -85,7 +88,7 @@ impl AnalysisPanel {
 
     pub(crate) fn show_model_manager(&mut self) {
         self.models.visible = true;
-        self.models.removing = None;
+        self.models.pending = None;
     }
 
     pub(super) fn restore_models(&mut self, ctx: &Context) {
@@ -128,7 +131,7 @@ impl AnalysisPanel {
             self.assets = assets;
         }
         self.models.installed = installed;
-        self.models.removing = None;
+        self.models.pending = None;
         self.models.confirmed = false;
     }
 
@@ -153,12 +156,33 @@ impl AnalysisPanel {
         });
     }
 
+    fn download_model(
+        &mut self,
+        ctx: &Context,
+        package: Package,
+        open: impl FnMut(&str) -> Result<Box<dyn std::io::Read>, String> + Send + 'static,
+    ) {
+        let Some(store) = self.models.store.clone() else {
+            return;
+        };
+        let change = Change::Download(package);
+        if self.worker.is_some() || self.models.pending != Some(change) {
+            return;
+        }
+        self.models.pending = None;
+        let inventory = self.models.installed.clone();
+        self.start(ctx, Task::Manage(change), move |job| {
+            let installed = store.download(&inventory, package, open, job)?;
+            Ok(Completed::Managed(Box::new(installed)))
+        });
+    }
+
     fn remove_model(&mut self, ctx: &Context, package: Package) {
         let Some(store) = self.models.store.clone() else {
             return;
         };
         let inventory = self.models.installed.clone();
-        self.models.removing = None;
+        self.models.pending = None;
         if self
             .assets
             .as_ref()

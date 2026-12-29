@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Controller feedback behavior adapted from Nota DAW Team and contributors.
 
+mod pages;
 mod song;
+pub(super) use song::controller_menu;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -110,6 +112,9 @@ pub(super) struct Controller {
     pub(super) learn_rack: bool,
     rack_mappings: rack_learn::Mappings,
     song: song::Song,
+    pages: pages::Store,
+    page_focus: Option<(ndms_session::DeviceId, String)>,
+    selected_track: Option<TrackId>,
     song_mapping_edit: Option<(Stamp, Command)>,
     launch_mappings: Vec<(LaunchTarget, LaunchMapping)>,
     launch_holds: session_launch::Holds<Control>,
@@ -479,6 +484,7 @@ impl Controller {
     }
 
     pub(super) fn prepare_midi_cards(&self, ctx: &Context, session: Option<&ProjectSession>) {
+        self.prepare_controller_menu(ctx, session);
         let state = session
             .filter(|_| self.learn_input_available() && !self.profile_learning())
             .map(|session| card_learn::State {
@@ -549,6 +555,7 @@ impl Controller {
     pub fn load(storage: Option<&dyn eframe::Storage>) -> Self {
         let mut controller = Self::load_at(storage, STORAGE_KEY, PROFILE_KEY);
         controller.song.load_defaults(storage);
+        controller.pages.load(storage);
         controller
     }
 
@@ -582,6 +589,7 @@ impl Controller {
     pub fn save(&self, storage: &mut dyn eframe::Storage) {
         self.save_at(storage, STORAGE_KEY, PROFILE_KEY);
         self.song.save_defaults(storage);
+        self.pages.save(storage);
     }
 
     pub(super) fn save_at(&self, storage: &mut dyn eframe::Storage, mappings: &str, profile: &str) {
@@ -651,10 +659,7 @@ impl Controller {
             self.surface.reset_pickup();
         }
         self.rematch_profile(catalog);
-        let pages = self.remote_pages.as_ref().map_or_else(
-            || self.device_knobs.len().div_ceil(8),
-            |layout| layout.pages.len(),
-        );
+        let pages = self.page_count(&self.device_knobs);
         if self.needs_device_knobs() && pages > 1 {
             self.profile.surface_page = self.profile.surface_page.min(pages - 1);
             egui::ComboBox::from_id_salt("hardware-surface-page")
@@ -686,7 +691,7 @@ impl Controller {
             self.profile.surface_page = 0;
         }
         if self.needs_device_knobs() && self.remote_pages.is_none() {
-            let last = knobs.len().div_ceil(8).saturating_sub(1);
+            let last = self.page_count(&knobs).saturating_sub(1);
             if self.profile.surface_page > last {
                 self.profile.surface_page = last;
                 self.profile.reset_pickup();
@@ -708,10 +713,7 @@ impl Controller {
     }
 
     pub(super) fn step_knob_page(&mut self, direction: i8) {
-        let pages = self.remote_pages.as_ref().map_or_else(
-            || self.device_knobs.len().div_ceil(8),
-            |layout| layout.pages.len(),
-        );
+        let pages = self.page_count(&self.device_knobs);
         let next = self
             .profile
             .surface_page
@@ -1128,7 +1130,11 @@ impl Controller {
                 if ui.add(quiet_button("Cancel learning")).clicked() {
                     self.pending = None;
                 }
-                ui.label(secondary("Move a control or press a button."));
+                ui.label(secondary(if self.song.learn && self.song.phone_connected {
+                    "Move a Remote knob, XY or tilt axis, or a MIDI control."
+                } else {
+                    "Move a control or press a button."
+                }));
             } else if self.script_rack_pick(u64::MAX).is_some() {
                 if ui.add(quiet_button("Cancel learning")).clicked()
                     && let Some(learn) = &mut self.script_learn
@@ -1138,7 +1144,9 @@ impl Controller {
                 ui.label(secondary("Move a control on the selected MIDI input."));
             } else if ui
                 .add_enabled(
-                    self.learn_input_available() && target.is_some(),
+                    (self.learn_input_available()
+                        || (self.song.learn && self.song.phone_connected))
+                        && target.is_some(),
                     quiet_button("Learn"),
                 )
                 .clicked()
@@ -1301,7 +1309,6 @@ impl Controller {
         }
         self.cutoff = midi_host_time();
         self.learn_since = self.cutoff;
-        self.gamepads.start_learning();
     }
 
     pub(super) fn script_learn_available(&self) -> bool {
@@ -1456,6 +1463,11 @@ impl Controller {
         } else {
             self.sync_project(Some(session));
         }
+        if !self.companion_input
+            && let Err(error) = self.pages.project_saved(session)
+        {
+            self.error = Some(format!("Could not save controller pages. {error}"));
+        }
     }
 
     pub(super) fn sync_project(&mut self, session: Option<&ProjectSession>) {
@@ -1471,6 +1483,11 @@ impl Controller {
             self.learn_session = false;
             self.learn_rack = false;
             self.song_mapping_edit = None;
+            self.selected_track = None;
+            self.page_focus = None;
+            if !self.companion_input {
+                self.pages.open(session);
+            }
             self.mapping_edit = None;
             self.launch_holds.clear();
             self.profile.reset();
@@ -1580,7 +1597,13 @@ impl Controller {
         );
         self.sync_project(session);
         if !self.companion_input {
+            self.focus_pages(session);
+            self.selected_track = selected;
             self.handle_midi_card(ctx, session, enabled);
+            if self.handle_controller_menu(ctx, session, enabled) {
+                *budget = 0;
+                ctx.request_repaint();
+            }
         }
         if self.learn_armed == Some(LearnOrigin::Local)
             && (!enabled || self.profile_learning() || !self.learn_input_available())
@@ -1745,11 +1768,20 @@ impl Controller {
                     .release(routing, |_, _| true, &mut edits.launches);
             }
         }
-        let page = knob_page(
+        let page = pages::resolve(
+            &self.pages.layout,
+            self.page_focus.as_ref(),
             self.profile.surface_page,
             &self.device_knobs,
-            self.remote_pages.as_deref(),
-        );
+        )
+        .map(Cow::Owned)
+        .unwrap_or_else(|| {
+            knob_page(
+                self.profile.surface_page,
+                &self.device_knobs,
+                self.remote_pages.as_deref(),
+            )
+        });
         let mut disconnected = false;
         let mut drained = false;
         let source = self.preferences.source.clone();
@@ -2134,8 +2166,8 @@ impl Controller {
                                         .profile
                                         .device_knob(profile_input)
                                         .and_then(|index| page.get(index))
+                                        && let Some(key) = knob.key()
                                     {
-                                        let key = knob.key();
                                         let requested = knob
                                             .current(&edits)
                                             .and_then(|current| {
@@ -3159,6 +3191,7 @@ mod tests {
         let session = &app.workspace.as_ref().unwrap().session;
         let track = session.track_id(0).unwrap();
         let before = session.stamp();
+        let original = ndms_session::ProjectSession::new(session.document().clone());
         let controller = &mut app.midi_monitor.controller;
         controller.sync_project(Some(session));
         controller.test = Some(TestPort::default());
@@ -3267,7 +3300,11 @@ mod tests {
         }
         let session = &app.workspace.as_ref().unwrap().session;
         let recording = ndms_recording::recover(&journal).unwrap();
-        let (candidate, _) = recording.prepare_for_adoption(session, before).unwrap();
+        let (candidate, _) = recording
+            .prepare_for_adoption(&original, original.stamp())
+            .unwrap();
+        assert!(session.is_dirty());
+        assert_eq!(session.document().manifest(), candidate.manifest());
         let row = &candidate.manifest()["tracks"][0];
         assert_eq!(row["volume"], 1.5);
         assert_eq!(

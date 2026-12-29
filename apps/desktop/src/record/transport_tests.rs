@@ -420,3 +420,29 @@ fn f1022_multiple_laps_keep_the_lead_in_and_the_last_complete_lap() {
     app.dispatch(Action::Redo, &ctx);
     assert_eq!(manifest(&app), &written);
 }
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    all(windows, target_pointer_width = "64")
+))]
+impl Desktop {
+    pub(crate) fn save_remote_test_take(&mut self, ctx: &Context, path: &Path) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while self.recording.capturing() {
+            self.recording_tick(ctx);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let Phase::Review(review) = std::mem::take(&mut self.recording.phase) else {
+            panic!("missing take: {:?}", self.recording.message);
+        };
+        assert!(
+            review.report.problem.is_none(),
+            "{:?}",
+            review.report.problem
+        );
+        let document = review.save_to(path, false);
+        self.finish_recording_save(ctx, Saved { review, document });
+    }
+}

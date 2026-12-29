@@ -908,3 +908,100 @@ fn failed_slot_replacement_retains_both_clips_their_ids_and_redo() {
     session.redo(stamp).unwrap();
     assert!(session.session_clip_id(track, 2).is_none());
 }
+
+#[test]
+fn session_bend_output_preserves_extension_data_and_rejects_unsafe_targets_atomically() {
+    use ndms_engine::BendRoute;
+    let mut session = fixture(json!([{
+        "type":1,"sessionSlots":[{"scene":0,"lengthBeats":1,"notes":[
+            {"pitch":60,"length":0.125,"mpe":{"bend":[0,0.5],"pressure":[0,1],"extra":"keep"}},
+            {"pitch":61,"start":0.25,"length":0.125,"mpe":{"bendRoute":[0,65,1,65]}}
+        ]}]
+    }]));
+    let before = manifest(&session).clone();
+    let track = session.track_id(0).unwrap();
+    let clip = session.session_clip_id(track, 0).unwrap();
+    let notes = session.note_ids(clip).unwrap().to_vec();
+    let output = |i: usize, cc| Command::SetNoteBendRoute {
+        note: notes[i],
+        route: BendRoute::new(3, 12, Some(cc)).unwrap(),
+    };
+    let edit = |edits| Command::EditSessionClip {
+        track,
+        scene: 0,
+        clip,
+        edits,
+    };
+    assert!(session.apply(session.stamp(), &[output(0, 11)]).is_err());
+    for cc in [0, 6, 32, 38, 64, 69, 96, 101] {
+        assert!(
+            session
+                .apply(session.stamp(), &[edit(vec![output(0, cc)])])
+                .is_err()
+        );
+    }
+    assert!(
+        session
+            .apply(session.stamp(), &[edit(vec![output(0, 11), output(1, 11)])])
+            .is_err()
+    );
+    assert_eq!(manifest(&session), &before);
+    assert!(!session.can_undo());
+    apply(&mut session, &[edit(vec![output(0, 11)])]);
+    let mut after = before.clone();
+    after["tracks"][0]["sessionSlots"][0]["notes"][0]["mpe"]["bendRoute"] = json!([0, 49539]);
+    assert_eq!(manifest(&session), &after);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(manifest(&session), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(manifest(&session), &after);
+}
+
+#[test]
+fn lilt_bend_output_avoids_channel_and_automation_conflicts() {
+    use ndms_engine::BendRoute;
+    let mpe = json!({"liltSettings": [
+        0, 5, 1, 11, 2, 12, 3, 13, 4, 14, 5, 5.5, 6, 35, 7, 0.7, 8, 0.2, 9, 0.15, 10, 0.35,
+        11, 0.25, 12, 0.75, 13, 1, 14, 0.15, 15, 1536, 16, 0, 17, 0
+    ], "bendRoute":[0,1536], "bend":[0,0.25]});
+    let mut session = fixture(json!([{
+        "type":1, "automation":[{"target":7,"paramIndex":11,"points":[{"beat":0,"value":0.5}]}],
+        "sessionSlots":[{"scene":0,"lengthBeats":1,
+            "controllers":[{"ctl":128,"beats":[0],"values":[0.25]}],
+            "notes":[
+                {"pitch":60,"length":0.25,"mpe":mpe},
+                {"pitch":61,"length":0.125},
+                {"pitch":62,"length":0.25,"muted":true,"mpe":mpe},
+                {"pitch":63,"start":0.25,"length":0.25,"mpe":mpe}
+            ]
+        }]
+    }]));
+    let before = manifest(&session).clone();
+    let track = session.track_id(0).unwrap();
+    let clip = session.session_clip_id(track, 0).unwrap();
+    let note = session.note_id(clip, 0).unwrap();
+    let edit = |channel, cc| Command::EditSessionClip {
+        track,
+        scene: 0,
+        clip,
+        edits: vec![Command::SetNoteBendRoute {
+            note,
+            route: BendRoute::new(channel, 12, cc).unwrap(),
+        }],
+    };
+    for command in [edit(1, Some(2)), edit(3, None), edit(3, Some(11))] {
+        assert!(session.apply(session.stamp(), &[command]).is_err());
+    }
+    assert_eq!(manifest(&session), &before);
+    assert!(!session.can_undo());
+    apply(&mut session, &[edit(3, Some(2))]);
+    assert_eq!(
+        session.note_bend_route(note),
+        BendRoute::new(3, 12, Some(2))
+    );
+    apply(&mut session, &[edit(0, Some(11))]);
+    assert_eq!(
+        session.note_bend_route(note),
+        BendRoute::new(0, 12, Some(11))
+    );
+}

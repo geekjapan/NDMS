@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use crate::settings::graphics::native::{self, WindowApp};
 use eframe::egui;
 use futures_lite::future::block_on;
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,12 @@ mod portal;
 
 pub(super) const CHILD: &str = "--ndms-file-dialog";
 const LIMIT: u64 = 4 * 1024 * 1024;
+static CPU: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn use_cpu() {
+    CPU.store(true, Ordering::Relaxed);
+}
+
 static UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -148,6 +155,7 @@ async fn run_dialog(mut options: Options, mode: Mode) -> Option<Vec<PathBuf>> {
     }
     let mut child = Command::new(std::env::current_exe().ok()?)
         .arg(CHILD)
+        .args(CPU.load(Ordering::Relaxed).then_some("--safe-graphics"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -208,26 +216,38 @@ pub(super) fn run_child() -> eframe::Result {
         persist_window: false,
         ..Default::default()
     };
-    eframe::run_native(
-        &title,
-        native,
-        Box::new(move |cc| {
-            let ctx = cc.egui_ctx.clone();
-            std::thread::spawn(move || {
-                let _ = std::io::stdin().read(&mut [0]);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            });
-            Ok(Box::new(if builtin {
-                Window::Files(Box::new(builtin::Chooser::new(options, mode)))
-            } else {
-                Window::System {
-                    options,
-                    mode,
-                    task: None,
-                }
-            }))
-        }),
-    )
+    let create = move |ctx: egui::Context| {
+        std::thread::spawn(move || {
+            let _ = std::io::stdin().read(&mut [0]);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        });
+        if builtin {
+            Window::Files(Box::new(builtin::Chooser::new(options, mode)))
+        } else {
+            Window::System {
+                options,
+                mode,
+                task: None,
+            }
+        }
+    };
+    if std::env::args_os()
+        .nth(2)
+        .is_some_and(|value| value == "--safe-graphics")
+    {
+        native::run(
+            native::Method::Cpu,
+            native.viewport.with_title(title),
+            None,
+            |ctx, _, _| Ok(create(ctx.clone())),
+        )
+    } else {
+        eframe::run_native(
+            &title,
+            native,
+            Box::new(move |cc| Ok(Box::new(create(cc.egui_ctx.clone())))),
+        )
+    }
 }
 
 type Request = Pin<Box<dyn Future<Output = Option<Vec<PathBuf>>>>>;
@@ -244,6 +264,20 @@ enum Window {
 
 impl eframe::App for Window {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.update_window(ctx, None, None);
+    }
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
+}
+
+impl WindowApp for Window {
+    fn update_window(
+        &mut self,
+        ctx: &egui::Context,
+        _: Option<f32>,
+        _: Option<&mut (dyn eframe::Storage + 'static)>,
+    ) {
         if matches!(self, Self::Done) {
             return;
         }
@@ -313,10 +347,6 @@ impl eframe::App for Window {
             *self = Self::Done;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-    }
-
-    fn persist_egui_memory(&self) -> bool {
-        false
     }
 }
 

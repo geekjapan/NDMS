@@ -127,8 +127,9 @@ fn f0915_volume_point_shapes_both_waveforms_during_drag_and_reverts_on_escape() 
         let mut session = project(&temp.path().join("original.nota"), track, frames.clone());
         let assets = assets(frames);
         let song = Song::read(&session, &assets);
-        let color = track_color(song.tracks[0].color);
         let mut draw = linked_canvas(song.tracks[0].id, assets, 420.);
+        // The canvas installs the theme that the track palette comes from.
+        let color = track_color(song.tracks[0].color);
         let (sample, _) = draw(&session, vec![]);
         draw(&session, click_tool(&sample, "Envelope"));
         let (screen, _) = draw(&session, vec![]);
@@ -138,7 +139,7 @@ fn f0915_volume_point_shapes_both_waveforms_during_drag_and_reverts_on_escape() 
             .iter()
             .find_map(|s| match &s.shape {
                 Shape::Circle(c)
-                    if c.fill == AMBER
+                    if c.fill == themed(AMBER)
                         && c.center.y > 350.
                         && (c.center.x - area.center().x).abs() < 1. =>
                 {

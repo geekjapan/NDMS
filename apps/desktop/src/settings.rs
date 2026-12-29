@@ -5,10 +5,14 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 mod appearance;
+mod clip_keys;
 pub(crate) use appearance::catalog_theme_card;
+mod connections;
+pub(crate) mod editor_keys;
 pub(crate) mod graphics;
 pub(crate) mod input_setup;
 pub(crate) mod plugin_scan;
@@ -31,8 +35,12 @@ pub enum Shortcut {
     Open,
     Save,
     SaveAs,
+    #[serde(rename = "file.saveVersion")]
+    SaveVersionWithNote,
     Export,
     Quit,
+    #[serde(rename = "view.palette")]
+    CommandPalette,
     #[serde(rename = "view.openMenu")]
     OpenMenu,
     #[serde(rename = "view.fullscreen")]
@@ -45,6 +53,8 @@ pub enum Shortcut {
     ToggleAssistant,
     Undo,
     Redo,
+    #[serde(rename = "edit.pasteBounced")]
+    PasteBounced,
     Consolidate,
     GroupTracks,
     UngroupTracks,
@@ -120,6 +130,276 @@ pub enum Shortcut {
     SessionSelectLeft,
     #[serde(rename = "session.selectRight")]
     SessionSelectRight,
+    #[serde(rename = "file.saveVersionAs")]
+    SaveVersion,
+    #[serde(rename = "file.import")]
+    ImportAudio,
+    #[serde(rename = "view.arrangement")]
+    ShowArrangement,
+    #[serde(rename = "view.session")]
+    ShowSession,
+    #[serde(rename = "view.modular")]
+    ShowModular,
+    #[serde(rename = "view.mixer")]
+    ShowMixer,
+    #[serde(rename = "view.mixerFloat")]
+    FloatMixer,
+    #[serde(rename = "view.midiRoutes")]
+    MidiRoutes,
+    #[serde(rename = "view.connectPhone")]
+    ConnectPhone,
+    #[serde(rename = "view.articulationMaps")]
+    ArticulationMaps,
+    #[serde(rename = "view.toggleBrowser")]
+    ToggleBrowser,
+    #[serde(rename = "view.toggleDetail")]
+    ToggleDetail,
+    #[serde(rename = "view.showDevices")]
+    ShowDevices,
+    #[serde(rename = "view.toggleMeterTrack")]
+    ToggleMeterTrack,
+    #[serde(rename = "view.follow")]
+    Follow,
+    #[serde(rename = "view.headersRight")]
+    HeadersRight,
+    #[serde(rename = "view.history")]
+    History,
+    #[serde(rename = "view.menuBar")]
+    MenuBar,
+    #[serde(rename = "transport.armOnSelect")]
+    ArmOnSelect,
+    #[serde(rename = "transport.tempoDown")]
+    TempoDown,
+    #[serde(rename = "transport.tempoUp")]
+    TempoUp,
+    #[serde(rename = "track.newInstrument")]
+    NewInstrument,
+    #[serde(rename = "track.newAudio")]
+    NewAudio,
+    #[serde(rename = "track.newReturn")]
+    NewReturn,
+    #[serde(rename = "session.launchScene")]
+    LaunchScene,
+    #[serde(rename = "session.stopAll")]
+    StopAll,
+    #[serde(rename = "session.insertScene")]
+    InsertScene,
+    #[serde(rename = "session.toggleSlot")]
+    ToggleSlot,
+    #[serde(rename = "session.stopTrack")]
+    StopTrack,
+    #[serde(rename = "prefs.open")]
+    SettingsOpen,
+    #[serde(rename = "prefs.audio")]
+    AudioSettings,
+    #[serde(rename = "prefs.inputs")]
+    InputSettings,
+    #[serde(rename = "prefs.midi")]
+    MidiSettings,
+    #[serde(rename = "prefs.gamepads")]
+    GamepadSettings,
+    #[serde(rename = "prefs.remote")]
+    RemoteSettings,
+    #[serde(rename = "prefs.mcp")]
+    McpSettings,
+    #[serde(rename = "prefs.assistant")]
+    AssistantSettings,
+    #[serde(rename = "prefs.plugins")]
+    PluginSettings,
+    #[serde(rename = "prefs.downloads")]
+    Downloads,
+    #[serde(rename = "prefs.library")]
+    LibrarySettings,
+    #[serde(rename = "prefs.appearance")]
+    AppearanceSettings,
+    #[serde(rename = "prefs.layout")]
+    LayoutSettings,
+    #[serde(rename = "prefs.graphics")]
+    GraphicsSettings,
+    #[serde(rename = "prefs.language")]
+    LanguageSettings,
+    #[serde(rename = "prefs.editing")]
+    EditingSettings,
+    #[serde(rename = "prefs.shortcuts")]
+    KeySettings,
+    #[serde(rename = "prefs.updates")]
+    UpdateSettings,
+    #[serde(rename = "help.docs")]
+    Documentation,
+    #[serde(rename = "help.whatsNew")]
+    WhatsNew,
+    #[serde(rename = "help.checkUpdates")]
+    CheckUpdates,
+    #[serde(rename = "help.about")]
+    About,
+    #[serde(rename = "view.toggleOverview")]
+    ToggleOverview,
+    #[serde(rename = "view.clipNames")]
+    ClipNames,
+    #[serde(rename = "grid.narrower")]
+    GridNarrower,
+    #[serde(rename = "grid.wider")]
+    GridWider,
+    #[serde(rename = "grid.triplets")]
+    GridTriplets,
+    #[serde(rename = "grid.snap")]
+    GridSnap,
+    #[serde(rename = "grid.adaptive")]
+    GridAdaptive,
+    #[serde(rename = "view.toggleSections")]
+    ToggleSections,
+    #[serde(rename = "edit.lockEnvelopes")]
+    LockEnvelopes,
+    #[serde(rename = "edit.resetSectionName")]
+    ResetSection,
+    #[serde(rename = "edit.moveSectionEarlier")]
+    EarlierSection,
+    #[serde(rename = "edit.moveSectionLater")]
+    LaterSection,
+    #[serde(rename = "edit.duplicateSectionWithContent")]
+    DuplicateSection,
+    #[serde(rename = "edit.deleteSectionWithContent")]
+    DeleteSection,
+    #[serde(rename = "transport.tapTempo")]
+    TapTempo,
+    #[serde(rename = "roll.trackMode")]
+    ClipTrackMode,
+    #[serde(rename = "roll.editSelected")]
+    EditSelected,
+    #[serde(rename = "edit.fadeSplits")]
+    FadeSplits,
+    #[serde(rename = "device.importSaved")]
+    ImportCustom,
+    #[serde(rename = "view.scripts")]
+    ShowScripts,
+    #[serde(rename = "device.focusNext")]
+    FocusNext,
+    #[serde(rename = "device.focusPrevious")]
+    FocusPrevious,
+    #[serde(rename = "roll.moveLeft")]
+    RollMoveLeft,
+    #[serde(rename = "roll.moveRight")]
+    RollMoveRight,
+    #[serde(rename = "roll.transposeUp")]
+    RollTransposeUp,
+    #[serde(rename = "roll.transposeDown")]
+    RollTransposeDown,
+    #[serde(rename = "roll.octaveUp")]
+    RollOctaveUp,
+    #[serde(rename = "roll.octaveDown")]
+    RollOctaveDown,
+    #[serde(rename = "roll.shorten")]
+    RollShorten,
+    #[serde(rename = "roll.lengthen")]
+    RollLengthen,
+    #[serde(rename = "roll.velocityUp")]
+    RollVelocityUp,
+    #[serde(rename = "roll.velocityDown")]
+    RollVelocityDown,
+    #[serde(rename = "roll.velocityUpFine")]
+    RollVelocityUpFine,
+    #[serde(rename = "roll.velocityDownFine")]
+    RollVelocityDownFine,
+    #[serde(rename = "roll.fold")]
+    RollFold,
+    #[serde(rename = "roll.quantize")]
+    RollQuantize,
+    #[serde(rename = "clip.tool.select")]
+    ClipToolSelect,
+    #[serde(rename = "clip.tool.secondary.select")]
+    ClipToolSecondarySelect,
+    #[serde(rename = "clip.tool.draw")]
+    ClipToolDraw,
+    #[serde(rename = "clip.tool.secondary.draw")]
+    ClipToolSecondaryDraw,
+    #[serde(rename = "clip.tool.paint")]
+    ClipToolPaint,
+    #[serde(rename = "clip.tool.secondary.paint")]
+    ClipToolSecondaryPaint,
+    #[serde(rename = "clip.tool.line")]
+    ClipToolLine,
+    #[serde(rename = "clip.tool.secondary.line")]
+    ClipToolSecondaryLine,
+    #[serde(rename = "clip.tool.erase")]
+    ClipToolErase,
+    #[serde(rename = "clip.tool.secondary.erase")]
+    ClipToolSecondaryErase,
+    #[serde(rename = "clip.tool.split")]
+    ClipToolSplit,
+    #[serde(rename = "clip.tool.secondary.split")]
+    ClipToolSecondarySplit,
+    #[serde(rename = "clip.tool.mute")]
+    ClipToolMute,
+    #[serde(rename = "clip.tool.secondary.mute")]
+    ClipToolSecondaryMute,
+    #[serde(rename = "clip.tool.holdSecondary")]
+    ClipToolHoldSecondary,
+    #[serde(rename = "envelope.moveLeft")]
+    EnvelopeMoveLeft,
+    #[serde(rename = "envelope.moveLeftFine")]
+    EnvelopeMoveLeftFine,
+    #[serde(rename = "envelope.moveRight")]
+    EnvelopeMoveRight,
+    #[serde(rename = "envelope.moveRightFine")]
+    EnvelopeMoveRightFine,
+    #[serde(rename = "envelope.moveUp")]
+    EnvelopeMoveUp,
+    #[serde(rename = "envelope.moveUpFine")]
+    EnvelopeMoveUpFine,
+    #[serde(rename = "envelope.moveDown")]
+    EnvelopeMoveDown,
+    #[serde(rename = "envelope.moveDownFine")]
+    EnvelopeMoveDownFine,
+    #[serde(rename = "edit.duplicate")]
+    EditDuplicate,
+    #[serde(rename = "edit.split")]
+    EditSplit,
+    #[serde(rename = "edit.duplicateTime")]
+    EditDuplicateTime,
+    #[serde(rename = "edit.insertSilence")]
+    EditInsertSilence,
+    #[serde(rename = "edit.cut")]
+    EditCut,
+    #[serde(rename = "edit.copy")]
+    EditCopy,
+    #[serde(rename = "edit.paste")]
+    EditPaste,
+    #[serde(rename = "edit.pasteLinked")]
+    EditPasteLinked,
+    #[serde(rename = "edit.copyToOtherView")]
+    EditCopyAcross,
+    #[serde(rename = "edit.delete")]
+    EditDelete,
+    #[serde(rename = "edit.selectAll")]
+    EditSelectAll,
+    #[serde(rename = "edit.toggleClipActive")]
+    EditToggleActive,
+    #[serde(rename = "arr.nudgeLeft")]
+    NudgeLeft,
+    #[serde(rename = "arr.nudgeRight")]
+    NudgeRight,
+    #[serde(rename = "arr.nudgeFineLeft")]
+    NudgeFineLeft,
+    #[serde(rename = "arr.nudgeFineRight")]
+    NudgeFineRight,
+    #[serde(rename = "arr.moveToTrackUp")]
+    MoveToTrackUp,
+    #[serde(rename = "arr.moveToTrackDown")]
+    MoveToTrackDown,
+    #[serde(rename = "roll.fitNotes")]
+    RollFitNotes,
+    #[serde(rename = "roll.randomize")]
+    RollRandomize,
+    #[serde(rename = "view.popOutDetail")]
+    PopOutDetail,
+    #[serde(rename = "view.midiLearn")]
+    MidiLearn,
+    #[serde(rename = "track.freeze")]
+    FreezeTrack,
+    #[serde(rename = "roll.removeOutOfScale")]
+    RollRemoveOutOfScale,
+    #[serde(rename = "prefs.outputs")]
+    OutputSettings,
     UserTool([u8; 16]),
 }
 
@@ -183,6 +463,17 @@ fn commands() -> impl Iterator<Item = (Shortcut, &'static str, KeyboardShortcut)
 fn shortcut_commands<'a>() -> impl Iterator<Item = (Shortcut, &'a str)> {
     commands()
         .map(|(id, name, _)| (id, name))
+        .chain(
+            crate::palette::commands::CATALOG
+                .iter()
+                .filter_map(|&(id, name, ..)| {
+                    (!COMMANDS.iter().any(|row| row.0 == id)
+                        && editor_keys::row(id).is_none()
+                        && (id != MenuBar || crate::workspace_ui::app_menu::PLATFORM_HAS_MENU_KEY))
+                        .then_some((id, name))
+                }),
+        )
+        .chain(editor_keys::ROWS.iter().map(|&(id, label, ..)| (id, label)))
         .chain(EnvelopeCommand::ALL.map(|(command, name, _)| (Shortcut::envelope(command), name)))
         .chain(crate::palette::SessionStep::ALL.map(|(_, id, name, _)| (id, name)))
         .map(|(id, name)| (id, name as &'a str))
@@ -216,6 +507,11 @@ const COMMANDS: &[(Shortcut, &str, KeyboardShortcut)] = &[
         KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::S),
     ),
     (
+        SaveVersionWithNote,
+        "Save version with note…",
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::ALT), Key::S),
+    ),
+    (
         Export,
         "Export audio…",
         KeyboardShortcut::new(Modifiers::COMMAND, Key::E),
@@ -229,6 +525,66 @@ const COMMANDS: &[(Shortcut, &str, KeyboardShortcut)] = &[
         OpenMenu,
         "Open menu",
         KeyboardShortcut::new(Modifiers::NONE, Key::F10),
+    ),
+    (
+        CommandPalette,
+        "Command palette…",
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::P),
+    ),
+    (
+        ShowMixer,
+        "Show mixer",
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::M),
+    ),
+    (
+        LaunchScene,
+        "Launch scene",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Enter),
+    ),
+    (
+        StopAll,
+        "Stop all clips",
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Enter),
+    ),
+    (
+        InsertScene,
+        "Insert scene",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::I),
+    ),
+    (
+        StopTrack,
+        "Stop selected track",
+        KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter),
+    ),
+    (
+        SettingsOpen,
+        "Settings…",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma),
+    ),
+    (
+        GridNarrower,
+        "Narrow grid",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Num1),
+    ),
+    (
+        GridWider,
+        "Widen grid",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Num2),
+    ),
+    (
+        GridTriplets,
+        "Triplets",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Num3),
+    ),
+    (
+        GridSnap,
+        "Snap to grid",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Num4),
+    ),
+    (
+        GridAdaptive,
+        "Adaptive grid",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Num5),
     ),
     (Fullscreen, "Toggle full screen", FULLSCREEN_BINDING),
     (
@@ -255,6 +611,11 @@ const COMMANDS: &[(Shortcut, &str, KeyboardShortcut)] = &[
         Redo,
         "Redo",
         KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z),
+    ),
+    (
+        PasteBounced,
+        "Paste bounced audio",
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::V),
     ),
     (
         Consolidate,
@@ -438,6 +799,9 @@ impl Language {
             "Open the release page to update this copy of NDMS." => {
                 "この環境ではリリースページから更新できます。"
             }
+            "Enter the Windows installer SHA-256 from an independent trusted source. The verified update applies when you quit." => {
+                "別の信頼できる経路で入手した Windows インストーラーの SHA-256 を入力してください。検証した更新を終了時に適用します。"
+            }
             "Enter the AppImage SHA-256 from an independent trusted source. The verified update applies when you quit." => {
                 "別の信頼できる経路で入手した AppImage の SHA-256 を入力してください。検証した更新を終了時に適用します。"
             }
@@ -483,6 +847,88 @@ impl Language {
             "Graphics" => "グラフィックス",
             "Settings: Audio" => "設定：オーディオ",
             "Settings: Graphics" => "設定：グラフィックス",
+            "Show mixer" => "ミキサーを表示",
+            "Mixer in its own window" => "ミキサーを別ウィンドウで表示",
+            "MIDI routes" => "MIDI経路",
+            "Connect phone…" => "スマートフォンを接続",
+            "Articulation maps…" => "アーティキュレーションマップ",
+            "Toggle browser" => "ブラウザー表示切替",
+            "Play / Stop" => "再生 停止",
+            "Decrease tempo" => "テンポを下げる",
+            "Increase tempo" => "テンポを上げる",
+            "New instrument track" => "楽器トラックを追加",
+            "New audio track" => "オーディオトラックを追加",
+            "New return track" => "リターントラックを追加",
+            "Ungroup tracks" => "トラックのグループ解除",
+            "Launch scene" => "シーンを起動",
+            "Stop all clips" => "すべてのクリップを停止",
+            "Insert scene" => "シーンを挿入",
+            "Toggle selected slot" => "選択スロットの再生を切替",
+            "Stop selected track" => "選択したトラックを停止",
+            "Settings: Inputs" => "設定：入力",
+            "Settings: MIDI" => "設定：MIDI",
+            "Settings: Gamepads" => "設定：ゲームパッド",
+            "Settings: Remote" => "設定：リモート",
+            "Settings: AI control (MCP)" => "設定：AI制御",
+            "Settings: Assistant" => "設定：アシスタント",
+            "Settings: Plug-ins" => "設定：プラグイン",
+            "Settings: Library" => "設定：ライブラリ",
+            "Settings: Appearance" => "設定：外観",
+            "Settings: Layout" => "設定：レイアウト",
+            "Settings: Language" => "設定：言語",
+            "Settings: Editing" => "設定：編集",
+            "Arrangement overview" => "アレンジ概観",
+            "Cycle clip names" => "クリップ名の表示切替",
+            "Clip names: Every clip" => "クリップ名：すべて",
+            "Clip names: First in each run" => "クリップ名：連続部分の先頭",
+            "Clip names: Named clips only" => "クリップ名：名前付きのみ",
+            "Narrow grid" => "グリッドを細かく",
+            "Widen grid" => "グリッドを粗く",
+            "Triplets" => "三連符",
+            "Snap to grid" => "グリッドにスナップ",
+            "Adaptive grid" => "自動グリッド",
+            "Toggle sections" => "セクション表示切替",
+            "Lock envelopes" => "エンベロープを固定",
+            "Reset section name" => "セクション名をリセット",
+            "Move section earlier" => "セクションを前へ",
+            "Move section later" => "セクションを後ろへ",
+            "Duplicate section with content" => "セクションを内容ごと複製",
+            "Delete section with content" => "セクションを内容ごと削除",
+            "Toggle clip editor track mode" => "トラックモード切替",
+            "Edit selected clips together" => "選択したクリップをまとめて編集",
+            "Fade at splits" => "分割点をフェード",
+            "Import custom device…" => "カスタムデバイスを読み込み",
+            "Focus next device" => "次のデバイスを選択",
+            "Focus previous device" => "前のデバイスを選択",
+            "Duplicate clips" => "クリップを複製",
+            "Split at playhead" => "再生位置で分割",
+            "Duplicate time" => "時間を複製",
+            "Insert silence" => "無音を挿入",
+            "Copy clips to Session or Arrangement" => "セッションまたはアレンジへコピー",
+            "Delete clips" => "クリップを削除",
+            "Select all clips" => "すべてのクリップを選択",
+            "Activate or deactivate clips" => "クリップの有効切替",
+            "Nudge clips left" => "クリップを左へ",
+            "Nudge clips right" => "クリップを右へ",
+            "Nudge clips left finely" => "クリップを少し左へ",
+            "Nudge clips right finely" => "クリップを少し右へ",
+            "Move clips to track above" => "クリップを上のトラックへ",
+            "Move clips to track below" => "クリップを下のトラックへ",
+            "Quantize selected notes" => "選択したノートをクオンタイズ 量子化",
+            "Transpose notes up an octave" => "ノートを1オクターブ上げる",
+            "Transpose notes down an octave" => "ノートを1オクターブ下げる",
+            "Fold the piano roll" => "ピアノロールを折り畳む",
+            "Fit to notes" => "ノートに合わせる",
+            "Randomize" => "ランダム化",
+            "Open detail in its own window" => "詳細を別ウィンドウで表示",
+            "MIDI Learn" => "MIDI学習",
+            "Freeze or unfreeze track" => "トラックをフリーズまたは解除",
+            "No editable notes outside the active scale." => {
+                "有効なスケールの外に編集可能なノートがありません。"
+            }
+            "Remove out-of-scale notes" => "スケール外のノートを削除",
+            "Settings: Audio output and MIDI ports" => "設定：音声出力と MIDI ポート",
+            "Command palette…" => "コマンドパレット…",
             "Settings: Shortcuts" => "設定：ショートカット",
             "Finish recording before running this command." => {
                 "録音を終了してから、このコマンドを実行してください。"
@@ -514,32 +960,22 @@ impl Language {
             "Graphics card" => "グラフィックスカード",
             "Power saving" => "省電力",
             "High performance" => "高パフォーマンス",
-            "Graphics card selection requires Automatic or Direct3D 12." => {
-                "カードを選ぶには「自動」または Direct3D 12 を選択してください。"
+            "Graphics card selection requires Automatic, ANGLE or Direct3D 12." => {
+                "カードを選ぶには「自動」、ANGLE または Direct3D 12 を選択してください。"
             }
             "Require hardware-accelerated OpenGL" => "ハードウェアアクセラレーションを必須にする",
             "Software rendering (CPU)" => "ソフトウェア描画（CPU）",
-            "Request software OpenGL" => "ソフトウェア OpenGL を要求",
-            "Safe graphics requests software rendering for this launch." => {
-                "セーフ起動では今回のみソフトウェア描画を要求します。"
+            "Safe graphics uses CPU rendering for this launch." => {
+                "セーフ起動では今回のみ CPU で描画します。"
             }
-            "Software OpenGL was requested. The selected driver may still use hardware acceleration." => {
-                "ソフトウェア OpenGL を要求しました。選択されたドライバーがハードウェアアクセラレーションを使う場合があります。"
-            }
-            "Software OpenGL is unavailable on this backend. This run uses automatic OpenGL." => {
-                "このバックエンドではソフトウェア OpenGL を利用できないため、今回は自動設定を使います。"
-            }
-            "Safe graphics could not initialize with the software request. This run uses automatic OpenGL." => {
-                "セーフ起動でソフトウェア描画を初期化できなかったため、今回は自動設定を使います。"
-            }
-            "Default graphics failed to initialize. This run requests software rendering." => {
-                "既定の描画方式を初期化できなかったため、今回はソフトウェア描画を要求しています。"
+            "Default graphics failed to initialize. This run uses CPU rendering." => {
+                "既定の描画方式を初期化できなかったため、今回は CPU で描画します。"
             }
             "Saved graphics settings failed to initialize. This run uses default graphics settings." => {
                 "保存済みのグラフィックス設定で初期化できなかったため、今回は既定の設定を使います。"
             }
-            "A previous startup with these graphics settings ended before its first frame was confirmed. This run uses default graphics settings." => {
-                "このグラフィックス設定での前回の起動は最初の描画完了を確認できずに終了したため、今回は既定の設定を使います。"
+            "The previous start ended before its first frame. Graphics settings were reset to Automatic." => {
+                "前回の起動で最初の描画を確認できなかったため、グラフィックス設定を自動に戻しました。"
             }
             "Graphics startup recovery is unavailable. This run uses default graphics settings." => {
                 "グラフィックス起動時の復旧を利用できないため、今回は既定の設定を使います。"
@@ -552,6 +988,7 @@ impl Language {
                 "読み込めなかったグラフィックス設定には既定値を使います。"
             }
             "Frame presentation" => "フレーム表示",
+            "CPU rendering uses the system compositor." => "CPU 描画の表示は OS が制御します。",
             "This run requests vertical sync." => "この起動では垂直同期を要求しています。",
             "This run requests immediate presentation." => "この起動では即時表示を要求しています。",
             "This run requests low latency." => "この起動では低遅延を要求しています。",
@@ -638,6 +1075,71 @@ impl Language {
             "Smooth" => "滑らか",
             "Bars" => "バー",
             "Colour theme" => "配色テーマ",
+            "Connections" => "接続",
+            "GitHub for public theme submissions" => "テーマの公開投稿に使う GitHub アカウント",
+            "Connect to GitHub" => "GitHub に接続",
+            "Submit theme…" => "テーマを投稿…",
+            "Review theme submission" => "テーマの投稿内容を確認",
+            "This creates a public fork if needed, commits the theme and opens a pull request. Project files are excluded." => {
+                "必要に応じて公開フォークを作り、テーマをコミットしてプルリクエストを作成します。プロジェクトファイルは送りません。"
+            }
+            "Preview public JSON" => "公開する JSON を確認",
+            "I own this theme and agree to publish it." => {
+                "自分が権利を持つテーマです。公開に同意します。"
+            }
+            "Open pull request" => "プルリクエストを作成",
+            "Cancel submission" => "投稿をキャンセル",
+            "Submitting the theme…" => "テーマを投稿しています…",
+            "This theme ID is already published." => "このテーマ ID は公開済みです。",
+            "View pull request" => "プルリクエストを表示",
+            "The submission failed. Check the registry and your fork before retrying." => {
+                "投稿できませんでした。レジストリと自分のフォークを確認してから再試行してください。"
+            }
+            "Could not prepare the theme for publication." => {
+                "テーマの投稿データを作成できませんでした。"
+            }
+            "Disconnect" => "切断",
+            "Copy code" => "コードをコピー",
+            "Open GitHub" => "GitHub を開く",
+            "Restore saved connection" => "保存した接続を復元",
+            "Cancel connection" => "接続をキャンセル",
+            "Retry removal" => "削除を再試行",
+            "Set NDMS_GITHUB_CLIENT_ID to your OAuth app’s client ID and restart NDMS. Enable Device Flow in the app." => {
+                "自分の OAuth アプリで Device Flow を有効にし、クライアント ID を NDMS_GITHUB_CLIENT_ID に設定して NDMS を再起動してください。"
+            }
+            "GitHub’s public_repo permission allows writes to public repositories. NDMS uses it only for theme submissions you approve." => {
+                "GitHub の public_repo は公開リポジトリへの書き込みを許可します。NDMS は承認したテーマの投稿にだけ使います。"
+            }
+            "NDMS saves the connection in the system password store. Restore checks the saved account with GitHub." => {
+                "接続は OS のパスワード保管庫に保存します。復元時は GitHub にアカウントを照会します。"
+            }
+            "No system password store. The connection lasts for this session only." => {
+                "OS の保管庫がないため、接続は今回の起動中だけ有効です。"
+            }
+            "Enter this code on GitHub to approve the connection." => {
+                "GitHub でこのコードを入力して接続を承認してください。"
+            }
+            "Requesting a code…" => "コードを取得しています…",
+            "Checking the saved connection…" => "保存した接続を確認しています…",
+            "Saving the connection…" => "接続を保存しています…",
+            "Removing the saved connection…" => "保存した接続を削除しています…",
+            "No saved connection was found." => "保存した接続が見つかりません。",
+            "Could not remove the saved connection. It may still be available after restart." => {
+                "保存した接続を削除できませんでした。再起動後も残っている可能性があります。"
+            }
+            "GitHub rejected the connection. Connect again." => {
+                "GitHub が接続を拒否しました。再接続してください。"
+            }
+            "Approval was denied or the code expired." => {
+                "承認が拒否されたか、コードの期限が切れました。"
+            }
+            "GitHub request failed. Try again." => {
+                "GitHub と通信できませんでした。再試行してください。"
+            }
+            "Saved in the system password store." => "OS のパスワード保管庫に保存済みです。",
+            "Connected for this session only. The password store is unavailable or refused the save." => {
+                "保管庫に保存できなかったため、今回の起動中だけ接続します。"
+            }
             "User themes" => "ユーザーテーマ",
             "User theme" => "ユーザーテーマ",
             "Duplicate" => "複製",
@@ -674,6 +1176,24 @@ impl Language {
             "Smaller" => "小",
             "Larger" => "大",
             "Largest" => "最大",
+            "Outputs" => "出力",
+            "Main, Cue and test tone" => "メイン、キューとテスト音",
+            "CPU check" => "CPU チェック",
+            "Measuring…" => "測定中…",
+            "Average" => "平均",
+            "Peak" => "ピーク",
+            "Dropouts" => "音切れ",
+            "Play test tone" => "テスト音を再生",
+            "Stop tone" => "テスト音を停止",
+            "Could not start the test tone." => "テスト音を再生できませんでした。",
+            "Measure audio thread load and dropouts for 5 seconds." => {
+                "音声処理の負荷と音切れを5秒間測定します。"
+            }
+            "Overloaded. Increase the buffer size." => "過負荷です。バッファを大きくしてください。",
+            "Near the limit. Consider a larger buffer." => {
+                "負荷が高めです。バッファを大きくすることをおすすめします。"
+            }
+            "Plenty of headroom." => "処理に余裕があります。",
             "Audio engine" => "オーディオエンジン",
             "Shortcuts" => "ショートカット",
             "Use three or six hexadecimal digits." => "16 進数 3 桁または 6 桁を入力してください。",
@@ -702,6 +1222,15 @@ impl Language {
             "Local translation file" => "ローカル翻訳ファイル",
             "Fetching available languages…" => "言語一覧を取得しています…",
             "Downloading translation…" => "翻訳をダウンロードしています…",
+            "Downloading {0}…" => "{0} をダウンロードしています…",
+            "Download {0}" => "{0} をダウンロード",
+            "Could not download {0}. {1}" => "{0} をダウンロードできませんでした。{1}",
+            "{0} is ready. Restart" => "{0} が利用できます。再起動",
+            "Not now" => "今はしない",
+            "The selected language is not in the catalog." => "選択した言語は一覧にありません。",
+            "Automatic checks also look for translations and download your saved language if it is missing." => {
+                "自動確認を有効にすると翻訳も確認し、保存した言語が未導入の場合はダウンロードします。"
+            }
             "Finishing previous translation request…" => "前の翻訳リクエストを終了しています…",
             "No downloadable languages were found." => "ダウンロードできる言語が見つかりません。",
             "Could not reach the public translation catalog." => {
@@ -729,6 +1258,11 @@ impl Language {
             "Could not load translation." => "翻訳を読み込めませんでした。",
             "Missing translations appear in English." => "未翻訳の項目は英語で表示されます。",
             "Unused translations" => "未使用の翻訳",
+            "Unused translations ({0})" | "Unused translation ({0})" => "未使用の翻訳 ({0})",
+            "{0} · Language not installed. Using English." => {
+                "{0} · 未導入の言語のため、英語で表示しています。"
+            }
+            "{0} · {1} translated · {2} unused" => "{0} · 翻訳率 {1} · 未使用 {2} 件",
             "translated labels" => "項目を翻訳済み",
             "Browser: Back" => "ブラウザーで戻る",
             "Browser: Forward" => "ブラウザーで進む",
@@ -772,6 +1306,9 @@ impl Language {
             "Save" => "保存",
             "Save as…" => "別名で保存…",
             "Save version as…" => "版を付けて保存…",
+            "Save version with note…" => "メモ付きで版を保存…",
+            "Save version" => "版を保存",
+            "What changed in this version?" => "この版で何を変更しましたか？",
             "Version history…" => "版履歴…",
             "Export audio…" => "音声を書き出す…",
             "Crash recovery…" => "作業を復元…",
@@ -808,6 +1345,31 @@ impl Language {
             "The track selection changed." => "トラックの選択が変わりました。",
             "Select a track in the arrangement." => "アレンジメントでトラックを選択してください。",
             "Copy tracks before pasting." => "貼り付けるトラックを先にコピーしてください。",
+            "Paste bounced audio" => "バウンスしたオーディオを貼り付ける",
+            "Preparing bounce…" => "バウンスを準備中…",
+            "Bouncing audio…" => "オーディオをバウンス中…",
+            "Cancel bounce" => "バウンスをキャンセル",
+            "Bounce cancelled" => "バウンスをキャンセルしました",
+            "Could not paste bounced audio" => "バウンスしたオーディオを貼り付けられませんでした",
+            "Pasted bounced audio" => "バウンスしたオーディオを貼り付けました",
+            "The bounce worker stopped." => "バウンス処理が停止しました。",
+            "The project changed before the bounce." => {
+                "バウンス前にプロジェクトが変更されました。"
+            }
+            "The project changed during the bounce." => {
+                "バウンス中にプロジェクトが変更されました。"
+            }
+            "The bounce selection is empty or too long." => "バウンスの範囲が空か、長すぎます。",
+            "Select a time range on an audio or instrument track first." => {
+                "オーディオまたは楽器トラック上で時間範囲を選択してください。"
+            }
+            "Select a time range on just one track." => "1トラックだけを範囲選択してください。",
+            "Select an audio track for the bounced clip." => {
+                "貼り付け先のオーディオトラックを選択してください。"
+            }
+            "Unfreeze the destination before pasting audio." => {
+                "貼り付け先のフリーズを解除してください。"
+            }
             "Paste at playhead" => "再生位置に貼り付ける",
             "Paste linked at playhead" => "再生位置にリンクして貼り付ける",
             "Consolidate clips" => "クリップを結合",
@@ -1079,12 +1641,27 @@ impl Language {
             "Remove scan folder" => "検索フォルダーを削除",
             "Choose a plug-in scan folder" => "プラグインの検索フォルダーを選択",
             "Restore scan defaults" => "既定の検索フォルダーを復元",
+            "Checking previous plug-in scans…" => "過去の検査結果を照合中…",
+            "Some previous plug-in scans could not be verified." => {
+                "一部の検査結果を照合できませんでした。"
+            }
+            "Some plug-in scan results could not be saved." => {
+                "一部の検査結果を保存できませんでした。"
+            }
+            "Previous failures skipped. Rescan to retry." => {
+                "前回失敗した候補を除外しました。再スキャンで再試行できます。除外数"
+            }
             "Find plug-in candidates" => "プラグインの候補を探す",
             "Cancel folder search" => "フォルダー検索をキャンセル",
             "The folder search was cancelled." => "フォルダー検索をキャンセルしました。",
-            "Approved rescans use the saved scan folders." => {
-                "承認済みプラグインの再スキャンには保存済みの検索フォルダーを使います。"
+            "Rescan retries failed scans of approved binaries. New or changed files require review." => {
+                "再スキャンでは、承認後に検査が失敗した機器も再試行します。新規・変更済みの機器は確認が必要です。"
             }
+            "Binaries included in rescan" => "再スキャンの対象",
+            "Retry failed scan" => "失敗した検査を再試行",
+            "Saved folders only" => "保存済みのフォルダー内のみ",
+            "Manually selected" => "個別に選択",
+            "All formats" => "すべての形式",
             "Search saved folders and rescan approved plug-ins" => {
                 "保存済みフォルダーを検索して承認済みプラグインを再スキャン"
             }
@@ -1096,6 +1673,7 @@ impl Language {
             "The approved plug-in scan finished." => "承認済みプラグインのスキャンが完了しました。",
             "The approved plug-in scan stopped." => "承認済みプラグインのスキャンが停止しました。",
             "The scan log could not be saved." => "スキャンログを保存できませんでした。",
+            "Refresh" => "再検査",
             "Refreshed" => "更新",
             "Removed" => "削除",
             "Failed" => "失敗",
@@ -1115,6 +1693,9 @@ impl Language {
             "Hidden plug-ins cannot be added. Saved projects can still use them." => {
                 "非表示のプラグインは新規追加できません。保存済みのプロジェクトでは引き続き使えます。"
             }
+            "Approved this session" => "今回承認済み",
+            "Previous scans" => "以前の検査結果",
+            "Review required" => "使用前に要確認",
             "Detected plug-ins" => "検出されたプラグイン",
             "No plug-ins detected." => "プラグインは検出されていません。",
             "Effect" => "エフェクト",
@@ -1293,7 +1874,9 @@ impl Language {
             }
             "Project version history" => "プロジェクトの版履歴",
             "Customize keyboard shortcuts" => "キーボードショートカットの設定",
-            "Audio playback from disk or memory" => "ディスクまたはメモリからのオーディオ再生",
+            "Output format, CPU check and audio playback" => {
+                "出力形式、CPU チェックとオーディオ再生"
+            }
             "Choose and name recording inputs" => "録音入力の選択と名前の設定",
             "MIDI input ports and per-note expression" => "MIDI 入力ポートとノートごとの表現",
             "Play notes or drive mapped controls" => "ノートの演奏や割り当てた操作",
@@ -1388,7 +1971,9 @@ impl Language {
             "Finish recording before changing freeze state." => {
                 "フリーズ状態を変更するには録音を終了してください。"
             }
-            "Stop playback before freezing tracks." => "フリーズするには再生を停止してください。",
+            "Stop playback before rendering tracks." => {
+                "トラックをレンダリングするには再生を停止してください。"
+            }
             "Another operation is in progress." => "別の処理を実行中です。",
             "Waiting for the arrangement to load…" => "アレンジメントの読み込み中…",
             "There are no arrangement clips to freeze." => {
@@ -1397,20 +1982,20 @@ impl Language {
             "The arrangement is too long to freeze." => {
                 "アレンジメントが長すぎるためフリーズできません。"
             }
-            "Approve active hosted plug-ins before freezing this track." => {
-                "フリーズするには、有効なプラグインを承認してください。"
+            "Approve active hosted plug-ins before rendering this track." => {
+                "レンダリングするには、有効なプラグインを承認してください。"
             }
-            "Approve active Custom DSP before freezing this track." => {
-                "フリーズするには、有効な Custom DSP を承認してください。"
+            "Approve active Custom DSP before rendering this track." => {
+                "レンダリングするには、有効な Custom DSP を承認してください。"
             }
-            "A track rack could not be read for freeze." => {
-                "フリーズに必要なトラックのラックを読み込めませんでした。"
+            "A rack on this track could not be read." => {
+                "このトラックのラックを読み込めませんでした。"
             }
-            "A rack contains an active device unavailable for freeze." => {
-                "ラックにフリーズで利用できない有効なデバイスがあります。"
+            "Approve active rack plug-ins and disable unsupported devices before rendering." => {
+                "ラック内の有効なプラグインを承認し、未対応のデバイスは無効にしてください。"
             }
-            "Hosted plug-in freeze is unavailable on this platform." => {
-                "このプラットフォームではプラグインをフリーズできません。"
+            "Offline plug-in rendering is unavailable on this platform." => {
+                "このプラットフォームではプラグインのオフラインレンダリングができません。"
             }
             "Cancel export" => "書き出しをキャンセル",
             "Preparing export…" => "書き出しを準備中…",
@@ -1592,6 +2177,8 @@ pub struct Preferences {
     #[serde(skip)]
     graphics_options: graphics::Options,
     pub arrangement_show_sections: bool,
+    pub arrangement_show_overview: bool,
+    pub arrangement_clip_names: crate::arrangement::ClipNames,
     pub arrangement_show_meter_track: bool,
     pub transport_show_time: bool,
     pub(crate) arm_on_select: bool,
@@ -1600,8 +2187,14 @@ pub struct Preferences {
     performance_midi_inputs: BTreeSet<i32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     performance_midi_input_priority: Vec<i32>,
+    // Live inventory is shared with the draft and never restored from saved preferences.
+    #[serde(skip)]
+    midi_inventory: Option<Arc<MidiSnapshot>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) audio_input_setups: BTreeMap<String, input_setup::InputSetup>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) synthetic_gamepads: bool,
     pub(crate) gamepad_enabled: bool,
     pub(crate) gamepad_octave: i8,
     pub(crate) session_grid: SessionGridOrientation,
@@ -1658,13 +2251,18 @@ impl Default for Preferences {
             show_graphics_fps: false,
             graphics_options: Default::default(),
             arrangement_show_sections: true,
+            arrangement_show_overview: true,
+            arrangement_clip_names: crate::arrangement::ClipNames::default(),
             arrangement_show_meter_track: false,
             transport_show_time: false,
             arm_on_select: false,
             midi_mpe: Default::default(),
             performance_midi_inputs: BTreeSet::new(),
             performance_midi_input_priority: Vec::new(),
+            midi_inventory: None,
             audio_input_setups: BTreeMap::new(),
+            #[cfg(test)]
+            synthetic_gamepads: false,
             gamepad_enabled: false,
             gamepad_octave: 0,
             session_grid: SessionGridOrientation::default(),
@@ -1722,8 +2320,26 @@ impl Preferences {
         self.performance_midi_input_priority.iter().copied()
     }
 
+    pub(crate) fn midi_devices(&self) -> Option<&ndms_io::MidiInventory> {
+        self.midi_inventory.as_ref()?.devices()
+    }
+
+    pub(crate) fn midi_input(&self, id: i32) -> Option<&Arc<ndms_io::MidiPortInfo>> {
+        self.midi_inventory.as_ref()?.inputs.get(&id)
+    }
+
+    pub(crate) fn midi_output(&self, id: i32) -> Option<&Arc<ndms_io::MidiPortInfo>> {
+        self.midi_inventory.as_ref()?.outputs.get(&id)
+    }
+
+    fn connected_midi_ports(&self) -> impl Iterator<Item = i32> + '_ {
+        self.selected_midi_ports()
+            .filter(|&id| self.midi_inventory.is_none() || self.midi_input(id).is_some())
+    }
+
     pub(crate) fn approved_midi_ports(&self) -> impl Iterator<Item = i32> + '_ {
-        self.selected_midi_ports().take(MAX_PERFORMANCE_MIDI_INPUTS)
+        self.connected_midi_ports()
+            .take(MAX_PERFORMANCE_MIDI_INPUTS)
     }
 
     pub(crate) fn set_performance_midi_input(&mut self, id: i32, enabled: bool) {
@@ -1746,15 +2362,27 @@ impl Preferences {
     }
 
     pub(crate) fn midi_input_limit_warning(&self) -> Option<String> {
-        (self.performance_midi_inputs.len() > MAX_PERFORMANCE_MIDI_INPUTS).then(|| {
-            self.ui_language()
-                .text("Up to {limit} MIDI inputs can connect. Change the selection in Settings.")
-                .replace("{limit}", &MAX_PERFORMANCE_MIDI_INPUTS.to_string())
-        })
+        self.connected_midi_ports()
+            .nth(MAX_PERFORMANCE_MIDI_INPUTS)
+            .map(|_| {
+                self.ui_language()
+                    .text(
+                        "Up to {limit} MIDI inputs can connect. Change the selection in Settings.",
+                    )
+                    .replace("{limit}", &MAX_PERFORMANCE_MIDI_INPUTS.to_string())
+            })
+    }
+
+    fn gamepad_supported(&self) -> bool {
+        #[cfg(test)]
+        if self.synthetic_gamepads {
+            return true;
+        }
+        cfg!(target_os = "macos")
     }
 
     pub(crate) fn gamepad_input_enabled(&self) -> bool {
-        cfg!(target_os = "macos") && self.gamepad_enabled
+        self.gamepad_supported() && self.gamepad_enabled
     }
 
     pub(crate) fn grid_mut(
@@ -1771,7 +2399,7 @@ impl Preferences {
         let mut prefs: Self = storage
             .and_then(|s| eframe::get_value(s, "preferences"))
             .unwrap_or_default();
-        prefs.translations.normalize();
+        prefs.translations.normalize(&mut prefs.language);
         prefs.render_workers = prefs.render_workers.map(|count| count.min(64));
         prefs.normalize_midi_input_priority();
         prefs.gamepad_octave = prefs.gamepad_octave.clamp(-4, 4);
@@ -1791,6 +2419,8 @@ impl Preferences {
         for id in [
             Save,
             SaveAs,
+            SaveVersionWithNote,
+            PasteBounced,
             Consolidate,
             Record,
             RetryTake,
@@ -1846,6 +2476,45 @@ impl Preferences {
                     .is_none_or(|binding| shortcuts::valid_capture(id, Slot::Alternative, binding))
         });
         prefs.cleared_shortcuts.retain(|&id| !id.is_fixed());
+        // A new default must not take an existing user assignment on upgrade.
+        for id in [
+            CommandPalette,
+            ShowMixer,
+            LaunchScene,
+            StopAll,
+            InsertScene,
+            StopTrack,
+            SettingsOpen,
+            GridNarrower,
+            GridWider,
+            GridTriplets,
+            GridSnap,
+            GridAdaptive,
+        ]
+        .into_iter()
+        .chain(editor_keys::ROWS.iter().map(|row| row.0))
+        .chain(clip_keys::KEYS.iter().map(|row| row.0))
+        {
+            if let Some(binding) = prefs.slot_binding(id, Slot::Primary)
+                && !prefs.shortcuts.contains_key(&id)
+                && prefs
+                    .shortcuts
+                    .iter()
+                    .chain(
+                        prefs
+                            .alternate_shortcuts
+                            .iter()
+                            .filter_map(|(id, key)| Some((id, key.as_ref()?))),
+                    )
+                    .any(|(&other, &assigned)| {
+                        assigned == binding
+                            && !editor_keys::distinct_scopes(other, id)
+                            && !clip_keys::separate(other, id)
+                    })
+            {
+                prefs.cleared_shortcuts.insert(id);
+            }
+        }
         prefs
     }
 
@@ -1865,11 +2534,43 @@ impl Preferences {
         })
     }
 
+    pub(crate) fn bindings(&self, id: Shortcut) -> [Option<KeyboardShortcut>; 2] {
+        Slot::ALL.map(|slot| self.slot_binding(id, slot))
+    }
+
     pub fn label(&self, ctx: &Context, command: Shortcut) -> String {
         Slot::ALL
             .into_iter()
             .find_map(|slot| self.slot_binding(command, slot))
             .map_or_else(String::new, |binding| ctx.format_shortcut(&binding))
+    }
+
+    pub(crate) fn consume_bounce(&self, input: &mut InputState, down: &mut bool) -> bool {
+        let mut triggered = false;
+        let native = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+        if Slot::ALL.into_iter().any(|slot| {
+            self.slot_binding(PasteBounced, slot) == Some(KeyboardShortcut::new(native, Key::V))
+        }) {
+            // egui-winit replaces a paste key press with clipboard text and sends only
+            // the key release when the system clipboard is empty.
+            let modifiers = input.modifiers;
+            input.events.retain(|event| {
+                let pressed = match event {
+                    Event::Paste(_) if modifiers.matches_exact(native) => true,
+                    Event::Key {
+                        key: Key::V,
+                        pressed,
+                        modifiers,
+                        ..
+                    } if modifiers.matches_exact(native) => *pressed,
+                    _ => return true,
+                };
+                triggered |= !*down;
+                *down = pressed;
+                false
+            });
+        }
+        self.consume(input, PasteBounced) || triggered
     }
 
     pub fn consume(&self, input: &mut InputState, command: Shortcut) -> bool {
@@ -1891,7 +2592,7 @@ impl Preferences {
         command: Shortcut,
         text_focused: bool,
     ) -> bool {
-        let bindings = Slot::ALL.map(|slot| self.slot_binding(command, slot));
+        let bindings = self.bindings(command);
         let mut found = false;
         input.events.retain(|event| {
             let matches = matches!(event, Event::Key { key, pressed: true, modifiers, .. }
@@ -1909,6 +2610,7 @@ impl Preferences {
                         | AutomationMode
                         | MaximizeClip
                         | ToggleAssistant
+                        | PasteBounced
                         | Consolidate
                         | GroupTracks
                         | UngroupTracks
@@ -1950,8 +2652,10 @@ impl Preferences {
 
 fn shares_loop_binding(a: Shortcut, b: Shortcut, binding: KeyboardShortcut) -> bool {
     // Browser path editing handles its default first while the file list has focus.
-    matches!((a, b), (Loop, BrowserEditPath) | (BrowserEditPath, Loop))
-        && binding == KeyboardShortcut::new(Modifiers::COMMAND, Key::L)
+    matches!((a, b), (EditSplit, Export) | (Export, EditSplit))
+        && binding == KeyboardShortcut::new(Modifiers::COMMAND, Key::E)
+        || matches!((a, b), (Loop, BrowserEditPath) | (BrowserEditPath, Loop))
+            && binding == KeyboardShortcut::new(Modifiers::COMMAND, Key::L)
 }
 
 fn valid_replacement(command: Shortcut, binding: KeyboardShortcut) -> bool {
@@ -1971,6 +2675,28 @@ fn valid_replacement(command: Shortcut, binding: KeyboardShortcut) -> bool {
         )
     {
         return false;
+    }
+    if (editor_keys::row(command).is_some() || command.clip_default().is_some())
+        && !m.command
+        && matches!(
+            key,
+            Key::ArrowUp
+                | Key::ArrowDown
+                | Key::ArrowLeft
+                | Key::ArrowRight
+                | Key::Num0
+                | Key::Num1
+                | Key::Num2
+                | Key::Num3
+                | Key::Num4
+                | Key::Num5
+                | Key::Num6
+                | Key::Num7
+                | Key::Num8
+                | Key::Num9
+        )
+    {
+        return true;
     }
     if m.command {
         if cfg!(target_os = "macos")
@@ -2032,6 +2758,8 @@ fn valid_replacement(command: Shortcut, binding: KeyboardShortcut) -> bool {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConnectionPage {
+    Audio,
+    Outputs,
     Inputs,
     Gamepads,
     Remote,
@@ -2039,7 +2767,7 @@ pub(crate) enum ConnectionPage {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Page {
+pub(crate) enum Page {
     #[default]
     Appearance,
     Layout,
@@ -2048,8 +2776,8 @@ enum Page {
     Editing,
     Library,
     Updates,
+    Connections,
     Shortcuts,
-    AudioEngine,
     Midi,
     Plugins,
     Connection(ConnectionPage),
@@ -2059,7 +2787,8 @@ const SETTINGS_NAVIGATION: &[(&str, &[Page])] = &[
     (
         "Devices",
         &[
-            Page::AudioEngine,
+            Page::Connection(ConnectionPage::Audio),
+            Page::Connection(ConnectionPage::Outputs),
             Page::Connection(ConnectionPage::Inputs),
             Page::Midi,
             Page::Connection(ConnectionPage::Gamepads),
@@ -2083,6 +2812,7 @@ const SETTINGS_NAVIGATION: &[(&str, &[Page])] = &[
             Page::Editing,
             Page::Library,
             Page::Updates,
+            Page::Connections,
             Page::Shortcuts,
         ],
     ),
@@ -2102,8 +2832,16 @@ impl Page {
             ),
             Self::Library => ("Library", "Project version history", '☰'),
             Self::Updates => ("Updates", "Check for new versions of NDMS", '↻'),
+            Self::Connections => ("Connections", "GitHub for public theme submissions", '↗'),
             Self::Shortcuts => ("Shortcuts", "Customize keyboard shortcuts", '⌨'),
-            Self::AudioEngine => ("Audio engine", "Audio playback from disk or memory", '♪'),
+            Self::Connection(ConnectionPage::Outputs) => {
+                ("Outputs", "Main, Cue and test tone", '♪')
+            }
+            Self::Connection(ConnectionPage::Audio) => (
+                "Audio engine",
+                "Output format, CPU check and audio playback",
+                '♪',
+            ),
             Self::Connection(ConnectionPage::Inputs) => {
                 ("Inputs", "Choose and name recording inputs", '◎')
             }
@@ -2157,18 +2895,20 @@ impl Page {
                         .labelled_by(range_label.id);
                 });
             }
-            Page::Connection(ConnectionPage::Gamepads) if !cfg!(target_os = "macos") => {
+            Page::Connection(ConnectionPage::Gamepads) if !draft.gamepad_supported() => {
                 ui.label(tr("Gamepad input is available on macOS."));
             }
             Page::Connection(page @ ConnectionPage::Gamepads) => {
                 settings_switch(ui, &mut draft.gamepad_enabled, tr("Enable gamepad input"));
                 connection_panel(page, ui, draft);
             }
-            Page::Connection(page) => connection_panel(page, ui, draft),
             Page::Layout => draft.dock_placement.show(ui, &translation),
             Page::Language => unreachable!("Language uses the translation library"),
             Page::Updates => unreachable!("Updates use the release checker"),
-            Page::AudioEngine => {
+            Page::Connections => unreachable!("Connections use the signed-in session"),
+            Page::Connection(page @ ConnectionPage::Audio) => {
+                connection_panel(page, ui, draft);
+                ui.separator();
                 ui.add_enabled(
                     can_change_storage,
                     egui::Checkbox::new(
@@ -2211,6 +2951,7 @@ impl Page {
                 );
                 ui.small(tr("Lookahead uses background workers for audio clips in memory. Other tracks use live processing."));
             }
+            Page::Connection(page) => connection_panel(page, ui, draft),
             Page::Editing => {
                 ui.horizontal(|ui| {
                     let label = ui.label(tr("Session grid"));
@@ -2418,6 +3159,7 @@ pub(crate) enum Restart {
 pub struct Settings {
     pub current: Preferences,
     pub(crate) updates: updates::Updates,
+    connections: connections::Connections,
     draft: Option<Preferences>,
     startup_translation: Translation,
     translation_error: Option<String>,
@@ -2431,7 +3173,8 @@ pub struct Settings {
     plugin_visibility_editor: plugin_visibility::Editor,
     plugin_scan_editor: plugin_scan::Editor,
     plugin_scan_root: Option<PathBuf>,
-    midi_inventory: Option<Result<ndms_io::MidiInventory, String>>,
+    pub(crate) plugin_catalog: std::sync::Arc<plugin_scan::Store>,
+    midi_refreshed: Option<std::time::Instant>,
     performance_midi_connections: Vec<(i32, PerformanceMidiConnection)>,
     mcp_preview: Option<theme::SkinPreview>,
     script_preview: Option<(std::sync::Weak<()>, theme::SkinPreview)>,
@@ -2447,27 +3190,72 @@ pub(crate) enum PerformanceMidiConnection {
     ReservedByController,
 }
 
-fn unique_midi_input(ports: &[ndms_io::MidiPortInfo], id: i32) -> Option<&str> {
-    let mut matching = ports.iter().filter(|port| port.id == id);
-    let port = matching.next()?;
-    matching.next().is_none().then_some(port.name.as_str())
+type MidiConnections = BTreeMap<i32, Arc<ndms_io::MidiPortInfo>>;
+
+struct MidiSnapshot {
+    inventory: Result<ndms_io::MidiInventory, String>,
+    inputs: MidiConnections,
+    outputs: MidiConnections,
+}
+
+impl MidiSnapshot {
+    fn devices(&self) -> Option<&ndms_io::MidiInventory> {
+        self.inventory.as_ref().ok().filter(|i| i.error.is_none())
+    }
+
+    fn refresh(inventory: Result<ndms_io::MidiInventory, String>, previous: Option<&Self>) -> Self {
+        // An Arc identifies a continuous connection, even across several scans
+        // between two MCP requests. Ambiguous IDs never have a connection.
+        fn connections(
+            ports: &[ndms_io::MidiPortInfo],
+            previous: Option<&MidiConnections>,
+        ) -> MidiConnections {
+            let mut connected = BTreeMap::new();
+            let mut seen = BTreeSet::new();
+            for port in ports {
+                if !seen.insert(port.id) {
+                    connected.remove(&port.id);
+                    continue;
+                }
+                let connection = previous
+                    .and_then(|map| map.get(&port.id))
+                    .filter(|old| old.name == port.name)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(port.clone()));
+                connected.insert(port.id, connection);
+            }
+            connected
+        }
+        let mut next = Self {
+            inventory,
+            inputs: BTreeMap::new(),
+            outputs: BTreeMap::new(),
+        };
+        if let Some(devices) = next.devices() {
+            let previous = previous
+                .filter(|last| last.devices().is_some_and(|d| d.backend == devices.backend));
+            let inputs = connections(&devices.inputs, previous.map(|last| &last.inputs));
+            next.outputs = connections(&devices.outputs, previous.map(|last| &last.outputs));
+            next.inputs = inputs;
+        }
+        next
+    }
 }
 
 fn midi_input_choices(
     ui: &mut egui::Ui,
     draft: &mut Preferences,
-    inventory: &mut Option<Result<ndms_io::MidiInventory, String>>,
     connections: &[(i32, PerformanceMidiConnection)],
-) {
+) -> bool {
     let language = draft.ui_language();
     let tr = |s| language.text(s);
     ui.separator();
     ui.strong(tr("Performance MIDI inputs"));
     ui.small(tr("Connect audio output to play armed instrument tracks."));
     ui.small(tr("Connection status shows live playback."));
-    if ui.button(tr("Refresh MIDI inputs")).clicked() {
-        *inventory = Some(ndms_io::inventory().map_err(|error| error.to_string()));
-    }
+    let refresh = ui.button(tr("Refresh MIDI inputs")).clicked();
+    let snapshot = draft.midi_inventory.clone();
+    let inventory = snapshot.as_ref().map(|s| &s.inventory);
     let missing_label = tr(if matches!(inventory, Some(Ok(_))) {
         "Unavailable MIDI input"
     } else {
@@ -2477,10 +3265,13 @@ fn midi_input_choices(
         Some(Ok(inventory)) => {
             if let Some(error) = &inventory.error {
                 ui.label(error);
-            } else if inventory.inputs.is_empty() {
-                ui.label(tr("No MIDI inputs found."));
+                &[][..]
+            } else {
+                if inventory.inputs.is_empty() {
+                    ui.label(tr("No MIDI inputs found."));
+                }
+                inventory.inputs.as_slice()
             }
-            inventory.inputs.as_slice()
         }
         Some(Err(error)) => {
             ui.label(error.as_str());
@@ -2490,12 +3281,13 @@ fn midi_input_choices(
     };
     let missing: Vec<_> = draft
         .selected_midi_ports()
-        .filter(|id| unique_midi_input(ports, *id).is_none())
+        .filter(|id| draft.midi_input(*id).is_none())
         .collect();
     let mut choose = |ui: &mut egui::Ui, id, label: &str, available| {
         let mut selected = draft.performance_midi_inputs.contains(&id);
-        let over_limit = selected && !draft.approved_midi_ports().any(|approved| approved == id);
-        let label = if selected && (available || over_limit) {
+        let over_limit =
+            available && selected && !draft.approved_midi_ports().any(|approved| approved == id);
+        let label = if selected && available {
             let status = if over_limit {
                 tr("Not connected ({limit} MIDI input limit)")
                     .replace("{limit}", &MAX_PERFORMANCE_MIDI_INPUTS.to_string())
@@ -2529,9 +3321,25 @@ fn midi_input_choices(
         ui.push_id(id, |ui| choose(ui, id, &label, false));
     }
     for port in ports {
-        if unique_midi_input(ports, port.id).is_some() {
-            ui.push_id(port.id, |ui| choose(ui, port.id, &port.name, true));
+        if snapshot
+            .as_ref()
+            .is_some_and(|s| s.inputs.contains_key(&port.id))
+        {
+            let name = midi_port_label(ports, port);
+            ui.push_id(port.id, |ui| choose(ui, port.id, &name, true));
         }
+    }
+    refresh
+}
+
+pub(crate) fn midi_port_label(
+    ports: &[ndms_io::MidiPortInfo],
+    port: &ndms_io::MidiPortInfo,
+) -> String {
+    if port.name.trim().is_empty() || ports.iter().any(|p| p.id != port.id && p.name == port.name) {
+        format!("{} ({})", port.name, port.id)
+    } else {
+        port.name.clone()
     }
 }
 
@@ -2545,44 +3353,73 @@ impl Settings {
     }
 
     pub(crate) fn set_midi_inventory(&mut self, inventory: Result<ndms_io::MidiInventory, String>) {
-        self.midi_inventory = Some(inventory);
+        self.midi_refreshed = Some(std::time::Instant::now());
+        self.current.midi_inventory = Some(Arc::new(MidiSnapshot::refresh(
+            inventory,
+            self.current.midi_inventory.as_deref(),
+        )));
+        if let Some(draft) = &mut self.draft {
+            draft
+                .midi_inventory
+                .clone_from(&self.current.midi_inventory);
+        }
+    }
+
+    pub(crate) fn poll_midi_inventory(&mut self, ctx: &Context, sharing: bool) {
+        if !sharing
+            && self.current.performance_midi_inputs.is_empty()
+            && !(self.is_open() && self.page == Page::Midi)
+        {
+            return;
+        }
+        let interval = std::time::Duration::from_secs(1);
+        if self
+            .midi_refreshed
+            .is_none_or(|last| last.elapsed() >= interval)
+        {
+            self.set_midi_inventory(ndms_io::inventory().map_err(|e| e.to_string()));
+        }
+        ctx.request_repaint_after(interval);
     }
 
     pub(crate) fn midi_inventory(&self) -> Option<&ndms_io::MidiInventory> {
-        self.midi_inventory.as_ref()?.as_ref().ok()
+        self.current
+            .midi_inventory
+            .as_ref()?
+            .inventory
+            .as_ref()
+            .ok()
     }
 
     pub(crate) fn midi_inventory_error(&self) -> Option<&str> {
-        match self.midi_inventory.as_ref()? {
+        match &self.current.midi_inventory.as_ref()?.inventory {
             Ok(inventory) => inventory.error.as_deref(),
             Err(error) => Some(error),
         }
     }
 
-    fn midi_input_name(&self, id: i32) -> Option<&str> {
-        let inventory = self.midi_inventory.as_ref()?.as_ref().ok()?;
-        unique_midi_input(&inventory.inputs, id)
-    }
-
     pub(crate) fn midi_input_label(&self, id: i32) -> String {
-        let language = self.current.ui_language();
-        self.midi_input_name(id).map_or_else(
-            || {
-                let status = if matches!(self.midi_inventory, Some(Ok(_))) {
-                    "Unavailable MIDI input"
-                } else {
-                    "Selected MIDI input"
-                };
-                format!("{} ({id})", language.text(status))
-            },
-            str::to_owned,
-        )
+        if let Some(devices) = self.current.midi_devices()
+            && let Some(port) = self.current.midi_input(id)
+        {
+            return midi_port_label(&devices.inputs, port);
+        }
+        let status = if self.midi_inventory().is_some() {
+            "Unavailable MIDI input"
+        } else {
+            "Selected MIDI input"
+        };
+        format!("{} ({id})", self.current.ui_language().text(status))
     }
 
     pub(crate) fn selected_midi_sources(&self) -> Vec<(i32, bool)> {
+        let mut approved = self.current.approved_midi_ports().peekable();
         self.current
-            .approved_midi_ports()
-            .map(|id| (id, self.midi_input_name(id).is_some()))
+            .selected_midi_ports()
+            .map(|id| {
+                let selected = approved.next_if_eq(&id).is_some();
+                (id, selected && self.current.midi_input(id).is_some())
+            })
             .collect()
     }
 
@@ -2617,16 +3454,26 @@ impl Settings {
         let root = root.and_then(|root| std::path::absolute(root).ok());
         Self {
             plugin_scan_root: root.clone(),
+            connections: connections::Connections::configured(),
+            plugin_catalog: std::sync::Arc::new(plugin_scan::Store::new(root.as_deref())),
             themes_root: root.as_ref().map(|root| root.join("Themes")),
             catalog_themes: theme::user::CatalogThemes::new(root.as_deref()),
             ..Self::default()
         }
     }
 
-    pub(crate) fn apply_stored_appearance(&mut self, ctx: &Context) {
+    pub(crate) fn themes_root(&self) -> Option<&Path> {
+        self.themes_root.as_deref()
+    }
+
+    pub(crate) fn reload_user_themes(&mut self) {
         if let Some(path) = &self.themes_root {
             self.themes = theme::user::UserThemes::scan(path);
         }
+    }
+
+    pub(crate) fn apply_stored_appearance(&mut self, ctx: &Context) {
+        self.reload_user_themes();
         self.refresh_catalog_themes(ctx);
         self.render_appearance(ctx);
     }
@@ -2639,7 +3486,7 @@ impl Settings {
         self.system_theme = ctx.system_theme();
         self.user_skin = None;
         let prefs = self.draft.as_ref().unwrap_or(&self.current);
-        theme::apply_appearance(ctx, prefs.classic, prefs.appearance);
+        theme::apply_appearance(ctx, prefs.classic, prefs.base_appearance());
         let light = prefs
             .appearance
             .active(self.system_theme)
@@ -2709,9 +3556,9 @@ impl Settings {
     pub(crate) fn initialize_graphics(
         &mut self,
         startup: graphics::Startup,
-        creation: &eframe::CreationContext<'_>,
+        driver: Option<graphics::Driver>,
     ) {
-        self.current.graphics_options = self.graphics.initialize(startup, creation);
+        self.current.graphics_options = self.graphics.initialize(startup, driver);
     }
 
     pub(crate) fn graphics_recovery_notice(&self) -> Option<&'static str> {
@@ -2744,7 +3591,7 @@ impl Settings {
         self.shortcut_editor.editing()
     }
 
-    fn open_page(&mut self, page: Page) {
+    pub(crate) fn open_page(&mut self, page: Page) {
         if !self.is_open() {
             self.open();
         }
@@ -2752,18 +3599,21 @@ impl Settings {
         self.reveal_settings_page = true;
     }
 
+    #[cfg(test)]
     pub(crate) fn open_graphics(&mut self) {
         self.open_page(Page::Graphics);
     }
 
+    #[cfg(test)]
     pub(crate) fn open_audio(&mut self) {
-        self.open_page(Page::AudioEngine);
+        self.open_page(Page::Connection(ConnectionPage::Audio));
     }
 
     pub(crate) fn open_plugins(&mut self) {
         self.open_page(Page::Plugins);
     }
 
+    #[cfg(test)]
     pub(crate) fn open_shortcuts(&mut self) {
         self.open_page(Page::Shortcuts);
     }
@@ -2798,12 +3648,29 @@ impl Settings {
         self.draft.is_some()
     }
 
+    pub(crate) fn showing_audio_tests(&self) -> bool {
+        self.is_open()
+            && matches!(
+                self.page,
+                Page::Connection(ConnectionPage::Audio | ConnectionPage::Outputs)
+            )
+    }
+
     pub(crate) fn showing_shortcuts(&self) -> bool {
         self.is_open() && self.page == Page::Shortcuts
     }
 
+    pub(crate) fn set_gamepad_octave(&mut self, octave: i8) {
+        if octave != self.current.gamepad_octave {
+            self.current.gamepad_octave = octave;
+            if let Some(draft) = &mut self.draft {
+                draft.gamepad_octave = octave;
+            }
+        }
+    }
+
     pub(crate) fn showing_gamepads(&self) -> bool {
-        cfg!(target_os = "macos")
+        self.current.gamepad_supported()
             && self.is_open()
             && self.page == Page::Connection(ConnectionPage::Gamepads)
     }
@@ -2972,10 +3839,10 @@ impl Settings {
         )>,
         mut connection_panel: impl FnMut(ConnectionPage, &mut egui::Ui, &mut Preferences),
     ) {
+        self.poll_languages(ctx);
         let Some(draft) = self.draft.as_mut() else {
             return;
         };
-        self.translation_catalog.poll(ctx, &mut draft.translations);
         let before = (
             draft.classic,
             draft.appearance,
@@ -2983,6 +3850,7 @@ impl Settings {
             draft.user_light_theme.clone(),
         );
         let mut apply = false;
+        let mut refresh_midi = false;
         let mut restart = None;
         let mut cancel = false;
         let modal = egui::Modal::new("ndms.settings".into()).show(ctx, |ui| {
@@ -3041,10 +3909,17 @@ impl Settings {
                             ui.small(tr(description));
                             ui.separator();
                             if self.page == Page::Plugins {
+                                self.plugin_scan_editor.check_history(
+                                    ui,
+                                    &self.plugin_catalog,
+                                    || self.current.plugin_scan_paths.roots(self.plugin_scan_root.as_deref()),
+                                    lang,
+                                );
                                 self.plugin_visibility_editor.show(
                                     ui,
                                     lang,
                                     catalog,
+                                    &self.plugin_scan_editor,
                                     &mut draft.plugin_visibility,
                                 );
                                 ui.separator();
@@ -3082,12 +3957,18 @@ impl Settings {
                                         || self.current.plugin_scan_paths.roots(self.plugin_scan_root.as_deref()),
                                         self.plugin_scan_root.as_ref().map(|root| root.join("logs")),
                                     ) {
-                                        self.plugin_scan_editor.search(roots, lang);
+                                        self.plugin_scan_editor.search(roots, lang, true);
                                     }
                                 }
                             } else if self.page == Page::Updates {
                                 self.updates.show(ui, draft, self.current.last_update_check);
+                                ui.small(tr("Automatic checks also look for translations and download your saved language if it is missing."));
+                            } else if self.page == Page::Connections {
+                                self.connections.show(ui, &translation);
                             } else if self.page == Page::Language {
+                                if self.current.automatic_update_checks && draft.automatic_update_checks {
+                                    self.translation_catalog.check_list(ctx);
+                                }
                                 if draft.language_restart_pending(&self.startup_translation) {
                                     ui.small(tr("Restart NDMS to apply the language everywhere."));
                                 }
@@ -3116,10 +3997,9 @@ impl Settings {
                                     &mut connection_panel,
                                 );
                                 if self.page == Page::Midi {
-                                    midi_input_choices(
+                                    refresh_midi = midi_input_choices(
                                         ui,
                                         draft,
-                                        &mut self.midi_inventory,
                                         &self.performance_midi_connections,
                                     );
                                 }
@@ -3142,7 +4022,10 @@ impl Settings {
                 if ui.button(tr("Restore defaults")).clicked() {
                     let translations = std::mem::take(&mut draft.translations);
                     let startup_language_override = draft.startup_language_override.take();
-                    *draft = Preferences::default();
+                    *draft = Preferences {
+                        midi_inventory: draft.midi_inventory.take(),
+                        ..Preferences::default()
+                    };
                     draft.translations = translations;
                     draft.startup_language_override = startup_language_override;
                     draft.translations.use_builtin();
@@ -3204,6 +4087,15 @@ impl Settings {
             return;
         }
         let close = apply || cancel || modal.should_close();
+        if !close && let Some(theme) = self.appearance_editor.submission.take() {
+            self.connections.review(&theme);
+            self.page = Page::Connections;
+            self.reveal_settings_page = true;
+            ctx.request_repaint();
+        }
+        if close || self.page != Page::Connections {
+            self.connections.leave();
+        }
         if close {
             self.translation_catalog.discard();
             self.plugin_scan_editor = plugin_scan::Editor::default();
@@ -3212,6 +4104,11 @@ impl Settings {
             }
         }
         if apply {
+            if draft.language != self.current.language
+                || draft.translations != self.current.translations
+            {
+                self.translation_catalog.language_changed(draft);
+            }
             draft.audio_input_setups.retain(|_, setup| {
                 setup.normalize();
                 !setup.is_empty()
@@ -3237,6 +4134,9 @@ impl Settings {
             self.render_appearance(ctx);
         } else if changed || refreshed {
             self.render_appearance(ctx);
+        }
+        if refresh_midi {
+            self.set_midi_inventory(ndms_io::inventory().map_err(|e| e.to_string()));
         }
     }
 }
@@ -3313,6 +4213,7 @@ mod tests {
             [
                 "Devices",
                 "Audio engine",
+                "Outputs",
                 "Inputs",
                 "MIDI",
                 "Gamepads",
@@ -3329,6 +4230,7 @@ mod tests {
                 "Editing",
                 "Library",
                 "Updates",
+                "Connections",
                 "Shortcuts",
             ],
         );
@@ -3380,12 +4282,22 @@ mod tests {
             .0;
 
         let mut update = frame(&mut settings, None);
-        for _ in 0..16 {
+        let pages: usize = SETTINGS_NAVIGATION
+            .iter()
+            .map(|(_, pages)| pages.len())
+            .sum();
+        let mut visited_connections = false;
+        for _ in 0..=pages {
             if update.focus == shortcut {
                 break;
             }
             update = frame(&mut settings, Some(Key::Tab));
+            visited_connections |= update
+                .nodes
+                .iter()
+                .any(|(id, node)| *id == update.focus && node.label() == Some("接続"));
         }
+        assert!(visited_connections);
         assert_eq!(update.focus, shortcut);
         let focused = frame(&mut settings, None);
         let bounds = |id| {
@@ -3543,7 +4455,7 @@ mod tests {
         theme::install_offscreen(&ctx, false);
         let mut settings = Settings::default();
         settings.current.language = Language::Japanese;
-        settings.page = Page::AudioEngine;
+        settings.page = Page::Connection(ConnectionPage::Audio);
         settings.open();
         let frame = |settings: &mut Settings, stopped, events| {
             ctx.run(
@@ -3704,17 +4616,17 @@ mod tests {
         theme::install_offscreen(&ctx, current.classic);
         let mut settings = Settings {
             current,
-            midi_inventory: Some(Ok(ndms_io::MidiInventory {
-                backend: Some("synthetic"),
-                inputs: vec![ndms_io::MidiPortInfo {
-                    id: -35,
-                    name: "Test keyboard".into(),
-                }],
-                outputs: Vec::new(),
-                error: None,
-            })),
             ..Settings::default()
         };
+        settings.set_midi_inventory(Ok(ndms_io::MidiInventory {
+            backend: Some("synthetic"),
+            inputs: vec![ndms_io::MidiPortInfo {
+                id: -35,
+                name: "Test keyboard".into(),
+            }],
+            outputs: Vec::new(),
+            error: None,
+        }));
         settings.open();
         let frame = |settings: &mut Settings, events| {
             ctx.run(
@@ -3897,8 +4809,11 @@ mod tests {
         );
         click(&mut settings, &nodes, "Apply");
 
+        let inventory = settings.midi_inventory().unwrap().clone();
         eframe::set_value(&mut storage, "preferences", &settings.current);
         settings.current = Preferences::load(Some(&storage));
+        assert!(settings.midi_inventory().is_none());
+        settings.set_midi_inventory(Ok(inventory));
         assert_eq!(
             settings.current.selected_midi_ports().collect::<Vec<_>>(),
             (2..=17).chain([1]).collect::<Vec<_>>()
@@ -3994,7 +4909,7 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                ctx.input_mut(|input| prefs.clip_grid.shortcut(input));
+                ctx.input_mut(|input| prefs.clip_grid.shortcut(input, &Preferences::default()));
             },
         );
         prefs.phrase_bars = PhraseBars::Sixteen;
@@ -4014,6 +4929,7 @@ mod tests {
         let defaults = Preferences::default();
         for (action, key) in [
             (Export, SaveAs),
+            (Export, SaveVersionWithNote),
             (SaveAs, Save),
             (Export, Consolidate),
             (Export, Record),

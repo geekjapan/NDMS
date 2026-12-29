@@ -101,7 +101,7 @@ impl Library {
         let trash = self.trash_directory(false)?.ok_or_else(changed)?;
         listing(&directory)?.check_write(None, entry.bytes, entry.payload)?;
         // A broken file must not enter the live library, even if interrupted after rename.
-        recheck(&trash, entry)?.draft(entry.kind)?;
+        recheck(&trash, entry)?.check_archive(entry.kind)?;
         move_entry(
             &trash,
             entry,
@@ -154,7 +154,7 @@ fn verify_move(
     let mut moved = entry.clone();
     moved.directory = destination.identity();
     let verification = if restoring {
-        recheck(destination, &moved).and_then(|package| package.draft(entry.kind).map(drop))
+        recheck(destination, &moved).and_then(|package| package.check_archive(entry.kind))
     } else {
         super::recheck_index(destination, &moved).map(drop)
     };

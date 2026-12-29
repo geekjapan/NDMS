@@ -10,6 +10,9 @@ use std::cell::Cell;
 use std::path::Path;
 use std::sync::Arc;
 
+#[path = "runtime/budget.rs"]
+mod budget;
+
 const RATE: u32 = 48_000;
 const BLOCK: usize = 128;
 const FRAMES: usize = 4096;
@@ -83,6 +86,16 @@ fn program(
     constants: &[f64],
     ops: &[[u8; 8]],
 ) -> Vec<u8> {
+    program_with_entries(kind, voices, registers, constants, &[(role, ops)])
+}
+
+fn program_with_entries(
+    kind: Kind,
+    voices: u8,
+    registers: u16,
+    constants: &[f64],
+    entries: &[(u8, &[[u8; 8]])],
+) -> Vec<u8> {
     let mut bytes = Vec::from(*b"NCDP");
     bytes.extend_from_slice(&1_u16.to_le_bytes());
     bytes.extend_from_slice(&[kind as u8, 0, voices]);
@@ -92,14 +105,19 @@ fn program(
     for value in constants {
         constants_body.extend_from_slice(&value.to_le_bytes());
     }
-    let length = (ops.len() as u32).to_le_bytes();
-    let mut entry = vec![1, role];
-    entry.extend_from_slice(&registers.to_le_bytes());
-    entry.extend_from_slice(&0_u32.to_le_bytes());
-    entry.extend_from_slice(&length);
-    entry.extend_from_slice(&0_u32.to_le_bytes());
-    let mut code = length.to_vec();
-    code.extend(ops.iter().copied().flatten());
+    let mut entry = vec![entries.len() as u8];
+    let mut code = vec![0; 4];
+    let mut offset = 0_u32;
+    for &(role, ops) in entries {
+        entry.push(role);
+        entry.extend_from_slice(&registers.to_le_bytes());
+        entry.extend_from_slice(&offset.to_le_bytes());
+        entry.extend_from_slice(&(ops.len() as u32).to_le_bytes());
+        entry.extend_from_slice(&0_u32.to_le_bytes());
+        code.extend(ops.iter().copied().flatten());
+        offset += ops.len() as u32;
+    }
+    code[..4].copy_from_slice(&offset.to_le_bytes());
     let mut meta = vec![0; 32];
     meta.extend_from_slice(&1_u32.to_le_bytes());
     for (tag, body) in [
@@ -587,10 +605,9 @@ fn exact_approval_state_and_asset_bounds() {
     let state = SavedState::from_bytes(&state).unwrap();
     instrument.restore_state(&state).unwrap();
     assert_eq!(instrument.saved_state(), state);
-    assert!(matches!(
-        instrument.process_instrument(&mut frame, &[], context(0)),
-        Err(Error::Format(_))
-    ));
+    realtime(|| instrument.process_instrument(&mut frame, &[], context(0))).unwrap();
+    assert_eq!(frame, [[0.0; 2]]);
+    assert_eq!(instrument.saved_state(), state);
     assert!(instrument.set_sample(0, RATE, 2, &[0.0, 0.2]).is_err());
     instrument
         .set_verified_sample(
@@ -607,6 +624,44 @@ fn exact_approval_state_and_asset_bounds() {
         instrument.set_sample(1, RATE, 1, &vec![0.0; RATE as usize * 31]),
         Err(Error::Limit(_))
     ));
+}
+
+#[test]
+fn f2392_missing_slot_keeps_its_fingerprint_and_only_silences_its_own_reads() {
+    let bytes = compile(
+        "const a = sample(); const b = sample();
+        export default device({kind:'instrument', voice:{process(){
+            return [a.play(1,1), b.play(1,1) + b.read(0) + b.length + b.rate / sr];
+        }}});",
+    )
+    .unwrap();
+    let program = load(&bytes);
+    let mut dsp = program.prepare(RATE, BLOCK).unwrap();
+    let mut wanted = [[0; 32]; 8];
+    wanted[0] = [1; 32];
+    wanted[1] = [2; 32];
+    let state =
+        SavedState::from_parts(*program.source_fingerprint(), vec![], Some(wanted)).unwrap();
+    dsp.set_verified_sample(0, RATE, 1, &[0.25, 0.5, -0.25, -0.5], wanted[0])
+        .unwrap();
+    dsp.set_verified_sample(1, RATE, 1, &[0.75; 2], [3; 32])
+        .unwrap();
+    dsp.restore_state(&state).unwrap();
+    let mut output = [[0.0; 2]; 2];
+    realtime(|| dsp.process_instrument(&mut output, &[midi(true, 0, 60, 127, 1)], context(0)))
+        .unwrap();
+    assert_eq!(output, [[0.25, 0.0], [0.5, 0.0]]);
+    assert_eq!(dsp.active_voices(), 1);
+    assert_eq!(dsp.saved_state().to_bytes(), state.to_bytes());
+    assert!(
+        dsp.set_verified_sample_arc(1, RATE, 1, Arc::from([0.75; 2]), [3; 32])
+            .is_err()
+    );
+    dsp.set_verified_sample_arc(1, RATE, 1, Arc::from([0.125, 0.25]), wanted[1])
+        .unwrap();
+    realtime(|| dsp.process_instrument(&mut output, &[], context(2))).unwrap();
+    assert_eq!(output, [[-0.25, 3.25], [-0.5, 3.375]]);
+    assert_eq!(dsp.saved_state(), state);
 }
 
 #[test]
@@ -752,7 +807,7 @@ fn verified_pcm_duration_and_budget_apply_across_slots() {
 }
 
 #[test]
-fn rejects_corrupt_bytecode_and_aggregate_cost_without_panicking() {
+fn rejects_corrupt_bytecode_and_excessive_entry_cost_without_panicking() {
     use ndms_custom::validate_bytes;
     let original = include_bytes!("fixtures/gain.ncdp");
     for end in 0..original.len() {
@@ -787,20 +842,13 @@ fn rejects_corrupt_bytecode_and_aggregate_cost_without_panicking() {
         vec![
             opcode(44, 0, 0, 0, 0x2_0100),
             opcode(44, 0, 0, 0, 0x1_0100),
-            opcode(0, 0, 0, 0, 0),
+            opcode(1, 0, 0, 0, 0),
         ],
         vec![opcode(46, 0, 0, 0, 0)],
     ];
     for code in invalid {
         assert!(validate_bytes(&program(Kind::Audio, 0, 2, 1, &[1.0], &code)).is_err());
     }
-
-    let looped = [opcode(44, 0, 0, 0, 0x1_0100), opcode(0, 0, 0, 0, 0)];
-    let expensive = load(&program(Kind::Instrument, 64, 9, 1, &[], &looped));
-    assert!(matches!(
-        expensive.prepare(RATE, BLOCK),
-        Err(Error::Limit(_))
-    ));
 
     let exploding = load(&program(
         Kind::Audio,

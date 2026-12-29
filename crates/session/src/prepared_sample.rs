@@ -139,6 +139,11 @@ pub enum PreparedSampleTarget {
         rack: DeviceId,
         drum_pad: Option<u8>,
     },
+    NestedDrumPad {
+        rack: DeviceId,
+        outer_chain: usize,
+        note: u8,
+    },
     RackSamplerPopup {
         rack: DeviceId,
         outer_chain: Option<usize>,
@@ -383,6 +388,7 @@ pub(crate) fn assign(
         }
         PreparedSampleTarget::RackChain { rack, .. }
         | PreparedSampleTarget::RackInsert { rack, .. }
+        | PreparedSampleTarget::NestedDrumPad { rack, .. }
         | PreparedSampleTarget::RackSamplerPopup { rack, .. } => {
             let pos = device::position(candidate, rack)?;
             if pos.kind != DeviceKind::Instrument {
@@ -405,13 +411,25 @@ pub(crate) fn assign(
                     "existing rack state cannot be safely rewritten",
                 ));
             }
-            let destination = match target {
-                PreparedSampleTarget::RackSamplerPopup {
-                    outer_chain: Some(outer),
-                    ..
-                } => crate::rack_transactions::nested_drum(&mut state, outer)?,
-                _ => &mut state,
+            let (outer, target) = match target {
+                PreparedSampleTarget::NestedDrumPad {
+                    outer_chain, note, ..
+                } => (
+                    Some(outer_chain),
+                    PreparedSampleTarget::RackInsert {
+                        rack,
+                        drum_pad: Some(note),
+                    },
+                ),
+                PreparedSampleTarget::RackSamplerPopup { outer_chain, .. } => (outer_chain, target),
+                _ => (None, target),
             };
+            let destination = match outer {
+                Some(index) => crate::rack_transactions::nested_drum(&mut state, index)?,
+                None => &mut state,
+            };
+            let pad_drop = destination.kind == RackKind::Drum
+                && matches!(target, PreparedSampleTarget::RackInsert { .. });
             let (chain, root) = match target {
                 PreparedSampleTarget::RackChain { chain, .. }
                 | PreparedSampleTarget::RackSamplerPopup { chain, .. } => (chain, root),
@@ -439,20 +457,31 @@ pub(crate) fn assign(
                         .iter()
                         .position(|chain| trigger >= 0 && chain.trigger == trigger)
                     {
+                        crate::rack_transactions::install_pad_sampler(
+                            candidate,
+                            pos,
+                            destination,
+                            outer,
+                            index,
+                        )?;
+                        destination.chains[index].name = name.to_owned();
                         index
                     } else {
                         let index = destination.chains.len();
-                        destination.chains.push(ndms_racks::Chain {
+                        if destination.kind == RackKind::Drum && index >= 64 {
+                            return Err(SessionError::InvalidEdit("drum rack is full"));
+                        }
+                        destination.chains.push(Chain {
                             name: name.to_owned(),
                             trigger,
+                            instrument: Child {
+                                kind: 1,
+                                ..Default::default()
+                            },
                             ..Default::default()
                         });
                         index
                     };
-                    let child = &mut destination.chains[chain].instrument;
-                    if child.kind == -1 && child.plugin_id.is_empty() {
-                        child.kind = 1;
-                    }
                     (chain, root)
                 }
                 _ => unreachable!(),
@@ -474,6 +503,18 @@ pub(crate) fn assign(
             let channels = asset.channels();
             if !program.is_empty() {
                 edit_sampler_program(program, true);
+                if pad_drop {
+                    // A pad keeps its envelope, filter and tuning. The sample owns its window.
+                    let defaults = sampler_controls(&Value::Null, None)?;
+                    for index in [4, 5, 6, 8, 9, 18] {
+                        *program = ndms_instruments::sampler_control_state(
+                            &Value::Null,
+                            program,
+                            index,
+                            defaults[index],
+                        )?;
+                    }
+                }
             }
             ndms_instruments::Instrument::prepare_embedded_sampler(
                 audio.as_ref().clone(),

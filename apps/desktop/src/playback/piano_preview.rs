@@ -22,6 +22,11 @@ struct Key {
 #[derive(Clone, Copy, PartialEq)]
 enum Edit {
     Piano(u64),
+    SlotNotes {
+        track: usize,
+        scene: usize,
+        edit: u64,
+    },
     Clip {
         target: WarpClipId,
         clip: ClipId,
@@ -43,6 +48,14 @@ impl Key {
                     a == b
                 }
                 (Edit::Clip { clip: a, .. }, Edit::Clip { clip: b, .. }) => a == b,
+                (
+                    Edit::SlotNotes {
+                        track: a, scene: x, ..
+                    },
+                    Edit::SlotNotes {
+                        track: b, scene: y, ..
+                    },
+                ) => (a, x) == (b, y),
                 _ => false,
             }
     }
@@ -56,9 +69,20 @@ pub(crate) struct Request<'a> {
 
 impl<'a> Request<'a> {
     pub(super) fn piano(session: &'a ProjectSession, edit: u64, commands: &'a [Command]) -> Self {
+        let edit = if let [Command::EditSessionClip { track, scene, .. }] = commands
+            && let Some(track) = session.track_index(*track)
+        {
+            Edit::SlotNotes {
+                track,
+                scene: *scene,
+                edit,
+            }
+        } else {
+            Edit::Piano(edit)
+        };
         Self {
             session,
-            edit: Edit::Piano(edit),
+            edit,
             commands,
         }
     }
@@ -146,7 +170,7 @@ impl PianoPreview {
                 Edit::Clip {
                     target: WarpClipId::Session { .. },
                     ..
-                }
+                } | Edit::SlotNotes { .. }
             );
             audio.stamp == stamp(request.session)
                 && !control.count_in_pending()
@@ -238,6 +262,14 @@ impl PianoPreview {
                         .map_err(|error| error.to_string())
                         .and_then(|candidate| {
                             match key.edit {
+                                Edit::SlotNotes { track, scene, .. } => {
+                                    MidiPreview::prepare_slot_notes(
+                                        candidate.document(),
+                                        key.rate,
+                                        track,
+                                        scene,
+                                    )
+                                }
                                 Edit::Clip { target, .. } => {
                                     MidiPreview::prepare_clip_envelopes_at(
                                         candidate.document(),

@@ -26,6 +26,121 @@ pub(super) fn reopen(song: &ProjectSession) -> ProjectSession {
     ProjectSession::new(ProjectDocument::open(&path).unwrap())
 }
 
+pub(super) fn press(ctx: &Context, song: &ProjectSession, label: &str) -> Vec<Command> {
+    let (out, commands) = frame(ctx, song, vec![]);
+    assert!(commands.is_empty());
+    let at = editor::text_position(&out.shapes, label);
+    frame(
+        ctx,
+        song,
+        click(at, PointerButton::Primary, Modifiers::NONE),
+    )
+    .1
+}
+
+pub(super) fn type_value(
+    ctx: &Context,
+    song: &ProjectSession,
+    label: &str,
+    text: &str,
+) -> Vec<Command> {
+    ctx.enable_accesskit();
+    let draw = |events| frame_in_viewport(ctx, song, events, egui::vec2(330., 1024.), None);
+    let output = draw(vec![]).0;
+    let bounds = output
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes
+        .into_iter()
+        .find(|(_, node)| {
+            node.label() == Some(label) && node.supports_action(egui::accesskit::Action::SetValue)
+        })
+        .unwrap_or_else(|| panic!("missing field {label}"))
+        .1
+        .bounds()
+        .unwrap();
+    let pos = egui::pos2(
+        ((bounds.x0 + bounds.x1) * 0.5) as f32,
+        ((bounds.y0 + bounds.y1) * 0.5) as f32,
+    );
+    assert!(
+        draw(click(pos, PointerButton::Primary, Modifiers::NONE))
+            .1
+            .is_empty()
+    );
+    draw(vec![]);
+    assert!(ctx.wants_keyboard_input(), "{label} at {pos}");
+    assert!(draw(vec![Event::Text(text.into())]).1.is_empty());
+    draw(key(egui::Key::Enter, Modifiers::NONE)).1
+}
+
+pub(super) fn expect_parameter(edits: &[Command], param: usize, expected: f64) {
+    assert!(
+        matches!(edits, [Command::SetDeviceParameter{index,value,..}]
+            if *index == param && (*value-expected).abs()<1e-6),
+        "expected parameter {param} = {expected}, got {edits:?}"
+    );
+}
+
+pub(super) fn check_sound_edit(song: &mut ProjectSession, edits: &[Command]) {
+    fn render(song: &ProjectSession) -> Vec<ndms_effects::Frame> {
+        let value = &song.document().manifest()["tracks"][0]["devices"][0];
+        let mut effect = ndms_effects::Effect::prepare(value, 48_000, 128).unwrap();
+        let mut audio: Vec<_> = (0..8192)
+            .map(|i| {
+                let phase = std::f64::consts::TAU * i as f64 / 48_000.0;
+                [(0.37 * (phase * 442.).sin() + 0.18 * (phase * 1973.).sin()) as f32; 2]
+            })
+            .collect();
+        for (block, frames) in audio.chunks_mut(128).enumerate() {
+            effect.process(
+                frames,
+                ndms_effects::ProcessContext {
+                    start_frame: (block * 128) as u64,
+                    beat: (block * 128) as f64 / 24_000.,
+                    bpm: 120.,
+                    playing: true,
+                    beats_per_bar: 4.,
+                    sidechain: None,
+                },
+            );
+        }
+        assert!(audio.iter().flatten().all(|v| v.is_finite()));
+        assert!(audio.iter().flatten().any(|v| v.abs() > 1e-4));
+        audio
+    }
+
+    let before = song.document().manifest().clone();
+    let dry = render(song);
+    song.apply(song.stamp(), edits).unwrap();
+    let after = song.document().manifest().clone();
+    let wet = render(song);
+    let delta = dry
+        .iter()
+        .flatten()
+        .zip(wet.iter().flatten())
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0_f32, f32::max);
+    eprintln!(
+        "effect {} edits {edits:?} peak difference {delta}",
+        after["tracks"][0]["devices"][0]["builtinKind"]
+    );
+    assert!(delta > 1e-4);
+    let saved = reopen(song);
+    assert_eq!(
+        saved.document().manifest()["tracks"][0]["devices"][0],
+        after["tracks"][0]["devices"][0]
+    );
+    assert_eq!(render(&saved), wet);
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(*song.document().manifest(), before);
+    assert_eq!(render(song), dry);
+    song.redo(song.stamp()).unwrap();
+    assert_eq!(*song.document().manifest(), after);
+    assert_eq!(render(song), wet);
+}
+
 pub(super) fn frame(
     ctx: &Context,
     session: &ProjectSession,
@@ -97,7 +212,7 @@ pub(super) fn plot(output: &FullOutput) -> Rect {
         .shapes
         .iter()
         .find_map(|s| match &s.shape {
-            Shape::Rect(r) if r.fill == WELL => Some(r.rect),
+            Shape::Rect(r) if r.fill == crate::theme::color(WELL) => Some(r.rect),
             _ => None,
         })
         .expect("effect graph")
@@ -154,6 +269,54 @@ pub(super) fn drag(
         assert!(edits.is_empty(), "{edits:?}");
     }
     frame(ctx, session, vec![button(end, false)]).1
+}
+
+#[test]
+fn f1898_light_crush_dial_follows_the_accent_through_drag_undo_and_reopen() {
+    use crate::theme::{self, Accent, Appearance, ColorMode};
+    let ctx = editor::test_context();
+    let mut song = session(12);
+    let original = song.document().manifest().clone();
+    let appearance = Appearance {
+        color_mode: ColorMode::Light,
+        accent: Accent::Violet,
+        ..Default::default()
+    };
+    theme::apply_appearance(&ctx, false, appearance);
+    let first = frame(&ctx, &song, vec![]).0;
+    let title = editor::text_position(&first.shapes, "Bits");
+    let field = editor::text_position(&first.shapes, "13.7 bit");
+    let knob = title.lerp(field, 0.5);
+    let accent = ctx.style().visuals.selection.stroke.color;
+    let live = |frame: &FullOutput| {
+        frame.shapes.iter().any(|s| {
+            matches!(&s.shape, Shape::Path(path)
+                if path.stroke.width == 2.5 && path.stroke.color == egui::epaint::ColorMode::Solid(accent)
+                    && path.visual_bounding_rect().expand(16.).contains(knob))
+        })
+    };
+    assert!(!live(&first));
+    assert!(live(&frame(&ctx, &song, vec![Event::PointerMoved(knob)]).0));
+    frame(&ctx, &song, vec![button(knob, true)]);
+    let end = knob - egui::vec2(0., 35.);
+    let (dragging, commands) = frame(&ctx, &song, vec![Event::PointerMoved(end)]);
+    assert!(commands.is_empty());
+    assert!(live(&dragging));
+    let commands = frame(&ctx, &song, vec![button(end, false)]).1;
+    assert_eq!(commands.len(), 1);
+    song.apply(song.stamp(), &commands).unwrap();
+    let edited = song.document().manifest().clone();
+    assert_ne!(edited, original);
+    theme::apply(&ctx, true);
+    assert!(!live(&frame(&ctx, &song, vec![]).0));
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &original);
+    song.redo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &edited);
+    assert_eq!(
+        reopen(&song).document().manifest()["tracks"],
+        edited["tracks"]
+    );
 }
 
 #[test]
@@ -266,7 +429,7 @@ fn crush_graph_types_bits_and_rate_in_two_steps_with_save_and_redo() {
 #[test]
 fn auto_shift_shows_controls_for_the_selected_view() {
     let ctx = editor::test_context();
-    let mut song = session(10);
+    let song = session(10);
     let labels = |song: &ProjectSession, expected: &[&str], next: &str| {
         let output = frame(&ctx, song, vec![]).0;
         for label in expected {
@@ -288,9 +451,10 @@ fn auto_shift_shows_controls_for_the_selected_view() {
         )
         .is_empty()
     );
-    let compact = labels(&song, &["Fine", "Range", "Dry/Wet"], "Compact");
-    song.apply(song.stamp(), &compact).unwrap();
-    labels(&song, &["Amount", "Speed", "Human", "Dry/Wet"], "Compact");
+    assert!(labels(&song, &["Fine", "Range", "Dry/Wet"], "MIDI").is_empty());
+    assert!(labels(&song, &["Note target", "Glide", "Bend"], "Trace").is_empty());
+    let (wide, _) = frame_with_live(&ctx, &song, vec![], 700., None);
+    assert!(editor::text_position(&wide.shapes, "Low").x > plot(&wide).right());
 }
 
 #[test]
@@ -1305,3 +1469,57 @@ fn f2014_reset_uses_the_selected_handle_even_when_values_overlap() {
     song.redo(song.stamp()).unwrap();
     assert_eq!(song.document().manifest(), &edited);
 }
+
+#[test]
+fn reentering_a_dial_after_enter_replaces_the_text_and_tab_preserves_other_values() {
+    use egui::Key;
+    let ctx = editor::test_context();
+    let mut song = session(12);
+    let draw = |song: &ProjectSession, events| frame(&ctx, song, events);
+    let open = |song: &ProjectSession| {
+        let output = draw(song, vec![]).0;
+        let title = editor::text_position(&output.shapes, "Bits");
+        let at = title + egui::vec2(0., 24.);
+        assert!(
+            draw(song, click(at, PointerButton::Primary, Modifiers::ALT))
+                .1
+                .is_empty()
+        );
+    };
+    let type_text = |song: &ProjectSession, text: &str, end| {
+        draw(song, vec![]);
+        assert!(ctx.wants_keyboard_input());
+        assert!(draw(song, vec![Event::Text(text.into())]).1.is_empty());
+        draw(song, key(end, Modifiers::NONE)).1
+    };
+    for (bits, end) in [(8, Key::Enter), (6, Key::Tab)] {
+        open(&song);
+        let edits = type_text(&song, &format!("{bits} bit"), end);
+        assert!(
+            matches!(&edits[..], [Command::SetDeviceParameter {index: 0, value, ..}]
+            if (value - f64::from(bits - 1) / 23.).abs() < 1e-6),
+            "{bits}: {edits:?}"
+        );
+        song.apply(song.stamp(), &edits).unwrap();
+    }
+    let saved = song.document().manifest().clone();
+    assert!(type_text(&song, "2 kHz", Key::Escape).is_empty());
+    assert!(draw(&song, vec![]).1.is_empty());
+    assert!(!ctx.wants_keyboard_input());
+    open(&song);
+    assert!(type_text(&song, "13 bit", Key::Escape).is_empty());
+    assert!(draw(&song, vec![]).1.is_empty());
+    assert_eq!(*song.document().manifest(), saved);
+    open(&song);
+    let edit = type_text(&song, "5 bit", Key::Tab);
+    song.apply(song.stamp(), &edit).unwrap();
+    let edit = type_text(&song, "2 kHz", Key::Enter);
+    assert!(
+        matches!(&edit[..],[Command::SetDeviceParameter {index: 1, value, ..}] if (value-4f64.ln()/42.336f64.ln()).abs()<1e-6)
+    );
+    song.apply(song.stamp(), &edit).unwrap();
+    let params = &song.document().manifest()["tracks"][0]["devices"][0]["params"];
+    assert!((params[0].as_f64().unwrap() - 4. / 23.).abs() < 1e-6);
+}
+
+pub(super) mod eq_pcm;

@@ -143,7 +143,7 @@ def ndms_api(root):
             "&& !plugin_edits.iter().any(|(operation, _)| *operation == name)) "
             "|| (!local_run && name == crate::mosaic::LOAD_OPERATION.0)",
             "let catalog = state.borrow().user_tools.tools.clone()",
-            'commands.set( "callUserTool",', "user_tools::invoke(ctx, &state, name, value, check_number)",
+            'commands.set( "callUserTool",', "user_tools::invoke(ctx, &state, tool_id, name, value, check_number)",
             "let (can_midi_control, can_midi_destroy, can_index_mappings, can_reload_profiles) = state .borrow() .project .midi_controller "
             ".as_ref() .filter(|_| direct) .map_or((false, false, false, false), |offer| { "
             "( true, offer.remove, offer.mapping_count.is_some(), offer.reload_profiles, ) });",

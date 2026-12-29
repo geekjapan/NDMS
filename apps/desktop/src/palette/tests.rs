@@ -4,8 +4,24 @@ use super::*;
 use egui::accesskit::{Action as AccessAction, ActionRequest, Node, NodeId};
 use serde_json::json;
 
+mod commands;
 mod replacement;
 mod session;
+
+#[derive(Default)]
+struct Storage(std::collections::HashMap<String, String>);
+
+impl eframe::Storage for Storage {
+    fn get_string(&self, key: &str) -> Option<String> {
+        self.0.get(key).cloned()
+    }
+
+    fn set_string(&mut self, key: &str, value: String) {
+        self.0.insert(key.into(), value);
+    }
+
+    fn flush(&mut self) {}
+}
 
 fn desktop(ctx: &Context) -> Desktop {
     theme::install_offscreen(ctx, false);
@@ -147,7 +163,7 @@ fn search_opens_existing_randomize_controls_only_for_the_selected_midi_clip() {
     let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
     assert!(matches!(
         actions.as_slice(),
-        [Action::OpenPaletteTransform(_, _, "Randomize")]
+        [Action::RunPaletteCommand(Shortcut::RollRandomize, ..)]
     ));
     for action in actions {
         app.dispatch(action, &ctx);
@@ -614,9 +630,7 @@ fn palette_fade_at_splits_commits_one_edit_to_both_sides() {
     );
     assert!(!node(&nodes, "Fade at splits   ·   Arrangement").is_disabled());
     let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
-    assert!(
-        matches!(actions.as_slice(), [Action::PanelCommands(_, commands)] if commands.len() == 2)
-    );
+    assert_eq!(actions.len(), 1);
     for action in actions {
         app.dispatch(action, &ctx);
     }
@@ -834,6 +848,7 @@ fn f1880_palette_semantic_search_explains_english_and_russian_matches() {
     let ctx = Context::default();
     let mut app = desktop(&ctx);
     app.device_editor.palette_catalog_fixture = vec![ndms_plugins::PluginDescriptor {
+        sidechain: None,
         id: ndms_plugins::PluginId::Vst2(12),
         name: "Decapitator".into(),
         vendor: Some("Soundtoys".into()),
@@ -890,21 +905,6 @@ fn f1880_palette_semantic_search_explains_english_and_russian_matches() {
 fn f1880_palette_user_preset_usage_ranks_browser_hits_and_restores_recent() {
     use crate::browser::device_drop::{Request, Source, Target};
     use ndms_session::{Command, DeviceKind, preset};
-
-    #[derive(Default)]
-    struct Storage(std::collections::HashMap<String, String>);
-
-    impl eframe::Storage for Storage {
-        fn get_string(&self, key: &str) -> Option<String> {
-            self.0.get(key).cloned()
-        }
-
-        fn set_string(&mut self, key: &str, value: String) {
-            self.0.insert(key.into(), value);
-        }
-
-        fn flush(&mut self) {}
-    }
 
     let ctx = Context::default();
     let mut app = desktop(&ctx);
@@ -1146,6 +1146,7 @@ fn f1880_palette_uses_known_plugin_metadata_and_revalidates_catalog_before_inser
     let ctx = Context::default();
     let mut app = desktop(&ctx);
     let plugin = PluginDescriptor {
+        sidechain: None,
         id: PluginId::Vst2(12),
         name: "Synthetic echo".into(),
         vendor: Some("Synthetic Audio".into()),
@@ -1240,6 +1241,7 @@ fn f1666_palette_inserts_approved_binary_instruments_bypassed() {
         ("au:aumu:NDN1:Ndms".parse().unwrap(), "AU"),
     ] {
         let plugin = PluginDescriptor {
+            sidechain: None,
             id,
             name: "Synthetic note".into(),
             vendor: Some("Fixture".into()),
@@ -1547,4 +1549,38 @@ fn f1880_palette_pages_through_results_and_stops_at_the_list_ends() {
     assert_eq!(step(Key::PageDown), last);
     assert_eq!(step(Key::Home), 0);
     assert_eq!(step(Key::PageUp), 0);
+}
+
+#[test]
+fn f0100_palette_finds_the_save_version_command_and_checks_history_settings() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    let label = format!(
+        "Save version with note…   ·   File {}",
+        app.settings
+            .current
+            .label(&ctx, Shortcut::SaveVersionWithNote)
+    );
+    for enabled in [false, true] {
+        app.settings.current.record_version_history = enabled;
+        open(&mut app, &ctx);
+        let (nodes, _) = frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text(">file.saveVersion".into())],
+        );
+        assert_eq!(node(&nodes, &label).is_disabled(), !enabled);
+        let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+        if enabled {
+            assert_eq!(actions.len(), 1);
+            for action in actions {
+                app.dispatch(action, &ctx);
+            }
+            assert!(matches!(app.modal, Some(crate::Modal::VersionNote { .. })));
+        } else {
+            assert!(actions.is_empty());
+            frame(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
+            assert!(app.modal.is_none());
+        }
+    }
 }

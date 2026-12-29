@@ -45,6 +45,20 @@ impl ProjectSession {
         Ok(receipt.expect("rack edit receipt"))
     }
 
+    pub fn preview_ungroup_device_card(&self, rack: DeviceId) -> Result<Ungrouped, SessionError> {
+        let mut receipt = None;
+        self.build_preview(
+            self.stamp(),
+            |edit| {
+                edit.grouping_budget = Some(Default::default());
+                receipt = Some(edit.ungroup_device_card(rack)?);
+                Ok(())
+            },
+            false,
+        )?;
+        Ok(receipt.expect("rack edit receipt"))
+    }
+
     pub fn ungroup_rack(
         &mut self,
         stamp: Stamp,
@@ -155,6 +169,24 @@ impl Candidate<'_> {
         Ok((plan.kind, plan.index))
     }
 
+    pub(crate) fn ungroup_device_card(
+        &mut self,
+        rack: DeviceId,
+    ) -> Result<Ungrouped, SessionError> {
+        let pos = crate::device::position(self, rack)?;
+        let family = match pos.kind {
+            DeviceKind::Audio => Family::Effect,
+            DeviceKind::Midi => Family::Midi,
+            DeviceKind::Instrument => Family::Instrument,
+        };
+        self.ungroup_rack(
+            Some(self.ids.0[pos.track].id),
+            family,
+            pos.index,
+            Scope::DeviceCards,
+        )
+    }
+
     pub(crate) fn ungroup_rack(
         &mut self,
         track: Option<TrackId>,
@@ -220,11 +252,6 @@ impl Candidate<'_> {
             index,
             &rack,
         )?;
-        if scope == Scope::DeviceCards && (result.macros_dropped || result.chain_mix_dropped) {
-            return Err(SessionError::InvalidEdit(
-                "ungrouping would discard macros or chain settings",
-            ));
-        }
         self.document = Cow::Owned(document);
         if let LinkOwner::Track(track) = owner {
             cards::restore(

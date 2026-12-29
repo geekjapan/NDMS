@@ -65,6 +65,11 @@ fn frame(
     ctx: &Context,
     click: Option<&str>,
 ) -> Vec<Command> {
+    draw(controller, session, ctx, click);
+    poll(controller, session, &[])
+}
+
+fn draw(controller: &mut Controller, session: &ProjectSession, ctx: &Context, click: Option<&str>) {
     let mut events = vec![];
     for pass in 0..=usize::from(click.is_some()) {
         let output = ctx.run(
@@ -107,7 +112,6 @@ fn frame(
             }));
         }
     }
-    poll(controller, session, &[])
 }
 
 fn context() -> Context {
@@ -950,3 +954,101 @@ fn a_song_rebind_takes_over_one_fixed_target_until_removed_or_undone() {
     assert_eq!(old(&mut c, &project).len(), 2);
     assert_eq!(c.preferences.bindings.len(), 2);
 }
+
+impl crate::midi_monitor::Monitor {
+    pub(crate) fn learn_phone_for_test(&mut self, session: &ProjectSession, target: &str) {
+        let c = &mut self.controller;
+        assert!(!c.input_connected());
+        let ctx = context();
+        if !c.song.learn {
+            draw(c, session, &ctx, Some("Save MIDI Learn in song"));
+        }
+        assert!(c.song.learn);
+        c.picker = match target {
+            "Gain" => LearnPicker::Mixer(Parameter::Gain),
+            "Pan" => LearnPicker::Mixer(Parameter::Pan),
+            "Master" => LearnPicker::Master,
+            _ => panic!("unexpected test target"),
+        };
+        draw(c, session, &ctx, Some("Learn"));
+        assert!(c.pending.is_some());
+    }
+}
+
+#[test]
+fn f0772_phone_learn_requires_local_consent_and_binds_only_the_first_new_touch() {
+    use ndms_session::LaunchSource;
+    let mut session = song();
+    let track = session.track_id(0).unwrap();
+    let mut monitor = crate::midi_monitor::Monitor::default();
+    let source = LaunchSource::Phone {
+        number: 20,
+        scope: Some(track),
+    };
+    let movement = || {
+        vec![ndms_remote::PhoneMove {
+            source,
+            value: 0.25,
+            default: None,
+        }]
+    };
+    monitor.phone_controls(&session, false, true);
+    assert!(
+        monitor
+            .phone_commands(&session, movement(), true, Some(u64::MAX), false)
+            .is_empty()
+    );
+    monitor.set_phone_connected(true);
+    monitor.learn_phone_for_test(&session, "Gain");
+    assert!(
+        monitor
+            .phone_controls(&session, true, true)
+            .pending
+            .is_none()
+    );
+    assert!(
+        monitor
+            .phone_controls(&session, false, true)
+            .pending
+            .is_some()
+    );
+    assert!(
+        monitor
+            .phone_commands(&session, movement(), true, Some(0), false)
+            .is_empty()
+    );
+    let commands = monitor.phone_commands(&session, movement(), true, Some(u64::MAX), false);
+    assert_eq!(commands.len(), 1);
+    assert!(
+        monitor
+            .phone_commands(&session, movement(), true, Some(u64::MAX), false)
+            .is_empty()
+    );
+    session.apply_manual(session.stamp(), &commands).unwrap();
+    monitor.learn_phone_for_test(&session, "Pan");
+    let commands = monitor.phone_commands(&session, movement(), true, Some(u64::MAX), false);
+    session.apply_manual(session.stamp(), &commands).unwrap();
+    let commands = monitor.phone_commands(&session, movement(), false, None, true);
+    assert_eq!(commands.len(), 2);
+    assert!(
+        commands
+            .iter()
+            .any(|cmd| matches!(cmd, Command::SetVolume { value: 0.375, .. }))
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|cmd| matches!(cmd, Command::SetPan { value: -0.5, .. }))
+    );
+    monitor.learn_phone_for_test(&session, "Master");
+    monitor.set_phone_connected(false);
+    monitor.set_phone_connected(true);
+    assert!(
+        monitor
+            .phone_controls(&session, false, true)
+            .pending
+            .is_none()
+    );
+}
+
+mod menu;

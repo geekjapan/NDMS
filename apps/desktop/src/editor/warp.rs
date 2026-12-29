@@ -17,7 +17,9 @@ use super::{
 };
 use crate::edit_grid::{EditGrid, GridSettings, PhraseBars};
 use crate::song::{ClipContent, Waveform, array};
-use crate::theme::{AMBER, GRID, SUBTLE, WELL, WaveformStyle, secondary, track_color};
+use crate::theme::{
+    AMBER, GRID, SUBTLE, WELL, WaveformStyle, color as themed, secondary, track_color,
+};
 use serde_json::Value;
 
 const MIN_BPM: f64 = 20.0;
@@ -758,7 +760,7 @@ pub(super) fn waveform(
     }
 
     let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, 4.0, WELL);
+    painter.rect_filled(rect, 4.0, themed(WELL));
     let left = played_at(rect.left());
     let right = played_at(rect.right());
     if envelope {
@@ -774,7 +776,7 @@ pub(super) fn waveform(
             .into_iter()
             .chain(lines.bars.into_iter().map(|(_, beat)| beat))
         {
-            painter.vline(x(beat), rect.y_range(), Stroke::new(1.0, GRID));
+            painter.vline(x(beat), rect.y_range(), Stroke::new(1.0, themed(GRID)));
         }
     }
     let wave_area =
@@ -821,7 +823,7 @@ pub(super) fn waveform(
         painter.vline(
             screen_x(played_start + local),
             rect.y_range(),
-            Stroke::new(1.0, SUBTLE),
+            Stroke::new(1.0, themed(SUBTLE)),
         );
     }
     for mark in &mapping.markers {
@@ -829,9 +831,9 @@ pub(super) fn waveform(
             continue;
         }
         let color = if moved == Some(mark.beat) && drag.is_some() {
-            SUBTLE
+            themed(SUBTLE)
         } else {
-            AMBER
+            themed(AMBER)
         };
         painter.vline(x(mark.beat), rect.y_range(), Stroke::new(1.0, color));
     }
@@ -1512,7 +1514,7 @@ mod tests {
                 Shape::LineSegment {
                     points: [a, b],
                     stroke,
-                } if stroke.color == AMBER && a.x == b.x => Some(a.lerp(b, 0.5)),
+                } if stroke.color == themed(AMBER) && a.x == b.x => Some(a.lerp(b, 0.5)),
                 _ => None,
             });
             let (left, middle, right) = (

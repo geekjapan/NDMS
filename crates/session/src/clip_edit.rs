@@ -61,6 +61,17 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             }
             set_number(clip, "lengthBeats", *length_beats, 0.)?;
         }
+        StretchMidiClip {
+            clip,
+            start_beat,
+            length_beats,
+        } => {
+            let pos = position(edit, *clip, ClipKind::Midi)?;
+            if pos.session {
+                return Err(SessionError::InvalidEdit("expected an arrangement clip"));
+            }
+            stretch_midi(edit.clip_mut(pos)?, *start_beat, *length_beats)?;
+        }
         TrimMidiClipStart { clip, start_beat } => {
             let pos = position(edit, *clip, ClipKind::Midi)?;
             trim_midi(edit.clip_mut(pos)?, *start_beat, None)?;
@@ -83,6 +94,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             }
             set_source_region(clip, *source_offset_frames, *length_frames, geometry.frames)?;
         }
+        SplitMidiClipAtBeat { clip, beat } => split_midi(edit, *clip, *beat)?,
         SplitAudioClip { clip, split_frame } => split(edit, *clip, *split_frame, None)?,
         SplitAudioClipInEditor {
             clip,
@@ -212,7 +224,7 @@ pub(crate) fn trim_arrangement(
 // The command carries only the three editable numbers. Keep the original
 // row when editing levels or bends in place, including either side of a jump.
 // For a move, unchanged neighbours may fall between the moved points.
-fn saved_envelope(
+pub(crate) fn saved_envelope(
     previous: Option<&Value>,
     points: &[ClipEnvelopePoint],
 ) -> Result<Vec<Value>, SessionError> {
@@ -681,6 +693,102 @@ fn clear_bypassed_warp(clip: &mut Value) -> Result<(), SessionError> {
     for key in ["warpMarkers", "warpBeats", "warpPlayStart", "warpPlayEnd"] {
         fields.remove(key);
     }
+    Ok(())
+}
+
+fn stretch_midi(clip: &mut Value, start: f64, length: f64) -> Result<(), SessionError> {
+    validate_span(start, length)?;
+    let previous = beat(clip, "lengthBeats", 0.)?;
+    validate_span(0., previous)?;
+    if source_id(clip)?.is_some() || !clip["loop"].is_null() || length < previous.min(0.0001) {
+        return Err(SessionError::InvalidEdit(
+            "stretch requires an independent non-looped MIDI clip",
+        ));
+    }
+    let ratio = length / previous;
+    let scale = |point: &mut Value| -> Result<(), SessionError> {
+        let scaled = point
+            .as_f64()
+            .map(|n| n * ratio)
+            .filter(|n| n.is_finite())
+            .ok_or(SessionError::InvalidEdit("invalid MIDI time"))?;
+        *point = json!(scaled);
+        Ok(())
+    };
+    for (field, time) in [
+        ("notes", "start"),
+        ("events", "beat"),
+        ("velocityEnvelope", "beat"),
+        ("volumeEnvelope", "beat"),
+    ] {
+        if clip[field].is_null() {
+            continue;
+        }
+        for item in list(clip, field)? {
+            if let Some(value) = item.get_mut(time) {
+                scale(value)?;
+            }
+            if field == "notes" {
+                scale(
+                    item.get_mut("length")
+                        .ok_or(SessionError::MalformedField("length"))?,
+                )?;
+                if let Some(mpe) = item.get_mut("mpe").filter(|v| !v.is_null()) {
+                    for field in crate::edit::NOTE_EXPRESSION_TIME_FIELDS {
+                        if field == "bendRoute" || mpe[field].is_null() {
+                            continue;
+                        }
+                        let points = list(mpe, field)?;
+                        if points.len() % 2 != 0 {
+                            return Err(SessionError::MalformedField("note expression"));
+                        }
+                        for beat in points.iter_mut().step_by(2) {
+                            scale(beat)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !clip["controllers"].is_null() {
+        for curve in list(clip, "controllers")? {
+            if !curve["beats"].is_null() {
+                for time in list(curve, "beats")? {
+                    scale(time)?;
+                }
+            }
+        }
+    }
+    set_number(clip, "startBeat", start, 0.)?;
+    set_number(clip, "lengthBeats", length, 0.)
+}
+
+fn split_midi(edit: &mut Candidate<'_>, clip: ClipId, at: f64) -> Result<(), SessionError> {
+    let pos = position(edit, clip, ClipKind::Midi)?;
+    let source = edit.clip(pos);
+    let mut media =
+        crate::SessionMedia::new(&edit.document, TempoMap::from_manifest(&edit.manifest)?);
+    let span = media
+        .arrangement_clip(source, ClipKind::Midi, f64::INFINITY)?
+        .ok_or(SessionError::InvalidEdit("clip has no played region"))?;
+    if pos.session || !(at > span.start + 1e-6 && at < span.end - 1e-6) {
+        return Err(SessionError::InvalidEdit(
+            "split must be inside an arrangement clip",
+        ));
+    }
+    let (left, first) = media.arrangement_slice(source, &span, span.start, at, true)?;
+    let (right, rest) = media.arrangement_slice(source, &span, at, span.end, true)?;
+    // Each onset belongs to one half. Loops repeat the source in both halves,
+    // so only the original placement can retain its note identities.
+    let mut next = ClipIdentity::from_clip(&right);
+    if let (Some(first), Some(rest)) = (first, rest) {
+        let notes = &mut edit.ids.clip_mut(pos).notes;
+        next.notes = rest.into_iter().map(|i| notes[i]).collect();
+        *notes = first.into_iter().map(|i| notes[i]).collect();
+    }
+    let clips = list(&mut edit.manifest["tracks"][pos.track], "midiClips")?;
+    clips.splice(pos.index..=pos.index, [left, right]);
+    edit.ids.0[pos.track].midi.insert(pos.index + 1, next);
     Ok(())
 }
 

@@ -18,6 +18,7 @@ mod points;
 mod trim;
 mod view;
 
+pub(crate) use detail::Detail;
 pub(super) use material::Material;
 pub(crate) use material::RetainedTime;
 pub(super) use trim::Window;
@@ -877,6 +878,8 @@ impl AudioTools {
                 response.request_focus();
                 visual = Some(self.write_items(target.id, lane, authored, &items, out));
             } else if response.has_focus()
+                && response.enabled()
+                && !egui::Popup::is_any_open(&response.ctx)
                 && (items.iter().any(|item| item.selected) || self.controls.range.is_some())
             {
                 let direction = [
@@ -886,8 +889,29 @@ impl AudioTools {
                     (Key::ArrowDown, 0.0, -1.0),
                 ]
                 .into_iter()
-                .find(|(key, _, _)| roll_arrow_from_audio(response, Modifiers::NONE, *key));
-                if let Some((_, time, level)) = direction {
+                .find_map(|(key, time, level)| {
+                    let fine = take_editor_key(
+                        &response.ctx,
+                        Scope::Envelope,
+                        Modifiers::SHIFT,
+                        key,
+                        true,
+                    );
+                    let scale = if fine { 0.25 } else { 1.0 };
+                    (fine
+                        || take_editor_key(
+                            &response.ctx,
+                            Scope::Envelope,
+                            Modifiers::NONE,
+                            key,
+                            true,
+                        ))
+                    .then_some((time * scale, level * scale))
+                });
+                if let Some((time, level)) = direction {
+                    response
+                        .ctx
+                        .memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
                     let cut = self
                         .controls
                         .range
@@ -1069,7 +1093,7 @@ impl AudioTools {
             .ctx
             .layer_painter(response.layer_id)
             .with_clip_rect(frame.rect.intersect(response.interact_rect));
-        let stroke = Stroke::new(1.5, AMBER);
+        let stroke = Stroke::new(1.5, themed(AMBER));
         if let Some(range) = self.controls.range {
             painter.rect_filled(
                 Rect::from_min_max(
@@ -1077,12 +1101,18 @@ impl AudioTools {
                     pos2(frame.x(range.end), frame.rect.bottom()),
                 ),
                 0.0,
-                AMBER.gamma_multiply(0.17),
+                themed(AMBER).gamma_multiply(0.17),
             );
         }
         paint_curve(&painter, frame, lane, points, stroke);
         if let Some(guide) = guide.filter(|guide| *guide != points) {
-            paint_curve(&painter, frame, lane, guide, Stroke::new(2.0, SUBTLE));
+            paint_curve(
+                &painter,
+                frame,
+                lane,
+                guide,
+                Stroke::new(2.0, themed(SUBTLE)),
+            );
         }
         if self.controls.range.is_none()
             && self.active_tool() == Tool::Select
@@ -1098,9 +1128,18 @@ impl AudioTools {
                 ),
             )
         {
-            painter.rect_stroke(rect, 0.0, Stroke::new(1.0, SUBTLE), StrokeKind::Inside);
+            painter.rect_stroke(
+                rect,
+                0.0,
+                Stroke::new(1.0, themed(SUBTLE)),
+                StrokeKind::Inside,
+            );
             for (_, center) in Handle::positions(rect) {
-                painter.rect_filled(Rect::from_center_size(center, vec2(6.0, 6.0)), 1.0, SUBTLE);
+                painter.rect_filled(
+                    Rect::from_center_size(center, vec2(6.0, 6.0)),
+                    1.0,
+                    themed(SUBTLE),
+                );
             }
         }
         let bounds = Bounds {
@@ -1121,7 +1160,7 @@ impl AudioTools {
                 } else {
                     3.5
                 },
-                AMBER,
+                themed(AMBER),
             );
         }
         if let Some(held) = &self.held {
@@ -1202,19 +1241,6 @@ fn paint_curve(
     painter.add(egui::Shape::line(line, stroke));
 }
 
-fn roll_arrow_from_audio(response: &Response, modifiers: Modifiers, key: Key) -> bool {
-    if !response
-        .ctx
-        .input_mut(|input| input.consume_key(modifiers, key))
-    {
-        return false;
-    }
-    response
-        .ctx
-        .memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
-    true
-}
-
 fn paint_value(painter: &egui::Painter, frame: Frame<'_>, lane: Lane, point: Point) {
     let pin = frame.position(lane, point);
     let font = numeric(11.0);
@@ -1227,12 +1253,12 @@ fn paint_value(painter: &egui::Painter, frame: Frame<'_>, lane: Lane, point: Poi
     } else {
         format!("{:+.0}%", 100.0 * point.value)
     };
-    let label = painter.layout_no_wrap(value, font, AMBER);
+    let label = painter.layout_no_wrap(value, font, themed(AMBER));
     let x = (pin.x + 7.0)
         .min(frame.rect.right() - label.size().x)
         .max(frame.rect.left());
     let y = (pin.y - 15.0).max(frame.rect.top());
-    painter.galley(pos2(x, y), label, AMBER);
+    painter.galley(pos2(x, y), label, themed(AMBER));
 }
 
 impl Frame<'_> {
@@ -1280,7 +1306,7 @@ impl Frame<'_> {
             .chain(lines.bars.into_iter().map(|(_, beat)| beat))
         {
             if beat > 0. && beat < self.material.length {
-                painter.vline(self.x(beat), rect.y_range(), Stroke::new(1., GRID));
+                painter.vline(self.x(beat), rect.y_range(), Stroke::new(1., themed(GRID)));
             }
         }
     }

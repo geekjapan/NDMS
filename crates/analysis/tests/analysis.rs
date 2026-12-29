@@ -489,3 +489,188 @@ fn timbre_matches_pinned_native_feature_values() {
         }
     }
 }
+
+#[test]
+fn streamed_stems_match_full_resampling_and_discard_incomplete_segments() {
+    use ndms_analysis::{OutputError, fit_stem, separate_wav};
+    use ndms_media::WavReader;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("source.wav");
+    let source = sine(48_000, 372_500, 231.0);
+    source.write_wav(&path).unwrap();
+    let mut reader = WavReader::open(std::fs::File::open(&path).unwrap()).unwrap();
+    let range = 4200..371_737;
+    let input = Audio {
+        sample_rate: 48000,
+        frames: source.frames[range.clone()].to_vec(),
+    };
+    let mut backend = Demucs {
+        called: 0,
+        cancel: false,
+    };
+    let token = Cancellation::default();
+    let mut job = Job {
+        cancellation: &token,
+        progress: &mut |_| {},
+    };
+    let expected = separate(&input, &mut backend, &mut job).unwrap();
+    let mut completed = Vec::new();
+    let mut job = Job {
+        cancellation: &token,
+        progress: &mut |p| {
+            if p.stage == Stage::Decode {
+                completed.push(p.completed);
+            }
+        },
+    };
+    let files = separate_wav(&mut reader, range.clone(), &mut backend, &mut job).unwrap();
+    assert!(completed.is_sorted());
+    assert_eq!(completed.last(), Some(&(4 * range.len() as u64)));
+    for (asset, stem) in files.iter().zip(Stem::ALL) {
+        let actual = Audio::read(asset.path()).unwrap();
+        let fitted = fit_stem(&expected, stem, &token).unwrap();
+        assert_eq!(actual.sample_rate, 48000);
+        assert_eq!(actual.frames.len(), source.frames.len());
+        assert!(actual.frames[..range.start].iter().all(|x| *x == [0.; 2]));
+        assert!(actual.frames[range.end..].iter().all(|x| *x == [0.; 2]));
+        assert!(actual.frames[range.clone()] == fitted.frames, "{stem:?}");
+    }
+    let mut job = Job {
+        cancellation: &token,
+        progress: &mut |p| {
+            if p.stage == Stage::Inference && p.completed == 1 {
+                token.cancel();
+            }
+        },
+    };
+    let stopped = separate_wav(&mut reader, range, &mut backend, &mut job);
+    assert!(matches!(
+        stopped,
+        Err(OutputError::Analysis(AnalysisError::Cancelled))
+    ));
+    assert_eq!(Audio::read(&path).unwrap().frames, source.frames);
+}
+
+#[test]
+fn silent_ten_minute_region_produces_four_full_length_files_without_inference() {
+    use ndms_analysis::separate_wav;
+    use ndms_media::WavReader;
+    use std::io::Seek;
+    let frames = 600 * 44100;
+    let mut file = tempfile::tempfile().unwrap();
+    Audio::write_wav_header(&mut file, 44100, frames, 2).unwrap();
+    file.set_len(44 + frames as u64 * 8).unwrap();
+    file.rewind().unwrap();
+    let mut reader = WavReader::open(file).unwrap();
+    let mut backend = Demucs {
+        called: 0,
+        cancel: false,
+    };
+    let mut job = Job {
+        cancellation: &Cancellation::default(),
+        progress: &mut |_| {},
+    };
+    let files = separate_wav(&mut reader, 0..frames, &mut backend, &mut job).unwrap();
+    assert_eq!(backend.called, 0);
+    for file in files {
+        assert_eq!(file.source().frames, frames);
+        let mut last = [[1.0; 2]; 1];
+        assert_eq!(file.source().read_frames(frames - 1, &mut last).unwrap(), 1);
+        assert_eq!(last, [[0.; 2]]);
+    }
+}
+
+#[test]
+fn pitch_batches_match_resident_input_across_a_long_trim_and_cancel_between_batches() {
+    use ndms_analysis::transcribe_wav;
+    use ndms_media::WavReader;
+    let mut source = pitch_input(22050, 34);
+    source.frames[..22050].fill([0.0; 2]);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("analysis.wav");
+    source.write_wav(&path).unwrap();
+    let mut reader = WavReader::open(std::fs::File::open(path).unwrap()).unwrap();
+    let mut model = BasicPitch {
+        window: 0,
+        broken: false,
+    };
+    let token = Cancellation::default();
+    let mut job = Job {
+        cancellation: &token,
+        progress: &mut |_| {},
+    };
+    let region = 22050..source.frames.len();
+    let notes = transcribe_wav(&mut reader, region.clone(), &mut model, &mut job).unwrap();
+    assert!(model.window > 16);
+    model.window = 0;
+    let expected = transcribe(&pitch_input(22050, 33), &mut model, &mut job).unwrap();
+    assert_eq!(notes, expected);
+    model.window = 0;
+    let mut job = Job {
+        cancellation: &token,
+        progress: &mut |p| {
+            if p.stage == Stage::Inference && p.completed > 0 {
+                token.cancel();
+            }
+        },
+    };
+    assert!(matches!(
+        transcribe_wav(&mut reader, region, &mut model, &mut job),
+        Err(AnalysisError::Cancelled)
+    ));
+    assert_eq!(model.window, 8);
+}
+
+#[cfg(feature = "onnx")]
+#[test]
+#[ignore = "requires approved HTDemucs and ONNX Runtime files and runs all ten minutes"]
+fn pinned_demucs_separates_ten_minutes_of_synthetic_stereo() {
+    use ndms_analysis::{OnnxRuntime, runtime_pin, separate_wav};
+    use ndms_media::WavReader;
+    use std::io::Seek;
+
+    let folder = std::path::PathBuf::from(std::env::var_os("NDMS_TEST_ANALYSIS_ASSETS").unwrap());
+    let mut finished = 0;
+    let mut job = Job {
+        cancellation: &Cancellation::default(),
+        progress: &mut |p| {
+            if p.stage == Stage::Inference {
+                finished = p.completed;
+            }
+        },
+    };
+    let runtime =
+        OnnxRuntime::load_pinned(&folder.join(runtime_pin().unwrap().library.name), &mut job)
+            .unwrap();
+    let mut model = runtime
+        .open_pinned(
+            Model::HtDemucs,
+            &folder.join(Model::HtDemucs.pin().name),
+            1,
+            &mut job,
+        )
+        .unwrap();
+    let frames = 600 * 44100;
+    let mut file = tempfile::tempfile().unwrap();
+    Audio::write_wav_header(&mut file, 44100, frames, 2).unwrap();
+    let block = sine(44100, 44100, 220.);
+    for _ in 0..600 {
+        block.write_wav_pcm(&mut file, 2).unwrap();
+    }
+    file.rewind().unwrap();
+    let mut reader = WavReader::open(file).unwrap();
+    let files = separate_wav(&mut reader, 0..frames, &mut model, &mut job).unwrap();
+    assert_eq!(finished, 103);
+    for file in files {
+        assert_eq!(file.source().frames, frames);
+        assert_eq!(file.source().sample_rate, 44100);
+        for offset in [0, frames / 2, frames - 4096] {
+            let mut part = [[0.0; 2]; 4096];
+            assert_eq!(
+                file.source().read_frames(offset, &mut part).unwrap(),
+                part.len()
+            );
+            assert!(part.iter().flatten().any(|s| s.abs() > 1e-6));
+        }
+    }
+}

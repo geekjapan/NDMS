@@ -350,8 +350,12 @@ pub struct Waveform {
 }
 
 impl Waveform {
+    pub(super) fn bin_size(frames: usize) -> usize {
+        frames.div_ceil(8192).max(1)
+    }
+
     fn empty(sample_rate: u32, frames: usize) -> Self {
-        let bin_frames = frames.div_ceil(8192).max(1);
+        let bin_frames = Self::bin_size(frames);
         Self {
             sample_rate,
             frames,
@@ -376,15 +380,28 @@ impl Waveform {
             .map_err(ndms_media::MediaError::from)
             .and_then(WavReader::open)
             .map_err(|error| error.to_string())?;
-        let mut wave = Self::empty(reader.sample_rate(), reader.len());
+        let range = 0..reader.len();
+        Self::read_wav_range(&mut reader, range, cancelled)
+    }
+
+    pub(super) fn read_wav_range(
+        reader: &mut WavReader,
+        range: std::ops::Range<usize>,
+        cancelled: &AtomicBool,
+    ) -> Result<Self, String> {
+        let mut wave = Self::empty(reader.sample_rate(), range.len());
         let mut block = [[0.0; 2]; 8192];
         for start in (0..wave.frames).step_by(block.len()) {
             if cancelled.load(Ordering::Relaxed) {
                 return Err("Waveform load cancelled".into());
             }
+            let len = block.len().min(wave.frames - start);
             let count = reader
-                .read_frames(start, &mut block)
+                .read_frames(range.start + start, &mut block[..len])
                 .map_err(|error| error.to_string())?;
+            if count != len {
+                return Err("Incomplete waveform range".into());
+            }
             wave.add_frames(start, &block[..count]);
         }
         Ok(wave)

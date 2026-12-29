@@ -7,7 +7,7 @@ use ndms_analysis::{
     runtime_pin,
 };
 
-use super::{AnalysisPanel, Import, Manager, Package, Selection};
+use super::{AnalysisPanel, Change, Import, Manager, Package, Selection, download};
 
 struct ModelInfo {
     name: &'static str,
@@ -60,8 +60,23 @@ impl Package {
 }
 
 impl AnalysisPanel {
+    fn installation_available(&self) -> bool {
+        self.models.store.is_some() && ONNX_ENABLED && runtime_pin().is_some()
+    }
+
+    pub(crate) fn show_transcription_setup(&mut self) {
+        self.show_model_manager();
+        if self.installation_available()
+            && self.worker.is_none()
+            && self.dialog.is_none()
+            && !self.models.installed.status.contains_key(&Package::Pitch)
+        {
+            self.models.pending = Some(Change::Download(Package::Pitch));
+        }
+    }
+
     pub(in crate::analysis) fn show_models(&mut self, ui: &mut Ui, ctx: &Context) {
-        ui.label("Install from a local folder. NDMS verifies the files and copies only the selected model and its requirements.");
+        ui.label("Download a model or install it from a local folder. NDMS checks file sizes and SHA-256 before installation. Analysis runs on this computer.");
         if !ONNX_ENABLED || runtime_pin().is_none() {
             ui.label("This build or platform does not support the pinned ONNX Runtime.");
         } else if self.models.store.is_none() {
@@ -69,7 +84,7 @@ impl AnalysisPanel {
         } else if let Some(runtime) = runtime_pin() {
             if self.models.installed.status.is_empty() {
                 ui.label(format!(
-                    "Include {}, license.txt and third-party-notices.txt for the first model.",
+                    "For a local installation, include {}, license.txt and third-party-notices.txt with the first model.",
                     runtime.library.name
                 ));
             }
@@ -140,7 +155,7 @@ impl AnalysisPanel {
             if package == Package::Runtime {
                 return;
             }
-            if self.models.removing == Some(package) {
+            if self.models.pending == Some(Change::Remove(package)) {
                 ui.label("Remove the NDMS copies? The original files will stay in place.");
                 if self.models.installed.last_model() {
                     ui.label("This also removes the shared ONNX Runtime.");
@@ -150,31 +165,47 @@ impl AnalysisPanel {
                         self.remove_model(ctx, package);
                     }
                     if ui.button("Keep model").clicked() {
-                        self.models.removing = None;
+                        self.models.pending = None;
                     }
                 });
             } else if ui
                 .add_enabled(
-                    status == AssetStatus::Verified,
+                    status == AssetStatus::Verified && self.models.pending.is_none(),
                     egui::Button::new(format!("Remove {}…", info.name)),
                 )
                 .clicked()
             {
-                self.models.removing = Some(package);
+                self.models.pending = Some(Change::Remove(package));
             }
         } else if package != Package::Runtime {
-            let enabled = self.models.store.is_some()
-                && ONNX_ENABLED
-                && runtime_pin().is_some()
+            let enabled = self.installation_available()
                 && (!needs_pair || self.models.confirmed && pair.is_some())
-                && self.models.removing.is_none();
-            if ui
-                .add_enabled(
-                    enabled,
-                    egui::Button::new(format!("Install {}…", info.name)),
-                )
-                .clicked()
-            {
+                && self.models.pending.is_none();
+            if self.models.pending == Some(Change::Download(package)) {
+                self.confirm_download(ui, ctx, package, info.name);
+                return;
+            }
+            let mut local = false;
+            ui.horizontal_wrapped(|ui| {
+                if package != Package::Lilt
+                    && ui
+                        .add_enabled(
+                            enabled,
+                            egui::Button::new(format!("Download {}…", info.name)),
+                        )
+                        .clicked()
+                {
+                    self.models.pending = Some(Change::Download(package));
+                }
+                local = ui
+                    .add_enabled(
+                        enabled,
+                        egui::Button::new(format!("Install {}…", info.name)),
+                    )
+                    .on_hover_text("Choose a local folder")
+                    .clicked();
+            });
+            if local {
                 self.open_dialog(ctx, async move {
                     crate::chooser::AsyncFileDialog::new()
                         .set_title(format!("Choose a local folder for {}", info.name))
@@ -190,6 +221,42 @@ impl AnalysisPanel {
                 });
             }
         }
+    }
+
+    fn confirm_download(&mut self, ui: &mut Ui, ctx: &Context, package: Package, name: &str) {
+        let mut files = package.files(None).unwrap_or_default();
+        let first = self.models.installed.status.is_empty();
+        if first {
+            files.extend(Package::Runtime.files(None).unwrap_or_default());
+        }
+        let size = files.iter().map(|pin| pin.bytes).sum::<u64>();
+        let requirements = if first { " and ONNX Runtime" } else { "" };
+        ui.label(format!(
+            "Download {name}{requirements} ({:.2} MB)?",
+            size as f64 / 1e6
+        ));
+        if first {
+            let runtime = Package::Runtime.info();
+            ui.small(format!("{} · {}", runtime.name, runtime.credit));
+        }
+        for pin in files {
+            if let Some(url) = download::location(pin) {
+                ui.small(format!(
+                    "{} · {}",
+                    pin.name,
+                    url.split('/').nth(2).unwrap_or_default()
+                ))
+                .on_hover_text(url);
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Download and install").clicked() {
+                self.download_model(ctx, package, download::open);
+            }
+            if ui.button("Cancel download").clicked() {
+                self.models.pending = None;
+            }
+        });
     }
 }
 

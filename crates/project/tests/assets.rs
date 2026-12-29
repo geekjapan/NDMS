@@ -477,3 +477,42 @@ fn shared_rebase_preserves_distinct_bundle_and_private_sidecar_variants() {
         Err(ProjectError::InvalidManifest(_))
     ));
 }
+
+#[test]
+fn streamed_wav_blocks_match_resident_samples_and_reject_truncation_or_replacement() {
+    use ndms_media::Audio;
+    use ndms_project::{PreparedAudioInfo, StreamedAudio};
+
+    let block = Audio {
+        sample_rate: 48000,
+        frames: vec![[0.125, -0.25]; 4097],
+    };
+    for channels in [1, 2] {
+        let write = |file: &mut fs::File, frames| -> Result<(), ProjectError> {
+            Audio::write_wav_header(&mut *file, 48000, frames, channels).unwrap();
+            for _ in 0..2 {
+                block.write_wav_pcm(&mut *file, channels).unwrap();
+            }
+            Ok(())
+        };
+        assert!(StreamedAudio::stage_wav_with(|file| write(file, 8195)).is_err());
+        let asset = StreamedAudio::stage_wav_with(|file| write(file, 8194)).unwrap();
+        let expected = Audio {
+            sample_rate: 48000,
+            frames: block.frames.repeat(2),
+        };
+        let info = PreparedAudioInfo::from_pcm(&expected, channels).unwrap();
+        assert_eq!(
+            asset.sample_reference().unwrap(),
+            ndms_project::sample_reference(&info.digest)
+        );
+        let mut bytes = vec![];
+        expected.write_wav_to(&mut bytes, channels).unwrap();
+        assert_eq!(fs::read(asset.path()).unwrap(), bytes);
+        asset.check_backing().unwrap();
+        fs::write(asset.path(), b"changed").unwrap();
+        assert!(asset.check_backing().is_err());
+    }
+    assert!(Audio::write_wav_header(Vec::new(), 48000, usize::MAX, 2).is_err());
+    assert!(Audio::write_wav_header(Vec::new(), 48000, 1, 3).is_err());
+}

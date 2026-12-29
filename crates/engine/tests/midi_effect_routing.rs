@@ -223,3 +223,70 @@ fn midi_rack_step_cc_changes_only_the_addressed_audio_rack_chain() {
     assert_ne!(inverted[3200..3500], unkeyed[3200..3500]);
     assert_eq!(keyed[3200..3500], inverted[3200..3500]);
 }
+
+#[test]
+fn automated_step_cc_changes_on_the_step_sample_for_track_and_rack_arps() {
+    let arp = Child {
+        kind: 0,
+        params: vec![7., 1., 8., 1.],
+        ..Child::default()
+    };
+    let mut rack = RackState::empty(RackKind::Midi);
+    rack.thru = false;
+    rack.chains.push(Chain {
+        midi: vec![arp.clone()],
+        ..Chain::default()
+    });
+    let (doc, state) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    for nested in [false, true] {
+        let mut manifest = json!({"formatVersion":39, "transport":{"bpm":120}, "tracks":[{
+            "type":1, "instrument":{"kind":0},
+            "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[
+                {"pitch":61,"start":0,"length":0.5,"velocity":1}
+            ]}],
+            "midiEffects":[{"kind":0,"params":arp.params,"ccDestDevice":0,"ccDestParam":7,"ccDepth":1.}],
+            "devices":[{"builtinKind":4}],
+            "automation":[{"target":4,"deviceIndex":0,"paramIndex":110,"points":[
+                {"beat":0.,"value":0.},{"beat":0.08,"value":127.}
+            ]}]
+        }]});
+        let track = &mut manifest["tracks"][0];
+        if nested {
+            track["midiEffects"] = json!([{"kind":6,"state":state}]);
+            track["nestedCcRoutes"] = json!([{"host":-1000,"chain":0,"index":0,
+                "destDevice":0,"param":7,"depth":1.}]);
+            let lane = &mut track["automation"][0];
+            lane["deviceIndex"] = json!(-1000);
+            lane["slot"] = json!(-1000);
+            lane["chain"] = json!(0);
+        }
+        let render = |manifest: &serde_json::Value, block| {
+            Renderer::prepare(&doc.with_manifest(manifest.clone()).unwrap(), 48_000)
+                .unwrap()
+                .render(7200, block)
+                .unwrap()
+                .frames
+        };
+        let mut plain = manifest.clone();
+        plain["tracks"][0]["automation"] = json!([]);
+        let mut expected = render(&plain, 128);
+        assert!(
+            expected[2944..3000]
+                .iter()
+                .any(|frame| frame[0].abs() > 0.01)
+        );
+        for frame in &mut expected[3000..6000] {
+            frame[0] = -frame[0];
+        }
+        for block in [128, 31, 379] {
+            let actual = render(&manifest, block);
+            assert_eq!(
+                actual.iter().zip(&expected).position(|(a, b)| a != b),
+                None,
+                "rack={nested} block={block}"
+            );
+        }
+    }
+}

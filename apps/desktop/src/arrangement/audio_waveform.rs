@@ -2,12 +2,16 @@
 // Audio edge behavior follows Nota ClipArrangementOps.cpp at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use std::sync::Arc;
+
 use super::*;
 use crate::song::Waveform;
 use ndms_session::{ClipAdsr, ClipEnvelopeLane, ClipEnvelopePoint, ClipLoop, ClipWarp};
 
 pub(super) struct AudioWaveform<'a> {
-    wave: &'a Waveform,
+    pub(super) id: ClipId,
+    reference: &'a str,
+    wave: &'a Arc<Waveform>,
     start: f64,
     length: f64,
     reverse: bool,
@@ -26,17 +30,24 @@ enum Source {
 
 impl<'a> AudioWaveform<'a> {
     pub(super) fn read(
-        wave: &'a Waveform,
+        item: ClipTarget<'a>,
+        wave: &'a Arc<Waveform>,
         authored: &Value,
         start: f64,
         length: f64,
-        gain: f64,
-        reverse: bool,
-        source_start: usize,
     ) -> Self {
+        let ClipContent::Audio {
+            reference,
+            gain,
+            reverse,
+            source_start,
+        } = &item.clip.content
+        else {
+            unreachable!("waveforms require audio clips");
+        };
         let offset = authored["sourceOffsetFrames"]
             .as_f64()
-            .unwrap_or(source_start as f64);
+            .unwrap_or(*source_start as f64);
         let end = authored["lengthFrames"]
             .as_u64()
             .filter(|n| *n > 0)
@@ -57,11 +68,13 @@ impl<'a> AudioWaveform<'a> {
         };
         let timing = &authored["loopTiming"];
         Self {
+            id: item.id,
+            reference,
             wave,
             start,
             length,
-            reverse,
-            gain: gain as f32,
+            reverse: *reverse,
+            gain: *gain as f32,
             source,
             region: midi_loop(authored),
             loop_timing: timing["duration"]
@@ -193,10 +206,12 @@ impl<'a> AudioWaveform<'a> {
         painter: &Painter,
         area: Rect,
         ink: Color32,
-        scale: Scale<'_>,
-        tempo: &TempoMap,
+        scene: ClipScene<'_>,
+        detail: &mut audio_tools::Detail,
         retained: Option<&audio_tools::RetainedTime>,
     ) {
+        let scale = scene.scale;
+        let tempo = &scene.song.tempo;
         let duration = retained.map_or(self.length, |time| {
             time.local(tempo, self.start + self.length)
         });
@@ -232,22 +247,37 @@ impl<'a> AudioWaveform<'a> {
                 }
             }
         };
+        let source_at = |x| {
+            let at = position(self.phase(local(x)));
+            match &self.source {
+                Source::Warped {
+                    mapping,
+                    window: [low, high],
+                } => warp::source_at(&mapping.markers, at.clamp(*low, *high)),
+                Source::Linear { offset, end, .. } => at.clamp(*offset, *end),
+            }
+        };
+        // A repeated window can wrap between its edges. The two endpoints
+        // alone then exclude material that is still visible in the middle.
+        let (wave, base) = if self.region.is_some() {
+            (self.wave.as_ref(), 0.)
+        } else {
+            detail.visible_source(
+                scene.session,
+                self.reference,
+                self.wave,
+                painter,
+                area,
+                source_at,
+            )
+        };
         audio_view::waveform_with_envelope(
             painter,
             area,
-            self.wave,
+            wave,
             (waveform_style(), ink),
             self.adsr != ClipAdsr::default() || !self.volume.is_empty(),
-            |x| {
-                let at = position(self.phase(local(x)));
-                match &self.source {
-                    Source::Warped {
-                        mapping,
-                        window: [low, high],
-                    } => warp::source_at(&mapping.markers, at.clamp(*low, *high)),
-                    Source::Linear { offset, end, .. } => at.clamp(*offset, *end),
-                }
-            },
+            |x| source_at(x) - base,
             |x| {
                 let beat = local(x);
                 let phase = self.phase(beat);
@@ -273,7 +303,7 @@ impl<'a> AudioWaveform<'a> {
 }
 
 // Nota LoopResize.ShouldClear removes a zero-phase repeat when the right edge enters the first pass.
-fn clear_loop_after_trim(region: ClipLoop, previous: f64, length: f64) -> bool {
+pub(super) fn clear_loop_after_trim(region: ClipLoop, previous: f64, length: f64) -> bool {
     let period = region.end - region.begin;
     let phase = region.offset.rem_euclid(period);
     length < previous - 1e-9

@@ -180,6 +180,6 @@ impl<'a> Material<'a> {
                 )
             })
             .collect();
-        painter.add(egui::Shape::line(points, Stroke::new(1., SUBTLE)));
+        painter.add(egui::Shape::line(points, Stroke::new(1., color(SUBTLE))));
     }
 }

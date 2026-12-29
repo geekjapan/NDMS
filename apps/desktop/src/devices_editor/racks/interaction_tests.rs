@@ -9,6 +9,7 @@ use ndms_engine::Renderer;
 use ndms_session::TrackKind;
 
 mod macros;
+mod rows;
 
 fn click(
     ctx: &egui::Context,
@@ -1407,6 +1408,7 @@ fn f1647_rack_plugin_submenu_places_a_bypassed_effect_without_a_host() {
         (PluginId::Vst3([24; 16]), "Fixture Instrument", true),
     ]
     .map(|(id, name, instrument)| PluginDescriptor {
+        sidechain: None,
         id,
         name: name.into(),
         instrument,
@@ -2064,5 +2066,128 @@ fn f0463_rack_headers_move_arp_and_audio_with_their_control_lanes() {
             .device_id(reopened.track_id(0).unwrap(), DeviceKind::Instrument, 0)
             .unwrap();
         assert_eq!(reopened.rack_state(rack).unwrap(), moved);
+    }
+}
+
+#[test]
+fn f1621_browser_wav_drop_replaces_a_synth_pad_and_rejects_stale_or_invalid_input() {
+    use crate::{
+        Desktop, Workspace, browser::BrowserAudio, devices_editor::tests::frame_with_events,
+    };
+    let ctx = test_context();
+    let mut app = Desktop::empty(None, vec![]);
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":4}}]
+        }))
+        .unwrap();
+    app.workspace = Some(Workspace::new(doc, &ctx, false));
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let change = |edit| Command::EditRack { rack, edit };
+    apply(
+        session,
+        &[
+            change(RackEdit::AddChain {
+                instrument_kind: Some(6),
+            }),
+            change(RackEdit::SetChainTrigger { chain: 0, note: 36 }),
+            change(RackEdit::SetChainPad {
+                chain: 0,
+                choke: Some(3),
+                tune: None,
+                decay: None,
+            }),
+            change(RackEdit::AddChild {
+                chain: 0,
+                kind: DeviceKind::Audio,
+                builtin_kind: 4,
+            }),
+        ],
+    );
+    let before = session.rack_state(rack).unwrap();
+    app.device_editor.selected = Some(rack);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("private-pulse.wav");
+    let invalid = dir.path().join("invalid.wav");
+    std::fs::write(&invalid, b"invalid audio").unwrap();
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.25, -0.5]; 256],
+    }
+    .write_wav(&path)
+    .unwrap();
+    for (source, stale, success) in [
+        (&invalid, false, false),
+        (&path, true, false),
+        (&path, false, true),
+    ] {
+        let session = &app.workspace.as_ref().unwrap().session;
+        let stamp = session.stamp();
+        let editor = &mut app.device_editor;
+        load(editor, session, track);
+        let (shapes, _) = frame(&ctx, editor, session, track, None);
+        let to = text_position(&shapes, "Pad 36");
+        let from = egui::pos2(20., 100.);
+        frame_with_events(
+            &ctx,
+            editor,
+            session,
+            track,
+            vec![egui::Event::PointerMoved(from), pointer_button(from, true)],
+        );
+        egui::DragAndDrop::set_payload(&ctx, BrowserAudio(source.to_owned()));
+        frame_with_events(
+            &ctx,
+            editor,
+            session,
+            track,
+            vec![egui::Event::PointerMoved(to), pointer_button(to, false)],
+        );
+        if stale {
+            let session = &mut app.workspace.as_mut().unwrap().session;
+            session
+                .apply(
+                    stamp,
+                    &[change(RackEdit::SetChainTrigger { chain: 0, note: 40 })],
+                )
+                .unwrap();
+        }
+        app.notice = None;
+        app.tick_card_job(&ctx);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while app.card_job.is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            app.tick_card_job(&ctx);
+            std::thread::yield_now();
+        }
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        if !success {
+            assert!(app.notice.as_ref().is_some_and(|notice| notice.error));
+            if stale {
+                assert_eq!(session.rack_state(rack).unwrap().chains[0].trigger, 40);
+                session.undo(session.stamp()).unwrap();
+            } else {
+                assert_eq!(session.stamp(), stamp);
+            }
+            assert_eq!(session.rack_state(rack).unwrap(), before);
+            continue;
+        }
+        assert_eq!(session.stamp().revision, stamp.revision + 1);
+        let after = session.rack_state(rack).unwrap();
+        assert_eq!(after.chains.len(), 1);
+        let pad = &after.chains[0];
+        assert_eq!(pad.name, "Sample 1");
+        assert_eq!(pad.effects, before.chains[0].effects);
+        assert_eq!(pad.choke_group, 3);
+        let sample = pad.sampler.as_ref().unwrap();
+        assert_eq!((sample.root, sample.frames, sample.channels), (36, 256, 2));
+        assert_eq!(&sample.samples[..2], &[0.25, -0.5]);
+        assert_saved_rack(session, track, DeviceKind::Instrument, rack);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.rack_state(rack).unwrap(), before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.rack_state(rack).unwrap(), after);
     }
 }

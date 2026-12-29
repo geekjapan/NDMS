@@ -53,6 +53,48 @@ fn install(ui: &mut Panel, folder: &Path, model: Package) {
 }
 
 #[test]
+fn a_download_requires_confirmation_and_shares_the_runtime_after_install() {
+    if runtime_pin().is_none() {
+        return;
+    }
+    let state = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let mut ui = open(state.path(), source.path());
+    let frame = ui.frame(None);
+    ui.click(&frame, "Download Basic Pitch…");
+    let frame = ui.frame(None);
+    node(&frame, "Download and install");
+    assert!(ui.panel.worker.is_none());
+    assert!(!ui.panel.models.store.as_ref().unwrap().exists());
+    ui.click(&frame, "Cancel download");
+    let ctx = eframe::egui::Context::default();
+    ui.panel
+        .download_model(&ctx, Package::Pitch, |_| panic!("cancelled"));
+    assert!(ui.panel.worker.is_none());
+    let frame = ui.frame(None);
+    ui.click(&frame, "Download Basic Pitch…");
+    ui.panel.download_model(&ctx, Package::Pitch, |_| {
+        Ok(Box::new(std::io::Cursor::new(b"abc")))
+    });
+    assert!(ui.panel.worker.is_some());
+    ui.wait();
+    assert_eq!(ui.panel.error, None);
+    assert!(ui.panel.assets.as_ref().unwrap().ready(Model::BasicPitch));
+    assert_eq!(ui.panel.models.pending, None);
+    let frame = ui.frame(None);
+    node(&frame, "Remove Basic Pitch…");
+    ui.click(&frame, "Download multilingual-e5-small…");
+    ui.panel.download_model(&ctx, Package::Manual, |url| {
+        assert!(url.starts_with("https://huggingface.co/"));
+        Ok(Box::new(std::io::Cursor::new(b"abc")))
+    });
+    ui.wait();
+    assert_eq!(ui.panel.error, None);
+    assert!(ui.panel.installed_search_folder().is_some());
+    assert!(ui.panel.assets.as_ref().unwrap().ready(Model::BasicPitch));
+}
+
+#[test]
 fn local_install_restore_and_confirmation_use_only_the_managed_copy() {
     let Some(runtime) = runtime_pin() else { return };
     let state = tempfile::tempdir().unwrap();

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use ndms_project::ProjectDocument;
-use ndms_session::{SessionAudioDuration, SessionNote, TrackKind};
+use ndms_session::{ClipLoop, SessionAudioDuration, SessionNote, TrackKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -12,22 +12,30 @@ use crate::controller::{self, ControllerPoint};
 use crate::sections::Sections;
 use crate::wire::Edit;
 
+mod consolidation;
 mod launcher;
 
 const MAX_CLIPS: usize = 2048;
 const MAX_COPY_METADATA_BYTES: usize = 128 * 1024;
 const MAX_NOTES: usize = 8192;
-const MAX_NOTES_PER_CLIP: usize = 512;
+pub(crate) const MAX_NOTES_PER_CLIP: usize = 4096;
 const MAX_CONTROLLER_POINTS: usize = 8192;
-const MAX_CONTROLLER_POINTS_PER_CLIP: usize = 512;
+pub(crate) const MAX_CONTROLLER_POINTS_PER_CLIP: usize = 4096;
 const MAX_CONTROLLER_CURVES_PER_CLIP: usize = 130 * 16;
 const MAX_SLOTS: usize = 512;
 const MAX_SCENES: usize = 65_536;
-const MAX_SLOT_NOTES: usize = 4096;
-const MAX_SLOT_CONTROLLER_POINTS: usize = 4096;
+const MAX_SLOT_NOTES: usize = MAX_NOTES_PER_CLIP;
+const MAX_SLOT_CONTROLLER_POINTS: usize = MAX_CONTROLLER_POINTS_PER_CLIP;
 const MAX_BEAT: f64 = 100_000_000.;
 
-type Controllers = BTreeMap<u16, Vec<ControllerPoint>>;
+type Controllers = BTreeMap<u16, ControllerLane>;
+
+#[derive(Clone, Deserialize, Serialize)]
+struct ControllerLane {
+    points: Vec<ControllerPoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    curves: Vec<f64>,
+}
 
 #[derive(Default, Deserialize, Serialize)]
 pub(crate) struct Arrangement {
@@ -40,6 +48,8 @@ pub(crate) struct Arrangement {
     pub sections: Sections,
     #[serde(skip)]
     clips_need_refresh: bool,
+    #[serde(skip)]
+    written_notes: usize,
     #[serde(skip)]
     converted_twin_clips: bool,
     #[serde(skip)]
@@ -68,9 +78,10 @@ struct Clip {
     slot_fields: Option<Value>,
     name: String,
     is_midi: bool,
-    looped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    loop_region: Option<ClipLoop>,
     active: bool,
-    has_curves_or_events: bool,
+    timing: Option<consolidation::Timing>,
     has_note_playback_data: bool,
     source: Option<u64>,
     notes: Option<Vec<SessionNote>>,
@@ -106,6 +117,7 @@ impl Arrangement {
         let mut copy_budget = MAX_COPY_METADATA_BYTES;
         let mut note_budget = MAX_NOTES;
         let mut controller_budget = MAX_CONTROLLER_POINTS;
+        let mut timing_budget = MAX_NOTES;
         let mut slot_budget = MAX_SLOTS;
         let mut slot_note_budget = MAX_SLOT_NOTES;
         let mut slot_controller_budget = MAX_SLOT_CONTROLLER_POINTS;
@@ -135,8 +147,13 @@ impl Arrangement {
                     .chain(audio.iter().map(|clip| (false, clip)))
                     .take(clip_budget)
                     .map(|(is_midi, clip)| {
-                        let mut captured =
-                            Clip::capture(clip, is_midi, &mut note_budget, &mut controller_budget);
+                        let mut captured = Clip::capture(
+                            clip,
+                            is_midi,
+                            &mut note_budget,
+                            &mut controller_budget,
+                            &mut timing_budget,
+                        );
                         if copy_budget > 0
                             && let Some(fields) = launcher::capture_arrangement_slot(clip, is_midi)
                         {
@@ -161,6 +178,7 @@ impl Arrangement {
                     &mut slot_budget,
                     &mut slot_note_budget,
                     &mut slot_controller_budget,
+                    &mut timing_budget,
                 );
                 (
                     id,
@@ -191,6 +209,7 @@ impl Arrangement {
             active_slots: None,
             sections: Sections::capture(&manifest["sections"]),
             clips_need_refresh: false,
+            written_notes: 0,
             converted_twin_clips: false,
             slots_need_refresh: false,
         }
@@ -318,10 +337,10 @@ impl Arrangement {
             .ok_or("clip controllers are unavailable within the script snapshot limit")?;
         Ok(curves
             .iter()
-            .map(|(&ctl, points)| ControllerInfo {
+            .map(|(&ctl, lane)| ControllerInfo {
                 ctl,
                 name: controller::name(ctl),
-                points,
+                points: &lane.points,
             })
             .collect())
     }
@@ -539,7 +558,7 @@ impl Arrangement {
                 clip_index,
                 notes,
             } => {
-                self.edit_arrangement_notes(*track_id, *clip_index, |clip| clip.append(notes))?;
+                self.edit_arrangement_notes(*track_id, *clip_index, notes, true)?;
                 Ok(EditResult::Void)
             }
             Edit::SetClipNotes {
@@ -547,14 +566,14 @@ impl Arrangement {
                 clip_index,
                 notes,
             } => {
-                self.edit_arrangement_notes(*track_id, *clip_index, |clip| clip.replace(notes))?;
+                self.edit_arrangement_notes(*track_id, *clip_index, notes, false)?;
                 Ok(EditResult::Value(Value::Null))
             }
             Edit::ClearNotes {
                 track_id,
                 clip_index,
             } => {
-                self.edit_arrangement_notes(*track_id, *clip_index, |clip| clip.replace(&[]))?;
+                self.edit_arrangement_notes(*track_id, *clip_index, &[], false)?;
                 Ok(EditResult::Value(Value::Null))
             }
             Edit::SetSessionNotes {
@@ -571,7 +590,7 @@ impl Arrangement {
                     .slots_mut()?
                     .get_mut(scene)
                     .ok_or("session slot is empty")?;
-                if slot.notes.is_none() {
+                if slot.notes.is_none() || notes.len() > MAX_NOTES_PER_CLIP {
                     return Err("slot notes exceed the script snapshot limit");
                 }
                 // The Session validator preserves metadata on retained rows.
@@ -584,6 +603,9 @@ impl Arrangement {
                 ctl,
                 points,
             } => {
+                if points.len() > MAX_CONTROLLER_POINTS_PER_CLIP {
+                    return Err("too many MIDI controller points");
+                }
                 let (ctl, points) = controller::replacement(ctl, points)?;
                 let clip = self.clip_mut(*track_id, *clip_index)?;
                 if !clip.is_midi {
@@ -596,7 +618,7 @@ impl Arrangement {
                 let kept: usize = curves
                     .iter()
                     .filter(|&(&key, _)| key != ctl)
-                    .map(|(_, points)| points.len())
+                    .map(|(_, lane)| lane.points.len())
                     .sum();
                 if kept + points.len() > MAX_CONTROLLER_POINTS_PER_CLIP {
                     return Err("clip controllers exceed the script snapshot limit");
@@ -604,7 +626,13 @@ impl Arrangement {
                 if points.is_empty() {
                     curves.remove(&ctl);
                 } else {
-                    curves.insert(ctl, points);
+                    curves.insert(
+                        ctl,
+                        ControllerLane {
+                            points,
+                            curves: Vec::new(),
+                        },
+                    );
                 }
                 Ok(EditResult::Void)
             }
@@ -629,15 +657,23 @@ impl Arrangement {
                 let start = new_start_beat.max(0.);
                 let offset = start - clip.start_beat;
                 // Session trim detaches unlooped source data; looped clips shift the loop offset.
-                if offset != 0. && !clip.looped {
+                if let Some(region) = &mut clip.loop_region {
+                    region.offset += offset;
+                    if region.duration.is_some() {
+                        region.duration = Some(new_length_beats.max(0.25));
+                    }
+                } else if offset != 0. {
                     clip.source = None;
+                    if let Some(timing) = &mut clip.timing {
+                        timing.trim(offset);
+                    }
                     if let Some(notes) = &mut clip.notes {
                         for note in notes {
                             note.start -= offset;
                         }
                     }
                     if let Some(curves) = &mut clip.controllers {
-                        for point in curves.values_mut().flatten() {
+                        for point in curves.values_mut().flat_map(|lane| &mut lane.points) {
                             point.beat -= offset;
                             if !point.beat.is_finite() {
                                 return Err("trim would overflow a controller beat");
@@ -680,7 +716,7 @@ impl Arrangement {
             return Err("destination session slot is occupied; clear it before importing audio");
         }
         let metadata = json!({"lengthBeats": length});
-        let mut clip = Clip::capture(&metadata, false, &mut 0, &mut 0);
+        let mut clip = Clip::capture(&metadata, false, &mut 0, &mut 0, &mut 0);
         clip.length_beats = Some(length);
         clip.active = true;
         track.insert_launcher_slot(scene, metadata)?;
@@ -736,7 +772,7 @@ impl Arrangement {
         clip.start_beat = 0.;
         clip.length_beats = Some(length);
         clip.active = true;
-        clip.looped = false;
+        clip.loop_region = None;
         clip.source = None;
         track.insert_launcher_slot(scene, metadata)?;
         track.slots_mut()?.insert(scene, clip);
@@ -828,6 +864,9 @@ impl Arrangement {
         start: f64,
         end: f64,
     ) -> Result<EditResult, &'static str> {
+        if track_ids.len() > crate::wire::MAX_EDITS {
+            return Err("too many tracks to consolidate");
+        }
         if end <= start + 1e-9 || track_ids.is_empty() {
             return Ok(EditResult::Unchanged(json!([])));
         }
@@ -849,46 +888,32 @@ impl Arrangement {
             if track.clips.len() != track.clip_count {
                 return Err("clip overview exceeds its size limit");
             }
-            let mut covered = Vec::new();
-            for (index, clip) in track.clips.iter().take(track.midi_count).enumerate() {
-                let length = clip.length_beats.unwrap_or(0.);
-                let clip_end = clip.start_beat + length;
-                if clip.start_beat < 0. || length <= 0. || !clip_end.is_finite() {
-                    return Err("MIDI consolidation requires finite positive clip spans");
-                }
-                if clip_end > start + 1e-6 && clip.start_beat < end - 1e-6 {
-                    covered.push((index, clip, clip_end));
-                }
-            }
-            if covered.is_empty() {
+            let Some(plan) = consolidation::plan(&track.clips[..track.midi_count], start, end)?
+            else {
                 continue;
-            }
-            covered.sort_by(|(_, a, _), (_, b, _)| a.start_beat.total_cmp(&b.start_beat));
-            let mut merged = Clip::midi(start, end - start);
-            merged.slot_fields.clone_from(&covered[0].1.slot_fields);
-            let mut replacements = Vec::with_capacity(covered.len());
-            resulting_count += 1;
-            for (index, clip, clip_end) in covered {
-                let pieces = merged.merge(clip, clip_end, end)?;
-                resulting_count = resulting_count - 1 + pieces.len();
-                replacements.push((index, pieces));
-            }
-            replacements.sort_unstable_by_key(|(index, _)| *index);
-            plans.push((track_id, replacements, merged));
+            };
+            resulting_count = resulting_count - plan.replacements.len()
+                + 1
+                + plan
+                    .replacements
+                    .iter()
+                    .map(|(_, pieces)| pieces.len())
+                    .sum::<usize>();
+            plans.push((track_id, plan));
         }
 
         if resulting_count > clip_count.max(MAX_CLIPS) {
             return Err("consolidated clips exceed the script snapshot limit");
         }
         let mut placed = Vec::with_capacity(plans.len());
-        for (track_id, replacements, merged) in plans {
+        for (track_id, plan) in plans {
             let track = self.tracks.get_mut(&track_id).expect("planned clip track");
-            for (index, pieces) in replacements.into_iter().rev() {
+            for (index, pieces) in plan.replacements.into_iter().rev() {
                 track.midi_count = track.midi_count - 1 + pieces.len();
                 track.clip_count = track.clip_count - 1 + pieces.len();
                 track.clips.splice(index..=index, pieces);
             }
-            let clip_index = track.insert_midi(merged)?;
+            let clip_index = track.insert_midi(plan.merged)?;
             placed.push((
                 track.order,
                 json!({"trackId": track_id, "clipIndex": clip_index}),
@@ -907,25 +932,60 @@ impl Arrangement {
         &mut self,
         track_id: u32,
         clip_index: usize,
-        apply: impl Fn(&mut Clip),
+        notes: &[SessionNote],
+        append: bool,
     ) -> Result<(), &'static str> {
+        let remaining = MAX_NOTES - self.written_notes;
         let clip = self.clip_mut(track_id, clip_index)?;
         if !clip.is_midi {
             return Err("notes require a MIDI clip");
         }
-        apply(clip);
+        // A single edit also writes every linked clip. Count those copies
+        // before cloning any rows, both here and on the owner's replay.
+        let mut targets = Vec::new();
         if let Some(source) = clip.source {
-            for (&id, track) in &mut self.tracks {
-                for (index, peer) in track.clips.iter_mut().enumerate() {
-                    if (id, index) != (track_id, clip_index)
-                        && peer.is_midi
-                        && peer.source == Some(source)
-                    {
-                        apply(peer);
-                    }
+            for track in self.tracks.values_mut() {
+                if track.midi_count > track.clips.len() && !notes.is_empty() {
+                    return Err("linked clips exceed the script snapshot limit");
                 }
+                targets.extend(
+                    track
+                        .clips
+                        .iter_mut()
+                        .filter(|peer| peer.is_midi && peer.source == Some(source)),
+                );
+            }
+        } else {
+            targets.push(self.clip_mut(track_id, clip_index)?);
+        }
+        let written = notes.len() * targets.len();
+        if written > remaining {
+            return Err("total linked note limit reached");
+        }
+        if notes.len() > MAX_NOTES_PER_CLIP
+            || (append
+                && targets.iter().any(|target| {
+                    target
+                        .notes
+                        .as_ref()
+                        .is_none_or(|current| current.len() + notes.len() > MAX_NOTES_PER_CLIP)
+                }))
+        {
+            return Err("clip notes exceed the script snapshot limit");
+        }
+        for target in targets {
+            if append {
+                target
+                    .notes
+                    .as_mut()
+                    .expect("checked above")
+                    .extend_from_slice(notes);
+            } else {
+                target.notes = Some(notes.to_vec());
+                target.has_note_playback_data = false;
             }
         }
+        self.written_notes += written;
         Ok(())
     }
 
@@ -994,9 +1054,9 @@ impl Clip {
             slot_fields: Some(json!({})),
             name: String::new(),
             is_midi: true,
-            looped: false,
+            loop_region: None,
             active: true,
-            has_curves_or_events: false,
+            timing: Some(consolidation::Timing::default()),
             has_note_playback_data: false,
             source: None,
             notes: Some(Vec::new()),
@@ -1009,6 +1069,7 @@ impl Clip {
         is_midi: bool,
         note_budget: &mut usize,
         controller_budget: &mut usize,
+        timing_budget: &mut usize,
     ) -> Self {
         let notes = is_midi
             .then(|| capture_notes(&clip["notes"], note_budget))
@@ -1036,129 +1097,20 @@ impl Clip {
                 .take(256)
                 .collect(),
             is_midi,
-            looped: !clip["loop"].is_null(),
-            active: clip["active"].as_bool() == Some(true),
-            has_curves_or_events: [
-                "controllers",
-                "velocityEnvelope",
-                "volumeEnvelope",
-                "events",
-            ]
-            .iter()
-            .any(|field| {
-                !clip[*field].is_null() && !clip[*field].as_array().is_some_and(Vec::is_empty)
+            loop_region: clip["loop"].as_object().map(|_| ClipLoop {
+                begin: clip["loop"]["begin"].as_f64().unwrap_or(0.),
+                end: clip["loop"]["end"].as_f64().unwrap_or(0.),
+                offset: clip["loop"]["offset"].as_f64().unwrap_or(0.),
+                duration: clip["loop"]["duration"].as_f64(),
             }),
+            active: clip["active"].as_bool() == Some(true),
+            timing: consolidation::Timing::capture(clip, timing_budget),
             source: clip["clipSourceId"].as_u64().filter(|id| *id != 0),
             has_note_playback_data,
             notes,
             controllers: is_midi
                 .then(|| capture_controllers(&clip["controllers"], controller_budget))
                 .flatten(),
-        }
-    }
-
-    fn merge(&mut self, clip: &Self, clip_end: f64, end: f64) -> Result<Vec<Clip>, &'static str> {
-        if clip.looped
-            || clip.has_curves_or_events
-            || clip
-                .controllers
-                .as_ref()
-                .is_none_or(|curves| !curves.is_empty())
-        {
-            return Err("script consolidation requires unlooped clips without curves or events");
-        }
-        let added = clip
-            .notes
-            .as_ref()
-            .ok_or("clip notes exceed the script snapshot limit")?;
-        if !clip.active && !added.is_empty() {
-            return Err("MIDI consolidation would lose inactive notes");
-        }
-        let start = self.start_beat;
-        let keeps_left = clip.start_beat < start;
-        let keeps_right = clip_end > end;
-        if (keeps_left || keeps_right) && clip.has_note_playback_data {
-            return Err(
-                "script partial consolidation requires notes without expression or probability",
-            );
-        }
-        if self.name.is_empty() && !clip.name.is_empty() {
-            self.name.clone_from(&clip.name);
-            if clip.slot_fields.is_none() {
-                self.slot_fields = None;
-            }
-        }
-        self.has_note_playback_data |= clip.has_note_playback_data;
-
-        let mut left = Vec::new();
-        let mut right = Vec::new();
-        let notes = self
-            .notes
-            .as_mut()
-            .expect("new merged clip has a note list");
-        let range_end = end.min(clip_end) - clip.start_beat;
-        for row in added {
-            if !(0. ..=MAX_BEAT).contains(&row.length) {
-                return Err("unsupported MIDI note timing");
-            }
-            let onset = clip.start_beat + row.start;
-            if keeps_left && onset < start {
-                left.push(*row);
-            } else if keeps_right && onset >= end {
-                right.push(SessionNote {
-                    start: (row.start - (end - clip.start_beat)).max(0.),
-                    ..*row
-                });
-            } else {
-                let note_start = row.start.max(0.);
-                let note_end = (row.start + row.length).min(range_end);
-                let beat = clip.start_beat + note_start;
-                if note_end <= note_start || !(start..end).contains(&beat) {
-                    return Err("MIDI consolidation would lose hidden notes");
-                }
-                if notes.len() == MAX_NOTES_PER_CLIP {
-                    return Err("consolidated notes exceed the script snapshot limit");
-                }
-                notes.push(SessionNote {
-                    start: beat - start,
-                    length: note_end - note_start,
-                    ..*row
-                });
-            }
-        }
-
-        let mut pieces = Vec::new();
-        if keeps_left {
-            pieces.push(clip.remainder(clip.start_beat, start, left));
-        }
-        if keeps_right {
-            pieces.push(clip.remainder(end, clip_end, right));
-        }
-        Ok(pieces)
-    }
-
-    fn remainder(&self, start: f64, end: f64, notes: Vec<SessionNote>) -> Self {
-        Self {
-            name: self.name.clone(),
-            slot_fields: self.slot_fields.clone(),
-            active: self.active,
-            notes: Some(notes),
-            ..Self::midi(start, end - start)
-        }
-    }
-
-    fn replace(&mut self, notes: &[SessionNote]) {
-        self.notes = (notes.len() <= MAX_NOTES_PER_CLIP).then(|| notes.to_vec());
-        self.has_note_playback_data = false;
-    }
-
-    fn append(&mut self, added: &[SessionNote]) {
-        if let Some(notes) = &mut self.notes {
-            if notes.len() + added.len() <= MAX_NOTES_PER_CLIP {
-                notes.extend_from_slice(added);
-            } else {
-                self.notes = None;
-            }
         }
     }
 }
@@ -1176,6 +1128,7 @@ fn capture_slots(
     slot_budget: &mut usize,
     note_budget: &mut usize,
     controller_budget: &mut usize,
+    timing_budget: &mut usize,
 ) -> Option<BTreeMap<usize, Clip>> {
     if value.is_null() {
         return Some(BTreeMap::new());
@@ -1192,12 +1145,18 @@ fn capture_slots(
             Value::Null => 0,
             value => usize::try_from(value.as_u64()?).ok()?,
         };
-        let mut clip = Clip::capture(slot, instrument, note_budget, controller_budget);
+        let mut clip = Clip::capture(
+            slot,
+            instrument,
+            note_budget,
+            controller_budget,
+            timing_budget,
+        );
         if (instrument && !slot["audio"].is_null()) || (!instrument && !slot["audio"].is_object()) {
             return None;
         }
         clip.length_beats = slot["lengthBeats"].as_f64();
-        clip.looped = false;
+        clip.loop_region = None;
         clip.source = None;
         clip.active = true;
         if captured.insert(scene, clip).is_some() {
@@ -1221,9 +1180,9 @@ fn capture_notes(value: &Value, budget: &mut usize) -> Option<Vec<SessionNote>> 
         .map(|row| {
             Some(SessionNote {
                 pitch: u8::try_from(row["pitch"].as_u64()?).ok()?,
-                start: row["start"].as_f64()?,
+                start: row.get("start").map_or(Some(0.), Value::as_f64)?,
                 length: row["length"].as_f64()?,
-                velocity: row["velocity"].as_f64()?,
+                velocity: row.get("velocity").map_or(Some(1.), Value::as_f64)?,
                 articulation: row["articulation"]
                     .as_u64()
                     .and_then(|id| u32::try_from(id).ok())
@@ -1247,7 +1206,7 @@ fn capture_controllers(value: &Value, budget: &mut usize) -> Option<Controllers>
         if !curve["channel"].is_null() && !matches!(curve["channel"].as_u64(), Some(0 | 1)) {
             continue;
         }
-        let id = u16::try_from(curve["ctl"].as_u64()?)
+        let id = u16::try_from(curve.get("ctl").map_or(Some(64), Value::as_u64)?)
             .ok()
             .filter(|id| *id <= 129)?;
         let beats = curve["beats"].as_array()?;
@@ -1270,11 +1229,22 @@ fn capture_controllers(value: &Value, budget: &mut usize) -> Option<Controllers>
                 })
             })
             .collect::<Option<_>>()?;
-        if result.insert(id, points).is_some() {
+        let shapes = items(&curve["curves"]);
+        if shapes.len() > points.len() {
+            return None;
+        }
+        let curves = shapes
+            .iter()
+            .map(Value::as_f64)
+            .collect::<Option<Vec<_>>>()?;
+        if result
+            .insert(id, ControllerLane { points, curves })
+            .is_some()
+        {
             return None;
         }
     }
-    *budget -= result.values().map(Vec::len).sum::<usize>();
+    *budget -= result.values().map(|lane| lane.points.len()).sum::<usize>();
     Some(result)
 }
 

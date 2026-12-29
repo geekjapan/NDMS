@@ -52,6 +52,8 @@ pub enum Request {
     },
     Process {
         input: Vec<[f32; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sidechain: Option<Vec<[f32; 2]>>,
         events: Vec<ParameterEvent>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         midi: Vec<MidiEvent>,
@@ -358,6 +360,7 @@ mod tests {
     fn integer_info_preserves_the_v3_integer_token() {
         let info = Reply::Info(PluginInfo {
             descriptor: PluginDescriptor {
+                sidechain: None,
                 instrument: false,
                 id: PluginId::AppleLowPass,
                 name: "fixture".into(),
@@ -405,9 +408,11 @@ mod tests {
         };
         assert_eq!(catalog.len(), 1);
         assert_eq!(catalog[0].id, PluginId::Vst2(42));
+        assert_eq!(catalog[0].sidechain, None);
         assert_eq!(catalog[0].vendor, None);
         assert_eq!(catalog[0].category, None);
 
+        catalog[0].sidechain = Some(crate::SidechainInput::Mono);
         catalog[0].vendor = Some("Fixture Audio".into());
         catalog[0].category = Some("Fx|Reverb".into());
         frame.clear();
@@ -415,8 +420,25 @@ mod tests {
         let Some(Reply::Catalog(catalog)) = read(&mut frame.as_slice()).unwrap() else {
             panic!("expected a catalog reply");
         };
+        assert_eq!(catalog[0].sidechain, Some(crate::SidechainInput::Mono));
         assert_eq!(catalog[0].vendor.as_deref(), Some("Fixture Audio"));
         assert_eq!(catalog[0].category.as_deref(), Some("Fx|Reverb"));
+    }
+
+    #[test]
+    fn process_omits_an_unconnected_key_for_legacy_v3_workers() {
+        let old = r#"{"op":"process","args":{"input":[[0.5,0.25]],"events":[]}}"#;
+        let mut block: Request = serde_json::from_str(old).unwrap();
+        assert_eq!(serde_json::to_string(&block).unwrap(), old);
+        let Request::Process { sidechain, .. } = &mut block else {
+            panic!()
+        };
+        *sidechain = Some(vec![[0.125, -0.25]]);
+        let bytes = serde_json::to_vec(&block).unwrap();
+        let Request::Process { sidechain, .. } = serde_json::from_slice(&bytes).unwrap() else {
+            panic!()
+        };
+        assert_eq!(sidechain.unwrap(), [[0.125, -0.25]]);
     }
 
     #[test]

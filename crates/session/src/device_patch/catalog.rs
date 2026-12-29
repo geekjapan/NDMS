@@ -26,7 +26,7 @@ impl Signal {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Port {
+pub struct Port {
     pub name: &'static str,
     pub signal: Signal,
     pub default: Option<f64>,
@@ -58,12 +58,12 @@ pub(super) enum Operation {
     Intrinsic(&'static Intrinsic),
 }
 
-pub(super) struct Definition {
+pub struct Definition {
     pub key: String,
-    pub operation: Operation,
-    pub(super) title: &'static str,
-    group: String,
-    description: &'static str,
+    pub(super) operation: Operation,
+    pub title: &'static str,
+    pub group: String,
+    pub description: &'static str,
     pub inputs: Vec<Port>,
     pub outputs: Vec<Port>,
 }
@@ -93,7 +93,7 @@ pub fn list(kind_name: &str) -> Result<Value, String> {
     ))
 }
 
-pub(super) fn definitions(kind: Kind) -> Vec<Definition> {
+pub fn definitions(kind: Kind) -> Vec<Definition> {
     use Operation::*;
     use Signal::*;
 

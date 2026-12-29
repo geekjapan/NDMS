@@ -416,21 +416,36 @@ impl Processor for Delay {
         ]);
     }
 
-    fn device_text(&self, id: i32) -> Option<String> {
+    fn device_text_observed(
+        &self,
+        id: i32,
+        observer: Option<&crate::EffectObserver>,
+    ) -> Option<String> {
         if id != 0 {
             return None;
         }
         let p = self.params;
-        let [left, right] = self.current.map(|delay| delay * 1000.0 / self.rate);
+        let (clocked, [left, right], frozen) = match crate::device_text::scope::<11>(observer) {
+            Some(sc) => (
+                sc[5] > 0.,
+                [f64::from(sc[8]), f64::from(sc[9])],
+                sc[7] >= 0.5,
+            ),
+            None => (
+                self.spb > 0.,
+                self.current.map(|delay| delay * 1000.0 / self.rate),
+                p[11] >= 0.5,
+            ),
+        };
         let ping = if p[8] >= 0.5 { " - ping-pong" } else { "" };
         let feedback = p[6] * 100.0;
         let mix = p[12] * 100.0;
-        if p[11] >= 0.5 {
+        if frozen {
             return Some(format!(
                 "Freeze: loop held, input muted - {left:.0} ms / {right:.0} ms - mix {mix:.0} %"
             ));
         }
-        if p[0] >= 0.5 && self.spb > 0.0 {
+        if p[0] >= 0.5 && clocked {
             let names = ["1/16", "1/8T", "1/8", "1/8.", "1/4T", "1/4", "1/4.", "1/2"];
             let left = (p[3] * 7.0).round() as usize;
             let right = if p[5] >= 0.5 {

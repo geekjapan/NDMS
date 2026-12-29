@@ -153,18 +153,24 @@ fn device_rail_inserts_in_order_without_replacing_existing_and_preserves_search(
     frame(vec![click(&output, "Dynamics")]);
     let output = frame(Vec::new());
     let compressor = text_position(&output, "Compressor").unwrap();
-    frame(pointer(compressor, egui::PointerButton::Primary, true));
-    frame(pointer(compressor, egui::PointerButton::Primary, false));
+    for _ in 0..2 {
+        frame(pointer(compressor, egui::PointerButton::Primary, true));
+        frame(pointer(compressor, egui::PointerButton::Primary, false));
+    }
     let output = frame(Vec::new());
     let prism = text_position(&output, "Prism").unwrap();
-    frame(pointer(prism, egui::PointerButton::Primary, true));
-    frame(pointer(prism, egui::PointerButton::Primary, false));
+    for _ in 0..2 {
+        frame(pointer(prism, egui::PointerButton::Primary, true));
+        frame(pointer(prism, egui::PointerButton::Primary, false));
+    }
     let output = frame(Vec::new());
     frame(vec![click(&output, "MIDI Effects")]);
     let output = frame(Vec::new());
     let arp = text_position(&output, "Arp").unwrap();
-    frame(pointer(arp, egui::PointerButton::Primary, true));
-    frame(pointer(arp, egui::PointerButton::Primary, false));
+    for _ in 0..2 {
+        frame(pointer(arp, egui::PointerButton::Primary, true));
+        frame(pointer(arp, egui::PointerButton::Primary, false));
+    }
     let output = frame(Vec::new());
     frame(vec![click(&output, "Instruments")]);
     let output = frame(Vec::new());
@@ -654,6 +660,7 @@ fn check_instrument_insert(index: usize, count: usize) {
     let track = session.track_id(0).unwrap();
     let plugins = [
         PluginDescriptor {
+            sidechain: None,
             id: PluginId::Vst3([42; 16]),
             name: "Synth Fixture".into(),
             instrument: true,
@@ -662,6 +669,7 @@ fn check_instrument_insert(index: usize, count: usize) {
             version: 1,
         },
         PluginDescriptor {
+            sidechain: None,
             id: PluginId::Vst2(42),
             name: "VST2 Synth".into(),
             instrument: true,
@@ -670,6 +678,7 @@ fn check_instrument_insert(index: usize, count: usize) {
             version: 1,
         },
         PluginDescriptor {
+            sidechain: None,
             id: "au:aumu:NDN1:Ndms".parse().unwrap(),
             name: "AU Synth".into(),
             instrument: true,
@@ -678,6 +687,7 @@ fn check_instrument_insert(index: usize, count: usize) {
             version: 1,
         },
         PluginDescriptor {
+            sidechain: None,
             id: PluginId::Vst3([43; 16]),
             name: "Effect Fixture".into(),
             instrument: false,
@@ -748,6 +758,7 @@ fn device_index_collapses_source_sections_and_filters_plugins() {
     let session = ProjectSession::new(ProjectDocument::new());
     let plugins = [
         PluginDescriptor {
+            sidechain: None,
             id: PluginId::Vst3([44; 16]),
             name: "VST3 Compressor".into(),
             instrument: false,
@@ -756,6 +767,7 @@ fn device_index_collapses_source_sections_and_filters_plugins() {
             version: 1,
         },
         PluginDescriptor {
+            sidechain: None,
             id: PluginId::Vst2(45),
             name: "VST2 Compressor".into(),
             instrument: false,
@@ -764,6 +776,7 @@ fn device_index_collapses_source_sections_and_filters_plugins() {
             version: 1,
         },
         PluginDescriptor {
+            sidechain: None,
             id: PluginId::AppleLowPass,
             name: "AU Compressor".into(),
             instrument: false,
@@ -1201,6 +1214,7 @@ fn f1748_category_chips_combine_with_search_favorites_and_tags_per_tab() {
         (PluginId::Vst2(8), "Soft Spatializer", false, "Spacializer"),
     ];
     let plugins = descriptors.map(|(id, name, instrument, category)| PluginDescriptor {
+        sidechain: None,
         id,
         name: name.into(),
         instrument,
@@ -1338,6 +1352,7 @@ fn f1684_browser_filters_hidden_plugins_and_ignores_a_stale_insertion() {
     let shown = PluginId::Vst2(150);
     let catalog =
         [(hidden, "Hidden fixture"), (shown, "Shown fixture")].map(|(id, name)| PluginDescriptor {
+            sidechain: None,
             id,
             instrument: false,
             name: name.into(),
@@ -1559,18 +1574,32 @@ fn f2402_patch_rows_add_with_double_click_and_drop_on_matching_chain() {
         assert!(!browser.pump(&ctx, &mut session, Some(track), 0.0).unwrap());
         output
     };
-    let open_confirmation = |frame: &mut dyn FnMut(Vec<Event>) -> egui::FullOutput| {
+    let open_confirmation = |frame: &mut dyn FnMut(Vec<Event>) -> egui::FullOutput, label: &str| {
         let output = frame(vec![]);
         let row = text_position(&output, "Saved Fixture").unwrap();
         let secondary = egui::PointerButton::Secondary;
         frame(pointer(row, secondary, true));
         frame(pointer(row, secondary, false));
         let menu = frame(vec![]);
-        frame(vec![click(&menu, "Move to Trash…")]);
+        frame(vec![click(&menu, label)]);
         frame(vec![])
     };
 
-    let modal = open_confirmation(&mut frame);
+    let output = root.join("Saved patch.notadevice");
+    std::fs::write(&output, "before").unwrap();
+    for action in ["Cancel export", "Replace"] {
+        crate::files::TEST_DESTINATION.with_borrow_mut(|path| *path = Some(output.clone()));
+        let modal = open_confirmation(&mut frame, "Export…");
+        assert_eq!(std::fs::read(&output).unwrap(), b"before");
+        frame(vec![click(&modal, action)]);
+        assert_eq!(std::fs::read(&live).unwrap(), bytes);
+    }
+    let package: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+    assert_eq!(package["source"], source);
+    assert_eq!(package["id"], "cb188481-6179-457a-a53b-cd1c824961c0");
+
+    let modal = open_confirmation(&mut frame, "Move to Trash…");
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     assert!(control(&modal, "Move to System Trash", accesskit::Action::Click).is_some());
     assert_eq!(std::fs::read(&live).unwrap(), bytes);
@@ -1579,7 +1608,7 @@ fn f2402_patch_rows_add_with_double_click_and_drop_on_matching_chain() {
     assert_eq!(std::fs::read(&live).unwrap(), bytes);
     assert!(!trashed.exists());
 
-    let modal = open_confirmation(&mut frame);
+    let modal = open_confirmation(&mut frame, "Move to Trash…");
     frame(vec![click(&modal, "Move to Library Trash")]);
     assert!(!live.exists());
     assert_eq!(std::fs::read(&trashed).unwrap(), bytes);
@@ -1619,7 +1648,7 @@ fn f2402_patch_rows_add_with_double_click_and_drop_on_matching_chain() {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let mock = trashed.with_extension("mock-trash");
-        let modal = open_confirmation(&mut frame);
+        let modal = open_confirmation(&mut frame, "Move to Trash…");
         assert!(!mock.exists());
         frame(vec![click(&modal, "Move to System Trash")]);
         assert!(!live.exists());
@@ -1693,7 +1722,7 @@ fn f2402_patch_rows_add_with_double_click_and_drop_on_matching_chain() {
     let output = frame(vec![]);
     assert!(control(&output, "First library page", accesskit::Action::Click).is_some());
     assert!(text_position(&output, "Saved Fixture").is_some());
-    let modal = open_confirmation(&mut frame);
+    let modal = open_confirmation(&mut frame, "Move to Trash…");
     frame(vec![click(&modal, "Move to Library Trash")]);
     assert!(!live.exists());
     assert_eq!(std::fs::read(&trashed).unwrap(), bytes);

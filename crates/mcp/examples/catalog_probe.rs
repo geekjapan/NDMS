@@ -174,6 +174,7 @@ fn publish(
         server.set_project_history(Some(ndms_mcp::ProjectHistoryView {
             stamp,
             saved: true,
+            history_enabled: true,
             allow_requests: true,
             allow_annotation: true,
             versions: vec![version].into(),
@@ -183,11 +184,12 @@ fn publish(
         server.set_midi_route_view(Some(ndms_mcp::MidiRouteView {
             generation: stamp.generation,
             selected_inputs: Vec::new(),
-            selected_output: Some(ndms_mcp::SelectedMidiOutput {
+            selected_outputs: vec![ndms_mcp::SelectedMidiOutput {
                 project_uid: "24".into(),
                 handle: 25,
-            }),
-            allow_output_edit: true,
+                name: String::new(),
+                allow_edit: true,
+            }],
             allow_input_edit: true,
             allow_role_edit: true,
             allow_role_delete: true,

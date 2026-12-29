@@ -377,7 +377,11 @@ fn apply_preset(
     for (digest, source) in &preset.custom_sources {
         custom::stage(edit, digest, source)?;
     }
-    rack_edit::stage(edit, position, &state)?;
+    if let Placement::Reviewed(rack) = placement {
+        rack_edit::stage_with_hosted(edit, position, rack, &state, None)?;
+    } else {
+        rack_edit::stage(edit, position, &state)?;
+    }
     let row = crate::edit::object(device::get_mut(edit, position)?, "rack")?;
     // Ungroup must not restore old labels, bypass settings or parameters by slot.
     row.remove(crate::rack_grouping::cards::FIELD);
@@ -543,11 +547,7 @@ fn make_portable(
 
 fn make_hosted_portable(child: &mut Child, kind: DeviceKind) -> Result<(), SessionError> {
     let id: PluginId = child.plugin_id.parse().map_err(|_| NONPORTABLE)?;
-    if matches!(
-        (kind, id),
-        (DeviceKind::Instrument, PluginId::AppleLowPass)
-            | (DeviceKind::Audio, PluginId::AuInstrument { .. })
-    ) {
+    if !id.supports_role(kind == DeviceKind::Instrument) {
         return Err(NONPORTABLE);
     }
     let state = child.payload.bytes().ok_or(NONPORTABLE)?;

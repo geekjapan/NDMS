@@ -70,6 +70,27 @@ fn clamp_param(index: usize, value: f32) -> f32 {
     value.clamp(minimum, maximum)
 }
 
+/// One-shot Gain setting, kept bit-exact in audio-thread receipts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UtilityGain(u32);
+
+impl UtilityGain {
+    pub fn measured(reference: f32, before_gain: f32) -> Option<Self> {
+        if !reference.is_finite()
+            || !before_gain.is_finite()
+            || reference <= -70.0
+            || before_gain <= -70.0
+        {
+            return None;
+        }
+        Some(Self(clamp_param(GAIN, reference - before_gain).to_bits()))
+    }
+
+    pub fn db(self) -> f32 {
+        f32::from_bits(self.0)
+    }
+}
+
 struct Utility {
     params: [f32; 18],
     rate: f64,
@@ -231,18 +252,21 @@ impl Processor for Utility {
         }
     }
 
+    fn utility_gain_match(&self) -> Option<UtilityGain> {
+        let mode = self.params[METER].round() as usize;
+        let reference = if self.params[MATCH_TO] >= 0.5 {
+            self.params[TARGET]
+        } else {
+            self.meter.level(0, mode, 30)
+        };
+        UtilityGain::measured(reference, self.meter.level(1, mode, 30))
+    }
+
     fn device_action(&mut self, id: u32, _index: i32, _value: f32) -> bool {
         match id {
             0 => {
-                let mode = self.params[METER].round() as usize;
-                let reference = if self.params[MATCH_TO] >= 0.5 {
-                    self.params[TARGET]
-                } else {
-                    self.meter.level(0, mode, 30)
-                };
-                let before_gain = self.meter.level(1, mode, 30);
-                if reference > -70.0 && before_gain > -70.0 {
-                    self.set_parameter(GAIN as u32, reference - before_gain);
+                if let Some(gain) = self.utility_gain_match() {
+                    self.set_parameter(GAIN as u32, gain.db());
                 }
             }
             1 => {
