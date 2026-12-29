@@ -369,6 +369,16 @@ impl Path {
         }
     }
 
+    // Analysis runs before the first piece. Phase locking, loudness matching,
+    // inverse transforms and reverse synthesis run after the second piece.
+    fn clear_split(&self) -> usize {
+        self.bins * 3 / 4
+    }
+
+    pub(super) fn start_clear_hop(&mut self, carrier: &Analysis, guide: &Analysis, ctl: &Controls) {
+        self.clear_bins(0, carrier, guide, ctl, 1..self.clear_split());
+    }
+
     pub(super) fn synthesize_clear(
         &mut self,
         direction: usize,
@@ -376,19 +386,41 @@ impl Path {
         guide: &Analysis,
         ctl: &Controls,
     ) {
+        let first = if direction == 0 {
+            self.clear_split()
+        } else {
+            1
+        };
+        self.clear_bins(direction, carrier, guide, ctl, first..self.bins);
+        let m = ctl.morph.clamp(0.0, 1.0);
+        self.apply_blended_identity_phase_lock(guide, carrier, smoothstep(m), direction);
+        self.apply_transient_phase_reset(guide, carrier, m, 0.8);
+        self.apply_erb_loudness_match(direction, guide, carrier, m);
+    }
+
+    fn clear_bins(
+        &mut self,
+        direction: usize,
+        carrier: &Analysis,
+        guide: &Analysis,
+        ctl: &Controls,
+        bins: std::ops::Range<usize>,
+    ) {
         let m = ctl.morph.clamp(0.0, 1.0);
         let carrier_level = carrier.energy.sqrt();
         let guide_level = guide.energy.sqrt();
         let floor = carrier_level.max(guide_level) * 0.0004 + FLOOR;
         let guide_exponent = directional_weight(m);
         let tone_exponent = 1.0 - m;
-        self.compute_envelope_glide(guide, carrier, guide_exponent, ctl.detail.clamp(0.0, 1.0));
+        if bins.start == 1 {
+            self.compute_envelope_glide(guide, carrier, guide_exponent, ctl.detail.clamp(0.0, 1.0));
+        }
 
         let phases = &mut self.synth_phase[direction];
         let arch = (PI * m).sin();
         let phase_carrier = smoothstep(m);
         let period = f64::from(TAU);
-        for (k, phase_accumulator) in phases[..self.bins].iter_mut().enumerate().skip(1) {
+        for (k, phase_accumulator) in bins.clone().zip(&mut phases[bins]) {
             let target_env = self.glide_env[k];
             let tone = carrier.tonality[k].max(guide.tonality[k]);
             let geometric_mag = guide.mag[k].max(floor).powf(tone_exponent)
@@ -427,9 +459,6 @@ impl Path {
                 self.hybrid[ch][k] = tonal * tone + stochastic * (1.0 - tone);
             }
         }
-        self.apply_blended_identity_phase_lock(guide, carrier, phase_carrier, direction);
-        self.apply_transient_phase_reset(guide, carrier, m, 0.8);
-        self.apply_erb_loudness_match(direction, guide, carrier, m);
     }
 }
 

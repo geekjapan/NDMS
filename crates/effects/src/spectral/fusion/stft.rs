@@ -742,11 +742,25 @@ impl Stft {
         }
     }
 
-    fn finish_clear_hop(&mut self) {
+    fn synthesize_hop(&mut self, ctl: &Controls, contour: Option<&Contour>) {
+        let [a, b] = &mut self.analysed;
+        self.path.transport_hop(ctl);
+        self.path.synthesize(0, b, a, ctl);
+        if let Some(contour) = contour {
+            for bin in 0..64 {
+                let k = 1 + bin * (self.path.bins - 2) / 63;
+                let db = 20.0 * self.path.hybrid[0][k].norm().max(1e-5).log10();
+                contour.write(bin, ((db + 80.0) / 80.0).clamp(0.0, 1.0));
+            }
+        }
+        self.path.overlap(&mut self.output[0]);
+        self.path.synthesize(1, a, b, ctl);
+        self.path.overlap(&mut self.output[1]);
+    }
+
+    fn finish_clear_hop(&mut self, contour: Option<&Contour>) {
         if let Some(ctl) = self.pending_clear.take() {
-            let [a, b] = &mut self.analysed;
-            self.path.synthesize(1, a, b, &ctl);
-            self.path.overlap(&mut self.output[1]);
+            self.synthesize_hop(&ctl, contour);
         }
     }
 
@@ -757,7 +771,7 @@ impl Stft {
         contour: Option<&Contour>,
         shared: Option<&Self>,
     ) -> [Frame; 2] {
-        self.finish_clear_hop();
+        self.finish_clear_hop(contour);
         let sample = self.path.sample as usize;
         let output_slot = sample & (self.output[0].len() - 1);
         if ctl.algorithm == Algorithm::Braid {
@@ -822,24 +836,14 @@ impl Stft {
                 if let Some(contour) = contour {
                     mosaic.observe(contour);
                 }
+            } else if ctl.algorithm == Algorithm::Clear {
+                // Keep the last part of forward synthesis and the reverse
+                // direction away from the shared analysis hop. Both are due
+                // before reading the next sample, including during a fade.
+                self.path.start_clear_hop(b, a, ctl);
+                self.pending_clear = Some(*ctl);
             } else {
-                self.path.transport_hop(ctl);
-                self.path.synthesize(0, b, a, ctl);
-                if let Some(contour) = contour {
-                    for bin in 0..64 {
-                        let k = 1 + bin * (self.path.bins - 2) / 63;
-                        let db = 20.0 * self.path.hybrid[0][k].norm().max(1e-5).log10();
-                        contour.write(bin, ((db + 80.0) / 80.0).clamp(0.0, 1.0));
-                    }
-                }
-                self.path.overlap(&mut self.output[0]);
-                if ctl.algorithm == Algorithm::Clear {
-                    // Reverse synthesis is due before the next output sample is read.
-                    self.pending_clear = Some(*ctl);
-                } else {
-                    self.path.synthesize(1, a, b, ctl);
-                    self.path.overlap(&mut self.output[1]);
-                }
+                self.synthesize_hop(ctl, contour);
             }
         }
         if ctl.algorithm == Algorithm::Resonate {
@@ -940,7 +944,7 @@ mod tests {
                 inputs.push(sample, [a, b]);
                 let actual = deferred.process(&inputs, &controls, None, None);
                 let expected = eager.process(&inputs, &controls, None, None);
-                eager.finish_clear_hop();
+                eager.finish_clear_hop(None);
                 assert_eq!(
                     actual.map(|pair| pair.map(f32::to_bits)),
                     expected.map(|pair| pair.map(f32::to_bits))
