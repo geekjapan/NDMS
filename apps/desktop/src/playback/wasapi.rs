@@ -78,6 +78,7 @@ impl super::Playback {
         ctx: &eframe::egui::Context,
         session: &ndms_session::ProjectSession,
         mut route: OutputRoute,
+        start_at: Option<f64>,
     ) -> Result<(), String> {
         let pairs_device = self.restore_output_pairs(&mut route);
         let saved = pairs_device
@@ -91,7 +92,9 @@ impl super::Playback {
             Ok(negotiation) => negotiation,
             Err(error) => {
                 return match route.wasapi_fallback(&error) {
-                    Some(fallback) => self.open_wasapi_shared_fallback(ctx, session, fallback),
+                    Some(fallback) => {
+                        self.open_wasapi_shared_fallback(ctx, session, fallback, start_at)
+                    }
                     None => Err(error.to_string()),
                 };
             }
@@ -105,7 +108,7 @@ impl super::Playback {
             available.write(&mut route.settings);
         }
         let plan = self.hosted_plan(session)?;
-        self.prepare_open(ctx, session, plan, negotiation, route, None)
+        self.prepare_open(ctx, session, plan, negotiation, route, start_at)
     }
 
     pub(super) fn open_wasapi_shared_fallback(
@@ -113,6 +116,7 @@ impl super::Playback {
         ctx: &eframe::egui::Context,
         session: &ndms_session::ProjectSession,
         mut route: OutputRoute,
+        start_at: Option<f64>,
     ) -> Result<(), String> {
         let devices = (!self.output_pairs.is_empty())
             .then(ndms_io::enumerate_audio)
@@ -124,7 +128,7 @@ impl super::Playback {
             .map_err(|error| route.mode.open_error(error))?;
         Self::verify_pairs_device(pairs_device, &negotiation)?;
         let plan = self.hosted_plan(session)?;
-        self.prepare_open(ctx, session, plan, negotiation, route, None)
+        self.prepare_open(ctx, session, plan, negotiation, route, start_at)
     }
 }
 

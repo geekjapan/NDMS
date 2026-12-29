@@ -150,6 +150,25 @@ fn device_rail_inserts_in_order_without_replacing_existing_and_preserves_search(
     );
     frame(vec![click(&output, "Audio Effects")]);
     let output = frame(Vec::new());
+    let query = text_position(&output, "Ｎｏｔａ aurora").unwrap();
+    frame(pointer(query, egui::PointerButton::Primary, true));
+    frame(pointer(query, egui::PointerButton::Primary, false));
+    let output = frame(vec![
+        Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        },
+        Event::Key {
+            key: egui::Key::Backspace,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
     frame(vec![click(&output, "Dynamics")]);
     let output = frame(Vec::new());
     let compressor = text_position(&output, "Compressor").unwrap();
@@ -174,7 +193,7 @@ fn device_rail_inserts_in_order_without_replacing_existing_and_preserves_search(
     let output = frame(Vec::new());
     frame(vec![click(&output, "Instruments")]);
     let output = frame(Vec::new());
-    assert!(text_position(&output, "7").is_some());
+    let query = text_position(&output, "Search devices").unwrap();
     assert!(!desktop.browser.files_have_focus(&ctx));
 
     let session = &desktop.workspace.as_ref().unwrap().session;
@@ -195,25 +214,9 @@ fn device_rail_inserts_in_order_without_replacing_existing_and_preserves_search(
 
     let stamp = session.stamp();
     let mut frame = |events| desktop_draw(&ctx, &mut desktop, events);
-    let query = text_position(&output, "Ｎｏｔａ aurora").unwrap();
     frame(pointer(query, egui::PointerButton::Primary, true));
     frame(pointer(query, egui::PointerButton::Primary, false));
-    let all = egui::Modifiers {
-        command: true,
-        ctrl: !cfg!(target_os = "macos"),
-        mac_cmd: cfg!(target_os = "macos"),
-        ..Default::default()
-    };
-    let output = frame(vec![
-        Event::Key {
-            key: egui::Key::A,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: all,
-        },
-        Event::Text("volt".into()),
-    ]);
+    let output = frame(vec![Event::Text("volt".into())]);
     let volt = text_position(&output, "Volt").unwrap();
     frame(pointer(volt, egui::PointerButton::Primary, true));
     frame(pointer(volt, egui::PointerButton::Primary, false));
@@ -845,7 +848,7 @@ fn device_index_collapses_source_sections_and_filters_plugins() {
         );
     }
 
-    frame(vec![click(&output, "Device view options")]);
+    frame(vec![click(&output, "Browser view options")]);
     let output = frame(Vec::new());
     let group_by_source = text_position(&output, "Group by source").unwrap();
     frame(pointer(group_by_source, egui::PointerButton::Primary, true));
@@ -992,10 +995,59 @@ fn track_inspector_keeps_manual_mute_when_undoing_a_track_rename() {
 }
 
 #[test]
+fn f1755_builtin_type_tags_are_searchable_and_yield_to_short_names() {
+    for (tab, query, name, detail) in [
+        (Tab::Instruments, "Nota Aurora", "Aurora", "Wavetable synth"),
+        (
+            Tab::Instruments,
+            "paraphonic",
+            "Consort",
+            "Paraphonic synth",
+        ),
+        (
+            Tab::AudioEffects,
+            "multiband dynamics",
+            "Prism",
+            "Multiband dynamics",
+        ),
+        (
+            Tab::MidiEffects,
+            "stacked intervals",
+            "Chord",
+            "Stacked intervals",
+        ),
+    ] {
+        let ctx = context();
+        let session = ProjectSession::new(ProjectDocument::new());
+        let mut browser = BrowserState {
+            tab,
+            ..Default::default()
+        };
+        let mut draw = |events, width| {
+            ctx.run(input(events, width), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| browser.show(ui, &session, None, 0.0));
+            })
+        };
+        let search = text_position(&draw(vec![], 460.), "Search devices").unwrap();
+        for pressed in [true, false] {
+            draw(pointer(search, egui::PointerButton::Primary, pressed), 460.);
+        }
+        let output = draw(vec![Event::Text(query.into())], 460.);
+        let short = text_position(&output, name).unwrap_or_else(|| panic!("Missing {name}"));
+        let tag = text_position(&output, detail).unwrap_or_else(|| panic!("Missing {detail}"));
+        assert!(tag.x > short.x && (tag.y - short.y).abs() < 3.);
+        let narrow = draw(vec![], 252.);
+        assert!(text_position(&narrow, name).is_some(), "{name}");
+        assert!(text_position(&narrow, detail).is_none(), "{detail}");
+    }
+}
+
+#[test]
 fn device_favorites_and_view_options_survive_browser_restart() {
     let ctx = context();
     let settings = tempfile::tempdir().unwrap();
     let mut desktop = Desktop::empty(None, Vec::new());
+    desktop.settings.current.dock_sizes = serde_json::from_value(json!({"browser":420.})).unwrap();
     desktop.browser.configure(Some(settings.path().to_owned()));
     desktop.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
     desktop.browser_visible = true;
@@ -1004,7 +1056,7 @@ fn device_favorites_and_view_options_survive_browser_restart() {
     let output = frame(Vec::new());
     frame(vec![click(&output, "MIDI Effects")]);
     let output = frame(Vec::new());
-    assert!(text_position(&output, "MIDI effect").is_some());
+    assert!(text_position(&output, "Stacked intervals").is_some());
     let chord = text_position(&output, "Chord").unwrap();
     frame(pointer(chord, egui::PointerButton::Secondary, true));
     frame(pointer(chord, egui::PointerButton::Secondary, false));
@@ -1032,7 +1084,7 @@ fn device_favorites_and_view_options_survive_browser_restart() {
     for label in options {
         let mut output = frame(Vec::new());
         if text_position(&output, label).is_none() {
-            frame(vec![click(&output, "Device view options")]);
+            frame(vec![click(&output, "Browser view options")]);
             output = frame(Vec::new());
         }
         let option = text_position(&output, label).unwrap();
@@ -1057,6 +1109,7 @@ fn device_favorites_and_view_options_survive_browser_restart() {
     drop(desktop);
     let ctx = context();
     let mut desktop = Desktop::empty(None, Vec::new());
+    desktop.settings.current.dock_sizes = serde_json::from_value(json!({"browser":420.})).unwrap();
     desktop.browser.configure(Some(settings.path().to_owned()));
     desktop.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
     desktop.browser_visible = true;
@@ -1072,11 +1125,11 @@ fn device_favorites_and_view_options_survive_browser_restart() {
             .is_some_and(|label| label.starts_with("Built-in ("))
     }));
     assert!(text_position(&output, "Generate").is_none());
-    assert!(text_position(&output, "MIDI effect").is_none());
+    assert!(text_position(&output, "Stacked intervals").is_none());
     assert!(
         text_position(&output, "Arp").unwrap().y < text_position(&output, "★ Chord").unwrap().y
     );
-    frame(vec![click(&output, "Device view options")]);
+    frame(vec![click(&output, "Browser view options")]);
     let output = frame(Vec::new());
     let menu = output.platform_output.accesskit_update.as_ref().unwrap();
     for label in options {
@@ -1301,11 +1354,14 @@ fn f1748_category_chips_combine_with_search_favorites_and_tags_per_tab() {
     assert!(text_position(&output, "Soft Echo").is_none());
 
     let output = press("Instruments");
+    assert!(text_position(&output, "No matches").is_some());
+    let output = press("Favorites");
     assert!(text_position(&output, "Soft Piano").is_some());
     assert!(text_position(&output, "Volt").is_none());
     let output = press("MIDI Effects");
     assert!(text_position(&output, "Arp").is_some());
     assert!(text_position(&output, "Scale").is_none());
+    press("Favorites");
     let output = press("Audio Effects");
     assert!(text_position(&output, "★ Soft Reverb").is_some());
     let placeholder = text_position(&output, "Search devices").unwrap();
@@ -1430,6 +1486,7 @@ fn f1684_browser_filters_hidden_plugins_and_ignores_a_stale_insertion() {
 #[test]
 fn f2402_patch_rows_add_with_double_click_and_drop_on_matching_chain() {
     let ctx = context();
+    ctx.style_mut(|style| style.animation_time = 0.0);
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();
     let path = root.join("Fixture.notadevice");
@@ -1492,7 +1549,26 @@ fn f2402_patch_rows_add_with_double_click_and_drop_on_matching_chain() {
     draw(pointer(search, egui::PointerButton::Primary, true));
     draw(pointer(search, egui::PointerButton::Primary, false));
     let (mut output, _) = draw(vec![Event::Text("Saved".into())]);
-    assert!(text_position(&output, "Patch (1)").is_some());
+    for expected in ["0", "1"] {
+        let header = text_position(&output, "Patch (1)").unwrap();
+        for pressed in [true, false] {
+            (output, _) = draw(pointer(header, egui::PointerButton::Primary, pressed));
+        }
+        assert!(
+            output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|(_, node)| {
+                    node.value() == Some(expected)
+                        && node.description() == Some("Matching devices and presets")
+                }),
+            "Expected {expected} visible patches"
+        );
+    }
     let row = text_position(&output, "Saved Fixture").unwrap();
     output
         .shapes
@@ -1619,7 +1695,7 @@ fn f2402_patch_rows_add_with_double_click_and_drop_on_matching_chain() {
         let name = format!("ab188481-6179-457a-a53b-{index:012x}.notadevice");
         std::fs::write(trashed.parent().unwrap().join(name), "invalid package").unwrap();
     }
-    frame(vec![click(&output, "Device view options")]);
+    frame(vec![click(&output, "Browser view options")]);
     let menu = frame(vec![]);
     frame(vec![click(&menu, "Open Library Trash…")]);
     frame(vec![]);

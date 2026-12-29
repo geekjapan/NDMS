@@ -37,6 +37,7 @@ impl Grants {
                 &mut self.permissions.editors,
                 "Review native plug-in editor requests",
             );
+            ui.small("Project edits also allow moving and copying approved plug-ins. Approve playback separately at the destination.");
         });
     }
 

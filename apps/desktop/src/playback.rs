@@ -37,7 +37,7 @@ pub(crate) use listener::ListenerGraph;
 mod mapped_session;
 mod mcp;
 mod output_routing;
-pub(crate) use output_routing::{ClickOutput, OutputPairs};
+pub(crate) use output_routing::{ClickOutput, CueMonitor, OutputPairs, channel_label};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod midi_input;
 pub(crate) mod piano_preview;
@@ -45,7 +45,11 @@ pub(crate) use mapped_session::Source as MappedSource;
 mod recording;
 pub(crate) use recording::{ArrangementCountIn, ArrangementRolling, SlotCountIn};
 mod remote;
+#[cfg(test)]
+pub(crate) use remote::preview_mix;
 mod routing_edit;
+#[cfg(all(test, target_os = "linux"))]
+mod sample_rate_tests;
 mod scene_capture;
 mod status_audio;
 pub(crate) use scene_capture::{LaunchSnapshot, SceneSnapshotOwner};
@@ -467,7 +471,11 @@ impl DeviceMeters {
             return None;
         }
         let id = ndms_engine::EffectId {
-            node: ndms_engine::NodeId::Track(session.track_index(track)?),
+            node: if track == TrackId::MASTER {
+                ndms_engine::NodeId::Master
+            } else {
+                ndms_engine::NodeId::Track(session.track_index(track)?)
+            },
             slot: Some(slot),
         };
         Some((self.rate, self.effects.get(&id)?))
@@ -567,6 +575,26 @@ impl DeviceMeters {
         chain: usize,
     ) -> Option<u32> {
         u32::try_from(self.rack(session, track, address)?.voice_count(chain)?).ok()
+    }
+
+    pub(crate) fn rack_utility(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+        address: ndms_engine::RackAddress,
+        chain: usize,
+        slot: usize,
+    ) -> Option<(
+        f64,
+        &ndms_engine::EffectObserver,
+        &ndms_effects::ActionSender,
+    )> {
+        let rack = self.rack(session, track, address)?;
+        Some((
+            self.rate,
+            rack.effect(chain, slot)?,
+            rack.effect_actions(chain, slot)?,
+        ))
     }
 
     pub(crate) fn rack(
@@ -1275,7 +1303,6 @@ impl HostedPlan {
         capture: bool,
     ) -> Result<HostedOfflineRenderer, ndms_export::ExportError> {
         let make_error = ndms_export::ExportError::Encoding;
-        let worker = installed_worker("ndms-plugin-host").map_err(make_error)?;
         let mut inserts = Vec::with_capacity(self.inserts.len());
         let mut rack_effects = Vec::new();
         let mut rack_instruments = Vec::new();
@@ -1283,6 +1310,7 @@ impl HostedPlan {
             if cancelled.load(Ordering::Acquire) {
                 return Err(ndms_export::ExportError::Cancelled);
             }
+            let worker = installed_worker("ndms-plugin-host").map_err(make_error)?;
             let mut host = match &binding.binary {
                 Some(binary) => {
                     PluginHost::open_binary(&worker, binding.id, binary, rate, HOST_WAIT)
@@ -1913,6 +1941,7 @@ impl Playback {
         route: OutputRoute,
     ) -> Result<(), String> {
         let preference = device_settings::Preference::native(&route);
+        let resume = self.playing.then_some(self.beat);
         self.cancel_mapped_session();
         self.mapped_output = None;
         self.selecting_mapped_output = false;
@@ -1922,20 +1951,27 @@ impl Playback {
             self.asio_recovery = None;
             // Exclusive negotiation reserves the endpoint before building the graph.
             if route.mode.is_exclusive() || self.route.mode.is_exclusive() {
-                self.release_output();
+                self.release_output_to_reopen();
             }
             if route.mode.is_exclusive() {
-                self.connect_wasapi_exclusive(ctx, session, route)?;
+                self.connect_wasapi_exclusive(ctx, session, route, resume)
+                    .inspect_err(|_| self.retire_unconnected_loads())?;
                 self.preferred = preference;
                 return Ok(());
             }
         }
         self.selecting_mapped_output = true;
-        let result = self.connect_at(ctx, session, route, None, NativeConnection::Select);
+        let result = self.connect_at(ctx, session, route, resume, NativeConnection::Select);
         if result.is_err() {
             self.selecting_mapped_output = false;
+            self.retire_unconnected_loads();
         } else {
             self.preferred = preference;
+            if let Some(beat) = resume.filter(|_| !self.preparing)
+                && let Ok(tempo) = session.playback_tempo()
+            {
+                self.start_playing(&tempo, beat);
+            }
         }
         result
     }
@@ -1963,6 +1999,10 @@ impl Playback {
             }
             #[cfg(target_os = "linux")]
             NativeConnection::Resume => Output::negotiate_resume(settings),
+            // An explicit rate must not replace a working route with a fallback clock.
+            NativeConnection::Select if settings.sample_rate.is_some() => {
+                Output::negotiate(settings)
+            }
             _ => Output::negotiate_playback(settings),
         };
         if let Ok(next) = &negotiation {
@@ -2434,6 +2474,14 @@ impl Playback {
         self.arrangement_play_anchor = self.beat;
         self.playing = false;
         self.peak = [0.0; 2];
+        // The old stream still plays while its replacement is prepared.
+        if let Some(GraphRequest {
+            destination: GraphDestination::Open { start_at, .. },
+            ..
+        }) = &mut self.pending
+        {
+            *start_at = None;
+        }
     }
 
     pub(crate) fn browser_preview_output_available(&self) -> bool {
@@ -2549,6 +2597,24 @@ impl Playback {
             self.asio_recovery = None;
         }
         self.release_output();
+    }
+
+    /// Close a device that cannot stay open beside its replacement. Healthy plug-ins keep
+    /// running until the next graph takes over their live settings.
+    #[cfg(any(
+        all(test, target_os = "linux"),
+        all(windows, target_pointer_width = "64")
+    ))]
+    fn release_output_to_reopen(&mut self) {
+        let healthy = self
+            .output
+            .as_ref()
+            .is_none_or(|output| output.snapshot().hosted_unavailable == 0);
+        let workers = std::mem::take(&mut self.hosted_workers);
+        self.release_output();
+        if healthy {
+            self.hosted_workers = workers;
+        }
     }
 
     fn release_output(&mut self) {
@@ -2906,6 +2972,7 @@ impl Playback {
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         ))]
         if self.output.is_none() {
+            self.hosted_workers.clear();
             self.hosted_loads.disconnect();
         }
     }
@@ -3312,7 +3379,7 @@ impl Playback {
                         #[cfg(all(windows, target_pointer_width = "64"))]
                         if let Some(fallback) = route.wasapi_fallback(&error) {
                             if let Err(error) =
-                                self.open_wasapi_shared_fallback(ctx, session, fallback)
+                                self.open_wasapi_shared_fallback(ctx, session, fallback, start_at)
                             {
                                 self.setup_failed(error);
                             }
@@ -4133,11 +4200,10 @@ impl Playback {
                     return "Audio needs reconnect".to_owned();
                 }
                 let summary = format!(
-                    "{}  ·  {}  ·  {}/{}",
+                    "{}  ·  {}  ·  {}",
                     cfg.device_name,
                     sample_rate(cfg.sample_rate),
-                    cfg.pair.left + 1,
-                    cfg.pair.right + 1
+                    channel_label(cfg.pair)
                 );
                 #[cfg(all(windows, target_pointer_width = "64"))]
                 if output.asio().is_none() {
@@ -4148,10 +4214,16 @@ impl Playback {
         )
     }
 
-    pub(crate) fn configured_cue_pair(&self) -> Option<ChannelPair> {
+    fn output_device_id(&self) -> Option<&str> {
         self.output
             .as_ref()
-            .and_then(|output| self.output_pairs.get(&output.config().device_id))
+            .map(|output| output.config().device_id.as_str())
+            .or(self.route.settings.device_id.as_deref())
+    }
+
+    pub(crate) fn configured_cue_pair(&self) -> Option<ChannelPair> {
+        self.output_device_id()
+            .and_then(|id| self.output_pairs.get(id))
             .map_or(self.route.settings.cue_pair, |pairs| pairs.cue)
     }
 
@@ -4159,14 +4231,8 @@ impl Playback {
         let output = self.output.as_ref()?;
         let config = output.config();
         let pair = config.cue_pair?;
-        (!output.status().needs_reconnect).then(|| {
-            format!(
-                "{} · {}/{}",
-                config.device_name,
-                pair.left + 1,
-                pair.right + 1
-            )
-        })
+        (!output.status().needs_reconnect)
+            .then(|| format!("{} · {}", channel_label(pair), config.device_name))
     }
 
     pub fn device_details(&self, ui: &mut Ui) {
@@ -4248,12 +4314,7 @@ impl Playback {
                     ("Cue", self.cue_output().unwrap_or_else(|| "Off".to_owned())),
                     (
                         "Output layout",
-                        format!(
-                            "{} channels  ·  L {} / R {}",
-                            cfg.channels,
-                            cfg.pair.left + 1,
-                            cfg.pair.right + 1
-                        ),
+                        format!("{} channels  ·  {}", cfg.channels, channel_label(cfg.pair)),
                     ),
                     ("Buffer", frame_duration(buffer, cfg.sample_rate)),
                     ("Reported latency", frame_duration(latency, cfg.sample_rate)),
@@ -4792,26 +4853,29 @@ fn select_device<'a>(
 }
 
 fn cue_channels(ui: &mut Ui, draft: &mut OutputSettings, channels: u16, names: &[String]) {
-    let mut free = (0..channels).filter(|ch| *ch != draft.pair.left && *ch != draft.pair.right);
-    let available = free.next().map(|left| (left, free.next().unwrap_or(left)));
+    let available = output_routing::choices(channels)
+        .find(|pair| !pair.overlaps(draft.pair))
+        .or_else(|| {
+            let mut free =
+                (0..channels).filter(|ch| *ch != draft.pair.left && *ch != draft.pair.right);
+            let left = free.next()?;
+            Some(ChannelPair {
+                left,
+                right: free.next().unwrap_or(left),
+            })
+        });
     let mut enabled = draft.cue_pair.is_some();
     if ui
         .add_enabled(
-            available.is_some() || enabled,
+            (channels > 2 && available.is_some()) || enabled,
             egui::Checkbox::new(&mut enabled, "Separate Cue output"),
         )
         .changed()
     {
-        draft.cue_pair = available
-            .filter(|_| enabled)
-            .map(|(left, right)| ChannelPair { left, right });
+        draft.cue_pair = available.filter(|_| enabled);
     }
     if let Some(cue) = &mut draft.cue_pair {
-        ui.horizontal_wrapped(|ui| {
-            output_routing::pair_picker(ui, "Cue", cue, Some(draft.pair), channels, names);
-            channel(ui, "Cue left", &mut cue.left, channels);
-            channel(ui, "Cue right", &mut cue.right, channels);
-        });
+        output_routing::pair_picker(ui, "Cue", cue, Some(draft.pair), channels, names);
     }
 }
 

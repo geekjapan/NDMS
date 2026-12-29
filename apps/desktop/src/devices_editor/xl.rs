@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// EQ and Auto Filter XL follows Nota DeviceChainView.Xl at ea4778c2.
+// EQ, Auto Filter and Lens XL follow Nota DeviceChainView.Xl at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use eframe::egui::{self, Rect, Ui};
@@ -26,7 +26,7 @@ pub(super) enum Placement {
 }
 
 pub(super) fn view(card: Card<'_>) -> Option<(usize, Size)> {
-    if !matches!(kind(card), Some(0 | 7 | 13)) {
+    if !matches!(kind(card), Some(0 | 7 | 13 | 22)) {
         return None;
     }
     let (index, small) = effect_panel::compact_view(card)?;
