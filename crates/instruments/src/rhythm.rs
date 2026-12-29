@@ -94,6 +94,36 @@ pub(crate) const REGISTRATION: Registration = Registration {
     parameters: PARAMETERS,
 };
 
+pub(crate) fn compatible_control_edit(
+    before: Option<&[u8]>,
+    after: Option<&[u8]>,
+) -> Result<bool, InstrumentError> {
+    fn structure(data: Option<&[u8]>) -> Result<Vec<u8>, InstrumentError> {
+        let state = State::read(data, STATE_CHECK_RATE)?;
+        let mut bytes = data.map_or_else(|| state.initial_bytes(), <[u8]>::to_vec);
+        // Compare all pattern, kit, source, routing and opaque effect bytes.
+        // Only live macro targets can move inside an otherwise identical chain.
+        for route in state.macros.iter().flatten() {
+            if let Target::Effect {
+                pad,
+                insert,
+                parameter,
+            } = route.target
+            {
+                let start = state.effects[pad][insert].offset;
+                let count = u32::from_le_bytes(bytes[start - 4..start].try_into().unwrap());
+                if parameter < count {
+                    let at = start + parameter as usize * 4;
+                    bytes[at..at + 4].fill(0);
+                }
+            }
+        }
+        bytes.drain(..4 + state.stored_parameters * 4 + 1);
+        Ok(bytes)
+    }
+    Ok(structure(before)? == structure(after)?)
+}
+
 pub(crate) fn parameter_values(data: Option<&[u8]>) -> Result<Vec<f32>, InstrumentError> {
     Ok(State::read(data, STATE_CHECK_RATE)?.values.to_vec())
 }
@@ -275,7 +305,8 @@ impl State {
                 let offset = effect.offset;
                 let opaque = !effect.state.is_empty();
                 match effect.prepare(sample_rate) {
-                    Ok(effect) => chain.push(VoiceInsert {
+                    Ok((effect, params)) => chain.push(VoiceInsert {
+                        params,
                         kind,
                         offset,
                         opaque,
@@ -313,6 +344,7 @@ struct PadEffect<'a> {
 }
 
 struct VoiceInsert {
+    params: Vec<f32>,
     kind: u32,
     offset: usize,
     opaque: bool,
@@ -322,7 +354,7 @@ struct VoiceInsert {
 }
 
 impl PadEffect<'_> {
-    fn prepare(self, sample_rate: f64) -> Result<Effect, InstrumentError> {
+    fn prepare(self, sample_rate: f64) -> Result<(Effect, Vec<f32>), InstrumentError> {
         let defaults = ndms_effects::builtin_parameters(self.kind)
             .ok_or(InstrumentError::Unsupported("Rhythm pad effect identifier"))?;
         if self.values.len() / 4 > defaults.len() {
@@ -330,7 +362,7 @@ impl PadEffect<'_> {
                 "Rhythm pad effect parameter layout",
             ));
         }
-        let params = self
+        let mut params = self
             .values
             .chunks_exact(4)
             .zip(defaults)
@@ -343,13 +375,18 @@ impl PadEffect<'_> {
                 }
             })
             .collect::<Vec<_>>();
-        Effect::prepare_with_state(
+        let effect = Effect::prepare_with_state(
             &json!({"builtinKind": self.kind, "params": params}),
             Some(self.state),
             sample_rate,
             CHUNK,
         )
-        .map_err(|_| InstrumentError::Unsupported("Rhythm pad effect state"))
+        .map_err(|_| InstrumentError::Unsupported("Rhythm pad effect state"))?;
+        params.extend(defaults[params.len()..].iter().map(|info| info.default));
+        if self.kind == 16 && self.values.len() / 4 <= 10 {
+            params[10] = 0.; // short EQ Three records use Classic mode
+        }
+        Ok((effect, params))
     }
 }
 
@@ -824,6 +861,27 @@ impl Rhythm {
             armed: true,
             rng: SEED,
         })
+    }
+
+    // Macro values and their destinations are saved independently. A later
+    // direct edit can leave a destination different from the knob's mapping.
+    pub(crate) fn restore_controls(&mut self, next: &Self) {
+        for (index, value) in next.values.iter().copied().enumerate() {
+            self.set_control(index, value);
+        }
+        for route in next.macros.iter().flatten() {
+            if let Target::Effect {
+                pad,
+                insert,
+                parameter,
+            } = route.target
+            {
+                let value = next.effects[pad][insert].params[parameter as usize];
+                let fx = &mut self.effects[pad][insert];
+                fx.params[parameter as usize] = value;
+                fx.effect.set_parameter(parameter, value);
+            }
+        }
     }
 
     pub(crate) fn continue_pattern_from(&mut self, previous: &Self) {

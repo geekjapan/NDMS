@@ -267,3 +267,50 @@ fn macro_write_extends_short_native_records_without_dropping_trailing_state() {
         updated
     );
 }
+
+#[test]
+fn handoff_restores_authored_targets_even_when_the_macro_knob_did_not_move() {
+    use ndms_instruments::compatible_control_edit;
+    use ndms_project::ProjectDocument;
+    let kit = mapped_kit(&[
+        [0, 0, u32::MAX, 5, 0, 1_f32.to_bits(), 0],
+        [0, 0, 1, 0, 0, (-12_f32).to_bits(), 0],
+    ]);
+    let mut old = new(Some(&kit), Value::Null, 48000).unwrap();
+    let mut next = new(Some(&kit), Value::Null, 48000).unwrap();
+    let mut reference = new(Some(&kit), Value::Null, 48000).unwrap();
+    assert_no_heap(|| {
+        for drum in [&mut old, &mut reference] {
+            drum.set_automated_parameter(85, 1.);
+            render::<93>(drum, Some(36));
+        }
+        reference.set_automated_parameter(85, 0.);
+        reference.set_automated_parameter(5, 0.8);
+        next.continue_midi_routing_from(&mut old);
+        let actual = render::<512>(&mut next, None);
+        assert!(actual.iter().flatten().any(|x| x.abs() > 0.01));
+        assert_eq!(actual, render::<512>(&mut reference, None));
+    });
+    let bundle = |state: &[u8]| {
+        let (doc, id) = ProjectDocument::new().with_plugin_state(state).unwrap();
+        (doc, json!({"kind":12,"state":id}))
+    };
+    let (before, a) = bundle(&kit);
+    let fits = |state: &[u8]| {
+        let (after, b) = bundle(state);
+        compatible_control_edit(12, (&before, &a), (&after, &b)).unwrap()
+    };
+    assert!(fits(
+        &with_parameter_value(12, Some(&kit), 85, 0.5).unwrap()
+    ));
+    assert!(fits(&with_parameter_value(12, Some(&kit), 93, 1.).unwrap()));
+    for at in [
+        4 + 95 * 4 + 4,
+        4 + 95 * 4 + 4 + 1536,
+        kit.windows(4).position(|w| w == b"RMC1").unwrap() + 8,
+    ] {
+        let mut other = kit.clone();
+        other[at] ^= 1;
+        assert!(!fits(&other));
+    }
+}
