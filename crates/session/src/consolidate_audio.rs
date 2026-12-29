@@ -409,23 +409,32 @@ impl ProjectSession {
                 placement.end(),
                 geometry.sample_rate,
             )?;
-            if sampler.is_some()
-                && row["reversed"] == true
+            let reversed = row["reversed"] == true;
+            if let Some((device, _)) = sampler
+                && (reversed || row["warpMode"] == 5)
                 && row["warpEnabled"]
                     .as_i64()
                     .is_some_and(|enabled| enabled != 0)
-                && row["loopTiming"].is_null()
-                && row["retainedTiming"].is_null()
-                && let Some(region) = reversed_sampler_region(
-                    &row,
-                    geometry,
-                    input.validated_warp_beats(&row, &bounce.clock)?,
-                )?
             {
+                let beats = input.validated_warp_beats(&row, &bounce.clock)?;
+                let region = sampler_source_region(&row, geometry, beats)?;
                 let (mut audio, channels) = input.read_regions(std::slice::from_ref(&region))?;
-                audio.frames.reverse();
+                let program = if reversed {
+                    audio.frames.reverse();
+                    None
+                } else {
+                    let start = number(&row, "warpPlayStart", 0.)?;
+                    let end = number(&row, "warpPlayEnd", 0.)?;
+                    let span = if end > start { end - start } else { beats };
+                    let duration = region.len() as f64 / f64::from(geometry.sample_rate);
+                    let mut program = SamplerProgram::default();
+                    program.source_bpm = (span * 60. / duration).clamp(20., 400.);
+                    Some((device, program))
+                };
                 let asset = PreparedAudio::stage(Arc::new(audio), channels)?;
-                return assignment.prepare(asset).map(|(preview, _)| preview);
+                return assignment
+                    .prepare_with_sampler_program(asset, program)
+                    .map(|(preview, _)| preview);
             }
             let channels = match &input {
                 Input::Resident(_, channels) => *channels,
@@ -507,12 +516,12 @@ fn sampler_clip_root(
     Ok((controls[pitch_track] == 1.).then_some((60. - pitch) as u8))
 }
 
-// Nota ea4778c2's ClipAudioExport crops by the play window proportions before reversing PCM.
-fn reversed_sampler_region(
+// ClipAudioExport crops the original PCM proportionally for reverse and Re-Pitch.
+fn sampler_source_region(
     row: &Value,
     geometry: AudioGeometry,
     beats: f64,
-) -> Result<Option<Range<usize>>, SessionError> {
+) -> Result<Range<usize>, SessionError> {
     let (offset, frames) = source_region(row, geometry.frames)?;
     let start = (number(row, "warpPlayStart", 0.)? / beats).clamp(0., 1.);
     let end = number(row, "warpPlayEnd", 0.)?;
@@ -524,7 +533,10 @@ fn reversed_sampler_region(
     let frame =
         |fraction: f64| offset as usize + (frames as f64 * fraction).round_ties_even() as usize;
     let region = frame(start)..frame(end);
-    Ok((!region.is_empty() && region.len() <= MAX_BOUNCE_FRAMES).then_some(region))
+    if region.is_empty() || region.len() > MAX_BOUNCE_FRAMES {
+        return Err(SessionError::InvalidEdit("invalid sampler source length"));
+    }
+    Ok(region)
 }
 
 struct SamplerWarp {
