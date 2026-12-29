@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_engine::{MidiPreview, RenderError, Renderer};
+use ndms_engine::{GraphMap, MidiPreview, RenderError, Renderer};
 use ndms_project::ProjectDocument;
 use serde_json::json;
 
-use super::{FIRST, RATE, memory_operations, revision};
+use super::{FIRST, RATE, memory_operations, publish_version, renderer, revision};
 use ndms_realtime::{PublishError, connect};
 
 fn document(pitch: Option<u8>, looped: bool) -> ProjectDocument {
@@ -352,9 +352,7 @@ fn a_future_note_preview_and_commit_play_the_new_pitch_without_interrupting_the_
                 .unwrap();
         }
         if block == 10 {
-            control
-                .publish_midi_notes(revision(2), Renderer::prepare(&edited, RATE).unwrap())
-                .unwrap();
+            publish_version(&mut control, revision(2), &base, &edited);
         }
         let mut expected = [[0.0; 2]; 128];
         let mut actual = expected;
@@ -453,13 +451,9 @@ fn compare_note_edit(
                 .unwrap();
         }
         if block == commit_block {
-            control
-                .publish_midi_notes(revision(2), Renderer::prepare(&edited, RATE).unwrap())
-                .unwrap();
+            publish_version(&mut control, revision(2), &base, &edited);
             if matches!(publication, Publication::CommitThenRoute) {
-                control
-                    .publish_routing_edit(revision(3), Renderer::prepare(&edited, RATE).unwrap())
-                    .unwrap();
+                publish_version(&mut control, revision(3), &edited, &edited);
             }
         }
         let mut expected = [[0.0; 2]; 500];
@@ -520,9 +514,7 @@ fn editing_at_the_wrap_releases_the_outgoing_chord_and_preserves_live_input() {
                     control.snapshot().position,
                     if start == 0.0 { 0 } else { 3000 }
                 );
-                control
-                    .publish_midi_notes(revision(2), Renderer::prepare(&edited, RATE).unwrap())
-                    .unwrap();
+                publish_version(&mut control, revision(2), &base, &edited);
             }
             if block == 13 {
                 control
@@ -635,23 +627,24 @@ fn adding_a_midi_route_after_an_insertion_forwards_the_original_release() {
             .as_array_mut()
             .unwrap()
             .push(json!({"type":1,"instrument":{"kind":19},"midiFromTracks":sources}));
-        Renderer::prepare(&doc.with_manifest(manifest).unwrap(), RATE).unwrap()
+        doc.with_manifest(manifest).unwrap()
     };
-    let (mut control, mut audio) = connect(make(false, false), FIRST);
+    let base = make(false, false);
+    let (mut control, mut audio) = connect(renderer(&base), FIRST);
     let (tx, mut rx) = rtrb::RingBuffer::new(16);
     control.play();
     let mut block = [[0.0; 2]; 500];
     for _ in 0..6 {
         audio.process(&mut block);
     }
-    control
-        .publish_midi_notes(revision(2), make(true, false))
-        .unwrap();
+    let edited = make(true, false);
+    publish_version(&mut control, revision(2), &base, &edited);
     assert_eq!(memory_operations(|| audio.process(&mut block)), (0, 0));
-    let mut routed = make(true, true);
+    let connected = make(true, true);
+    let mut routed = renderer(&connected);
     assert!(routed.connect_external_midi(1, Box::new(Sink(tx))));
     control
-        .publish_external_routes(revision(3), routed)
+        .publish_edit(revision(3), routed, GraphMap::in_place(&edited, &connected))
         .unwrap();
     for _ in 0..8 {
         assert_eq!(memory_operations(|| audio.process(&mut block)), (0, 0));

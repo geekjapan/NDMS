@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use ndms_custom::{Approval, Program, ProgramDigest, SavedState};
-use ndms_engine::Renderer;
 use ndms_engine::custom::{
     CustomPrograms, CustomSample, CustomTelemetry, DIGEST_FIELD, INSTANCE_FIELD,
 };
+use ndms_engine::{GraphMap, Renderer};
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
 use serde_json::{Value, json};
@@ -289,8 +289,8 @@ fn routing_chases_held_notes_for_custom_sources_and_midi_processors() {
             json!([reference("kind", 7, 2, TRANSPOSE)]),
         ),
     ] {
-        let render = |volume: f64| {
-            let doc = ProjectDocument::new()
+        let song = |volume: f64| {
+            ProjectDocument::new()
                 .with_manifest(json!({
                     "formatVersion":39,"transport":{"bpm":120},
                     "tracks":[{"type":1,"volume":volume,"pan":0,
@@ -298,19 +298,15 @@ fn routing_chases_held_notes_for_custom_sources_and_midi_processors() {
                         "midiClips":[{"startBeat":0.0,"lengthBeats":1.0,"active":true,
                         "notes":[{"pitch":60,"start":0.0,"length":0.25,"velocity":1.0}]}]}]
                 }))
-                .unwrap();
-            Renderer::prepare_with_custom(&doc, RATE, &programs).unwrap()
+                .unwrap()
         };
-        let mut before = render(1.0);
-        let mut after = render(0.5);
+        let (loud, quiet) = (song(1.0), song(0.5));
+        let mut before = Renderer::prepare_with_custom(&loud, RATE, &programs).unwrap();
+        let mut after = Renderer::prepare_with_custom(&quiet, RATE, &programs).unwrap();
         let mut block = [[0.0; 2]; 128];
         before.process(&mut block);
         assert!(block.iter().flatten().any(|v| v.abs() > 1e-5));
-        if after.continue_routing_from(&mut before) {
-            after.continue_session_wires(&mut before, true);
-        } else {
-            after.seek_for_graph_install(before.position());
-        }
+        assert!(after.continue_from(&mut before, &GraphMap::in_place(&loud, &quiet)));
         after.process(&mut block);
         assert!(
             block.iter().flatten().any(|v| v.abs() > 1e-5),
@@ -410,6 +406,14 @@ const MIDI_WITH_ECHO: &str = r#"
 "#;
 
 fn midi_lifecycle_graph(script: &str, bypassed: bool) -> (Renderer, Arc<CustomTelemetry>) {
+    let (_, renderer, telemetry) = midi_lifecycle_song(script, bypassed);
+    (renderer, telemetry)
+}
+
+fn midi_lifecycle_song(
+    script: &str,
+    bypassed: bool,
+) -> (ProjectDocument, Renderer, Arc<CustomTelemetry>) {
     let voice = ndms_custom::compiler::compile(MIDI_LIFECYCLE_VOICE).unwrap();
     let script = ndms_custom::compiler::compile(script).unwrap();
     let mut programs = CustomPrograms::default();
@@ -426,10 +430,8 @@ fn midi_lifecycle_graph(script: &str, bypassed: bool) -> (Renderer, Arc<CustomTe
             }]}),
         )
         .unwrap();
-    (
-        Renderer::prepare_with_custom(&doc, RATE, &programs).unwrap(),
-        telemetry,
-    )
+    let renderer = Renderer::prepare_with_custom(&doc, RATE, &programs).unwrap();
+    (doc, renderer, telemetry)
 }
 
 /// A Custom MIDI effect counts its own samples (Nota CustomMidiEffectDsp.cpp 484), so what it
@@ -547,11 +549,11 @@ fn f2372_live_graph_edit_discards_held_output_and_delayed_echo() {
     "#;
 
     for bypassed in [false, true] {
-        let (mut before, _) = midi_lifecycle_graph(MIDI_WITH_ECHO, false);
+        let (played, mut before, _) = midi_lifecycle_song(MIDI_WITH_ECHO, false);
         live_note(&mut before, true, 1, 60);
         assert_eq!(lifecycle_block(&mut before, false), [gated_pitch(67); 128]);
 
-        let (mut graph, _) = midi_lifecycle_graph(
+        let (edited, mut graph, _) = midi_lifecycle_song(
             if bypassed {
                 MIDI_WITH_ECHO
             } else {
@@ -559,11 +561,7 @@ fn f2372_live_graph_edit_discards_held_output_and_delayed_echo() {
             },
             bypassed,
         );
-        if graph.continue_routing_from(&mut before) {
-            graph.continue_session_wires(&mut before, true);
-        } else {
-            graph.seek_for_graph_install(before.position());
-        }
+        assert!(graph.continue_from(&mut before, &GraphMap::in_place(&played, &edited)));
         drop(before);
 
         assert_eq!(graph.position(), 128);

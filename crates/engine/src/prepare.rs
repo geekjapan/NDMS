@@ -155,7 +155,6 @@ pub(super) fn renderer(
     let tempo = TempoMap::from_manifest(manifest)?;
     let loop_window = loop_window(transport, &tempo, sample_rate)?;
     let tracks = list(manifest, "tracks")?;
-    let chases_external_routes = tracks.iter().any(|track| track["instrument"]["kind"] == 19);
     for (index, track) in tracks.iter().enumerate() {
         if !track["frozenState"].is_null() && !frozen.contains_key(&index) {
             let state = Frozen::read_track(doc, index, sample_rate)?;
@@ -304,19 +303,13 @@ pub(super) fn renderer(
                 track["instrument"]["bypassed"].as_bool() == Some(true),
                 automation,
                 prepare_midi_clip_volume(track, &tempo, sample_rate)?,
-            );
+            )?;
             if instrument.bypassed
                 && track["instrument"]["kind"].as_i64() == Some(-1)
                 && track["instrument"]["pluginId"].is_string()
             {
                 instrument.loading_midi =
                     Some(ndms_racks::LoadingMidi::new().map_err(RenderError::MidiAllocation)?);
-            }
-            if chases_external_routes {
-                instrument.wire = Some(crate::instrument::SourceWire::new(matches!(
-                    instrument.instrument,
-                    TrackInstrument::ExternalMidi(_)
-                ))?);
             }
             prepared.push(TrackSource::Instrument(Box::new(instrument)));
             continue;

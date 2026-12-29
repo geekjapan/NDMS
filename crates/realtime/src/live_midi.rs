@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use ndms_engine::{
     ControllerReceipts, LIVE_MIDI_CAPACITY, LiveMidiError, LiveMidiEvent, LiveMidiKind,
-    MidiWireEvent, Renderer,
+    MidiWireEvent, Renderer, TrackMap,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -89,6 +89,14 @@ impl LiveControl {
     }
 }
 
+/// Where the tracks of an earlier graph sit now.
+#[derive(Clone)]
+pub(crate) struct Layout {
+    /// The last revision with this track order.
+    pub until: u64,
+    pub tracks: TrackMap,
+}
+
 pub(crate) struct LiveAudio {
     pending: Consumer<Queued>,
     loss: Arc<Loss>,
@@ -110,8 +118,7 @@ impl LiveAudio {
         &mut self,
         active: GraphStamp,
         intent: super::Intent,
-        external_routes_from: Option<GraphStamp>,
-        notes_from: Option<GraphStamp>,
+        (continued_from, layouts): (Option<GraphStamp>, &[Layout]),
         mut count: usize,
         renderer: &mut Renderer,
     ) {
@@ -138,20 +145,19 @@ impl LiveAudio {
                 .read_chunk(message.size)
                 .expect("atomic MIDI batch");
             count -= message.size;
-            // A note-only publication keeps the same live instruments and inputs.
+            // An edit keeps the live instruments and inputs, as Nota does.
             // Late releases submitted against an old stamp still need their owner check.
-            let current = active == desired
-                && (intent.renders(message.stamp)
-                    || message.was_current
-                        && notes_from.is_some_and(|first| {
-                            message.stamp.generation == active.generation
-                                && (first..=active).contains(&message.stamp)
-                        }));
             let continued = active.generation == desired.generation
-                && external_routes_from.is_some_and(|first| {
+                && continued_from.is_some_and(|first| {
                     message.stamp.generation == first.generation
                         && (first..=active).contains(&message.stamp)
                 });
+            let current = active == desired
+                && (intent.renders(message.stamp) || message.was_current && continued);
+            // Edits may have moved the track since the event was sent.
+            let layout = (layouts.iter())
+                .find(|layout| continued && message.stamp.revision <= layout.until)
+                .map(|layout| &layout.tracks);
             let same_generation = active == desired
                 && message.stamp.generation == active.generation
                 && message.stamp <= active;
@@ -161,8 +167,14 @@ impl LiveAudio {
                 continue;
             }
             let mut accepted = 0;
-            for entry in received {
+            for mut entry in received {
                 let revision = entry.stamp.revision;
+                if let Some(tracks) = layout {
+                    let Some(track) = tracks.next(entry.event.track()) else {
+                        continue;
+                    };
+                    entry.event = entry.event.on_track(track);
+                }
                 let preserve_release =
                     if same_generation && !current && entry.event.is_key_release() {
                         renderer

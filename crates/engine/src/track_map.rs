@@ -30,6 +30,19 @@ impl TrackMap {
         self.previous.get(next).copied().flatten()
     }
 
+    /// This map followed by `later`, which starts from its next graph.
+    pub fn then(&self, later: &Self) -> Self {
+        let through = |tracks: &[Option<usize>], onward: &Self, look: fn(&Self, usize) -> _| {
+            (tracks.iter())
+                .map(|track| track.and_then(|track| look(onward, track)))
+                .collect()
+        };
+        Self {
+            next: through(&self.next, later, Self::next),
+            previous: through(&later.previous, self, Self::previous),
+        }
+    }
+
     pub(crate) fn previous_len(&self) -> usize {
         self.next.len()
     }
@@ -61,6 +74,13 @@ mod tests {
             [Some(2), None, Some(0), None]
         );
         assert!(!map.is_identity());
+    }
+
+    #[test]
+    fn two_maps_in_a_row_equal_the_map_between_their_ends() {
+        let lists: [&[&str]; 3] = [&["a", "b", "c"], &["c", "new", "a"], &["a", "other", "c"]];
+        let steps = [0, 1].map(|step| TrackMap::new(lists[step], lists[step + 1]));
+        assert_eq!(steps[0].then(&steps[1]), TrackMap::new(lists[0], lists[2]));
     }
 
     #[test]

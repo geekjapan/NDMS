@@ -345,7 +345,7 @@ impl Playback {
         session: &ndms_session::ProjectSession,
         bus: Option<ndms_engine::NodeId>,
     ) {
-        self.take_tracks = Some(super::track_order(session));
+        self.carrying_take = true;
         self.take_source = match bus {
             Some(ndms_engine::NodeId::Track(track)) => session.track_id(track),
             _ => None,
@@ -354,7 +354,7 @@ impl Playback {
 
     /// Let the next publication end the running take.
     pub(crate) fn leave_take(&mut self) {
-        self.take_tracks = None;
+        self.carrying_take = false;
     }
 
     /// Whether hosted plug-ins sound in the playing graph. An edit starts them again.
@@ -407,6 +407,7 @@ impl Playback {
         renderer.set_hardware_monitor_routes(Self::hardware_monitor_routes(session));
         self.mixer_reader = Some((stamp, renderer.observe_mixer_levels().unwrap()));
         self.output = Some(negotiation.open_prepared(renderer, stamp).unwrap());
+        self.published = Some(super::GraphSource::new(session, doc.into_owned()).into());
         self.graph_target = Some(stamp);
         self.unpublished_non_routing_edit = None;
     }
@@ -418,9 +419,12 @@ impl Playback {
         session: &ndms_session::ProjectSession,
     ) -> ndms_io::StepClock {
         let stamp = super::stamp(session);
-        let renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+        let document = Self::live_recording_document(session).unwrap();
+        let mut renderer = ndms_engine::Renderer::prepare(&document, 48_000).unwrap();
+        self.device_meters = super::DeviceMeters::observe(&mut renderer, stamp).unwrap();
         let (output, clock) = ndms_io::Output::open_stepped(renderer, stamp);
         self.output = Some(output);
+        self.published = Some(super::GraphSource::new(session, document.into_owned()).into());
         self.graph_target = Some(stamp);
         clock
     }
@@ -970,6 +974,7 @@ mod tests {
                 active: Some(0),
                 pending: None,
                 position_millibeats: None,
+                current: true,
             },
         );
         assert!(p.queue_recording_boundary(&session, plan, false).unwrap());

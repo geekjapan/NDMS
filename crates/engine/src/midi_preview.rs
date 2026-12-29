@@ -359,35 +359,6 @@ impl MidiPreview {
 }
 
 impl Renderer {
-    /// Both graphs must differ only in arrangement notes. The caller has
-    /// already positioned the replacement for a normal seek if voices changed.
-    pub fn continue_midi_notes_from(&mut self, previous: &mut Self) -> bool {
-        if self.position != previous.position || self.sample_rate != previous.sample_rate {
-            return false;
-        }
-        self.continue_gate_audio(previous);
-        let (Some(next), Some(old)) = (&mut self.midi, &mut previous.midi) else {
-            return false;
-        };
-        let phase = previous.tempo.sample_phase();
-        if old.clears_last_note(&next.timeline) {
-            return false;
-        }
-        if !old.reconcile_arrangement(
-            &mut next.timeline,
-            &mut next.player,
-            self.position,
-            phase,
-            (Some, |_| true),
-        ) || !self.continue_routing_from(previous)
-        {
-            return false;
-        }
-        self.set_sample_phase(phase);
-        self.continue_session_wires(previous, true);
-        true
-    }
-
     /// Install a staged edit and return the previous data in the same storage.
     /// The preview must describe the same graph, with only its schedule, envelope or lane edited.
     pub fn swap_midi_preview(&mut self, prepared: &mut MidiPreview) -> bool {

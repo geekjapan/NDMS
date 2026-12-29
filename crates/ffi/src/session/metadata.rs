@@ -132,19 +132,17 @@ fn remap_scene_rows(
 fn insert_row(engine: &mut Engine, at: i32, content: RowContent<'_>) -> Result<i32> {
     let map = |old| Some(old + i32::from(old >= at));
     let waiting = crate::recording::session::has_waiting_landing(engine);
-    engine.edit_inserting_scene(usize::try_from(at).map_err(|_| INVALID)?, |engine| {
-        engine.edit_manifest(|doc| {
-            let count = scene_count(doc);
-            if !(0..=count).contains(&at)
-                || count >= MAX_SCENES
-                || content.scene().is_some_and(|from| !in_scene(doc, from))
-            {
-                return Err(INVALID);
-            }
-            remap_scene_rows(doc, map, at, content)?;
-            doc["sceneCount"] = json!(count + 1);
-            Ok(at)
-        })
+    engine.edit_manifest(|doc| {
+        let count = scene_count(doc);
+        if !(0..=count).contains(&at)
+            || count >= MAX_SCENES
+            || content.scene().is_some_and(|from| !in_scene(doc, from))
+        {
+            return Err(INVALID);
+        }
+        remap_scene_rows(doc, map, at, content)?;
+        doc["sceneCount"] = json!(count + 1);
+        Ok(at)
     })?;
     crate::recording::session::remap_scenes(engine, map, waiting)?;
     Ok(at)

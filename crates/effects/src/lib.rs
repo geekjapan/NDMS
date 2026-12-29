@@ -262,6 +262,9 @@ pub trait Processor: Send + std::any::Any {
     /// other device by [`ProcessContext::beats_per_bar`]. Without it they use that too.
     fn set_bar_numerator(&mut self, _numerator: u32) {}
 
+    /// The key input was removed. Go on as without one.
+    fn disconnect_midi_key(&mut self) {}
+
     /// Read-only CV value from the last completed processing span.
     fn cv_output(&self, _index: u32) -> Option<f32> {
         None
@@ -897,6 +900,14 @@ impl Effect {
     pub fn set_bar_numerator(&mut self, numerator: u32) {
         if let Some(processor) = self.processor.as_deref_mut() {
             processor.set_bar_numerator(numerator);
+        }
+    }
+
+    /// Nota gives a device without a key source an empty key in every block
+    /// (render/RenderSessionAndMonitor.cpp 481-485).
+    pub fn disconnect_midi_key(&mut self) {
+        if let Some(processor) = self.processor.as_deref_mut() {
+            processor.disconnect_midi_key();
         }
     }
 

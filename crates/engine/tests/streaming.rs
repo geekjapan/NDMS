@@ -133,11 +133,7 @@ fn paused_attach_warms_only_the_current_span_at_high_playback_rates() {
     let looped = doc.with_manifest(manifest).unwrap();
     let live = disk(&looped);
     let candidate = disk(&looped);
-    assert!(
-        candidate
-            .hosted_attach_stream_pages_ready(&live, 1024)
-            .unwrap()
-    );
+    assert!(candidate.stream_pages_ready(&live, 1024, None).unwrap());
 }
 
 #[test]
@@ -155,11 +151,7 @@ fn attach_only_requests_the_loop_head_when_this_callback_wraps() {
     // Prepare with only the current page warm, independent of transport loop priming.
     let candidate = disk(&doc);
     live.seek((end - 128) as u64);
-    let ready = |frames| {
-        candidate
-            .hosted_attach_stream_pages_ready(&live, frames)
-            .unwrap()
-    };
+    let ready = |frames| candidate.stream_pages_ready(&live, frames, None).unwrap();
     assert!(!ready(1024));
     candidate.preload_streaming_at(live.position()).unwrap();
     assert!(ready(128));
@@ -167,11 +159,7 @@ fn attach_only_requests_the_loop_head_when_this_callback_wraps() {
     candidate.preload_streaming_at(start as u64).unwrap();
     assert!(ready(256));
     candidate.stream_cancellation().unwrap().cancel();
-    assert!(
-        candidate
-            .hosted_attach_stream_pages_ready(&live, 256)
-            .is_err()
-    );
+    assert!(candidate.stream_pages_ready(&live, 256, None).is_err());
 }
 
 #[test]

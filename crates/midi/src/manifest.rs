@@ -121,8 +121,8 @@ pub(crate) fn parse(
             slots.push(Slot {
                 scene,
                 voices: match &content {
-                    SlotContent::Midi(clip) => crate::voices([clip]),
-                    SlotContent::Audio(_) => 0,
+                    SlotContent::Midi(clip) => crate::Voices::new(destination, [clip]),
+                    SlotContent::Audio(_) => crate::Voices::default(),
                 },
                 content,
                 rules: SlotRules {
@@ -205,7 +205,7 @@ pub(crate) fn parse(
         tracks.push(Track {
             destination,
             kind,
-            arrangement_voices: crate::voices(&arrangements),
+            arrangement_voices: crate::Voices::new(destination, &arrangements),
             arrangements,
             loop_resets,
             slots,

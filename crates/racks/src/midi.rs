@@ -893,7 +893,6 @@ impl MidiRack {
             };
             let bit = 1 << pitch;
             if id == note_id
-                && note.track == event.track
                 && note.role == event.role
                 && note.channel == event.channel
                 && pitches & bit == 0
@@ -962,7 +961,8 @@ fn same_note(a: MidiEvent, b: MidiEvent) -> bool {
     let Some((_, id_b, pitch_b, _)) = note_parts(b) else {
         return false;
     };
-    (id_a, pitch_a, a.track, a.role, a.channel) == (id_b, pitch_b, b.track, b.role, b.channel)
+    // The index of the track can change while a note is held.
+    (id_a, pitch_a, a.role, a.channel) == (id_b, pitch_b, b.role, b.channel)
 }
 
 fn push(pool: &mut Vec<Tagged>, event: MidiEvent, overflow: &mut Option<MidiEvent>) {

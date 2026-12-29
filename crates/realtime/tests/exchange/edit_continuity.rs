@@ -26,6 +26,7 @@ struct Song {
     sample: String,
     drum: String,
     instrument_rack: String,
+    midi_rack: String,
     audio_rack: String,
 }
 
@@ -76,6 +77,14 @@ impl Song {
         let (base, instrument_rack) = base
             .with_plugin_state(&instrument_rack.encode().unwrap())
             .unwrap();
+        let mut midi_rack = RackState::empty(RackKind::Midi);
+        midi_rack.chains = vec![Chain {
+            midi: vec![effect(0)],
+            ..Chain::default()
+        }];
+        let (base, midi_rack) = base
+            .with_plugin_state(&midi_rack.encode().unwrap())
+            .unwrap();
         let (base, audio_rack) = base
             .with_plugin_state(&audio_rack.encode().unwrap())
             .unwrap();
@@ -84,6 +93,7 @@ impl Song {
             sample,
             drum,
             instrument_rack,
+            midi_rack,
             audio_rack,
         }
     }
@@ -114,6 +124,7 @@ impl Song {
         self.base
             .with_manifest(json!({
                 "formatVersion":39,"sceneCount":2,"transport":{"bpm":120},
+                "session":{"launchQuant":0},
                 "tracks":tracks,"master":master
             }))
             .unwrap()
@@ -124,7 +135,11 @@ impl Song {
         let held = |name: &str| {
             json!({"type":1,"name":name,"volume":0.5,"instrument":{"kind":0},
                 "midiClips":[{"startBeat":0.0,"lengthBeats":16.0,
-                    "notes":[{"pitch":60,"length":16.0},{"pitch":67,"length":16.0}]}]})
+                    "notes":[
+                        {"pitch":60,"length":16.0},
+                        // It ends after the edit, and another one starts.
+                        {"pitch":67,"length":3.0},
+                        {"pitch":70,"start":3.5,"length":4.0}]}]})
         };
         let with = |mut track: Value, key: &str, value: Value| {
             track[key] = value;
@@ -153,6 +168,17 @@ impl Song {
             (
                 "arpeggiator",
                 self.document(&[chord(json!({"kind":0}))], plain.clone()),
+            ),
+            (
+                "MIDI rack",
+                self.document(
+                    &[with(
+                        held("MIDI rack"),
+                        "midiEffects",
+                        json!([{"kind":5},{"kind":6,"state":self.midi_rack},{"kind":3}]),
+                    )],
+                    plain.clone(),
+                ),
             ),
             (
                 "reverb and delay",
@@ -218,9 +244,51 @@ impl Song {
                             "sourceChain":null,"sourceSlot":null,
                             "targetChain":null,"targetSlot":null}]),
                     )],
-                    plain,
+                    plain.clone(),
                 ),
             ),
+            (
+                "articulated voices",
+                self.document(
+                    &[
+                        held("voices"),
+                        with(
+                            with(
+                                held("articulated"),
+                                "articulationMap",
+                                json!({"format":"nota-articulation-map","version":1,
+                                    "articulations":[{"id":1,"trigger":"momentary","actions":[
+                                        {"kind":"keyswitch","data1":24,"data2":1}]}]}),
+                            ),
+                            "midiClips",
+                            json!([{"startBeat":0.0,"lengthBeats":16.0,"notes":[
+                                {"pitch":64,"length":16.0,"articulation":1}]}]),
+                        ),
+                    ],
+                    plain.clone(),
+                ),
+            ),
+            ("metronome click", {
+                let song = self.document(&[], plain.clone());
+                let mut manifest = song.manifest().clone();
+                // The third beat starts 100 frames before the edit.
+                let bpm = 2.0 * 60.0 * f64::from(RATE) / (EDIT_AT - 100) as f64;
+                manifest["transport"] = json!({"bpm":bpm,"metronomeOn":true});
+                song.with_manifest(manifest).unwrap()
+            }),
+            ("Session slots", self.document(&self.slots(), plain)),
+        ]
+    }
+
+    /// Tracks that `launch` plays from the second scene.
+    fn slots(&self) -> [Value; 2] {
+        let notes = json!([{"pitch":60,"length":7.0},{"pitch":67,"length":3.0}]);
+        [
+            json!({"type":1,"name":"MIDI slot","volume":0.5,"instrument":{"kind":0},
+                "midiEffects":[{"kind":0}],"devices":[{"builtinKind":3}],
+                "sessionSlots":[{"scene":1,"lengthBeats":8.0,"notes":notes}]}),
+            json!({"type":0,"name":"audio slot","volume":0.5,"sessionSlots":[{"scene":1,
+                "lengthBeats":3.0,"audio":{"sample":self.sample,"startBeat":0.0}}]}),
         ]
     }
 
@@ -433,6 +501,16 @@ fn render(audio: &mut ndms_realtime::AudioEndpoint, frames: usize) -> Vec<[f32; 
     pcm
 }
 
+/// Queue every slot of the second scene.
+pub(super) fn launch(control: &mut ndms_realtime::Control, document: &ProjectDocument) {
+    let tracks = document.manifest()["tracks"].as_array().unwrap();
+    for (track, row) in tracks.iter().enumerate() {
+        if !row["sessionSlots"].is_null() {
+            control.queue_slot(FIRST, track, 1).unwrap();
+        }
+    }
+}
+
 fn first_difference(actual: &[[f32; 2]], expected: &[[f32; 2]]) -> Option<usize> {
     actual.iter().zip(expected).position(|(a, b)| a != b)
 }
@@ -445,6 +523,7 @@ fn outlives_edits_of_another_track(state: &str) {
         .unwrap();
     let start = || {
         let (mut control, audio) = connect(Renderer::prepare(&document, RATE).unwrap(), FIRST);
+        launch(&mut control, &document);
         control.play();
         (control, audio)
     };
@@ -518,6 +597,7 @@ states! {
     drum_rack_voices_play_on: "drum rack voices",
     instrument_rack_voices_play_on: "instrument rack voices",
     an_arpeggiator_keeps_its_step: "arpeggiator",
+    a_midi_rack_and_random_notes_play_on: "MIDI rack",
     reverb_and_delay_ring_on: "reverb and delay",
     effect_lfos_keep_their_phase: "effect LFO phase",
     a_compressor_keeps_its_envelope: "compressor envelope",
@@ -526,4 +606,7 @@ states! {
     a_return_reverb_rings_on: "return reverb",
     a_master_insert_rings_on: "Master insert",
     an_envelope_modulator_keeps_its_level: "envelope modulator",
+    articulated_voices_play_on: "articulated voices",
+    the_metronome_click_rings_out: "metronome click",
+    session_slots_play_on: "Session slots",
 }

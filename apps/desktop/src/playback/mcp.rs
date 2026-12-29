@@ -337,7 +337,7 @@ fn slot_views(
     slots: &BTreeMap<usize, SlotState>,
 ) -> Option<Vec<SessionSlotView>> {
     let mut views = Vec::new();
-    for (&index, slot) in slots {
+    for (&index, slot) in slots.iter().filter(|(_, slot)| slot.current) {
         let track = session.track_id(index)?;
         if let Some(scene) = slot.active {
             views.push(SessionSlotView {

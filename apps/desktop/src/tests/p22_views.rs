@@ -341,6 +341,7 @@ fn modular_destination_move_reaches_mixer_and_held_session_audio_through_undo() 
         }))
         .unwrap();
     let mut ui = Harness::from_document(document);
+    let mut published = ui.session().document().clone();
     let (renderer, levels, stamp) = graph(ui.session());
     let (mut control, mut audio) = ndms_realtime::connect(renderer, stamp);
     control.play();
@@ -419,7 +420,9 @@ fn modular_destination_move_reaches_mixer_and_held_session_audio_through_undo() 
 
     let (renderer, levels, stamp) = graph(ui.session());
     let previous = control.snapshot().position;
-    control.publish_routing_edit(stamp, renderer).unwrap();
+    let map = ndms_engine::GraphMap::in_place(&published, ui.session().document());
+    published = ui.session().document().clone();
+    control.publish_edit(stamp, renderer, map).unwrap();
     audio.process(&mut pcm);
     assert_eq!(control.snapshot().stamp, stamp);
     assert_eq!(control.snapshot().position, previous + pcm.len() as u64);
@@ -435,7 +438,8 @@ fn modular_destination_move_reaches_mixer_and_held_session_audio_through_undo() 
         json!([true, false, false, false])
     );
     let (renderer, levels, stamp) = graph(ui.session());
-    control.publish_routing_edit(stamp, renderer).unwrap();
+    let map = ndms_engine::GraphMap::in_place(&published, ui.session().document());
+    control.publish_edit(stamp, renderer, map).unwrap();
     audio.process(&mut pcm);
     assert_route(&ui, &pcm, &levels, control.snapshot(), 0);
 

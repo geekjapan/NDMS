@@ -6,10 +6,12 @@ use std::path::Path;
 use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
 
-use ndms_engine::{MixTarget, NodeId, Renderer, SceneError, ScopeSample, SessionTransition};
+use ndms_engine::{
+    GraphMap, MixTarget, NodeId, Renderer, SceneError, ScopeSample, SessionTransition,
+};
 use ndms_project::ProjectDocument;
 use ndms_realtime::{
-    BusCaptureFault, BusCaptureStartError, GraphStamp, PublishError, SessionEventKind,
+    BusCaptureFault, BusCaptureStartError, Control, GraphStamp, PublishError, SessionEventKind,
     SessionMeter, SessionOutcome, SessionSubmitError, connect,
 };
 use serde_json::json;
@@ -85,12 +87,32 @@ fn revision(revision: u64) -> GraphStamp {
     GraphStamp { revision, ..FIRST }
 }
 
+fn renderer(document: &ProjectDocument) -> Renderer {
+    Renderer::prepare(document, RATE).unwrap()
+}
+
+/// Publish the next version of a project whose tracks and devices keep their places.
+fn publish_version(
+    control: &mut Control,
+    stamp: GraphStamp,
+    old: &ProjectDocument,
+    next: &ProjectDocument,
+) {
+    control
+        .publish_edit(stamp, renderer(next), GraphMap::in_place(old, next))
+        .unwrap();
+}
+
 fn session_renderer() -> Renderer {
     session_renderer_at(120)
 }
 
 fn session_renderer_at(bpm: u32) -> Renderer {
-    let document = ProjectDocument::new()
+    renderer(&session_document(bpm))
+}
+
+fn session_document(bpm: u32) -> ProjectDocument {
+    ProjectDocument::new()
         .with_manifest(json!({
             "formatVersion": 39,
             "sceneCount": 2,
@@ -105,8 +127,7 @@ fn session_renderer_at(bpm: u32) -> Renderer {
                 ]
             }]
         }))
-        .unwrap();
-    Renderer::prepare(&document, RATE).unwrap()
+        .unwrap()
 }
 
 #[test]
@@ -583,9 +604,7 @@ fn group_slot_cancel_withdraws_only_the_matching_descendants_at_dispatch() {
     manifest["tracks"][7]["groupId"] = json!(0);
     let changed = document.with_manifest(manifest).unwrap();
     let next = revision(1);
-    control
-        .publish_routing_edit(next, prepare(&changed))
-        .unwrap();
+    publish_version(&mut control, next, &document, &changed);
     control.read_slot(next, 7).unwrap();
     let current = control.cancel_slot_if_pending(next, 0, 1).unwrap();
     control.read_slot(next, 7).unwrap();
@@ -898,7 +917,7 @@ fn audio_slot_length_publication_uses_the_new_loop_with_the_same_clock_and_warp(
     const SWITCH: usize = 6_250;
     const AFTER: usize = 1_300;
     let source = impulse();
-    let prepare = |length| {
+    let version = |length| {
         let mut manifest = source.manifest().clone();
         manifest["sceneCount"] = json!(2);
         let track = &mut manifest["tracks"][0];
@@ -910,15 +929,16 @@ fn audio_slot_length_publication_uses_the_new_loop_with_the_same_clock_and_warp(
             {"scene":0, "lengthBeats":length, "quant":0, "loop":true, "audio":clip},
             {"scene":1, "lengthBeats":0.25, "quant":1, "loop":true, "audio":clip}
         ]);
-        Renderer::prepare(&source.with_manifest(manifest).unwrap(), RATE).unwrap()
+        source.with_manifest(manifest).unwrap()
     };
-    let mut reference = prepare(0.25);
+    let (long, short) = (version(0.5), version(0.25));
+    let mut reference = renderer(&short);
     reference.queue_slot(0, 0).unwrap();
     let mut expected = [[0.; 2]; SWITCH + AFTER];
     reference.process(&mut expected);
     assert!(expected[SWITCH..].iter().any(|frame| *frame != [0.; 2]));
 
-    let (mut control, mut audio) = connect(prepare(0.5), FIRST);
+    let (mut control, mut audio) = connect(renderer(&long), FIRST);
     control.play();
     control.queue_slot(FIRST, 0, 0).unwrap();
     let mut initial = [[0.; 2]; SWITCH];
@@ -943,9 +963,7 @@ fn audio_slot_length_publication_uses_the_new_loop_with_the_same_clock_and_warp(
     );
 
     let stamp = revision(1);
-    control
-        .publish_session_slot_length(stamp, prepare(0.25), (0, 0))
-        .unwrap();
+    publish_version(&mut control, stamp, &long, &short);
     let read = control.read_slot(stamp, 0).unwrap();
     let mut actual = [[0.; 2]; AFTER];
     assert_eq!(memory_operations(|| audio.process(&mut actual)), (0, 0));
@@ -985,23 +1003,26 @@ fn audio_slot_length_publication_uses_the_new_loop_with_the_same_clock_and_warp(
 }
 
 #[test]
-fn audio_slot_length_publication_resets_an_active_streamed_slot() {
+fn audio_slot_length_publication_keeps_an_active_streamed_slot() {
     let source = impulse();
-    let prepare = |length| {
+    let version = |length| {
         let mut manifest = source.manifest().clone();
         let track = &mut manifest["tracks"][0];
         track["sessionSlots"] = json!([{
             "scene": 0, "lengthBeats": length, "quant": 0, "loop": true,
             "audio": track["audioClips"][0].clone()
         }]);
-        let document = source.with_manifest(manifest).unwrap();
+        source.with_manifest(manifest).unwrap()
+    };
+    let prepare = |document: &ProjectDocument| {
         let graph =
-            Renderer::prepare_with_streaming(&document, RATE, ndms_engine::StreamingPolicy::Disk)
+            Renderer::prepare_with_streaming(document, RATE, ndms_engine::StreamingPolicy::Disk)
                 .unwrap();
         assert!(graph.has_streamed_audio());
         graph
     };
-    let (mut control, mut audio) = connect(prepare(0.5), FIRST);
+    let (long, short) = (version(0.5), version(0.25));
+    let (mut control, mut audio) = connect(prepare(&long), FIRST);
     control.play();
     control.queue_slot(FIRST, 0, 0).unwrap();
     audio.process(&mut [[0.; 2]; 300]);
@@ -1018,19 +1039,32 @@ fn audio_slot_length_publication_resets_an_active_streamed_slot() {
         }
     ));
 
+    // Nota plays the slot on with its new length (session/EngineSessionSlots.cpp 277-292).
     let next = revision(1);
     control
-        .publish_session_slot_length(next, prepare(0.25), (0, 0))
+        .publish_edit(next, prepare(&short), GraphMap::in_place(&long, &short))
         .unwrap();
     let read = control.read_slot(next, 0).unwrap();
-    assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+    // The callback plays the outgoing graph until the new one has read its pages.
+    let mut waited = 0;
+    while control.snapshot_for(next).is_none() {
+        assert_eq!(
+            memory_operations(|| audio.process(&mut [[0.; 2]; 16])),
+            (0, 0)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        waited += 1;
+        assert!(waited < 200, "the new graph never played");
+    }
     let state = control.poll_session_receipt().unwrap();
     assert_eq!(state.id, read);
     assert!(matches!(
         state.outcome,
-        SessionOutcome::SlotState { active: None, .. }
+        SessionOutcome::SlotState {
+            active: Some(0),
+            ..
+        }
     ));
-    assert!(control.snapshot_for(next).is_some());
 }
 
 #[test]
@@ -1568,7 +1602,7 @@ fn listener_tempo_preview_keeps_launched_slots_at_their_current_beat() {
     for (bpm, stamp) in [(180, FIRST), (120, FIRST), (160, revision(1))] {
         if stamp == FIRST {
             control
-                .publish_listener_preview(stamp, session_renderer_at(bpm), true)
+                .publish_listener_preview(stamp, session_renderer_at(bpm), None)
                 .unwrap();
         } else {
             control
@@ -1622,15 +1656,17 @@ fn listener_preview_requires_the_current_idle_graph_and_preserves_a_held_slot() 
     control.queue_slot(FIRST, 0, 0).unwrap();
     audio.process(&mut frames);
     assert!(control.snapshot().session_slots_active);
+    let song = session_document(120);
+    let map = || Some(GraphMap::in_place(&song, &song));
     assert_eq!(
-        control.publish_listener_preview(revision(1), session_renderer(), false),
+        control.publish_listener_preview(revision(1), session_renderer(), map()),
         Err(PublishError::Stale)
     );
     control
-        .publish_listener_preview(FIRST, session_renderer(), false)
+        .publish_listener_preview(FIRST, session_renderer(), map())
         .unwrap();
     assert_eq!(
-        control.publish_listener_preview(FIRST, session_renderer(), false),
+        control.publish_listener_preview(FIRST, session_renderer(), map()),
         Err(PublishError::Stale)
     );
     assert!(control.listener_preview_pending());
@@ -1644,12 +1680,12 @@ fn listener_preview_requires_the_current_idle_graph_and_preserves_a_held_slot() 
         .start_bus_capture(FIRST, NodeId::Master, 4096)
         .unwrap();
     assert_eq!(
-        control.publish_listener_preview(FIRST, session_renderer(), true),
+        control.publish_listener_preview(FIRST, session_renderer(), None),
         Err(PublishError::Recording)
     );
     control.publish(revision(1), session_renderer()).unwrap();
     assert_eq!(
-        control.publish_listener_preview(FIRST, session_renderer(), false),
+        control.publish_listener_preview(FIRST, session_renderer(), map()),
         Err(PublishError::Stale)
     );
 }
@@ -2339,24 +2375,23 @@ fn capture_active_slots_snapshots_at_dispatch_and_rejects_stale_requests() {
 #[test]
 fn muting_another_track_keeps_delayed_audio_and_its_compensation() {
     let doc = impulse();
-    let prepare = |mute| {
+    let version = |mute| {
         let mut m = doc.manifest().clone();
         let dry = m["tracks"][0].clone();
         let mut wet = dry.clone();
         wet["devices"] = json!([{"builtinKind":27, "params":[0,0,0,0,0,0,0,0]}]);
         m["tracks"] = json!([dry, wet, {"type":0, "mute":mute}]);
-        Renderer::prepare(&doc.with_manifest(m).unwrap(), RATE).unwrap()
+        doc.with_manifest(m).unwrap()
     };
-    let mut uninterrupted = prepare(false);
+    let (heard, muted) = (version(false), version(true));
+    let mut uninterrupted = renderer(&heard);
     assert_eq!(uninterrupted.main_latency(), 1024);
-    let (mut control, mut audio) = connect(prepare(false), FIRST);
+    let (mut control, mut audio) = connect(renderer(&heard), FIRST);
     control.play();
     let mut peak = 0.0_f32;
     for block in 0..8 {
         if block == 3 {
-            control
-                .publish_session_gates(revision(1), prepare(true))
-                .unwrap();
+            publish_version(&mut control, revision(1), &heard, &muted);
         }
         let mut expected = [[0.0; 2]; 256];
         let mut actual = [[0.0; 2]; 256];
@@ -2389,9 +2424,10 @@ fn same_generation_gate_publication_keeps_session_phase_without_callback_heap_wo
                 "articulations":[{"id":1,"actions":[{"kind":"keyswitch","data1":24,"data2":1}]}]
             });
         }
-        Renderer::prepare(&empty.with_manifest(manifest).unwrap(), RATE).unwrap()
+        empty.with_manifest(manifest).unwrap()
     };
-    let (mut control, mut audio) = connect(prepared(false, 1.0, false), FIRST);
+    let mut current = prepared(false, 1.0, false);
+    let (mut control, mut audio) = connect(renderer(&current), FIRST);
     control.play();
     control.queue_slot_with_velocity(FIRST, 0, 0, 0.6).unwrap();
     audio.process(&mut [[0.0; 2]; 240]);
@@ -2400,9 +2436,9 @@ fn same_generation_gate_publication_keeps_session_phase_without_callback_heap_wo
 
     for ((revision, frames), expected) in [((1, 80), 240), ((2, 32), 320), ((3, 80), 352)] {
         let stamp = GraphStamp { revision, ..FIRST };
-        control
-            .publish_session_gates(stamp, prepared(revision == 1, 1.0, revision == 3))
-            .unwrap();
+        let next = prepared(revision == 1, 1.0, revision == 3);
+        publish_version(&mut control, stamp, &current, &next);
+        current = next;
         let request = control.capture_active_slots(stamp).unwrap();
         assert_eq!(
             memory_operations(|| audio.process(&mut [[0.0; 2]; 80][..frames])),
@@ -2428,17 +2464,23 @@ fn same_generation_gate_publication_keeps_session_phase_without_callback_heap_wo
         assert!((capture.gain() - 0.6).abs() < 1e-6);
     }
 
-    // A changed destination slot cannot inherit the outgoing playback state.
+    // A slot plays on with another length, as Nota only sets the number on it
+    // (session/EngineSessionSlots.cpp 277-292, `setSessionSlotLength`).
     let stamp = revision(4);
-    control
-        .publish_session_gates(stamp, prepared(false, 2.0, false))
-        .unwrap();
+    publish_version(&mut control, stamp, &current, &prepared(false, 2.0, false));
     control.capture_active_slots(stamp).unwrap();
     audio.process(&mut [[0.0; 2]; 32]);
-    assert!(
-        std::iter::from_fn(|| control.poll_session_event())
-            .all(|event| !matches!(event.kind, SessionEventKind::Transition(_)))
-    );
+    let capture = std::iter::from_fn(|| control.poll_session_event())
+        .find_map(|event| match event.kind {
+            SessionEventKind::Transition(change) => {
+                assert_eq!((change.track, change.scene, change.frame), (0, 0, 432));
+                change.capture
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!((capture.phase() - 432.0 / 24_000.0).abs() < 1e-9);
+    assert!((capture.gain() - 0.6).abs() < 1e-6);
 }
 
 #[test]
@@ -2470,7 +2512,7 @@ fn session_publication_keeps_overlapping_notes_on_an_unchanged_external_route() 
     }
 
     let route = Arc::new(());
-    let prepare = |unrelated, sink| {
+    let version = |unrelated| {
         let source = |length| {
             json!({
                 "type":1, "instrument":{"kind":0},
@@ -2480,7 +2522,7 @@ fn session_publication_keeps_overlapping_notes_on_an_unchanged_external_route() 
         };
         let mut chord = source(0.02);
         chord["midiEffects"] = json!([{"kind":1,"params":[4,7,11,0,0,0,3]}]);
-        let doc = ProjectDocument::new()
+        ProjectDocument::new()
             .with_manifest(json!({
                 "formatVersion":39, "sceneCount":1, "session":{"launchQuant":0},
                 "transport":{"bpm":120},
@@ -2488,14 +2530,20 @@ fn session_publication_keeps_overlapping_notes_on_an_unchanged_external_route() 
                     {"type":1,"instrument":{"kind":19},"midiFromTracks":[0,1]},
                     unrelated]
             }))
-            .unwrap();
-        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+            .unwrap()
+    };
+    let prepare = |document: &ProjectDocument, sink| {
+        let mut renderer = renderer(document);
         assert!(renderer.connect_external_midi(2, Box::new(MidiSink(sink, Arc::clone(&route)))));
         renderer
     };
-    for routing_edit in [false, true] {
+    let before = version(json!({"type":0}));
+    for edited in [
+        json!({"type":0,"mainOutput":-1}),
+        json!({"type":0,"mute":true}),
+    ] {
         let (sender, mut old_events) = rtrb::RingBuffer::new(16);
-        let (mut control, mut audio) = connect(prepare(json!({"type":0}), sender), FIRST);
+        let (mut control, mut audio) = connect(prepare(&before, sender), FIRST);
         let mut frames = [[0.0; 2]; 256];
         control.play();
         control.queue_slot(FIRST, 0, 0).unwrap();
@@ -2522,18 +2570,14 @@ fn session_publication_keeps_overlapping_notes_on_an_unchanged_external_route() 
         }
 
         let (sender, mut new_events) = rtrb::RingBuffer::new(16);
-        if routing_edit {
-            control
-                .publish_routing_edit(
-                    revision(1),
-                    prepare(json!({"type":0,"mainOutput":-1}), sender),
-                )
-                .unwrap();
-        } else {
-            control
-                .publish_session_gates(revision(1), prepare(json!({"type":0,"mute":true}), sender))
-                .unwrap();
-        }
+        let after = version(edited);
+        control
+            .publish_edit(
+                revision(1),
+                prepare(&after, sender),
+                GraphMap::in_place(&before, &after),
+            )
+            .unwrap();
         assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
         assert!(old_events.is_empty());
         let mut presses = presses.to_vec();
@@ -2693,9 +2737,7 @@ fn stopped_audio_tail_survives_clip_edits_and_a_seek() {
 
     manifest["tracks"][0]["audioClips"][0]["gain"] = json!(0.5);
     let edited = source.with_manifest(manifest).unwrap();
-    control
-        .publish_sound_edit(revision(1), prepare(&edited), None)
-        .unwrap();
+    publish_version(&mut control, revision(1), &document, &edited);
     let mut heard_tail = false;
     for _ in 0..16 {
         assert_eq!(memory_operations(|| audio.process(&mut output)), (0, 0));
@@ -2719,8 +2761,8 @@ fn stopped_audio_tail_survives_clip_edits_and_a_seek() {
 
 #[test]
 fn a_routing_edit_moves_an_already_held_session_voice_and_its_meter() {
-    let prepare = |sends, length| {
-        let doc = ProjectDocument::new()
+    let version = |sends, length| {
+        ProjectDocument::new()
             .with_manifest(json!({
                 "formatVersion": 39,
                 "sceneCount": 2,
@@ -2734,10 +2776,10 @@ fn a_routing_edit_moves_an_already_held_session_voice_and_its_meter() {
                     {"type": 2, "returnIndex": 1, "pan": 1.0}
                 ]
             }))
-            .unwrap();
-        Renderer::prepare(&doc, RATE).unwrap()
+            .unwrap()
     };
-    let mut left = prepare([1.0, 0.0], 2.0);
+    let (before, after) = (version([1.0, 0.0], 2.0), version([0.0, 1.0], 2.0));
+    let mut left = renderer(&before);
     let left_peaks = left.observe_track_peaks();
     assert_eq!(left_peaks.take(), vec![[0.0; 2]; 3]);
     let (mut control, mut audio) = connect(left, FIRST);
@@ -2757,10 +2799,12 @@ fn a_routing_edit_moves_an_already_held_session_voice_and_its_meter() {
     audio.process(&mut frames[..32]);
     let pending = control.snapshot();
     assert_eq!(pending.pending_scene, Some(1));
-    let mut right = prepare([0.0, 1.0], 2.0);
+    let mut right = renderer(&after);
     let right_peaks = right.observe_track_peaks();
     right_peaks.take();
-    control.publish_routing_edit(revision(1), right).unwrap();
+    control
+        .publish_edit(revision(1), right, GraphMap::in_place(&before, &after))
+        .unwrap();
     assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
     let moved = control.snapshot();
     assert_eq!(moved.active_scene, Some(0));
@@ -2802,12 +2846,14 @@ fn a_routing_edit_moves_an_already_held_session_voice_and_its_meter() {
     }
     assert_eq!(control.snapshot().active_scene, Some(0));
     assert!(control.snapshot().peak[1] > 0.01);
-    control
-        .publish_routing_edit(revision(2), prepare([1.0, 0.0], 3.0))
-        .unwrap();
+    // Nota plays the slot on with its new length (session/EngineSessionSlots.cpp 277-292).
+    let longer = version([1.0, 0.0], 3.0);
+    publish_version(&mut control, revision(2), &after, &longer);
     assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
-    assert_eq!(control.snapshot().active_scene, None);
-    assert_eq!(control.snapshot().peak, [0.0; 2]);
+    let resized = control.snapshot();
+    assert_eq!(resized.active_scene, Some(0));
+    assert_eq!(resized.session_bpm, 90.0);
+    assert!(resized.peak[0] > 0.01 && resized.peak[1] < 0.0001);
 }
 
 #[test]
@@ -2935,8 +2981,8 @@ fn check_cable_chase(with_routing: bool) {
         }
     }
 
-    let prepare = |sources: &[usize]| {
-        let document = ProjectDocument::new().with_manifest(json!({
+    let version = |sources: &[usize]| {
+        ProjectDocument::new().with_manifest(json!({
             "formatVersion":39, "transport":{"bpm":120},
             "tracks":[
                 {"type":1, "instrument":{"kind":18}, "midiEffects":[{"kind":1, "params":[4,7,11,0,0,0,30,1,0,0,0,0,0,0,0,0,1,1,1,0,0,0,0,0,0]}],
@@ -2945,14 +2991,17 @@ fn check_cable_chase(with_routing: bool) {
                 {"type":1, "instrument":{"kind":0}},
                 {"type":1, "instrument":{"kind":19}, "midiFromTracks":sources}
             ]
-        })).unwrap();
-        let mut renderer = Renderer::prepare(&document, RATE).unwrap();
+        })).unwrap()
+    };
+    let prepare = |sources: &[usize]| {
+        let mut renderer = renderer(&version(sources));
         let (tx, rx) = rtrb::RingBuffer::new(16);
         assert!(renderer.connect_external_midi(2, Box::new(NoteOns(tx))));
         let instruments = renderer.observe_instruments().unwrap().unwrap();
         (renderer, rx, instruments)
     };
 
+    let map = |old: &[usize], next: &[usize]| GraphMap::in_place(&version(old), &version(next));
     let (before, mut silent, _) = prepare(&[]);
     let (mut control, mut audio) = connect(before, FIRST);
     let mut frames = [[0.0; 2]; 128];
@@ -2966,7 +3015,7 @@ fn check_cable_chase(with_routing: bool) {
     if with_routing {
         let (replacement, _unused, readback) = prepare(&[]);
         control
-            .publish_routing_edit(revision(1), replacement)
+            .publish_edit(revision(1), replacement, map(&[], &[]))
             .unwrap();
         assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
         assert!(
@@ -2976,7 +3025,7 @@ fn check_cable_chase(with_routing: bool) {
     }
     let (connected, mut notes, instruments) = prepare(&[0, 1]);
     control
-        .publish_external_routes(revision(2), connected)
+        .publish_edit(revision(2), connected, map(&[], &[0, 1]))
         .unwrap();
     assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
     scope.fill(0.0);
@@ -2992,7 +3041,7 @@ fn check_cable_chase(with_routing: bool) {
 
     let (reordered, mut notes, _) = prepare(&[1, 0]);
     control
-        .publish_external_routes(revision(3), reordered)
+        .publish_edit(revision(3), reordered, map(&[0, 1], &[1, 0]))
         .unwrap();
     assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
     for _ in 0..18 {
@@ -3007,8 +3056,8 @@ fn check_cable_chase(with_routing: bool) {
 fn external_route_edits_keep_accepted_note_and_pedal_releases_from_continued_graphs() {
     use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent};
 
-    let prepare = |sources: [usize; 2]| {
-        let document = ProjectDocument::new()
+    let version = |sources: [usize; 2]| {
+        ProjectDocument::new()
             .with_manifest(json!({
                 "formatVersion":39, "transport":{"bpm":120},
                 "tracks":[
@@ -3017,8 +3066,11 @@ fn external_route_edits_keep_accepted_note_and_pedal_releases_from_continued_gra
                     {"type":1, "instrument":{"kind":19}, "midiFromTracks":sources}
                 ]
             }))
-            .unwrap();
-        let mut renderer = Renderer::prepare(&document, RATE).unwrap();
+            .unwrap()
+    };
+    let map = |old, next| GraphMap::in_place(&version(old), &version(next));
+    let prepare = |sources: [usize; 2]| {
+        let mut renderer = renderer(&version(sources));
         let readback = renderer.observe_instruments().unwrap().unwrap();
         (renderer, readback)
     };
@@ -3085,13 +3137,15 @@ fn external_route_edits_keep_accepted_note_and_pedal_releases_from_continued_gra
         .unwrap();
     let (second, _) = prepare([1, 0]);
     control
-        .publish_external_routes(revision(5), second)
+        .publish_edit(revision(5), second, map([0, 1], [1, 0]))
         .unwrap();
     control
         .enqueue_live_midi(revision(5), &[note_off(1, 64), pedal(0), note_on(1, 65)])
         .unwrap();
     let (third, readback) = prepare([0, 1]);
-    control.publish_external_routes(revision(6), third).unwrap();
+    control
+        .publish_edit(revision(6), third, map([1, 0], [0, 1]))
+        .unwrap();
     assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
     assert_eq!(control.snapshot().stamp, revision(4));
     assert_eq!(control.live_midi_stats().stale_batches, 0);
@@ -3099,9 +3153,11 @@ fn external_route_edits_keep_accepted_note_and_pedal_releases_from_continued_gra
     assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
     assert_eq!(control.snapshot().stamp, revision(6));
     assert_eq!(readback.sounding_notes(0), Some([0; 2]));
-    assert_eq!(readback.sounding_notes(1), Some([0; 2]));
+    // Nota queues live input without a snapshot, so an edit never drops a key press
+    // (recording/EngineRecordingMidi.cpp 62-80 and render/RenderLiveMidi.cpp 559).
+    assert_eq!(readback.sounding_notes(1), Some([0, 1 << (65 - 64)]));
     assert_eq!(control.delivered_controller(1, 64), Some(0.0));
-    assert_eq!(control.live_midi_stats().stale_batches, 1);
+    assert_eq!(control.live_midi_stats().stale_batches, 0);
 }
 
 #[test]
@@ -3188,8 +3244,8 @@ fn first_callback_captures_synchronous_scene_tempo_only_for_a_live_pass() {
 
 #[test]
 fn midi_slot_length_publication_preserves_active_phase_and_pending_launch_without_heap_work() {
-    let prepare = |length| {
-        let doc = ProjectDocument::new()
+    let version = |length| {
+        ProjectDocument::new()
             .with_manifest(json!({
                 "formatVersion":39, "sceneCount":2,
                 "tracks":[{"type":1,"instrument":{"kind":0},"sessionSlots":[
@@ -3197,10 +3253,10 @@ fn midi_slot_length_publication_preserves_active_phase_and_pending_launch_withou
                     {"scene":1,"quant":2,"lengthBeats":1.0,"notes":[{"pitch":64,"length":0.125}]}
                 ]}]
             }))
-            .unwrap();
-        Renderer::prepare(&doc, RATE).unwrap()
+            .unwrap()
     };
-    let (mut control, mut audio) = connect(prepare(0.5), FIRST);
+    let (long, short) = (version(0.5), version(0.25));
+    let (mut control, mut audio) = connect(renderer(&long), FIRST);
     control.play();
     control.queue_slot(FIRST, 0, 0).unwrap();
     let mut pcm = [[0.; 2]; 256];
@@ -3223,11 +3279,9 @@ fn midi_slot_length_publication_preserves_active_phase_and_pending_launch_withou
         }
     );
 
-    for (number, length, phase) in [(1, 0.25, 125), (2, 0.5, 376)] {
+    for (number, old, next, phase) in [(1, &long, &short, 125), (2, &short, &long, 376)] {
         let stamp = revision(number);
-        control
-            .publish_session_slot_length(stamp, prepare(length), (0, 0))
-            .unwrap();
+        publish_version(&mut control, stamp, old, next);
         let request = control.read_slot(stamp, 0).unwrap();
         assert_eq!(memory_operations(|| audio.process(&mut pcm[..24])), (0, 0));
         let receipt = control.poll_session_receipt().unwrap();
@@ -3332,8 +3386,8 @@ fn hosted_attach_preserves_stopped_track_and_master_tails_without_callback_heap_
 #[test]
 fn fold_and_routing_keep_arrangement_and_live_notes_without_retriggering_or_allocating() {
     use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent};
-    let prepare = || {
-        let document = ProjectDocument::new()
+    let document = {
+        ProjectDocument::new()
             .with_manifest(json!({
                 "formatVersion":39, "transport":{"bpm":120},
                 "tracks":[{"type":1, "instrument":{"kind":0},
@@ -3341,9 +3395,9 @@ fn fold_and_routing_keep_arrangement_and_live_notes_without_retriggering_or_allo
                     "midiClips":[{"startBeat":0,"lengthBeats":8,"active":true,
                         "notes":[{"pitch":60,"start":0,"length":2,"velocity":0.8}]}]}]
             }))
-            .unwrap();
-        Renderer::prepare(&document, RATE).unwrap()
+            .unwrap()
     };
+    let prepare = || renderer(&document);
     let wire = |kind| {
         LiveMidiEvent::new(MidiWireEvent {
             track: 0,
@@ -3377,9 +3431,7 @@ fn fold_and_routing_keep_arrangement_and_live_notes_without_retriggering_or_allo
             control.publish_device_fold(revision(1)).unwrap();
         }
         if block == 31 {
-            control
-                .publish_routing_edit(revision(2), prepare())
-                .unwrap();
+            publish_version(&mut control, revision(2), &document, &document);
         }
         if block == 60 {
             control.enqueue_live_midi(revision(2), &[release]).unwrap();
@@ -3422,13 +3474,16 @@ fn fold_preserves_queued_launch_but_cannot_skip_a_rejected_audio_edit() {
         SessionOutcome::Queued { scene: 0, .. }
     ));
     assert_eq!(control.snapshot().pending_scene, Some(0));
+    let song = session_document(120);
     for index in 9..=12 {
-        control
-            .publish_routing_edit(revision(index), session_renderer())
-            .unwrap();
+        publish_version(&mut control, revision(index), &song, &song);
     }
     assert_eq!(
-        control.publish_routing_edit(revision(13), session_renderer()),
+        control.publish_edit(
+            revision(13),
+            session_renderer(),
+            GraphMap::in_place(&song, &song)
+        ),
         Err(PublishError::Full)
     );
     assert_eq!(
@@ -3445,9 +3500,7 @@ fn fold_preserves_queued_launch_but_cannot_skip_a_rejected_audio_edit() {
     assert_eq!(control.snapshot().stamp, revision(8));
     audio.process(&mut [[0.0; 2]; 64]);
     assert_eq!(control.snapshot().stamp, revision(12));
-    control
-        .publish_routing_edit(revision(14), session_renderer())
-        .unwrap();
+    publish_version(&mut control, revision(14), &song, &song);
     let delayed = control.queue_scene(revision(14), 1).unwrap();
     control.publish_device_fold(revision(15)).unwrap();
     audio.process(&mut [[0.0; 2]; 64]);
@@ -3495,9 +3548,7 @@ fn routing_at_the_exact_loop_boundary_preserves_the_pending_release() {
     }
     assert_eq!(control.snapshot().position, 0);
     assert!(out.iter().flatten().any(|s| s.abs() > 0.001));
-    control
-        .publish_routing_edit(revision(1), prepare())
-        .unwrap();
+    publish_version(&mut control, revision(1), &doc, &doc);
     for block in 0..50 {
         assert_eq!(memory_operations(|| audio.process(&mut out)), (0, 0));
         reference.process(&mut expected);

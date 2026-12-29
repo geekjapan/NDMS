@@ -183,7 +183,7 @@ fn switching_and_undo_release_only_on_the_previous_port_and_saved_routes_require
     let route = |p: &mut Playback, s: &ProjectSession| {
         let mut graph = Renderer::prepare(s.document(), 48_000).unwrap();
         p.external_midi
-            .attach(s, &mut graph, false, Duration::ZERO)
+            .attach(s, &mut graph, None, Duration::ZERO)
             .unwrap();
         p.external_midi.playing(true);
         graph.process(&mut [[0.; 2]; 128]);
@@ -327,7 +327,7 @@ fn hosted_attachment_keeps_sending_after_the_previous_audio_span() {
     let mut first = Renderer::prepare(session.document(), 48_000).unwrap();
     playback
         .external_midi
-        .attach(&session, &mut first, false, Duration::ZERO)
+        .attach(&session, &mut first, None, Duration::ZERO)
         .unwrap();
     playback.external_midi.playing(true);
     first.process(&mut [[0.; 2]; 128]);

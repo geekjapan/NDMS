@@ -471,6 +471,7 @@ mod tests {
 
         for step in 0..3 {
             let before = crate::playback::RoutingEdit::before(&session);
+            let old = session.document().clone();
             let revision = session.stamp();
             match step {
                 0 => session.apply(revision, &commands),
@@ -483,9 +484,10 @@ mod tests {
                 crate::playback::GraphChange::MidiNotes
             ));
             control
-                .publish_midi_notes(
+                .publish_edit(
                     stamp(&session),
                     Renderer::prepare(session.document(), 48_000).unwrap(),
+                    ndms_engine::GraphMap::in_place(&old, session.document()),
                 )
                 .unwrap();
             compare();

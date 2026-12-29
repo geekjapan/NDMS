@@ -10,7 +10,10 @@ mod device_actions;
 mod device_settings;
 mod diagnostics;
 mod dsp_monitor;
+#[cfg(test)]
+mod edit_tests;
 pub(crate) mod external_midi;
+mod graph_source;
 #[cfg(all(windows, target_pointer_width = "64", not(test)))]
 mod host;
 #[cfg(any(
@@ -65,6 +68,10 @@ use std::time::Duration;
 use std::time::Instant;
 
 use eframe::egui::{self, Context, RichText, Ui};
+use ndms_engine::{
+    GraphMap, HybridCounters, HybridObserver, MixerLevel, MixerMeterReader, Renderer, StereoMaster,
+    StereoMeasureGate, StereoReadback, StreamingObserver, StreamingPolicy,
+};
 #[cfg(any(
     unix,
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
@@ -72,10 +79,6 @@ use eframe::egui::{self, Context, RichText, Ui};
 use ndms_engine::{
     HostedContinuation, HostedNode, HostedOfflineRenderer, PreparedHostedInsert,
     PreparedOfflineHostedInsert, PreparedOfflineRackEffect, PreparedOfflineRackInstrument,
-};
-use ndms_engine::{
-    HybridCounters, HybridObserver, MixerLevel, MixerMeterReader, Renderer, StereoMaster,
-    StereoMeasureGate, StereoReadback, StreamingObserver, StreamingPolicy, TrackMap,
 };
 use ndms_io::{
     AudioDeviceInfo, ChannelPair, DeviceInventory, Output, OutputNegotiation, OutputSettings,
@@ -96,6 +99,7 @@ use ndms_realtime::{
 use ndms_session::{DeviceId, HostedEffect, ProjectSession, TrackId};
 use ndms_transport::TempoMap;
 
+use self::graph_source::GraphSource;
 use crate::custom_devices;
 use crate::song::array;
 use crate::studio::{StudioLaunch, StudioPlayback, StudioRuntime, StudioSlots};
@@ -179,6 +183,7 @@ struct GraphBindings {
     device_meters: Option<DeviceMeters>,
     cv_monitors: Option<cv_monitors::CvMonitors>,
     stereo: Option<(GraphStamp, Arc<StereoReadback>)>,
+    source: Arc<GraphSource>,
 }
 
 struct GraphRequest {
@@ -186,7 +191,7 @@ struct GraphRequest {
     mosaic: crate::song::MosaicPreparation,
     target: GraphStamp,
     destination: GraphDestination,
-    tracks: Vec<TrackId>,
+    source: Arc<GraphSource>,
     hosted_attach: Option<ndms_realtime::HostedAttachRequest>,
     _cancel: CancelPreparation,
 }
@@ -425,6 +430,25 @@ pub(crate) struct DeviceMeters {
 impl DeviceMeters {
     pub(crate) fn same_processors(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.effects, &other.effects)
+    }
+
+    /// Read the devices that play on from the graph before.
+    fn follow(&self, previous: &Self, map: &GraphMap) {
+        for (&id, observer) in self.effects.iter() {
+            if let Some(before) = map.insert_before(id)
+                && let Some(before) = previous.effects.get(&before)
+            {
+                observer.follow(before);
+            }
+        }
+        for rack in self.racks.iter() {
+            if let Some((node, address, map)) = map.rack_before(rack.node, rack.address)
+                && let Some(before) = (previous.racks.iter())
+                    .find(|before| before.node == node && before.address == address)
+            {
+                rack.readback.follow(&before.readback, map);
+            }
+        }
     }
 
     pub(super) fn observe(
@@ -956,8 +980,10 @@ pub struct Playback {
     pub beat: f64,
     pub playing: bool,
     arrangement_bus_recording: bool,
-    /// The tracks of the last published graph, while a take continues on every later one.
-    take_tracks: Option<Vec<TrackId>>,
+    /// The project of the last published graph.
+    published: Option<Arc<GraphSource>>,
+    /// The running take continues on every graph published from now on.
+    carrying_take: bool,
     /// The track that the running take records inside the app.
     take_source: Option<TrackId>,
     arrangement_play_anchor: f64,
@@ -998,10 +1024,13 @@ enum StudioRequest {
     Script(mpsc::SyncSender<Result<(), String>>),
 }
 
+#[derive(Clone, Copy)]
 struct SlotState {
     position_millibeats: Option<u64>,
     active: Option<usize>,
     pending: Option<usize>,
+    /// The playing graph reported it. The state from before an edit may be out of date.
+    current: bool,
 }
 
 impl HostedPlan {
@@ -2909,6 +2938,17 @@ impl Playback {
         }
     }
 
+    /// The running graph already has what this revision stores, such as a recorded Strata layer.
+    /// The next edit compares with it.
+    fn follow_live_document(&mut self, session: &ProjectSession) {
+        if let Some(published) = &mut self.published
+            && let Ok(document) = Self::live_recording_document(session)
+            && let Ok(document) = self.listener_graph.apply(document.into_owned())
+        {
+            *published = Arc::new(GraphSource::new(session, document));
+        }
+    }
+
     pub(crate) fn update_graph_for_change(
         &mut self,
         ctx: &Context,
@@ -2947,6 +2987,7 @@ impl Playback {
                 return false;
             }
             if self.advance_revision(target, change == GraphChange::Presentation) {
+                self.follow_live_document(session);
                 return true;
             }
             // An outstanding or rejected edit must be prepared from the latest document.
@@ -3019,7 +3060,7 @@ impl Playback {
                 )
         {
             // A second edit may replace a tempo job before the callback sees it.
-            change = if self.take_tracks.is_some()
+            change = if self.carrying_take
                 && (change == GraphChange::TakeTempo
                     || self.unpublished_non_routing_edit == Some(GraphChange::TakeTempo))
             {
@@ -3045,7 +3086,7 @@ impl Playback {
                 GraphChange::Replace
             };
         }
-        if !change.continues_midi_routes() {
+        if !change.continues() {
             self.external_midi.playing(false);
         }
         self.unpublished_non_routing_edit = (change != GraphChange::Routing).then_some(change);
@@ -3090,13 +3131,8 @@ impl Playback {
                 self.pending = Some(job);
                 let target = stamp(session);
                 self.graph_target = Some(target);
-                let hold_continues = matches!(
-                    change,
-                    GraphChange::Routing
-                        | GraphChange::ListenerTempo
-                        | GraphChange::TakeTempo
-                        | GraphChange::SessionSlotLength(_)
-                );
+                let hold_continues = change.continues()
+                    || matches!(change, GraphChange::ListenerTempo | GraphChange::TakeTempo);
                 if hold_continues {
                     let slot = previous_release
                         .filter(|release| {
@@ -3167,6 +3203,7 @@ impl Playback {
         let target = bindings.target;
         self.external_midi.playing(self.playing);
         self.hosted_workers = bindings.workers;
+        self.published = Some(bindings.source);
         self.render_extent = Some((target, bindings.duration));
         self.disk_observer = bindings.disk_observer;
         if self.hybrid_observer.is_some()
@@ -3210,6 +3247,25 @@ impl Playback {
             self.unpublished_non_routing_edit = None;
             self.error = None;
         }
+    }
+
+    /// The slots that play on, under the track and scene numbers of the edited project.
+    /// A group row keeps its launch until the callback reports again.
+    fn slots_after(&self, session: &ProjectSession, map: &GraphMap) -> BTreeMap<usize, SlotState> {
+        (self.slots.iter())
+            .filter_map(|(&track, slot)| {
+                let track = map.tracks().next(track)?;
+                Some((
+                    track,
+                    SlotState {
+                        active: slot_after(session, map, track, slot.active),
+                        pending: slot_after(session, map, track, slot.pending),
+                        current: false,
+                        ..*slot
+                    },
+                ))
+            })
+            .collect()
     }
 
     fn poll_graph(
@@ -3274,10 +3330,7 @@ impl Playback {
         // Apply queued recording stops and cancellations before inheriting pending launches.
         if matches!(
             job.destination,
-            GraphDestination::Publish {
-                change: GraphChange::SessionGates,
-                ..
-            }
+            GraphDestination::Publish { change, .. } if change.continues()
         ) && self
             .studio_requests
             .values()
@@ -3309,7 +3362,7 @@ impl Playback {
         let GraphRequest {
             target,
             destination,
-            tracks,
+            source,
             hosted_attach,
             ..
         } = self.pending.take().expect("polled prepared graph job");
@@ -3337,11 +3390,20 @@ impl Playback {
         if self.tempo_released && !self.tempo_held {
             renderer.release_tempo();
         }
+        let change = match &destination {
+            GraphDestination::Listener { change, .. }
+            | GraphDestination::Publish { change, .. } => Some(*change),
+            GraphDestination::Open { .. } => None,
+        };
+        let map = (change.and(self.published.as_ref())).and_then(|old| source.after(old));
+        let slots = map.as_ref().map(|map| self.slots_after(session, map));
         // A hosted attach inherits the live MIDI route at the callback boundary.
         if hosted_attach.is_some() {
             self.external_midi.inherit_clock(&mut renderer);
         } else {
-            let continuing = matches!(destination, GraphDestination::Publish { change, .. } if change.continues_midi_routes());
+            let continuing = (map.as_ref())
+                .filter(|_| change.is_some_and(GraphChange::continues))
+                .map(GraphMap::tracks);
             let config = match &destination {
                 GraphDestination::Open { negotiation, .. } => Some(negotiation.config()),
                 _ => self.output.as_ref().map(Output::config),
@@ -3398,19 +3460,16 @@ impl Playback {
                 if let Some(output) = &mut self.output {
                     let control = output.control();
                     control.reclaim();
-                    // continue_gate_audio moves the live inserts, including their observers.
-                    if (hosted_attach.is_some()
-                        || matches!(
-                            change,
-                            GraphChange::SessionGates
-                                | GraphChange::SessionSlotLength(_)
-                                | GraphChange::MidiNotes
-                        ))
-                        && let (Some(next), Some(old)) = (&mut device_meters, &self.device_meters)
+                    if let (Some(next), Some(old)) = (&mut device_meters, &self.device_meters)
                         && next.graph.generation == old.graph.generation
                         && next.rate == old.rate
                     {
-                        next.effects = Arc::clone(&old.effects);
+                        if hosted_attach.is_some() {
+                            // An attach moves the live inserts with their observers.
+                            next.effects = Arc::clone(&old.effects);
+                        } else if let Some(map) = &map {
+                            next.follow(old, map);
+                        }
                     }
                     if let GraphChange::StrataTempo { source, .. } = change
                         && let (Some(next), Some(old)) = (&mut device_meters, &self.device_meters)
@@ -3437,13 +3496,14 @@ impl Playback {
                         device_meters,
                         cv_monitors,
                         stereo,
+                        source,
                     };
                     let result = if let GraphDestination::Listener { .. } = destination {
                         control
                             .publish_listener_preview(
                                 target,
                                 renderer,
-                                change == GraphChange::Tempo,
+                                map.filter(|_| change != GraphChange::Tempo),
                             )
                             .map(|()| None)
                     } else if let Some(request) = hosted_attach {
@@ -3457,10 +3517,12 @@ impl Playback {
                             .and_then(|request| control.publish_hosted_attach(request, renderer))
                             .map(Some)
                     } else {
-                        if let Some(previous) = &self.take_tracks {
-                            control.carry_take(target, TrackMap::new(previous, &tracks));
+                        if self.carrying_take
+                            && let Some(map) = &map
+                        {
+                            control.carry_take(target, map.tracks().clone());
                             let source = (self.take_source).and_then(|source| {
-                                tracks.iter().position(|track| *track == source)
+                                (track_order(session).iter()).position(|track| *track == source)
                             });
                             if let Some(source) = source {
                                 control.set_take_source(target, source);
@@ -3469,20 +3531,17 @@ impl Playback {
                         match change {
                             GraphChange::Routing
                             | GraphChange::Presentation
-                            | GraphChange::PreserveRender => {
-                                control.publish_routing_edit(target, renderer)
-                            }
+                            | GraphChange::PreserveRender
+                            | GraphChange::SessionGates
+                            | GraphChange::SessionSlotLength(_)
+                            | GraphChange::MidiNotes
+                            | GraphChange::Replace => match map {
+                                Some(map) => control.publish_edit(target, renderer, map),
+                                None => control.publish(target, renderer),
+                            },
                             GraphChange::CustomAudioApproval | GraphChange::CustomReplacement => {
                                 unreachable!("custom audio changes require an attach request")
                             }
-                            GraphChange::SessionGates => {
-                                control.publish_session_gates(target, renderer)
-                            }
-                            GraphChange::SessionSlotLength(slot) => {
-                                control.publish_session_slot_length(target, renderer, slot)
-                            }
-                            GraphChange::MidiNotes => control.publish_midi_notes(target, renderer),
-                            GraphChange::Replace => control.publish(target, renderer),
                             GraphChange::Tempo => control.publish_tempo(target, renderer),
                             GraphChange::ListenerTempo => {
                                 control.publish_listener_tempo(target, renderer)
@@ -3507,8 +3566,12 @@ impl Playback {
                     };
                     match result {
                         Ok(None) => {
-                            if let Some(published) = &mut self.take_tracks {
-                                *published = tracks;
+                            if let Some(slots) = slots {
+                                // The answers arrive together with the new graph.
+                                for &track in slots.keys() {
+                                    let _ = output.control().read_slot(target, track);
+                                }
+                                self.slots = slots;
                             }
                             let next = match destination {
                                 GraphDestination::Listener { preview, .. } => {
@@ -3563,6 +3626,7 @@ impl Playback {
                         let start_at =
                             start_at.map(|beat| if self.playing { self.beat } else { beat });
                         self.listener_graph = ListenerGraph::default();
+                        self.published = Some(source);
                         self.install_stream_state(target, route, workers);
                         self.render_extent = Some((target, duration));
                         self.disk_observer = disk_observer;
@@ -3781,7 +3845,13 @@ impl Playback {
             self.external_midi.playing(true);
             self.playing = true;
         }
-        request_slot_state(output.control(), session, snapshot, &mut self.slot_cursor);
+        request_slot_state(
+            output.control(),
+            session,
+            snapshot,
+            &self.slots,
+            &mut self.slot_cursor,
+        );
         let Snapshot {
             playing,
             position,
@@ -4097,7 +4167,8 @@ impl Playback {
 
     /// Meters for sending actions to instruments that play on into the current revision.
     /// Until the next graph is published these reach the running one, which hands its queue
-    /// over at the swap. A replaced graph starts its instruments afresh, so it has none.
+    /// over at the swap. A new tempo starts the instruments afresh, so it has none. A track or
+    /// device that moved is not where the running graph has it.
     pub(crate) fn continuing_meters(&self, session: &ProjectSession) -> Option<DeviceMeters> {
         let target = stamp(session);
         let output = self.output.as_ref()?;
@@ -4107,10 +4178,13 @@ impl Playback {
         }
         (self.graph_target == Some(target)
             && meters.graph.generation == target.generation
-            && !matches!(
-                self.unpublished_non_routing_edit,
-                Some(GraphChange::Replace | GraphChange::Tempo)
-            )
+            && match self.unpublished_non_routing_edit {
+                Some(GraphChange::Tempo) => false,
+                Some(GraphChange::Replace) => {
+                    (self.published.as_ref()).is_some_and(|graph| graph.same_layout(session))
+                }
+                _ => true,
+            }
             && !output.status().needs_reconnect)
             .then(|| {
                 meters.graph = target;
@@ -4666,6 +4740,8 @@ fn prepare_graph_document(
     let silent_inputs = Playback::master_monitor_inputs(session);
     let hardware_routes = Playback::hardware_monitor_routes(session);
     let target = stamp(session);
+    let source = Arc::new(GraphSource::new(session, document));
+    let prepared_source = Arc::clone(&source);
     let warm_beat = match &destination {
         GraphDestination::Open { start_at, .. } => start_at.unwrap_or(0.0),
         GraphDestination::Listener { beat, .. } | GraphDestination::Publish { beat, .. } => *beat,
@@ -4679,6 +4755,7 @@ fn prepare_graph_document(
     std::thread::Builder::new()
         .name("ndms-prepare-graph".into())
         .spawn(move || {
+            let document = prepared_source.document();
             let stream = plan.plan.streams_wav();
             let lookahead = (!stream).then(|| plan.plan.lookahead.clone()).flatten();
             let limit = plan.plan.render_workers;
@@ -4687,7 +4764,7 @@ fn prepare_graph_document(
                 all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
             ))]
             let prepared = plan.plan.prepare_live_with_ready(
-                &document,
+                document,
                 rate,
                 callback_frames,
                 previous,
@@ -4700,7 +4777,7 @@ fn prepare_graph_document(
             )))]
             let prepared =
                 plan.plan
-                    .prepare_live(&document, rate, callback_frames, previous, &loader);
+                    .prepare_live(document, rate, callback_frames, previous, &loader);
             let result = prepared.and_then(|mut graph| {
                 graph.renderer.hold_tempo(tempo_held);
                 graph.renderer.silence_master_monitor_inputs(silent_inputs);
@@ -4719,7 +4796,7 @@ fn prepare_graph_document(
                 }
                 let observer = graph
                     .renderer
-                    .enable_device_workers(&document, frame, lookahead, limit)
+                    .enable_device_workers(document, frame, lookahead, limit)
                     .map_err(|e| e.to_string())?;
                 Ok((graph, observer))
             });
@@ -4733,7 +4810,7 @@ fn prepare_graph_document(
         mosaic,
         target,
         destination,
-        tracks: track_order(session),
+        source,
         hosted_attach: None,
         _cancel: CancelPreparation(cancel),
     })
@@ -4837,6 +4914,7 @@ fn poll_studio(
                         active,
                         pending,
                         position_millibeats,
+                        current: true,
                     },
                 );
             }
@@ -4845,6 +4923,7 @@ fn poll_studio(
                     active: None,
                     pending: None,
                     position_millibeats: None,
+                    current: true,
                 });
                 slot.pending = Some(scene);
             }
@@ -4948,10 +5027,25 @@ fn script_transport_epoch_observes_quantized_session_changes_and_ignores_rolling
     assert_ne!(stopped_epoch, stop_pending_epoch);
 }
 
+/// The scene of an existing slot after an edit.
+fn slot_after(
+    session: &ProjectSession,
+    map: &GraphMap,
+    track: usize,
+    scene: Option<usize>,
+) -> Option<usize> {
+    let scene = map.scene_after(scene?)?;
+    array(&session.document().manifest()["tracks"][track]["sessionSlots"])
+        .iter()
+        .any(|slot| slot["scene"].as_u64().unwrap_or(0) == scene as u64)
+        .then_some(scene)
+}
+
 fn request_slot_state(
     control: &mut ndms_realtime::Control,
     session: &ProjectSession,
     snapshot: Snapshot,
+    slots: &BTreeMap<usize, SlotState>,
     cursor: &mut usize,
 ) {
     let expected = stamp(session);
@@ -4961,6 +5055,9 @@ fn request_slot_state(
     let tracks = array(&session.document().manifest()["tracks"]);
     if tracks.is_empty() {
         return;
+    }
+    for (&track, _) in slots.iter().filter(|(_, slot)| !slot.current) {
+        let _ = control.read_slot(expected, track);
     }
     for _ in 0..tracks.len() {
         let track = *cursor % tracks.len();

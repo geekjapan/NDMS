@@ -492,46 +492,18 @@ pub extern "C" fn nota_device_set_param(
         if !value.is_finite() {
             return Ok(());
         }
-        let edit = |engine: &mut Engine| {
-            engine.edit_live_manifest(|manifest| {
-                put_audio_parameter(node.get_mut(manifest), index, parameter, value)?;
-                if let Some(value) = audio_parameter_from(node.read(manifest), index, parameter) {
-                    CvTarget::Audio(index as usize).set_base(
-                        manifest,
-                        node.into(),
-                        parameter as usize,
-                        value,
-                    );
-                }
-                Ok(())
-            })
-        };
-        let row = device(node.read(engine.document().manifest()), index);
-        if let (Some(row), Ok(slot), Ok(param)) =
-            (row, usize::try_from(index), u32::try_from(parameter))
-            && let Some(info) = metadata(row, parameter)
-            && (info.flags & ndms_effects::ParameterInfo::CONFIG == 0
-                || (matches!(param, 4 | 5)
-                    && audio_code(row).and_then(ndms_effects::builtin_id) == Some("fusion")))
-        {
-            let node = match node {
-                Node::Track(index) => ndms_engine::NodeId::Track(index),
-                Node::Master => ndms_engine::NodeId::Master,
-            };
-            engine.edit_retaining_insert(
-                ndms_engine::EffectId {
-                    node,
-                    slot: Some(slot),
-                },
-                ndms_engine::InsertContinuation::Parameter {
-                    index: param,
-                    value: value.clamp(info.minimum, info.maximum),
-                },
-                edit,
-            )
-        } else {
-            edit(engine)
-        }
+        engine.edit_live_manifest(|manifest| {
+            put_audio_parameter(node.get_mut(manifest), index, parameter, value)?;
+            if let Some(value) = audio_parameter_from(node.read(manifest), index, parameter) {
+                CvTarget::Audio(index as usize).set_base(
+                    manifest,
+                    node.into(),
+                    parameter as usize,
+                    value,
+                );
+            }
+            Ok(())
+        })
     })
 }
 

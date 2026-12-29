@@ -12,8 +12,9 @@ use std::{
 };
 
 use ndms_engine::{
-    LiveMidiEvent, ModulatorObservers, NodeId, Renderer, ScopeObserver, StereoMaster,
-    StereoReadback, StreamingObserver, StreamingPolicy, StreamingStats, ValueObserver,
+    GraphMap, GraphSource, LiveMidiEvent, ModulatorObservers, NodeId, Renderer, ScopeObserver,
+    StereoMaster, StereoReadback, StreamingObserver, StreamingPolicy, StreamingStats,
+    ValueObserver,
 };
 use ndms_io::{Output, OutputConfig, OutputNegotiation, OutputProblem};
 use ndms_project::ProjectDocument;
@@ -23,15 +24,12 @@ use crate::{NotaEngine, NotaResult, access, change, state::Engine};
 
 #[derive(Clone, Copy)]
 pub(crate) enum GraphClock {
+    /// Another project, which takes nothing over.
     Frame,
+    Edit,
+    /// An edit that also keeps the scopes of the modulators.
     ModulatorAdded,
     Beat,
-    SessionGates,
-    Routing,
-    ExternalRoutes,
-    Sound(Option<usize>),
-    MidiNotes,
-    InstrumentParameter(ndms_engine::InstrumentParameterEdit),
 }
 
 pub(crate) struct GraphSources<'a> {
@@ -39,6 +37,7 @@ pub(crate) struct GraphSources<'a> {
     pub(crate) overrides: &'a BTreeMap<PathBuf, StreamingPolicy>,
     pub(crate) warp_build: &'a crate::warp_auto::build::WarpBuild,
     pub(crate) track_ids: &'a [i32],
+    pub(crate) routing: &'a crate::tracks::identity::RoutingIdentities,
     pub(crate) custom: &'a ndms_engine::custom::CustomPrograms,
     pub(crate) freeze: &'a crate::freeze::FreezeState,
     #[cfg(any(
@@ -54,7 +53,6 @@ pub(crate) struct GraphSources<'a> {
 ))]
 pub(crate) struct HostedSources<'a> {
     pub(crate) runtime: &'a mut crate::plugin_host::Runtime,
-    pub(crate) routing: &'a crate::tracks::identity::RoutingIdentities,
     pub(crate) incompatible: bool,
 }
 
@@ -71,11 +69,34 @@ impl GraphSources<'_> {
         if let Some(hosted) = &mut self.hosted {
             hosted.runtime.bind_instrument_sleep(
                 &mut graph.0,
-                hosted.routing,
+                self.routing,
                 self.track_ids.iter().copied(),
             );
         }
         Ok(graph)
+    }
+
+    /// The document with the plug-ins that cannot run bypassed.
+    fn rendered_document(&self) -> Result<ProjectDocument, NotaResult> {
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        if let Some(hosted) = &self.hosted
+            && let Some(document) =
+                hosted
+                    .runtime
+                    .bypass_unavailable(self.document, self.routing, self.track_ids)?
+        {
+            return Ok(document);
+        }
+        Ok(self.document.clone())
+    }
+
+    fn source(&self) -> Result<GraphSource, NotaResult> {
+        Ok(self
+            .routing
+            .graph_source(self.rendered_document()?, self.track_ids))
     }
 
     fn prepare_renderer(
@@ -83,26 +104,7 @@ impl GraphSources<'_> {
         config: &OutputConfig,
     ) -> Result<(Renderer, crate::warp_auto::build::Provider), NotaResult> {
         let mut provider = self.warp_build.provider(config.sample_rate);
-        let document = self.document;
-        #[cfg(any(
-            unix,
-            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-        ))]
-        let projected = self
-            .hosted
-            .as_ref()
-            .map(|hosted| {
-                hosted
-                    .runtime
-                    .bypass_unavailable(document, hosted.routing, self.track_ids)
-            })
-            .transpose()?
-            .flatten();
-        #[cfg(any(
-            unix,
-            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-        ))]
-        let document = projected.as_ref().unwrap_or(document);
+        let document = &self.rendered_document()?;
         #[cfg(any(
             unix,
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
@@ -110,7 +112,7 @@ impl GraphSources<'_> {
         if let Some(hosted) = self.hosted.as_mut()
             && hosted.runtime.has_current_nodes(
                 document,
-                hosted.routing,
+                self.routing,
                 self.track_ids,
                 Some(self.freeze),
             )
@@ -119,7 +121,7 @@ impl GraphSources<'_> {
                 !hosted.incompatible && !self.warp_build.is_deferred() && self.overrides.is_empty();
             let renderer = hosted.runtime.prepare_live(
                 document,
-                hosted.routing,
+                self.routing,
                 self.track_ids,
                 self.custom,
                 self.freeze,
@@ -179,17 +181,41 @@ struct GraphReadback {
     rhythm: Vec<ndms_engine::RhythmObserver>,
     instruments: Option<std::sync::Arc<ndms_engine::InstrumentReadback>>,
     hosted: bool,
+    source: Option<GraphSource>,
 }
 
 impl GraphReadback {
+    /// Read the devices that play on from the graph before.
+    fn follow(&self, previous: &Self, map: &GraphMap) {
+        for effect in &self.effects {
+            if let Some(observer) = &effect.observer
+                && let Some(id) = map.insert_before(effect.id)
+                && let Some(before) = previous.effects.iter().find(|before| before.id == id)
+                && let Some(before) = &before.observer
+            {
+                observer.follow(before);
+            }
+        }
+        for rack in &self.racks {
+            if let Some((node, address, map)) = map.rack_before(rack.node, rack.address)
+                && let Some(before) = (previous.racks.iter())
+                    .find(|before| before.node == node && before.address == address)
+            {
+                rack.readback.follow(&before.readback, map);
+            }
+        }
+    }
+
     fn prepare(
         renderer: &mut Renderer,
+        source: GraphSource,
         master_stereo: StereoMaster,
         policy: &ndms_effects::DeviceTelemetryPolicy,
         routing_activity: Option<ndms_engine::RoutingActivityPlan>,
     ) -> Result<Self, NotaResult> {
         let graph = Self {
             hybrid: None,
+            source: Some(source),
             hosted: renderer_has_hosted(renderer),
             racks: renderer.observe_racks(),
             effects: renderer.observe_effects(),
@@ -359,6 +385,7 @@ impl Runtime {
         };
         let mut readback = GraphReadback::prepare(
             &mut renderer,
+            graph.source()?,
             master_stereo.clone(),
             &self.device_telemetry,
             Some(routing_activity),
@@ -756,7 +783,7 @@ impl Runtime {
         {
             return Ok(());
         }
-        self.publish_graph_with(graph, Some(routing_activity), GraphClock::Frame, true)
+        self.publish_graph_with(graph, Some(routing_activity), GraphClock::Edit, true)
     }
 
     fn publish_graph_with(
@@ -776,16 +803,6 @@ impl Runtime {
         config.buffer_frames = config.buffer_frames.max(output.status().callback_frames);
         let (mut renderer, provider) = graph.prepare(&config)?;
         let hosted = renderer_has_hosted(&renderer);
-        let clock = if (hosted || self.readback.hosted)
-            && matches!(
-                clock,
-                GraphClock::Sound(_) | GraphClock::MidiNotes | GraphClock::InstrumentParameter(_)
-            ) {
-            // Sound handoffs retain rack readbacks that belong to the previous worker.
-            GraphClock::Frame
-        } else {
-            clock
-        };
         renderer.bind_sleep_inhibition(Arc::clone(&self.sleep_inhibited));
         let external =
             self.external_midi
@@ -821,45 +838,33 @@ impl Runtime {
         }
         let mut readback = GraphReadback::prepare(
             &mut renderer,
+            graph.source()?,
             self.master_stereo.clone(),
             &self.device_telemetry,
             routing_activity,
         )?;
         readback.hybrid = hybrid;
-        let control = output.control();
-        let published = match clock {
-            GraphClock::Frame | GraphClock::ModulatorAdded => control.publish(stamp, renderer),
-            GraphClock::Beat => control.publish_preserving_beat(stamp, renderer),
-            GraphClock::SessionGates => control.publish_session_gates(stamp, renderer),
-            GraphClock::Routing => control.publish_routing_edit(stamp, renderer),
-            GraphClock::ExternalRoutes => control.publish_external_routes(stamp, renderer),
-            GraphClock::MidiNotes => control.publish_midi_notes(stamp, renderer),
-            GraphClock::Sound(instrument) => {
-                control.publish_sound_edit(stamp, renderer, instrument)
+        // The last published graph is the one that the callback hands over from.
+        let map = match (&readback.source, &self.readback.source) {
+            (Some(next), Some(previous))
+                if matches!(clock, GraphClock::Edit | GraphClock::ModulatorAdded) =>
+            {
+                Some(next.after(previous))
             }
-            GraphClock::InstrumentParameter(edit) => {
-                control.publish_instrument_parameter(stamp, renderer, edit)
-            }
+            _ => None,
         };
-        published.map_err(|_| NotaResult::Unknown)?;
+        if let Some(map) = &map {
+            readback.follow(&self.readback, map);
+        }
+        let control = output.control();
+        match (clock, map) {
+            (GraphClock::Beat, _) => control.publish_preserving_beat(stamp, renderer),
+            (_, Some(map)) => control.publish_edit(stamp, renderer, map),
+            (_, None) => control.publish(stamp, renderer),
+        }
+        .map_err(|_| NotaResult::Unknown)?;
         if matches!(clock, GraphClock::ModulatorAdded) {
             readback.scope_continuity = Some(stamp);
-        }
-        if matches!(
-            clock,
-            GraphClock::Sound(_) | GraphClock::MidiNotes | GraphClock::InstrumentParameter(_)
-        ) {
-            // The callback keeps the live audio processors and their readback handles.
-            std::mem::swap(&mut readback.effects, &mut self.readback.effects);
-            for rack in &mut readback.racks {
-                if matches!(rack.address, ndms_engine::RackAddress::Audio(_))
-                    && let Some(previous) = self.readback.racks.iter_mut().find(|previous| {
-                        previous.node == rack.node && previous.address == rack.address
-                    })
-                {
-                    std::mem::swap(rack, previous);
-                }
-            }
         }
         self.external_midi.commit(external);
         self.external_midi.synthetic.commit(synthetic);
@@ -890,6 +895,7 @@ impl Runtime {
                     overrides: &BTreeMap::new(),
                     warp_build,
                     track_ids: &[],
+                    routing: &Default::default(),
                     custom: &Default::default(),
                     freeze: &Default::default(),
                     #[cfg(any(
@@ -1022,6 +1028,7 @@ impl Engine {
                 overrides,
                 warp_build: &self.warp_build,
                 track_ids,
+                routing: &self.routing_identities,
                 custom: &self.custom.programs,
                 freeze: &self.freeze,
                 #[cfg(any(
@@ -1030,7 +1037,6 @@ impl Engine {
                 ))]
                 hosted: Some(HostedSources {
                     runtime: &mut self.hosted,
-                    routing: &self.routing_identities,
                     incompatible,
                 }),
             },

@@ -1178,6 +1178,7 @@ fn enabling_session_follow_on_screen_continues_the_playing_slot_at_its_original_
     click("Enable follow actions");
     let change = click("Save Session settings");
     let before = RoutingEdit::before(&session);
+    let old = session.document().clone();
     session
         .apply_manual(session.stamp(), &change.commands)
         .unwrap();
@@ -1186,9 +1187,10 @@ fn enabling_session_follow_on_screen_continues_the_playing_slot_at_its_original_
         Desktop::classify_edit(Some(before), &session, true, false),
         GraphChange::Routing
     ));
-    live.publish_routing_edit(
+    live.publish_edit(
         graph(&session),
         Renderer::prepare(session.document(), 48000).unwrap(),
+        ndms_engine::GraphMap::in_place(&old, session.document()),
     )
     .unwrap();
     for _ in 0..101 {

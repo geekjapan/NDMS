@@ -1007,7 +1007,8 @@ fn withdrawn_attach_does_not_publish_and_does_not_block_a_newer_graph() {
     let request = control.request_hosted_attach(FIRST).unwrap();
     let receipt = control.publish_hosted_attach(request, silent()).unwrap();
     assert!(receipt.withdraw());
-    control.publish_routing_edit(revision(1), silent()).unwrap();
+    let empty = ProjectDocument::new();
+    publish_version(&mut control, revision(1), &empty, &empty);
 
     let mut output = [[0.0; 2]; 128];
     assert_eq!(memory_operations(|| audio.process(&mut output)), (0, 0));
