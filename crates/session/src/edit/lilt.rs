@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{ClipId, ExpressionDimension, NoteId, NoteLiltEdit, ProjectSession, SessionError};
 
-const LAYERS: [&str; 4] = ["liltVibrato", "liltExpression", "liltRelease", "liltDrift"];
+pub(super) const LAYERS: [&str; 4] = ["liltVibrato", "liltExpression", "liltRelease", "liltDrift"];
 const ROUTE: usize = 15;
 const BYPASS: usize = 16;
 const MAX_POINTS_PER_NOTE: usize = 600_000;

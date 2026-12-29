@@ -941,3 +941,60 @@ fn p05_commit_and_undo_one_thousand_note_moves() {
         }
     }
 }
+
+#[test]
+fn clearing_bend_removes_pitch_metadata_and_takes_only_and_undo_restores_links() {
+    let mut manifest = get(&fixture()).clone();
+    for track in &mut manifest["tracks"].as_array_mut().unwrap()[..2] {
+        for clip in track["midiClips"].as_array_mut().unwrap() {
+            let note = &mut clip["notes"][0];
+            note["ndmsAbiExprId"] = json!(42);
+            note["mpe"]["slide"] = json!([0, 0.7]);
+            for field in [
+                "bendRoute",
+                "liltSettings",
+                "liltVibrato",
+                "liltExpression",
+                "liltRelease",
+                "liltDrift",
+            ] {
+                note["mpe"][field] = json!([0, 0.1]);
+            }
+        }
+    }
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(manifest.clone())
+            .unwrap(),
+    );
+    let (_, _, note) = targets(&session);
+    let set = |points| Command::SetNoteExpression {
+        note,
+        dimension: ExpressionDimension::Bend,
+        points,
+    };
+    apply(&mut session, &[set(vec![[0., -96.], [0.5, 96.]])]);
+    let drawn = get(&session).clone();
+    let changed = &drawn["tracks"][0]["midiClips"][0]["notes"][0];
+    assert_eq!(changed["mpe"]["bendRoute"], json!([0, 0.1]));
+    assert!(changed.get("ndmsAbiExprId").is_none());
+    apply(&mut session, &[set(vec![])]);
+    let cleared = get(&session).clone();
+    for track in &cleared["tracks"].as_array().unwrap()[..2] {
+        for clip in track["midiClips"].as_array().unwrap() {
+            let note = &clip["notes"][0];
+            assert_eq!(
+                note["mpe"],
+                json!({"pressure":[0,0.2],"slide":[0,0.7],"futureCurve":[16,24]})
+            );
+            assert_eq!(note["futureNoteData"], json!({"id":11}));
+        }
+    }
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(get(&session), &drawn);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(get(&session), &manifest);
+    session.redo(session.stamp()).unwrap();
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(get(&session), &cleared);
+}

@@ -2142,7 +2142,19 @@ fn set_expression(
     }
     let mpe = object(mpe, "mpe")?;
     if points.is_empty() {
-        if mpe.remove(field).is_some() && mpe.is_empty() {
+        let mut removed = mpe.remove(field).is_some();
+        if dimension == ExpressionDimension::Bend {
+            for key in lilt::LAYERS
+                .into_iter()
+                .chain(["bendRoute", "liltSettings"])
+            {
+                removed |= mpe.remove(key).is_some();
+            }
+        }
+        if !removed {
+            return Ok(());
+        }
+        if mpe.is_empty() {
             note.remove("mpe");
         }
     } else {
@@ -2154,10 +2166,12 @@ fn set_expression(
                     .zip(&flat)
                     .all(|(value, number)| value.as_f64() == Some(*number))
         });
-        if !same {
-            mpe.insert(field.into(), json!(flat));
+        if same {
+            return Ok(());
         }
+        mpe.insert(field.into(), json!(flat));
     }
+    note.remove("ndmsAbiExprId");
     Ok(())
 }
 
