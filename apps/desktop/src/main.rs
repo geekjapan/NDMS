@@ -5070,8 +5070,28 @@ impl Desktop {
                             event.host_time,
                             writing,
                         );
+                        let learned = match commands.as_slice() {
+                            [
+                                Command::SetSongMidiMapping {
+                                    mapping: Some(mapping),
+                                    name,
+                                    ..
+                                },
+                            ] => Some((mapping.source, name.clone())),
+                            _ => None,
+                        };
+                        let before = workspace.session.stamp();
                         if !commands.is_empty() {
                             self.dispatch(Action::ControllerCommands(commands), ctx);
+                        }
+                        if let Some((ndms_session::LaunchSource::Phone { number, .. }, name)) =
+                            learned
+                            && self
+                                .workspace
+                                .as_ref()
+                                .is_some_and(|workspace| workspace.session.stamp() != before)
+                        {
+                            self.remote.learned(event.connection, number, &name);
                         }
                     }
                     continue;
@@ -6271,9 +6291,29 @@ impl WindowApp for Desktop {
             }
             let mut previews = Vec::new();
             previews.extend_from_slice(self.scripts.mix_previews(&workspace.session));
+            let mut effects = devices_editor::take_effect_previews(ctx, &workspace.session);
+            if self.device_editing_blocked() {
+                effects.clear();
+            }
             // A live gesture wins while the user is touching that fader.
             if self.remote.running() {
                 previews.extend(self.remote.mix_previews());
+                #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                {
+                    let held = self.midi_monitor.phone_commands(
+                        &workspace.session,
+                        self.remote.held_moves(workspace.session.stamp()),
+                        false,
+                        None,
+                        false,
+                    );
+                    connections::preview_commands(
+                        &workspace.session,
+                        &held,
+                        &mut previews,
+                        &mut effects,
+                    );
+                }
             }
             if !self.device_editing_blocked() {
                 previews.extend(mixer::map_mix_previews(ctx, workspace.session.stamp()));
@@ -6288,10 +6328,6 @@ impl WindowApp for Desktop {
                 &previews,
                 recorded_master_pan.or(master_pan),
             );
-            let mut effects = devices_editor::take_effect_previews(ctx, &workspace.session);
-            if self.device_editing_blocked() {
-                effects.clear();
-            }
             effects.extend(self.parameter_recording.effect_previews(&workspace.session));
             self.playback
                 .apply_effect_parameter_previews(&workspace.session, &effects);

@@ -112,7 +112,7 @@ fn pair_as(app: &mut Desktop, name: &str) -> (Phone, String, String) {
     app.remote.handle(Intent::NewCode).unwrap();
     let code = app.remote.hub.active_pairing_code().unwrap();
     let mut phone = Phone::open(address(app));
-    phone.send(json!({"t":"pair","v":1,"code":code.as_str(),"name":name}));
+    phone.send(json!({"t":"pair","v":1,"code":code.as_str(),"name":name,"pg":1}));
     let welcome = phone.answer();
     let text = |key: &str| welcome[key].as_str().unwrap().to_owned();
     (phone, text("id"), text("token"))
@@ -722,4 +722,111 @@ fn f0772_the_top_bar_counts_phones_and_names_their_undo() {
     });
     let session = &app.workspace.as_ref().unwrap().session;
     assert!(session.can_redo() && !session.can_undo());
+}
+
+/// Nota ConnectPhoneView.cs 138-148: each phone's delay, screen and track, and a slow link in the
+/// warning colour.
+#[test]
+fn f0772_the_connect_panel_shows_each_phones_link_screen_and_track() {
+    let fixture = Fixture::new();
+    fixture.write_project(&json!({
+        "formatVersion":39,"transport":{"bpm":120},
+        "tracks":[{"type":1,"name":"Pipe organ","instrument":{"kind":0}}]
+    }));
+    let mut app = fixture.launch_with_state(None);
+    app.remote.listen.port.clear();
+    fixture.click(&mut app, REMOTE, "Start on this computer");
+    let (mut phone, ..) = pair(&mut app);
+    phone.send(json!({"t":"sub","s":"Mixer"}));
+    for (rtt, text) in [
+        (-1, "Connecting…"),
+        (12, "12 ms · Mixer"),
+        (50, "50 ms · Mixer"),
+        (72, "72 ms · weak network"),
+    ] {
+        phone.send(json!({"t":"ping","c":1,"rtt":rtt}));
+        fixture.until(&mut app, text, |app| {
+            let client = app.remote.hub.active_clients().remove(0);
+            client.rtt == u32::try_from(rtt).ok() && client.screen == "Mixer"
+        });
+        let page = fixture.page(&mut app, REMOTE);
+        for expected in [text, "Pipe organ"] {
+            assert!(
+                page.lines().any(|line| line == expected),
+                "{expected}: {page}"
+            );
+        }
+    }
+}
+
+/// Nota RemoteHub.Apply.cs 369: the XY pad moves the sound under the finger, and one release is
+/// one undo step.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+#[test]
+fn f0772_a_held_xy_move_is_heard_before_its_release() {
+    let fixture = Fixture::new();
+    fixture.write_project(&json!({
+        "formatVersion":39,"transport":{"bpm":120},
+        "tracks":[{"type":1,"name":"Tone","instrument":{"kind":0},
+            "devices":[{"builtinKind":7,"params":[1.0,0.1,0.0]}],
+            "midiClips":[{"startBeat":0,"lengthBeats":400,"notes":[
+                {"pitch":72,"start":0,"length":400,"velocity":0.75}]}]}]
+    }));
+    let mut app = fixture.launch_with_state(None);
+    app.remote.listen.port.clear();
+    fixture.click(&mut app, REMOTE, "Start on this computer");
+    let (mut phone, id, _) = pair(&mut app);
+    app.remote
+        .handle(Intent::Access(id, Access::Control))
+        .unwrap();
+    let session = &app.workspace.as_ref().unwrap().session;
+    let before = session.document().manifest().clone();
+    app.playback
+        .prepare_test_output(&fixture.ctx, session, Some(4.0))
+        .unwrap();
+    fixture.until(&mut app, "the silent output", |app| app.playback.playing);
+    phone.send(json!({"t":"sub","s":"XY"}));
+    let loudest = |app: &mut Desktop| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        let mut capture = app.playback.capture_test_master(session);
+        let mut frames = [[0.0; 2]; 8192];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while capture.available_frames() < frames.len() {
+            assert_eq!(capture.fault(), None);
+            assert!(std::time::Instant::now() < deadline, "no audio arrived");
+            fixture.frame(app, None);
+        }
+        capture.seal();
+        assert_eq!(capture.read(&mut frames), frames.len());
+        frames[6144..]
+            .iter()
+            .flatten()
+            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
+    };
+    let open = loudest(&mut app);
+    assert!(open > 1e-3, "{open}");
+
+    let held = |app: &Desktop| {
+        let stamp = app.workspace.as_ref().unwrap().session.stamp();
+        app.remote.held_moves(stamp).first().map(|held| held.value)
+    };
+    phone.send(json!({"t":"xy","v":1.0,"v2":0.1,"ph":1}));
+    phone.send(json!({"t":"xy","v":0.0,"v2":0.1,"ph":0}));
+    fixture.until(&mut app, "the held move", |app| held(app) == Some(0.0));
+    let closed = loudest(&mut app);
+    assert!(closed < open * 0.2, "{open} -> {closed}");
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+
+    phone.send(json!({"t":"xy","v":0.0,"v2":0.1,"ph":2}));
+    fixture.until(&mut app, "the committed move", Desktop::dirty);
+    app.dispatch(crate::Action::Undo, &fixture.ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
 }

@@ -39,6 +39,9 @@ impl crate::midi_monitor::Monitor {
             ..Default::default()
         };
         if can_learn && !writing {
+            state.learning = c.song.learn
+                && c.song.phone_connected
+                && c.learn_armed != Some(LearnOrigin::Remote);
             state.pending = c.phone_target(session).map(|(_, name)| name);
         }
         for row in &c.song.learned {

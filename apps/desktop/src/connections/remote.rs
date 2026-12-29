@@ -10,12 +10,13 @@ use std::{
 };
 
 use eframe::egui::{self, ScrollArea, Ui};
+use ndms_engine::{EffectId, NodeId};
 use ndms_remote::{
-    Access, ApprovedBinding, ArticulationSelection, Client, HostCapabilities, LocalAddress,
-    LocalAddressKind, LocalBinding, LocalInterfaces, PrivateNetwork, RemoteEvent, RemoteHub,
-    TRUST_LIFETIME, TrustedDevice, local_interfaces,
+    Access, ApprovedBinding, ArticulationSelection, Client, Fader, HostCapabilities, LocalAddress,
+    LocalAddressKind, LocalBinding, LocalInterfaces, PhoneMove, PrivateNetwork, RemoteEvent,
+    RemoteHub, TRUST_LIFETIME, TrustedDevice, local_interfaces,
 };
-use ndms_session::{ProjectSession, TrackId};
+use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 use ndms_transport::Transport;
 
 use super::port_in_use;
@@ -24,6 +25,7 @@ use crate::{
     playback::Playback,
     record::RemoteSlotTake,
     settings::{RemoteListenerPreferences, SessionGridOrientation},
+    song::track_palette_index,
     studio::SessionSelection,
     theme,
 };
@@ -558,6 +560,16 @@ impl RemotePanel {
         self.hub.players()
     }
 
+    /// XY and macro moves under fingers that are still down.
+    pub(crate) fn held_moves(&self, stamp: Stamp) -> Vec<PhoneMove> {
+        self.hub.held_moves(stamp)
+    }
+
+    /// Name the control a phone just mapped in MIDI Learn, on that phone.
+    pub(crate) fn learned(&self, connection: u64, control: u8, target: &str) {
+        self.hub.learned(connection, control, target);
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub(crate) fn prepare_phone(
         &self,
@@ -881,7 +893,7 @@ impl RemotePanel {
                         let client = clients
                             .iter()
                             .find(|client| client.device.id == trusted.device.id);
-                        if let Some(intent) = device_row(ui, &trusted, client) {
+                        if let Some(intent) = device_row(ui, &trusted, client, session) {
                             action = Some(intent);
                         }
                     }
@@ -1020,6 +1032,36 @@ impl RemotePanel {
     }
 }
 
+/// The part of `commands` that can sound before the project changes.
+pub(crate) fn preview_commands(
+    session: &ProjectSession,
+    commands: &[Command],
+    mix: &mut Vec<(Fader, f64)>,
+    effects: &mut Vec<(EffectId, u32, f32)>,
+) {
+    for command in commands {
+        match *command {
+            Command::SetVolume { track, value } => mix.push((Fader::Volume(track), value)),
+            Command::SetPan { track, value } => mix.push((Fader::Pan(track), value)),
+            Command::SetMasterVolume { volume } => mix.push((Fader::MasterVolume, volume)),
+            Command::SetDeviceParameter {
+                device,
+                index,
+                value,
+            } => {
+                if let Some((track, slot)) = session.audio_device_slot(device)
+                    && let Ok(index) = u32::try_from(index)
+                {
+                    let node = NodeId::Track(track);
+                    let slot = Some(slot);
+                    effects.push((EffectId { node, slot }, index, value as f32));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// When a client that is away last connected, and where when that was not this computer.
 fn last_connected(trusted: &TrustedDevice) -> String {
     let day = match trusted.unused_for().as_secs() / DAY {
@@ -1034,7 +1076,62 @@ fn last_connected(trusted: &TrustedDevice) -> String {
     }
 }
 
-fn device_row(ui: &mut Ui, trusted: &TrustedDevice, client: Option<&Client>) -> Option<Intent> {
+/// The link of one phone, as Nota's ConnectPhoneView.cs 131-148. Its bars, its delay and screen,
+/// and the track it plays.
+fn link_line(ui: &mut Ui, client: &Client, session: Option<&ProjectSession>) {
+    let (bars, weak) = match client.rtt {
+        None => (1, false),
+        Some(..=20) => (3, false),
+        Some(..=50) => (2, false),
+        Some(_) => (1, true),
+    };
+    let lit = theme::color(if weak { theme::WARNING } else { theme::GREEN });
+    let (area, _) = ui.allocate_exact_size(egui::vec2(13.0, 12.0), egui::Sense::hover());
+    for bar in 0..3_u8 {
+        let left = area.left() + f32::from(bar) * 5.0;
+        let top = area.bottom() - 4.0 - f32::from(bar) * 4.0;
+        ui.painter().rect_filled(
+            egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(left + 3.0, area.bottom())),
+            1.0,
+            if bar < bars {
+                lit
+            } else {
+                theme::color(theme::LINE)
+            },
+        );
+    }
+    let screen = if client.screen.is_empty() {
+        "Connected"
+    } else {
+        &client.screen
+    };
+    let link = match client.rtt {
+        None => "Connecting…".into(),
+        Some(delay) if weak => format!("{delay} ms · weak network"),
+        Some(delay) if client.usb => format!("USB · {delay} ms · {screen}"),
+        Some(delay) => format!("{delay} ms · {screen}"),
+    };
+    let link = theme::secondary(link);
+    ui.label(if weak { link.color(lit) } else { link });
+
+    let track = client.track.zip(session).and_then(|(id, session)| {
+        let index = session.track_index(id)?;
+        let tracks = session.document().manifest()["tracks"].as_array()?;
+        let name = tracks[index]["name"].as_str().unwrap_or_default();
+        Some((theme::track_color(track_palette_index(tracks, index)), name))
+    });
+    let (color, name) = track.unwrap_or((theme::color(theme::LINE), "—"));
+    let (area, _) = ui.allocate_exact_size(egui::vec2(4.0, 12.0), egui::Sense::hover());
+    ui.painter().rect_filled(area, 1.0, color);
+    ui.add(egui::Label::new(theme::secondary(name)).truncate());
+}
+
+fn device_row(
+    ui: &mut Ui,
+    trusted: &TrustedDevice,
+    client: Option<&Client>,
+    session: Option<&ProjectSession>,
+) -> Option<Intent> {
     let device = &trusted.device;
     ui.push_id(&device.id, |ui| {
         theme::panel(theme::PANEL, 8, 4)
@@ -1050,6 +1147,9 @@ fn device_row(ui: &mut Ui, trusted: &TrustedDevice, client: Option<&Client>) -> 
                         ui.label(theme::secondary(last_connected(trusted)));
                     }
                 });
+                if let Some(client) = client {
+                    ui.horizontal(|ui| link_line(ui, client, session));
+                }
                 ui.horizontal(|ui| {
                     let mut access = device.access;
                     egui::ComboBox::from_id_salt("access")
