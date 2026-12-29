@@ -689,13 +689,15 @@ fn mcp_bulk_edits_paint_the_tempo_jump_and_play_at_the_saved_time() {
         let timeline = MidiTimeline::prepare(doc, &tempo, 48000).unwrap();
         let mut starts = vec![];
         let mut wheel = vec![];
-        timeline.arrangement_events(0, 48000 * 130, |event| match event.kind {
-            MidiEventKind::NoteOn { pitch: 60, .. } => starts.push(event.frame_offset),
-            MidiEventKind::ControlChange {
-                controller: 1,
-                value,
-            } if event.frame_offset <= 86400 => wheel.push((event.frame_offset, value)),
-            _ => {}
+        timeline.arrangement_events(0, 48000 * 130, |event| {
+            match event.kind.with_wire_controller() {
+                MidiEventKind::NoteOn { pitch: 60, .. } => starts.push(event.frame_offset),
+                MidiEventKind::ControlChange {
+                    controller: 1,
+                    value,
+                } if event.frame_offset <= 86400 => wheel.push((event.frame_offset, value)),
+                _ => {}
+            }
         });
         // Two beats at 120 BPM, then two at 150 BPM, put beat four at 1.8 s.
         assert_eq!(starts.len(), 300);

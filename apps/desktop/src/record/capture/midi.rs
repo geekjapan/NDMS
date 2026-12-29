@@ -160,7 +160,11 @@ impl PhysicalNotes {
                         },
                         value,
                     },
-                    // Keep the exact original wheel and controller bytes on ordinary channels.
+                    // Record the wheel that live playback uses. Other controllers keep their bytes.
+                    Performance::Controller {
+                        controller: 128,
+                        value,
+                    } => MidiEventKind::controller(128, value),
                     Performance::Controller { .. } => kind,
                 });
             },
@@ -1482,6 +1486,8 @@ mod tests {
                 (470, 0x20e1_0000), // Source overrides the selected range.
                 (500, 0x2081_3c20),
                 (600, 0x2082_4020),
+                (650, 0x20e0_0040), // Ordinary wheel back at the center, raw 8192.
+                (800, 0x20e0_7e7f), // One step below the top, raw 16382.
             ] {
                 capture.forward(&mut stream.midi, &mut routes, frame, decode(word));
             }
@@ -1501,11 +1507,13 @@ mod tests {
                     .iter()
                     .find(|curve| curve["ctl"] == 128 && curve["channel"] == channel)
             };
-            assert!(
-                wheel(1).unwrap()["values"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&json!(-1.0))
+            let ordinary = wheel(1).unwrap()["values"].as_array().unwrap();
+            assert!(ordinary.contains(&json!(-1.0)));
+            // Nota's MpeInput.cpp:39 clamps (raw - 8192) / 8191 to -1..1.
+            let [bottom, center, below_top] = [-1.0, 0.0, 8190.0_f32 / 8191.0].map(f64::from);
+            assert_eq!(
+                ordinary[..3],
+                [json!(bottom), json!(center), json!(below_top)]
             );
             if enabled {
                 let bend: Vec<_> = a["mpe"]["bend"]
@@ -1549,7 +1557,8 @@ mod tests {
                 assert!(a["mpe"]["slide"].is_null());
                 let values = wheel(2).unwrap()["values"].as_array().unwrap();
                 assert!(values.contains(&json!(-1.0)));
-                assert!(values.contains(&json!(8191.0 / 8192.0)));
+                // Raw 16383 reaches the end of the range (MpeInput.cpp:39).
+                assert!(values.contains(&json!(1.0)));
                 assert!(
                     curves
                         .iter()

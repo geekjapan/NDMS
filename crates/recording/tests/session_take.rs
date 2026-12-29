@@ -255,7 +255,9 @@ fn f0996_session_slot_records_track_controllers_in_the_same_undo_step() {
     }));
     for controller in [1, 11, 64, 74] {
         assert!(
-            output.iter().any(|event| event.kind == cc(controller, 127)),
+            output
+                .iter()
+                .any(|event| event.kind.with_wire_controller() == cc(controller, 127)),
             "CC {controller}"
         );
     }
