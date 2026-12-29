@@ -8,6 +8,7 @@ use ndms_project::ProjectDocument;
 use ndms_session::Command;
 use serde_json::{Value, json};
 
+use super::jobs::Output;
 use super::*;
 use crate::analysis::tests::{mcp_request_at, tone};
 
@@ -18,7 +19,14 @@ fn reviewed_audio_analysis_runs_pinned_models_and_commits_one_edit() {
         .expect("set the approved asset folder for this test");
     let scratch = tempfile::tempdir().unwrap();
     let path = scratch.path().join("project-source.wav");
-    let pcm = tone(&path, 440.0, 1.1);
+    let mut pcm = tone(&path, 440.0, 32.1);
+    for (index, frame) in pcm.frames.iter_mut().enumerate().skip(44100 * 29) {
+        let time = index as f64 / 44100.;
+        let extra = (0.36 * (time * 659.25 * std::f64::consts::TAU).sin()) as f32;
+        *frame = frame.map(|sample| sample + extra);
+    }
+    fs::remove_file(&path).unwrap();
+    pcm.write_wav(&path).unwrap();
     let original = fs::read(&path).unwrap();
     let document = ProjectDocument::new()
         .with_sample_file(scratch.path(), &path)
@@ -83,6 +91,31 @@ fn reviewed_audio_analysis_runs_pinned_models_and_commits_one_edit() {
             .len(),
         3
     );
+
+    let harmony = run(
+        &mut panel,
+        &mut server,
+        &mut session,
+        "convert_audio_to_midi",
+        json!({"trackId": source, "clipIndex": 0, "mode": "harmony"}),
+        |_, _| {},
+    );
+    assert_eq!(harmony["result"]["isError"], false, "{harmony}");
+    let track = &session.document().manifest()["tracks"][3];
+    let notes = track["midiClips"][0]["notes"].as_array().unwrap();
+    assert_eq!(receipt_value(&harmony)["notes"], notes.len());
+    for key in [69, 76] {
+        assert!(
+            notes.iter().any(|note| note["pitch"] == key
+                && note["start"].as_f64().unwrap() + note["length"].as_f64().unwrap() > 60.),
+            "{notes:?}"
+        );
+    }
+    let snapshot = track.clone();
+    session.undo(session.stamp()).unwrap();
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest()["tracks"][3], snapshot);
+    session.undo(session.stamp()).unwrap();
 
     let stale = run(
         &mut panel,
@@ -160,6 +193,13 @@ fn reviewed_audio_analysis_runs_pinned_models_and_commits_one_edit() {
         )
         .unwrap();
         assert_eq!(audio.frames.len(), pcm.frames.len());
+        assert_eq!(audio.sample_rate, pcm.sample_rate);
+        assert!(
+            audio.frames[44100 * 31..]
+                .iter()
+                .flatten()
+                .any(|s| s.abs() > 1e-6)
+        );
         assert!(
             audio
                 .frames
@@ -172,6 +212,23 @@ fn reviewed_audio_analysis_runs_pinned_models_and_commits_one_edit() {
     let tracks = session.document().manifest()["tracks"].as_array().unwrap();
     assert_eq!(tracks.len(), 3);
     assert_eq!(tracks[1]["audioClips"][0]["active"], true);
+    session.redo(session.stamp()).unwrap();
+    let bundle = scratch.path().join("separated.nota");
+    ndms_storage::save_as(session.document(), &bundle).unwrap();
+    let reopened = ProjectDocument::open(&bundle).unwrap();
+    for index in 3..7 {
+        let clip = &reopened.manifest()["tracks"][index]["audioClips"][0];
+        assert_eq!(clip["sourceOffsetFrames"], 441.0);
+        let saved = reopened
+            .resolve_sample(clip["sample"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            WavReader::open(fs::File::open(saved).unwrap())
+                .unwrap()
+                .len(),
+            pcm.frames.len()
+        );
+    }
     assert_eq!(fs::read(path).unwrap(), original);
 }
 
@@ -188,7 +245,7 @@ fn run(
     after_approval: impl FnOnce(&mut ProjectSession, &mut AnalysisPanel),
 ) -> Value {
     let ctx = Context::default();
-    let timeout = Duration::from_secs(90);
+    let timeout = Duration::from_secs(240);
     let deadline = Instant::now() + timeout;
     let stamp = session.stamp();
     panel.sync_analysis_requests(server, stamp);
@@ -233,6 +290,38 @@ fn run(
 }
 
 #[test]
+fn transcription_reads_thirty_million_source_frames_and_keeps_the_clip_duration() {
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("sparse.wav");
+    let mut file = fs::File::create(&path).unwrap();
+    Audio::write_wav_header(&mut file, 48_000, 30_000_200, 2).unwrap();
+    file.set_len(44 + 30_000_200 * 8).unwrap();
+    drop(file);
+    let document = ProjectDocument::new()
+        .with_sample_file(scratch.path(), &path)
+        .unwrap();
+    let (_, sample) = document.sample_files().next().unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{"type":0,"audioClips":[{
+        "sample": sample, "startBeat": 0, "sourceOffsetFrames":100, "lengthFrames":30_000_001
+    }]}]);
+    let session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let clip = session
+        .prepare_audio_clip_analysis(session.stamp(), session.track_id(0).unwrap(), 0)
+        .unwrap();
+    let (_, range, beats) = read_clip(
+        &clip,
+        &mut Job {
+            cancellation: &Cancellation::default(),
+            progress: &mut |_| {},
+        },
+    )
+    .unwrap();
+    assert_eq!(range, 100..30_000_100);
+    assert!((beats - 30_000_001. * 2. / 48_000.).abs() < 1e-9);
+}
+
+#[test]
 fn warped_audio_analysis_uses_the_same_play_window_as_the_arrangement() {
     let scratch = tempfile::tempdir().unwrap();
     let path = scratch.path().join("warped-source.wav");
@@ -264,11 +353,11 @@ fn warped_audio_analysis_uses_the_same_play_window_as_the_arrangement() {
         let clip = session
             .prepare_audio_clip_analysis(session.stamp(), track, index)
             .unwrap();
-        let (audio, beats) = read_clip(&clip, &mut job).ok().unwrap();
+        let (_, range, beats) = read_clip(&clip, &mut job).ok().unwrap();
         assert_eq!(beats, expected);
         let shown = &song.tracks[0].clips[index];
         assert_eq!(shown.end - shown.start, expected);
-        assert_eq!(audio.frames.len(), pcm.frames.len());
+        assert_eq!(range, 0..pcm.frames.len());
     }
 }
 

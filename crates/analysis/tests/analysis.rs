@@ -568,3 +568,44 @@ fn silent_ten_minute_region_produces_four_full_length_files_without_inference() 
         assert_eq!(last, [[0.; 2]]);
     }
 }
+
+#[test]
+fn pitch_batches_match_resident_input_across_a_long_trim_and_cancel_between_batches() {
+    use ndms_analysis::transcribe_wav;
+    use ndms_media::WavReader;
+    let mut source = pitch_input(22050, 34);
+    source.frames[..22050].fill([0.0; 2]);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("analysis.wav");
+    source.write_wav(&path).unwrap();
+    let mut reader = WavReader::open(std::fs::File::open(path).unwrap()).unwrap();
+    let mut model = BasicPitch {
+        window: 0,
+        broken: false,
+    };
+    let token = Cancellation::default();
+    let mut job = Job {
+        cancellation: &token,
+        progress: &mut |_| {},
+    };
+    let region = 22050..source.frames.len();
+    let notes = transcribe_wav(&mut reader, region.clone(), &mut model, &mut job).unwrap();
+    assert!(model.window > 16);
+    model.window = 0;
+    let expected = transcribe(&pitch_input(22050, 33), &mut model, &mut job).unwrap();
+    assert_eq!(notes, expected);
+    model.window = 0;
+    let mut job = Job {
+        cancellation: &token,
+        progress: &mut |p| {
+            if p.stage == Stage::Inference && p.completed > 0 {
+                token.cancel();
+            }
+        },
+    };
+    assert!(matches!(
+        transcribe_wav(&mut reader, region, &mut model, &mut job),
+        Err(AnalysisError::Cancelled)
+    ));
+    assert_eq!(model.window, 8);
+}
