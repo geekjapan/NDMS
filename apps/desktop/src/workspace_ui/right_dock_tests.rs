@@ -794,6 +794,7 @@ fn f2024_manual_search_walkthrough_reveals_view_without_an_edit() {
             .any(|(_, node)| node.value() == Some("Step 1 of 3"))
     );
     let arrangement = bounds(&nodes, "Arrangement");
+    // The outline goes around the timeline, not its button (MainWindow.ShowMe.cs 35-38).
     assert!(
         crate::connections::assistant_manual::outlines(&frame.shapes)
             .iter()

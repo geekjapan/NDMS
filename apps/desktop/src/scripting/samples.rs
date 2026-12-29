@@ -924,7 +924,8 @@ mod tests {
         app.poll_script_voice(&ctx);
         assert!(!app.scripts.busy(), "a closed pane discards the voice");
         app.scripts_visible = true;
-        // The pane stays beside an editor that fills the body, as in Nota.
+        // The pane stays beside an editor that fills the body. Nota keeps it in the side area,
+        // outside the body (MainWindow.axaml 499-503, Shell/BodyLayout.cs 103-109).
         app.clip_maximized = true;
         let sender = stage(&mut app);
         app.poll_script_voice(&ctx);

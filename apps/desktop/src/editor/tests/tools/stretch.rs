@@ -271,7 +271,6 @@ fn f0495_a_stretch_spans_clips_and_keeps_every_note_inside_its_own() {
         let after = roll.session.document().manifest().clone();
         let first = array(&after["tracks"][0]["midiClips"][0]["notes"]);
         let second = array(&after["tracks"][1]["midiClips"][0]["notes"]);
-        let scale = f64::from(scale);
         spans(first, &[(0.5, scale), (3.5, 0.5)]);
         spans(second, &[(2.5 + 5.75 * scale - 8., scale), (1.25, 0.25)]);
         roll.undo();
