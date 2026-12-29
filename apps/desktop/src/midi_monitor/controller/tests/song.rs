@@ -507,3 +507,55 @@ fn mcp_surface_selection_requires_the_exact_saved_profile_and_shared_physical_in
     assert!(!local.profile.pickup_enabled());
     assert!(!local.input_connected());
 }
+
+#[test]
+fn autosave_and_recovery_include_controller_only_edits_from_desktop_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ndms_history::RecoveryStore::new(&dir.path().join("recovery"));
+    let mut save = store.begin_session().unwrap();
+    let ctx = context();
+    let mut app = crate::Desktop::empty(None, vec![]);
+    app.replace(song().document().clone(), &ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let track = session.track_id(2).unwrap();
+    assert!(save.autosave(session.document(), None).unwrap());
+    app.dispatch(
+        crate::Action::ControllerCommands(vec![pin(Target::Pan(track), 105)]),
+        &ctx,
+    );
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert!(session.is_dirty());
+    assert!(save.autosave(session.document(), None).unwrap());
+    assert!(!save.autosave(session.document(), None).unwrap());
+    app.dispatch(crate::Action::Undo, &ctx);
+    assert!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .controller_overrides()
+            .is_empty()
+    );
+    app.dispatch(crate::Action::Redo, &ctx);
+    assert_eq!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .controller_overrides()
+            .len(),
+        1
+    );
+    drop(save);
+    let restored = store
+        .discover()
+        .unwrap()
+        .unwrap()
+        .restore(&dir.path().join("restored.nota"))
+        .unwrap();
+    let session = ProjectSession::new(restored);
+    let commands = poll(&mut controller(), &session, &[[0xb0, 105, 127]]);
+    assert!(
+        matches!(commands.as_slice(),[Command::SetPan{track,value}] if Some(*track)==session.track_id(2) && *value==1.0)
+    );
+}
