@@ -406,12 +406,13 @@ mod tests {
                 .map(|_| (0..6144).map(|_| rng.unit() - 0.5).collect())
                 .collect(),
         }));
-        for zero_latency in [0.0, 1.0] {
+        for (zero_latency, decay) in [(0.0, 1.0), (1.0, 1.0), (0.0, 0.5), (1.0, 0.5)] {
             let mut params = super::super::DEFAULTS;
             params[6] = 1.0;
             params[44] = zero_latency;
             let mut live = Convolution::new(&params, rate, user.clone()).unwrap();
             let mut old = build(&params, rate, user.clone()).unwrap().kernel;
+            params[8] = decay;
             params[13] = 1.0;
             let mut new = build(&params, rate, user.clone()).unwrap().kernel;
             let mut input = || [rng.unit() - 0.5, rng.unit() - 0.5];

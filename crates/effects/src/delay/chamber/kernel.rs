@@ -367,6 +367,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chamber_partitions_match_direct_convolution_at_all_hop_sizes() {
+        for hop in [1024, 2048, 4096] {
+            let taps = [
+                (0, 0.25),
+                (63, -0.25),
+                (64, 0.5),
+                (hop - 1, -0.125),
+                (hop, 0.25),
+                (hop + 1, -0.25),
+                (3 * hop + 37, 0.75),
+            ];
+            let mut ir = vec![0.0; 3 * hop + 38];
+            for (i, gain) in taps {
+                ir[i] = gain;
+            }
+            let signal = |i: usize| match i / hop {
+                0..=1 => 0.5,
+                2..=3 => {
+                    if i.is_multiple_of(2) {
+                        0.25
+                    } else {
+                        -0.25
+                    }
+                }
+                4..=7 => (i * 37 % 127) as f32 / 127.0 - 0.5,
+                _ => 0.0,
+            };
+            for zero in [false, true] {
+                let paths = vec![Path {
+                    input: 0,
+                    output: 1,
+                    impulse: 0,
+                }];
+                let mut kernel = Kernel::new(std::slice::from_ref(&ir), paths, false, zero, hop);
+                let delay = if zero { 0 } else { hop };
+                for i in 0_usize..14 * hop {
+                    let expected = taps
+                        .iter()
+                        .map(|&(tap, gain)| i.checked_sub(tap + delay).map_or(0.0, signal) * gain)
+                        .sum::<f32>();
+                    let [left, right] = kernel.tick([signal(i), 0.0]);
+                    assert_eq!(left, 0.0);
+                    assert!(
+                        (right - expected).abs() < 2e-6,
+                        "hop {hop}, sample {i}: {right} vs {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn reprocessed_tail_matches_the_new_ir_with_a_partial_block_and_wrapped_history() {
         let build = |length, tap, zero| {
             let mut ir = vec![0.0; length];
