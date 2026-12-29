@@ -30,6 +30,8 @@ use input::Input;
 
 pub(super) use demo::{Demo, SampleInput};
 
+pub(super) const DEFAULT_RHYTHM_KIT: &str = "kompakt";
+
 #[derive(Clone, PartialEq)]
 pub(super) struct DevicePreview {
     pub(super) name: String,
@@ -134,7 +136,7 @@ impl DevicePreview {
             return None;
         }
         if kind == DeviceKind::Instrument && matches!(builtin_kind, 4 | 12) {
-            return Some(Self::kit(name, "kompakt", builtin_kind == 12));
+            return Some(Self::kit(name, DEFAULT_RHYTHM_KIT, builtin_kind == 12));
         }
         let defaults = kind.builtin_parameter_defaults(builtin_kind)?;
         let patch = PresetPatch::from_values(kind, builtin_kind, &defaults)?;
