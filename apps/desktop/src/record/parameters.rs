@@ -424,9 +424,18 @@ impl Desktop {
         }
     }
 
+    // Once stopped, finish_take_parameters closes active gestures at the take's final frame.
+    fn draining_take_parameters(&self) -> bool {
+        matches!(&self.recording.phase, Phase::Capturing(capture)
+            if capture.takes_parameters() && capture.stopping())
+    }
+
     pub(crate) fn record_parameter_drags(&mut self, ctx: &Context) {
         let touches =
             ctx.data_mut(|data| data.remove_temp::<Vec<(Stamp, Command, bool)>>(Id::new(TOUCHES)));
+        if self.draining_take_parameters() {
+            return;
+        }
         let cancelled = ctx.input(|input| {
             !input.focused
                 || input.key_pressed(egui::Key::Escape)
@@ -542,7 +551,7 @@ impl Desktop {
     }
 
     pub(crate) fn finish_parameter_pointer(&mut self, ctx: &Context) {
-        if !ctx.input(|input| input.pointer.primary_down()) {
+        if !self.draining_take_parameters() && !ctx.input(|input| input.pointer.primary_down()) {
             let passes = std::mem::take(&mut self.parameter_recording.pointer);
             self.parameter_recording.cancelled.clear();
             if let Some(workspace) = &self.workspace {
@@ -625,6 +634,9 @@ impl Desktop {
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub(crate) fn release_hardware_fader(&mut self, target: AutomationTarget, ctx: &Context) {
+        if self.draining_take_parameters() {
+            return;
+        }
         self.advance_arrangement_parameter_lap();
         let Some(stamp) = self
             .workspace
