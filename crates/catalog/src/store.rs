@@ -48,7 +48,32 @@ pub struct Installed {
     directory: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     plugin_bundle: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vst3_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bundle_sha256: Option<String>,
     primary_sha256: Option<String>,
+}
+
+impl Installed {
+    fn valid_plugin_receipt(&self) -> bool {
+        let official = self.catalog_source == source::index_url(Kind::Plugin);
+        let valid_digest = match &self.bundle_sha256 {
+            Some(hash) => valid_hash(hash),
+            None => !official && self.vst3_names.is_empty(),
+        };
+        valid_digest
+            && self.primary_sha256.is_none()
+            && self
+                .plugin_bundle
+                .as_deref()
+                .is_some_and(payload::valid_bundle_name)
+            && if official {
+                crate::catalog::plugin_version(&self.version).is_some()
+            } else {
+                valid_version(Kind::Plugin, &self.version)
+            }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -154,6 +179,11 @@ impl Store {
             || source::regular_file(&module)?.metadata()?.len() == 0
         {
             return Err(Error::Invalid("Staged VST3 bundle is missing or damaged"));
+        }
+        if let Some(expected) = &item.bundle_sha256
+            && payload::bundle_sha256(&bundle, &Cancellation::default())? != *expected
+        {
+            return Err(Error::Invalid("The installed VST3 contents have changed"));
         }
         Ok(Some(bundle))
     }
@@ -403,6 +433,10 @@ impl Store {
                         Some(payload::Primary::PluginBundle(bundle)) => (None, Some(bundle)),
                         None => (None, None),
                     };
+                    let bundle_sha256 = plugin_bundle
+                        .as_ref()
+                        .map(|name| payload::bundle_sha256(&directory.path().join(name), cancel))
+                        .transpose()?;
                     payload::sync_tree(directory.path())?;
                     snapshot.installed.retain(|item| item.key != package.key);
                     snapshot.installed.push(Installed {
@@ -418,6 +452,8 @@ impl Store {
                         asset_source,
                         primary_sha256,
                         plugin_bundle,
+                        vst3_names: package.vst3_names,
+                        bundle_sha256,
                         sha256: asset.sha256.clone(),
                         size: asset.size,
                         installed_at: SystemTime::now()
@@ -530,22 +566,19 @@ impl Store {
                     || !valid_hash(&item.sha256)
                     || !valid_hash(&item.catalog_sha256)
                     || !valid_license(&item.license)
-                    || !valid_version(item.key.kind, &item.version)
                     || match item.key.kind {
                         Kind::Skill | Kind::Theme => item
                             .primary_sha256
                             .as_deref()
                             .is_none_or(|hash| !valid_hash(hash)),
                         Kind::SamplePack => item.primary_sha256.is_some(),
-                        Kind::Plugin => {
-                            item.primary_sha256.is_some()
-                                || item
-                                    .plugin_bundle
-                                    .as_deref()
-                                    .is_none_or(|name| !payload::valid_bundle_name(name))
-                        }
+                        Kind::Plugin => !item.valid_plugin_receipt(),
                     }
-                    || (item.key.kind != Kind::Plugin && item.plugin_bundle.is_some())
+                    || (item.key.kind != Kind::Plugin
+                        && (!valid_version(item.key.kind, &item.version)
+                            || item.plugin_bundle.is_some()
+                            || item.bundle_sha256.is_some()
+                            || !item.vst3_names.is_empty()))
                     || !valid_directory(&item.directory)
                     || !directories.insert(&item.directory)
                     || !keys.insert(&item.key)

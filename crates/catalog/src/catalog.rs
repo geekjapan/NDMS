@@ -59,6 +59,7 @@ pub struct Package {
     pub attribution: String,
     pub tags: Vec<String>,
     pub platforms: Vec<String>,
+    pub vst3_names: Vec<String>,
     pub detail: String,
     /// Registry category, using the inline declaration for themes that have one.
     pub entry_kind: String,
@@ -123,12 +124,10 @@ impl Package {
         }
         match self.key.kind {
             Kind::Plugin if !desktop => Some("External plug-in binaries are listed for reference"),
-            Kind::Plugin if !valid_version(Kind::Plugin, &self.version) => {
+            Kind::Plugin if plugin_version(&self.version).is_none() => {
                 Some("Unsupported plug-in version")
             }
-            Kind::Plugin if self.detail.trim().is_empty() => {
-                Some("A VST3 provider must be declared")
-            }
+            Kind::Plugin if self.vst3_names.is_empty() => Some("A VST3 provider must be declared"),
             Kind::Plugin if asset.archive != "zip" || asset.has_inner || asset.root.is_some() => {
                 Some("Only direct VST3 ZIP packages can be staged")
             }
@@ -394,14 +393,10 @@ fn sample_revision(input: &str) -> bool {
 }
 
 pub(crate) fn valid_version(kind: Kind, version: &str) -> bool {
-    match kind {
-        Kind::Plugin => plugin_version(version).is_some(),
-        Kind::SamplePack if sample_revision(version) => true,
-        _ => parse_version(version).is_some(),
-    }
+    parse_version(version).is_some() || (kind == Kind::SamplePack && sample_revision(version))
 }
 
-fn plugin_version(input: &str) -> Option<(semver::Version, u64)> {
+pub(crate) fn plugin_version(input: &str) -> Option<(semver::Version, u64)> {
     if let Some(version) = parse_version(input) {
         return Some((version, 0));
     }
@@ -702,14 +697,21 @@ fn parse_package(source: &Source, kind: Kind, entry: Value) -> Result<Package, E
     {
         return Err(Error::Invalid("Package metadata exceeds its size limit"));
     }
-    let detail = if kind == Kind::Plugin {
+    let vst3_names: Vec<_> = if kind == Kind::Plugin {
         entry
             .provides
             .into_iter()
             .filter(|item| item.format == "VST3")
-            .map(|item| item.name)
-            .collect::<Vec<_>>()
-            .join(", ")
+            .map(|item| item.name.trim().to_owned())
+            .filter(|name| {
+                !name.is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let detail = if kind == Kind::Plugin {
+        vst3_names.join(", ")
     } else {
         entry.kind
     };
@@ -728,6 +730,7 @@ fn parse_package(source: &Source, kind: Kind, entry: Value) -> Result<Package, E
         attribution: entry.attribution,
         tags: entry.tags,
         platforms,
+        vst3_names,
         detail,
         entry_kind,
         asset,
