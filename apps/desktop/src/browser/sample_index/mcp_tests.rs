@@ -19,7 +19,7 @@ fn start(ctx: &Context, root: &Path) -> Desktop {
     app.browser.configure(Some(state));
     app.replace(ndms_project::ProjectDocument::new(), ctx);
     app.mcp.port = 0;
-    app.mcp.toolsets = "library,instruments".into();
+    app.mcp.toolsets = "library,instruments,session".into();
     app.start_mcp(ctx);
     assert!(app.mcp.error.is_none(), "{:?}", app.mcp.error);
     app
@@ -627,6 +627,29 @@ fn f2267_search_results_load_only_after_the_owner_reviews_each_one() {
     let state = read(&mut app, &ctx, "get_device_state", device);
     assert_eq!(state["readouts"]["sampleName"], "Hit_F#3");
     assert_eq!(state["readouts"]["detectedRoot"], "F#3");
+
+    // The same grant fills an audio slot of the Session view.
+    let workspace = app.workspace.as_mut().unwrap();
+    let stamp = workspace.session.stamp();
+    let add = ndms_session::Command::CreateTrack {
+        kind: ndms_session::TrackKind::Audio,
+        name: "Audio".into(),
+    };
+    workspace.session.apply(stamp, &[add]).unwrap();
+    let audio = workspace.session.track_id(2).unwrap();
+    let args = json!({"trackId":audio,"scene":0,"path":found[0]["path"]});
+    let (reply, reviews) = review(
+        &mut app,
+        &ctx,
+        "add_session_audio_file",
+        args,
+        "Load sample",
+    );
+    assert!(!refused(&reply) && reviews == 1, "{reply}");
+    let session = &app.workspace.as_ref().unwrap().session;
+    let slots = session.document().manifest()["tracks"][2]["sessionSlots"].to_string();
+    assert!(slots.contains("sample"), "{slots}");
+    assert!(!slots.contains("Hit_F") && !slots.contains(root.to_str().unwrap()));
 
     // A changed file is refused even though the index still lists it.
     let replacement = root.join("new.wav");

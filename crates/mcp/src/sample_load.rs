@@ -145,14 +145,10 @@ pub(crate) fn parse(
         }
         _ => (root, args["detectRoot"].as_bool().unwrap_or(false)),
     };
-    let stored_name = match destination {
-        SampleDestination::SessionAudioSlot { .. } => sample.name.clone(),
-        _ => sample.stored_name,
-    };
     Ok(SampleLoadRequest {
         reference: sample.reference,
         display_name: sample.name,
-        stored_name,
+        stored_name: sample.stored_name,
         destination,
         root,
         detect_root,
@@ -264,7 +260,14 @@ impl SampleMetadataGrant {
 }
 
 /// Read the sample that an opened song keeps in its folder.
-fn read_sample(
+pub(crate) fn read_sample(
+    document: &ndms_project::ProjectDocument,
+    reference: &Path,
+) -> Result<PreparedAudio, &'static str> {
+    read_song_sample(document, reference).ok_or(SAMPLE_UNREADABLE)
+}
+
+fn read_song_sample(
     document: &ndms_project::ProjectDocument,
     reference: &Path,
 ) -> Option<PreparedAudio> {
@@ -672,11 +675,24 @@ impl crate::host_request::HostPublications {
         Some((target.kind, target.grant.is_some()))
     }
 
+    /// The current sample of a track when only its file in the song holds the audio.
+    pub(crate) fn unread_sample(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+    ) -> Option<PathBuf> {
+        let target = sample_target(session, self, track)?;
+        (target.grant.is_none() && target.asset.is_none())
+            .then(|| target.sampler["sample"].as_str().unwrap_or_default().into())
+    }
+
+    /// `read` is the audio of `unread_sample`.
     pub(crate) fn share_prepared_sample(
         &mut self,
         session: &ProjectSession,
         track: TrackId,
         shared: bool,
+        read: Option<PreparedAudio>,
     ) -> Result<(), &'static str> {
         let target = sample_target(session, self, track).ok_or(METADATA_DENIED)?;
         if target
@@ -690,12 +706,8 @@ impl crate::host_request::HostPublications {
         }
         let grant = if shared {
             let reference = Path::new(target.sampler["sample"].as_str().unwrap_or_default());
-            let read = if target.asset.is_none() {
-                Some(read_sample(session.document(), reference).ok_or(SAMPLE_UNREADABLE)?)
-            } else {
-                None
-            };
-            let asset = target.asset.or(read.as_ref()).expect("prepared or read");
+            let read = read.filter(|_| target.asset.is_none());
+            let asset = target.asset.or(read.as_ref()).ok_or(METADATA_DENIED)?;
             asset.check_backing().map_err(|_| METADATA_DENIED)?;
             sample_info(session, track, target.kind, read.as_ref()).ok_or(METADATA_DENIED)?;
             Some(SampleMetadataGrant {

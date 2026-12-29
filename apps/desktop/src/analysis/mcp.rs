@@ -191,7 +191,8 @@ impl AnalysisPanel {
             return match result {
                 Ok(edit) => request.commit_audio_analysis(session, edit).is_ok(),
                 Err(error) => {
-                    request.finish(Err(error), stamp);
+                    // The project may have moved on since the request.
+                    request.finish_at(Err(error), stamp);
                     false
                 }
             };

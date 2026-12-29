@@ -252,7 +252,8 @@ fn f2262_unrelated_edits_do_not_discard_a_running_analysis() {
     ]);
     let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
     let [source, other] = [0, 1].map(|index| session.track_id(index).unwrap());
-    let mut server = McpServer::start_with_toolsets(0, Toolsets::parse("ai").unwrap()).unwrap();
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("ai,project").unwrap()).unwrap();
     let mut panel = AnalysisPanel::default();
     panel.share_script_fixture_models(&mut server);
     let mut start = |session: &mut ProjectSession, tool: &str, edit: &[Command]| {
@@ -334,6 +335,46 @@ fn f2262_unrelated_edits_do_not_discard_a_running_analysis() {
     }
 }
 
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn f2262_a_transcription_without_notes_keeps_its_reason_after_an_edit() {
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("silence.wav");
+    let silence = ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.0; 2]; 4_800],
+    };
+    silence.write_wav_with_channels(&path, 1).unwrap();
+    let document = ProjectDocument::new()
+        .with_sample_file(scratch.path(), &path)
+        .unwrap();
+    let (_, sample) = document.sample_files().next().unwrap();
+    let mut manifest = document.manifest().clone();
+    let clip = json!({"sample":sample,"startBeat":0,"lengthFrames":4_800});
+    manifest["tracks"] = json!([{"type":0,"name":"Source","audioClips":[clip]}]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("ai,project").unwrap()).unwrap();
+    let mut panel = AnalysisPanel::default();
+    panel.share_script_fixture_models(&mut server);
+    let reply = run(
+        &mut panel,
+        &mut server,
+        &mut session,
+        "convert_audio_to_midi",
+        json!({"trackId":track,"clipIndex":0}),
+        |session, _| {
+            let name = "Edited".into();
+            let edit = [Command::RenameTrack { track, name }];
+            session.apply(session.stamp(), &edit).unwrap();
+        },
+    );
+    assert!(reply.to_string().contains("No notes were found"), "{reply}");
+    let tracks = session.document().manifest()["tracks"].as_array().unwrap();
+    assert_eq!((tracks.len(), &tracks[0]["name"]), (1, &json!("Edited")));
+}
+
 fn receipt_value(reply: &Value) -> Value {
     serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
 }
@@ -383,6 +424,18 @@ fn run(
                 after_approval.take().unwrap()(session, panel);
             }
             panel.sync_mcp(server).unwrap();
+            // The owner shares the project history, whose view follows every revision.
+            if server.has_toolset("project") {
+                let view = ndms_mcp::ProjectHistoryView {
+                    stamp: session.stamp(),
+                    saved: false,
+                    history_enabled: true,
+                    allow_requests: true,
+                    allow_annotation: false,
+                    versions: Vec::new().into(),
+                };
+                server.set_project_history(Some(view)).unwrap();
+            }
             panel.tick_mcp_analysis(&ctx, session, false);
             thread::sleep(Duration::from_millis(2));
         }

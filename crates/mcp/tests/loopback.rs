@@ -146,17 +146,17 @@ fn owner_within<R: Send>(
     scenario: impl FnOnce(Client) -> R + Send,
 ) -> R {
     let client = Client(server.local_addr());
+    let transport = TransportView {
+        playing,
+        position_beats: 2.5,
+    };
+    // A client that is faster than the first poll finds no project yet.
+    server.poll_with_transport(session, transport);
     thread::scope(|scope| {
         let handle = scope.spawn(move || scenario(client));
         let deadline = Instant::now() + limit;
         while !handle.is_finished() && Instant::now() < deadline {
-            server.poll_with_transport(
-                session,
-                TransportView {
-                    playing,
-                    position_beats: 2.5,
-                },
-            );
+            server.poll_with_transport(session, transport);
             thread::sleep(Duration::from_millis(1));
         }
         handle.join().unwrap()

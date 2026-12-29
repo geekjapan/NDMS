@@ -468,11 +468,21 @@ impl McpServer {
         track: TrackId,
         shared: bool,
     ) -> Result<(), &'static str> {
+        let unread = if shared {
+            let catalogs = self.catalogs.lock().expect("MCP catalog lock");
+            catalogs.host.unread_sample(session, track)
+        } else {
+            None
+        };
+        // Clients wait for the lock, so a long file is read without it.
+        let read = unread
+            .map(|reference| crate::sample_load::read_sample(session.document(), &reference))
+            .transpose()?;
         self.catalogs
             .lock()
             .expect("MCP catalog lock")
             .host
-            .share_prepared_sample(session, track, shared)
+            .share_prepared_sample(session, track, shared, read)
     }
 
     /// Publish only catalog references with audio already approved for audition by this owner.
@@ -589,11 +599,24 @@ impl McpServer {
         }
         let mut catalogs = self.catalogs.lock().expect("MCP catalog lock");
         catalogs.host.update(|host| {
-            if host.project_history.as_deref() == view.as_ref() {
+            let old = host.project_history.as_deref();
+            if old == view.as_ref() {
                 return false;
             }
+            // Every edit moves the stamp. That alone must not end approved work that may finish
+            // on a newer revision: each request checks its own stamp.
+            let changed = match (old, &view) {
+                (Some(old), Some(new)) => {
+                    old.stamp.generation != new.stamp.generation
+                        || crate::ProjectHistoryView {
+                            stamp: new.stamp,
+                            ..old.clone()
+                        } != *new
+                }
+                _ => true,
+            };
             host.project_history = view.map(Arc::new);
-            true
+            changed
         });
         Ok(())
     }

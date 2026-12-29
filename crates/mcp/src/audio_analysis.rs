@@ -74,6 +74,9 @@ impl HostRequest {
         session: &mut ProjectSession,
         edit: AudioAnalysisEdit,
     ) -> Result<(), HostRequestError> {
+        // After a save this may compare two files, so do it before anyone waits for the locks.
+        let source = edit.source();
+        let edit = edit.rebase(session);
         let published = self.publications.lock().expect("MCP catalog lock");
         let mut owner_stamp = self.owner_stamp.lock().expect("MCP stamp lock");
         let result = match &self.action {
@@ -81,10 +84,9 @@ impl HostRequest {
                 if session.stamp().generation == self.stamp.generation
                     && self.active(&published.host, *owner_stamp)
                     && published.host.analysis_generation == Some(self.stamp.generation)
-                    && edit.source() == (action.track, action.clip_index) =>
+                    && source == (action.track, action.clip_index) =>
             {
-                edit.rebase(session)
-                    .map_err(|_| HostRequestError::AnalysisSourceChanged)
+                edit.map_err(|_| HostRequestError::AnalysisSourceChanged)
                     .and_then(|edit| {
                         let value = match (action.kind, edit.receipt()) {
                             (

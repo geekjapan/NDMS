@@ -123,7 +123,8 @@ impl MultisampleRequest {
         self.track.filter(|&track| {
             session.track_index(track).is_some_and(|index| {
                 let instrument = &session.document().manifest()["tracks"][index]["instrument"];
-                instrument["kind"] == MOSAIC && instrument["pluginId"].is_null()
+                instrument["kind"] == MOSAIC
+                    && instrument["pluginId"].as_str().is_none_or(str::is_empty)
             })
         })
     }
