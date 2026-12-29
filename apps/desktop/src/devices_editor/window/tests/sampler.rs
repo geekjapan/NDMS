@@ -240,3 +240,43 @@ fn f1136_sampler_oversize_and_invalid_file_drops_leave_the_project_untouched() {
     assert_eq!(test.session().stamp(), before);
     assert!(!test.session().can_undo());
 }
+
+#[test]
+fn f1136_sampler_ignores_ambiguous_drops_and_rejects_a_stale_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Stereo.wav");
+    audio(0.5).write_wav(&path).unwrap();
+    let mut test = window(false);
+    test.frame(vec![]);
+    let pos = text_position(&test.shapes, "Sample");
+    let file = egui::DroppedFile {
+        path: Some(path),
+        ..Default::default()
+    };
+    let before = test.session().stamp();
+    for (point, files) in [
+        (egui::pos2(1., 1.), vec![file.clone()]),
+        (pos, vec![file.clone(), file.clone()]),
+    ] {
+        test.frame_with_drops(vec![Event::PointerMoved(point)], files);
+        test.app.tick_card_job(&test.ctx);
+        assert!(test.app.card_job.is_none());
+        assert_eq!(test.session().stamp(), before);
+    }
+    test.frame_with_drops(vec![Event::PointerMoved(pos)], vec![file]);
+    let session = &mut test.app.workspace.as_mut().unwrap().session;
+    session
+        .apply(before, &[Command::SetTempo { bpm: 99. }])
+        .unwrap();
+    let changed = session.stamp();
+    test.app.tick_card_job(&test.ctx);
+    finish(&mut test, true);
+    assert_eq!(test.session().stamp(), changed);
+    let track = test.session().track_id(2).unwrap();
+    assert!(
+        test.session()
+            .sample_instrument_info(track, SampleInstrumentKind::Sampler)
+            .unwrap()
+            .is_none()
+    );
+}

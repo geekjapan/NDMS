@@ -357,3 +357,97 @@ fn f1136_sampler_audition_triggers_the_saved_slice_and_uses_its_embedded_pcm() {
             .all(|(a, b)| (a + b).abs() < 1e-5)
     );
 }
+
+#[test]
+fn f1136_sampler_browser_drop_restores_a_rack_chain_or_nested_pad_in_one_edit() {
+    use crate::browser::device_drop::{RackPlacement, RackTarget, Request, Source, Target};
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let saved = |level| {
+        let mut original = session();
+        source(&mut original, level, 43);
+        program(&mut original, true);
+        capture(&mut original, &path).unwrap()
+    };
+    let first = saved(1.);
+    let replacement = saved(-0.5);
+    for nested in [false, true] {
+        let mut rack = RackState::empty(RackKind::Instrument);
+        if nested {
+            rack.chains.push(Chain {
+                instrument: Child {
+                    kind: 4,
+                    payload: Payload::Rack(Box::new(RackState::empty(RackKind::Drum))),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
+        let (doc, state) = ProjectDocument::new()
+            .with_plugin_state(&rack.encode().unwrap())
+            .unwrap();
+        let mut manifest = session().document().manifest().clone();
+        manifest["tracks"][0]["instrument"] = json!({"kind":3,"state":state});
+        let mut dest = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+        let track = dest.track_id(0).unwrap();
+        let device = dest.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let ctx = egui::Context::default();
+        let plan = |dest: &ProjectSession, preset: &Preset, placement| {
+            let target = Target::Rack {
+                track,
+                rack: RackTarget {
+                    device,
+                    outer_chain: nested.then_some(0),
+                    kind: if nested {
+                        RackKind::Drum
+                    } else {
+                        RackKind::Instrument
+                    },
+                    placement,
+                },
+            };
+            Source::User(preset.palette_patch().unwrap(), preset.name().into()).queue(
+                &ctx,
+                dest.stamp(),
+                target,
+            );
+            Request::take(&ctx).unwrap().plan(dest).unwrap()
+        };
+        let add = plan(&dest, &first, RackPlacement::NewChain { pad: Some(43) });
+        assert!(add.confirmation.is_none());
+        dest.apply_manual(add.stamp, &add.commands).unwrap();
+        let before = dest.rack_state(device).unwrap();
+        let pcm = play(&dest);
+        let change = plan(&dest, &replacement, RackPlacement::Chain(0));
+        assert!(change.confirmation.is_some());
+        assert_eq!(dest.rack_state(device).unwrap(), before);
+        dest.apply_manual(change.stamp, &change.commands).unwrap();
+        let after = dest.rack_state(device).unwrap();
+        let updated_pcm = play(&dest);
+        assert!(pcm != updated_pcm);
+        let inner = if nested {
+            after.chains[0].instrument.payload.rack().unwrap()
+        } else {
+            &after
+        };
+        let chain = &inner.chains[0];
+        assert_eq!(
+            chain.instrument.payload.bytes(),
+            Some(replacement.sampler.as_ref().unwrap().state.as_ref())
+        );
+        let audio = chain.sampler.as_ref().unwrap();
+        assert_eq!((audio.channels, audio.frames, audio.root), (2, 22050, 43));
+        assert_eq!(audio.samples[1], 0.125);
+        dest.undo(dest.stamp()).unwrap();
+        assert_eq!(dest.rack_state(device).unwrap(), before);
+        assert!(play(&dest) == pcm);
+        dest.redo(dest.stamp()).unwrap();
+        assert_eq!(dest.rack_state(device).unwrap(), after);
+        let bundle = dir.path().join(format!("rack-{nested}.nota"));
+        ndms_storage::save_as(dest.document(), &bundle).unwrap();
+        let reopened = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+        assert!(play(&reopened) == updated_pcm);
+    }
+}
