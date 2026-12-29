@@ -32,7 +32,7 @@ pub fn initial_path() -> Result<(Option<PathBuf>, bool), String> {
             Some("--safe-graphics") => safe = true,
             Some("--help") => {
                 println!(
-                    "{USAGE}\n\n--safe-graphics (or NDMS_SAFE_GRAPHICS=1) requests Mesa software OpenGL on Linux, with automatic OpenGL as a fallback. Other platforms use automatic OpenGL.\n\nSet NDMS_DESKTOP_STATE_DIR to use a separate directory for recent projects and crash recovery."
+                    "{USAGE}\n\n--safe-graphics (or NDMS_SAFE_GRAPHICS=1) requests Mesa software OpenGL on Linux or a Direct3D 12 CPU adapter on Windows, with automatic OpenGL as a fallback. Other platforms use automatic OpenGL.\n\nSet NDMS_DESKTOP_STATE_DIR to use a separate directory for recent projects and crash recovery."
                 );
                 std::process::exit(0);
             }

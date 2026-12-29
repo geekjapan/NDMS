@@ -62,6 +62,11 @@ const APP_ID: &str = "ndms.desktop";
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
 
 fn main() -> eframe::Result {
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(settings::graphics::PROBE))
+    {
+        return settings::graphics::probe_adapters();
+    }
     #[cfg(target_os = "linux")]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(chooser::CHILD)) {
         return chooser::run_child();
