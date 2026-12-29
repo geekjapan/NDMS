@@ -35,6 +35,9 @@ pub struct SessionTakePlan {
     pub start_frame: u64,
     pub stop_frame: Option<u64>,
     pub start_beat: f64,
+    /// Frames that song loop wraps had already taken off the transport at `capture_frame`.
+    /// Every frame of the plan runs on from there without wrapping.
+    pub looped_frames: u64,
     pub follow: Option<SessionTakeFollow>,
     fixed_length: Option<f64>,
     own_length: bool,
@@ -54,6 +57,7 @@ impl SessionTakePlan {
             .find(|track| empty_armed_slot(session, *track, scene).is_ok())
     }
 
+    /// A take of either kind that waits for the launch quantum, as a retake does.
     pub fn new(
         session: &ProjectSession,
         track: TrackId,
@@ -83,7 +87,9 @@ impl SessionTakePlan {
         )
     }
 
-    pub fn joining(
+    /// A take started by hand over running playback. Audio is captured at once. MIDI plays the
+    /// slot that it records into, so it waits for the launch quantum.
+    pub fn while_playing(
         session: &ProjectSession,
         track: TrackId,
         scene: usize,
@@ -100,7 +106,7 @@ impl SessionTakePlan {
         rate: u32,
         capture_frame: u64,
         count_in_frames: Option<u64>,
-        joining: bool,
+        audio_at_once: bool,
     ) -> Result<Self, SessionError> {
         if rate == 0 {
             return Err(SessionError::InvalidEdit("invalid recording rate"));
@@ -116,14 +122,18 @@ impl SessionTakePlan {
         let quant = transport["launchQuant"].as_f64().unwrap_or(4.0);
         let start_beat = if quant > 0.0
             && count_in_frames.is_none()
-            && !(joining && kind == SessionTakeKind::Audio)
+            && !(audio_at_once && kind == SessionTakeKind::Audio)
         {
             let nearest = (beat / quant).round() * quant;
-            if tempo.beat_to_frame(nearest, rate) == capture_frame {
+            let next = if tempo.beat_to_frame(nearest, rate) == capture_frame {
                 nearest
             } else {
                 (beat / quant - 1e-9).ceil() * quant
-            }
+            };
+            // A waiting slot starts at the loop seam when the song wraps before its quantum.
+            song_loop_end(&project["transport"])
+                .filter(|&end| tempo.beat_to_frame(end, rate) > capture_frame)
+                .map_or(next, |end| next.min(end))
         } else {
             beat
         };
@@ -186,12 +196,19 @@ impl SessionTakePlan {
             start_frame,
             stop_frame,
             start_beat,
+            looped_frames: 0,
             fixed_length,
             own_length: mode == 2,
             // EngineSessionSlots.cpp roundedTakeBeats.
             rounding: if quant >= 1.0 { quant } else { 4.0 },
             follow,
         })
+    }
+
+    /// Place the plan on an output clock that has already looped.
+    pub fn after_loops(mut self, frames: u64) -> Self {
+        self.looped_frames = frames;
+        self
     }
 
     pub fn clip_length(&self, tempo: &TempoMap, stop: u64) -> Option<f64> {
@@ -306,6 +323,11 @@ impl ProjectSession {
     }
 }
 
+fn song_loop_end(transport: &Value) -> Option<f64> {
+    let end = transport["loopEnd"].as_f64()?;
+    (transport["loopOn"] == true && end > transport["loopStart"].as_f64()?).then_some(end)
+}
+
 fn scene_count(project: &Value) -> usize {
     project["sceneCount"]
         .as_u64()
@@ -350,4 +372,46 @@ fn empty_armed_slot(
         ));
     }
     Ok((index, kind))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndms_project::ProjectDocument;
+    use serde_json::json;
+
+    #[test]
+    fn a_waiting_take_starts_at_the_loop_seam_when_the_song_wraps_first() {
+        // SessionPlayer.cpp:47 starts every waiting slot at the seam.
+        let start = |quant: f64, from: f64, song_loop: Option<(f64, f64)>| {
+            let (first, last) = song_loop.unwrap_or_default();
+            let document = ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion":39,"sceneCount":1,"session":{"launchQuant":quant},
+                    "transport":{"bpm":120,"loopOn":song_loop.is_some(),"loopStart":first,"loopEnd":last},
+                    "tracks":[{"type":0,"armed":true,"inputFirst":1,"inputWidth":1}]
+                }))
+                .unwrap();
+            let session = ProjectSession::new(document);
+            let track = session.track_id(0).unwrap();
+            let plan =
+                SessionTakePlan::new(&session, track, 0, 48_000, (from * 24_000.0) as u64).unwrap();
+            assert_eq!(plan.looped_frames, 0);
+            assert_eq!(plan.after_loops(72_000).looped_frames, 72_000);
+            assert_eq!(plan.after_loops(72_000).start_frame, plan.start_frame);
+            plan.start_frame as f64 / 24_000.0
+        };
+        for (quant, from, song_loop, expected) in [
+            (4.0, 1.0, None, 4.0),
+            (4.0, 1.0, Some((0.0, 3.0)), 3.0),
+            (4.0, 1.0, Some((0.0, 4.0)), 4.0),
+            (4.0, 1.0, Some((0.0, 8.0)), 4.0),
+            // The playhead is past the loop, so the song does not wrap.
+            (4.0, 5.0, Some((0.0, 3.0)), 8.0),
+            (4.0, 1.0, Some((3.0, 3.0)), 4.0),
+            (0.0, 1.0, Some((0.0, 3.0)), 1.0),
+        ] {
+            assert_eq!(start(quant, from, song_loop), expected, "{quant} {from}");
+        }
+    }
 }

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{BTreeMap, VecDeque};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, VecDeque},
+};
 
 use ndms_transport::MeterMap;
 use serde::{Deserialize, Serialize};
@@ -40,7 +43,10 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             numerator,
             denominator,
         } => meter_track::set(manifest, *from_bar, *bar, *numerator, *denominator)?,
-        DeleteMeterMarker { bar } => meter_track::delete(manifest, *bar)?,
+        DeleteMeterMarker { bar } => {
+            let deleted = meter_track::delete(manifest, *bar)?;
+            edit.document = Cow::Owned(edit.document.with_meter_marker_removal(deleted));
+        }
         SetLoop {
             enabled,
             start_beat,
@@ -133,7 +139,11 @@ pub(crate) fn set_piano_fold(track: &mut Value, enabled: bool) -> Result<(), Ses
 }
 
 /// Meter markers keep their own signatures (EngineTransport.cpp setTimeSignature).
-fn set_meter(manifest: &mut Value, numerator: u8, denominator: u8) -> Result<(), SessionError> {
+pub(crate) fn set_meter(
+    manifest: &mut Value,
+    numerator: u8,
+    denominator: u8,
+) -> Result<(), SessionError> {
     if !(1..=32).contains(&numerator) || !(1..=32).contains(&denominator) {
         return Err(SessionError::InvalidEdit(
             "meter numerator and denominator must be between 1 and 32",

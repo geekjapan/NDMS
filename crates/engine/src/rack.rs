@@ -508,6 +508,8 @@ impl TrackInstrument {
             }
             Self::Rack(rack, meter) => {
                 let len = frames.len();
+                let marker = crate::meter_at(meter, beat, keys.scene_meter);
+                rack.set_bar_numerator(marker.numerator);
                 rack.process_with_routes(
                     frames,
                     (events, keys.notes),
@@ -516,7 +518,7 @@ impl TrackInstrument {
                         beat,
                         bpm,
                         playing: !keys.stopped,
-                        beats_per_bar: meter.at_beat(beat).marker.beats_per_bar(),
+                        beats_per_bar: marker.beats_per_bar(),
                         sidechain: None,
                     },
                     |path| keys.rack(path, start, len),
@@ -696,7 +698,15 @@ impl TrackMidi {
         })
     }
 
-    fn midi_rack_mut(&mut self, index: usize) -> Option<&mut MidiRack> {
+    pub(crate) fn visit_racks(&self, mut visit: impl FnMut(usize, &MidiRack)) {
+        for stage in &self.stages {
+            if let MidiStage::Rack(slot, rack) = stage {
+                visit(*slot, rack);
+            }
+        }
+    }
+
+    pub(crate) fn midi_rack_mut(&mut self, index: usize) -> Option<&mut MidiRack> {
         self.stages.iter_mut().find_map(|stage| match stage {
             MidiStage::Rack(slot, rack) if *slot == index => Some(rack.as_mut()),
             _ => None,

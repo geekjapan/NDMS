@@ -57,6 +57,11 @@ pub fn accepts_live_action(kind: u32, action: DeviceAction) -> bool {
 
 pub const STRATA_LAYER_GAIN_DB: std::ops::RangeInclusive<f32> = -24.0..=12.0;
 
+/// First of the eight layer gains among `Effect::preview_controls`. They are loop state, not
+/// parameters, so action 7 saves them and nothing automates them.
+pub const STRATA_LAYER_GAIN: u32 = 0x100;
+pub(crate) const STRATA_LAYERS: u32 = 8;
+
 /// Exact, copyable processor values in a realtime receipt. Bit patterns preserve floating-point values.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LevelMeasurement {

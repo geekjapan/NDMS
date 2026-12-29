@@ -1,8 +1,44 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use crate::Renderer;
+use ndms_racks::RackControl;
+
+use crate::{NodeId, RackAddress, Renderer};
 pub use ndms_effects::{ActionSender, EffectObserver};
 pub use ndms_mixer::EffectId;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffectTarget {
+    Insert(EffectId),
+    Rack {
+        host: EffectId,
+        child: ndms_racks::HostedEffectAddress,
+    },
+    /// A rack's own control, or a parameter of a chain's instrument or MIDI device.
+    RackControl {
+        node: NodeId,
+        rack: RackAddress,
+        control: RackControl,
+    },
+    /// An insert on one voice of a track's Rhythm instrument.
+    RhythmVoice {
+        track: usize,
+        voice: usize,
+        slot: usize,
+    },
+}
+
+impl EffectTarget {
+    /// The strip that holds the control.
+    pub(crate) fn node(&self) -> NodeId {
+        match *self {
+            Self::Insert(id) | Self::Rack { host: id, .. } => id.node,
+            Self::RackControl { node, .. } => node,
+            Self::RhythmVoice { track, .. } => NodeId::Track(track),
+        }
+    }
+}
+
+pub type EffectTouch = (EffectTarget, u32, f32);
 
 pub struct EffectReadback {
     pub id: EffectId,
@@ -14,7 +50,7 @@ impl Renderer {
     /// Return the prepared built-in insert controls that can be touched during playback.
     pub fn effect_parameter_previews(
         &self,
-    ) -> impl Iterator<Item = (EffectId, u32, std::ops::RangeInclusive<f32>)> + '_ {
+    ) -> impl Iterator<Item = (EffectTarget, u32, std::ops::RangeInclusive<f32>)> + '_ {
         self.effects
             .parameter_previews()
             .iter()
@@ -23,11 +59,14 @@ impl Renderer {
 
     /// Replace a touch by index in the prepared preview controls. None restores playback.
     pub fn set_effect_parameter_preview(&mut self, index: usize, value: Option<f32>) {
-        self.effects.set_parameter_preview(index, value);
+        self.fence_ahead();
+        self.effects
+            .set_parameter_preview(&mut self.tracks, index, value);
     }
 
     pub fn clear_effect_parameter_previews(&mut self) {
-        self.effects.clear_parameter_previews();
+        self.fence_ahead();
+        self.effects.clear_parameter_previews(&mut self.tracks);
     }
 
     pub fn observe_effects(&mut self) -> Vec<EffectReadback> {

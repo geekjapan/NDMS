@@ -284,6 +284,7 @@ pub extern "C" fn nota_engine_poll(handle: *mut NotaEngine) -> NotaResult {
         recording::drain_input(engine)?;
         audio::poll_midi_input(engine)?;
         engine.runtime.external_midi.synthetic.pump();
+        engine.keep_scene_clock()?;
         automation::write::sample(engine)
     })
 }
