@@ -3855,14 +3855,14 @@ fn well(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 }
 
 pub(crate) fn mark(ui: &mut Ui, size: f32) {
-    let accent = color(AMBER);
+    // Keep the NDMS mark in its original colors, including on custom themes.
     let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, 5.0, color(AMBER_WELL));
+    painter.rect_filled(rect, 5.0, AMBER_WELL);
     painter.rect_stroke(
         rect,
         5.0,
-        Stroke::new(1.0, accent.gamma_multiply(0.40)),
+        Stroke::new(1.0, AMBER.gamma_multiply(0.40)),
         egui::StrokeKind::Inside,
     );
     for (offset, height) in [0.27_f32, 0.49, 0.33].into_iter().enumerate() {
@@ -3870,7 +3870,7 @@ pub(crate) fn mark(ui: &mut Ui, size: f32) {
         let bottom = rect.top() + 0.74 * size;
         painter.line_segment(
             [pos2(center, bottom), pos2(center, bottom - height * size)],
-            Stroke::new((size * 0.09).max(1.0), accent),
+            Stroke::new((size * 0.09).max(1.0), AMBER),
         );
     }
 }
@@ -3879,6 +3879,33 @@ pub(crate) fn mark(ui: &mut Ui, size: f32) {
 mod tests {
     use super::*;
     use egui::accesskit::{ActionRequest, NodeId, TreeUpdate};
+
+    #[test]
+    fn f1926_ndms_mark_keeps_its_colors_across_themes() {
+        let paint = |appearance| {
+            let ctx = Context::default();
+            apply_appearance(&ctx, false, appearance);
+            ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| mark(ui, 44.0));
+            })
+            .shapes
+        };
+        let original = paint(Appearance::default());
+        assert!(original.iter().any(|shape| matches!(
+            shape.shape,
+            egui::Shape::LineSegment { stroke, .. } if stroke.color == AMBER
+        )));
+        assert_eq!(
+            original,
+            paint(Appearance {
+                color_mode: ColorMode::Light,
+                accent: Accent::Violet,
+                ..Appearance::default()
+            })
+        );
+    }
 
     fn frame(ctx: &Context, events: Vec<egui::Event>, draw: impl FnMut(&Context)) -> TreeUpdate {
         ctx.run(
