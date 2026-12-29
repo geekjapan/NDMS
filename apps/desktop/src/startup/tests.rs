@@ -378,3 +378,127 @@ fn f1926_centered_card_keeps_the_heading_and_progress_clear_of_the_art() {
         }
     }
 }
+
+#[test]
+fn f1926_slope_halo_horizon_and_corner_fades_reach_the_panel_behind_the_text() {
+    // SplashGround + SplashFade.FallOff at ea4778c2, composited on the NDMS dark panel.
+    for (version, day, samples) in [
+        (
+            "0.1.0",
+            (6, 1),
+            [(40, 20, [61, 67, 63]), (30, 280, [53, 63, 68])],
+        ),
+        (
+            "0.1.0",
+            (1, 1),
+            [(180, 110, [54, 66, 75]), (80, 160, [62, 68, 62])],
+        ),
+        (
+            "0.1.1",
+            (6, 1),
+            [(410, 220, [68, 81, 84]), (150, 150, [31, 34, 38])],
+        ),
+        (
+            "0.1.2",
+            (1, 1),
+            [(210, 10, [80, 77, 74]), (210, 240, [31, 34, 38])],
+        ),
+        (
+            "0.1.3",
+            (1, 1),
+            [(10, 10, [63, 57, 65]), (410, 120, [60, 64, 55])],
+        ),
+    ] {
+        let shapes = painted_art(version, day, false);
+        let mesh = shapes
+            .iter()
+            .find_map(|shape| match shape {
+                Shape::Mesh(mesh) => Some(mesh),
+                _ => None,
+            })
+            .unwrap();
+        assert!(mesh.is_valid());
+        for (x, y, rgb) in samples {
+            let pos = pos2(x as f32, y as f32);
+            let nearest = mesh
+                .vertices
+                .iter()
+                .min_by(|a, b| a.pos.distance_sq(pos).total_cmp(&b.pos.distance_sq(pos)))
+                .unwrap();
+            assert!(nearest.pos.distance(pos) < 1.0, "{version} {day:?} {pos:?}");
+            assert_eq!(
+                nearest.color.to_array()[..3],
+                rgb,
+                "{version} {day:?} {pos:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn f1926_resize_and_retheme_while_loading_keeps_progress_visible() {
+    use crate::theme::{Appearance, ColorMode, apply_appearance};
+    use egui::accesskit::Role;
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let art = art::Art::new("0.1.2", (12, 31));
+    let mut meshes = Vec::new();
+    for (size, color_mode) in [
+        (vec2(940.0, 620.0), ColorMode::Dark),
+        (vec2(310.0, 190.0), ColorMode::Light),
+        (vec2(350.0, 255.0), ColorMode::Light),
+        (vec2(940.0, 620.0), ColorMode::Light),
+    ] {
+        apply_appearance(
+            &ctx,
+            false,
+            Appearance {
+                color_mode,
+                text_step: 2,
+                ..Appearance::default()
+            },
+        );
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+        let output = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| art::show(ctx, Language::Japanese, &art),
+        );
+        let nodes = &output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes;
+        let bar = nodes
+            .iter()
+            .map(|(_, n)| n)
+            .find(|n| n.role() == Role::ProgressIndicator && n.label() == Some("作業画面を準備中…"))
+            .unwrap();
+        assert!(bar.numeric_value().is_none());
+        let bounds = bar.bounds().unwrap();
+        assert!(
+            bounds.y1 <= f64::from(size.y) && bounds.x1 <= f64::from(size.x),
+            "{size:?} {bounds:?}"
+        );
+        assert!(has_label(&output, "v0.1.2"));
+        assert!(has_label(&output, "NDMS"));
+        let mesh = output.shapes.iter().find_map(|shape| match &shape.shape {
+            Shape::Mesh(mesh) => Some(mesh),
+            _ => None,
+        });
+        if size.x < 320.0 {
+            assert!(mesh.is_none());
+        } else {
+            let mesh = mesh.unwrap();
+            assert!(mesh.vertices.iter().all(|v| screen.contains(v.pos)));
+            assert!(mesh.calc_bounds().center().distance(screen.center()) < 0.01);
+            if size.x == 940.0 {
+                meshes.push(mesh.clone());
+            }
+        }
+    }
+    assert_ne!(meshes[0], meshes[1]);
+}

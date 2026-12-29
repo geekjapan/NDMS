@@ -4,7 +4,7 @@
 
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_6, TAU};
 
-use super::{Line, Pair, Placement, Random, bundle, point};
+use super::{Line, Pair, Placement, Random, bundle, ground::Wash, point};
 
 const GREEN: usize = 0;
 const TEAL: usize = 1;
@@ -14,12 +14,12 @@ const VIOLET: usize = 5;
 const ROSE: usize = 6;
 const THREAD: usize = 8;
 
-pub(super) fn compose(index: usize, frame: Placement, version: &str) -> (Pair, Vec<Line>) {
+pub(super) fn compose(index: usize, frame: Placement, version: &str) -> (Pair, Wash, Vec<Line>) {
     let mut r = Random::new(&format!("festive {version}"));
     let cx = f64::from(frame.art().center().x);
     let wide = frame == Placement::Bottom;
     let mut lines = Vec::new();
-    let pair = match (index + 2) % 4 {
+    let (pair, wash) = match (index + 2) % 4 {
         0 => {
             let tiers = r.pick([3.0, 4.0]);
             let mut fir = |x, top, height, half_width, count, tiers: f64, pair| {
@@ -49,7 +49,7 @@ pub(super) fn compose(index: usize, frame: Placement, version: &str) -> (Pair, V
             } else {
                 fir(cx + 4.0, 52.0, 216.0, 96.0, 46, tiers, [GREEN, TEAL]);
             }
-            [BLUE, TEAL]
+            ([BLUE, TEAL], Wash::Horizon)
         }
         1 => {
             let glass = [[ROSE, GOLD], [BLUE, TEAL], [GREEN, TEAL], [VIOLET, ROSE]];
@@ -84,7 +84,7 @@ pub(super) fn compose(index: usize, frame: Placement, version: &str) -> (Pair, V
                 ball(cx + 36.0, 178.0, 76.0, 0, 32, &mut r);
                 ball(cx - 68.0, r.range(78.0, 92.0), 38.0, 1, 18, &mut r);
             }
-            [VIOLET, ROSE]
+            ([VIOLET, ROSE], Wash::Halo)
         }
         2 => {
             let barb = r.range(0.25, 0.5);
@@ -140,7 +140,7 @@ pub(super) fn compose(index: usize, frame: Placement, version: &str) -> (Pair, V
                 flake(cx + 6.0, 176.0, 104.0, 34, [BLUE, TEAL], 0.0);
                 flake(cx - 64.0, 50.0, 32.0, 13, [VIOLET, BLUE], r.range(0.0, 0.5));
             }
-            [BLUE, VIOLET]
+            ([BLUE, VIOLET], Wash::Corners)
         }
         _ => {
             let mut swag = |(x0, y0): (f64, f64), (x1, y1): (f64, f64), sag, count, pair, lamps| {
@@ -189,8 +189,8 @@ pub(super) fn compose(index: usize, frame: Placement, version: &str) -> (Pair, V
                 swag(middle, (right, 20.0), 96.0, 20, [TEAL, BLUE], 3);
                 swag((left, 120.0), (right, 96.0), 128.0, 26, [BLUE, TEAL], 6);
             }
-            [VIOLET, BLUE]
+            ([VIOLET, BLUE], Wash::Horizon)
         }
     };
-    (pair, lines)
+    (pair, wash, lines)
 }

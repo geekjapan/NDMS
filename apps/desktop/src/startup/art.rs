@@ -3,8 +3,8 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use eframe::egui::{
-    self, Align, Context, Layout, Mesh, Pos2, Rect, Sense, Shape, Stroke, Ui, UiBuilder,
-    WidgetInfo, WidgetType, pos2, vec2,
+    self, Align, Context, Layout, Pos2, Rect, Sense, Shape, Stroke, Ui, UiBuilder, WidgetInfo,
+    WidgetType, pos2, vec2,
 };
 
 use crate::{
@@ -16,6 +16,7 @@ use crate::{
     workspace_ui::mark,
 };
 
+mod ground;
 mod holiday;
 mod release;
 
@@ -126,7 +127,7 @@ fn bundle(count: usize, samples: usize, pair: Pair, shape: impl Fn(f64, f64) -> 
 pub(super) struct Art {
     version: String,
     placement: Placement,
-    pair: Pair,
+    fades: [ground::Fade; 2],
     lines: Vec<Line>,
 }
 
@@ -136,15 +137,17 @@ impl Art {
         let mut random = Random::new(version);
         let index = release_index(version).unwrap_or((random.0 % 8) as usize);
         let placement = random.pick([Left, Bottom, Right, Bottom, Left]);
-        let (pair, lines) = if matches!(day, (12, 15..=31) | (1, 1..=10)) {
-            holiday::compose(index, placement, version)
+        let (pair, wash, lines) = if matches!(day, (12, 15..=31) | (1, 1..=10)) {
+            let (pair, wash, lines) = holiday::compose(index, placement, version);
+            (pair, Some(wash), lines)
         } else {
-            release::compose(index, placement, &mut random)
+            let (pair, lines) = release::compose(index, placement, &mut random);
+            (pair, None, lines)
         };
         Self {
             version: version.to_owned(),
             placement,
-            pair,
+            fades: ground::compose(version, placement, pair, wash),
             lines,
         }
     }
@@ -152,16 +155,12 @@ impl Art {
     fn paint(&self, ui: &Ui, rect: Rect, scale: f32) {
         let painter = ui.painter_at(rect);
         let palette = TRACKS.map(color);
-        let [first, second] = self.pair.map(|index| palette[index]);
-        let base = color(PANEL);
-        let mut gradient = Mesh::default();
-        gradient.colored_vertex(rect.left_top(), mix(base, first, 0.23));
-        gradient.colored_vertex(rect.right_top(), mix(base, second, 0.28));
-        gradient.colored_vertex(rect.right_bottom(), mix(base, first, 0.12));
-        gradient.colored_vertex(rect.left_bottom(), mix(base, second, 0.08));
-        gradient.add_triangle(0, 1, 2);
-        gradient.add_triangle(0, 2, 3);
-        painter.add(Shape::mesh(gradient));
+        painter.add(Shape::mesh(ground::mesh(
+            rect,
+            &self.fades,
+            color(PANEL),
+            &palette,
+        )));
         for line in &self.lines {
             let [a, b] = line.pair;
             let points = line
@@ -174,6 +173,14 @@ impl Art {
                 Stroke::new(0.85 * scale, mix(palette[a], palette[b], line.mix)),
             ));
         }
+        // egui clips to rectangles. Mask the corners of both the mesh and the lines.
+        let radius = ui.visuals().window_corner_radius;
+        painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(f32::from(radius.nw), color(BASE)),
+            egui::StrokeKind::Outside,
+        );
     }
 }
 
