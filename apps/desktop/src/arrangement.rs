@@ -1569,6 +1569,9 @@ impl Arrangement {
                         if !empty.secondary_clicked() || !in_range {
                             self.select(track.id);
                             if empty.clicked() {
+                                if !self.was_playing && empty.interact_pointer_pos().is_some() {
+                                    result.seek = Some(self.snap_beat(song, self.paste_cursor));
+                                }
                                 result.selection_detail = Some(SelectionDetail::Follow);
                             }
                         }
@@ -2513,6 +2516,21 @@ impl Arrangement {
                 if active { ice } else { themed(MUTED) },
             );
         }
+        let linked = link_root(tracks, track.number - 1).is_some();
+        if linked && title_right - name_x > 20. {
+            let rect =
+                Rect::from_center_size(pos2(name_x + 8., rect.top() + title_y), vec2(16., 18.));
+            let mut badge = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(("arrangement-linked", track.id))
+                    .max_rect(rect)
+                    .layout(egui::Layout::centered_and_justified(
+                        egui::Direction::LeftToRight,
+                    )),
+            );
+            crate::mixer::group_link::linked_mark(&mut badge, &track.title);
+            name_x += 18.;
+        }
         let indent =
             (outline.depth(track).min(5) as f32 * 9.0).min((title_right - name_x - 25.0).max(0.0));
         title(
@@ -2533,7 +2551,7 @@ impl Arrangement {
                 INK
             }),
         );
-        let track_kind = if link_root(tracks, track.number - 1).is_some() {
+        let track_kind = if linked {
             format!("{} · Linked", track.kind)
         } else {
             track.kind.into()
@@ -2838,6 +2856,13 @@ impl Arrangement {
         } else if selecting && !range_context {
             self.headers.reset_selection();
             let add = !copying && (modifiers.shift || modifiers.command || modifiers.ctrl);
+            let narrow = response.clicked() && !add && !shaping;
+            if narrow {
+                self.additional.clear();
+                if !self.was_playing && response.interact_pointer_pos().is_some() {
+                    input.seek = Some(self.snap_beat(song, self.paste_cursor));
+                }
+            }
             let additional = self
                 .additional
                 .iter()
@@ -2870,11 +2895,9 @@ impl Arrangement {
                 let alone = additional.map(|position| self.additional[position].1);
                 self.additional.retain(|(candidate, _)| *candidate != id);
                 if !response.secondary_clicked() || !selected {
-                    self.picked_alone = if copying {
-                        selected && self.picked_alone || alone.unwrap_or(false)
-                    } else {
-                        (modifiers.alt && !shaping) || alone.unwrap_or(false)
-                    };
+                    self.picked_alone = (!copying && modifiers.alt && !shaping)
+                        || (selected && self.picked_alone && !narrow)
+                        || alone.unwrap_or(false);
                 }
                 self.selected_clip = Some(id);
                 self.master_selected = false;

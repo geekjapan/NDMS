@@ -657,3 +657,233 @@ fn f0357_trim_moves_matching_edges_together_and_leaves_crossing_clips_intact() {
     assert_eq!(spans(&ui, 4), [(0., 6.)]);
     ui.history_and_save(&before);
 }
+
+#[test]
+fn f0170_stopped_click_seeks_on_grid_and_splits_without_opening_export() {
+    let mut ui = Harness::new(48.);
+    let first = ui.frame(vec![]);
+    let rect = bounds(control(&first, "Phrase").1);
+    let p = rect.right_center() + vec2(53., 0.);
+    clip_press(&mut ui, p, Modifiers::NONE);
+    ui.frame(vec![pointer(p, false)]);
+    assert_eq!(ui.app.playback.beat, 6.);
+    let p = rect.center() + vec2(8., 0.);
+    clip_press(&mut ui, p, Modifiers::NONE);
+    ui.frame(vec![pointer(p, false)]);
+    assert_eq!(ui.app.playback.beat, 3.);
+    let before = ui.manifest().clone();
+    ui.chord(Modifiers::COMMAND, Key::E);
+    assert_eq!(spans(&ui, 0), [(1., 3.), (3., 5.)]);
+    ui.history_and_save(&before);
+}
+
+#[test]
+fn f0357_alt_after_select_all_narrows_to_one_clip_and_its_duplicate_stays_isolated() {
+    let mut ui = linked();
+    let first = ui.frame(vec![]);
+    let p = bounds(control(&first, "Source").1).center();
+    click_control(&mut ui, &first, "Outside");
+    ui.chord(Modifiers::COMMAND, Key::A);
+    assert_eq!(ui.selected_titles().len(), 4);
+    clip_press(&mut ui, p, Modifiers::ALT);
+    ui.frame_with_modifiers(vec![pointer(p, false)], Modifiers::ALT);
+    assert_eq!(ui.selected_titles(), ["Source"]);
+    let before = ui.manifest().clone();
+    ui.chord(Modifiers::COMMAND, Key::D);
+    ui.frame(vec![]);
+    assert_eq!(spans(&ui, 2), [(1., 5.), (5., 9.)]);
+    assert_eq!(spans(&ui, 3), [(1., 5.)]);
+    assert!(ui.workspace().arrangement.picked_alone);
+    ui.history_and_save(&before);
+}
+
+#[test]
+fn f0357_linked_track_marker_remains_visible_at_compact_height() {
+    let mut ui = Harness::with_tracks(json!([
+        {"type":3,"name":"Bus","editLink":true},
+        {"type":1,"name":"Part","groupId":0}
+    ]));
+    let w = ui.app.workspace.as_mut().unwrap();
+    w.arrangement
+        .sizing
+        .set_heights(&[w.session.track_id(1).unwrap()], 42.);
+    let frame = ui.frame(vec![]);
+    let marker = frame
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find_map(|(_, node)| {
+            (node.value() == Some("Linked track Part") || node.label() == Some("Linked track Part"))
+                .then(|| bounds(node))
+        })
+        .unwrap();
+    assert!(marker.is_positive());
+    assert!(paints_text(&frame, "🔗", marker));
+    assert!(
+        bounds(control(&frame, "Part arrangement lane").1)
+            .y_range()
+            .contains(marker.center().y)
+    );
+}
+
+#[test]
+fn f0170_piano_roll_consumes_note_selection_and_duplicate_without_copying_placements() {
+    let mut ui = Harness::new(48.);
+    ui.app.settings.current.classic = true;
+    ui.screen.max.y = 1280.;
+    let first = ui.frame(vec![]);
+    click_control(&mut ui, &first, "Phrase");
+    ui.app.editor_visible = true;
+    let frame = ui.frame(vec![]);
+    let piano = frame
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes
+        .into_iter()
+        .find(|(_, node)| {
+            node.label()
+                .is_some_and(|label| label.starts_with("Piano roll"))
+        })
+        .unwrap()
+        .0;
+    ui.frame(vec![Event::AccessKitActionRequest(
+        egui::accesskit::ActionRequest {
+            target: piano,
+            action: egui::accesskit::Action::Focus,
+            data: None,
+        },
+    )]);
+    assert!(!ui.workspace().arrangement.clip_edit_focused(&ui.ctx));
+    ui.chord(Modifiers::COMMAND, Key::A);
+    assert_eq!(ui.selected_titles(), ["Phrase"]);
+    let before = ui.manifest().clone();
+    ui.chord(Modifiers::COMMAND, Key::D);
+    assert_eq!(spans(&ui, 0), [(1., 5.)]);
+    assert_eq!(
+        ui.manifest()["tracks"][0]["midiClips"][0]["notes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    ui.history_and_save(&before);
+}
+
+#[test]
+fn f0170_text_selection_and_editing_leave_the_arrangement_untouched() {
+    let mut ui = Harness::new(48.);
+    let first = ui.frame(vec![]);
+    click_control(&mut ui, &first, "Phrase");
+    let before = ui.workspace().session.stamp();
+    let mut text = String::from("Initial");
+    let mut frame = |events: Vec<Event>| {
+        let _ = ui.ctx.run(
+            RawInput {
+                events,
+                screen_rect: Some(ui.screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let mut actions = vec![];
+                ui.app.shortcuts(ctx, &mut actions);
+                ui.app.draw(ctx, &mut actions);
+                egui::Window::new("Text").show(ctx, |ui| {
+                    let response = ui.text_edit_singleline(&mut text);
+                    response.request_focus();
+                });
+                for action in actions {
+                    ui.app.dispatch(action, ctx);
+                }
+            },
+        );
+    };
+    let chord = |key| Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    };
+    frame(vec![]);
+    frame(vec![chord(Key::A)]);
+    frame(vec![Event::Text("Edited".into())]);
+    frame(vec![chord(Key::D)]);
+    assert_eq!(text, "Edited");
+    assert_eq!(ui.selected_titles(), ["Phrase"]);
+    assert_eq!(ui.workspace().session.stamp(), before);
+}
+
+#[test]
+fn f0170_duplicate_range_repeats_in_place_without_rippling_other_tracks() {
+    let mut ui = Harness::new(48.);
+    let rect = bounds(control(&ui.frame(vec![]), "Phrase").1);
+    ui.drag_selection(
+        rect.center() - vec2(72., 0.),
+        rect.center() + vec2(24., 0.),
+        Modifiers::SHIFT,
+    );
+    let before = ui.manifest().clone();
+    ui.chord(Modifiers::COMMAND, Key::D);
+    ui.frame(vec![]);
+    assert_eq!(spans(&ui, 0), [(1., 3.5), (3.5, 5.5)]);
+    assert_eq!(spans(&ui, 2), [(1., 5.)]);
+    assert_eq!(
+        ui.workspace()
+            .arrangement
+            .time_range
+            .as_ref()
+            .unwrap()
+            .beats,
+        [3.5, 5.5]
+    );
+    ui.history_and_save(&before);
+}
+
+#[test]
+fn f0357_alt_range_cut_then_paste_on_another_track_uses_the_clicked_cursor() {
+    let mut ui = linked();
+    let first = ui.frame(vec![]);
+    let p = bounds(control(&first, "Source").1).center();
+    ui.drag_selection(
+        p - vec2(48., 0.),
+        p + vec2(48., 0.),
+        Modifiers::SHIFT | Modifiers::ALT,
+    );
+    let before = ui.manifest().clone();
+    ui.chord(Modifiers::COMMAND, Key::X);
+    let frame = ui.frame(vec![]);
+    assert_eq!(spans(&ui, 2), [(1., 2.), (4., 5.)]);
+    assert_eq!(spans(&ui, 3), [(1., 5.)]);
+    assert_eq!(spans(&ui, 4), [(0., 6.)]);
+    let cut = ui.manifest().clone();
+    let p = bounds(control(&frame, "Outside").1).right_center() + vec2(52., 0.);
+    clip_press(&mut ui, p, Modifiers::NONE);
+    ui.frame(vec![pointer(p, false)]);
+    ui.chord(Modifiers::COMMAND, Key::V);
+    assert_eq!(spans(&ui, 5), [(0., 6.), (7., 9.)]);
+    ui.history_and_save(&cut);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.manifest(), &before);
+}
+
+#[test]
+fn f0170_during_playback_clip_and_lane_clicks_select_without_seeking() {
+    let mut ui = Harness::new(48.);
+    ui.app.playback.playing = true;
+    ui.app.playback.beat = 2.25;
+    let initial = ui.frame(vec![]);
+    let empty = bounds(control(&initial, "Phrase").1).right_center() + vec2(55., 0.);
+    click_control(&mut ui, &initial, "Phrase");
+    assert_eq!(ui.selected_titles(), ["Phrase"]);
+    assert_eq!(ui.app.playback.beat, 2.25);
+    clip_press(&mut ui, empty, Modifiers::NONE);
+    ui.frame(vec![pointer(empty, false)]);
+    assert!(ui.selected_titles().is_empty());
+    assert_eq!(ui.app.playback.beat, 2.25);
+    assert!(ui.app.playback.playing);
+}

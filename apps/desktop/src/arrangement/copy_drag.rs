@@ -72,19 +72,15 @@ impl PendingCopy {
             };
             placed.push((id, track, index));
         }
-        if let Some((id, track, index)) = placed.pop() {
-            arrangement.select(track);
-            arrangement.selection = Some(Selection {
-                track,
-                clip: Some(index),
-            });
-            arrangement.selected_clip = Some(id);
-            arrangement.additional = placed
+        let isolated =
+            arrangement.picked_alone && arrangement.additional.iter().all(|(_, alone)| *alone);
+        arrangement.select_placed(
+            placed
                 .into_iter()
                 .rev()
-                .map(|(id, _, _)| (id, false))
-                .collect();
-        }
+                .map(|(id, track, index)| (track, index, id)),
+            isolated,
+        );
     }
 }
 
