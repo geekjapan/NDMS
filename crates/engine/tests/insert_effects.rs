@@ -211,6 +211,54 @@ fn offline_echo_histories_advance_only_by_rendered_frames() {
 }
 
 #[test]
+fn sleeping_strips_still_scroll_offline_echo_histories() {
+    for kind in [2, 3] {
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,
+                "tracks":[{"type":1, "instrument":{"kind":6}, "devices":[{"builtinKind":kind}]}]
+            }))
+            .unwrap();
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        let observer = renderer.observe_effects().remove(0).observer.unwrap();
+        let mut scope = [0.0; 5131];
+        let mut audio = [[0.0; 2]; 192];
+        let mut cue = audio;
+        // Send a single synthetic monitor pulse, then let the silent strip sleep.
+        renderer
+            .process_offline_with_monitor(
+                &mut audio,
+                &mut cue,
+                |_, _, _| {},
+                |_| {},
+                |_, offset, block| {
+                    block.fill([0.0; 2]);
+                    if offset == 0 {
+                        block[0] = [0.75; 2];
+                    }
+                    true
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(observer.read_scope(&mut scope), scope.len());
+        assert!(scope[11 + 1535] > -20.0);
+        let silence = renderer.render(192 * 1536, 128).unwrap();
+        assert!(
+            silence
+                .frames
+                .last()
+                .unwrap()
+                .iter()
+                .all(|x| x.abs() < 1e-5)
+        );
+        assert_eq!(observer.read_scope(&mut scope), scope.len());
+        let hit = scope[11..11 + 1536].iter().position(|&x| x > -20.0);
+        assert_eq!(hit, None, "kind {kind}");
+    }
+}
+
+#[test]
 fn stopped_chamber_finishes_at_the_parked_position_on_audio_tracks_and_master() {
     let strip = json!({
         "devices":[{"builtinKind":20},{"builtinKind":22}],
