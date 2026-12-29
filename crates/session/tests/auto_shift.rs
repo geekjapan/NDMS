@@ -145,3 +145,46 @@ fn auto_shift_import_keeps_the_last_scale_if_its_source_becomes_empty_or_is_remo
         assert_eq!(song.document().manifest(), &raw);
     }
 }
+
+#[test]
+fn auto_shift_copies_all_scale_modes_in_every_key_and_ignores_empty_first_matches() {
+    // Reference intervals from AutoShiftDeviceBody.FollowTick, in Scale order.
+    let masks = [
+        0xab5u16, 0x5ad, 0x9ad, 0x6ad, 0x5ab, 0xad5, 0x6b5, 0x295, 0x4a9, 0xfff, 0x801,
+    ];
+    for (mode, relative) in masks.into_iter().enumerate() {
+        for root in 0..12 {
+            let song = session(json!([
+                {"type":0,"devices":[{"builtinKind":10,"params":[0,0.25,1,0.15,0.5,1,0.3636,0,1,1]}]},
+                {"type":1,"instrument":{"kind":0},"midiEffects":[
+                    {"kind":2,"bypassed":true,"params":[root,mode,0,1,0,0,0,0,0,0,0,0,0,0,1]},
+                    {"kind":2,"params":[1,9]}
+                ]}
+            ]));
+            let p = current(&song);
+            assert_eq!((p[0], p[8], p[9]), (root as f32 / 11., 1., 1.));
+            if let Some(i) = [0xfff, 0xab5, 0x5ad, 0x295, 0x4a9]
+                .iter()
+                .position(|v| *v == relative)
+            {
+                assert_eq!((p[1], p[17]), (i as f32 / 4., 0.));
+            } else {
+                assert_eq!(p[17], 1.);
+                for degree in 0..12 {
+                    assert_eq!(
+                        p[18 + (root + degree) % 12],
+                        f32::from(relative >> degree & 1)
+                    );
+                }
+            }
+        }
+    }
+    let song = session(json!([
+        {"type":0,"devices":[{"builtinKind":10,"params":[1,0.75,1,0.15,0.5,1,0.3636,0,0.5,1]}]},
+        {"type":1,"instrument":{"kind":0},"midiEffects":[
+            {"kind":2,"params":[0,10,0,0,0,0,0,0,0,0,0,0,0,0,0]},
+            {"kind":2,"params":[1,9]}
+        ]}
+    ]));
+    assert_eq!(current(&song)[..2], [1., 0.75]);
+}
