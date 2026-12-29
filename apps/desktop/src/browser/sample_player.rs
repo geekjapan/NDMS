@@ -343,7 +343,8 @@ impl Sample {
         let rate = rate.trim_end_matches(".0");
         let depth = match encoding {
             None => "",
-            Some(WavEncoding::Pcm8) => "8-bit · ",
+            Some(WavEncoding::MsAdpcm | WavEncoding::ImaAdpcm) => "4-bit · ",
+            Some(WavEncoding::Pcm8 | WavEncoding::ALaw | WavEncoding::MuLaw) => "8-bit · ",
             Some(WavEncoding::Pcm16) => "16-bit · ",
             Some(WavEncoding::Pcm24) => "24-bit · ",
             Some(WavEncoding::Pcm32) => "32-bit · ",
@@ -902,6 +903,16 @@ mod tests {
             assert_eq!(preview.read_frames(44_097, 4).unwrap(), [[0.; 2], [0.5; 2]]);
             assert_eq!(preview.read_frames(0, 1).unwrap(), [[0.; 2]]);
         }
+        crate::browser::tests::write_test_wav(&path, 44_100, 1, 7, 8, &[0xff; 44_099]);
+        show("0.99 s · 44.1k · 8-bit · M");
+        // Nota shows the bits of the header (PreviewPlayer.cs:894-926), four for IMA ADPCM.
+        crate::browser::tests::write_test_wav(&path, 44_100, 1, 1, 8, &[0; 87 * 256 + 52]);
+        let mut bytes = std::fs::read(&path).unwrap();
+        for (offset, value) in [(20, 0x11_u16), (32, 256), (34, 4)] {
+            bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        std::fs::write(&path, bytes).unwrap();
+        show("0.99 s · 44.1k · 4-bit · M");
         assert_eq!(clock(59.9999), "59.99");
         assert_eq!(clock(60.0), "1:00.00");
         assert_eq!(clock(120.019), "2:00.01");
