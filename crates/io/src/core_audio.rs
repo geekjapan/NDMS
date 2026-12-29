@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod workgroup;
+
+use crate::workgroup::ScheduledUnit;
+use workgroup::Group;
+
 use crate::{
     AudioDeviceInfo, Counters, IoError, MonitorEndpoint, OutputConfig, OutputProblem,
     OutputSettings, backend_error, verify_setting, write_output,
@@ -447,9 +452,12 @@ impl Device {
         monitor: MonitorEndpoint,
     ) -> Result<(Stream, OutputConfig), IoError> {
         let overload = XrunListener::new(self.id, counters.clone());
+        let workgroup = endpoint.device_workgroup();
         let mut stream = Stream {
-            unit: AudioUnit::new_uninitialized(IOType::HalOutput)
-                .map_err(|error| backend_error("HAL output unit creation", error))?,
+            output: ScheduledUnit::new(
+                AudioUnit::new_uninitialized(IOType::HalOutput)
+                    .map_err(|error| backend_error("HAL output unit creation", error))?,
+            ),
             _overload: overload,
             callback: Box::new(UnsafeCell::new(Callback {
                 endpoint,
@@ -460,8 +468,9 @@ impl Device {
             device: self.id,
             expected_rate: config.sample_rate,
             expected_channels: config.channels,
+            expected_frames: None,
         };
-        let unit = &mut stream.unit;
+        let unit = &mut stream.output.unit;
         unit.set_property(
             kAudioOutputUnitProperty_EnableIO,
             Scope::Input,
@@ -525,25 +534,35 @@ impl Device {
         if stream.problem().is_some() {
             return Err(IoError::AudioDeviceUnavailable(config.device_id));
         }
-        stream
-            .unit
-            .start()
-            .map_err(|error| backend_error("start output", error))?;
+        stream.output.start(
+            workgroup,
+            |unit| {
+                unit.start()
+                    .map_err(|error| backend_error("start output", error))
+            },
+            || Group::acquire(self.id, config.buffer_frames, config.sample_rate),
+        )?;
+        stream.expected_frames = config.buffer_frames;
         Ok((stream, config))
     }
 }
 
 pub(crate) struct Stream {
     // Dropping the unit stops and disposes CoreAudio before the callback storage is freed.
-    unit: AudioUnit,
+    output: ScheduledUnit<AudioUnit, Group>,
     _overload: Option<XrunListener>,
     callback: Box<UnsafeCell<Callback>>,
     device: u32,
     expected_rate: u32,
     expected_channels: u16,
+    expected_frames: Option<u32>,
 }
 
 impl Stream {
+    pub(crate) fn supports_au_workgroup(&self) -> bool {
+        objc2::available!(macos = 12.0) && self.output.has_workgroup()
+    }
+
     pub(crate) fn problem(&self) -> Option<OutputProblem> {
         if !is_alive(self.device) {
             return Some(OutputProblem::DeviceUnavailable);
@@ -551,6 +570,7 @@ impl Stream {
         if sample_rate(self.device) != Some(self.expected_rate)
             || channels(self.device, kAudioObjectPropertyScopeOutput)
                 != Some(self.expected_channels)
+            || (self.output.has_workgroup() && buffer_frames(self.device) != self.expected_frames)
         {
             return Some(OutputProblem::StreamInvalidated);
         }

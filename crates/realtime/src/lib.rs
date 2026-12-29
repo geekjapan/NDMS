@@ -589,6 +589,7 @@ impl Intent {
 }
 
 struct Shared {
+    workgroup: ndms_engine::workgroup::DeviceWorkgroup,
     intent: Mailbox<9>,
     snapshot: Mailbox<19>,
     control_alive: AtomicBool,
@@ -633,12 +634,14 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
         playing: false,
     };
     let shared = Arc::new(Shared {
+        workgroup: Default::default(),
         intent: Mailbox::new(intent.words()),
         snapshot: Mailbox::new(snapshot.words()),
         control_alive: AtomicBool::new(true),
         accepting_graphs: AtomicBool::new(true),
         session_closed: AtomicBool::new(false),
     });
+    graph.renderer.bind_device_workgroup(&shared.workgroup);
     (
         Control {
             pending: pending_out,
@@ -1103,6 +1106,7 @@ impl Control {
         } else if renderer.sample_rate() != self.sample_rate {
             Err(PublishError::SampleRateMismatch)
         } else if let Ok(slot) = self.pending.write_chunk_uninit(1) {
+            renderer.bind_device_workgroup(&self.shared.workgroup);
             let controllers = renderer.controller_receipts();
             let (previews, effect_previews) = if hosted_attach.is_some() {
                 (self.mix.previews(), self.effect_preview.previews())
@@ -1888,6 +1892,11 @@ pub struct AudioEndpoint {
 }
 
 impl AudioEndpoint {
+    /// Capture on the control thread before starting the output callback.
+    pub fn device_workgroup(&self) -> ndms_engine::workgroup::DeviceWorkgroup {
+        self.shared.workgroup.clone()
+    }
+
     /// Wait for direct hosted effects in the active graph between whole-tile simulated callbacks.
     #[doc(hidden)]
     #[cfg(any(

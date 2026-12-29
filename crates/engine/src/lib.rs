@@ -43,6 +43,7 @@ pub mod system_usage;
 mod thread_clock;
 pub use thread_clock::thread_cpu_nanos;
 mod parallel;
+pub mod workgroup;
 pub use parallel::{
     AnticipativeControl, AnticipativeMissPolicy, AnticipativeRenderStatus, AnticipativeRenderer,
     AnticipativeStats, HybridCounters, HybridObserver, HybridStatistics, ParallelCancellation,

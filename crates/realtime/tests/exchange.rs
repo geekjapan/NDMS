@@ -39,6 +39,9 @@ mod pan_law;
 #[path = "exchange/piano_midi_preview.rs"]
 mod piano_midi_preview;
 
+#[path = "exchange/workgroup.rs"]
+mod workgroup;
+
 const RATE: u32 = 48_000;
 const FIRST: GraphStamp = GraphStamp {
     generation: 1,

@@ -325,6 +325,17 @@ impl Renderer {
         self.hybrid.is_some()
     }
 
+    /// Bind the prepared graph before handing it to the audio callback.
+    pub fn bind_device_workgroup(&self, device: &crate::workgroup::DeviceWorkgroup) {
+        if let Some(hybrid) = &self.hybrid {
+            hybrid
+                .control
+                .shared
+                .workgroup
+                .get_or_init(|| device.clone());
+        }
+    }
+
     /// Bracket a complete audio-device callback, which can contain several mix spans.
     #[doc(hidden)]
     pub fn begin_device_hybrid_callback(&self) -> Option<Instant> {

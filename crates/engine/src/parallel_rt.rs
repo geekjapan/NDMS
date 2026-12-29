@@ -64,6 +64,7 @@ struct Shared {
     request: AtomicU64,
     stopped: AtomicBool,
     device_grant: AtomicU64,
+    workgroup: std::sync::OnceLock<crate::workgroup::DeviceWorkgroup>,
     #[cfg(test)]
     deferred_passes: AtomicU64,
     active_workers: AtomicU64,
@@ -578,7 +579,15 @@ fn run_worker_with_instruments(
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut scratch = Vec::new();
         let mut budget = LaneBudget::default();
+        let reads_disk = tracks.iter().any(|track| track.disk);
+        let mut worker = crate::workgroup::Worker::default();
         'running: while !shared.stopped.load(Ordering::Acquire) {
+            if !reads_disk
+                && shared.device_grant.load(Ordering::Acquire) != 0
+                && let Some(device) = shared.workgroup.get()
+            {
+                worker.follow(device);
+            }
             let first = page_at(shared.request.load(Ordering::Acquire));
             let mut worked = false;
             'pages: for relative in 0..LOOKAHEAD_PAGES {
