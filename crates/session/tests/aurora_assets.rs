@@ -289,3 +289,84 @@ fn native_rack_carries_pcm_and_ungroup_restores_wav_references() {
     s.undo(s.stamp()).unwrap();
     assert_eq!(render(s.document()), changed);
 }
+
+#[test]
+fn device_and_track_copies_survive_undo_and_save_as_between_copy_and_paste() {
+    use ndms_session::{DeviceClipboardDestination, DeviceClipboardSource};
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = session();
+    let source = s.track_id(0).unwrap();
+    let device = s.device_id(source, DeviceKind::Instrument, 0).unwrap();
+    change(&mut s, 0, 0, install("copied", 0.5, 2));
+    let pcm = render(s.document());
+    let device_copy = s
+        .snapshot_device(DeviceClipboardSource::Track(device))
+        .unwrap();
+    let track_copy = s.copy_tracks(&[source]).unwrap();
+    s.undo(s.stamp()).unwrap();
+    save(&mut s, &dir.path().join("empty.nota"));
+    s.apply(
+        s.stamp(),
+        &[Command::PasteDeviceClipboard {
+            destination: DeviceClipboardDestination::Track {
+                track: source,
+                index: 0,
+            },
+            snapshot: device_copy,
+        }],
+    )
+    .unwrap();
+    assert_eq!(render(s.document()), pcm);
+    s.paste_tracks(s.stamp(), &track_copy, Some(source))
+        .unwrap();
+    drop(track_copy);
+    save(&mut s, &dir.path().join("copies.nota"));
+    for row in &s.document().manifest()["tracks"].as_array().unwrap()[..2] {
+        let entry = &row["instrument"]["wavetables"][0];
+        assert_eq!(entry["name"], "copied");
+        assert_eq!(entry["sample"], SAMPLE);
+    }
+    s.undo(s.stamp()).unwrap();
+    assert_eq!(render(s.document()), pcm);
+}
+
+#[test]
+fn portable_preset_reinstalls_tables_into_a_different_project() {
+    use ndms_instruments::aurora_authoring::capture_tables;
+    use ndms_session::preset::{PresetPatch, PresetTarget, capture};
+    let mut source = session();
+    let track = source.track_id(0).unwrap();
+    change(&mut source, 0, 0, install("Preset", 0.5, 0));
+    let pcm = render(source.document());
+    let (_, values) = capture(&source, track, DeviceKind::Instrument, 0).unwrap();
+    let tables = capture_tables(source.document(), instrument(source.document())).unwrap();
+    let patch = PresetPatch::from_values(
+        DeviceKind::Instrument,
+        5,
+        &values.into_iter().map(f64::from).collect::<Vec<_>>(),
+    )
+    .unwrap()
+    .with_aurora_tables(tables)
+    .unwrap();
+    drop(source);
+    let mut s = session();
+    let track = s.track_id(0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    s.apply(
+        s.stamp(),
+        &[Command::ApplyDevicePreset {
+            target: PresetTarget::InPlace { track, index: 0 },
+            patch,
+            tag: None,
+        }],
+    )
+    .unwrap();
+    assert_eq!(render(s.document()), pcm);
+    save(&mut s, &dir.path().join("preset.nota"));
+    assert_eq!(instrument(s.document())["wavetables"][0]["sample"], SAMPLE);
+    assert_eq!(render(s.document()), pcm);
+    s.undo(s.stamp()).unwrap();
+    assert_ne!(render(s.document()), pcm);
+    s.redo(s.stamp()).unwrap();
+    assert_eq!(render(s.document()), pcm);
+}

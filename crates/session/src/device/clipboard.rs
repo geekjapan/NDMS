@@ -4,6 +4,7 @@
 
 use std::{collections::BTreeSet, io, sync::Arc};
 
+use ndms_instruments::aurora_authoring::{self, KIND as AURORA};
 use ndms_racks::{
     Child, Payload, RackKind, RackState,
     grouping::DRUM_BASE,
@@ -241,7 +242,18 @@ impl ProjectSession {
                 };
                 let state = read_native_state_with_limit(self.document(), row, budget.0)?
                     .unwrap_or_default();
-                budget.0 -= state.len() as u64;
+                let state = if pos.kind == DeviceKind::Instrument
+                    && builtin == AURORA
+                    && !row["wavetables"].is_null()
+                {
+                    aurora_authoring::portable_state(self.document(), row, &state)?
+                } else {
+                    state
+                };
+                budget.0 = budget
+                    .0
+                    .checked_sub(state.len() as u64)
+                    .ok_or(SessionError::InvalidEdit("device clipboard is too large"))?;
                 let preview = read_native_state_with_limit(
                     self.document(),
                     &json!({"state": row["preview"]}),
@@ -580,7 +592,12 @@ fn paste_track(
         ("state", child.payload.bytes().ok_or_else(unsupported)?),
         ("preview", child.preview.as_slice()),
     ] {
-        if !bytes.is_empty() {
+        if bytes.is_empty() {
+            continue;
+        }
+        if field == "state" && clip.kind == DeviceKind::Instrument && child.kind == AURORA {
+            aurora_authoring::store_track_state(edit.document.to_mut(), &mut row, bytes, None)?;
+        } else {
             row[field] = json!(edit.stage_tracked_state(bytes)?);
         }
     }
