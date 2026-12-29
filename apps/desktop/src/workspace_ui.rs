@@ -3623,7 +3623,6 @@ impl Desktop {
     }
 
     fn dialog_at(&mut self, ctx: &Context, actions: &mut Vec<Action>, now: Instant) {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if self.pending_project_save.as_ref().is_some_and(|save| {
             matches!(
                 save.transition,
@@ -3905,7 +3904,6 @@ impl Desktop {
                     None => self.modal = Some(Modal::Changes(transition)),
                 }
             }
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             Modal::ReplaceProject {
                 project,
                 version,
@@ -3952,6 +3950,19 @@ impl Desktop {
                             self.finish_save_transition(transition, false, ctx);
                         }
                     }
+                }
+            }
+            Modal::UnfinishedSaves(saves) => {
+                use crate::startup::unfinished::{self, Reply};
+
+                let reply = unfinished::show(ctx, &self.settings.preview().translation(), &saves);
+                if let Some(Reply::Reveal(folder)) = &reply
+                    && let Err(error) = crate::file_reveal::reveal_project(folder)
+                {
+                    self.error("Could not show the folder", error);
+                }
+                if !matches!(reply, Some(Reply::Close)) {
+                    self.modal = Some(Modal::UnfinishedSaves(saves));
                 }
             }
             Modal::Rename {

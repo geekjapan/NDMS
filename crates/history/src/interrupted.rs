@@ -106,8 +106,7 @@ impl Journal {
         fs::remove_file(&self.path).map_err(|e| io::io_at(&self.path, e))?;
         drop(self.file);
         io::sync_dir(self.path.parent().expect("record has a parent"))?;
-        #[cfg(test)]
-        crate::working_copy::tests::pause("finished", &self.path);
+        reached("finished", &self.path);
         Ok(())
     }
 }
@@ -161,8 +160,7 @@ pub(super) fn replace(
         next: Tree::read(&next)?,
     };
     let journal = Journal::begin(project, stage.path(), &record)?;
-    #[cfg(test)]
-    crate::working_copy::tests::pause("journaled", project);
+    reached("journaled", project);
     if let Err(error) = no_index_writer(project).and_then(|()| unchanged(&next)) {
         let _ = journal.finish();
         return Err(error);
@@ -173,8 +171,7 @@ pub(super) fn replace(
     let moved = io::move_new(project, &previous)
         .and_then(|()| sync())
         .and_then(|()| {
-            #[cfg(test)]
-            crate::working_copy::tests::pause("moved", project);
+            reached("moved", project);
             io::move_new(&next, project)
         });
     if let Err(error) = moved {
@@ -195,8 +192,7 @@ pub(super) fn replace(
         return Err(error);
     }
     sync()?;
-    #[cfg(test)]
-    crate::working_copy::tests::pause("replaced", project);
+    reached("replaced", project);
     Ok((previous, journal))
 }
 
@@ -327,6 +323,13 @@ fn put(from: &Path, project: &Path) -> Result<(), HistoryError> {
     io::sync_dir(project.parent().expect("bundle has a parent"))
 }
 
+/// Whether a save of the project at `path` left its record.
+pub(super) fn recorded(path: &Path) -> bool {
+    place(path)
+        .and_then(|project| record_path(&project).ok())
+        .is_some_and(|record| occupied(&record).unwrap_or(true))
+}
+
 /// The full path of a project whose own folder may be missing.
 fn place(path: &Path) -> Option<PathBuf> {
     path.canonicalize().ok().or_else(|| {
@@ -357,6 +360,30 @@ fn read_record(journal: &Journal, project: &Path) -> Result<Option<Record>, Hist
 
 thread_local! {
     static IN_STEPS: Cell<bool> = const { Cell::new(false) };
+}
+
+type Stop = (&'static str, fn());
+
+thread_local! {
+    static STOP: Cell<Option<Stop>> = const { Cell::new(None) };
+}
+
+fn reached(step: &'static str, _project: &Path) {
+    #[cfg(test)]
+    crate::working_copy::tests::pause(step, _project);
+    if let Some((_, stop)) = STOP.get().filter(|(at, _)| *at == step) {
+        stop();
+    }
+}
+
+/// Run `work` like [`save_in_steps`] and call `stop` when a save reaches `step`. For tests that
+/// end the process there.
+#[doc(hidden)]
+pub fn stop_in_steps<T>(step: &'static str, stop: fn(), work: impl FnOnce() -> T) -> T {
+    STOP.set(Some((step, stop)));
+    let result = save_in_steps(work);
+    STOP.set(None);
+    result
 }
 
 /// Run `work` as if every disk refused to swap two folders. For tests of the steps above.

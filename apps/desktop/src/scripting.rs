@@ -3458,9 +3458,7 @@ impl ScriptPanel {
         session: &mut ProjectSession,
         ctx: &Context,
         allowed: bool,
-        #[cfg(any(target_os = "macos", target_os = "linux"))] mut working_copy: Option<
-            &mut ndms_history::WorkingCopy,
-        >,
+        mut working_copy: Option<&mut ndms_history::WorkingCopy>,
     ) -> Option<bool> {
         let Intent::ResolveVersion { id, confirm } = action.intent else {
             return None;
@@ -3495,11 +3493,7 @@ impl ScriptPanel {
                         "A new version copy needs a destination.",
                     ));
                 };
-                writer.commit(
-                    request,
-                    #[cfg(any(target_os = "macos", target_os = "linux"))]
-                    working_copy.take(),
-                )
+                writer.commit(request, working_copy.take())
             })
             .map(|outcome| Completion {
                 outcome,

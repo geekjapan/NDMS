@@ -59,6 +59,7 @@ use arrangement::Arrangement;
 use playback::{Devices, GraphChange, Playback, RoutingEdit};
 use settings::graphics::{self, native::WindowApp};
 use song::{Assets, Song};
+use startup::unfinished::begin_replacing;
 
 const APP_ID: &str = "ndms.desktop";
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
@@ -162,7 +163,6 @@ fn main() -> eframe::Result {
 
 struct Workspace {
     session: ProjectSession,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     working_copy: Option<ndms_history::WorkingCopy>,
     song: Song,
     assets: Assets,
@@ -186,7 +186,6 @@ impl Workspace {
         Self {
             session,
             known_instruments,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             working_copy: None,
             song,
             assets,
@@ -197,7 +196,6 @@ impl Workspace {
 
     /// Let Save write back to a copy that was just made. Without this it asks for a place.
     fn save_in_place(&mut self) {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             self.working_copy = ndms_history::WorkingCopy::from_saved(self.session.document()).ok();
         }
@@ -268,7 +266,6 @@ enum Transition {
         destination: PathBuf,
     },
     /// Take the open project back to one of its versions.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     SwitchVersion(String),
     Restore(PathBuf),
     Quit,
@@ -335,14 +332,12 @@ impl AfterExit {
 }
 
 enum SaveDestination {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     WorkingCopy,
     Copy {
         path: PathBuf,
         version: bool,
     },
     /// Another project, once its owner agreed.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     Replace {
         project: Box<ndms_history::Replacement>,
         version: bool,
@@ -386,13 +381,13 @@ enum Modal {
         initial_focus: bool,
     },
     Versions(Box<workspace_ui::history::HistoryBrowser>),
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     ReplaceProject {
         project: Box<ndms_history::Replacement>,
         version: bool,
         transition: Option<Transition>,
         note: Option<String>,
     },
+    UnfinishedSaves(Vec<startup::unfinished::Found>),
 }
 
 enum Action {
@@ -654,6 +649,9 @@ struct Desktop {
     show_welcome: bool,
     startup: Option<startup::Launch>,
     startup_notes_pending: bool,
+    /// Names every running save, so that the next start finds one that stopped.
+    saves: Option<RecoveryStore>,
+    unfinished_saves: Vec<startup::unfinished::Found>,
     consolidation: Option<PendingConsolidation>,
     card_job: Option<card_actions::Job>,
     strata_capture: Option<card_actions::Capture>,
@@ -798,7 +796,8 @@ impl Desktop {
         preferences: settings::Preferences,
     ) -> Self {
         let mut app = Self::initialize_preferences(ctx, state_root.as_deref(), preferences, None);
-        app.finish_startup(startup::Prepared::read(recent, path), state_root, ctx);
+        let prepared = startup::Prepared::read(recent, path, state_root.as_deref());
+        app.finish_startup(prepared, state_root, ctx);
         app
     }
 
@@ -839,6 +838,8 @@ impl Desktop {
         ctx: &Context,
     ) {
         self.browser.configure(state_root.clone());
+        self.saves = state_root.as_deref().map(startup::unfinished::store);
+        self.unfinished_saves = prepared.unfinished;
         self.recent = prepared.recent;
         if let Some(project) = prepared.project {
             self.finish_open_project(project, ctx);
@@ -870,7 +871,7 @@ impl Desktop {
                 Ok(_) => {}
                 Err(error) => self.error("Plug-in load recovery unavailable", error),
             }
-            let store = RecoveryStore::new(&root.join(settings::storage::RECOVERY));
+            let store = startup::unfinished::store(&root);
             let initialized = store
                 .discover()
                 .and_then(|offer| store.begin_session().map(|session| (offer, session)));
@@ -895,6 +896,8 @@ impl Desktop {
             show_welcome: false,
             startup: None,
             startup_notes_pending: false,
+            saves: None,
+            unfinished_saves: Vec::new(),
             playback: Playback::default(),
             tap_tempo: ndms_transport::TapTempo::default(),
             tempo_recording: Default::default(),
@@ -1255,15 +1258,14 @@ impl Desktop {
     }
 
     fn finish_open_project(&mut self, project: startup::Project, ctx: &Context) {
+        self.unfinished_saves.extend(project.unfinished);
         match project.contents {
             Ok(startup::Opened {
                 document,
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 working_copy,
                 history,
             }) => {
                 self.replace(document, ctx);
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 {
                     let workspace = self.workspace.as_mut().expect("replaced workspace");
                     workspace.working_copy = working_copy;
@@ -1312,7 +1314,6 @@ impl Desktop {
                     Err(error) => self.error("Could not open this version", error),
                 }
             }
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             Transition::SwitchVersion(id) => self.switch_version(ctx, &id),
             Transition::Restore(destination) => {
                 let Some(offer) = &self.recovery_offer else {
@@ -1354,13 +1355,9 @@ impl Desktop {
 
     /// Whether Save writes back to the open project instead of asking for a place.
     fn saves_in_place(&self) -> bool {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        return self
-            .workspace
+        self.workspace
             .as_ref()
-            .is_some_and(|workspace| workspace.working_copy.is_some());
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        false
+            .is_some_and(|workspace| workspace.working_copy.is_some())
     }
 
     fn save_current(&mut self, ctx: &Context) -> bool {
@@ -1373,20 +1370,17 @@ impl Desktop {
         transition: Option<Transition>,
         note: Option<String>,
     ) -> bool {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if self.saves_in_place() {
             return self.begin_project_save(ctx, SaveDestination::WorkingCopy, transition, note);
         }
         self.save_as(ctx, false, transition, note)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[cfg(test)]
     fn save_working_copy(&mut self, ctx: &Context) -> bool {
         self.write_working_copy(ctx, None, None)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn write_working_copy(
         &mut self,
         ctx: &Context,
@@ -1414,12 +1408,14 @@ impl Desktop {
             return true;
         }
         let document = workspace.session.document();
+        let running = begin_replacing(&self.saves, &mut self.playback, document.root());
         let result = match note {
             Some(note) => target.save_with_note(document, note),
             None => {
                 target.save_with_recording(document, self.settings.current.record_version_history)
             }
         };
+        drop(running);
         let (saved, backup) = match result {
             Ok(saved) => saved,
             Err(error) => {
@@ -1563,7 +1559,6 @@ impl Desktop {
                     false
                 } else {
                     match save.destination {
-                        #[cfg(any(target_os = "macos", target_os = "linux"))]
                         SaveDestination::WorkingCopy => self.write_working_copy(
                             ctx,
                             save.transition.as_ref(),
@@ -1576,7 +1571,6 @@ impl Desktop {
                             save.transition.as_ref(),
                             save.note.as_deref(),
                         ),
-                        #[cfg(any(target_os = "macos", target_os = "linux"))]
                         SaveDestination::Replace { project, version } => self.write_replacement(
                             ctx,
                             &project,
@@ -1611,7 +1605,6 @@ impl Desktop {
         if let Some(workspace) = &self.workspace {
             self.midi_monitor.project_saved(&workspace.session);
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let workspace = self.workspace.as_mut().expect("successful save");
             workspace.working_copy = None;
@@ -1700,7 +1693,6 @@ impl Desktop {
             }
             return false;
         };
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(workspace) = &self.workspace
             && let Ok(target) = path.canonicalize()
         {
@@ -1788,7 +1780,6 @@ impl Desktop {
     }
 
     /// Save a copy in the place of another project, which stays complete beside it.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn write_replacement(
         &mut self,
         ctx: &Context,
@@ -1808,10 +1799,13 @@ impl Desktop {
             return false;
         }
         self.keep_script_drafts(ctx);
+        let running = begin_replacing(&self.saves, &mut self.playback, project.root());
         let Some(workspace) = &self.workspace else {
             return false;
         };
-        let (document, replaced) = match project.save(workspace.session.document(), record, note) {
+        let result = project.save(workspace.session.document(), record, note);
+        drop(running);
+        let (document, replaced) = match result {
             Ok(saved) => saved,
             Err(error) => {
                 self.error("Could not save project", error);
@@ -1896,7 +1890,6 @@ impl Desktop {
                 let arrangement_layout = workspace.arrangement.save_layout(&path, &workspace.song);
                 let complete = layout.is_ok() && arrangement_layout.is_ok();
                 // The old tree goes only after every sidecar of the new one is written.
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 let previous = match (previous, &workspace.working_copy) {
                     (Some(backup), Some(copy)) if complete => copy
                         .settle_previous(backup)
@@ -4147,7 +4140,6 @@ impl Desktop {
                         &mut workspace.session,
                         ctx,
                         confirmation_allowed,
-                        #[cfg(any(target_os = "macos", target_os = "linux"))]
                         workspace.working_copy.as_mut(),
                     )
                 {
@@ -6524,6 +6516,7 @@ impl WindowApp for Desktop {
                         startup::Prepared {
                             recent: workspace_ui::RecentProjects::unchecked(launch.recent),
                             project: None,
+                            unfinished: Vec::new(),
                         },
                         launch.state_root,
                         ctx,
@@ -6536,6 +6529,15 @@ impl WindowApp for Desktop {
             {
                 self.status(message);
             }
+        }
+        if self.modal.is_none()
+            && !self.unfinished_saves.is_empty()
+            && !self.operation_modal_active()
+            && !self.exit_approved
+        {
+            self.modal = Some(Modal::UnfinishedSaves(std::mem::take(
+                &mut self.unfinished_saves,
+            )));
         }
         if self.startup_notes_pending
             && self.modal.is_none()

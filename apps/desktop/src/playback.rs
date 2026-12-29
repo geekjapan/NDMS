@@ -1930,6 +1930,14 @@ impl Playback {
         }
     }
 
+    /// Lets go of the project files that disk streaming keeps open. This closes the output, and
+    /// the next Play opens it again.
+    pub(crate) fn close_streamed_files(&mut self) {
+        if self.streaming == StreamingPolicy::Disk && self.has_graph() {
+            self.disconnect_output();
+        }
+    }
+
     pub fn hosted_plan(&self, session: &ProjectSession) -> Result<HostedPlan, String> {
         let mut plan = self.hosted_insert_plan(session)?;
         plan.custom = self.custom_permissions.plan(session)?;
@@ -5235,6 +5243,59 @@ fn lookahead_follows_saved_edits_and_stops_at_the_same_tempo_mapped_frame()
         if let Some((_, observer)) = playback.hybrid_observer {
             assert!(observer.stats(false).cache_hits > 0);
             assert_eq!(observer.failed_workers(), 0);
+        }
+    }
+    Ok(())
+}
+
+/// Windows refuses to rename a project folder while a file in it is open.
+#[cfg(target_os = "linux")]
+#[test]
+fn streamed_project_files_close_before_a_save_moves_the_folder()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let bundle = dir.path().canonicalize()?.join("Streamed.nota");
+    std::fs::create_dir(&bundle)?;
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.25; 2]; 480_000],
+    }
+    .write_wav(&bundle.join("long.wav"))?;
+    std::fs::write(
+        bundle.join("project.json"),
+        serde_json::json!({
+            "formatVersion":39,"transport":{"bpm":120},
+            "tracks":[{"type":0,"audioClips":[{"sample":"long.wav"}]}]
+        })
+        .to_string(),
+    )?;
+    let open = || {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+            .filter(|path| path.starts_with(&bundle))
+            .count()
+    };
+    let ctx = Context::default();
+    let mut session = ProjectSession::new(ProjectDocument::open(&bundle)?);
+    let tempo = session.playback_tempo()?;
+    for (streaming, held) in [(false, false), (true, true)] {
+        let mut playback = Playback::default();
+        playback.set_streaming(streaming);
+        playback.prepare_test_output(&ctx, &session, Some(0.0))?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while playback.output.is_none() {
+            assert!(Instant::now() < deadline, "the silent output did not open");
+            playback.tick(&ctx, &mut session, &tempo, 99.0, Default::default(), |_| {});
+            assert_eq!(playback.error, None);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(open() > 0, held);
+        playback.close_streamed_files();
+        assert_eq!(playback.output.is_some(), !held);
+        while open() > 0 {
+            assert!(Instant::now() < deadline, "a project file stayed open");
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
     Ok(())

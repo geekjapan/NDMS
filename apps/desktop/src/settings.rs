@@ -2157,7 +2157,6 @@ impl Language {
             "Version history" => "版履歴",
             "Library" => "ライブラリ",
             "Record a version on save" => "保存時に版を記録する",
-            "Turning this off keeps existing versions." => "オフにしても既存の版は保持されます。",
             "Existing versions stay unless you confirm removal. You can also remove them later in History options on a saved working copy." => {
                 "削除を確認するまで既存の版は保持されます。保存済みの作業コピーでは、後から版履歴のオプションで削除できます。"
             }
@@ -2217,6 +2216,23 @@ impl Language {
                 "ここには別のプロジェクトがあります。元の内容は、新しいプロジェクトの隣にコピーとしてすべて残ります。"
             }
             "The replaced project is in" => "置き換えたプロジェクトの保存先:",
+            "A save did not finish" => "途中で止まった保存があります",
+            "The save is now finished." => "保存を最後まで終えました。",
+            "The save is now finished. The project as it was before that save is here:" => {
+                "保存を最後まで終えました。保存する前の内容は次の場所にあります。"
+            }
+            "The project is as it was before that save." => {
+                "プロジェクトを保存前の状態に戻しました。"
+            }
+            "The project is as it was before that save. What was being saved is here:" => {
+                "プロジェクトを保存前の状態に戻しました。保存しようとした内容は次の場所にあります。"
+            }
+            "NDMS could not tell which folder is right, so it changed nothing. Look at these:" => {
+                "どのフォルダーが正しいか判断できないため、何も変更していません。次の場所を確認してください。"
+            }
+            "Another program is saving this project. Open it again after that." => {
+                "ほかのプログラムがこのプロジェクトを保存しています。終わってから開き直してください。"
+            }
             "Switch version" => "切り替える",
             "Previous copy saved at" => "切り替え前のコピーの保存先",
             "Could not switch versions" => "版を切り替えられませんでした",
@@ -3614,10 +3630,7 @@ impl Page {
                     &mut draft.record_version_history,
                     tr("Record a version on save"),
                 );
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 ui.small(tr("Existing versions stay unless you confirm removal. You can also remove them later in History options on a saved working copy."));
-                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-                ui.small(tr("Turning this off keeps existing versions."));
             }
             Page::Shortcuts => {
                 ui.strong(tr("Velocity wheel"));

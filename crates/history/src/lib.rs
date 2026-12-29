@@ -8,10 +8,12 @@ mod recovery;
 mod versions;
 mod working_copy;
 
-pub use interrupted::{RestoredSave, RestoredState, restore_interrupted_save, save_in_steps};
+pub use interrupted::{
+    RestoredSave, RestoredState, restore_interrupted_save, save_in_steps, stop_in_steps,
+};
 pub use previous::{RetainedCopy, RetainedKind, retained_copies};
 pub use project_date::{format_project_modified_date, project_modified_date};
-pub use recovery::{RecoveryInfo, RecoverySession, RecoveryStore};
+pub use recovery::{RecoveryInfo, RecoverySession, RecoveryStore, RunningSave, UnfinishedSave};
 pub use versions::{
     HistoryIndex, ReviewedHistory, Version, VersionAnnotation, VersionChanges, VersionSidecar,
     annotate_version, annotate_version_pinned, bundle_identity, checkout_version,

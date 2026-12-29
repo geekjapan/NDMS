@@ -14,12 +14,13 @@ use ndms_project::ProjectDocument;
 use ndms_session::{ProjectSession, Stamp};
 
 use crate::settings::Translation;
+use crate::startup::unfinished::begin_replacing;
 use crate::theme::{AMBER, DANGER, SUBTLE, quiet_button, secondary, strong};
 use crate::{Action, Desktop, Modal, Transition, files};
 
 mod graph;
 mod summary;
-#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[cfg(test)]
 mod tests;
 
 pub(crate) struct HistoryBrowser {
@@ -38,7 +39,6 @@ pub(crate) struct HistoryBrowser {
     changes: HashMap<String, Option<VersionChanges>>,
     /// The newest project format that this build opens.
     max_format: u32,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     retained: Vec<ndms_history::RetainedCopy>,
 }
 
@@ -54,11 +54,8 @@ pub(crate) enum Removal {
 
 pub(crate) enum Choice {
     Copy(String),
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     CopyToFolder(String),
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     Switch(String),
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     Reveal(PathBuf),
     Annotate(String, VersionAnnotation),
     Remove(Removal),
@@ -154,13 +151,11 @@ impl HistoryBrowser {
             error: None,
             changes: HashMap::new(),
             max_format: ProjectDocument::new().original_version(),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             retained: Vec::new(),
         }
     }
 
     pub(crate) fn for_project(mut self, path: PathBuf, stamp: ndms_session::Stamp) -> Self {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             self.retained = ndms_history::retained_copies(&path).unwrap_or_default();
         }
@@ -379,7 +374,6 @@ impl HistoryBrowser {
         if let Some(error) = &self.error {
             ui.label(RichText::new(error).color(DANGER));
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(choice) = self.retained(ui, language) {
             return Some(choice);
         }
@@ -387,7 +381,6 @@ impl HistoryBrowser {
     }
 
     /// The complete copies that saves left beside the project.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn retained(&self, ui: &mut Ui, language: &Translation) -> Option<Choice> {
         use ndms_history::RetainedKind;
 
@@ -683,7 +676,6 @@ impl HistoryBrowser {
             return choice;
         }
 
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if self.confirm_switch {
             ui.label(tr("Switch this project to the selected version? What the version history does not hold stays in a copy beside it."));
             return ui
@@ -749,7 +741,6 @@ impl HistoryBrowser {
             {
                 return Some(Choice::Copy(version.id.clone()));
             }
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             if ui
                 .add_enabled(can_open, quiet_button(copy_folder_label(language)))
                 .clicked()
@@ -766,29 +757,26 @@ impl HistoryBrowser {
                 self.confirm_switch = true;
                 self.error = None;
             }
-            ui.add_enabled_ui(cfg!(any(target_os = "macos", target_os = "linux")), |ui| {
-                if ui.add(quiet_button(tr("Edit annotations…"))).clicked() {
-                    self.draft = Some(Draft {
-                        label: version.label.clone().unwrap_or_default(),
-                        note: version.note.clone().unwrap_or_default(),
-                    });
-                }
-                let star = if version.starred {
-                    "Unstar version"
-                } else {
-                    "Star version"
-                };
-                ui.add(quiet_button(tr(star))).clicked().then(|| {
-                    Choice::Annotate(
-                        version.id.clone(),
-                        VersionAnnotation {
-                            starred: Some(!version.starred),
-                            ..VersionAnnotation::default()
-                        },
-                    )
-                })
+            if ui.add(quiet_button(tr("Edit annotations…"))).clicked() {
+                self.draft = Some(Draft {
+                    label: version.label.clone().unwrap_or_default(),
+                    note: version.note.clone().unwrap_or_default(),
+                });
+            }
+            let star = if version.starred {
+                "Unstar version"
+            } else {
+                "Star version"
+            };
+            ui.add(quiet_button(tr(star))).clicked().then(|| {
+                Choice::Annotate(
+                    version.id.clone(),
+                    VersionAnnotation {
+                        starred: Some(!version.starred),
+                        ..VersionAnnotation::default()
+                    },
+                )
             })
-            .inner
         })
         .inner
     }
@@ -832,7 +820,6 @@ impl HistoryBrowser {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn copy_folder_label(language: &Translation) -> &str {
     if language.uses_japanese() {
         "空の .nota フォルダーにコピー…"
@@ -841,7 +828,6 @@ fn copy_folder_label(language: &Translation) -> &str {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn choose_copy_folder(language: &Translation, parent: Option<&std::path::Path>) -> Option<PathBuf> {
     #[cfg(test)]
     if let Some(path) = files::TEST_DESTINATION.with_borrow_mut(Option::take) {
@@ -857,7 +843,6 @@ fn choose_copy_folder(language: &Translation, parent: Option<&std::path::Path>) 
 }
 
 impl Desktop {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn adopt_switched_version(
         &mut self,
         document: ndms_project::ProjectDocument,
@@ -894,7 +879,6 @@ impl Desktop {
     }
 
     /// The open version by name and time.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn current_version(&self, language: crate::settings::Language) -> String {
         let Some(index) = self
             .path()
@@ -914,7 +898,6 @@ impl Desktop {
     }
 
     /// Restore a version into the open project. Unsaved edits were saved or given up before.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn switch_version(&mut self, ctx: &Context, id: &str) {
         const FAILED: &str = "Could not switch versions";
         let Some(workspace) = &mut self.workspace else {
@@ -925,11 +908,13 @@ impl Desktop {
             return;
         };
         let root = workspace.session.document().root();
+        let running = begin_replacing(&self.saves, &mut self.playback, root);
         let switched = copy.make_private().and_then(|kept| {
             let index = ndms_history::read_history(root)?;
             let (document, backup) = copy.switch_version(&index, id)?;
             Ok((document, backup, kept))
         });
+        drop(running);
         match switched {
             Ok((document, backup, kept)) => {
                 self.adopt_switched_version(document, &backup, ctx);
@@ -951,23 +936,19 @@ impl Desktop {
             && self.export.is_none()
             && self.after_export.is_none()
             && self.pending_project_save.is_none()
-            && self.workspace.as_ref().is_some_and(|workspace| {
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
-                return workspace.working_copy.is_some();
-                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-                workspace.path().is_some()
-            })
+            && self
+                .workspace
+                .as_ref()
+                .is_some_and(|workspace| workspace.working_copy.is_some())
     }
 
     pub(super) fn history_dock_controls(&self) -> DockControls {
         let can_edit = self.history_editable();
-        // Switching replaces the project folder in one step, which needs a working copy.
-        let can_switch = can_edit && cfg!(any(target_os = "macos", target_os = "linux"));
         DockControls {
             language: self.settings.preview().translation(),
             can_edit,
-            can_switch,
-            can_clear: can_switch
+            can_switch: can_edit,
+            can_clear: can_edit
                 && !self.dirty()
                 && !self.settings.current.record_version_history
                 && self.freeze.is_none()
@@ -1055,10 +1036,6 @@ impl Desktop {
 
     fn apply_history_choice(
         &mut self,
-        #[cfg_attr(
-            not(any(target_os = "macos", target_os = "linux")),
-            allow(unused_variables)
-        )]
         ctx: &Context,
         actions: &mut Vec<Action>,
         browser: &mut HistoryBrowser,
@@ -1077,7 +1054,6 @@ impl Desktop {
                     return false;
                 }
             }
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             Choice::CopyToFolder(id) => {
                 if let Some(destination) =
                     choose_copy_folder(&self.settings.preview().translation(), self.parent())
@@ -1086,13 +1062,11 @@ impl Desktop {
                     return false;
                 }
             }
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             Choice::Switch(id) => {
                 browser.confirm_switch = false;
                 self.request_transition(Transition::SwitchVersion(id), ctx);
                 return false;
             }
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             Choice::Reveal(path) => {
                 if let Err(error) = crate::file_reveal::reveal_project(&path) {
                     browser.error = Some(error);
@@ -1106,15 +1080,10 @@ impl Desktop {
                 if path.as_os_str().is_empty() {
                     return false;
                 }
-                let annotate =
-                    || ndms_history::annotate_version(path, &browser.index, &id, &annotation);
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 let update = match &mut workspace.working_copy {
                     Some(copy) => copy.annotate(&browser.index, &id, &annotation),
-                    None => annotate(),
+                    None => ndms_history::annotate_version(path, &browser.index, &id, &annotation),
                 };
-                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-                let update = annotate();
                 match update {
                     Ok(index) => {
                         browser.index = index;
@@ -1133,18 +1102,18 @@ impl Desktop {
                 }
             }
             Choice::Remove(Removal::All) => {
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 if browser.source.is_some()
                     && self.history_dock_controls().can_clear
-                    && let Some(copy) = self
-                        .workspace
-                        .as_mut()
-                        .and_then(|workspace| workspace.working_copy.as_mut())
+                    && let Some(workspace) = &mut self.workspace
+                    && let Some(copy) = &mut workspace.working_copy
                 {
-                    match copy
+                    let root = workspace.session.document().root();
+                    let running = begin_replacing(&self.saves, &mut self.playback, root);
+                    let cleared = copy
                         .make_private()
-                        .and_then(|_| copy.clear_history(&browser.index))
-                    {
+                        .and_then(|_| copy.clear_history(&browser.index));
+                    drop(running);
+                    match cleared {
                         Ok((saved, backup)) => {
                             self.browser.history.invalidate();
                             if self.adopt_saved_copy(ctx, saved, Some(&backup))
@@ -1173,18 +1142,11 @@ impl Desktop {
                     && self.history_editable()
                     && let Some(workspace) = &mut self.workspace
                 {
-                    #[cfg(any(target_os = "macos", target_os = "linux"))]
                     let removed = workspace
                         .working_copy
                         .as_mut()
                         .expect("editable history has a working copy")
                         .remove_versions(&browser.index, &ids);
-                    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-                    let removed = ndms_history::remove_versions(
-                        workspace.session.document().root(),
-                        &browser.index,
-                        &ids,
-                    );
                     match removed {
                         Ok(index) => {
                             browser.graph = graph::Graph::new(&index.versions);
