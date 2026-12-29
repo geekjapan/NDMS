@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use ndms_engine::Renderer;
 use ndms_project::ProjectDocument;
 use ndms_session::{Command, CutLinks, DeviceKind, ProjectSession, TrackId};
 use serde_json::{Value, json};
@@ -183,15 +184,17 @@ fn midi_copy_keeps_source_automation_and_uses_independent_identity() {
 }
 
 #[test]
-fn dependent_modulation_is_cut_and_new_feedback_rejects_atomically() {
-    // Nota moves the device and reports the lost CV link (EngineDeviceTransfer.cpp 100-113).
+fn dependent_modulation_is_cut_and_new_feedback_moves() {
+    // Nota moves the device and reports the lost CV link (EngineDeviceTransfer.cpp 100-113). It
+    // keeps a key that closes a loop and reads its previous block (EngineDeviceTransfer.cpp:124,
+    // EngineRouting.cpp:147-174 at ea4778c2).
     for (extra, destination, cv) in [
         (
             json!({"cvLinks":[{"sourceKind":0,"targetTrack":-1,"targetKind":0,"device":0}]}),
             json!({"type":0}),
-            Some(1),
+            1,
         ),
-        (json!({}), json!({"type":0,"mainOutput":2}), None),
+        (json!({}), json!({"type":0,"mainOutput":2}), 0),
     ] {
         let mut source = json!({"type":0,"devices":[{"builtinKind":1,"sidechainSource":2}]});
         source
@@ -211,25 +214,24 @@ fn dependent_modulation_is_cut_and_new_feedback_rejects_atomically() {
         session.undo(session.stamp()).unwrap();
         let before = session.document().manifest().clone();
         let stamp = session.stamp();
-        let outcome = session.apply(
-            stamp,
-            &[Command::MoveDeviceToTrack {
-                device,
-                track: to,
-                index: 0,
-                copy: false,
-            }],
-        );
-        assert_eq!(outcome.is_ok(), cv.is_some());
-        if let Some(cv) = cv {
-            assert_eq!(cut(&session), links(0, cv, 0, 0));
-            assert_eq!(session.device_id(to, DeviceKind::Audio, 0), Some(device));
-            let after = &session.document().manifest()["tracks"][0];
-            assert_eq!(after["cvLinks"], json!([]));
-            session.undo(session.stamp()).unwrap();
-        } else {
-            assert_eq!(session.stamp(), stamp);
-        }
+        session
+            .apply(
+                stamp,
+                &[Command::MoveDeviceToTrack {
+                    device,
+                    track: to,
+                    index: 0,
+                    copy: false,
+                }],
+            )
+            .unwrap();
+        assert_eq!(cut(&session), links(0, cv, 0, 0));
+        assert_eq!(session.device_id(to, DeviceKind::Audio, 0), Some(device));
+        let tracks = &session.document().manifest()["tracks"];
+        assert_eq!(tracks[1]["devices"], before["tracks"][0]["devices"]);
+        assert!(tracks[0]["cvLinks"].as_array().is_none_or(Vec::is_empty));
+        Renderer::prepare(session.document(), 48_000).unwrap();
+        session.undo(session.stamp()).unwrap();
         assert_eq!(session.document().manifest(), &before);
         assert!(session.can_redo());
         assert_eq!(session.device_id(from, DeviceKind::Audio, 0), Some(device));

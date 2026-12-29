@@ -37,6 +37,8 @@ pub(crate) struct Graph {
     tracks: Vec<usize>,
     pub group_descendants: Vec<Vec<usize>>,
     feedback_keys: Vec<FeedbackKey>,
+    /// The offset, length and end flag of the last block handed to feedback taps.
+    fed: (usize, usize, bool),
     capture: Option<CaptureRoutes>,
 }
 
@@ -63,9 +65,12 @@ impl PreviousTap {
         })
     }
 
-    fn publish(&mut self, offset: usize, source: &[Frame], finish: bool) {
-        let end = offset + source.len();
-        self.frames[offset..end].copy_from_slice(source);
+    /// Keep one block. A source shorter than the block ends in silence.
+    fn publish(&mut self, (offset, len, finish): (usize, usize, bool), source: &[Frame]) {
+        let end = offset + len;
+        let ready = len.min(source.len());
+        self.frames[offset..offset + ready].copy_from_slice(&source[..ready]);
+        self.frames[offset + ready..end].fill([0.0; 2]);
         if finish {
             if end < self.last_len {
                 self.frames[end..self.last_len].fill([0.0; 2]);
@@ -116,16 +121,15 @@ impl Stage {
         )
     }
 
-    fn previous_tap<'a>(
+    fn feedback_key<'a>(
         key: &'a mut Option<Key>,
         rack_keys: &'a mut [(crate::RackKeyPath, Key)],
         child: Option<usize>,
-    ) -> &'a mut PreviousTap {
-        let key = match child {
+    ) -> &'a mut Key {
+        match child {
             Some(child) => &mut rack_keys[child].1,
             None => key.as_mut().expect("prepared feedback key"),
-        };
-        key.previous.as_mut().expect("prepared feedback tap")
+        }
     }
 }
 
@@ -396,7 +400,13 @@ impl Key {
         self.sidechain(frames)
     }
 
+    /// The instrument part to read in this block. A key that closes a loop
+    /// carries the part's previous block in its own frames instead.
     pub fn part(&self) -> Option<crate::RackKeyPart> {
+        self.source_part().filter(|_| self.previous.is_none())
+    }
+
+    fn source_part(&self) -> Option<crate::RackKeyPart> {
         Some(crate::RackKeyPart {
             track: self.spec.source?,
             part: self.spec.part?,
@@ -789,9 +799,6 @@ impl Graph {
             let previous = spec.source.is_some_and(|source| {
                 reachable(&key_routes, consumer, source, &mut visited, &mut pending)
             });
-            if previous && spec.part.is_some() {
-                return Err(MixerError::SidechainFeedback);
-            }
             let enabled = spec.source.is_some_and(|source| {
                 !connections.muted(&strips, source)
                     || (spec.pre && matches!(strips[source].kind, Kind::Audio | Kind::Instrument))
@@ -980,6 +987,7 @@ impl Graph {
     }
 
     pub(crate) fn refresh_feedback(&mut self, offset: usize, frames: usize, finish: bool) {
+        self.fed = (offset, frames, finish);
         for &FeedbackKey {
             consumer,
             source,
@@ -1002,7 +1010,40 @@ impl Graph {
                     (&mut stage.key, &mut stage.rack_keys, &stage.buffer)
                 }
             };
-            Stage::previous_tap(key, rack_keys, child).publish(offset, &samples[..frames], finish);
+            let key = Stage::feedback_key(key, rack_keys, child);
+            if key.spec.part.is_none()
+                && let Some(tap) = &mut key.previous
+            {
+                tap.publish(self.fed, samples);
+            }
+        }
+    }
+
+    pub(crate) fn loops_part_keys(&self) -> bool {
+        self.has_feedback()
+            && self
+                .stages
+                .iter()
+                .flat_map(Stage::keys)
+                .any(|key| key.previous.is_some() && key.spec.part.is_some())
+    }
+
+    /// Keep the block just rendered by the instrument parts whose keys close a loop.
+    pub(crate) fn publish_parts<'a>(
+        &mut self,
+        read: impl Fn(crate::RackKeyPart) -> Option<&'a [Frame]>,
+    ) {
+        for &FeedbackKey {
+            consumer, child, ..
+        } in &self.feedback_keys
+        {
+            let Stage { key, rack_keys, .. } = &mut self.stages[consumer];
+            let key = Stage::feedback_key(key, rack_keys, child);
+            if let Some(part) = key.source_part()
+                && let Some(tap) = &mut key.previous
+            {
+                tap.publish(self.fed, read(part).unwrap_or_default());
+            }
         }
     }
 
@@ -1102,9 +1143,6 @@ impl Builder {
                 let cycle = key.previous.is_none()
                     && reachable(&candidates, to, from, &mut visited, &mut pending);
                 if cycle {
-                    if key.spec.part.is_some() {
-                        return Err(MixerError::SidechainFeedback);
-                    }
                     key.previous = Some(PreviousTap::new()?);
                 }
                 if key.previous.is_some() {
@@ -1140,6 +1178,7 @@ impl Builder {
                     child: key.child,
                 })
                 .collect(),
+            fed: (0, 0, false),
             automated,
             law,
             capture: None,

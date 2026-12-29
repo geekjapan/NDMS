@@ -170,7 +170,8 @@ impl Outline {
                     .position(|&parent| parent == Some(target));
                 (Some(target), first_child.unwrap_or(target + 1), row + 1)
             } else {
-                let after = usize::from(y - rows.top(row) >= rows.height(row) / 2.0);
+                // As in Nota, the track takes the target's own index.
+                let after = usize::from(source < target);
                 (self.parents[target], target + after, row + after)
             }
         };
@@ -508,7 +509,11 @@ impl Arrangement {
             }
             if let Some(position) = selected.iter().position(|&id| id == track.id) {
                 selected.remove(position);
-                primary = selected.last().copied();
+                primary = outline
+                    .rows
+                    .iter()
+                    .map(|&index| song.tracks[index].id)
+                    .find(|id| selected.contains(id));
             } else {
                 selected.push(track.id);
             }

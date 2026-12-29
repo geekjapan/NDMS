@@ -231,6 +231,97 @@ fn drag_group_subtree(side: TrackHeadersSide) {
     assert_eq!(manifest(&ui), &before);
 }
 
+/// A drop takes the row's own index (ArrangementView.Groups.cs:237-271), so a header carried
+/// down lands below that row and one carried up above it, wherever in the row it is released.
+#[test]
+fn f0440_a_header_lands_past_the_row_it_is_dropped_on() {
+    let mut ui = project(json!([
+        {"type":1, "name":"First"},
+        {"type":1, "name":"Second"},
+        {"type":1, "name":"Third"}
+    ]));
+    let before = manifest(&ui).clone();
+    for (source, target, order) in [
+        ("First", "Second", ["Second", "First", "Third"]),
+        ("Third", "Second", ["First", "Third", "Second"]),
+    ] {
+        for edge in [6., -6.] {
+            let shown = ui.frame(vec![]);
+            let from = title(row(&shown, source));
+            let over = row(&shown, target);
+            let y = if edge > 0. { over.top() } else { over.bottom() } + edge;
+            press(&mut ui, from);
+            let preview = ui.frame(vec![Event::PointerMoved(pos2(from.x, y))]);
+            let over = row(&preview, target);
+            let line = if source == "First" {
+                over.bottom()
+            } else {
+                over.top()
+            };
+            assert!(
+                (guide(&preview).unwrap() - line).abs() < 1.,
+                "{source} {edge}"
+            );
+            ui.frame(vec![pointer(pos2(from.x, y), false)]);
+            ui_order(&ui.frame(vec![]), &order);
+            ui.app.dispatch(Action::Undo, &ui.ctx);
+            assert_eq!(manifest(&ui), &before);
+        }
+    }
+}
+
+/// Taking the primary header out of a selection hands it to the topmost one left
+/// (ArrangementView.Groups.cs:122-138).
+#[test]
+fn f0372_a_deselected_header_leaves_the_topmost_one_primary() {
+    let mut ui = project(json!([
+        {"type":1, "name":"First"},
+        {"type":1, "name":"Second"},
+        {"type":1, "name":"Third"}
+    ]));
+    let shown = ui.frame(vec![]);
+    click(&mut ui, title(row(&shown, "First")), Modifiers::NONE);
+    for name in ["Third", "Second", "Second"] {
+        let shown = ui.frame(vec![]);
+        click(&mut ui, title(row(&shown, name)), command());
+    }
+    let workspace = ui.workspace();
+    let primary = workspace.arrangement.selection.unwrap().track;
+    assert_eq!(primary, workspace.session.track_id(0).unwrap());
+    assert!(
+        [0, 2]
+            .map(|index| workspace.session.track_id(index).unwrap())
+            .iter()
+            .all(|&track| workspace.arrangement.headers.selected(track))
+    );
+}
+
+/// A link needs two tracks to tie together (GroupLink.cs IsLinked).
+#[test]
+fn f0357_only_tracks_that_share_a_link_carry_its_mark() {
+    let mut ui = project(json!([
+        {"type":3, "name":"Alone", "editLink":true},
+        {"type":1, "name":"Single", "groupId":0},
+        {"type":3, "name":"Pair", "editLink":true},
+        {"type":1, "name":"Left", "groupId":2},
+        {"type":1, "name":"Right", "groupId":2}
+    ]));
+    let shown = ui.frame(vec![]);
+    let marked = |name: &str| {
+        shown
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| {
+                node.label().or(node.value()) == Some(format!("Linked track {name}").as_str())
+            })
+    };
+    assert_eq!(["Single", "Left", "Right"].map(marked), [false, true, true]);
+}
+
 #[test]
 fn header_drag_outside_rows_and_cancellation_keep_atomic_order() {
     let mut ui = project(json!([

@@ -5,6 +5,20 @@ use std::fs;
 use std::io::Read;
 use std::process::Stdio;
 
+/// The complete copies that saves left in this folder.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn copies(folder: &Path) -> Vec<PathBuf> {
+    fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(".ndms-previous-"))
+        })
+        .map(|path| path.join("project.nota"))
+        .collect()
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn saving_reports_missing_plugin_ids_and_preserves_the_effect()
@@ -43,7 +57,9 @@ fn saving_reports_missing_plugin_ids_and_preserves_the_effect()
                 .message
                 .contains("Track 1 \"Bass\": plug-in effect \"Warm Tape\"")
         );
-        assert_eq!(notice.message.contains("Previous copy"), in_place);
+        // The saved version holds everything the last save did, so no copy stays.
+        assert!(!notice.message.contains("Previous copy"));
+        assert_eq!(copies(root.path()), [] as [PathBuf; 0]);
         let saved = ProjectDocument::open(&destination)?;
         assert_eq!(
             saved.manifest()["tracks"][0]["devices"][0]["builtinKind"],
@@ -65,7 +81,8 @@ fn save_updates_only_the_chosen_copy_and_refuses_an_external_edit()
     let source = project_at(root.path())?;
     let ctx = Context::default();
     let mut app = Desktop::initialize(&ctx, vec![], Some(source.clone()), None, Default::default());
-    assert!(app.workspace.as_ref().unwrap().working_copy.is_none());
+    // An opened project saves in its place (MainWindow.Files.cs:353).
+    assert!(app.workspace.as_ref().unwrap().working_copy.is_some());
     let copy = root.path().join("My copy.nota");
     assert!(app.save_to(&ctx, &copy, true));
     assert!(app.workspace.as_ref().unwrap().working_copy.is_some());
@@ -96,7 +113,190 @@ fn save_updates_only_the_chosen_copy_and_refuses_an_external_edit()
     );
     assert_eq!(fs::read(copy.join("other.json"))?, b"{}");
     app.perform(Transition::Open(source), &ctx);
-    assert!(app.workspace.as_ref().unwrap().working_copy.is_none());
+    assert!(app.workspace.as_ref().unwrap().working_copy.is_some());
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn set_volume(app: &mut Desktop, ctx: &Context, value: f64) {
+    let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+    app.dispatch(
+        Action::Commands(vec![Command::SetVolume { track, value }]),
+        ctx,
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn volume(path: &Path) -> serde_json::Value {
+    ProjectDocument::open(path).unwrap().manifest()["tracks"][0]["volume"].clone()
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn f0089_an_opened_project_saves_in_its_place_and_keeps_owner_files() -> std::io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = project_at(root.path())?;
+    fs::write(source.join("lyrics.txt"), b"mine")?;
+    let ctx = Context::default();
+    let mut app = Desktop::initialize(&ctx, vec![], Some(source.clone()), None, Default::default());
+    // The first save finds no version of the state it opened, so that state stays beside it.
+    set_volume(&mut app, &ctx, 0.25);
+    app.dispatch(Action::Save, &ctx);
+    assert!(app.modal.is_none() && !app.dirty());
+    assert_eq!(app.path(), Some(source.canonicalize()?.as_path()));
+    assert_eq!(volume(&source), 0.25);
+    assert_eq!(fs::read(source.join("lyrics.txt"))?, b"mine");
+    let [first] = copies(root.path()).try_into().unwrap();
+    assert_eq!(volume(&first), 0.5);
+    let notice = &app.notice.as_ref().unwrap().message;
+    assert!(notice.contains(".ndms-previous-"), "{notice}");
+
+    // From then on the history holds what the save replaces.
+    set_volume(&mut app, &ctx, 0.75);
+    app.dispatch(Action::Save, &ctx);
+    assert_eq!(volume(&source), 0.75);
+    assert_eq!(copies(root.path()), std::slice::from_ref(&first));
+    let notice = &app.notice.as_ref().unwrap().message;
+    assert!(!notice.contains("Previous copy"), "{notice}");
+
+    // Undo reads the versions, not the copy that is gone.
+    app.dispatch(Action::Undo, &ctx);
+    app.dispatch(Action::Undo, &ctx);
+    assert!(app.save_current(&ctx));
+    assert_eq!(volume(&source), 0.5);
+    assert_eq!(fs::read(source.join("lyrics.txt"))?, b"mine");
+    assert_eq!(copies(root.path()), [first]);
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn f0089_an_edit_outside_after_opening_stops_the_save() -> std::io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = project_at(root.path())?;
+    let ctx = Context::default();
+    let mut app = Desktop::initialize(&ctx, vec![], Some(source.clone()), None, Default::default());
+    let outside = fs::read_to_string(source.join("project.json"))?.replace("Original", "Outside");
+    fs::write(source.join("project.json"), &outside)?;
+    set_volume(&mut app, &ctx, 0.25);
+    app.dispatch(Action::Save, &ctx);
+    assert!(app.dirty() && app.notice.as_ref().unwrap().error);
+    assert_eq!(fs::read_to_string(source.join("project.json"))?, outside);
+    assert_eq!(copies(root.path()), [] as [PathBuf; 0]);
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn replace_dialog(app: &mut Desktop, ctx: &Context, press: Option<&str>) -> egui::FullOutput {
+    let draw = |app: &mut Desktop, events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1100.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.dialog(ctx, &mut Vec::new()),
+        )
+    };
+    ctx.enable_accesskit();
+    draw(app, vec![]);
+    let output = draw(app, vec![]);
+    let Some(label) = press else {
+        return output;
+    };
+    let nodes = &output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes;
+    let (target, _) = nodes
+        .iter()
+        .find(|(_, node)| {
+            node.role() == egui::accesskit::Role::Button && node.label() == Some(label)
+        })
+        .unwrap_or_else(|| panic!("missing button {label}"));
+    let press = egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click,
+        target: *target,
+        data: None,
+    });
+    draw(app, vec![press])
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn f0089_save_as_replaces_another_project_only_after_the_answer() -> std::io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = project_at(root.path())?;
+    let other = root.path().join("Other.nota");
+    fs::create_dir(&other)?;
+    let theirs = br#"{"formatVersion":39,"uid":"other-song","tracks":[],"transport":{"bpm":90}}"#;
+    fs::write(other.join("project.json"), theirs)?;
+    fs::write(other.join("notes.txt"), b"theirs")?;
+    let ctx = desktop_context();
+    let mut app = Desktop::initialize(&ctx, vec![], Some(source.clone()), None, Default::default());
+    set_volume(&mut app, &ctx, 0.25);
+
+    assert!(!app.save_as_destination(&ctx, Some(other.clone()), false, None));
+    assert!(matches!(app.modal, Some(Modal::ReplaceProject { .. })));
+    replace_dialog(&mut app, &ctx, Some("Cancel"));
+    assert!(app.modal.is_none() && app.dirty());
+    assert_eq!(app.path(), Some(source.canonicalize()?.as_path()));
+    assert_eq!(fs::read(other.join("project.json"))?, theirs);
+    assert_eq!(copies(root.path()), [] as [PathBuf; 0]);
+
+    assert!(!app.save_as_destination(&ctx, Some(other.clone()), false, None));
+    replace_dialog(&mut app, &ctx, Some("Replace"));
+    assert!(app.modal.is_none() && !app.dirty());
+    assert_eq!(app.path(), Some(other.canonicalize()?.as_path()));
+    assert_eq!(volume(&other), 0.25);
+    assert!(!other.join("notes.txt").exists());
+    assert_eq!(volume(&source), 0.5);
+    let [replaced] = copies(root.path()).try_into().unwrap();
+    assert_eq!(fs::read(replaced.join("project.json"))?, theirs);
+    assert_eq!(fs::read(replaced.join("notes.txt"))?, b"theirs");
+    let notice = &app.notice.as_ref().unwrap().message;
+    assert!(notice.contains("The replaced project is in"), "{notice}");
+    assert!(notice.contains(&replaced.display().to_string()), "{notice}");
+
+    // Later saves leave it, and the history lists where it is.
+    set_volume(&mut app, &ctx, 0.75);
+    app.dispatch(Action::Save, &ctx);
+    assert_eq!(volume(&other), 0.75);
+    assert_eq!(copies(root.path()), std::slice::from_ref(&replaced));
+    let listed = ndms_history::retained_copies(&other).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].path, replaced);
+    assert_eq!(listed[0].kind, ndms_history::RetainedKind::Replaced);
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn f0089_save_as_does_not_replace_a_project_that_changed_during_the_question() -> std::io::Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let source = project_at(root.path())?;
+    let other = root.path().join("Other.nota");
+    fs::create_dir(&other)?;
+    fs::write(
+        other.join("project.json"),
+        br#"{"formatVersion":39,"tracks":[]}"#,
+    )?;
+    let ctx = desktop_context();
+    let mut app = Desktop::initialize(&ctx, vec![], Some(source.clone()), None, Default::default());
+    assert!(!app.save_as_destination(&ctx, Some(other.clone()), false, None));
+    let outside = br#"{"formatVersion":39,"tracks":[],"transport":{"bpm":77}}"#;
+    fs::write(other.join("project.json"), outside)?;
+    replace_dialog(&mut app, &ctx, Some("Replace"));
+    assert!(app.notice.as_ref().unwrap().error);
+    assert_eq!(app.path(), Some(source.canonicalize()?.as_path()));
+    assert_eq!(fs::read(other.join("project.json"))?, outside);
+    assert_eq!(copies(root.path()), [] as [PathBuf; 0]);
     Ok(())
 }
 
@@ -393,6 +593,7 @@ fn periodic_autosave_survives_process_termination() -> Result<(), Box<dyn std::e
             Some(path.join("state")),
             Default::default(),
         );
+        app.show_mixer = true;
         let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
         let start = Instant::now();
         app.dispatch(
@@ -443,6 +644,7 @@ fn periodic_autosave_survives_process_termination() -> Result<(), Box<dyn std::e
     eprintln!("desktop autosave after {} ms", fs::read_to_string(ready)?);
     let state = root.path().join("state");
     let mut app = Desktop::initialize(&ctx, vec![], None, Some(state.clone()), Default::default());
+    app.show_mixer = true;
     desktop_frame(&ctx, &mut app, Default::default());
     let dialog = desktop_frame(&ctx, &mut app, Default::default());
     assert!(paints_text(&dialog, "Recover an unsaved project"));
@@ -489,6 +691,7 @@ fn periodic_autosave_survives_process_termination() -> Result<(), Box<dyn std::e
         Some(state),
         Default::default(),
     );
+    rebooted.show_mixer = true;
     let frame = desktop_frame(&ctx, &mut rebooted, Default::default());
     assert!(!paints_text(&frame, "Recover an unsaved project"));
     assert!(rebooted.recovery_offer.is_none());
@@ -678,6 +881,7 @@ fn f0096_startup_and_new_open_a_clean_starter_that_saves_and_undoes()
     assert_starter(&app);
 
     let mut app = Desktop::initialize(&ctx, vec![], Some(source.clone()), None, Default::default());
+    app.show_mixer = true;
     let opened = desktop_frame(&ctx, &mut app, Default::default());
     assert_gain(&opened, 0.5);
     assert_eq!(app.workspace.as_ref().unwrap().song.tracks.len(), 1);
@@ -758,6 +962,7 @@ fn p08_save_as_matches_the_painted_gain_and_reopens_with_that_value()
     let copy = root.path().join("Copy.nota");
     let ctx = desktop_context();
     let mut app = Desktop::initialize(&ctx, vec![], Some(source.clone()), None, Default::default());
+    app.show_mixer = true;
 
     let frame = desktop_frame(&ctx, &mut app, Default::default());
     assert_gain(&frame, 0.5);
@@ -797,6 +1002,7 @@ fn p08_save_as_matches_the_painted_gain_and_reopens_with_that_value()
 
     let ctx = desktop_context();
     let mut reopened = Desktop::initialize(&ctx, vec![], Some(copy), None, Default::default());
+    reopened.show_mixer = true;
     let frame = desktop_frame(&ctx, &mut reopened, Default::default());
     assert_gain(&frame, 0.25);
     assert!(!reopened.dirty());
@@ -821,6 +1027,7 @@ fn p08_welcome_opens_the_chosen_recent_bundle() -> Result<(), Box<dyn std::error
         None,
         Default::default(),
     );
+    app.show_mixer = true;
     let welcome = desktop_frame(&ctx, &mut app, Default::default());
     assert!(paints_text(&welcome, "Recent projects"));
     assert!(paints_text(&welcome, "Other"));
@@ -1022,6 +1229,7 @@ fn p08_cancel_close_keeps_the_unsaved_gain_and_edit_position()
     let source = project_at(root.path())?;
     let ctx = desktop_context();
     let mut app = Desktop::initialize(&ctx, vec![], Some(source), None, Default::default());
+    app.show_mixer = true;
     let frame = desktop_frame(&ctx, &mut app, Default::default());
     let edited = desktop_frame(&ctx, &mut app, activate(&frame, GAIN, Some(0.25)));
     let position = desktop_frame(
@@ -1228,6 +1436,7 @@ fn p08_dismiss_snapshot_persists_after_restart_and_preserves_both_bundles()
         Some(state.clone()),
         Default::default(),
     );
+    app.show_mixer = true;
     let frame = desktop_frame(&ctx, &mut app, Default::default());
     desktop_frame(&ctx, &mut app, activate(&frame, GAIN, Some(0.25)));
     app.autosave_at = Some(Instant::now());
@@ -1237,6 +1446,7 @@ fn p08_dismiss_snapshot_persists_after_restart_and_preserves_both_bundles()
     let ctx = desktop_context();
     let mut startup =
         Desktop::initialize(&ctx, vec![], None, Some(state.clone()), Default::default());
+    startup.show_mixer = true;
     desktop_frame(&ctx, &mut startup, Default::default());
     let dialog = desktop_frame(&ctx, &mut startup, Default::default());
     assert!(paints_text(&dialog, "Recover an unsaved project"));
@@ -1265,6 +1475,7 @@ fn p08_dismiss_snapshot_persists_after_restart_and_preserves_both_bundles()
     let ctx = desktop_context();
     let mut reopened =
         Desktop::initialize(&ctx, vec![], Some(source), Some(state), Default::default());
+    reopened.show_mixer = true;
     let frame = desktop_frame(&ctx, &mut reopened, Default::default());
     assert!(reopened.recovery_offer.is_none());
     assert!(!paints_text(&frame, "Recover an unsaved project"));
