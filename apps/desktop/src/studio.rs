@@ -173,7 +173,11 @@ pub(super) fn slot_audio(session: &ProjectSession, track: TrackId, scene: usize)
     audio.is_object().then_some(audio)
 }
 
-fn filled_slot(session: &ProjectSession, track: TrackId, scene: usize) -> Option<&Value> {
+pub(super) fn filled_slot(
+    session: &ProjectSession,
+    track: TrackId,
+    scene: usize,
+) -> Option<&Value> {
     let track = session.track_index(track)?;
     let slots = &session.document().manifest()["tracks"][track]["sessionSlots"];
     array(slots)

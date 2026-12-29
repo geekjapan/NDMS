@@ -218,6 +218,98 @@ impl<'a> SelectedClip<'a> {
             session,
         })
     }
+
+    fn slot(
+        session: &'a ProjectSession,
+        song: &'a Song,
+        (track, scene, clip, row): (TrackId, usize, &'a Clip, &'a Value),
+    ) -> Option<Self> {
+        let track = song.track(track)?;
+        Some(Self {
+            session_slot: Some(scene),
+            id: session.session_clip_id(track.id, scene)?,
+            clip,
+            track,
+            track_data: &session.document().manifest()["tracks"][track.number - 1],
+            data: match clip.content {
+                ClipContent::Midi(_) => row,
+                ClipContent::Audio { .. } => &row["audio"],
+            },
+            song,
+            session,
+        })
+    }
+}
+
+/// The MIDI clip that a piano roll command changes.
+#[derive(Clone, Copy)]
+pub(crate) enum RollClip {
+    Arrangement(Selection),
+    Session(TrackId, usize),
+}
+
+impl From<Selection> for RollClip {
+    fn from(selection: Selection) -> Self {
+        Self::Arrangement(selection)
+    }
+}
+
+impl RollClip {
+    pub(crate) fn id(self, session: &ProjectSession, song: &Song) -> Option<ClipId> {
+        match self {
+            Self::Arrangement(selection) => Editor::palette_target(session, song, Some(selection)),
+            Self::Session(track, scene) => crate::studio::slot_audio(session, track, scene)
+                .is_none()
+                .then(|| session.session_clip_id(track, scene))?,
+        }
+    }
+
+    fn open<R>(
+        self,
+        session: &ProjectSession,
+        song: &Song,
+        run: impl FnOnce(SelectedClip<'_>) -> R,
+    ) -> Option<R> {
+        match self {
+            Self::Arrangement(selection) => {
+                SelectedClip::resolve(session, song, selection).map(run)
+            }
+            Self::Session(track, scene) => {
+                let row = crate::studio::filled_slot(session, track, scene)?;
+                let clip = Clip::session_slot(row);
+                SelectedClip::slot(session, song, (track, scene, &clip, row)).map(run)
+            }
+        }
+    }
+
+    /// The clip edits of a Session slot go through the slot. The track edits stay as they are.
+    pub(crate) fn commands(self, session: &ProjectSession, commands: Vec<Command>) -> Vec<Command> {
+        let Self::Session(track, scene) = self else {
+            return commands;
+        };
+        let Some(clip) = session.session_clip_id(track, scene) else {
+            return Vec::new();
+        };
+        let (mut commands, edits): (Vec<_>, Vec<_>) = commands.into_iter().partition(|command| {
+            matches!(
+                command,
+                Command::EditPatternRows { .. }
+                    | Command::SetSessionSlotLength { .. }
+                    | Command::SetPianoFold { .. }
+                    | Command::SetTrackArticulationMap { .. }
+                    | Command::SetTrackMidiOffset { .. }
+            )
+        });
+        if !edits.is_empty() {
+            commands.push(Command::EditSessionClip {
+                track,
+                scene,
+                clip,
+                edits,
+            });
+        }
+        commands
+    }
 }
 
 enum DetailSelection<'a> {
@@ -533,25 +625,8 @@ impl Editor {
         (track, scene, clip, row): (ndms_session::TrackId, usize, &Clip, &Value),
         pattern_position: Option<f64>,
     ) -> Vec<Command> {
-        let Some(id) = session.session_clip_id(track, scene) else {
+        let Some(target) = SelectedClip::slot(session, song, (track, scene, clip, row)) else {
             return Vec::new();
-        };
-        let Some(track_view) = song.track(track) else {
-            return Vec::new();
-        };
-        let data = match clip.content {
-            ClipContent::Midi(_) => row,
-            ClipContent::Audio { .. } => &row["audio"],
-        };
-        let target = SelectedClip {
-            session_slot: Some(scene),
-            id,
-            clip,
-            track: track_view,
-            track_data: &session.document().manifest()["tracks"][track_view.number - 1],
-            data,
-            song,
-            session,
         };
         let beat = if self.page == Page::Pattern {
             pattern_position.unwrap_or(-1.)
@@ -572,27 +647,7 @@ impl Editor {
             return Vec::new();
         }
         self.publish_shape_preview(ui.ctx());
-        let (track_edits, clip_edits): (Vec<_>, Vec<_>) =
-            commands.into_iter().partition(|command| {
-                matches!(
-                    command,
-                    Command::EditPatternRows { .. }
-                        | Command::SetSessionSlotLength { .. }
-                        | Command::SetPianoFold { .. }
-                        | Command::SetTrackArticulationMap { .. }
-                        | Command::SetTrackMidiOffset { .. }
-                )
-            });
-        let mut commands = track_edits;
-        if !clip_edits.is_empty() {
-            commands.push(Command::EditSessionClip {
-                track,
-                scene,
-                clip: id,
-                edits: clip_edits,
-            });
-        }
-        commands
+        RollClip::Session(track, scene).commands(session, commands)
     }
 
     #[expect(

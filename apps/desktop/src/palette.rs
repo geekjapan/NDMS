@@ -10,7 +10,7 @@ use ndms_session::{ClipId, DeviceKind, Stamp, TrackId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::editor::{Editor, EnvelopeCommand, EnvelopeContext, EnvelopeTarget};
+use crate::editor::{Editor, EnvelopeCommand, EnvelopeContext, EnvelopeTarget, RollClip};
 use crate::record::RecordingAction;
 use crate::scripting::PaletteTool;
 use crate::settings::Shortcut;
@@ -311,6 +311,7 @@ pub(crate) struct Contents<'a> {
     user_presets: Vec<devices::Entry>,
     tools: Vec<PaletteTool>,
     commands: Vec<ResultItem<'a>>,
+    roll: Option<(Stamp, ClipId)>,
 }
 
 #[derive(Clone)]
@@ -746,6 +747,7 @@ impl Desktop {
             };
             self.palette = Some(Palette::new(
                 workspace,
+                self.roll_target(),
                 target,
                 modular,
                 envelope,
@@ -902,6 +904,7 @@ impl Desktop {
             plugins,
             user_presets,
             tools,
+            roll: self.roll_target(),
             commands: standard_commands
                 .chain(session_commands)
                 .chain(envelope_commands)
@@ -1063,12 +1066,42 @@ impl Desktop {
     ) {
         if self.palette_available()
             && !self.waits_for_recording()
+            && self.roll_target() == Some((stamp, clip))
             && let Some(workspace) = &mut self.workspace
-            && palette_target(workspace) == Some((stamp, clip))
         {
             workspace.editor.queue_palette_transform(stamp, clip, name);
-            self.show_selection_detail(crate::arrangement::SelectionDetail::Open, ctx);
+            self.show_roll_clip(ctx);
         }
+    }
+
+    /// The clip that the clip editor shows in this view (MainWindow.Commands.cs 172-181).
+    pub(crate) fn roll_clip(&self) -> Option<RollClip> {
+        let workspace = self.workspace.as_ref()?;
+        if self.view == View::Session {
+            let (track, scene) = self.studio.selected_clip_slot(&workspace.session)?;
+            return Some(RollClip::Session(track, scene));
+        }
+        workspace.arrangement.selection.map(RollClip::Arrangement)
+    }
+
+    /// That clip, if it holds notes.
+    pub(crate) fn roll_target(&self) -> Option<(Stamp, ClipId)> {
+        let workspace = self.workspace.as_ref()?;
+        let clip = self.roll_clip()?.id(&workspace.session, &workspace.song)?;
+        Some((workspace.session.stamp(), clip))
+    }
+
+    pub(crate) fn show_roll_clip(&mut self, ctx: &Context) {
+        if self.view != View::Session {
+            self.show_selection_detail(crate::arrangement::SelectionDetail::Open, ctx);
+            return;
+        }
+        self.editor_visible = true;
+        self.devices_detail_visible = false;
+        if let Some(workspace) = &mut self.workspace {
+            workspace.editor.select_detail_tab(false);
+        }
+        ctx.request_repaint();
     }
 }
 
@@ -1178,18 +1211,10 @@ impl Contents<'_> {
     }
 }
 
-fn palette_target(workspace: &Workspace) -> Option<(Stamp, ClipId)> {
-    Editor::palette_target(
-        &workspace.session,
-        &workspace.song,
-        workspace.arrangement.selection,
-    )
-    .map(|clip| (workspace.session.stamp(), clip))
-}
-
 impl Palette {
     fn new(
         workspace: &Workspace,
+        target: Option<(Stamp, ClipId)>,
         device_target: devices::Target,
         modular: Option<ModularTarget>,
         envelope_target: Option<EnvelopeTarget>,
@@ -1200,7 +1225,7 @@ impl Palette {
             settings_only,
             suggestions,
             generation: workspace.session.stamp().generation,
-            target: palette_target(workspace),
+            target,
             envelope_target,
             query: String::new(),
             index: 0,
@@ -1282,7 +1307,7 @@ impl Palette {
         let alternate_meaning = (corrected != query).then(|| semantic::Query::new(&corrected));
         let target = self
             .target
-            .filter(|target| Some(*target) == workspace.and_then(palette_target));
+            .filter(|target| workspace.is_some() && Some(*target) == contents.roll);
         let tracks = workspace.into_iter().flat_map(|workspace| {
             workspace
                 .song

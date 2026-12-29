@@ -1379,13 +1379,17 @@ impl Desktop {
     }
 
     fn finish_note_placement(&mut self, ctx: &Context) -> bool {
+        let open = self.roll_clip();
         let Some(workspace) = &mut self.workspace else {
             return true;
         };
         let stamp = workspace.session.stamp();
-        let notes = workspace.editor.settle_note_placement(stamp);
+        let mut notes = workspace.editor.settle_note_placement(stamp);
         if notes.is_empty() {
             return true;
+        }
+        if let Some(open) = open {
+            notes = open.commands(&workspace.session, notes);
         }
         let mut applied = false;
         self.edit(ctx, |session| {
@@ -3795,22 +3799,13 @@ impl Desktop {
             Action::Grid(id, host) => self.step_grid(ctx, host, id),
             Action::WindowCommand(id) => self.window_command(id, ctx),
             Action::RollCommand(stamp, clip, id) => {
-                if self.view != View::Arrangement || self.waits_for_recording() {
+                if self.waits_for_recording() || self.roll_target() != Some((stamp, clip)) {
                     return;
                 }
-                let Some(ws) = &mut self.workspace else {
+                let Some((open, ws)) = self.roll_clip().zip(self.workspace.as_mut()) else {
                     return;
                 };
-                let Some(selection) = ws.arrangement.selection else {
-                    return;
-                };
-                if ws.session.stamp() != stamp
-                    || editor::Editor::palette_target(&ws.session, &ws.song, Some(selection))
-                        != Some(clip)
-                {
-                    return;
-                }
-                let result = ws.editor.roll_command(&ws.session, &ws.song, selection, id);
+                let result = ws.editor.roll_command(&ws.session, &ws.song, open, id);
                 let stamp = if id == settings::Shortcut::RollQuantize && result.is_ok() {
                     if !self.finish_note_placement(ctx) {
                         return;
@@ -3826,9 +3821,7 @@ impl Desktop {
                     {
                         self.status("No selected notes need quantizing.")
                     }
-                    Ok(commands) if commands.is_empty() => {
-                        self.show_selection_detail(arrangement::SelectionDetail::Open, ctx)
-                    }
+                    Ok(commands) if commands.is_empty() => self.show_roll_clip(ctx),
                     Ok(commands) => self.dispatch(Action::PanelCommands(stamp, commands), ctx),
                     Err(reason) => self.status(reason),
                 }

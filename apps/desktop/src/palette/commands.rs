@@ -207,17 +207,14 @@ impl Desktop {
         Ok(match id {
             RollFold | RollFitNotes | RollRandomize | RollQuantize | RollOctaveUp
             | RollOctaveDown | RollRemoveOutOfScale => {
-                if self.view != View::Arrangement {
-                    return Err("Select a MIDI clip in Arrangement first.");
-                }
-                let clip = Editor::palette_target(session, &workspace.song, arrangement.selection)
+                let (open, (_, clip)) = self
+                    .roll_clip()
+                    .zip(self.roll_target())
                     .ok_or("Select a MIDI clip")?;
                 if id == RollRemoveOutOfScale
-                    && !workspace.editor.has_out_of_scale_notes(
-                        session,
-                        &workspace.song,
-                        arrangement.selection,
-                    )
+                    && !workspace
+                        .editor
+                        .has_out_of_scale_notes(session, &workspace.song, open)
                 {
                     return Err("No editable notes outside the active scale.");
                 }
