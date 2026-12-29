@@ -30,6 +30,8 @@ enum Place {
     Master,
     /// Both plug-ins in one Instrument Rack chain, each on its own macro.
     Rack,
+    /// On the track. The instrument and the effect come from the same VST2 shell file.
+    Shell,
 }
 
 struct Rig {
@@ -51,6 +53,7 @@ impl Rig {
     fn build(format: BinaryFormat, place: Place, lane: Option<f64>) -> Self {
         let keyed = place == Place::Keyed;
         let variables = match (format, keyed) {
+            _ if place == Place::Shell => ["NDMS_TEST_VST2_SHELL"; 2],
             (BinaryFormat::Vst2, false) => [
                 "NDMS_TEST_VST2_INSTRUMENT_FIXTURE",
                 "NDMS_TEST_VST2_FIXTURE",
@@ -67,7 +70,7 @@ impl Rig {
         let mut app = Desktop::empty(None, Vec::new());
         app.show_welcome = false;
         let blank = ProjectSession::new(ProjectDocument::new());
-        let binaries = variables.map(|variable| {
+        let binaries = [(variables[0], true), (variables[1], false)].map(|(variable, source)| {
             let binary = app.device_editor.scan_test_effect(&blank, format, variable);
             let catalog = ndms_plugins::scan_binary(
                 std::path::Path::new(&std::env::var_os("NDMS_TEST_SCANNER").unwrap()),
@@ -75,7 +78,8 @@ impl Rig {
                 WAIT,
             )
             .unwrap();
-            (catalog[0].id, binary)
+            let plugin = catalog.iter().find(|item| item.instrument == source);
+            (plugin.unwrap().id, binary)
         });
         let [instrument, effect] = [&binaries[0].0, &binaries[1].0];
         let lanes: Vec<_> = lane
@@ -97,7 +101,7 @@ impl Rig {
         });
         let empty = json!({"devices": [], "automation": []});
         let (on_track, on_master) = match place {
-            Place::Track | Place::Keyed => (&chain, &empty),
+            Place::Track | Place::Keyed | Place::Shell => (&chain, &empty),
             Place::Master => (&empty, &chain),
             Place::Rack => (&empty, &empty),
         };
@@ -145,9 +149,12 @@ impl Rig {
 
     /// Approve both devices for this session and start the silent output.
     fn play(&mut self) {
-        for index in 0..2 {
-            self.binaries[index].1 = self.scan(index);
-        }
+        self.binaries[0].1 = self.scan(0);
+        self.binaries[1].1 = if self.place == Place::Shell {
+            self.binaries[0].1.clone()
+        } else {
+            self.scan(1)
+        };
         self.open();
     }
 
@@ -518,17 +525,23 @@ fn norm(value: u8) -> f32 {
 #[test]
 #[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
 fn f1728_vst2_moves_play_without_an_editor() {
-    moves_play_without_an_editor(BinaryFormat::Vst2);
+    moves_play_without_an_editor(BinaryFormat::Vst2, Place::Track);
 }
 
 #[test]
 #[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
 fn f1728_vst3_moves_play_without_an_editor() {
-    moves_play_without_an_editor(BinaryFormat::Vst3);
+    moves_play_without_an_editor(BinaryFormat::Vst3, Place::Track);
 }
 
-fn moves_play_without_an_editor(format: BinaryFormat) {
-    let mut rig = Rig::new(format);
+#[test]
+#[ignore = "requires the self-built VST2 shell and sibling workers"]
+fn f1677_plugins_from_one_vst2_shell_play_together_and_keep_their_own_state() {
+    moves_play_without_an_editor(BinaryFormat::Vst2, Place::Shell);
+}
+
+fn moves_play_without_an_editor(format: BinaryFormat, place: Place) {
+    let mut rig = Rig::build(format, place, None);
     rig.learn();
     assert!(!rig.app.device_editor.has_plugin_editor());
     let full = rig.full();
