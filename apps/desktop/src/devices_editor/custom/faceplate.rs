@@ -614,10 +614,12 @@ fn draw_control(
                 .parameters
                 .iter()
                 .find(|p| Some(p.name.as_str()) == control.param.as_deref())?;
-            let original = if preview {
-                parameter.normalized(parameter.default)
-            } else {
-                snapshot.review.normalized(parameter)
+            let original = match display {
+                Display::Preview => parameter.normalized(parameter.default),
+                Display::Live(session, _) => snapshot
+                    .device
+                    .live_parameter(child.ctx(), session, parameter.slot)
+                    .unwrap_or_else(|| snapshot.review.normalized(parameter)),
             };
             let (response, normalized) =
                 parameter::show(&mut child, kind, control, parameter, original);
@@ -630,7 +632,7 @@ fn draw_control(
                     &response,
                     normalized as f32,
                 )
-                .filter(|_| normalized as f32 != original as f32);
+                .filter(|_| response.drag_stopped() || normalized as f32 != original as f32);
             }
         }
     }

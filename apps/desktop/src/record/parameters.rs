@@ -381,6 +381,7 @@ impl Desktop {
     }
 
     pub(crate) fn publish_graph_recording(&self, ctx: &Context) {
+        self.playback.publish_custom_readbacks(ctx);
         let stamp = self
             .workspace
             .as_ref()

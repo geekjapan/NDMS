@@ -661,7 +661,9 @@ impl Inspector {
                 if !has_faceplate && !program.parameters.is_empty() {
                     ui.collapsing("Program parameters", |ui| {
                         for parameter in &program.parameters {
-                            let current = review.normalized(parameter);
+                            let current = device
+                                .live_parameter(ui.ctx(), session, parameter.slot)
+                                .unwrap_or_else(|| review.normalized(parameter));
                             let value = selection
                                 .knobs
                                 .entry(parameter.id)
@@ -673,9 +675,12 @@ impl Inspector {
                             let normalized = parameter.normalized(*value) as f32;
                             if let Some(command) = parameter_control(
                                 ui, session, device, parameter, &response, normalized,
-                            ) && normalized != current as f32
+                            ) && (response.drag_stopped() || normalized != current as f32)
                             {
                                 commands.push(command);
+                            }
+                            if !response.dragged() {
+                                selection.knobs.remove(&parameter.id);
                             }
                         }
                     });

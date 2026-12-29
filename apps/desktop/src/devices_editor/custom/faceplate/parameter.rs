@@ -126,10 +126,12 @@ pub(super) fn show(
         return choices(ui, parameter, original, kind == ControlKind::Menu);
     }
 
-    let key = ui.make_persistent_id(("faceplate-value", original.to_bits()));
-    let mut value = ui
+    // A playing lane can move while the pointer is down. Apply total drag
+    // displacement to the value at gesture start throughout the drag.
+    let key = ui.make_persistent_id(("faceplate-value", parameter.id));
+    let (original, mut value) = ui
         .data(|data| data.get_temp(key))
-        .unwrap_or_else(|| parameter.display(original));
+        .unwrap_or_else(|| (original, parameter.display(original)));
     let response = match kind {
         ControlKind::Knob => {
             let (rect, mut response) = ui.allocate_exact_size(
@@ -206,9 +208,9 @@ pub(super) fn show(
     };
     let response = project_focus(ui, response);
     if response.dragged() {
-        ui.data_mut(|data| data.insert_temp(key, value));
+        ui.data_mut(|data| data.insert_temp(key, (original, value)));
     } else {
-        ui.data_mut(|data| data.remove::<f64>(key));
+        ui.data_mut(|data| data.remove::<(f64, f64)>(key));
     }
     (response, parameter.normalized(value))
 }

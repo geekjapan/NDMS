@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use eframe::egui::{Context, Id};
+use ndms_engine::custom::CustomTelemetry;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::{Arc, Weak};
 
 use super::{Approvals, Device, GrantKey, ProjectSession, Review, Stamp, Target};
 use ndms_session::{AutomationLaneKey, DeviceId, DeviceKind};
@@ -30,7 +33,51 @@ impl Controls {
     }
 }
 
+#[derive(Clone)]
+struct Readback {
+    pass: u64,
+    stamp: Stamp,
+    telemetry: Weak<CustomTelemetry>,
+}
+
+fn readback_id(id: DeviceId) -> Id {
+    Id::new(("custom-parameter-readback", id))
+}
+
 impl Device {
+    pub(crate) fn live_parameter(
+        self,
+        ctx: &Context,
+        session: &ProjectSession,
+        slot: u8,
+    ) -> Option<f64> {
+        let source = ctx.data(|data| data.get_temp::<Readback>(readback_id(self.id)))?;
+        if source.pass != ctx.cumulative_pass_nr() || source.stamp != session.stamp() {
+            return None;
+        }
+        let telemetry = source.telemetry.upgrade()?;
+        if let Some(value) = telemetry.touched_parameter(slot) {
+            return Some(f64::from(value));
+        }
+        let value = telemetry.automated_parameter(slot)?;
+        let key = self.automation_key(session, slot)?;
+        let (Some(_), None) =
+            crate::control_automation::lane_status(session, Some(self.track), |lane| {
+                if self.stage == DeviceKind::Instrument {
+                    crate::control_automation::named_slot(lane, -1)
+                        && lane["pluginParamId"].as_str().and_then(|id| {
+                            Review::controller_parameters(session, self)?.instrument_slot(id)
+                        }) == Some(usize::from(slot))
+                } else {
+                    AutomationLaneKey::from_lane(lane) == Some(key)
+                }
+            })?
+        else {
+            return None;
+        };
+        Some(f64::from(value))
+    }
+
     pub(crate) fn automation_key(
         self,
         session: &ProjectSession,
@@ -110,6 +157,25 @@ impl Review {
 }
 
 impl Approvals {
+    // An open card can follow playback even if its source inspector is closed.
+    pub(crate) fn publish_readbacks(&self, ctx: &Context) {
+        let pass = ctx.cumulative_pass_nr();
+        ctx.data_mut(|data| {
+            for (key, grant) in &self.active {
+                if let GrantKey::Track(id) = key {
+                    data.insert_temp(
+                        readback_id(*id),
+                        Readback {
+                            pass,
+                            stamp: grant.source_stamp,
+                            telemetry: Arc::downgrade(&grant.telemetry),
+                        },
+                    );
+                }
+            }
+        });
+    }
+
     pub(crate) fn preview_parameters<'a>(
         &self,
         stamp: Stamp,

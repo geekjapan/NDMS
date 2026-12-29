@@ -121,8 +121,23 @@ fn f2372_live_controller_pass_reaches_all_three_before_commit() {
     let doc = plan.prepare_document(session.document()).unwrap();
     let mut live = Renderer::prepare_with_custom(&doc, RATE, plan.programs()).unwrap();
     let mut pcm = [[0.0; 2]; 960];
-    live.process(&mut pcm);
+    app.playback.playing = true;
+    live.process(&mut pcm[..64]);
     check(pcm[32][0], 63., 0.25 * 0.25);
+    let _ = ctx.run(Default::default(), |ctx| {
+        app.publish_graph_recording(ctx);
+        let track = session.track_id(0).unwrap();
+        for stage in [DeviceKind::Midi, DeviceKind::Instrument, DeviceKind::Audio] {
+            let id = session.device_id(track, stage, 0).unwrap();
+            let device = Device { track, stage, id };
+            assert_eq!(
+                device.live_parameter(ctx, session, 0),
+                Some(0.25),
+                "{stage:?}"
+            );
+        }
+    });
+    live.process(&mut pcm[64..]);
 
     app.dispatch(Action::ToggleTempoRecording, &ctx);
     app.playback.playing = true;

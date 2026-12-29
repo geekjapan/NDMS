@@ -291,6 +291,7 @@ pub struct CustomTelemetry {
     reset: AtomicU64,
     touched: AtomicU64,
     touches: [AtomicU32; ndms_custom::MAX_PARAMETERS],
+    automated: [AtomicU32; ndms_custom::MAX_PARAMETERS],
     taps: [Tap; TAPS],
 }
 
@@ -306,6 +307,7 @@ impl Default for CustomTelemetry {
             reset: AtomicU64::new(0),
             touched: AtomicU64::new(0),
             touches: std::array::from_fn(|_| AtomicU32::new(0)),
+            automated: std::array::from_fn(|_| AtomicU32::new(f32::NAN.to_bits())),
             taps: std::array::from_fn(|_| Tap::default()),
         }
     }
@@ -357,6 +359,21 @@ impl CustomTelemetry {
             }
         }
         self.touched.store(touched, Ordering::Release);
+    }
+
+    pub fn touched_parameter(&self, slot: u8) -> Option<f32> {
+        let value = self.touches.get(usize::from(slot))?;
+        (self.touched.load(Ordering::Acquire) & (1_u64 << slot) != 0)
+            .then(|| f32::from_bits(value.load(Ordering::Relaxed)))
+    }
+
+    pub fn automated_parameter(&self, slot: u8) -> Option<f32> {
+        let value = f32::from_bits(
+            self.automated
+                .get(usize::from(slot))?
+                .load(Ordering::Relaxed),
+        );
+        value.is_finite().then_some(value)
     }
 
     fn apply_touches(&self, runtime: &mut Instance, mut mask: u64, active: bool) {
@@ -831,8 +848,10 @@ impl Processor for CustomDevice {
     fn set_parameter(&mut self, index: u32, value: f32) {
         if let Ok(index) = u8::try_from(index)
             && let Some(runtime) = &mut self.runtime
+            && runtime.set_parameter(index, value).is_ok()
         {
-            let _ = runtime.set_parameter(index, value);
+            self.telemetry.automated[usize::from(index)]
+                .store(value.clamp(0., 1.).to_bits(), Ordering::Relaxed);
         }
     }
 
