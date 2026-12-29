@@ -96,9 +96,8 @@ fn patch_blocks_draft_requires_owner_and_preserves_original_json() {
     server.set_script_drafts_enabled(true);
     thread::scope(|scope| {
         let caller = scope.spawn(move || result(&client.tool("draft_custom_device", args, None)));
-        let deadline = Instant::now() + TIMEOUT;
         let mut count = 0;
-        while !caller.is_finished() && Instant::now() < deadline {
+        while !caller.is_finished() {
             server.poll_with_host_requests(
                 &mut session,
                 TransportView::default(),

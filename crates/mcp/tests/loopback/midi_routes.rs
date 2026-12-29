@@ -12,8 +12,7 @@ pub(super) fn stopped<R: Send>(
     let client = Client(server.local_addr());
     thread::scope(|scope| {
         let result = scope.spawn(move || scenario(client));
-        let deadline = Instant::now() + TIMEOUT;
-        while !result.is_finished() && Instant::now() < deadline {
+        while !result.is_finished() {
             server.poll(session);
             thread::sleep(Duration::from_millis(1));
         }

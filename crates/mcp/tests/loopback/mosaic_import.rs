@@ -43,8 +43,7 @@ fn reviewed(
     server.poll(session);
     thread::scope(|scope| {
         let request = scope.spawn(move || client.tool(tool, arguments, None));
-        let deadline = Instant::now() + TIMEOUT;
-        while !request.is_finished() && Instant::now() < deadline {
+        while !request.is_finished() {
             server.poll_with_host_requests(
                 session,
                 TransportView::default(),

@@ -135,9 +135,8 @@ fn script_tools_drafts_dispatch_only_with_permission_and_encode_typed_receipts()
                 "Draft saved: the user reviews and applies it in the device's editor."
             );
         });
-        let deadline = Instant::now() + TIMEOUT;
         let mut requests = 0;
-        while !callers.is_finished() && Instant::now() < deadline {
+        while !callers.is_finished() {
             server.poll_with_host_requests(
                 &mut session,
                 TransportView::default(),

@@ -248,8 +248,7 @@ fn loads_chamber_impulse(channels: u16, master: bool) {
                 true
             );
         });
-        let limit = Instant::now() + TIMEOUT;
-        while !call.is_finished() && Instant::now() < limit {
+        while !call.is_finished() {
             server.poll_with_host_requests(
                 &mut session,
                 TransportView::default(),

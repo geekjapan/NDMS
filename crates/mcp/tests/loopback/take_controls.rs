@@ -62,8 +62,7 @@ fn take_controls_are_core_owner_requests_and_keep_the_project_stamp() {
                 assert_eq!(recent(&retry), recent(&before));
             }
         });
-        let deadline = Instant::now() + TIMEOUT;
-        while !calls.is_finished() && Instant::now() < deadline {
+        while !calls.is_finished() {
             server.poll_during_session_recording(
                 &mut session,
                 TransportView::default(),

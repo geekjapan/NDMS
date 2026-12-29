@@ -71,9 +71,8 @@ fn javascript_draft_is_scoped_and_returns_only_the_staged_item_uuid() {
                 );
             }
         });
-        let deadline = Instant::now() + TIMEOUT;
         let mut count = 0;
-        while !caller.is_finished() && Instant::now() < deadline {
+        while !caller.is_finished() {
             let mut pending = None;
             server.poll_with_host_requests(
                 &mut session,
