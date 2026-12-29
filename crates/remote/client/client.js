@@ -540,6 +540,7 @@ function updateTransport(project) {
     list.replaceChildren(...sections.map(([name, start], index) => {
       const end = sections[index + 1]?.[1] ?? start + 16;
       const section = button(name || `Section ${index + 1}`);
+      section.append(node('small'));
       const loop = () => {
         if (section.getAttribute('aria-pressed') === 'true') return edit({ t:'loop', on:false });
         return edit({ t:'loopRange', v:start, v2:end, on:true });
@@ -561,7 +562,11 @@ function updateTransport(project) {
     const looping = tp?.loop && Math.abs(tp.ls - start) < .01 && Math.abs(tp.le - (next ?? start + 16)) < .01;
     element.disabled = !enabled;
     element.setAttribute('aria-current', String(beat >= start && (next === undefined || beat < next)));
-    element.setAttribute('aria-pressed', String(Boolean(looping)));
+    const pressed = String(Boolean(looping));
+    if (element.getAttribute('aria-pressed') !== pressed) {
+      element.setAttribute('aria-pressed', pressed);
+      element.querySelector('small').textContent = looping ? 'Looping' : `Bar ${Math.floor(start / 4) + 1}`;
+    }
   });
 }
 

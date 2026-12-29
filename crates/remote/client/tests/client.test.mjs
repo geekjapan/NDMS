@@ -220,6 +220,7 @@ test('remote gestures follow one connection and one project generation', { timeo
     const action = t => page.locator(`[data-transport="${t}"]`);
     const sections = page.locator('#sections button');
     await sections.first().waitFor();
+    assert.deepEqual(await sections.locator('small').allTextContents(), ['Bar 1', 'Bar 3', 'Bar 8']);
     assert.equal(await action('undo').isDisabled(), true);
     publish(peer, 'tp', { bpm: 123, pos: 10.5, play: true, met: true, loop: false, can: true });
     await page.getByText('3.3.3', { exact: true }).waitFor();
@@ -248,8 +249,11 @@ test('remote gestures follow one connection and one project generation', { timeo
     await pointer(sections.nth(1), 'pointerup', 91);
     publish(peer, 'tp', { pos:10.5, bpm:120, ls:8, le:28, loop:true });
     await page.locator('#sections [aria-pressed="true"]').waitFor();
+    assert.deepEqual(await sections.locator('small').allTextContents(), ['Bar 1', 'Looping', 'Bar 8']);
     await sections.nth(1).press('Shift+Enter');
     await until(() => seen.some(m => m.t === 'loop' && !m.on), 'existing range is toggled off');
+    publish(peer, 'tp', { pos:10.5, bpm:120, ls:8, le:28, loop:false });
+    await sections.nth(1).getByText('Bar 3').waitFor();
     await sections.last().press('Shift+Enter');
     await until(() => seen.filter(m => m.t === 'loopRange').length === 2, 'last range has four bars');
     assert.deepEqual(seen.filter(m => m.t === 'loopRange'), [

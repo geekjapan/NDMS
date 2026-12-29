@@ -96,6 +96,7 @@ input[type="checkbox"] { border-radius: var(--radius-switch); }
 #transport-tools button { overflow-wrap: anywhere; padding-inline: .35rem; }
 #song-sections p { margin: .8rem 0 .5rem; font-size: .85rem; color: var(--muted); }
 #sections button[aria-current="true"] { box-shadow: inset 0 -3px currentColor; }
+#sections small { display: block; font-size: .75rem; }
 #tabs { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: .2rem; margin: .75rem 0; }
 #tabs button { padding-inline: .15rem; }
 #surface { margin-bottom: .75rem; min-height: 6rem; }
