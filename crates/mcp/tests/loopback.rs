@@ -24,6 +24,8 @@ mod kit_tools;
 
 #[path = "loopback/device_actions.rs"]
 mod device_actions;
+#[path = "loopback/midi_profiles.rs"]
+mod midi_profiles;
 #[path = "loopback/mosaic_import.rs"]
 mod mosaic_import;
 #[path = "loopback/prepared_samples.rs"]

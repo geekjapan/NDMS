@@ -19,6 +19,7 @@ use super::{index, items, rack::Target, session_error, track_at, twin};
 mod actions;
 mod eq3;
 mod eq8;
+mod midi;
 mod raw;
 mod sampler;
 mod text;
@@ -227,6 +228,8 @@ impl Resolved<'_> {
             identity["profileVersion"] = json!(1);
         } else if sampler::supports(self) {
             sampler::identify(&mut identity);
+        } else if let Some(profile) = midi::profile(self) {
+            profile.identify(&mut identity);
         }
         identity
     }
@@ -286,6 +289,9 @@ impl Resolved<'_> {
             .then(|| self.parameters(document))
             .transpose()?;
         let mut view = state(self.identity(), None, live);
+        if let Some(profile) = midi::profile(self) {
+            view["readouts"] = profile.readouts(self.node)?;
+        }
         if self.address.chain == DeviceKind::Audio {
             text::read(&mut view, self.node, document, text_ids);
         }
@@ -820,6 +826,8 @@ pub(super) fn query(
                     eq8::profile()
                 } else if sampler::supports(&resolved) {
                     sampler::profile()
+                } else if let Some(profile) = midi::profile(&resolved) {
+                    profile.describe()
                 } else {
                     actions::profile(&mut identity, resolved.address.chain, resolved.kind)
                 };
@@ -982,7 +990,9 @@ pub(crate) fn edit_parameters(
         .transpose()?
         .unwrap_or_default();
     let sample = sampler::sample(&target, session, host);
-    let commands = if eq8::supports(&target) {
+    let commands = if let Some(profile) = midi::profile(&target) {
+        profile.changes(&target, &parameters, args)?
+    } else if eq8::supports(&target) {
         eq8::changes(&target, &parameters, args)?
     } else if sampler::supports(&target) {
         sampler::changes(&target, &parameters, &args["values"], &args["raw"], sample)?
@@ -1039,6 +1049,7 @@ pub(crate) fn edit_parameters(
     let staged = Resolved { node, ..target };
     let raw = !staged.has_eq3_profile()
         && (!eq8::supports(&staged) || args["values"].is_null())
+        && (midi::profile(&staged).is_none() || args["values"].is_null())
         && (!sampler::supports(&staged) || args["values"].is_null());
     let state = staged.state(raw, transport.playing, &[], document, session, sample)?;
     if !commands.is_empty() {
