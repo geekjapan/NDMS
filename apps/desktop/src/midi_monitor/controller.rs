@@ -2211,8 +2211,7 @@ impl Controller {
                                         target,
                                         profile_input,
                                         &mut self.profile,
-                                        session,
-                                        &mut edits,
+                                        (session, &mut edits),
                                         mapping,
                                         launch_routing,
                                     ) && (enabled || action.available_while_recording())

@@ -383,8 +383,7 @@ impl Song {
         target: Target,
         input: ProfileInput,
         profile: &mut Runtime,
-        session: &ProjectSession,
-        edits: &mut Edits,
+        (session, edits): (&ProjectSession, &mut Edits),
         enabled: bool,
         launches: Option<session_launch::Routing<'_>>,
     ) -> Option<ProfileAction> {

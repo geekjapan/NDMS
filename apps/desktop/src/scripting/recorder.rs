@@ -391,12 +391,13 @@ impl ScriptPanel {
                     completion.outcome.result
                 ));
             }
-            Some(Ok(completion)) if matches!(completion.effect, CompletionEffect::None) => {
-                if !self.console.displayed {
-                    let outcome = &completion.outcome;
-                    self.console
-                        .record(&outcome.log, &outcome.result.to_string(), false);
-                }
+            Some(Ok(completion))
+                if matches!(completion.effect, CompletionEffect::None)
+                    && !self.console.displayed =>
+            {
+                let outcome = &completion.outcome;
+                self.console
+                    .record(&outcome.log, &outcome.result.to_string(), false);
             }
             Some(Err(error)) => {
                 let end = error.floor_char_boundary(error.len().min(OUTPUT_LIMIT));

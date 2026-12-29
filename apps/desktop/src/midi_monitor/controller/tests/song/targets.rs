@@ -566,33 +566,32 @@ fn the_controls_on_screen_open_the_controller_menu() {
     // The rack card is taller than the device panel, so scroll to each control on it.
     let dock = Rect::from_min_max(egui::pos2(0., 1110.), egui::pos2(1800., 1370.));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    let mut reveal =
-        |frame: &mut dyn FnMut(Vec<Event>) -> Vec<Shown>, name: &str, on_card: bool| {
-            let mut last = None;
-            loop {
-                let shown = frame(vec![]);
-                assert!(std::time::Instant::now() < deadline, "missing {name}");
-                let named = |row: &&Shown| row.0 == name && (!on_card || row.1.min.y > dock.min.y);
-                // A caption shares the name of the field at its right.
-                let rows = shown.iter().filter(named).map(|row| row.1);
-                let field = rows.max_by(|a, b| a.min.x.total_cmp(&b.min.x));
-                let at = field.map(|bounds| bounds.center());
-                match at {
-                    Some(at) if on_card && !dock.contains(at) => {
-                        frame(vec![
-                            Event::PointerMoved(dock.center()),
-                            Event::MouseWheel {
-                                unit: egui::MouseWheelUnit::Point,
-                                delta: egui::vec2(0., -60.),
-                                modifiers: Modifiers::NONE,
-                            },
-                        ]);
-                    }
-                    Some(at) if last == Some(at) => return at,
-                    _ => last = at,
+    let reveal = |frame: &mut dyn FnMut(Vec<Event>) -> Vec<Shown>, name: &str, on_card: bool| {
+        let mut last = None;
+        loop {
+            let shown = frame(vec![]);
+            assert!(std::time::Instant::now() < deadline, "missing {name}");
+            let named = |row: &&Shown| row.0 == name && (!on_card || row.1.min.y > dock.min.y);
+            // A caption shares the name of the field at its right.
+            let rows = shown.iter().filter(named).map(|row| row.1);
+            let field = rows.max_by(|a, b| a.min.x.total_cmp(&b.min.x));
+            let at = field.map(|bounds| bounds.center());
+            match at {
+                Some(at) if on_card && !dock.contains(at) => {
+                    frame(vec![
+                        Event::PointerMoved(dock.center()),
+                        Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: egui::vec2(0., -60.),
+                            modifiers: Modifiers::NONE,
+                        },
+                    ]);
                 }
+                Some(at) if last == Some(at) => return at,
+                _ => last = at,
             }
-        };
+        }
+    };
     let press = |frame: &mut dyn FnMut(Vec<Event>) -> Vec<Shown>, pos, button| {
         for pressed in [true, false] {
             frame(vec![
