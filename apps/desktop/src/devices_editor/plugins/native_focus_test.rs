@@ -95,6 +95,63 @@ fn native_editor_routes_keys_and_restores_parent_focus() {
 
 #[test]
 #[ignore = "requires private Xvfb with Openbox, xdotool, and the self-built VST3 editor"]
+fn f1715_insert_opens_only_when_selected_and_removal_closes_the_worker() {
+    let binary = fixture_binary();
+    let ctx = Context::default();
+    let mut app = Desktop::empty(None, Vec::new());
+    app.replace(crate::project_template::new(), &ctx);
+    let track = app.workspace.as_ref().unwrap().session.track_id(1).unwrap();
+    let insert = || {
+        Action::Commands(vec![Command::InsertNamedHostedPlugin {
+            track,
+            index: Some(0),
+            plugin_id: PLUGIN,
+            name: "NDMS VST3 Gain".into(),
+        }])
+    };
+
+    app.dispatch(insert(), &ctx);
+    approve_fixture(
+        &mut app.device_editor,
+        &app.workspace.as_ref().unwrap().session,
+        1,
+        &binary,
+    );
+    app.dispatch(Action::Undo, &ctx);
+    app.settings.current.open_plugin_editor_on_insert = false;
+    app.dispatch(insert(), &ctx);
+    app.poll_plugin_editor(&ctx, &mut vec![]);
+    assert!(!app.device_editor.has_plugin_editor());
+    app.dispatch(Action::Undo, &ctx);
+    app.settings.current.open_plugin_editor_on_insert = true;
+    app.dispatch(insert(), &ctx);
+    app.poll_plugin_editor(&ctx, &mut vec![]);
+    let window = wait_window(EDITOR);
+    wait_focus(&window);
+    let pid = xdotool(&["getwindowpid", &window]);
+    let process = PathBuf::from(format!("/proc/{pid}"));
+    assert!(process.exists());
+    let session = &app.workspace.as_ref().unwrap().session;
+    let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    assert!(!app.playback.hosted_plan(session).unwrap().is_active());
+    app.dispatch(
+        Action::Commands(vec![Command::RemoveDevice { device }]),
+        &ctx,
+    );
+    app.poll_plugin_editor(&ctx, &mut vec![]);
+    wait_for("removed editor and worker to close", || {
+        (!process.exists() && find_window(EDITOR).is_none()).then_some(())
+    });
+    app.dispatch(Action::Undo, &ctx);
+    app.poll_plugin_editor(&ctx, &mut vec![]);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert!(session.hosted_device(track, device, PLUGIN).is_some());
+    assert!(!app.device_editor.has_plugin_editor());
+    assert!(!app.playback.hosted_plan(session).unwrap().is_active());
+}
+
+#[test]
+#[ignore = "requires private Xvfb with Openbox, xdotool, and the self-built VST3 editor"]
 fn project_save_as_restores_native_vst3_editor_state() {
     let binary = fixture_binary();
     let host = editor_worker().unwrap();
@@ -124,6 +181,8 @@ fn project_save_as_restores_native_vst3_editor_state() {
     let generation = session.stamp().generation;
     app.device_editor.plugins.pending_open = Some((target, true));
 
+    app.settings.current.save_plugin_card_pictures = true;
+    app.poll_plugin_editor(&ctx, &mut vec![]);
     let pid = click_fixture(&mut app, &ctx);
     crate::files::TEST_DESTINATION.with_borrow_mut(|path| *path = Some(copy.clone()));
     app.dispatch(Action::SaveAs { version: false }, &ctx);
@@ -138,6 +197,13 @@ fn project_save_as_restores_native_vst3_editor_state() {
     let mut restored = PluginHost::open_binary(&host, PLUGIN, &binary, 48_000, WAIT).unwrap();
     assert_eq!(restored.parameter(0).unwrap(), 0.5);
     assert_saved_gain(&mut restored, &copy, 0.25);
+
+    let doc = ProjectDocument::open(&copy).unwrap();
+    let reference = doc.manifest()["tracks"][1]["devices"][0]["preview"]
+        .as_str()
+        .expect("opt-in should capture the first native window");
+    let picture = ndms_session::read_hosted_plugin_preview(&doc, reference).unwrap();
+    assert!(super::super::picture::valid_capture(&picture));
 
     let reopened_pid = click_fixture(&mut app, &ctx);
     app.request_transition(Transition::New, &ctx);

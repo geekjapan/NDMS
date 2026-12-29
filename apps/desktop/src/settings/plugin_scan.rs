@@ -491,6 +491,22 @@ mod tests {
     use eframe::Storage;
 
     #[test]
+    fn f1706_picture_and_editor_choices_are_independent_and_persistent() {
+        let mut storage = Store::default();
+        storage.set_string("preferences", "(classic:true)".into());
+        let mut profile = Preferences::load(Some(&storage));
+        assert!(!profile.save_plugin_card_pictures);
+        for (open, capture) in [(true, false), (false, true), (true, true), (false, false)] {
+            profile.open_plugin_editor_on_insert = open;
+            profile.save_plugin_card_pictures = capture;
+            eframe::set_value(&mut storage, "preferences", &profile);
+            profile = Preferences::load(Some(&storage));
+            assert_eq!(profile.open_plugin_editor_on_insert, open);
+            assert_eq!(profile.save_plugin_card_pictures, capture);
+        }
+    }
+
+    #[test]
     fn plugin_scan_profile_keeps_removed_defaults_and_custom_paths_per_format() {
         let scratch = tempfile::tempdir().unwrap();
         let custom = scratch.path().join("custom");

@@ -58,6 +58,7 @@ pub(super) struct PluginInspector {
     pub(super) allowed: HashMap<(u64, DeviceId, PluginId), Option<ApprovedBinary>>,
     binaries: BinaryInspector,
     pictures: picture::Cache,
+    save_card_pictures: bool,
     notice: Option<(DeviceId, String)>,
     failed_loads: HashMap<DeviceId, FailedLoad>,
     pub(super) playback_loads: HashMap<(TrackId, DeviceId), hosted_loading::Status>,
@@ -189,6 +190,19 @@ impl ActiveEditor {
 }
 
 impl super::DeviceEditor {
+    pub(crate) fn set_plugin_picture_preference(&mut self, enabled: bool) {
+        if self.plugins.save_card_pictures
+            && !enabled
+            && let Some(editor) = &self.plugins.editor
+        {
+            let consent = &editor.parameters.picture_consent;
+            if consent.load(Ordering::Acquire) % 2 != 0 {
+                consent.fetch_add(1, Ordering::Release);
+            }
+        }
+        self.plugins.save_card_pictures = enabled;
+    }
+
     pub(crate) fn hosted_midi_surface(
         &self,
         session: &ProjectSession,
@@ -580,7 +594,10 @@ impl PluginInspector {
                 .filter(|session| target.matches(session, &self.binaries, &self.rack_approved))
         {
             self.failed_loads.remove(&target.device);
-            match start_editor(session, target.clone(), native_first) {
+            let capture = self.save_card_pictures
+                && native_first
+                && matches!(target.saved, SavedState::Insert(_));
+            match start_editor(session, target.clone(), native_first, capture) {
                 Ok(editor) => {
                     self.editor = Some(editor);
                     self.notice = None;
@@ -1104,7 +1121,7 @@ impl PluginInspector {
                             egui::Checkbox::new(&mut keep, "Save a card picture on close"))
                             .on_hover_text(concat!(
                                 "Include a picture of this plug-in window with its settings in the project and its history. ",
-                                "The picture may show private names or paths. Applies to this editor session."
+                                "The picture may show private names or paths. Applies to this editor session. Set the default in Plug-ins preferences."
                             ))
                             .changed()
                     {
@@ -1399,12 +1416,16 @@ fn start_editor(
     session: &ProjectSession,
     target: Target,
     native_first: bool,
+    capture: bool,
 ) -> Result<ActiveEditor, String> {
     let parameters = automation_parameters(session, &target);
     let doc = session.document().clone();
     let launch = target.clone();
     let (request, commands) = mpsc::sync_channel(1);
     let card = ParameterCard::default();
+    if capture {
+        card.picture_consent.store(1, Ordering::Release);
+    }
     let requests = EditorRequests {
         commands,
         picture_consent: card.picture_consent.clone(),
@@ -1575,11 +1596,17 @@ fn run_editor(
     {
         return host.close().map_err(|error| error.to_string());
     }
+    let mut consent_epoch = picture_consent.load(Ordering::Acquire);
     if native_first {
         if open_cancelled(&commands) {
             host.close().map_err(|error| error.to_string())?;
             let _ = event.send(HostEvent::Closed);
             return Ok(());
+        }
+        // X11 needs the isolated backing store before the first window is mapped.
+        if consent_epoch % 2 != 0 {
+            host.set_editor_preview_capture(true)
+                .map_err(|error| error.to_string())?;
         }
         let initial_event = match host.open_editor() {
             Ok(_) => {
@@ -1593,7 +1620,6 @@ fn run_editor(
             return host.close().map_err(|error| error.to_string());
         }
     }
-    let mut consent_epoch = 0;
     let mut picture = None;
     let (mut claimed, mut version) = (Vec::new(), 0);
     loop {
