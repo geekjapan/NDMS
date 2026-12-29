@@ -110,7 +110,10 @@ struct ClipBody<'a> {
     start_beat: f64,
     selected: bool,
     response: Option<&'a egui::Response>,
-    adsr_edit: Option<audio_view::AdsrInteraction>,
+    adsr_edit: Option<(
+        audio_view::AdsrInteraction,
+        Option<audio_tools::RetainedTime>,
+    )>,
 }
 
 pub struct Arrangement {
@@ -2016,7 +2019,7 @@ impl Arrangement {
                 }
                 if area.is_positive() {
                     painter.rect_filled(area, 0.0, mix(themed(CANVAS), border, 0.22));
-                    audio.paint(&painter, area, border, scale, &song.tempo);
+                    audio.paint(&painter, area, border, scale, &song.tempo, None);
                 }
             }
             painter.rect_stroke(
@@ -2849,7 +2852,11 @@ impl Arrangement {
             WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, &clip.title)
         });
         let authored = clip_document(session, track, index);
-        let adsr_frame = clip_adsr_frame(rect, clip.end - clip.start);
+        let retained = audio_tools::RetainedTime::read(authored);
+        let shape_length = retained.as_ref().map_or(clip.end - clip.start, |time| {
+            time.local(&song.tempo, clip.end)
+        });
+        let adsr_frame = clip_adsr_frame(rect, shape_length);
         let adsr_edit = matches!(clip.content, ClipContent::Audio { .. }).then(|| {
             audio_view::adsr_interaction(
                 &response,
@@ -3327,7 +3334,7 @@ impl Arrangement {
                 start_beat: clip.start,
                 selected,
                 response: Some(&response),
-                adsr_edit,
+                adsr_edit: adsr_edit.map(|edit| (edit, retained)),
             },
         );
     }
@@ -3367,7 +3374,6 @@ impl Arrangement {
             return;
         }
         let authored = clip_document(session, track, index);
-        let adsr_frame = clip_adsr_frame(rect, length);
         let canvas = themed(CANVAS);
         let mut tone = track_color(track.color);
         if !clip.active || track.mute {
@@ -3530,9 +3536,16 @@ impl Arrangement {
                     *reverse,
                     *source_start,
                 );
-                let mut edit = adsr_edit.unwrap_or_else(|| {
-                    audio_view::AdsrInteraction::idle(audio_view::read_adsr(authored))
+                let (mut edit, retained) = adsr_edit.unwrap_or_else(|| {
+                    (
+                        audio_view::AdsrInteraction::idle(audio_view::read_adsr(authored)),
+                        audio_tools::RetainedTime::read(authored),
+                    )
                 });
+                let shape_length = retained
+                    .as_ref()
+                    .map_or(length, |time| time.local(&song.tempo, clip.end));
+                let adsr_frame = clip_adsr_frame(rect, shape_length);
                 if selected
                     && !edit.owns_pointer
                     && let Some(preview) = audio_view::editor_preview(ui.ctx(), id, session.stamp())
@@ -3549,6 +3562,7 @@ impl Arrangement {
                     detail,
                     scale,
                     &song.tempo,
+                    retained.as_ref(),
                 );
                 adsr_frame.paint(
                     &painter,

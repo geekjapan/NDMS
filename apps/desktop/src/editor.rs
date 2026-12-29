@@ -3005,6 +3005,11 @@ impl Editor {
             (Section::EnvelopeCleanUp, 6.0),
         ];
         let show_point_sections = self.audio_tools.envelope();
+        let adsr_length = if retained.is_some() {
+            material.shape_length
+        } else {
+            target.clip.end - target.clip.start
+        };
         let mut inline_adsr = false;
         let mut value_preview = None;
         let bounds = if panel.shown {
@@ -3030,7 +3035,7 @@ impl Editor {
                         }
                     }
                     Section::Adsr => {
-                        adsr_control(ui, target, out, true, &mut value_preview);
+                        adsr_control(ui, target, adsr_length, out, true, &mut value_preview);
                     }
                     Section::EnvelopePoints
                     | Section::EnvelopeTransform
@@ -3051,7 +3056,7 @@ impl Editor {
         } else {
             playback(ui, out);
             clip_controls(ui, out, false);
-            inline_adsr = adsr_control(ui, target, out, false, &mut value_preview);
+            inline_adsr = adsr_control(ui, target, adsr_length, out, false, &mut value_preview);
             if let Some((source, wave)) = source.zip(wave) {
                 mapping = warp::controls(ui, target, wave, source, material.length, out);
             }
@@ -3412,12 +3417,12 @@ fn audio_trim(
 fn adsr_control(
     ui: &mut Ui,
     target: SelectedClip<'_>,
+    displayed_length: f64,
     out: &mut Vec<Command>,
     in_panel: bool,
     preview: &mut Option<ClipAdsr>,
 ) -> bool {
     let current = audio_view::read_adsr(target.data);
-    let displayed_length = target.clip.end - target.clip.start;
     let length = target.data["loop"]["duration"]
         .as_f64()
         .unwrap_or(displayed_length);

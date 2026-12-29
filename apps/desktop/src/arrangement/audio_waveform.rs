@@ -195,11 +195,20 @@ impl<'a> AudioWaveform<'a> {
         ink: Color32,
         scale: Scale<'_>,
         tempo: &TempoMap,
+        retained: Option<&audio_tools::RetainedTime>,
     ) {
-        let (shape_offset, shape_length) = self.loop_timing.unwrap_or((0., self.length));
+        let duration = retained.map_or(self.length, |time| {
+            time.local(tempo, self.start + self.length)
+        });
+        let (shape_offset, shape_length) = self.loop_timing.unwrap_or((0., duration));
         let anchor = self.start - shape_offset;
         let begin = tempo.seconds_at(anchor);
-        let local = |x| (scale.beat(x) - self.start).clamp(0., self.length);
+        let local = |x| {
+            let song = scale.beat(x);
+            retained
+                .map_or(song - self.start, |time| time.local(tempo, song))
+                .clamp(0., duration)
+        };
         let position = |phase: f64| match &self.source {
             Source::Warped {
                 window: [low, high],
@@ -212,7 +221,10 @@ impl<'a> AudioWaveform<'a> {
                 }
             }
             Source::Linear { offset, end, rate } => {
-                let frames = (tempo.seconds_at(anchor + phase) - begin) * rate;
+                let frames = retained.map_or_else(
+                    || tempo.seconds_at(anchor + phase) - begin,
+                    |time| time.elapsed(phase),
+                ) * rate;
                 if self.reverse {
                     end - frames
                 } else {

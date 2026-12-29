@@ -101,7 +101,7 @@ fn f0909_reverse_keeps_the_take_and_retained_clock_through_history_and_reopen() 
 
 #[test]
 fn f0915_volume_point_shapes_both_waveforms_during_drag_and_reverts_on_escape() {
-    for warped in [false, true] {
+    for (warped, retained) in [(false, false), (true, false), (false, true), (true, true)] {
         let temp = tempfile::tempdir().unwrap();
         let mut clip = json!({
             "sample":SAMPLE,"startBeat":0,"lengthFrames":96_000,"reversed":true,
@@ -109,12 +109,18 @@ fn f0915_volume_point_shapes_both_waveforms_during_drag_and_reverts_on_escape() 
             "volumeEnvelope":[{"beat":2.0, "value":0.8}],
             "panEnvelope":[{"beat":1.0, "value":0.0, "extra":"keep"}]
         });
+        let length = if retained { 8 } else { 4 };
+        if retained {
+            clip["retainedTiming"] =
+                json!({"originalStartBeat":0,"flatBpm":240,"startSeconds":0.,"endSeconds":2.});
+            clip["volumeEnvelope"] = json!([{"beat":2.,"value":0.8},{"beat":4.,"value":0.8}]);
+        }
         if warped {
             clip["warpEnabled"] = json!(1);
             clip["warpMode"] = json!(5);
-            clip["warpBeats"] = json!(4);
+            clip["warpBeats"] = json!(length);
             clip["warpMarkers"] =
-                json!([{"beat":0,"src":0},{"beat":1,"src":12000},{"beat":4,"src":96000}]);
+                json!([{"beat":0,"src":0},{"beat":1,"src":12000},{"beat":length,"src":96000}]);
         }
         let frames = vec![[0.8, -0.6]; 96_000];
         let track = json!({"type":0, "pan":-1, "audioClips":[clip]});
@@ -126,15 +132,21 @@ fn f0915_volume_point_shapes_both_waveforms_during_drag_and_reverts_on_escape() 
         let (sample, _) = draw(&session, vec![]);
         draw(&session, click_tool(&sample, "Envelope"));
         let (screen, _) = draw(&session, vec![]);
+        let area = wave_rect(&screen);
         let start = screen
             .shapes
             .iter()
             .find_map(|s| match &s.shape {
-                Shape::Circle(c) if c.fill == AMBER && c.center.y > 350. => Some(c.center),
+                Shape::Circle(c)
+                    if c.fill == AMBER
+                        && c.center.y > 350.
+                        && (c.center.x - area.center().x).abs() < 1. =>
+                {
+                    Some(c.center)
+                }
                 _ => None,
             })
             .expect("volume point");
-        let area = wave_rect(&screen);
         let end = start + vec2(0., (area.height() - TIME_HEADER - 10.) * 0.4);
         let heights = |screen: &FullOutput| {
             [true, false].map(|editor| waveform_height(screen, color, 0.5, editor))
@@ -153,7 +165,7 @@ fn f0915_volume_point_shapes_both_waveforms_during_drag_and_reverts_on_escape() 
             for (a, b) in draft.into_iter().zip(full) {
                 assert!(
                     (a / b - 0.5).abs() < 0.07,
-                    "warp={warped} heights {full:?} -> {draft:?}"
+                    "warp={warped} retained={retained} heights {full:?} -> {draft:?}"
                 );
             }
             if cancel {
