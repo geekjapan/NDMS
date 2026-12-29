@@ -53,7 +53,11 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             let pos = position(edit, *clip, ClipKind::Midi)?;
             let clip = edit.clip_mut(pos)?;
             validate_span(clip["startBeat"].as_f64().unwrap_or(0.), *length_beats)?;
-            validate_midi_right_edge(clip, *length_beats)?;
+            // A right-edge resize changes playback only. Retain notes beyond
+            // the edge so extending the same clip reveals them again.
+            if !clip["loop"]["duration"].is_null() {
+                set_number(&mut clip["loop"], "duration", *length_beats, 0.)?;
+            }
             set_number(clip, "lengthBeats", *length_beats, 0.)?;
         }
         TrimMidiClipStart { clip, start_beat } => {
@@ -536,7 +540,9 @@ fn set_loop(
         if region.is_null() {
             *region = json!({});
         }
-        set_number(region, "begin", settings.begin, 0.)?;
+        // The editor recognises an authored loop by both endpoints, even
+        // when it starts at zero.
+        set_number(region, "begin", settings.begin, -1.)?;
         set_number(region, "end", settings.end, 0.)?;
         set_number(region, "offset", settings.offset, 0.)?;
         if let Some(duration) = settings.duration {

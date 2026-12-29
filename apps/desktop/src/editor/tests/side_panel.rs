@@ -604,3 +604,67 @@ fn a_changed_revision_cancels_point_text_and_the_drag_preview_before_release() {
     );
     assert!(!view.session.can_undo());
 }
+
+#[test]
+fn short_midi_lengths_only_gate_playback_and_do_not_delete_notes_beyond_the_edge() {
+    let mut view = ClipView::new();
+    view.editor.clip_panel.midi.picked = Section::Clip;
+    let events = |doc: &ProjectDocument| {
+        use ndms_midi::{MidiEventKind, MidiTimeline};
+        let clock = ndms_transport::TempoMap::constant(120.).unwrap();
+        let timeline = MidiTimeline::prepare(doc, &clock, 48000).unwrap();
+        let mut frames = Vec::new();
+        timeline.arrangement_events(0, 96000, |event| {
+            if matches!(
+                event.kind,
+                MidiEventKind::NoteOn { .. } | MidiEventKind::NoteOff { .. }
+            ) {
+                frames.push(event.frame_offset);
+            }
+        });
+        frames
+    };
+    let before = view.session.document().manifest().clone();
+    assert_eq!(events(view.session.document()), [12000, 24000]);
+    for (typed, expected) in [
+        ("0.0.3", vec![12000, 18000]),
+        ("0.0.1", vec![]),
+        ("1", vec![12000, 24000]),
+    ] {
+        let commands = typed_readout(&mut view, "Clip length", typed, Key::Enter);
+        assert_eq!(commands.len(), 1);
+        view.session.apply(view.session.stamp(), &commands).unwrap();
+        assert_eq!(events(view.session.document()), expected);
+        assert_eq!(
+            view.session.document().manifest()["tracks"][0]["midiClips"][0]["notes"],
+            before["tracks"][0]["midiClips"][0]["notes"]
+        );
+    }
+    view.session.undo(view.session.stamp()).unwrap();
+    assert!(events(view.session.document()).is_empty());
+    view.session.redo(view.session.stamp()).unwrap();
+    assert_eq!(events(view.session.document()), [12000, 24000]);
+}
+
+#[test]
+fn enabling_a_zero_start_loop_exposes_its_period_independently_of_clip_length() {
+    let mut view = ClipView::new();
+    view.editor.clip_panel.midi.picked = Section::Clip;
+    let commands = view.click("Loop source");
+    assert_eq!(commands.len(), 1);
+    view.session.apply(view.session.stamp(), &commands).unwrap();
+    assert!(painted(&view.idle(), "Loop length"));
+    let before = view.session.document().manifest().clone();
+    let commands = typed_readout(&mut view, "Loop length", "0.2.1", Key::Enter);
+    assert_eq!(commands.len(), 1);
+    view.session.apply(view.session.stamp(), &commands).unwrap();
+    let after = view.session.document().manifest().clone();
+    let clip = &after["tracks"][0]["midiClips"][0];
+    assert_eq!(clip["loop"]["begin"], 0.);
+    assert_eq!(clip["loop"]["end"], 2.25);
+    assert_eq!(clip["lengthBeats"], 4);
+    view.session.undo(view.session.stamp()).unwrap();
+    assert_eq!(view.session.document().manifest(), &before);
+    view.session.redo(view.session.stamp()).unwrap();
+    assert_eq!(view.session.document().manifest(), &after);
+}

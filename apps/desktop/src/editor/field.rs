@@ -180,7 +180,12 @@ pub(super) fn readout(
     input
 }
 
-pub(super) fn length(ui: &mut Ui, target: SelectedClip<'_>, current: f64) -> Option<f64> {
+pub(super) fn duration(
+    ui: &mut Ui,
+    target: SelectedClip<'_>,
+    label: &str,
+    current: f64,
+) -> Option<f64> {
     let bar = target
         .song
         .meter
@@ -198,14 +203,10 @@ pub(super) fn length(ui: &mut Ui, target: SelectedClip<'_>, current: f64) -> Opt
     let field = Beats::Duration;
     let edit = ui
         .horizontal(|ui| {
-            ui.label(secondary("Clip length"));
-            readout(
-                ui,
-                target,
-                "Clip length",
-                &field.format(current, bar),
-                |dy, m| field.format(adjust(dy, m), bar),
-            )
+            ui.label(secondary(label));
+            readout(ui, target, label, &field.format(current, bar), |dy, m| {
+                field.format(adjust(dy, m), bar)
+            })
         })
         .inner?;
     let value = match edit {
@@ -217,11 +218,16 @@ pub(super) fn length(ui: &mut Ui, target: SelectedClip<'_>, current: f64) -> Opt
         } => adjust(dy, modifiers),
         _ => return None,
     };
+    ((0.25..=1e6).contains(&value) && (value - current).abs() > 1e-9).then_some(value)
+}
+
+pub(super) fn length(ui: &mut Ui, target: SelectedClip<'_>, current: f64) -> Option<f64> {
+    let value = duration(ui, target, "Clip length", current)?;
     let start = target.clip.start;
     let overlaps = target
         .track
         .clips
         .iter()
         .any(|other| other.start > start + 1e-9 && start + value > other.start + 1e-9);
-    ((0.25..=1e6).contains(&value) && !overlaps && (value - current).abs() > 1e-9).then_some(value)
+    (!overlaps).then_some(value)
 }

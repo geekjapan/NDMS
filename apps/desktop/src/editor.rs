@@ -2642,7 +2642,7 @@ impl Editor {
             (
                 Section::Clip,
                 if midi_loop(target.data).is_some() {
-                    13.0
+                    14.0
                 } else {
                     7.0
                 },
@@ -2737,6 +2737,17 @@ impl Editor {
         }
         let mut details = |ui: &mut Ui| {
             if let Some(mut region) = region {
+                if let Some(period) =
+                    field::duration(ui, target, "Loop length", region.end - region.begin)
+                {
+                    out.push(Command::SetClipLoop {
+                        clip,
+                        loop_region: Some(ClipLoop {
+                            end: region.begin + period,
+                            ..region
+                        }),
+                    });
+                }
                 let begin = numeric_edit(
                     ui,
                     "Loop in",
@@ -2798,7 +2809,7 @@ impl Editor {
             }
         };
         if in_panel {
-            side_panel::more(ui, if region.is_some() { 11.0 } else { 5.0 }, details);
+            side_panel::more(ui, if region.is_some() { 12.0 } else { 5.0 }, details);
         } else {
             details(ui);
         }
